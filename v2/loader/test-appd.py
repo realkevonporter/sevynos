@@ -215,7 +215,8 @@ def main():
     def make_bundle(out_path, *, app_id, name, version="1.0.0",
                     system=False, protected=False, permissions=None,
                     sign=False, single_instance=True, native=False,
-                    binary=None, window=None):
+                    binary=None, window=None, kind=None, slot=None,
+                    dock_position=None):
         import hashlib
         entry = b"FAKE-HBC-" + app_id.encode()
         manifest = {
@@ -232,6 +233,12 @@ def main():
             manifest["binary"] = binary
         if window is not None:
             manifest["window"] = window
+        if kind is not None:
+            manifest["kind"] = kind
+        if slot is not None:
+            manifest["slot"] = slot
+        if dock_position is not None:
+            manifest["dockPosition"] = dock_position
         if sign:
             # Signature v2 (v2/app-build/SIGNING.md): canonical
             # manifest without signature + every file's hash. The
@@ -286,6 +293,16 @@ def main():
     fake_host.write_text(
         "#!/bin/sh\n"
         f"echo \"FAKE-HOST args: $@\" >> \"{fake_host_log}\"\n"
+        f"echo \"FAKE-HOST ready-env: ${{SEVYN_SLOT_READY_FILE:-}}\""
+        f" >> \"{fake_host_log}\"\n"
+        # Slot component first-frame proof: the real host writes
+        # $SEVYN_SLOT_READY_FILE after its first commit; the fake
+        # writes it at startup so appd's unlink-on-reap is
+        # observable.
+        "if [ -n \"$SEVYN_SLOT_READY_FILE\" ]; then "
+        "mkdir -p \"$(dirname \"$SEVYN_SLOT_READY_FILE\")\"; "
+        "printf 'slot=fake\\nframe=1\\n' > \"$SEVYN_SLOT_READY_FILE\"; "
+        "fi\n"
         "echo \"HOST app running (SEVYNOS_M3_APP_READY) $@\"\n"
         "if [ \"$FAKE_HOST_MODE\" = \"crash\" ]; then exit 1; fi\n"
         # 300 s default, matching FAKE_HOST_SLEEP in env below: a
@@ -315,6 +332,7 @@ def main():
         "FAKE_HOST_SLEEP": "300",
         "SEVYN_SESSION_PATH": str(tmp / "session.json"),
         "SEVYN_SETTINGS_PATH": str(tmp / "settings.json"),
+        "SEVYN_SHELL_RUN_DIR": str(tmp / "shell-run"),
     }
     appd_log = open(tmp / "appd.log", "w")
     appd = subprocess.Popen([str(appd_bin)], env=env, stdout=appd_log,
@@ -699,6 +717,136 @@ def main():
         _stopped, _seen = wait_stopped(sub, "files", 0)
         check("files stopped after close (default window)",
               _stopped != "", f"saw {_seen}")
+        # 12b. Shell component slot launch: kind=shell-component
+        # + slot=dock gains --slot/--dock-position on the host
+        # argv and SEVYN_SLOT_READY_FILE in the child env; the
+        # ready file appears (fake host first frame) and is
+        # unlinked on reap. Position resolution: settings
+        # dockPosition > manifest dockPosition > bottom.
+        dock_bundle = tmp / "my-dock.sevyn"
+        make_bundle(dock_bundle, app_id="my-dock", name="My Dock",
+                    kind="shell-component", slot="dock",
+                    dock_position="left", sign=True)
+        c.send(f"INSTALL {dock_bundle}")
+        check("socket INSTALL shell-component dock ok",
+              c.readline() == "OK installed my-dock")
+        check("EVENT INSTALLED my-dock",
+              sub.read_until("EVENT INSTALLED") ==
+              "EVENT INSTALLED my-dock")
+        ready = tmp / "shell-run" / "dock.ready"
+        # A stale ready file from a previous instance must be
+        # unlinked before launch (the fake host rewrites it, so
+        # prove the unlink via a sentinel the rewrite replaces:
+        # launch with the fake host in crash mode would exit
+        # before... it writes ready first. Instead: sentinel
+        # content must be GONE after launch — replaced by the
+        # fake's own write, never the sentinel.)
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        ready.write_text("slot=stale\nframe=1\n")
+        (tmp / "settings.json").write_text(
+            json.dumps({"dockPosition": "right"}))
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH my-dock")
+        check("LAUNCH my-dock ok",
+              c.readline() == "OK launched my-dock")
+        check("EVENT LAUNCHED my-dock",
+              sub.read_until("EVENT LAUNCHED") ==
+              "EVENT LAUNCHED my-dock")
+        check("settings dockPosition wins over manifest",
+              wait_for(
+                  "dock host args",
+                  lambda: "--slot dock --dock-position right" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  f"ready-env: {ready}" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        check("slot launch logged",
+              wait_for("slot log", lambda:
+                       "APPD launched my-dock slot=dock "
+                       "position=right" in log_text()))
+        check("ready file written by host (stale replaced)",
+              wait_for("ready file", lambda:
+                       ready.exists() and
+                       "slot=fake" in ready.read_text()))
+        c.send("CLOSE my-dock")
+        check("CLOSE my-dock ok", c.readline() == "OK closed my-dock")
+        _stopped, _seen = wait_stopped(sub, "my-dock", 0)
+        check("my-dock stopped after close", _stopped != "",
+              f"saw {_seen}")
+        check("ready file unlinked on reap",
+              wait_for("ready gone", lambda: not ready.exists()))
+        # Invalid settings position falls back to the manifest's.
+        (tmp / "settings.json").write_text(
+            json.dumps({"dockPosition": "top"}))
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH my-dock")
+        check("LAUNCH my-dock ok (manifest position)",
+              c.readline() == "OK launched my-dock")
+        sub.read_until("EVENT LAUNCHED")
+        check("invalid settings position uses manifest left",
+              wait_for(
+                  "dock host args left",
+                  lambda: "--slot dock --dock-position left" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE my-dock")
+        check("CLOSE my-dock ok (2nd)", c.readline() == "OK closed my-dock")
+        _stopped, _seen = wait_stopped(sub, "my-dock", 0)
+        check("my-dock stopped (2nd)", _stopped != "", f"saw {_seen}")
+        check("ready file unlinked on reap (2nd)",
+              wait_for("ready gone 2", lambda: not ready.exists()))
+        # No position anywhere: bottom. A top-bar component also
+        # proves a second slot's ready path.
+        bar_bundle = tmp / "my-bar.sevyn"
+        make_bundle(bar_bundle, app_id="my-bar", name="My Bar",
+                    kind="shell-component", slot="top-bar", sign=True)
+        c.send(f"INSTALL {bar_bundle}")
+        check("socket INSTALL shell-component top-bar ok",
+              c.readline() == "OK installed my-bar")
+        sub.read_until("EVENT INSTALLED")
+        (tmp / "settings.json").unlink(missing_ok=True)
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH my-bar")
+        check("LAUNCH my-bar ok", c.readline() == "OK launched my-bar")
+        sub.read_until("EVENT LAUNCHED")
+        bar_ready = tmp / "shell-run" / "top-bar.ready"
+        check("no dockPosition anywhere defaults to bottom",
+              wait_for(
+                  "bar host args",
+                  lambda: "--slot top-bar --dock-position bottom" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  f"ready-env: {bar_ready}" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE my-bar")
+        check("CLOSE my-bar ok", c.readline() == "OK closed my-bar")
+        _stopped, _seen = wait_stopped(sub, "my-bar", 0)
+        check("my-bar stopped after close", _stopped != "",
+              f"saw {_seen}")
+        check("top-bar ready file unlinked on reap",
+              wait_for("bar ready gone",
+                       lambda: not bar_ready.exists()))
+        # A normal app launch carries no slot flags and no ready
+        # env (native apps likewise — section 11's browser args
+        # are the bare binary + path).
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH files")
+        check("LAUNCH files ok (no slot)",
+              c.readline() == "OK launched files")
+        sub.read_until("EVENT LAUNCHED")
+        check("normal app gets no --slot and empty ready-env",
+              wait_for(
+                  "files no-slot args",
+                  lambda: "--app files" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "--slot" not in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "ready-env: \n" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE files")
+        check("CLOSE files ok (no slot)",
+              c.readline() == "OK closed files")
+        _stopped, _seen = wait_stopped(sub, "files", 0)
+        check("files stopped (no slot)", _stopped != "",
+              f"saw {_seen}")
+
         # 13. Session restore (gap unit 35): open apps persist to
         # the session file; closing one drops it.
         c.send("LAUNCH files")

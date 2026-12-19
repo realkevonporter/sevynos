@@ -251,6 +251,39 @@ export function useSurfaceSize() {
   return { width: 0, height: 0 };
 }
 
+// Dock position ("bottom" | "left" | "right"): where the user
+// anchored the dock, from `sevyn shell dock-position`. A custom
+// dock orients itself from this; the shell relaunches it when
+// the position changes, so the value at mount is the one to lay
+// out for — the poll below only covers a component the shell
+// kept alive across a change. Unknown/unreadable reads "bottom".
+export function parseDockPosition(out) {
+  const m = String(out || "").match(/(^|\n)dockPosition=(bottom|left|right)(\n|$)/);
+  return m ? m[2] : "bottom";
+}
+
+export function useDockPosition() {
+  const [position, setPosition] = React.useState(() =>
+    parseDockPosition(cli("shell dock-position")),
+  );
+  React.useEffect(() => {
+    let live = true;
+    let timer = null;
+    const poll = () => {
+      if (!live) return;
+      const next = parseDockPosition(cli("shell dock-position"));
+      setPosition((prev) => (prev === next ? prev : next));
+      timer = setTimeout(poll, 2000);
+    };
+    timer = setTimeout(poll, 2000);
+    return () => {
+      live = false;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, []);
+  return position;
+}
+
 export function launchApp(id) {
   try {
     if (typeof Sevyn.launchApp === "function" && Sevyn.launchApp(id)) {
@@ -286,6 +319,8 @@ export default {
   useStatus,
   usePointer,
   useSurfaceSize,
+  parseDockPosition,
+  useDockPosition,
   launchApp,
   openControlCenter,
   theme,

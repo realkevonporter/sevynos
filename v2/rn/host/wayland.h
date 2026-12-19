@@ -14,7 +14,17 @@
 // detaches its buffer while hidden (see setOverlayVisible): the
 // painter is XRGB8888 (alpha ignored) and the GPU presenter clears
 // opaque, so a transparent closed frame is impossible — detaching
-// is the hide. M9: the toplevel configure is
+// is the hide. Slot mode (`sevyn-rn-host --slot <slot>
+// [--dock-position <bottom|left|right>]`, shell components): a
+// layer-shell TOP surface, namespace "sevyn-slot-<slot>", sized
+// and anchored per slot — dock is a 96px strip on its dock edge
+// (exclusive zone 96), top-bar a 32px top strip (exclusive 32),
+// launcher/control-center/notification-center/desktop-widget
+// full-output (exclusive 0). No toplevel fallback: a missing
+// layer-shell global fails setup, like overlay mode. After the
+// first successful present commit, $SEVYN_SLOT_READY_FILE (when
+// set) is written once as the first-frame proof appd/the shell
+// wait on. M9: the toplevel configure is
 // honored — a resize drag or an output mode change resizes the
 // painters and fires the size handler; a left-button press in the
 // title bar (minus the close-X zone) starts an interactive move, and
@@ -138,10 +148,28 @@ class Wayland {
   // windows on it. A missing layer-shell global fails setup (ok()
   // false) instead of falling back to a toplevel — a fullscreen
   // toplevel would be the wrong surface for a 360px strip.
+  // slot non-empty (shell component, `sevyn-rn-host --slot`):
+  // one of dock|top-bar|launcher|control-center|
+  // notification-center|desktop-widget; the surface is a
+  // layer-shell TOP surface (namespace "sevyn-slot-<slot>")
+  // with the slot's anchor/size/exclusive-zone/keyboard
+  // interactivity (see the file comment). dockPosition
+  // (bottom|left|right, default bottom) picks the dock's edge
+  // and is ignored by the other slots. An unknown slot or dock
+  // position, or a missing layer-shell global, fails setup
+  // (ok() false) instead of falling back to a toplevel — a
+  // windowed dock would be the wrong surface entirely. The
+  // initial size derives from the primary output + the slot's
+  // strip (dock bottom Wx96, left/right 96xH, top-bar Wx32,
+  // panels WxH), so JS lays out at the strip size from the
+  // first frame; the layer configure then confirms/corrects it
+  // through the existing resize path.
   Wayland(int width, int height, bool fullscreen = true,
           const std::string& title = "SevynOS Shell",
           const std::string& appId = "sevyn-shell",
-          bool lockMode = false, bool overlayMode = false);
+          bool lockMode = false, bool overlayMode = false,
+          const std::string& slot = "",
+          const std::string& dockPosition = "bottom");
   ~Wayland();
 
   Wayland(const Wayland&) = delete;
@@ -158,6 +186,13 @@ class Wayland {
   // True for the AI overlay client (an Overlay layer surface, not
   // a shell surface and not an app window).
   bool isOverlayMode() const { return overlayMode_; }
+  // True for a shell-component slot client (a TOP layer surface,
+  // not a shell surface and not an app window). slot() is the
+  // slot name ("" outside slot mode); dockPosition() the dock
+  // edge ("bottom" outside slot mode / for non-dock slots).
+  bool isSlotMode() const { return !slot_.empty(); }
+  const std::string& slot() const { return slot_; }
+  const std::string& dockPosition() const { return dockPosition_; }
 
   // Overlay visibility (P9a, overlay mode only): show the sidebar
   // (the next present attaches a buffer) or hide it (detach the
@@ -444,8 +479,10 @@ class Wayland {
   // the compositor offers zwlr_layer_shell_v1, and falls back to a
   // fullscreen xdg_toplevel otherwise; the overlay prefers an
   // Overlay layer surface (namespace "sevyn-ai-overlay") and fails
-  // setup without one (no toplevel fallback); app windows always
-  // use the toplevel path.
+  // setup without one (no toplevel fallback); a slot component
+  // takes a TOP layer surface (namespace "sevyn-slot-<slot>") and
+  // likewise fails setup without one; app windows always use the
+  // toplevel path.
   void createSurface();
 
   // Input-region plumbing for setInputRegion (see above): applies
@@ -483,6 +520,20 @@ class Wayland {
   // and by setOverlayFullscreen(); the compositor's configure that
   // follows resizes the painters. A no-op without a layer surface.
   void applyOverlayGeometry();
+  // Slot geometry: apply slot_/dockPosition_'s anchor, size,
+  // exclusive zone and keyboard interactivity to the layer
+  // surface. Called by createSurface() (construction and the
+  // primary-output re-home both go through it). A no-op without
+  // a layer surface or outside slot mode.
+  void applySlotGeometry();
+  // First-frame proof (slot mode): after the first successful
+  // present commit, write $SEVYN_SLOT_READY_FILE once
+  // ("slot=<slot>\nposition=<pos>\nwidth=<w>\nheight=<h>\n
+  // frame=1\n", via a temp file + rename so a reader never sees
+  // a partial file). A no-op outside slot mode, when the env
+  // var is unset/empty, and after the write lands; a failed
+  // write is logged once and retried on the next present.
+  void writeSlotReadyFile();
   // Overlay hide (P9a): detach the layer surface's buffer and clear
   // its input region (an empty region, not NULL — NULL would restore
   // the whole surface). Called by setOverlayVisible(false) and by
@@ -834,6 +885,19 @@ class Wayland {
   bool overlayFullscreen_ = false;
   int overlayFullWidth_ = 0;
   int overlayFullHeight_ = 0;
+  // Shell-component slot: slot_ is "" outside slot mode, else
+  // the validated slot name; dockPosition_ the validated dock
+  // edge (bottom|left|right). slotReadyWritten_ latches once
+  // the first-frame ready file lands (writeSlotReadyFile);
+  // slotReadyFailLogged_ keeps a failing write to one log line
+  // while later presents retry it. The strip sizes are the
+  // contract geometry: dock 96px on its edge, top-bar 32px.
+  static constexpr int kDockStrip = 96;
+  static constexpr int kTopBarStrip = 32;
+  std::string slot_;
+  std::string dockPosition_ = "bottom";
+  bool slotReadyWritten_ = false;
+  bool slotReadyFailLogged_ = false;
   // Genesis (M12): the GPU present path. Created lazily on the first
   // present; null means "not attempted yet" (CPU painter in use) and
   // genesisDead_ means "attempted and unavailable — never retry".

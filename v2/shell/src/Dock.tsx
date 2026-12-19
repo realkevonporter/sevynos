@@ -1,7 +1,8 @@
 // SevynOS v2 — the dock, macOS 27 "Golden Gate" Liquid Glass style.
 //
-// A floating, centered glass pill at the bottom of the screen — not a
-// full-width bar. Translucent white over the dark desktop reads as
+// A floating glass pill — centered at the bottom of the screen by
+// default, or a vertical pill centered on the left/right edge
+// (position prop, dock fix slice C) — not a full-width bar. Translucent white over the dark desktop reads as
 // frosted glass; a 1px edge ring and bottom shade give it the
 // Liquid Glass edge. (No top highlight strip: on the GF65 it read
 // as a bright line along the pill's top edge — removed
@@ -64,7 +65,14 @@ import { appIconSizeFor, resolveAccent, type ThemeMode } from "./theme";
 import type { MinimizedWindow } from "./minimized";
 import { dockDragItems } from "./genesis-shell";
 
+// Where the pill anchors (dock fix slice C): the bottom edge
+// (the measured m-check geometry, unchanged), or a vertical pill
+// centered on the left/right edge. The shell reads it from
+// `sevyn shell dock-position` and passes it down.
+export type DockPosition = "bottom" | "left" | "right";
+
 export interface DockProps {
+  position?: DockPosition;
   apps: ShellApp[];
   running: Set<string>;
   onLaunch(appId: string): void;
@@ -252,45 +260,144 @@ export function dockTileCenters(
   return centers;
 }
 
+// --- vertical geometry (left/right pill; pure, e2e-exercised) ---
+// The bottom pill mirrored: the tile axis runs down the surface
+// height, the dot sits beside the tile on the screen-edge side
+// (the macOS model), and the pill centers vertically on its
+// edge. The axis length is restingPillWidth's formula and the
+// cross-axis thickness is restingPillHeight's — the same numbers,
+// swapped — so only the shrink-to-fit cap and the centers need
+// their own helpers.
+
+// Resting tile size for n tiles on a surface of height
+// surfaceHeight: restingTileSize with the height as the cap.
+export function restingTileSizeVertical(
+  n: number,
+  surfaceHeight: number,
+  extraFixed: number = 0,
+): number {
+  if (n <= 0) return DOCK_MAX_TILE;
+  const cap = surfaceHeight - 2 * DOCK_SIDE_MARGIN;
+  const fixed = 2 * DOCK_PAD_X + (n - 1) * DOCK_GAP + extraFixed;
+  return Math.max(DOCK_MIN_TILE, Math.min(DOCK_MAX_TILE, Math.floor((cap - fixed) / n)));
+}
+
+// Pill length along the edge (its height when vertical).
+export function restingPillHeightVertical(
+  n: number,
+  tile: number,
+  extraFixed: number = 0,
+): number {
+  return restingPillWidth(n, tile, extraFixed);
+}
+
+// Pill thickness across the edge (its width when vertical): tile
+// plus the dot beside it, padded like the bottom pill's height.
+export function restingPillWidthVertical(tile: number): number {
+  return restingPillHeight(tile);
+}
+
+// Resting centers of the app tiles, top to bottom, for a surface
+// of height surfaceHeight: the pill is centered vertically, so
+// the first tile's center sits a pad + half a tile below the
+// pill's top edge. totalTiles/extraFixed as in dockTileCenters.
+export function dockTileCentersVertical(
+  appCount: number,
+  tile: number,
+  surfaceHeight: number,
+  totalTiles: number = appCount,
+  extraFixed: number = 0,
+): number[] {
+  const pillTop =
+    (surfaceHeight - restingPillHeightVertical(totalTiles, tile, extraFixed)) / 2;
+  const centers: number[] = [];
+  for (let i = 0; i < appCount; i += 1) {
+    centers.push(pillTop + DOCK_PAD_X + tile / 2 + i * (tile + DOCK_GAP));
+  }
+  return centers;
+}
+
 export function Dock(props: DockProps): React.ReactElement {
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
   const surfaceWidth = size.width;
+  const position = props.position ?? "bottom";
+  const vertical = position !== "bottom";
   const n = props.apps.length;
   const minimized = props.minimized ?? [];
   const totalTiles = n + minimized.length;
   const extraFixed = minimizedExtraWidth(minimized.length);
-  const tile = restingTileSize(totalTiles, surfaceWidth, extraFixed);
-  const pillHeight = restingPillHeight(tile);
-  const pillWidth = restingPillWidth(totalTiles, tile, extraFixed);
-  const pillLeft = (surfaceWidth - pillWidth) / 2;
-  const pillTop = size.height - DOCK_BOTTOM_MARGIN - pillHeight;
+  // Bottom geometry is the measured m-check geometry, untouched;
+  // left/right mirror it onto the surface height.
+  const tile = vertical
+    ? restingTileSizeVertical(totalTiles, size.height, extraFixed)
+    : restingTileSize(totalTiles, surfaceWidth, extraFixed);
+  const pillHeight = vertical
+    ? restingPillHeightVertical(totalTiles, tile, extraFixed)
+    : restingPillHeight(tile);
+  const pillWidth = vertical
+    ? restingPillWidthVertical(tile)
+    : restingPillWidth(totalTiles, tile, extraFixed);
+  const pillLeft = vertical
+    ? position === "left"
+      ? DOCK_BOTTOM_MARGIN
+      : surfaceWidth - DOCK_BOTTOM_MARGIN - pillWidth
+    : (surfaceWidth - pillWidth) / 2;
+  const pillTop = vertical
+    ? (size.height - pillHeight) / 2
+    : size.height - DOCK_BOTTOM_MARGIN - pillHeight;
+  // The root View's origin on the surface: the bottom dock's root
+  // spans the full width above its bottom margin; a vertical
+  // dock's root is absolutely positioned at the pill. The
+  // floating dragged tile positions against this.
+  const rootLeft = vertical ? pillLeft : 0;
+  const rootTop = vertical
+    ? pillTop
+    : size.height - DOCK_BOTTOM_MARGIN - pillHeight;
   const glass = dockGlassFor(props.mode ?? "dark");
   const accentFill = resolveAccent(props.accent ?? null, props.mode ?? "dark").fill;
-  // Magnification pointer (slice 1): quantized x while the pointer
-  // is in the dock band, null outside. Quantizing to 4px keeps
-  // re-renders (and the return-true re-present) off pointer rate.
-  const [pointerX, setPointerX] = React.useState<number | null>(null);
+  // Magnification pointer (slice 1): the quantized coordinate
+  // along the tile axis (x at the bottom, y on an edge) while the
+  // pointer is in the dock band, null outside. Quantizing to 4px
+  // keeps re-renders (and the return-true re-present) off
+  // pointer rate.
+  const [pointerAxis, setPointerAxis] = React.useState<number | null>(null);
   const pointerRef = React.useRef<number | null>(null);
-  const bandRef = React.useRef({ left: 0, right: 0, top: 0 });
+  const bandRef = React.useRef({
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+    vertical: false,
+  });
   bandRef.current = {
     left: pillLeft - DOCK_GAP,
     right: pillLeft + pillWidth + DOCK_GAP,
-    top: pillTop - 24,
+    top: vertical ? pillTop - DOCK_GAP : pillTop - 24,
+    bottom: pillTop + pillHeight + DOCK_GAP,
+    vertical,
   };
   React.useEffect(
     () =>
       subscribePointerMove((ev: { x: number; y: number }) => {
         const band = bandRef.current;
-        const inside = ev.x >= band.left && ev.x <= band.right && ev.y >= band.top;
-        const next = inside ? Math.round(ev.x / 4) * 4 : null;
+        const inside = band.vertical
+          ? ev.x >= band.left &&
+            ev.x <= band.right &&
+            ev.y >= band.top &&
+            ev.y <= band.bottom
+          : ev.x >= band.left && ev.x <= band.right && ev.y >= band.top;
+        const axis = band.vertical ? ev.y : ev.x;
+        const next = inside ? Math.round(axis / 4) * 4 : null;
         if (next === pointerRef.current) return false;
         pointerRef.current = next;
-        setPointerX(next);
+        setPointerAxis(next);
         return true;
       }),
     [],
   );
-  const centers = dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed);
+  const centers = vertical
+    ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed)
+    : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed);
   // The pressed tile's id, captured at press time: the click and the
   // drop resolve through it, never through a possibly stale index
   // (the app list can only change on an app event mid-drag).
@@ -329,7 +436,19 @@ export function Dock(props: DockProps): React.ReactElement {
   const reorder = useReorderDrag({
     canDrag: props.canDrag,
     insertionIndexAt: (x, y) => {
-      if (
+      // The commit zone is the pill expanded a little (a gap
+      // across the axis, 32px along it at the bottom); a release
+      // outside it cancels, the tile goes home.
+      if (vertical) {
+        if (
+          y < pillTop - DOCK_GAP ||
+          y > pillTop + pillHeight + DOCK_GAP ||
+          x < pillLeft - 32 ||
+          x > pillLeft + pillWidth + 32
+        ) {
+          return null;
+        }
+      } else if (
         x < pillLeft - DOCK_GAP ||
         x > pillLeft + pillWidth + DOCK_GAP ||
         y < pillTop - 32 ||
@@ -340,9 +459,11 @@ export function Dock(props: DockProps): React.ReactElement {
       const from = reorder.dragFrom;
       if (from === null) return null;
       return dockInsertionIndex(
-        x,
+        vertical ? y : x,
         from,
-        dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed),
+        vertical
+          ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed)
+          : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed),
       );
     },
     onDrop: (from, to) => {
@@ -359,7 +480,14 @@ export function Dock(props: DockProps): React.ReactElement {
     // press is still held here, which drag-start requires; a
     // refused start keeps the local reorder drag alive.
     onDragOut: (from, x, y) => {
-      if (y >= pillTop - 32) return false;
+      // Out = away from the anchored edge, past the commit zone.
+      const out =
+        position === "left"
+          ? x > pillLeft + pillWidth + 32
+          : position === "right"
+            ? x < pillLeft - 32
+            : y < pillTop - 32;
+      if (!out) return false;
       const app = props.apps[from];
       if (!app || typeof Sevyn.startServerDrag !== "function") return false;
       const ok = Sevyn.startServerDrag(dockDragItems(app.id, app.name), ["copy"]);
@@ -440,14 +568,97 @@ export function Dock(props: DockProps): React.ReactElement {
     );
   }
 
+  // Axis-aware slot/dot/face shapes. Bottom values are exactly
+  // the pre-position ones (the m-checks measure them); vertical
+  // mirrors them: the slot is a row (dot on the screen-edge side,
+  // tile beside it), the magnified face anchors to the edge side
+  // and grows toward the screen center, vertically centered on
+  // its slot.
+  const slotStyle = (i: number) =>
+    vertical
+      ? {
+          height: tile,
+          marginTop: i === 0 ? 0 : DOCK_GAP,
+          flexDirection: "row",
+          alignItems: "center",
+        }
+      : {
+          width: tile,
+          marginLeft: i === 0 ? 0 : DOCK_GAP,
+          flexDirection: "column",
+          alignItems: "center",
+        };
+  const dotStyle = (color: string) =>
+    vertical
+      ? {
+          width: DOCK_DOT,
+          height: DOCK_DOT,
+          marginRight: position === "left" ? DOCK_DOT_GAP : 0,
+          marginLeft: position === "right" ? DOCK_DOT_GAP : 0,
+          borderRadius: DOCK_DOT / 2,
+          backgroundColor: color,
+        }
+      : {
+          width: DOCK_DOT,
+          height: DOCK_DOT,
+          marginTop: DOCK_DOT_GAP,
+          borderRadius: DOCK_DOT / 2,
+          backgroundColor: color,
+        };
+  const runningDot = (color: string) => <View style={dotStyle(color)} />;
+  const faceStyle = (ts: number) =>
+    position === "left"
+      ? {
+          position: "absolute",
+          left: 0,
+          top: Math.round((tile - ts) / 2),
+          width: ts,
+          height: ts,
+        }
+      : position === "right"
+        ? {
+            position: "absolute",
+            right: 0,
+            top: Math.round((tile - ts) / 2),
+            width: ts,
+            height: ts,
+          }
+        : {
+            position: "absolute",
+            left: Math.round((tile - ts) / 2),
+            bottom: 0,
+            width: ts,
+            height: ts,
+          };
+  // Badge offsets follow the face's top-right corner.
+  const badgeRight = (ts: number) =>
+    position === "left"
+      ? tile - ts - 3
+      : position === "right"
+        ? -3
+        : Math.round((tile - ts) / 2) - 3;
+  const badgeTop = (ts: number) =>
+    vertical ? Math.round((tile - ts) / 2) - 3 : tile - ts - 3;
+
   return (
     <View
-      style={{
-        flexDirection: "row",
-        justifyContent: "center",
-        paddingBottom: DOCK_BOTTOM_MARGIN,
-        // No background: the desktop shows through around the pill.
-      }}
+      style={
+        vertical
+          ? {
+              // Anchored to the edge, centered vertically; out of
+              // the shell column's flow so the desktop keeps the
+              // full height and the pill overlays it.
+              position: "absolute",
+              left: pillLeft,
+              top: pillTop,
+            }
+          : {
+              flexDirection: "row",
+              justifyContent: "center",
+              paddingBottom: DOCK_BOTTOM_MARGIN,
+              // No background: the desktop shows through around the pill.
+            }
+      }
     >
       {/* Glass edge: a 1px ring behind the pill. */}
       <View
@@ -461,14 +672,14 @@ export function Dock(props: DockProps): React.ReactElement {
           intensity={60}
           tint={props.mode === "light" ? "light" : "dark"}
           style={{
-            flexDirection: "row",
-            alignItems: "flex-end",
+            flexDirection: vertical ? "column" : "row",
+            alignItems: vertical ? "flex-start" : "flex-end",
             backgroundColor: glass.fill,
             borderRadius: DOCK_RADIUS,
-            paddingLeft: DOCK_PAD_X,
-            paddingRight: DOCK_PAD_X,
-            paddingTop: DOCK_PAD_Y,
-            paddingBottom: DOCK_PAD_Y,
+            paddingLeft: vertical ? DOCK_PAD_Y : DOCK_PAD_X,
+            paddingRight: vertical ? DOCK_PAD_Y : DOCK_PAD_X,
+            paddingTop: vertical ? DOCK_PAD_X : DOCK_PAD_Y,
+            paddingBottom: vertical ? DOCK_PAD_X : DOCK_PAD_Y,
           }}
         >
           {/* The preview order mid-drag: the others in order, with
@@ -477,17 +688,25 @@ export function Dock(props: DockProps): React.ReactElement {
               shifts. Outside a drag this is the app order. */}
           {preview.map((entry, i) => {
             const ts =
-              pointerX !== null && !dragging
-                ? magnifiedTileSize(pointerX - (centers[i] ?? pointerX), tile)
+              pointerAxis !== null && !dragging
+                ? magnifiedTileSize(pointerAxis - (centers[i] ?? pointerAxis), tile)
                 : tile;
             if (entry === null) {
               return (
                 <View
                   key="drag-slot"
-                  style={{
-                    width: tile,
-                    marginLeft: i === 0 ? 0 : DOCK_GAP,
-                  }}
+                  style={
+                    vertical
+                      ? {
+                          height: tile,
+                          width: tile + DOCK_DOT_GAP + DOCK_DOT,
+                          marginTop: i === 0 ? 0 : DOCK_GAP,
+                        }
+                      : {
+                          width: tile,
+                          marginLeft: i === 0 ? 0 : DOCK_GAP,
+                        }
+                  }
                 />
               );
             }
@@ -503,19 +722,20 @@ export function Dock(props: DockProps): React.ReactElement {
             // is the tile's, not a separate control.
             const badgeCount = props.badges?.[app.id] ?? 0;
             const badgeSize = popApp === app.id ? 22 : 18;
+            const dotColor = props.running.has(app.id)
+              ? props.focusedAppId === app.id
+                ? accentFill
+                : "#ffffff"
+              : "#00000000";
             return (
               <View
                 key={app.id}
-                style={{
-                  // Fixed slot: magnification grows only the face
-                  // inside, never the column — pill width, slot
-                  // centers, and the dot below never move.
-                  width: tile,
-                  marginLeft: i === 0 ? 0 : DOCK_GAP,
-                  flexDirection: "column",
-                  alignItems: "center",
-                }}
+                // Fixed slot: magnification grows only the face
+                // inside, never the slot — pill size, slot
+                // centers, and the dot never move.
+                style={slotStyle(i)}
               >
+                {position === "left" ? runningDot(dotColor) : null}
                 <Pressable
                   // A press arms the reorder drag (gap unit 17): a
                   // drag follows the pointer, a plain press launches
@@ -540,23 +760,13 @@ export function Dock(props: DockProps): React.ReactElement {
                       bottom-anchored and centered over the fixed
                       slot, overflowing it — neighbours and the
                       pill do not move. */}
-                  <View
-                    style={{
-                      position: "absolute",
-                      left: Math.round((tile - ts) / 2),
-                      bottom: 0,
-                      width: ts,
-                      height: ts,
-                    }}
-                  >
-                    {tileFace(app, ts)}
-                  </View>
+                  <View style={faceStyle(ts)}>{tileFace(app, ts)}</View>
                   {badgeCount > 0 ? (
                     <View
                       style={{
                         position: "absolute",
-                        right: Math.round((tile - ts) / 2) - 3,
-                        top: tile - ts - 3,
+                        right: badgeRight(ts),
+                        top: badgeTop(ts),
                         minWidth: badgeSize,
                         height: badgeSize,
                         borderRadius: badgeSize / 2,
@@ -580,22 +790,11 @@ export function Dock(props: DockProps): React.ReactElement {
                     </View>
                   ) : null}
                 </Pressable>
-                {/* The dot spacer keeps every column the same height
+                {/* The dot spacer keeps every slot the same size
                     so tiles stay aligned whether or not the app is
-                    running. */}
-                <View
-                  style={{
-                    width: DOCK_DOT,
-                    height: DOCK_DOT,
-                    marginTop: DOCK_DOT_GAP,
-                    borderRadius: DOCK_DOT / 2,
-                    backgroundColor: props.running.has(app.id)
-                      ? props.focusedAppId === app.id
-                        ? accentFill
-                        : "#ffffff"
-                      : "#00000000",
-                  }}
-                />
+                    running. On a left dock it already rendered
+                    before the tile (edge side). */}
+                {position === "left" ? null : runningDot(dotColor)}
               </View>
             );
           })}
@@ -612,13 +811,26 @@ export function Dock(props: DockProps): React.ReactElement {
           {minimized.length > 0 ? (
             <View
               key="minimized-separator"
-              style={{
-                width: DOCK_SEPARATOR_W,
-                height: tile,
-                marginLeft: DOCK_GAP,
-                marginBottom: DOCK_DOT_GAP + DOCK_DOT,
-                backgroundColor: DOCK_SEPARATOR_COLOR,
-              }}
+              style={
+                vertical
+                  ? {
+                      // Horizontal rule across the tile column,
+                      // offset past the dot on a left dock.
+                      height: DOCK_SEPARATOR_W,
+                      width: tile,
+                      marginTop: DOCK_GAP,
+                      marginLeft:
+                        position === "left" ? DOCK_DOT_GAP + DOCK_DOT : 0,
+                      backgroundColor: DOCK_SEPARATOR_COLOR,
+                    }
+                  : {
+                      width: DOCK_SEPARATOR_W,
+                      height: tile,
+                      marginLeft: DOCK_GAP,
+                      marginBottom: DOCK_DOT_GAP + DOCK_DOT,
+                      backgroundColor: DOCK_SEPARATOR_COLOR,
+                    }
+              }
             />
           ) : null}
           {minimized.map((win) => {
@@ -631,15 +843,8 @@ export function Dock(props: DockProps): React.ReactElement {
             };
             const radius = appIconSizeFor(tile).iconRadius;
             return (
-              <View
-                key={"minimized-" + win.key}
-                style={{
-                  width: tile,
-                  marginLeft: DOCK_GAP,
-                  flexDirection: "column",
-                  alignItems: "center",
-                }}
-              >
+              <View key={"minimized-" + win.key} style={slotStyle(1)}>
+                {position === "left" ? runningDot("#ffffff") : null}
                 <Pressable
                   onPress={() => {
                     if (props.onRestoreMinimized) props.onRestoreMinimized(win.appId);
@@ -683,34 +888,49 @@ export function Dock(props: DockProps): React.ReactElement {
                   ) : null}
                 </Pressable>
                 {/* The window exists, so the running dot shows —
-                    same spacer as the app tiles, keeping the row
+                    same spacer as the app tiles, keeping the slots
                     aligned. */}
-                <View
-                  style={{
-                    width: DOCK_DOT,
-                    height: DOCK_DOT,
-                    marginTop: DOCK_DOT_GAP,
-                    borderRadius: DOCK_DOT / 2,
-                    backgroundColor: "#ffffff",
-                  }}
-                />
+                {position === "left" ? null : runningDot("#ffffff")}
               </View>
             );
           })}
         </BlurView>
         {/* No top highlight strip — it read as a bright line along
             the pill's top edge on the GF65 (removed 2026-12-18). */}
-        {/* Bottom shade, same shape, for depth. */}
+        {/* Edge shade, same shape, for depth: along the bottom
+            at the bottom, along the anchored edge on a side. */}
         <View
-          style={{
-            position: "absolute",
-            left: 1,
-            right: 1,
-            bottom: 1,
-            height: 1,
-            backgroundColor: glass.shade,
-            borderRadius: DOCK_RADIUS,
-          }}
+          style={
+            position === "left"
+              ? {
+                  position: "absolute",
+                  left: 1,
+                  top: 1,
+                  bottom: 1,
+                  width: 1,
+                  backgroundColor: glass.shade,
+                  borderRadius: DOCK_RADIUS,
+                }
+              : position === "right"
+                ? {
+                    position: "absolute",
+                    right: 1,
+                    top: 1,
+                    bottom: 1,
+                    width: 1,
+                    backgroundColor: glass.shade,
+                    borderRadius: DOCK_RADIUS,
+                  }
+                : {
+                    position: "absolute",
+                    left: 1,
+                    right: 1,
+                    bottom: 1,
+                    height: 1,
+                    backgroundColor: glass.shade,
+                    borderRadius: DOCK_RADIUS,
+                  }
+          }
         />
       </View>
       {/* The dragged tile, floating at the pointer mid-drag: a plain
@@ -725,11 +945,8 @@ export function Dock(props: DockProps): React.ReactElement {
               <View
                 style={{
                   position: "absolute",
-                  left: reorder.dragPoint.x - tile / 2,
-                  top:
-                    reorder.dragPoint.y -
-                    (size.height - DOCK_BOTTOM_MARGIN - pillHeight) -
-                    tile / 2,
+                  left: reorder.dragPoint.x - rootLeft - tile / 2,
+                  top: reorder.dragPoint.y - rootTop - tile / 2,
                   width: tile,
                   height: tile,
                 }}

@@ -20,7 +20,7 @@
 
 import * as React from "react";
 import { View, Text, Pressable, BlurView } from "./host";
-import { Dock } from "./Dock";
+import { Dock, type DockPosition } from "./Dock";
 import { applyMinimizedChanged, type MinimizedWindow } from "./minimized";
 import { Onboarding } from "./Onboarding";
 import { AiButton } from "./AiButton";
@@ -147,6 +147,71 @@ function readInstallIntent(): boolean {
   return /(^|\n)install=1(\n|$)/.test(raw.slice(nl + 1));
 }
 
+// Dock position (dock fix slice C): `sevyn shell dock-position`
+// prints `dockPosition=bottom|left|right` (the same key=value
+// shape as settings get, "<rc>\n" leading line included).
+// Anything else — a non-zero exit, a missing field, an unknown
+// value (an old CLI without the verb) — parses to null, and the
+// caller falls back to the `dockPosition` setting, then bottom.
+export function parseDockPosition(raw: string): DockPosition | null {
+  if (typeof raw !== "string" || !raw.startsWith("0\n")) return null;
+  const m = raw.slice(2).match(/(^|\n)dockPosition=(bottom|left|right)(\n|$)/);
+  return m ? (m[2] as DockPosition) : null;
+}
+
+// Null = unknown (verb and setting both unreadable): the sync
+// keeps the position it already has rather than flipping the
+// dock to the bottom on a transient exec failure.
+function readDockPosition(): DockPosition | null {
+  try {
+    const fromVerb = parseDockPosition(Sevyn.exec("sevyn shell dock-position"));
+    if (fromVerb) return fromVerb;
+  } catch (e) {
+    // Old CLI / exec refused: the setting below still applies.
+  }
+  try {
+    const setting = readSetting("dockPosition");
+    if (setting === "left" || setting === "right" || setting === "bottom") {
+      return setting;
+    }
+  } catch (e) {
+    // Stock shell: an unreadable setting changes nothing.
+  }
+  return null;
+}
+
+// One slot's liveness from `sevyn shell component status <slot>`:
+// slot=/id=/enabled=/alive=/ready=/position= lines after the
+// "<rc>\n" leading line. ready=1 means the host presented its
+// first frame on the anchored layer surface — the only proof the
+// component is actually on screen. Null = unknown: a non-zero
+// exit (an old CLI without the verb), a thrown exec, or output
+// missing either field. Unknown never kills a live component and
+// never hides stock on its own; the watchdog keeps the previous
+// state (see the registry sync in Shell).
+export function parseComponentStatus(
+  raw: string,
+): { alive: boolean; ready: boolean } | null {
+  if (typeof raw !== "string" || !raw.startsWith("0\n")) return null;
+  const out = raw.slice(2);
+  const alive = out.match(/(^|\n)alive=([01])(\n|$)/);
+  const ready = out.match(/(^|\n)ready=([01])(\n|$)/);
+  if (!alive || !ready) return null;
+  return { alive: alive[2] === "1", ready: ready[2] === "1" };
+}
+
+function readComponentStatus(
+  slot: string,
+): { alive: boolean; ready: boolean } | null {
+  try {
+    return parseComponentStatus(
+      Sevyn.exec("sevyn shell component status " + slot),
+    );
+  } catch (e) {
+    return null;
+  }
+}
+
 export function Shell(): React.ReactElement {
   const [launching, setLaunching] = React.useState<string | null>(null);
   // Menu bar + system menu (M5): the focused window, from the
@@ -195,24 +260,66 @@ export function Shell(): React.ReactElement {
   // the dock menu (and vice versa) — only one top panel is open
   // at a time.
   const [controlCenter, setControlCenter] = React.useState(false);
-  // Custom shell components: enabled slot -> component id. Stock
-  // dock/top-bar hide only after the component launches in its own
-  // sandboxed host process; launch failure keeps stock (fallback).
-  // The registry is POLLED, not read once at mount: enabling a
-  // component (`sevyn shell component apply`, Settings picker) or
-  // reverting (`sevyn shell reset`) applies live, with no shell
-  // restart or reboot. A slot whose id disappears closes the old
-  // component and stock returns; a changed id launches the new
-  // component. A failed launch retries at most every ~30 s so a
-  // broken component cannot spam execs or logs.
+  // Custom shell components: enabled slot -> component id, LIVE
+  // only. Stock dock/top-bar hide only once the component is
+  // proven on screen — `sevyn shell component status <slot>`
+  // reporting alive=1 AND ready=1 (first frame presented on the
+  // anchored layer surface). A launch exit-0 alone proves
+  // nothing: the host can die before its first frame, and hiding
+  // stock on the launch ack is how a dead custom dock left the
+  // desktop with no dock at all. The registry is POLLED, not read
+  // once at mount: enabling a component (`sevyn shell component
+  // apply`, Settings picker) or reverting (`sevyn shell reset`)
+  // applies live, with no shell restart or reboot.
+  //
+  // Watchdog (dock fix slice C), all inside the 2 s sync:
+  //   - live slot: status re-verified every tick. Dead or
+  //     not-ready drops it from customSlots at once (stock
+  //     returns immediately), logs the fallback, and relaunches
+  //     after a 30 s backoff. Unknown status (exec failed, old
+  //     CLI without the verb, unparseable output) keeps the
+  //     previous state — a broken status read must never take
+  //     the stock shell down with it.
+  //   - new/changed id: launched into a PENDING state; stock
+  //     stays visible until a tick sees alive+ready, which
+  //     promotes it to live. Pending gets ~15 s of grace; past
+  //     that it counts as a failed attempt (closed, 30 s backoff,
+  //     stock throughout). If status NEVER parsed during the
+  //     grace (old CLI), the launch ack is all there is, so the
+  //     component promotes on it — the pre-watchdog behaviour,
+  //     acceptable because the status verb ships in the same
+  //     nightly as this shell.
+  //   - dock position: read every tick; a change re-renders the
+  //     stock dock at the new edge and close+relaunches a live
+  //     (or pending) custom dock through the pending flow, so
+  //     the stock dock at the new position covers the gap.
   const [customSlots, setCustomSlots] = React.useState<
     Record<string, string>
   >({});
   const customSlotsRef = React.useRef<Record<string, string>>({});
+  // Last FAILED attempt per slot (launch refused, pending grace
+  // expired, live component died): no relaunch for 30 s after it,
+  // so a broken component cannot spam execs or logs.
   const componentLaunchRef = React.useRef<
     Record<string, { id: string; at: number }>
   >({});
+  // Launched but not yet proven ready: slot -> id + launch time +
+  // whether any status read parsed during the grace.
+  const componentPendingRef = React.useRef<
+    Record<string, { id: string; since: number; sawStatus: boolean }>
+  >({});
+  const [dockPosition, setDockPosition] = React.useState<DockPosition>(
+    () => readDockPosition() ?? "bottom",
+  );
+  const dockPositionRef = React.useRef<DockPosition>(dockPosition);
   React.useEffect(() => {
+    const closeComponent = (id: string): void => {
+      try {
+        Sevyn.exec("sevyn app close " + id);
+      } catch (e) {
+        // Already gone; stock is back either way.
+      }
+    };
     const sync = () => {
       try {
         const raw = Sevyn.exec("sevyn shell component list");
@@ -227,25 +334,102 @@ export function Shell(): React.ReactElement {
           if (!id || id === "stock") continue;
           wanted[slot] = id;
         }
+        const now = Date.now();
         const prev = customSlotsRef.current;
+        // Working copy of the live set: the position switch and
+        // the watchdog drop slots from it as they close them, so
+        // the cleanup pass below only closes what is still live
+        // but no longer wanted.
+        const live: Record<string, string> = { ...prev };
+        const pending = componentPendingRef.current;
+        const attempts = componentLaunchRef.current;
+        // Dock position first: on a change the stock dock moves
+        // at once, and a custom dock relaunches at the new edge
+        // through the pending flow (stock covers the gap). The
+        // backoff clears — a position switch is not a failure.
+        const position = readDockPosition();
+        if (position !== null && position !== dockPositionRef.current) {
+          dockPositionRef.current = position;
+          setDockPosition(position);
+          const liveDock = live.dock;
+          const pendingDock = pending.dock;
+          if (liveDock || pendingDock) {
+            closeComponent(liveDock ?? (pendingDock as { id: string }).id);
+            delete live.dock;
+            delete pending.dock;
+            delete attempts.dock;
+            Sevyn.log(
+              "SHELL dock position=" + position + ", relaunching component",
+            );
+          }
+        }
         const next: Record<string, string> = {};
         for (const slot of Object.keys(wanted)) {
           const id = wanted[slot];
-          if (prev[slot] === id) {
-            next[slot] = id;
+          if (live[slot] === id) {
+            // Watchdog: a live component must keep proving it.
+            const status = readComponentStatus(slot);
+            if (status === null || (status.alive && status.ready)) {
+              next[slot] = id;
+              if (status !== null) delete attempts[slot];
+            } else {
+              delete live[slot];
+              delete pending[slot];
+              attempts[slot] = { id, at: now };
+              closeComponent(id);
+              Sevyn.log(
+                "SHELL component " + slot + "=" + id + " dead, stock fallback",
+              );
+            }
             continue;
           }
-          const attempt = componentLaunchRef.current[slot];
-          const now = Date.now();
+          const pend = pending[slot];
+          if (pend && pend.id === id) {
+            const status = readComponentStatus(slot);
+            if (status !== null) pend.sawStatus = true;
+            if (status !== null && status.alive && status.ready) {
+              delete pending[slot];
+              delete attempts[slot];
+              next[slot] = id;
+              Sevyn.log("SHELL component " + slot + "=" + id + " live");
+            } else if (now - pend.since >= 15000) {
+              delete pending[slot];
+              if (!pend.sawStatus) {
+                // Status never parsed (old CLI): promote on the
+                // launch ack, the pre-watchdog behaviour.
+                next[slot] = id;
+                Sevyn.log("SHELL component " + slot + "=" + id + " live");
+              } else {
+                attempts[slot] = { id, at: now };
+                closeComponent(id);
+                Sevyn.log(
+                  "SHELL component " +
+                    slot +
+                    "=" +
+                    id +
+                    " not ready, stock fallback",
+                );
+              }
+            }
+            // Still inside the grace: stock stays visible.
+            continue;
+          }
+          if (pend) {
+            // The wanted id changed under a pending launch.
+            closeComponent(pend.id);
+            delete pending[slot];
+          }
+          const attempt = attempts[slot];
           if (attempt && attempt.id === id && now - attempt.at < 30000) {
             continue;
           }
-          componentLaunchRef.current[slot] = { id, at: now };
           const launch = Sevyn.exec("sevyn app launch " + id);
           if (launch.startsWith("0\n")) {
-            next[slot] = id;
-            Sevyn.log("SHELL component " + slot + "=" + id + " live");
+            // Pending, NOT live: stock hides only once a later
+            // tick sees alive+ready.
+            pending[slot] = { id, since: now, sawStatus: false };
           } else {
+            attempts[slot] = { id, at: now };
             Sevyn.log(
               "SHELL component " +
                 slot +
@@ -255,14 +439,21 @@ export function Shell(): React.ReactElement {
             );
           }
         }
-        for (const slot of Object.keys(prev)) {
-          if (next[slot] !== prev[slot]) {
-            try {
-              Sevyn.exec("sevyn app close " + prev[slot]);
-            } catch (e) {
-              // Already gone; stock is back either way.
-            }
-            delete componentLaunchRef.current[slot];
+        // Cleanup: live or pending components the registry no
+        // longer wants (reverted, disabled, id changed) close,
+        // and their backoff/pending state clears with them.
+        for (const slot of Object.keys(live)) {
+          if (wanted[slot] !== live[slot]) {
+            closeComponent(live[slot]);
+            delete attempts[slot];
+            delete pending[slot];
+          }
+        }
+        for (const slot of Object.keys(pending)) {
+          if (wanted[slot] !== pending[slot].id) {
+            closeComponent(pending[slot].id);
+            delete pending[slot];
+            if (!wanted[slot]) delete attempts[slot];
           }
         }
         const changed =
@@ -1783,6 +1974,7 @@ export function Shell(): React.ReactElement {
             </Text>
           </View>
           {customSlots.dock ? null : (<Dock
+            position={dockPosition}
             apps={apps}
             running={running}
             mode={mode}

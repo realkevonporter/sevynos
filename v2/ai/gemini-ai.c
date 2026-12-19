@@ -3154,8 +3154,16 @@ int main(void)
                   "and apply the existing component, or pick a "
                   "new id. The dock is replaced only when the "
                   "apply RESULT is OK and contains installed=1 "
-                  "enabled=1; then tell the user it is live and "
-                  "that 'sevyn shell reset' reverts to stock. ");
+                  "enabled=1 frame=1 (frame=1 means it actually " 
+                  "painted on screen; without it the dock is NOT " 
+                  "live and stock was restored — quote the real " 
+                  "error); then tell the user it is live and "
+                  "that 'sevyn shell reset' reverts to stock. " 
+                  "Dock position: if the user asks to move the " 
+                  "dock to the left, right, or bottom, run exec " 
+                  "\\\"shell dock-position left\\\" (or right / " 
+                  "bottom) — it moves the stock and custom dock " 
+                  "live; no rebuild needed. ");
     }
     sb_append(&sys, "\"}");
     if (msg_push(&msgs, sys.data) != 0) {

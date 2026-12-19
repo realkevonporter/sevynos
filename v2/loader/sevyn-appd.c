@@ -29,6 +29,21 @@
  *     launch time, appd falls back to the RN host with the bundle's
  *     app.hbc, so an image without the binary still launches the
  *     app the old way.
+ *   - shell components (manifest kind=shell-component + a valid
+ *     slot): the host argv gains --slot <slot> --dock-position
+ *     <pos>, so the bundle renders on the slot's layer-shell TOP
+ *     surface instead of a window. pos is settings dockPosition
+ *     (SEVYN_SETTINGS_PATH, default /data/settings.json) when
+ *     valid, else the manifest dockPosition when valid, else
+ *     bottom. The child's SEVYN_SLOT_READY_FILE points at
+ *     /run/sevyn-shell/<slot>.ready (SEVYN_SHELL_RUN_DIR overrides
+ *     the directory for tests); appd creates the directory and
+ *     unlinks any stale ready file before launch, and unlinks it
+ *     again when that component is reaped or appd stops, so the
+ *     file's presence always means "this slot component has
+ *     painted its first frame and is still the live one".
+ *     Native apps never take the slot path (the loader refuses a
+ *     native shell component at install).
  *
  * Single-instance is a per-app property (manifest/registry
  * singleInstance, default true): a single-instance app refuses a
@@ -101,7 +116,9 @@
  *   SEVYN_APPS_SOCK (default /run/sevyn-apps.sock),
  *   SEVYN_APP_CTL (default /dev/ttyS2),
  *   SEVYN_SESSION_PATH (default /data/session.json),
- *   SEVYN_SETTINGS_PATH (default /data/settings.json).
+ *   SEVYN_SETTINGS_PATH (default /data/settings.json),
+ *   SEVYN_SHELL_RUN_DIR (default /run/sevyn-shell; slot ready
+ *   files live there).
  *
  * Session restore (gap unit 35): the open-app list (id + launch
  * window size, one entry per instance) is persisted atomically to
@@ -147,6 +164,7 @@
 #define APP_LOG_ROTATE_BYTES (4 * 1024 * 1024)
 #define DEFAULT_SESSION "/data/session.json"
 #define DEFAULT_SETTINGS "/data/settings.json"
+#define DEFAULT_SHELL_RUN_DIR "/run/sevyn-shell"
 #define MAX_APPS 32
 #define MAX_CLIENTS 16
 #define LINE_CAP 2048
@@ -292,6 +310,10 @@ struct app_proc {
      * Reap unlinks exactly this path. */
     char pidfile[PATH_MAX];
     int winw, winh; /* launch window size (session restore) */
+    /* Shell-component slot this instance owns ("" for a normal
+     * app): reap/stop unlinks <shell-run-dir>/<slot>.ready, but
+     * only while no other live instance owns the same slot. */
+    char slot[24];
     int log_pipe;   /* read end of the child's stdout/stderr tee,
                        -1 when the child closed its output */
     int log_fd;     /* /data/logs/<id>.log append fd, -1 on failure */
@@ -801,6 +823,148 @@ static void list_line_native(const char *line, char *out, size_t outcap)
 
 /* --- app lifecycle --- */
 
+/* Read + parse an installed app's manifest.json. NULL on any
+ * failure (missing file, bad JSON); the caller json_free()s.
+ * Manifests are a few KB; cap the read so a bloated file cannot
+ * grow the daemon's heap. A truncated read fails the parse and
+ * the caller falls back to its default. */
+static jval_t *read_manifest(const char *id)
+{
+    char *dir = path_join(g_apps_dir, id);
+    if (!dir)
+        return NULL;
+    size_t n = strlen(dir) + 16;
+    char *path = (char *)malloc(n + 1);
+    if (!path) {
+        free(dir);
+        return NULL;
+    }
+    snprintf(path, n + 1, "%s/manifest.json", dir);
+    free(dir);
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f)
+        return NULL;
+    char text[65536];
+    size_t len = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[len] = '\0';
+    char err[128];
+    return json_parse(text, err, sizeof(err));
+}
+
+/* Shell-component slots + dock positions (the loader's manifest
+ * validation carries the same slot list; the lock slot is never
+ * replaceable and so never appears here). appd re-validates on
+ * its own: the manifest on disk was validated at install, but a
+ * hand-edited one must never launch a bogus surface. */
+static int valid_slot(const char *slot)
+{
+    static const char *slots[] = {
+        "dock", "top-bar", "launcher", "control-center",
+        "notification-center", "desktop-widget", NULL
+    };
+    if (!slot)
+        return 0;
+    for (int i = 0; slots[i]; i++)
+        if (strcmp(slot, slots[i]) == 0)
+            return 1;
+    return 0;
+}
+
+static int valid_dock_position(const char *pos)
+{
+    return pos && (strcmp(pos, "bottom") == 0 ||
+                   strcmp(pos, "left") == 0 ||
+                   strcmp(pos, "right") == 0);
+}
+
+static const char *shell_run_dir(void)
+{
+    const char *p = getenv("SEVYN_SHELL_RUN_DIR");
+    return (p && *p) ? p : DEFAULT_SHELL_RUN_DIR;
+}
+
+/* <shell-run-dir>/<slot>.ready into buf; 0 on overflow. */
+static int slot_ready_path(const char *slot, char *buf, size_t cap)
+{
+    int n = snprintf(buf, cap, "%s/%s.ready", shell_run_dir(), slot);
+    return n >= 0 && (size_t)n < cap;
+}
+
+/* Another live instance already owns this slot (a duplicate
+ * slot launch: the ready file belongs to the live owner, so a
+ * launch/reap of the other instance must not unlink it). */
+static int slot_has_live_owner(const char *slot,
+                               const struct app_proc *except)
+{
+    for (size_t i = 0; i < g_napps; i++) {
+        if (&g_apps[i] == except)
+            continue;
+        if (strcmp(g_apps[i].slot, slot) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Unlink a slot's ready file when its owner goes away (reap /
+ * appd stop): the file must never outlive the component that
+ * painted, or the shell would trust a dead dock's proof. */
+static void unlink_slot_ready(const char *slot)
+{
+    char path[PATH_MAX];
+    if (slot[0] && slot_ready_path(slot, path, sizeof(path)))
+        unlink(path);
+}
+
+/* Shell-component launch facts from the manifest: kind + slot +
+ * dock position. Returns 1 (filling slot_out/pos_out) only for
+ * kind=shell-component with a valid slot; anything else is a
+ * normal app launch. The position resolves settings-first:
+ * settings dockPosition (the user's live choice) when valid,
+ * else the manifest dockPosition when valid, else bottom. */
+static int manifest_slot(const char *id, char *slot_out,
+                         size_t slot_cap, char *pos_out,
+                         size_t pos_cap)
+{
+    jval_t *root = read_manifest(id);
+    if (!root)
+        return 0;
+    const char *kind = json_str(json_obj_get(root, "kind"));
+    const char *slot = json_str(json_obj_get(root, "slot"));
+    if (!kind || strcmp(kind, "shell-component") != 0 ||
+        !valid_slot(slot)) {
+        json_free(root);
+        return 0;
+    }
+    snprintf(slot_out, slot_cap, "%s", slot);
+    const char *manifest_pos =
+        json_str(json_obj_get(root, "dockPosition"));
+    snprintf(pos_out, pos_cap, "%s",
+             valid_dock_position(manifest_pos) ? manifest_pos
+                                               : "bottom");
+    json_free(root);
+    /* Settings override: the user's dockPosition choice wins
+     * over the component's declared default. */
+    FILE *f = fopen(settings_path(), "r");
+    if (f) {
+        char text[65536];
+        size_t len = fread(text, 1, sizeof(text) - 1, f);
+        fclose(f);
+        text[len] = '\0';
+        char err[128];
+        jval_t *settings = json_parse(text, err, sizeof(err));
+        if (settings) {
+            const char *settings_pos =
+                json_str(json_obj_get(settings, "dockPosition"));
+            if (valid_dock_position(settings_pos))
+                snprintf(pos_out, pos_cap, "%s", settings_pos);
+            json_free(settings);
+        }
+    }
+    return 1;
+}
+
 /* Optional per-app launch window from the bundle manifest ("window":
  * {"width": <n>, "height": <n>}). Returns 1 and fills *w and *h when the
  * manifest carries a usable window; 0 otherwise, leaving the 800x500
@@ -811,30 +975,7 @@ static void list_line_native(const char *line, char *out, size_t outcap)
  * out-of-range dimension all fall back silently to the default. */
 static int manifest_window(const char *id, int *w, int *h)
 {
-    char *dir = path_join(g_apps_dir, id);
-    if (!dir)
-        return 0;
-    size_t n = strlen(dir) + 16;
-    char *path = (char *)malloc(n + 1);
-    if (!path) {
-        free(dir);
-        return 0;
-    }
-    snprintf(path, n + 1, "%s/manifest.json", dir);
-    free(dir);
-    FILE *f = fopen(path, "r");
-    free(path);
-    if (!f)
-        return 0;
-    /* Manifests are a few KB; cap the read so a bloated file cannot
-     * grow the daemon's heap. A truncated read fails the parse below
-     * and falls back to the default. */
-    char text[65536];
-    size_t len = fread(text, 1, sizeof(text) - 1, f);
-    fclose(f);
-    text[len] = '\0';
-    char err[128];
-    jval_t *root = json_parse(text, err, sizeof(err));
+    jval_t *root = read_manifest(id);
     if (!root)
         return 0;
     int ok = 0;
@@ -940,6 +1081,36 @@ static int launch_app(const char *id, const char *path, int *opened,
         manifest_window(id, &winw, &winh);
     snprintf(winw_buf, sizeof(winw_buf), "%d", winw);
     snprintf(winh_buf, sizeof(winh_buf), "%d", winh);
+    /* Shell component (kind=shell-component + valid slot): the
+     * host renders on the slot's layer surface instead of a
+     * window. Read before fork, like the window size. Native
+     * apps never take this path (the loader refuses a native
+     * shell component); a native binary missing at launch falls
+     * back to the RN host above and DOES take it, so the
+     * component still gets its slot surface. The ready file is
+     * prepared here too: directory created, stale proof from a
+     * previous instance unlinked (unless another live instance
+     * owns the slot — then the file is that owner's live proof,
+     * and the duplicate launch is logged for the shell to
+     * resolve). */
+    char slot[24] = "";
+    char dock_pos[16] = "bottom";
+    char ready_path[PATH_MAX] = "";
+    int is_slot = 0;
+    if (!use_native &&
+        manifest_slot(id, slot, sizeof(slot), dock_pos,
+                      sizeof(dock_pos))) {
+        is_slot = 1;
+        if (!slot_ready_path(slot, ready_path, sizeof(ready_path)))
+            ready_path[0] = '\0';
+        mkdir_p(shell_run_dir());
+        if (slot_has_live_owner(slot, NULL))
+            log_line("APPD slot %s already owned by a live instance "
+                     "(launching %s anyway)",
+                     slot, id);
+        else if (ready_path[0])
+            unlink(ready_path);
+    }
     /* Per-app log tee: pipe the child's stdout/stderr through
      * appd to /data/logs/<id>.log + console (drain_app_log).
      * Best-effort: if the log dir/file or pipe cannot be created
@@ -1050,6 +1221,7 @@ static int launch_app(const char *id, const char *path, int *opened,
             if (path && path[0])
                 argv[ai++] = path;
             argv[ai] = NULL;
+            unsetenv("SEVYN_SLOT_READY_FILE");
             execv(native_bin, (char *const *)argv);
         } else {
             argv[ai++] = g_host;
@@ -1070,6 +1242,23 @@ static int launch_app(const char *id, const char *path, int *opened,
             if (perms[0]) {
                 argv[ai++] = "--permissions";
                 argv[ai++] = perms;
+            }
+            if (is_slot) {
+                argv[ai++] = "--slot";
+                argv[ai++] = slot;
+                argv[ai++] = "--dock-position";
+                argv[ai++] = dock_pos;
+                /* First-frame proof target (the host writes it
+                 * after its first commit). Set only for the slot
+                 * child; cleared below for every other launch so
+                 * a stale inherited value can never leak into a
+                 * normal app. */
+                if (ready_path[0])
+                    setenv("SEVYN_SLOT_READY_FILE", ready_path, 1);
+                else
+                    unsetenv("SEVYN_SLOT_READY_FILE");
+            } else {
+                unsetenv("SEVYN_SLOT_READY_FILE");
             }
             if (path && path[0]) {
                 argv[ai++] = "--open";
@@ -1092,6 +1281,7 @@ static int launch_app(const char *id, const char *path, int *opened,
     a->closing = 0;
     a->winw = winw;
     a->winh = winh;
+    snprintf(a->slot, sizeof(a->slot), "%s", is_slot ? slot : "");
     a->log_pipe = log_pipe[0];
     a->log_fd = log_fd;
     if (log_fd >= 0) {
@@ -1115,6 +1305,9 @@ static int launch_app(const char *id, const char *path, int *opened,
     if (use_native)
         log_line("APPD launched %s (native %s, pid %ld)", id, native_bin,
                  (long)pid);
+    else if (is_slot)
+        log_line("APPD launched %s slot=%s position=%s (pid %ld)", id,
+                 slot, dock_pos, (long)pid);
     else
         log_line("APPD launched %s (pid %ld)", id, (long)pid);
     broadcast_event("EVENT LAUNCHED %s\n", id);
@@ -1207,6 +1400,8 @@ static void reap_children(void)
         int was_closing = a->closing;
         char pidfile[PATH_MAX];
         snprintf(pidfile, sizeof(pidfile), "%s", a->pidfile);
+        char slot[24];
+        snprintf(slot, sizeof(slot), "%s", a->slot);
         /* Final drain: the child's last output (crash reason,
          * goodbye line) must land in the log before we close it. */
         drain_app_log(a);
@@ -1217,6 +1412,10 @@ static void reap_children(void)
         remove_app(a);
         if (pidfile[0])
             unlink(pidfile);
+        /* The slot's first-frame proof dies with its owner
+         * (unless a duplicate instance still owns the slot). */
+        if (slot[0] && !slot_has_live_owner(slot, NULL))
+            unlink_slot_ready(slot);
         /* Remaining instances of this id after this one exited. */
         size_t remaining = count_app(id);
         session_persist();
@@ -1868,8 +2067,12 @@ int main(int argc, char **argv)
     }
 
     log_line("APPD stopping");
-    for (size_t i = 0; i < g_napps; i++)
+    for (size_t i = 0; i < g_napps; i++) {
         kill(g_apps[i].pid, SIGTERM);
+        /* No reap follows a stop: drop each slot's ready proof
+         * here so it cannot outlive the component. */
+        unlink_slot_ready(g_apps[i].slot);
+    }
     close(listen_fd);
     unlink(g_sock_path);
     if (ctl_fd >= 0)

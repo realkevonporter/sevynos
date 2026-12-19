@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <poll.h>
 #include <sys/mman.h>
@@ -34,16 +35,77 @@ namespace sevyn {
 // reference the private static callbacks, so namespace scope cannot
 // name them.
 
+namespace {
+
+// Shell-component slots (the loader's manifest validation carries
+// the same list; the lock slot is never replaceable and so never
+// appears here).
+bool validSlot(const std::string& slot) {
+  return slot == "dock" || slot == "top-bar" || slot == "launcher" ||
+         slot == "control-center" || slot == "notification-center" ||
+         slot == "desktop-widget";
+}
+
+bool validDockPosition(const std::string& position) {
+  return position == "bottom" || position == "left" ||
+         position == "right";
+}
+
+// The slot surface's initial painter size from the output size:
+// dock bottom W x 96, dock left/right 96 x H, top-bar W x 32,
+// the full-output panels W x H. JS lays out at this size from
+// the first frame; the layer configure confirms or corrects it.
+void slotInitialSize(const std::string& slot,
+                     const std::string& dockPosition, int outputWidth,
+                     int outputHeight, int dockStrip, int topBarStrip,
+                     int& width, int& height) {
+  if (slot == "dock" && dockPosition != "bottom") {
+    width = dockStrip;
+    height = outputHeight;
+  } else if (slot == "dock") {
+    width = outputWidth;
+    height = dockStrip;
+  } else if (slot == "top-bar") {
+    width = outputWidth;
+    height = topBarStrip;
+  } else {
+    width = outputWidth;
+    height = outputHeight;
+  }
+  width = std::max(1, width);
+  height = std::max(1, height);
+}
+
+} // namespace
+
 Wayland::Wayland(int width, int height, bool fullscreen,
                  const std::string& title, const std::string& appId,
-                 bool lockMode, bool overlayMode)
+                 bool lockMode, bool overlayMode,
+                 const std::string& slot,
+                 const std::string& dockPosition)
     : width_(width),
       height_(height),
       fullscreen_(fullscreen),
       title_(title),
       appId_(appId),
       lockMode_(lockMode),
-      overlayMode_(overlayMode) {
+      overlayMode_(overlayMode),
+      slot_(slot),
+      dockPosition_(dockPosition) {
+  // Slot mode is all-or-nothing: an unknown slot/position (or a
+  // slot combined with lock/overlay, which own their own
+  // surfaces) fails setup rather than guessing a surface. The
+  // host CLI validates the same way before constructing; this
+  // stands on its own so no caller can launch a wrong surface.
+  if (!slot_.empty() &&
+      (!validSlot(slot_) || !validDockPosition(dockPosition_) ||
+       lockMode_ || overlayMode_)) {
+    logLine("WAYLAND slot mode setup failed (slot=%s position=%s "
+            "lock=%d overlay=%d)",
+            slot_.c_str(), dockPosition_.c_str(), lockMode_ ? 1 : 0,
+            overlayMode_ ? 1 : 0);
+    return;
+  }
   static const wl_registry_listener kRegistryListener = {
       &Wayland::onRegistryGlobal, &Wayland::onRegistryGlobalRemove};
   display_ = wl_display_connect(nullptr);
@@ -74,9 +136,12 @@ Wayland::Wayland(int width, int height, bool fullscreen,
   // the layer path never touches it. App windows always need xdg.
   // The lock client needs the session-lock manager instead of either:
   // it never touches xdg or layer-shell (its surface is a lock
-  // surface, not a toplevel or a layer surface).
+  // surface, not a toplevel or a layer surface). A slot component
+  // needs layer-shell, with no toplevel fallback (like the
+  // overlay): xdg alone cannot make its surface.
   const bool haveSurfaceGlobal =
       lockMode_ ? (lockManager_ != nullptr)
+      : isSlotMode() ? (layerShell_ != nullptr)
                 : (xdgWmBase_ != nullptr ||
                    (fullscreen_ && layerShell_));
   if (!compositor_ || !shm_ || !haveSurfaceGlobal) {
@@ -110,6 +175,21 @@ Wayland::Wayland(int width, int height, bool fullscreen,
     width_ = kOverlayWidth;
     height_ = std::max(1, overlayFullHeight_ - kOverlayTopMargin);
   }
+  // Slot component: the initial size is the slot's strip of the
+  // PRIMARY output (the requested size stands in when no output
+  // mode arrived — appd passes the manifest window, so a
+  // modeless compositor still gets a sane strip). The layer
+  // configure that follows confirms/corrects it through the
+  // resize path, exactly as for the shell and overlay.
+  if (isSlotMode()) {
+    const int outW = outputWidth_ > 0 ? outputWidth_ : width_;
+    const int outH = outputHeight_ > 0 ? outputHeight_ : height_;
+    slotInitialSize(slot_, dockPosition_, outW, outH, kDockStrip,
+                    kTopBarStrip, width_, height_);
+    logLine("WAYLAND slot %s position=%s initial %dx%d (output %dx%d)",
+            slot_.c_str(), dockPosition_.c_str(), width_, height_,
+            outW, outH);
+  }
   painters_[0] = std::make_unique<Painter>(width_, height_);
   painters_[1] = std::make_unique<Painter>(width_, height_);
   if (painters_[0]->shmFd() < 0 || painters_[1]->shmFd() < 0) {
@@ -123,6 +203,10 @@ Wayland::Wayland(int width, int height, bool fullscreen,
   }
   if (overlayMode_ && !layerMode_) {
     logLine("WAYLAND overlay mode setup failed (no overlay layer surface)");
+    return;
+  }
+  if (isSlotMode() && !layerMode_) {
+    logLine("WAYLAND slot mode setup failed (no slot layer surface)");
     return;
   }
   ok_ = true;
@@ -257,6 +341,47 @@ void Wayland::createSurface() {
         layerSurface_,
         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     logLine("WAYLAND overlay as layer-shell overlay (%dx%d)", width_,
+            height_);
+    wl_surface_commit(surface_);
+    // Collect the initial configure before the caller presents.
+    wl_display_roundtrip(display_);
+    // A recreated surface starts with the default (whole-surface)
+    // input region — restore the restricted one, if a present has
+    // already stored it (a no-op on first construction).
+    applyInputRegion(lastInputRects_);
+    return;
+  }
+  // Slot layer surface (shell component, `sevyn-rn-host --slot`
+  // only): a TOP layer surface (namespace "sevyn-slot-<slot>")
+  // above the app windows, anchored/sized per slot by
+  // applySlotGeometry. No toplevel fallback: a windowed dock
+  // would be the wrong surface entirely, so a missing layer-shell
+  // global fails setup (the constructor checks layerMode_)
+  // instead of running surfaceless or windowed. The output is
+  // the explicit primary (display-primary re-homes it, like the
+  // shell's Background surface below).
+  if (isSlotMode()) {
+    if (!layerShell_) {
+      logLine("WAYLAND slot %s without layer-shell global",
+              slot_.c_str());
+      return;
+    }
+    const std::string ns = "sevyn-slot-" + slot_;
+    layerSurface_ = zwlr_layer_shell_v1_get_layer_surface(
+        layerShell_, surface_, output_,
+        ZWLR_LAYER_SHELL_V1_LAYER_TOP, ns.c_str());
+    if (!layerSurface_) {
+      logLine("WAYLAND slot %s layer surface creation failed",
+              slot_.c_str());
+      return;
+    }
+    layerMode_ = true;
+    zwlr_layer_surface_v1_add_listener(layerSurface_,
+                                       &kLayerSurfaceListener, this);
+    applySlotGeometry();
+    logLine("WAYLAND slot surface %s position=%s namespace=%s "
+            "layer=top %dx%d",
+            slot_.c_str(), dockPosition_.c_str(), ns.c_str(), width_,
             height_);
     wl_surface_commit(surface_);
     // Collect the initial configure before the caller presents.
@@ -404,6 +529,131 @@ void Wayland::applyOverlayGeometry() {
   }
 }
 
+// Slot geometry (shell components): the contract table. A size
+// of 0 on an axis means "the compositor stretches it between
+// the anchors on that axis" (the layer-shell rule), so the dock
+// bottom is size(0,96) anchored BOTTOM|LEFT|RIGHT, and the
+// full-output panels size(0,0) anchored on all four edges. The
+// exclusive zone reserves the strip so maximized windows stop
+// short of the dock/top-bar; the panels float (0). Keyboard:
+// dock/top-bar ON_DEMAND (click-to-focus panels), the
+// launcher/control-center/notification-center panels EXCLUSIVE
+// (they take the keyboard while open), desktop-widget NONE
+// (never steals focus). ON_DEMAND is a layer-shell v4 enum
+// value; Genesis advertises v4, but a compositor bound below v4
+// would kill the client for the unknown value, so it gets
+// EXCLUSIVE with a log line instead.
+void Wayland::applySlotGeometry() {
+  if (!isSlotMode() || !layerSurface_)
+    return;
+  using Anchor = zwlr_layer_surface_v1_anchor;
+  const Anchor kTop = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+  const Anchor kBottom = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+  const Anchor kLeft = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+  const Anchor kRight = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+  uint32_t anchor = 0;
+  uint32_t sizeW = 0, sizeH = 0;
+  int32_t exclusive = 0;
+  zwlr_layer_surface_v1_keyboard_interactivity keyboard =
+      ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+  const char* keyboardName = "none";
+  if (slot_ == "dock") {
+    exclusive = kDockStrip;
+    keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+    keyboardName = "on-demand";
+    if (dockPosition_ == "left") {
+      anchor = kLeft | kTop | kBottom;
+      sizeW = kDockStrip;
+    } else if (dockPosition_ == "right") {
+      anchor = kRight | kTop | kBottom;
+      sizeW = kDockStrip;
+    } else {
+      anchor = kBottom | kLeft | kRight;
+      sizeH = kDockStrip;
+    }
+  } else if (slot_ == "top-bar") {
+    anchor = kTop | kLeft | kRight;
+    sizeH = kTopBarStrip;
+    exclusive = kTopBarStrip;
+    keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+    keyboardName = "on-demand";
+  } else {
+    // launcher / control-center / notification-center /
+    // desktop-widget: the whole output, floating.
+    anchor = kTop | kBottom | kLeft | kRight;
+    if (slot_ != "desktop-widget") {
+      keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+      keyboardName = "exclusive";
+    }
+  }
+  if (keyboard ==
+          ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND &&
+      wl_proxy_get_version(
+          reinterpret_cast<wl_proxy*>(layerShell_)) < 4) {
+    logLine("WAYLAND slot %s: layer-shell below v4, keyboard "
+            "on-demand unavailable, using exclusive",
+            slot_.c_str());
+    keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+    keyboardName = "exclusive";
+  }
+  zwlr_layer_surface_v1_set_size(layerSurface_, sizeW, sizeH);
+  zwlr_layer_surface_v1_set_anchor(layerSurface_, anchor);
+  zwlr_layer_surface_v1_set_exclusive_zone(layerSurface_, exclusive);
+  zwlr_layer_surface_v1_set_keyboard_interactivity(layerSurface_,
+                                                   keyboard);
+  logLine("WAYLAND slot surface geometry slot=%s position=%s "
+          "anchor=%u size=%ux%u exclusive=%d keyboard=%s",
+          slot_.c_str(), dockPosition_.c_str(), anchor, sizeW, sizeH,
+          exclusive, keyboardName);
+}
+
+// First-frame proof: see wayland.h. Called from doPresent after
+// a commit actually lands (GPU swap or SHM commit), never for a
+// deferred/skipped/hidden frame.
+void Wayland::writeSlotReadyFile() {
+  if (!isSlotMode() || slotReadyWritten_)
+    return;
+  const char* path = getenv("SEVYN_SLOT_READY_FILE");
+  if (!path || !*path) {
+    // Nothing to prove to: latch so presents stop checking.
+    slotReadyWritten_ = true;
+    return;
+  }
+  // Push the commit to the compositor before claiming the
+  // frame: the proof means the compositor has the frame, not
+  // just that this process queued it.
+  if (display_)
+    wl_display_flush(display_);
+  // Temp file + rename in the same directory: the shell/appd
+  // poll for the file, and must never read a half-written one.
+  const std::string tmp =
+      std::string(path) + ".tmp" + std::to_string(getpid());
+  FILE* f = fopen(tmp.c_str(), "w");
+  bool ok = f != nullptr;
+  if (ok) {
+    ok = fprintf(f, "slot=%s\nposition=%s\nwidth=%d\nheight=%d\n"
+                    "frame=1\n",
+                 slot_.c_str(), dockPosition_.c_str(), width_,
+                 height_) >= 0;
+    if (fclose(f) != 0)
+      ok = false;
+  }
+  if (ok && rename(tmp.c_str(), path) != 0)
+    ok = false;
+  if (!ok) {
+    unlink(tmp.c_str());
+    if (!slotReadyFailLogged_) {
+      slotReadyFailLogged_ = true;
+      logLine("WAYLAND slot %s ready file write failed (%s: %s)",
+              slot_.c_str(), path, strerror(errno));
+    }
+    return; // retried on the next present
+  }
+  slotReadyWritten_ = true;
+  logLine("WAYLAND slot %s ready file written %s (%dx%d)",
+          slot_.c_str(), path, width_, height_);
+}
+
 void Wayland::setOverlayFullscreen(bool fullscreen) {
   if (!overlayMode_ || !layerSurface_)
     return;
@@ -452,7 +702,14 @@ void Wayland::detachOverlay() {
 }
 
 void Wayland::remap() {
-  if (!surface_ || fullscreen_)
+  // Layer surfaces (shell, overlay, slot) stack by layer, never
+  // by map order — there is no covered-window raise to restore,
+  // and recreating one here would leak the live layer surface
+  // (this teardown only destroys the xdg objects). App windows
+  // only. (The shell/overlay already no-op via fullscreen_; a
+  // slot component carries an app id, so it needs its own guard
+  // against an EVENT FOCUS remap.)
+  if (!surface_ || fullscreen_ || layerMode_)
     return;
   logLine("WAYLAND remap (focus restore)");
   forceFullPresent_ = true;
@@ -914,11 +1171,16 @@ void Wayland::rehomeLayerSurface() {
   configured_ = false;
   // Size the recreated surface to the new primary (the
   // constructor's sizing, re-run): the shell fills the output;
-  // the overlay strip keeps its width under the new height.
+  // the overlay strip keeps its width under the new height; a
+  // slot component re-derives its strip from the new output.
   if (outputWidth_ > 0 && outputHeight_ > 0) {
     overlayFullWidth_ = outputWidth_;
     overlayFullHeight_ = outputHeight_;
-    if (fullscreen_) {
+    if (isSlotMode()) {
+      slotInitialSize(slot_, dockPosition_, outputWidth_,
+                      outputHeight_, kDockStrip, kTopBarStrip,
+                      width_, height_);
+    } else if (fullscreen_) {
       width_ = outputWidth_;
       height_ = outputHeight_;
     } else if (overlayMode_) {
@@ -2691,9 +2953,12 @@ void Wayland::doPresent() {
               damage::unionRect(bufferDamage_[i], dmg.rect);
       havePending_ = false;
       // A skipped present committed nothing, so there is no frame
-      // to request a callback for.
-      if (!skipped)
+      // to request a callback for — and it is not the slot's
+      // first frame either.
+      if (!skipped) {
         requestFrame();
+        writeSlotReadyFile();
+      }
       return;
     }
     logLine("GENESIS present failed; falling back to CPU painter");
@@ -2803,6 +3068,8 @@ void Wayland::doPresent() {
         damage::unionRect(bufferDamage_[1 - idx], dmg.rect);
   havePending_ = false;
   requestFrame();
+  // The commit above is a real first frame for a slot surface.
+  writeSlotReadyFile();
 }
 
 bool Wayland::ensureGenesis() {
