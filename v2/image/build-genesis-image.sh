@@ -1353,7 +1353,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # Helper proof: the libexec processes WebKit spawns per tab must
   # be staged AND executable, or the web process dies before its
   # first frame while webd itself looks healthy (the GF65 blank).
-  for _helper in WebKitWebProcess WebKitNetworkProcess; do
+  for _helper in WPEWebProcess WPENetworkProcess WPEGPUProcess; do
     [ -x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/$_helper" ] || { echo "error: WPE helper $_helper missing/not executable in stage" >&2; exit 1; }
   done
   for _bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd"; do
@@ -1363,7 +1363,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # helpers, bwrap, xdg-dbus-proxy and sevyn-webd must exist in the
   # stage, or the web process dies at startup on device
   # (copy-closure silently skips "not found" libs).
-  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WebKitWebProcess" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WebKitNetworkProcess" "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u); do
+  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEGPUProcess" "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u); do
     find "$STAGE/usr/lib" "$STAGE/lib" "$STAGE/usr/local/lib" "$STAGE/usr/share/sevyn/wpe/lib" -name "$_need" 2>/dev/null | grep -q . || { echo "error: WPE runtime dep $_need missing from stage (add its package to workflow apt lists)" >&2; exit 1; }
   done
   echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (closure proven, incl. libgiognutls TLS backend)"
