@@ -223,10 +223,10 @@ static void send_shm_frame(Json *msg, WPEBuffer *buffer,
 static const char *shm_format_for_pixel_format(WPEPixelFormat format)
 {
     switch (format) {
+    /* WPE 2.54 BufferSHM supports only ARGB8888 (real header has
+     * no other enumerators; the stub header invented them and the
+     * Public build caught it). Anything else drops honestly. */
     case WPE_PIXEL_FORMAT_ARGB8888: return "argb8888";
-    case WPE_PIXEL_FORMAT_XRGB8888: return "xrgb8888";
-    case WPE_PIXEL_FORMAT_ABGR8888: return "abgr8888";
-    case WPE_PIXEL_FORMAT_XBGR8888: return "xbgr8888";
     default: return NULL;
     }
 }
