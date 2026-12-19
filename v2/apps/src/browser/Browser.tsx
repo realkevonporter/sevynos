@@ -524,7 +524,7 @@ export function Browser(): React.ReactElement {
           }}
         />
       ) : null}
-      {active.error ? (
+      {active.crashed || active.error ? (
         <View
           style={{
             position: "absolute",
@@ -539,7 +539,7 @@ export function Browser(): React.ReactElement {
           }}
         >
           <Text style={{ fontSize: 22, fontWeight: "700", color: p.textPrimary }}>
-            This page couldn't load
+            {active.crashed ? "This page crashed" : "This page couldn't load"}
           </Text>
           <Text
             style={{
@@ -551,7 +551,7 @@ export function Browser(): React.ReactElement {
           >
             {active.url}
             {"\n"}
-            {active.error}
+            {active.crashed ?? active.error}
           </Text>
           <Pressable
             onPress={() => navAction("reload")}

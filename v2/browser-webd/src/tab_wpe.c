@@ -217,6 +217,20 @@ static void send_shm_frame(Json *msg, WPEBuffer *buffer,
 
 /* DRM fourcc -> host shm format name, or NULL if the host copy
  * path cannot name it (caller forwards the DMA-BUF as-is). */
+/* WPEPixelFormat -> host shm format name. Real SHM buffers must
+ * report their actual format: labelling an xrgb buffer argb8888
+ * makes the host honour a zero alpha byte and paint invisible. */
+static const char *shm_format_for_pixel_format(WPEPixelFormat format)
+{
+    switch (format) {
+    case WPE_PIXEL_FORMAT_ARGB8888: return "argb8888";
+    case WPE_PIXEL_FORMAT_XRGB8888: return "xrgb8888";
+    case WPE_PIXEL_FORMAT_ABGR8888: return "abgr8888";
+    case WPE_PIXEL_FORMAT_XBGR8888: return "xbgr8888";
+    default: return NULL;
+    }
+}
+
 static const char *shm_format_for_fourcc(guint32 fourcc)
 {
     switch (fourcc) {
@@ -345,11 +359,22 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
         /* Software rendering fallback: copy pixels into a memfd
          * the host can mmap. Slower than DMA-BUF, same shape. */
         WPEBufferSHM *shm = WPE_BUFFER_SHM(buffer);
+        const char *shm_format =
+            shm_format_for_pixel_format(wpe_buffer_shm_get_format(shm));
+        if (!shm_format) {
+            fprintf(stderr,
+                    "sevyn-webd tab %s frame %ld kind=shm unknown "
+                    "pixel format %d (dropped)\n",
+                    t->id, seq, (int)wpe_buffer_shm_get_format(shm));
+            json_free(msg);
+            wpe_view_buffer_released(t->wpe_view, buffer);
+            return;
+        }
         GBytes *bytes = wpe_buffer_shm_get_data(shm);
         gsize size = 0;
         const void *pixels = bytes ? g_bytes_get_data(bytes, &size) : NULL;
         send_shm_frame(msg, buffer, pixels, size,
-                       wpe_buffer_shm_get_stride(shm), "argb8888");
+                       wpe_buffer_shm_get_stride(shm), shm_format);
         return;
     } else {
         fprintf(stderr,

@@ -15,6 +15,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -97,6 +99,47 @@ static struct {
 
 static QueuedPacket g_queue[64];
 static int g_n_queue;
+
+
+/* Drop root to the dedicated browser user before owning any socket,
+ * state, tab, or WebKit helper process. WebKit's Bubblewrap sandbox
+ * is built for an unprivileged session user with a runtime dir and
+ * session bus; running webd as root made the web process abort
+ * before its first frame on the GF65 (both HTTP and HTTPS blank).
+ * The sandbox stays ON — this only gives it the environment it
+ * expects. Supplementary groups come from /etc/group (render/video
+ * for the DRM render node). */
+static int drop_to_user(const char *name)
+{
+    struct passwd *pw = getpwnam(name);
+    if (!pw) {
+        fprintf(stderr, "sevyn-webd: user %s not found in passwd\n", name);
+        return -1;
+    }
+    if (getuid() == pw->pw_uid && getgid() == pw->pw_gid)
+        return 0;
+    if (getuid() != 0) {
+        fprintf(stderr, "sevyn-webd: cannot drop to %s (not root, uid=%d)\n",
+                name, (int)getuid());
+        return -1;
+    }
+    if (initgroups(name, pw->pw_gid) != 0 || setgid(pw->pw_gid) != 0 ||
+        setuid(pw->pw_uid) != 0) {
+        perror("sevyn-webd: privilege drop");
+        return -1;
+    }
+    if (getuid() != pw->pw_uid || geteuid() != pw->pw_uid ||
+        getgid() != pw->pw_gid || getegid() != pw->pw_gid) {
+        fprintf(stderr, "sevyn-webd: privilege drop to %s did not stick\n",
+                name);
+        return -1;
+    }
+    setenv("USER", name, 1);
+    setenv("LOGNAME", name, 1);
+    if (pw->pw_dir && *pw->pw_dir && !getenv("HOME"))
+        setenv("HOME", pw->pw_dir, 1);
+    return 0;
+}
 
 static void log_msg(const char *fmt, ...)
 {
@@ -1283,6 +1326,17 @@ int main(int argc, char **argv)
         printf("sevyn-webd %s (%s)\n", SEVYN_WEBD_VERSION, SEVYN_WEBD_ENGINE);
         return 0;
     }
+    /* Init helper: drop to the browser user, then exec a session
+     * service (the session D-Bus daemon) as that user, so its
+     * socket is owned by the same uid webd connects as. */
+    if (argc > 4 && strcmp(argv[1], "--exec-as-user") == 0 &&
+        strcmp(argv[3], "--") == 0) {
+        if (drop_to_user(argv[2]) != 0)
+            return 1;
+        execvp(argv[4], &argv[4]);
+        perror("sevyn-webd: exec");
+        return 1;
+    }
 
     char *socket_path = webd_socket_path();
     g_state_dir = webd_state_dir();
@@ -1293,11 +1347,15 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
             free(g_state_dir);
             g_state_dir = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) {
+            if (drop_to_user(argv[++i]) != 0)
+                return 1;
         } else if (strcmp(argv[i], "--foreground") == 0) {
             /* Always foreground; the service manager supervises. */
         } else {
             fprintf(stderr, "usage: sevyn-webd [--socket PATH] "
-                            "[--state-dir DIR] [--foreground]\n");
+                            "[--state-dir DIR] [--user NAME] "
+                            "[--foreground]\n");
             return 2;
         }
     }
@@ -1348,8 +1406,9 @@ int main(int argc, char **argv)
 
     g_store = store_open(g_state_dir);
     g_downloads = json_new_arr();
-    log_msg("listening on %s (engine %s %s, state %s)", socket_path,
-            SEVYN_WEBD_ENGINE, SEVYN_WEBD_VERSION, g_state_dir);
+    log_msg("listening on %s (engine %s %s, state %s, uid %d)",
+            socket_path, SEVYN_WEBD_ENGINE, SEVYN_WEBD_VERSION,
+            g_state_dir, (int)getuid());
 
     while (!g_shutdown) {
         pump_once(1000);
