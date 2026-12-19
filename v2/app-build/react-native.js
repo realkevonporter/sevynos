@@ -5,7 +5,7 @@
 // for user apps (`sevyn app build`) the way it already does for Tokrah
 // in the bring-up harness. The Tokrah original is the source of truth
 // — keep the two in sync until the Shape B cutover deletes this copy
-// along with the shim. It differs from the original in THREE places:
+// along with the shim. It differs from the original in FOUR places:
 // (1) the require() below: on-device this file lives at
 // /usr/share/sevyn/app-build/react-native.js, next to
 // renderer/sevyn-renderer.js, so the renderer is required by the
@@ -15,7 +15,10 @@
 // no `class` syntax at all, and Metro's Babel downlevels it for
 // Tokrah while esbuild at target es2019 preserves it — the classes
 // were the three hermesc errors the app-build test caught in this PR.
-// (3) P1-B: SafeAreaView and Button are real here (View + top-bar
+// (3) Lists: FlatList/SectionList/VirtualizedList + @legendapp/list
+// share list-scroll.js (windowed virtualization) with the Tokrah
+// shim — identical copy staged next to this file. (4) P1-B:
+// SafeAreaView and Button are real here (View + top-bar
 // inset; Pressable + Text) while the Tokrah original still leaves
 // them to the Proxy null stub — the user-app toolchain is P1-B's
 // scope, and Tokrah adopts them when a Tokrah flow needs them.
@@ -639,51 +642,209 @@ function Switch(props) {
     }),
   );
 }
-function FlatList(props) {
+// Lists (pagination 2026-12-17; scroll behaviour 2026-12-18;
+// windowed virtualization 2026-12-18): only visible cells plus
+// overscan mount, spacers preserve content size. The shared
+// list-scroll.js hook owns scroll/window/viewability behaviour
+// for this FlatList, SectionList, and the LegendList stub; here
+// scrolling goes through renderer.scrollTo because the
+// reconciler ScrollView ref is a raw instance with no methods.
+// The renderer dispatches onScroll into props, so the window
+// follows user scrolling.
+const {
+  useListScroll,
+  listScrollViewProps,
+  renderComponentProp: renderListComponentProp,
+  withItemLayout,
+  forwardRefCompat,
+  buildDataCells,
+  buildSectionCells,
+  renderWindowedCells,
+  separatorElement,
+  headerElement,
+} = require("./list-scroll.js");
+
+function renderFlatList(props, ref) {
   const data = (props && props.data) || [];
   const renderItem = props && props.renderItem;
   const keyExtractor = (props && props.keyExtractor) || ((item, i) => String(i));
-  const items = renderItem
-    ? data.map((item, index) =>
-        React.createElement(
-          React.Fragment,
-          { key: keyExtractor(item, index) },
-          renderItem({ item, index, separators: {} }),
+  const inverted = !!(props && props.inverted);
+  const keys = data.map((item, index) => String(keyExtractor(item, index)));
+  const { cells, numColumns } = buildDataCells(props, data, keys);
+  const scroll = useListScroll(props, {
+    ref: ref || (props && props.ref),
+    dataLength: data.length,
+    keys,
+    cells,
+    rendererScrollTo: renderer.scrollTo,
+  });
+  const renderCell = (cell) => {
+    if (!renderItem) return React.createElement(React.Fragment, { key: cell.key });
+    if (numColumns > 1) {
+      return React.createElement(
+        "View",
+        {
+          key: cell.key,
+          style: [{ flexDirection: "row" }, props && props.columnWrapperStyle],
+          onLayout: scroll.itemLayoutHandler(cell.indices, cell.key),
+        },
+        cell.entries.map(({ item, index }) =>
+          React.createElement(
+            React.Fragment,
+            { key: keys[index] },
+            renderItem({ item, index, separators: {} }),
+          ),
         ),
-      )
-    : null;
-  return React.createElement("ScrollView", { style: props && props.style }, items);
+      );
+    }
+    const { item, index } = cell.entries[0];
+    return React.createElement(
+      React.Fragment,
+      { key: cell.key },
+      withItemLayout(
+        renderItem({ item, index, separators: {} }),
+        scroll.itemLayoutHandler([index], cell.key),
+      ),
+    );
+  };
+  const items = renderWindowedCells(
+    scroll,
+    cells,
+    renderCell,
+    (cell) => separatorElement(props, scroll, cell),
+    "View",
+    !!(props && props.horizontal),
+  );
+  const header = headerElement(props, scroll);
+  const footer = renderListComponentProp(props && props.ListFooterComponent);
+  return React.createElement(
+    "ScrollView",
+    listScrollViewProps(props, scroll),
+    inverted ? footer : header,
+    items,
+    data.length === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
+    inverted ? header : footer,
+  );
 }
-function SectionList(props) {
+const FlatList = forwardRefCompat(renderFlatList);
+
+function renderSectionList(props, ref) {
   const sections = (props && props.sections) || [];
   const renderItem = props && props.renderItem;
   const renderSectionHeader = props && props.renderSectionHeader;
-  const out = [];
-  sections.forEach((section, si) => {
-    if (renderSectionHeader)
-      out.push(
-        React.createElement(
-          React.Fragment,
-          { key: `h${si}` },
-          renderSectionHeader({ section }),
+  const renderSectionFooter = props && props.renderSectionFooter;
+  const { cells, keys, itemCount } = buildSectionCells(sections);
+  // Flat index across sections, for scrollToLocation.
+  const flatIndexOf = (sectionIndex, itemIndex) => {
+    let flat = 0;
+    for (let si = 0; si < sectionIndex && si < sections.length; si++)
+      flat += (sections[si] && sections[si].data && sections[si].data.length) || 0;
+    return flat + itemIndex;
+  };
+  // SectionList inverted is not rendered reversed (section
+  // header/footer order would need flipping too); strip it so
+  // the scroll semantics match what is on screen.
+  const scroll = useListScroll(
+    Object.assign({}, props, { inverted: false, data: sections }),
+    {
+      ref: ref || (props && props.ref),
+      dataLength: itemCount,
+      keys,
+      cells,
+      rendererScrollTo: renderer.scrollTo,
+      extraHandle: (handle) => ({
+        scrollToLocation(params) {
+          if (!params) return;
+          handle.scrollToIndex({
+            index: flatIndexOf(params.sectionIndex || 0, params.itemIndex || 0),
+            animated: params.animated,
+            viewPosition: params.viewPosition,
+            viewOffset: params.viewOffset,
+          });
+        },
+      }),
+    },
+  );
+  const renderCell = (cell) => {
+    if (cell.kind === "header") {
+      if (!renderSectionHeader)
+        return React.createElement(React.Fragment, { key: cell.key });
+      return React.createElement(
+        React.Fragment,
+        { key: cell.key },
+        withItemLayout(
+          renderSectionHeader({ section: cell.section }),
+          scroll.itemLayoutHandler([], cell.key),
         ),
       );
-    (section.data || []).forEach((item, index) => {
-      if (renderItem)
-        out.push(
-          React.createElement(
-            React.Fragment,
-            { key: `i${si}-${index}` },
-            renderItem({ item, index, section, separators: {} }),
-          ),
-        );
-    });
-  });
-  return React.createElement("ScrollView", { style: props && props.style }, out);
+    }
+    if (cell.kind === "footer") {
+      if (!renderSectionFooter)
+        return React.createElement(React.Fragment, { key: cell.key });
+      return React.createElement(
+        React.Fragment,
+        { key: cell.key },
+        withItemLayout(
+          renderSectionFooter({ section: cell.section }),
+          scroll.itemLayoutHandler([], cell.key),
+        ),
+      );
+    }
+    if (!renderItem) return React.createElement(React.Fragment, { key: cell.key });
+    return React.createElement(
+      React.Fragment,
+      { key: cell.key },
+      withItemLayout(
+        renderItem({
+          item: cell.item,
+          index: cell.index,
+          section: cell.section,
+          separators: {},
+        }),
+        scroll.itemLayoutHandler([cell.flatIndex], cell.key),
+      ),
+    );
+  };
+  const items = renderWindowedCells(
+    scroll,
+    cells,
+    renderCell,
+    (cell) => (cell.kind === "item" ? separatorElement(props, scroll, cell) : null),
+    "View",
+    !!(props && props.horizontal),
+  );
+  return React.createElement(
+    "ScrollView",
+    listScrollViewProps(props, scroll),
+    headerElement(props, scroll),
+    items,
+    itemCount === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
+    renderListComponentProp(props && props.ListFooterComponent),
+  );
 }
-function VirtualizedList(props) {
-  return React.createElement(FlatList, props);
+const SectionList = forwardRefCompat(renderSectionList);
+
+function renderVirtualizedList(props, ref) {
+  // VirtualizedList's data is opaque: getItemCount/getItem
+  // materialize it for the FlatList window engine.
+  let data = props && props.data;
+  if (
+    props &&
+    typeof props.getItem === "function" &&
+    typeof props.getItemCount === "function"
+  ) {
+    const count = props.getItemCount(data);
+    const materialized = new Array(count);
+    for (let i = 0; i < count; i++) materialized[i] = props.getItem(data, i);
+    data = materialized;
+  }
+  return React.createElement(
+    FlatList,
+    Object.assign({}, props, { data, ref: ref || (props && props.ref) }),
+  );
 }
+const VirtualizedList = forwardRefCompat(renderVirtualizedList);
+
 function ImageBackground(props) {
   const { source, children, style, imageStyle } = props || {};
   return React.createElement(

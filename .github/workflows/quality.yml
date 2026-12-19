@@ -747,6 +747,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-expo-wave-e.js
       - name: Run the Tokrah crash-fix shim test (reanimated/PermissionStatus/swiper; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-shims.js
+      - name: Run the app-build list virtualization parity test (fake host, no Hermes)
+        run: node v2/app-build/test-list-virtualization.js
       - name: Run the S1 fake-success purge shim test (toast/location/crypto/ads/unknown-module honest failure; fake host, no Hermes)
         run: node v2/tokrah/shim/test-s1-fake-success.js
       - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)

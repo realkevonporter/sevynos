@@ -132,6 +132,10 @@ fs.copyFileSync(
   path.join(REPO, "app-build", "react-native.js"),
   path.join(TOOLCHAIN, "react-native.js"),
 );
+fs.copyFileSync(
+  path.join(REPO, "app-build", "list-scroll.js"),
+  path.join(TOOLCHAIN, "list-scroll.js"),
+);
 // P1-B stub set, same layout the image stages (stubs/ under the
 // toolchain). A missing source file throws here — loud, before any
 // build case runs.
@@ -142,6 +146,7 @@ for (const stub of [
   "stub-safe-area.js",
   "stub-screens.js",
   "stub-vector-icons.js",
+  "stub-legend-list.js",
 ]) {
   fs.copyFileSync(
     path.join(REPO, "app-build", "stubs", stub),
@@ -205,6 +210,7 @@ function ensureMetroToolchain() {
     "babel.config.js",
     "env.js",
     "react-native.js",
+    "list-scroll.js",
   ]) {
     fs.copyFileSync(path.join(appBuild, f), path.join(toolchain, f));
   }
@@ -219,6 +225,7 @@ function ensureMetroToolchain() {
     "stub-turbo-module-registry.js",
     "stub-renderer-proxy.js",
     "stub-native-module.js",
+    "stub-legend-list.js",
   ]) {
     fs.copyFileSync(
       path.join(appBuild, "stubs", stub),

@@ -806,7 +806,7 @@ if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
 fi
 RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
 mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
-cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$ROOT/app-build/shell-sdk.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$ROOT/app-build/shell-sdk.js" "$RN_TOOLCHAIN/"
 cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
 cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
 cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"
@@ -971,7 +971,7 @@ RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
 # node_modules would nest it).
 if [ ! -d "$RN_TOOLCHAIN/node_modules" ]; then
   mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
-  cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$ROOT/app-build/shell-sdk.js" "$RN_TOOLCHAIN/"
+  cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$ROOT/app-build/shell-sdk.js" "$RN_TOOLCHAIN/"
   cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
   cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
   cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"
@@ -1704,8 +1704,8 @@ cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
 # delegate to this zero-dependency script under the staged node.
 cp "$ROOT/app-build/sign-bundle.mjs" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$STAGE/usr/share/sevyn/app-build/"
-cp "$ROOT/app-build/react-native.js" "$ROOT/app-build/shell-sdk.js" "$STAGE/usr/share/sevyn/app-build/"
-cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-vector-icons.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
+cp "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$ROOT/app-build/shell-sdk.js" "$STAGE/usr/share/sevyn/app-build/"
+cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-vector-icons.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$ROOT/app-build/stubs/stub-legend-list.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
 cp "$ROOT/app-build/rn/"*.js "$STAGE/usr/share/sevyn/app-build/rn/"
 cp -a "$ROOT/rn/vendor/react-native-0.88" "$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88"
 cp "$ROOT/apps/src/host.ts" "$STAGE/usr/share/sevyn/app-build/host.ts"
