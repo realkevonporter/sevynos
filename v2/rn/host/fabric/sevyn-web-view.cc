@@ -296,7 +296,10 @@ struct SevynWebSession::Impl {
   int width = 0;
   int height = 0;
   double zoom = 1.0;
-  bool focused = false;
+  // A freshly mounted web view is the focused surface: the first
+  // subscribe must say focused:true, not wait for a pointer-down
+  // (an unfocused WPE view may never produce its first frame).
+  bool focused = true;
 
   // The live connection. sock is guarded by sendMutex: senders
   // (JS thread input, connection thread release/subscribe) hold

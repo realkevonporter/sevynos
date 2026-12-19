@@ -1350,11 +1350,21 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
   done
   strip --strip-all "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
-  # Closure proof: every DT_NEEDED of libWPEWebKit must exist in the
-  # stage, or sevyn-webd dies at startup on device (copy-closure
-  # silently skips "not found" libs).
-  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u); do
-    find "$STAGE/usr/lib" "$STAGE/lib" "$STAGE/usr/share/sevyn/wpe/lib" -name "$_need" 2>/dev/null | grep -q . || { echo "error: WPE runtime dep $_need missing from stage (add its package to workflow apt lists)" >&2; exit 1; }
+  # Helper proof: the libexec processes WebKit spawns per tab must
+  # be staged AND executable, or the web process dies before its
+  # first frame while webd itself looks healthy (the GF65 blank).
+  for _helper in WebKitWebProcess WebKitNetworkProcess; do
+    [ -x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/$_helper" ] || { echo "error: WPE helper $_helper missing/not executable in stage" >&2; exit 1; }
+  done
+  for _bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd"; do
+    [ -x "$_bin" ] || { echo "error: $_bin missing/not executable in stage" >&2; exit 1; }
+  done
+  # Closure proof: every DT_NEEDED of libWPEWebKit, the libexec
+  # helpers, bwrap, xdg-dbus-proxy and sevyn-webd must exist in the
+  # stage, or the web process dies at startup on device
+  # (copy-closure silently skips "not found" libs).
+  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WebKitWebProcess" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WebKitNetworkProcess" "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u); do
+    find "$STAGE/usr/lib" "$STAGE/lib" "$STAGE/usr/local/lib" "$STAGE/usr/share/sevyn/wpe/lib" -name "$_need" 2>/dev/null | grep -q . || { echo "error: WPE runtime dep $_need missing from stage (add its package to workflow apt lists)" >&2; exit 1; }
   done
   echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (closure proven, incl. libgiognutls TLS backend)"
 fi
@@ -1467,6 +1477,11 @@ mkdir -p "$STAGE/usr/share/dbus-1/system.d" "$STAGE/etc/dbus-1/system.d" \
          "$STAGE/etc/bluetooth" "$STAGE/etc/alsa/conf.d" \
          "$STAGE/var/lib/bluetooth" "$STAGE/run/dbus"
 cp "$SYSROOT/usr/share/dbus-1/system.conf" "$STAGE/usr/share/dbus-1/system.conf"
+# Session-bus config: sevyn-webd's WebKit helpers expect a session
+# bus owned by the browser user (BubblewrapLauncher's tested
+# configuration); init starts one for sevyn-web below.
+[ -f "$SYSROOT/usr/share/dbus-1/session.conf" ] || { echo "error: missing $SYSROOT/usr/share/dbus-1/session.conf (install dbus)" >&2; exit 1; }
+cp "$SYSROOT/usr/share/dbus-1/session.conf" "$STAGE/usr/share/dbus-1/session.conf"
 cp "$SYSROOT/usr/share/dbus-1/system.d/bluetooth.conf" "$STAGE/usr/share/dbus-1/system.d/bluetooth.conf"
 cp "$SYSROOT/usr/share/dbus-1/system.d/bluealsa.conf" "$STAGE/usr/share/dbus-1/system.d/bluealsa.conf"
 cp "$SYSROOT/etc/alsa/conf.d/20-bluealsa.conf" "$STAGE/etc/alsa/conf.d/20-bluealsa.conf"
@@ -1488,6 +1503,26 @@ fi
 if ! grep -q '^messagebus:' "$STAGE/etc/passwd"; then
   printf 'messagebus:x:106:106:System Message Bus:/nonexistent:/usr/sbin/nologin\n' >>"$STAGE/etc/passwd"
 fi
+# sevyn-web: the unprivileged browser user. sevyn-webd drops root to
+# it (--user sevyn-web) before spawning any WebKit helper: the
+# Bubblewrap sandbox aborts as root with no session bus / runtime
+# dir, which painted every page blank on the GF65 (HTTP and HTTPS).
+# render/video membership gives it the DRM render node (init also
+# chgrp/chmods the nodes, since devtmpfs creates them root-only).
+if ! grep -q '^sevyn-web:' "$STAGE/etc/group"; then
+  printf 'sevyn-web:x:1000:\n' >>"$STAGE/etc/group"
+fi
+if ! grep -q '^render:' "$STAGE/etc/group"; then
+  printf 'render:x:110:sevyn-web\n' >>"$STAGE/etc/group"
+fi
+if ! grep -q '^video:' "$STAGE/etc/group"; then
+  printf 'video:x:44:sevyn-web\n' >>"$STAGE/etc/group"
+fi
+if ! grep -q '^sevyn-web:' "$STAGE/etc/passwd"; then
+  printf 'sevyn-web:x:1000:1000:Sevyn Browser:/data/browser:/usr/sbin/nologin\n' >>"$STAGE/etc/passwd"
+fi
+grep -q '^sevyn-web:x:1000:1000:' "$STAGE/etc/passwd" || { echo "error: sevyn-web user not staged in /etc/passwd" >&2; exit 1; }
+grep -q '^sevyn-web:x:1000:' "$STAGE/etc/group" || { echo "error: sevyn-web group not staged in /etc/group" >&2; exit 1; }
 for f in "$STAGE/usr/libexec/bluetooth/bluetoothd" "$STAGE/usr/bin/bluetoothctl" \
          "$STAGE/usr/bin/dbus-daemon" "$STAGE/usr/bin/bluealsa" \
          "$STAGE/usr/share/dbus-1/system.conf" \
@@ -3669,9 +3704,31 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
       export SEVYN_WEBD_DRM_DEVICE WPE_DRM_DEVICE
       echo "WEBD drm device $WEBD_DRM_DEVICE"
     fi
-    HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
+    # Unprivileged session environment (2026-12-19 GF65 both-blank:
+    # webd ran as root, XDG_RUNTIME_DIR=/run, no session bus — the
+    # Bubblewrap-sandboxed web process aborted before frame one).
+    # sevyn-web (uid/gid 1000) owns its runtime dir, session bus,
+    # HOME/state/cache, and the render node via the render group;
+    # webd drops root to it (--user) before spawning helpers.
+    # The sandbox stays ON.
+    mkdir -p /run/user/1000 /data/browser/cache /data/logs
+    chown 1000:1000 /run/user/1000
+    chmod 0700 /run/user/1000
+    if [ "$(stat -c %u /data/browser 2>/dev/null)" != "1000" ]; then
+      chown -R 1000:1000 /data/browser 2>/dev/null || echo "WEBD WARNING chown /data/browser to sevyn-web failed"
+    fi
+    for d in /dev/dri/renderD*; do
+      [ -e "$d" ] || continue
+      chgrp render "$d" 2>/dev/null || true
+      chmod 0660 "$d" 2>/dev/null || true
+    done
+    rm -f /run/user/1000/bus
+    HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >/data/logs/sevyn-web-session-bus.log 2>&1 \
+      && echo "WEBD session bus started for sevyn-web" \
+      || echo "WEBD WARNING session bus failed (see /data/logs/sevyn-web-session-bus.log)"
+    HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >/data/logs/sevyn-webd.log 2>&1 &
     unset SEVYN_WEBD_DRM_DEVICE WPE_DRM_DEVICE
-    echo "WEBD started (sevyn.web=1)"
+    echo "WEBD started as sevyn-web (sevyn.web=1)"
   else
     echo "WEBD sevyn.web=1 but sevyn-webd not staged; Chromium browser unchanged"
   fi
