@@ -15,6 +15,9 @@
 //                      [--headless-out <path>] [--headless-input <path>]
 //                      [--lock [--die-after-ms <n>]]
 //                      [--overlay]
+//                      [--slot <dock|top-bar|launcher|control-center|
+//                               notification-center|desktop-widget>
+//                       [--dock-position <bottom|left|right>]]
 //   bundle default: /usr/share/sevyn/shell/shell.hbc
 //   (lock default: /usr/share/sevyn/shell/lock.hbc)
 //   (overlay default: /usr/share/sevyn/shell/ai-overlay.hbc)
@@ -39,6 +42,19 @@
 //   "sevyn-ai-overlay", 360px strip above the app windows) and
 //   shows/hides it on the `ai.overlay` status key. It starts
 //   hidden and detached; a dead overlay never blanks the desktop.
+//   slot (shell components): appd launches a shell-component
+//   bundle with --app <id> plus --slot <slot> (and
+//   --dock-position for the dock, default bottom); the bundle
+//   renders on a layer-shell TOP surface (namespace
+//   "sevyn-slot-<slot>") instead of a window — dock/top-bar
+//   strips reserve their exclusive zone, the panels are
+//   full-output. App identity, permissions and the secure store
+//   stay the component's own; only the surface differs. After
+//   the first frame commits, $SEVYN_SLOT_READY_FILE is written
+//   once (appd sets it to /run/sevyn-shell/<slot>.ready) so the
+//   shell can prove the component actually painted before it
+//   hides the stock surface. An unknown slot/position, or
+//   --slot with --lock/--overlay, exits 2 before any surface.
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -1032,7 +1048,8 @@ class RnHost {
          int headlessSeconds = 0, std::string headlessOut = "",
          std::string headlessInput = "", std::string openFile = "",
          std::string rendererOverride = "", bool lockMode = false,
-         int lockDieAfterMs = 0, bool overlayMode = false)
+         int lockDieAfterMs = 0, bool overlayMode = false,
+         std::string slot = "", std::string dockPosition = "bottom")
       : width_(width),
         height_(height),
         bundle_(std::move(bundle)),
@@ -1049,7 +1066,9 @@ class RnHost {
         rendererOverride_(std::move(rendererOverride)),
         lockMode_(lockMode),
         lockDieAfterMs_(lockDieAfterMs),
-        overlayMode_(overlayMode) {}
+        overlayMode_(overlayMode),
+        slot_(std::move(slot)),
+        dockPosition_(std::move(dockPosition)) {}
 
   // Stop the subscriber threads FIRST, while every member their
   // handlers touch (statusMutex_/statusQueue_/statusSnapshot_,
@@ -1266,6 +1285,15 @@ class RnHost {
   // client, not a shell and not an app. The Wayland surface is an
   // Overlay layer surface; the bundle renders only the sidebar.
   bool overlayMode_ = false;
+  // Slot mode (shell components, `sevyn-rn-host --slot <slot>
+  // [--dock-position <bottom|left|right>]`): slot_ is "" for
+  // every other mode. The component keeps its app identity
+  // (appId_, permissions, secure store, SIGTERM handling); only
+  // the Wayland surface is a TOP layer surface instead of a
+  // window, and the quit shortcut is swallowed like the shell's
+  // (Super+Q on a focused dock must not kill the dock).
+  std::string slot_;
+  std::string dockPosition_ = "bottom";
   // One timed input event from the headless input file. Events are
   // separated by ';' (the file is written through the Terminal's
   // single-line input, so it is one line):
@@ -2022,7 +2050,13 @@ void RnHost::doPresent(const std::vector<DrawOp>& ops, uint32_t bg) {
   // area) still fall through to the app behind it — they
   // can never raise or hide a window, only deliver a
   // stray click to the app.
-  if (!headless_ && wayland_ && wayland_->isFullscreen()) {
+  // Slot surfaces take the same restriction: a full-output
+  // desktop-widget (or a dock strip's empty gaps) must not eat
+  // clicks meant for the windows/desktop below — only its own
+  // pressables are input. The modal panels keep working: their
+  // backdrop is a fullscreen Pressable, so it is in the list.
+  if (!headless_ && wayland_ &&
+      (wayland_->isFullscreen() || wayland_->isSlotMode())) {
     std::vector<Wayland::InputRect> region;
     for (const auto& hit : hits_) {
       float x0 = hit.x, y0 = hit.y;
@@ -4796,8 +4830,11 @@ void RnHost::dispatchKey(uint32_t key, bool pressed,
   // — sevyn-renderer.js handleTextInputKey), and Alt+F4 would be
   // ignored entirely. The shell swallows the chord too, never
   // forwarding it, so it cannot type into a focused shell input.
-  const QuitAction quit =
-      quitShortcutAction(key, pressed, modifiers, !appId_.empty());
+  // A slot component swallows it the same way: it carries an app
+  // id, but Super+Q on a focused dock/top-bar must not kill the
+  // component (appd/shell own its lifecycle).
+  const QuitAction quit = quitShortcutAction(
+      key, pressed, modifiers, !appId_.empty() && slot_.empty());
   if (quit == QuitAction::kQuit) {
     logLine("HOST quit shortcut: %s (app %s)",
             key == kQuitF4Key ? "Alt+F4" : "Super+Q", appId_.c_str());
@@ -5829,6 +5866,10 @@ int RnHost::run() {
   if (headless_) {
     logLine("HOST headless mode: no Wayland surface");
   } else {
+  // Slot mode keeps isApp (app identity/permissions/store) but
+  // the Wayland surface is the slot's TOP layer surface, sized
+  // from the output by the Wayland constructor — width_/height_
+  // sync from it below, so JS lays out at the strip size.
   wayland_ = std::make_unique<Wayland>(
       width_, height_, /*fullscreen=*/!isApp,
       overlayMode_ ? "SevynOS AI Overlay"
@@ -5837,7 +5878,7 @@ int RnHost::run() {
       overlayMode_ ? "sevyn-ai-overlay"
                    : (lockMode_ ? "sevyn-lock"
                                 : (isApp ? appId_ : "sevyn-shell")),
-      lockMode_, overlayMode_);
+      lockMode_, overlayMode_, slot_, dockPosition_);
   if (!wayland_->ok()) {
     logLine("HOST Wayland setup failed");
     // Belt and braces: createSurface already fail-open released
@@ -6361,6 +6402,10 @@ int main(int argc, char** argv) {
   // at the top of this file). An explicit --bundle wins over the
   // overlay default.
   bool overlayMode = false;
+  // Slot mode: a shell component (see the usage comment). appd
+  // passes --app/--bundle as for any app, plus these two.
+  std::string slot;
+  std::string dockPosition = "bottom";
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--bundle" && i + 1 < argc) {
@@ -6396,6 +6441,10 @@ int main(int argc, char** argv) {
       lockMode = true;
     else if (a == "--overlay")
       overlayMode = true;
+    else if (a == "--slot" && i + 1 < argc)
+      slot = argv[++i];
+    else if (a == "--dock-position" && i + 1 < argc)
+      dockPosition = argv[++i];
     else if (a == "--die-after-ms" && i + 1 < argc)
       lockDieAfterMs = atoi(argv[++i]);
     else if (a == "--help" || a == "-h") {
@@ -6406,9 +6455,37 @@ int main(int argc, char** argv) {
               "[--permissions <csv>] [--renderer <reconciler|fabric>] "
               "[--headless] "
               "[--headless-seconds <n>] [--headless-out <path>] "
-              "[--headless-input <path>] [--open <path>] [--lock [--die-after-ms <n>]] [--overlay]\n");
+              "[--headless-input <path>] [--open <path>] [--lock [--die-after-ms <n>]] [--overlay] "
+              "[--slot <dock|top-bar|launcher|control-center|notification-center|desktop-widget> "
+              "[--dock-position <bottom|left|right>]]\n");
       return 0;
     }
+  }
+  // Slot validation, before any surface or pid file: an unknown
+  // slot/position (the lock slot included — never replaceable)
+  // or a slot combined with the lock/overlay clients is a
+  // launch error, exit 2, never a guessed surface. The Wayland
+  // constructor re-checks the same rules.
+  if (!slot.empty() || dockPosition != "bottom") {
+    const bool slotOk =
+        slot == "dock" || slot == "top-bar" || slot == "launcher" ||
+        slot == "control-center" || slot == "notification-center" ||
+        slot == "desktop-widget";
+    const bool positionOk = dockPosition == "bottom" ||
+                            dockPosition == "left" ||
+                            dockPosition == "right";
+    if (!slotOk || !positionOk || lockMode || overlayMode) {
+      fprintf(stderr,
+              "sevyn-rn-host: invalid --slot '%s' / --dock-position "
+              "'%s'%s\n",
+              slot.c_str(), dockPosition.c_str(),
+              (lockMode || overlayMode)
+                  ? " (--slot cannot combine with --lock/--overlay)"
+                  : "");
+      return 2;
+    }
+    sevyn::logLine("HOST slot %s position=%s", slot.c_str(),
+                   dockPosition.c_str());
   }
   if (lockMode && !bundleGiven)
     bundle = kLockBundle;
@@ -6435,8 +6512,11 @@ int main(int argc, char** argv) {
   // the shell runs behind the lock, and `sevyn shell kill` would
   // then kill the lock client instead of the shell. The overlay
   // client never writes it either, for the same reason (it runs
-  // alongside the shell for the whole session).
-  if (appId.empty() && !lockMode && !overlayMode) {
+  // alongside the shell for the whole session). A slot component
+  // never writes it either: appd launches it with --app, and a
+  // manual --slot launch without one must not clobber the
+  // shell's pid file.
+  if (appId.empty() && !lockMode && !overlayMode && slot.empty()) {
     std::ofstream pidFile("/run/sevyn-shell.pid");
     if (pidFile)
       pidFile << getpid() << "\n";
@@ -6444,6 +6524,6 @@ int main(int argc, char** argv) {
   RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
               permissions, headless, headlessSeconds, headlessOut,
               headlessInput, openFile, renderer, lockMode, lockDieAfterMs,
-              overlayMode);
+              overlayMode, slot, dockPosition);
   return host.run();
 }

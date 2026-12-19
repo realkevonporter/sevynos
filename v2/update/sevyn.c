@@ -286,7 +286,18 @@ static void print_usage(FILE *f)
             "  sevyn shell component apply <dir>   build + sign + install + enable + verify (one verb)\n"
             "  sevyn shell component build <dir> [--out <bundle>]   build + sign only\n"
             "  sevyn shell component install <bundle>|dev <dir>\n"
+            "  sevyn shell component status <slot>\n"
+            "                              slot/id/enabled/alive/ready/position\n"
+            "                              (ready=1 once the component painted\n"
+            "                              its first frame)\n"
+            "  sevyn shell dock-position [bottom|left|right]\n"
+            "                              show or set where the dock sits; an\n"
+            "                              explicit setting wins over a dock\n"
+            "                              component manifest's dockPosition\n"
+            "                              preference, which wins over bottom\n"
+            "                              when the setting was never set\n"
             "  sevyn shell reset           restore stock shell components\n"
+            "                              and dockPosition=bottom\n"
             "  sevyn files list [path]     list a directory (default "
             "/data)\n"
             "  sevyn files stat <path>...  size/mtime/type per path\n"
@@ -333,7 +344,8 @@ static void print_usage(FILE *f)
             "                              displaySide, displayOutputs,\n"
             "                              lockTimeout, lockAtBoot,\n"
             "                              idleSuspendBatteryMins,\n"
-            "                              idleSuspendAcMins, lidAction; the\n"
+            "                              idleSuspendAcMins, lidAction,\n"
+            "                              dockPosition; the\n"
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
@@ -1245,6 +1257,21 @@ static int cmd_shell_start(void)
  * `sevyn shell reset` always restores stock. */
 static int cmd_app_create(int argc, char **argv);
 static int cmd_app_install(int argc, char **argv);
+static int cmd_app_launch(int argc, char **argv);
+static int cmd_app_close(int argc, char **argv);
+/* Settings live far below (~line 4200); the shell verbs here need
+ * dockPosition before that. settings_value_dup returns the stored
+ * value or the default; settings_explicit_value_dup returns NULL
+ * when the key was never explicitly set (the manifest-preference
+ * case); settings_set_value is the quiet read-modify-write. */
+static char *settings_value_dup(const char *key);
+static char *settings_explicit_value_dup(const char *key);
+static int settings_set_value(const char *key, const char *value);
+static int valid_dock_position(const char *v)
+{
+    return strcmp(v, "bottom") == 0 || strcmp(v, "left") == 0 ||
+           strcmp(v, "right") == 0;
+}
 static int cmd_app_build(int argc, char **argv);
 static int cmd_app_sign_tool(int argc, char **argv);
 static int valid_app_id(const char *id);
@@ -1272,6 +1299,84 @@ static int shell_components_write(const char *slot,const char *id){
  FILE *f=fopen(tmp,"w"); if(!f)return 1; fputs(buf,f); if(fclose(f)!=0)return 1;
  return rename(tmp,path)==0?0:1;
 }
+/* First-frame proof: the host writes /run/sevyn-shell/<slot>.ready
+ * containing frame=1 after the component paints its first frame
+ * (SEVYN_SLOT_READY_DIR overrides the directory for tests).
+ * Pidfiles are appd's: /run/sevyn/apps/<id>.pid (SEVYN_RUN_DIR
+ * overrides, the same env appd honours for its DEFAULT_RUN_DIR). */
+static void slot_ready_path(const char *slot, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s.ready",
+             env_or("SEVYN_SLOT_READY_DIR", "/run/sevyn-shell"), slot);
+}
+static int slot_ready(const char *slot)
+{
+    char path[PATH_MAX];
+    slot_ready_path(slot, path, sizeof(path));
+    char *text = read_file_cap(path, 4096);
+    if (!text)
+        return 0;
+    int ok = 0;
+    const char *p = text;
+    while ((p = strstr(p, "frame=1")) != NULL) {
+        char after = p[7];
+        if (after < '0' || after > '9') {
+            ok = 1;
+            break;
+        }
+        p += 7;
+    }
+    free(text);
+    return ok;
+}
+static pid_t component_pid(const char *id)
+{
+    if (!id)
+        return -1;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s.pid",
+                 env_or("SEVYN_RUN_DIR", "/run/sevyn/apps"), id) >=
+        (int)sizeof(path))
+        return -1;
+    char *text = read_file_cap(path, 64);
+    if (!text)
+        return -1;
+    pid_t pid = (pid_t)atoi(text);
+    free(text);
+    return pid > 0 ? pid : -1;
+}
+static int component_alive(const char *id)
+{
+    pid_t pid = component_pid(id);
+    return pid > 0 && kill(pid, 0) == 0;
+}
+/* Effective dock position: explicit user setting, else the enabled
+ * dock component manifest's dockPosition preference, else bottom
+ * (appd resolves the same order when it places the surface). */
+static char *dock_position_effective(const char *enabled_id)
+{
+    char *v = settings_explicit_value_dup("dockPosition");
+    if (v && valid_dock_position(v))
+        return v;
+    free(v);
+    if (enabled_id) {
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/%s/manifest.json",
+                     env_or("SEVYN_APPS_DIR", "/var/lib/sevyn/apps"),
+                     enabled_id) < (int)sizeof(path)) {
+            char *text = read_file_cap(path, 65536);
+            if (text) {
+                v = json_string_after(text, NULL, "\"dockPosition\"");
+                free(text);
+                if (v && valid_dock_position(v))
+                    return v;
+                free(v);
+            }
+        }
+    }
+    return strdup("bottom");
+}
+
 /* --- shell component templates -----------------------------------
  * `create --slot dock` scaffolds a REAL dock (glass pill, live
  * useApps() list, bundle icons by mode, running dots, fixed-slot
@@ -1283,6 +1388,9 @@ static int shell_components_write(const char *slot,const char *id){
  * builds as-is with `sevyn shell component apply <dir>`. */
 static const char kDockTemplate[] =
     "// __NAME__ — a custom SevynOS dock (shell component, slot \"dock\").\n"
+    "// Position: manifest.json declares \"dockPosition\": \"bottom\"\n"
+    "// (bottom|left|right) as this dock's preference; the user's\n"
+    "// `sevyn shell dock-position <pos>` setting wins when set.\n"
     "//\n"
     "// Built by `sevyn shell component apply .` (build + sign + install\n"
     "// + enable). Revert any time with `sevyn shell reset`.\n"
@@ -1342,26 +1450,39 @@ static const char kDockTemplate[] =
     "  const running = new Set(useRunningApps());\n"
     "  const pointer = usePointer();\n"
     "  const surface = useSurfaceSize();\n"
-    "  const pillWidth =\n"
+    "  // The slot surface is a strip anchored to the dock edge:\n"
+    "  // wide+short at the bottom, narrow+tall at left/right.\n"
+    "  const vertical = surface.height > surface.width;\n"
+    "  const pillLong =\n"
     "    apps.length === 0\n"
     "      ? PAD_X * 2 + TILE\n"
     "      : PAD_X * 2 + apps.length * TILE + (apps.length - 1) * GAP;\n"
-    "  const pillLeft =\n"
-    "    surface.width > 0 ? Math.max(0, (surface.width - pillWidth) / 2) : 0;\n"
+    "  const pillWidth = vertical ? PILL_HEIGHT : pillLong;\n"
+    "  const pillHeight = vertical ? pillLong : PILL_HEIGHT;\n"
+    "  const pillStart = vertical\n"
+    "    ? surface.height > 0\n"
+    "      ? Math.max(0, (surface.height - pillLong) / 2)\n"
+    "      : 0\n"
+    "    : surface.width > 0\n"
+    "      ? Math.max(0, (surface.width - pillLong) / 2)\n"
+    "      : 0;\n"
     "  const inBand =\n"
     "    pointer !== null &&\n"
-    "    surface.height > 0 &&\n"
-    "    pointer.y >= surface.height - PILL_HEIGHT - 36;\n"
+    "    (vertical\n"
+    "      ? surface.width > 0 && pointer.x <= PILL_HEIGHT + 36\n"
+    "      : surface.height > 0 &&\n"
+    "        pointer.y >= surface.height - PILL_HEIGHT - 36);\n"
     "  const glass = light ? \"rgba(255,255,255,0.30)\" : \"rgba(28,28,34,0.32)\";\n"
     "  const edge = light ? \"rgba(255,255,255,0.35)\" : \"rgba(255,255,255,0.10)\";\n"
     "  return (\n"
     "    <View\n"
     "      style={{\n"
     "        flex: 1,\n"
-    "        flexDirection: \"column\",\n"
-    "        justifyContent: \"flex-end\",\n"
+    "        flexDirection: vertical ? \"row\" : \"column\",\n"
+    "        justifyContent: vertical ? \"center\" : \"flex-end\",\n"
     "        alignItems: \"center\",\n"
-    "        paddingBottom: 10,\n"
+    "        paddingBottom: vertical ? 0 : 10,\n"
+    
     "      }}\n"
     "    >\n"
     "      <View\n"
@@ -1370,19 +1491,19 @@ static const char kDockTemplate[] =
     "          borderRadius: 25,\n"
     "          padding: 1,\n"
     "          width: pillWidth + 2,\n"
-    "          height: PILL_HEIGHT + 2,\n"
+    "          height: pillHeight + 2,\n"
     "        }}\n"
     "      >\n"
     "        <BlurView\n"
     "          intensity={70}\n"
     "          tint={light ? \"light\" : \"dark\"}\n"
     "          style={{\n"
-    "            flexDirection: \"row\",\n"
-    "            alignItems: \"flex-end\",\n"
+    "            flexDirection: vertical ? \"column\" : \"row\",\n"
+    "            alignItems: vertical ? \"flex-start\" : \"flex-end\",\n"
     "            backgroundColor: glass,\n"
     "            borderRadius: 24,\n"
     "            width: pillWidth,\n"
-    "            height: PILL_HEIGHT,\n"
+    "            height: pillHeight,\n"
     "            paddingLeft: PAD_X,\n"
     "            paddingRight: PAD_X,\n"
     "            paddingTop: PAD_Y,\n"
@@ -1391,10 +1512,10 @@ static const char kDockTemplate[] =
     "        >\n"
     "          {apps.map((app: any, i: number) => {\n"
     "            const center =\n"
-    "              pillLeft + 1 + PAD_X + TILE / 2 + i * (TILE + GAP);\n"
+    "              pillStart + 1 + PAD_X + TILE / 2 + i * (TILE + GAP);\n"
     "            const face =\n"
     "              inBand && pointer\n"
-    "                ? magnifiedSize(pointer.x - center)\n"
+    "                ? magnifiedSize((vertical ? pointer.y : pointer.x) - center)\n"
     "                : TILE;\n"
     "            const radius = Math.round(face * 0.24);\n"
     "            const bundleIcon = light ? app.iconLight : app.iconDark;\n"
@@ -1402,10 +1523,11 @@ static const char kDockTemplate[] =
     "              <View\n"
     "                key={app.id}\n"
     "                style={{\n"
-    "                  width: TILE,\n"
-    "                  height: TILE + DOT_GAP + DOT,\n"
-    "                  marginLeft: i === 0 ? 0 : GAP,\n"
-    "                  flexDirection: \"column\",\n"
+    "                  width: vertical ? TILE + DOT_GAP + DOT : TILE,\n"
+    "                  height: vertical ? TILE : TILE + DOT_GAP + DOT,\n"
+    "                  marginLeft: vertical || i === 0 ? 0 : GAP,\n"
+    "                  marginTop: vertical && i !== 0 ? GAP : 0,\n"
+    "                  flexDirection: vertical ? \"row\" : \"column\",\n"
     "                  alignItems: \"center\",\n"
     "                  justifyContent: \"flex-end\",\n"
     "                }}\n"
@@ -1420,8 +1542,9 @@ static const char kDockTemplate[] =
     "                  <View\n"
     "                    style={{\n"
     "                      position: \"absolute\",\n"
-    "                      left: Math.round((TILE - face) / 2),\n"
-    "                      bottom: 0,\n"
+    "                      left: vertical ? 0 : Math.round((TILE - face) / 2),\n"
+    "                      top: vertical ? Math.round((TILE - face) / 2) : undefined,\n"
+    "                      bottom: vertical ? undefined : 0,\n"
     "                      width: face,\n"
     "                      height: face,\n"
     "                      backgroundColor: app.color || \"#6b7280\",\n"
@@ -1474,7 +1597,8 @@ static const char kDockTemplate[] =
     "                  style={{\n"
     "                    width: DOT,\n"
     "                    height: DOT,\n"
-    "                    marginTop: DOT_GAP,\n"
+    "                    marginTop: vertical ? 0 : DOT_GAP,\n"
+    "                    marginLeft: vertical ? DOT_GAP : 0,\n"
     "                    borderRadius: DOT / 2,\n"
     "                    backgroundColor: running.has(app.id)\n"
     "                      ? light\n"
@@ -1766,13 +1890,20 @@ static int shell_component_build(int argc, char **argv)
 }
 
 /* `sevyn shell component apply <dir>`: the whole path in one
- * verb — build, sign, install, enable, verify the registry.
- * This is what the on-device AI runs for "build me a dock": one
- * command whose exit code and printed lines are the proof
- * (installed=1 enabled=1), or whose stderr names the step that
- * failed and why. The shell picks the enabled component up live
- * (it polls the registry) and hides the stock slot; no restart,
- * no reboot. `sevyn shell reset` reverts to stock. */
+ * verb — build, sign, install, enable, launch, and verify the
+ * component actually painted its first frame (the host writes
+ * /run/sevyn-shell/<slot>.ready with frame=1). This is what the
+ * on-device AI runs for "build me a dock": one command whose exit
+ * code and printed lines are the proof (installed=1 enabled=1
+ * frame=1), or whose stderr names the step that failed and why.
+ * Registry-written is NOT proof the dock is on screen — a
+ * component that never paints rolls the registry back to its
+ * previous value (or stock), gets closed, and apply exits 1
+ * without ever printing enabled=1. `sevyn shell reset` reverts
+ * to stock. Apply never touches the dockPosition setting: an
+ * explicit user setting wins over the manifest preference, which
+ * wins over bottom when the setting was never set (appd resolves
+ * that order when placing the surface). */
 static int shell_component_apply(const char *dir)
 {
     char bundle[PATH_MAX];
@@ -1796,12 +1927,15 @@ static int shell_component_apply(const char *dir)
             return rc;
         }
     }
+    /* Previous registry value, for rollback if the component
+     * never paints (NULL = stock). */
+    char *prev = shell_component_get(slot);
     if (shell_components_write(slot, id) != 0) {
         fprintf(stderr,
                 "error: shell component apply failed at step "
                 "enable (cannot write %s)\n",
                 shell_components_path());
-        free(id); free(slot);
+        free(prev); free(id); free(slot);
         return 1;
     }
     char *check = shell_component_get(slot);
@@ -1810,14 +1944,96 @@ static int shell_component_apply(const char *dir)
                 "error: shell component apply failed at step "
                 "verify (registry %s=%s, expected %s)\n",
                 slot, check ? check : "stock", id);
-        free(check); free(id); free(slot);
+        free(check); free(prev); free(id); free(slot);
         return 1;
     }
     free(check);
-    printf("slot=%s id=%s installed=1 enabled=1\n", slot, id);
-    printf("the shell applies it live and hides the stock %s; "
+    /* Launch it ourselves (appd LAUNCH) instead of trusting the
+     * shell's registry poll: close any running instance first so
+     * the new bundle/position takes effect, clear the stale ready
+     * file so frame=1 can only come from THIS launch, then wait
+     * for the host's first-frame proof. */
+    printf("step=launch id=%s\n", id);
+    fflush(stdout);
+    const char *running[2] = { prev, id };
+    for (int i = 0; i < 2; i++) {
+        if (!running[i] || (i == 1 && prev && strcmp(prev, id) == 0))
+            continue;
+        if (component_alive(running[i])) {
+            char *close_argv[] = { (char *)"sevyn", (char *)"app",
+                                   (char *)"close",
+                                   (char *)running[i], NULL };
+            cmd_app_close(4, close_argv);
+            for (int w = 0; w < 20 && component_alive(running[i]); w++)
+                usleep(100000);
+        }
+    }
+    {
+        char ready[PATH_MAX];
+        slot_ready_path(slot, ready, sizeof(ready));
+        unlink(ready);
+    }
+    const char *fail_reason = NULL;
+    {
+        char *launch_argv[] = { (char *)"sevyn", (char *)"app",
+                                (char *)"launch", id, NULL };
+        if (cmd_app_launch(4, launch_argv) != 0)
+            fail_reason = "launch-failed (appd unreachable or "
+                          "refused LAUNCH; see its output above)";
+    }
+    if (!fail_reason) {
+        printf("step=verify-frame slot=%s (waiting for first "
+               "frame)\n", slot);
+        fflush(stdout);
+        long timeout_ms = 15000;
+        const char *tmo = getenv("SEVYN_SLOT_READY_TIMEOUT_MS");
+        if (tmo && *tmo) {
+            long v = atol(tmo);
+            if (v > 0)
+                timeout_ms = v;
+        }
+        int seen_alive = 0;
+        for (long waited = 0;; waited += 200) {
+            if (slot_ready(slot))
+                break;
+            if (component_alive(id))
+                seen_alive = 1;
+            else if (seen_alive) {
+                fail_reason = "component exited before its first "
+                              "frame";
+                break;
+            }
+            if (waited >= timeout_ms) {
+                fail_reason = "no first frame within the timeout "
+                              "(ready file never carried frame=1)";
+                break;
+            }
+            usleep(200000);
+        }
+    }
+    if (fail_reason) {
+        /* Roll back: registry to its previous value (or stock),
+         * close the component, and fail WITHOUT enabled=1 — the
+         * AI must never report a dock that is not on screen. */
+        shell_components_write(slot, prev);
+        if (component_alive(id)) {
+            char *close_argv[] = { (char *)"sevyn", (char *)"app",
+                                   (char *)"close", id, NULL };
+            cmd_app_close(4, close_argv);
+        }
+        fprintf(stderr,
+                "error: shell component apply failed "
+                "step=verify-frame slot=%s id=%s reason=%s; "
+                "registry rolled back to %s\n",
+                slot, id, fail_reason, prev ? prev : "stock");
+        free(prev); free(id); free(slot);
+        return 1;
+    }
+    printf("slot=%s id=%s installed=1 enabled=1 frame=1\n", slot, id);
+    printf("the shell hides the stock %s; "
            "revert with: sevyn shell reset\n",
            slot);
+    free(prev);
     free(id);
     free(slot);
     return 0;
@@ -1924,6 +2140,8 @@ static int shell_component_create(int argc, char **argv)
     }
     char glyph[2] = { (char)toupper((unsigned char)name[0]), '\0' };
     char manifest[1024];
+    /* A dock declares its preferred edge; the user's explicit
+     * `sevyn shell dock-position` setting overrides it. */
     snprintf(manifest, sizeof(manifest),
              "{\n"
              "  \"id\": \"%s\",\n"
@@ -1933,9 +2151,13 @@ static int shell_component_create(int argc, char **argv)
              "  \"glyph\": \"%s\",\n"
              "  \"kind\": \"shell-component\",\n"
              "  \"slot\": \"%s\",\n"
+             "%s"
              "  \"permissions\": [\"status.read\", \"cli.exec\"]\n"
              "}\n",
-             id, name, glyph, slot);
+             id, name, glyph, slot,
+             strcmp(slot, "dock") == 0
+                 ? "  \"dockPosition\": \"bottom\",\n"
+                 : "");
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/manifest.json", argv[4]);
     if (shell_write_file(path, manifest) != 0) {
@@ -2039,6 +2261,26 @@ static int cmd_shell_component(int argc, char **argv)
                argv[4], argv[5]);
         return 0;
     }
+    if (strcmp(verb, "status") == 0) {
+        if (argc != 5 || !shell_slot_valid(argv[4])) {
+            fprintf(stderr,
+                    "error: usage: sevyn shell component status "
+                    "<slot> (slots: dock top-bar launcher "
+                    "control-center notification-center "
+                    "desktop-widget; lock is never replaceable)\n");
+            return 1;
+        }
+        char *v = shell_component_get(argv[4]);
+        char *pos = dock_position_effective(v);
+        printf("slot=%s id=%s enabled=%d alive=%d ready=%d "
+               "position=%s\n",
+               argv[4], v ? v : "stock", v ? 1 : 0,
+               v && component_alive(v) ? 1 : 0,
+               slot_ready(argv[4]) ? 1 : 0, pos);
+        free(pos);
+        free(v);
+        return 0;
+    }
     if (strcmp(verb, "disable") == 0) {
         if (argc != 5 || !shell_slot_valid(argv[4]))
             return usage();
@@ -2080,9 +2322,29 @@ static int cmd_shell(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[2], "component") == 0)
         return cmd_shell_component(argc, argv);
+    if (argc >= 3 && strcmp(argv[2], "dock-position") == 0) {
+        if (argc == 3) {
+            char *v = settings_value_dup("dockPosition");
+            printf("dockPosition=%s\n", v ? v : "bottom");
+            free(v);
+            return 0;
+        }
+        if (argc != 4 || !valid_dock_position(argv[3])) {
+            fprintf(stderr,
+                    "error: dockPosition must be bottom|left|right\n");
+            return 1;
+        }
+        if (settings_set_value("dockPosition", argv[3]) != 0)
+            return 1;
+        printf("dockPosition=%s\n", argv[3]);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[2], "reset") == 0) {
         unlink(shell_components_path());
+        if (settings_set_value("dockPosition", "bottom") != 0)
+            return 1;
         printf("shell components reset to stock\n");
+        printf("dockPosition=bottom\n");
         return 0;
     }
     if (argc != 3)
@@ -4271,6 +4533,12 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_IDLE_SUSPEND_BATTERY_MINS "15"
 #define DEFAULT_IDLE_SUSPEND_AC_MINS "30"
 #define DEFAULT_LID_ACTION "suspend"
+/* Where the dock sits (bottom|left|right). Only an EXPLICITLY set
+ * value is written to settings.json (see settings_t): when the key
+ * is absent, a dock component manifest's dockPosition preference
+ * wins over this default, so an unrelated settings write must not
+ * cement "bottom" over the manifest. */
+#define DEFAULT_DOCK_POSITION "bottom"
 
 static const char *settings_path(void)
 {
@@ -4596,6 +4864,7 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"idleSuspendAcMins", DEFAULT_IDLE_SUSPEND_AC_MINS,
      valid_idle_suspend_mins},
     {"lidAction", DEFAULT_LID_ACTION, valid_lid_action},
+    {"dockPosition", DEFAULT_DOCK_POSITION, valid_dock_position},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 
@@ -4623,6 +4892,11 @@ static const settings_key_def *settings_key_def_for(const char *key)
  * with free_settings(). */
 typedef struct {
     char *values[SETTINGS_NKEYS];
+    /* 1 when dockPosition was present (and valid) in the file or
+     * set through settings_set_value. write_settings omits the key
+     * otherwise, keeping "never set" distinguishable from an
+     * explicit "bottom" for the manifest-preference fallback. */
+    int dock_position_explicit;
 } settings_t;
 
 static void free_settings(settings_t *s)
@@ -4633,6 +4907,7 @@ static void free_settings(settings_t *s)
 
 static void read_settings(settings_t *s)
 {
+    s->dock_position_explicit = 0;
     for (size_t i = 0; i < SETTINGS_NKEYS; i++)
         s->values[i] = strdup(SETTINGS_KEYS[i].def);
     char *text = read_file_cap(settings_path(), 8192);
@@ -4646,6 +4921,8 @@ static void read_settings(settings_t *s)
             if (SETTINGS_KEYS[i].valid(v)) {
                 free(s->values[i]);
                 s->values[i] = v;
+                if (strcmp(SETTINGS_KEYS[i].key, "dockPosition") == 0)
+                    s->dock_position_explicit = 1;
             } else {
                 free(v);
             }
@@ -4671,9 +4948,14 @@ static int write_settings(const settings_t *s)
         return -1;
     }
     fprintf(f, "{");
+    int first = 1;
     for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
-        fprintf(f, "%s\"%s\": \"%s\"", i == 0 ? "" : ", ",
+        if (!s->dock_position_explicit &&
+            strcmp(SETTINGS_KEYS[i].key, "dockPosition") == 0)
+            continue;
+        fprintf(f, "%s\"%s\": \"%s\"", first ? "" : ", ",
                 SETTINGS_KEYS[i].key, s->values[i]);
+        first = 0;
     }
     fprintf(f, "}\n");
     if (fclose(f) != 0) {
@@ -4698,6 +4980,39 @@ static const char *settings_get_value(const settings_t *s, const char *key)
             return s->values[i];
     }
     return NULL;
+}
+
+/* Stored value or default, malloc'd (forward-declared for the
+ * shell verbs above the settings code). */
+static char *settings_value_dup(const char *key)
+{
+    settings_t s;
+    read_settings(&s);
+    const char *v = settings_get_value(&s, key);
+    char *out = v ? strdup(v) : NULL;
+    free_settings(&s);
+    return out;
+}
+
+/* The value only when the key is present and valid in the file,
+ * else NULL — "never set" stays distinguishable from the default. */
+static char *settings_explicit_value_dup(const char *key)
+{
+    const settings_key_def *def = settings_key_def_for(key);
+    if (!def)
+        return NULL;
+    char *text = read_file_cap(settings_path(), 8192);
+    if (!text)
+        return NULL;
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    char *v = json_string_after(text, NULL, pattern);
+    free(text);
+    if (v && !def->valid(v)) {
+        free(v);
+        return NULL;
+    }
+    return v;
 }
 
 static int cmd_settings_get(const char *key)
@@ -4726,6 +5041,8 @@ static int settings_set_value(const char *key, const char *value)
             s.values[i] = strdup(value);
         }
     }
+    if (strcmp(key, "dockPosition") == 0)
+        s.dock_position_explicit = 1;
     int rc = write_settings(&s);
     free_settings(&s);
     return rc;
@@ -4748,6 +5065,9 @@ static int cmd_settings_set(const char *key, const char *value)
                     "error: accent must be neutral|violet|coral|teal|rose|sky\n");
         } else if (strcmp(key, "filesView") == 0) {
             fprintf(stderr, "error: filesView must be list|grid\n");
+        } else if (strcmp(key, "dockPosition") == 0) {
+            fprintf(stderr,
+                    "error: dockPosition must be bottom|left|right\n");
         } else {
             fprintf(stderr, "error: invalid value for %s\n", key);
         }

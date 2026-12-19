@@ -5,7 +5,9 @@ Covers the registry verbs, the dock scaffold (a real dock template
 over the live useApps() list, clean manifest), and the one-verb
 apply path end to end: build (fake toolchain script) -> keygen ->
 sign (the real sign-bundle.mjs, signature v2) -> install (fake
-appd socket) -> enable -> registry verified. This is the path the
+appd socket) -> enable -> launch -> first-frame ready file
+verified (and rolled back when no frame ever paints). Also the
+dock-position verb/status line. This is the path the
 on-device AI runs for "build me a dock"; before it existed the AI
 reached for `app build`, which produces an unsigned bundle the
 loader refuses for shell components.
@@ -44,7 +46,13 @@ with tempfile.TemporaryDirectory() as td:
         capture_output=True, text=True)
     check("builds", r.returncode == 0, r.stderr[-500:])
     env = {**os.environ,
-           "SEVYN_SHELL_COMPONENTS_PATH": str(td / "shell/components.json")}
+           "SEVYN_SHELL_COMPONENTS_PATH": str(td / "shell/components.json"),
+           "SEVYN_SETTINGS_PATH": str(td / "settings.json"),
+           "SEVYN_SLOT_READY_DIR": str(td / "ready"),
+           "SEVYN_RUN_DIR": str(td / "run"),
+           "SEVYN_APPS_DIR": str(td / "apps")}
+    (td / "ready").mkdir()
+    (td / "run").mkdir()
 
     def run(*a, extra_env=None):
         e = {**env, **(extra_env or {})}
@@ -67,6 +75,35 @@ with tempfile.TemporaryDirectory() as td:
     r = run("shell", "component", "list")
     check("reset stock", "top-bar=stock" in r.stdout, r.stdout)
 
+    # --- dock position + component status ---
+    r = run("shell", "dock-position")
+    check("dock-position default bottom",
+          r.stdout.strip() == "dockPosition=bottom", r.stdout)
+    r = run("shell", "dock-position", "left")
+    check("dock-position set left",
+          r.returncode == 0
+          and r.stdout.strip() == "dockPosition=left",
+          r.stdout + r.stderr)
+    r = run("shell", "dock-position", "top")
+    check("dock-position rejects top", r.returncode != 0)
+    r = run("shell", "component", "status", "dock")
+    check("status stock line",
+          "slot=dock id=stock enabled=0 alive=0 ready=0 "
+          "position=left" in r.stdout, r.stdout)
+    check("status exit 0 for valid slot", r.returncode == 0)
+    r = run("shell", "component", "status", "lock")
+    check("status lock rejected", r.returncode != 0)
+    # An unrelated settings write must not cement dockPosition:
+    # absent key = manifest preference may still win.
+    (td / "settings.json").unlink()
+    run("settings", "set", "mode", "light")
+    check("unrelated set leaves dockPosition unset",
+          "dockPosition" not in (td / "settings.json").read_text())
+    run("shell", "reset")
+    r = run("shell", "dock-position")
+    check("reset restores dockPosition=bottom",
+          r.stdout.strip() == "dockPosition=bottom", r.stdout)
+
     # --- dock scaffold: real template, clean manifest ---
     d = td / "my-dock"
     r = run("shell", "component", "create", str(d), "--slot", "dock")
@@ -82,6 +119,8 @@ with tempfile.TemporaryDirectory() as td:
           raw_manifest.count('"permissions"') == 1, raw_manifest)
     check("manifest permissions",
           m.get("permissions") == ["status.read", "cli.exec"], str(m))
+    check("dock manifest declares dockPosition bottom",
+          m.get("dockPosition") == "bottom", str(m))
     index = (d / "index.tsx").read_text()
     check("dock template uses live apps",
           "useApps" in index and "@sevynos/shell" in index)
@@ -143,10 +182,16 @@ with tempfile.TemporaryDirectory() as td:
         f'*) exec {node} "$@" ;; esac\n')
     wrapper.chmod(0o755)
 
-    # Fake appd: one INSTALL line in, OK reply out. Records lines.
+    # Fake appd: INSTALL/LAUNCH/CLOSE in, OK reply out. LAUNCH
+    # spawns a sleeper as the component process, writes its
+    # pidfile, and (unless suppressed) the slot ready file with
+    # frame=1, like the host does after the first frame. CLOSE
+    # kills and reaps it. Records lines.
     sock_path = td / "apps.sock"
     received = []
     stop = threading.Event()
+    suppress_ready = threading.Event()
+    procs = {}
 
     def appd():
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -158,9 +203,25 @@ with tempfile.TemporaryDirectory() as td:
                 conn, _ = srv.accept()
             except socket.timeout:
                 continue
-            data = conn.recv(65536).decode()
-            received.append(data.strip())
-            conn.sendall(b"OK installed my-dock\n")
+            data = conn.recv(65536).decode().strip()
+            received.append(data)
+            verb, _, arg = data.partition(" ")
+            if verb == "LAUNCH":
+                proc = subprocess.Popen(["sleep", "30"])
+                procs[arg] = proc
+                (td / "run" / f"{arg}.pid").write_text(str(proc.pid))
+                if arg == "my-dock" and not suppress_ready.is_set():
+                    (td / "ready" / "dock.ready").write_text(
+                        "frame=1\n")
+                conn.sendall(f"OK launched {arg}\n".encode())
+            elif verb == "CLOSE":
+                proc = procs.pop(arg, None)
+                if proc:
+                    proc.terminate()
+                    proc.wait()
+                conn.sendall(f"OK closed {arg}\n".encode())
+            else:
+                conn.sendall(b"OK installed my-dock\n")
             conn.close()
         srv.close()
 
@@ -178,11 +239,37 @@ with tempfile.TemporaryDirectory() as td:
     check("apply succeeds", r.returncode == 0, r.stdout + r.stderr)
     check("apply proof lines",
           "installed=1" in r.stdout and "enabled=1" in r.stdout
+          and "frame=1" in r.stdout
           and "slot=dock" in r.stdout and "id=my-dock" in r.stdout,
           r.stdout)
     check("apply installed via appd",
           any(line.startswith("INSTALL ") for line in received),
           str(received))
+    check("apply launched via appd",
+          any(line == "LAUNCH my-dock" for line in received),
+          str(received))
+    r = run("shell", "component", "status", "dock")
+    check("status after apply",
+          "slot=dock id=my-dock enabled=1 alive=1 ready=1 "
+          "position=bottom" in r.stdout, r.stdout)
+
+    # No first frame: apply must roll back, exit 1, and never
+    # print enabled=1 (the stale ready file from the good apply
+    # above must not count — apply clears it before launching).
+    suppress_ready.set()
+    r = run("shell", "component", "apply", str(d),
+            extra_env={**apply_env,
+                       "SEVYN_SLOT_READY_TIMEOUT_MS": "600"})
+    suppress_ready.clear()
+    check("apply without frame fails", r.returncode != 0,
+          r.stdout + r.stderr)
+    check("apply without frame names verify-frame",
+          "step=verify-frame" in r.stderr, r.stderr)
+    check("apply without frame never prints enabled=1",
+          "enabled=1" not in r.stdout, r.stdout)
+    r = run("shell", "component", "list")
+    check("apply without frame rolled registry back",
+          "dock=my-dock" in r.stdout, r.stdout)
     r = run("shell", "component", "list")
     check("apply enabled in registry", "dock=my-dock" in r.stdout, r.stdout)
     # The signed bundle really carries a v2 signature.
@@ -245,6 +332,9 @@ with tempfile.TemporaryDirectory() as td:
           and "shell component apply" in (r.stdout + r.stderr),
           r.stdout + r.stderr)
 
+    for proc in procs.values():
+        proc.terminate()
+        proc.wait()
     stop.set()
     thread.join(timeout=2)
 

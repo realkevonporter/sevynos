@@ -287,6 +287,29 @@ function readAccent(): string {
   return parseField(out, "accent") ?? "violet";
 }
 
+// Dock position (dock fix slice C): bottom / left / right, the
+// `dockPosition` setting the shell's registry sync reads every
+// 2 s. `sevyn shell dock-position` is the live verb (prints
+// dockPosition=..., setting it live-switches the stock dock and
+// relaunches a custom one); the settings key is the persisted
+// mirror the shell falls back to on an older CLI. Read the verb
+// first, then the setting; anything unknown reads as bottom.
+const DOCK_POSITION_OPTIONS = [
+  { label: "Bottom", value: "bottom" },
+  { label: "Left", value: "left" },
+  { label: "Right", value: "right" },
+];
+
+function readDockPositionSetting(): string {
+  const { out } = runCli("sevyn shell dock-position");
+  const fromVerb = parseField(out, "dockPosition");
+  if (fromVerb === "bottom" || fromVerb === "left" || fromVerb === "right") {
+    return fromVerb;
+  }
+  const setting = readSettingValue("dockPosition", "bottom");
+  return setting === "left" || setting === "right" ? setting : "bottom";
+}
+
 // Displays (HDMI P5): the compositor's display-status reply — the
 // arrangement mode, the extend side, and every output's geometry,
 // current mode, scale, and reported modes. Null when the
@@ -1311,6 +1334,13 @@ export function Settings(): React.ReactElement {
   // Settings door onto the one appearance source of truth.
   const [themeMode, setThemeMode] = React.useState<string>(() => readThemeMode());
   const [modeMessage, setModeMessage] = React.useState<string>("");
+  // Dock position (dock fix slice C): the Shell Components
+  // section's Bottom/Left/Right picker.
+  const [dockPosition, setDockPosition] = React.useState<string>(() =>
+    readDockPositionSetting(),
+  );
+  const [dockPositionMessage, setDockPositionMessage] =
+    React.useState<string>("");
   // The mockup palette, derived from the LIVE mode/accent state:
   // picking Light/Dark or an accent in Appearance repaints this
   // window the moment it changes (the shell-wide apply is S2).
@@ -2130,6 +2160,30 @@ export function Settings(): React.ReactElement {
         : "Mode is " + current + ".",
     );
     Sevyn.log("SETTINGS mode=" + current);
+  }
+
+  // Dock position (dock fix slice C): persist the setting (the
+  // shell sync's fallback + the value across reboots), then the
+  // live verb so the dock moves now — a custom dock relaunches
+  // at the new edge behind the stock one. Either write landing
+  // is enough for the shell to pick it up within its 2 s sync;
+  // both failing reports the failure.
+  function setDockPositionTo(next: string): void {
+    const persisted = runCli("sevyn settings set dockPosition " + next);
+    if (persisted.code === 0) publishSettingChanged("dockPosition", next);
+    const live = runCli("sevyn shell dock-position " + next);
+    if (persisted.code !== 0 && live.code !== 0) {
+      setDockPositionMessage("Could not set the dock position.");
+      return;
+    }
+    const current = readDockPositionSetting();
+    setDockPosition(current);
+    setDockPositionMessage(
+      current === next
+        ? "Dock position set to " + next + "."
+        : "Dock position is " + current + ".",
+    );
+    Sevyn.log("SETTINGS dockPosition=" + current);
   }
 
   // Displays (HDMI P5): the arrangement + per-output mode. Each
@@ -5917,8 +5971,22 @@ export function Settings(): React.ReactElement {
               Replace the dock, top bar, launcher, Control Center, notification center, or desktop widgets with your own React Native components. The lock screen is never replaceable.
             </Text>
             <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 4 }}>
-              Build one with: sevyn shell component create ~/Projects/my-dock --slot dock, then sevyn shell component dev. Enable with sevyn shell component enable dock &lt;id&gt;. A component that fails to launch falls back to stock.
+              Build one with: sevyn shell component create ~/Projects/my-dock --slot dock, then sevyn shell component dev. Enable with sevyn shell component enable dock &lt;id&gt;. A component only replaces the stock one once it is actually on screen, and if it dies the stock component comes back right away while it relaunches.
             </Text>
+            <Text style={{ fontSize: 14, lineHeight: 20, color: palette.text, marginTop: 14 }}>
+              Dock position
+            </Text>
+            <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 2, marginBottom: 8 }}>
+              Where the dock sits. Applies live — a custom dock relaunches at the new edge.
+            </Text>
+            {segmentedControl(DOCK_POSITION_OPTIONS, dockPosition, (v) =>
+              setDockPositionTo(v),
+            )}
+            {dockPositionMessage !== "" ? (
+              <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 8 }}>
+                {dockPositionMessage}
+              </Text>
+            ) : null}
             <Pressable onPress={() => { try { runCli("sevyn shell reset"); } catch (e) {} }} style={{ marginTop: 12, paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, backgroundColor: palette.card2 }}>
               <Text style={{ fontSize: 14, fontWeight: "bold", color: palette.text }}>Reset shell components to stock</Text>
             </Pressable>

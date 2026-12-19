@@ -3611,75 +3611,138 @@ fi
 # root, which does not persist. The socket stays on /run (tmpfs,
 # recreated at boot). Log to /data/logs/tailscaled.log, same as
 # the other daemons. No join happens here unless the user already
-# joined: 1b re-joins from the /data/ai/relay.json marker below,
-# and until a first join `tailscale status` reports "Logged out.".
-# NO RESTART (known gap): init has no supervisor — if tailscaled
-# dies it stays dead until reboot. A watchdog is a follow-up; the
-# daemon's death is at least visible in its log + the missing
-# socket, and `sevyn tailscale status` reports it as unreachable.
+# joined: the supervisor re-joins from the /data/ai/relay.json
+# marker after every (re)start, and until a first join
+# `tailscale status` reports "Logged out.".
+# SUPERVISED: init restarts tailscaled forever with backoff
+# (2s doubling to a 30s cap, reset after a >60s run) — a dead
+# daemon used to stay dead until reboot, taking the relay (the
+# remote-recovery path) with it.
 # DNS note: tailscaled with DNS acceptance on would rewrite
 # /etc/resolv.conf to its MagicDNS resolver and fight udhcpc's
 # rewrites on every DHCP renewal — there is no DNS manager in the
-# image to arbitrate. The 1b join therefore defaults to
+# image to arbitrate. The re-join therefore defaults to
 # `tailscale up --accept-dns=false` (keep DHCP DNS, address the
 # device by its 100.x tailnet IP, give up MagicDNS names).
 mkdir -p /data/tailscale /data/logs
 TAILSCALED_VERSION=$(/usr/local/bin/tailscaled --version 2>/dev/null | head -n 1)
 echo "TAILSCALE tailscaled ${TAILSCALED_VERSION:-unknown}"
-/usr/local/bin/tailscaled --statedir /data/tailscale >/data/logs/tailscaled.log 2>&1 &
-echo "tailscaled started @ $(cut -d" " -f1 /proc/uptime)s"
-# AI relay 1b: re-join on boot (R6) — the /data/ai/relay.json marker
-# written by `sevyn tailscale up` is the user's persisted intent to
-# stay on the tailnet. If it exists, re-run `tailscale up` with the
-# stored login server (no auth key needed — the node key in
-# /data/tailscale re-authenticates) and --accept-dns=false (keep DHCP
-# DNS; see the DNS note above). Backgrounded with a retry loop, so a
-# slow daemon or a failing control plane cannot stall boot; the
-# result lands on the console (TAILSCALE re-join rc=) and in
-# tailscaled.log. A `sevyn tailscale down` removes the marker, so a
-# left tailnet stays left. The login server is pulled out of the
-# marker JSON with sed — the CLI writes it in a fixed format, so the
-# single-line pattern is stable.
-if [ -f /data/ai/relay.json ]; then
-  (
-    LOGIN_SERVER=$(sed -n 's/.*"login_server": *"\([^"]*\)".*/\1/p' /data/ai/relay.json)
-    if [ -n "$LOGIN_SERVER" ]; then
-      echo "TAILSCALE re-joining $LOGIN_SERVER"
-      RC=1
-      I=0
-      while [ "$I" -lt 5 ]; do
-        /usr/local/bin/tailscale up --login-server "$LOGIN_SERVER" --accept-dns=false >>/data/logs/tailscaled.log 2>&1
-        RC=$?
-        if [ "$RC" -eq 0 ]; then
-          break
+tailscaled_supervisor() {
+  _backoff=2
+  while true; do
+    _start=$(date +%s)
+    echo "TAILSCALE tailscaled starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/tailscaled.log
+    /usr/local/bin/tailscaled --statedir /data/tailscale >>/data/logs/tailscaled.log 2>&1 &
+    _pid=$!
+    echo "tailscaled started (pid $_pid) @ $(cut -d' ' -f1 /proc/uptime)s"
+    # AI relay 1b: re-join (R6) — the /data/ai/relay.json marker
+    # written by `sevyn tailscale up` is the user's persisted
+    # intent to stay on the tailnet. After every (re)start, re-run
+    # `tailscale up` with the stored login server (no auth key
+    # needed — the node key in /data/tailscale re-authenticates)
+    # and --accept-dns=false. Backgrounded with a retry loop, so a
+    # slow daemon or a failing control plane cannot stall boot or
+    # the supervisor; the result lands on the console (TAILSCALE
+    # re-join rc=) and in tailscaled.log. A `sevyn tailscale down`
+    # removes the marker, so a left tailnet stays left. The login
+    # server is pulled out of the marker JSON with sed — the CLI
+    # writes it in a fixed format, so the single-line pattern is
+    # stable.
+    if [ -f /data/ai/relay.json ]; then
+      (
+        LOGIN_SERVER=$(sed -n 's/.*"login_server": *"\([^"]*\)".*/\1/p' /data/ai/relay.json)
+        if [ -n "$LOGIN_SERVER" ]; then
+          echo "TAILSCALE re-joining $LOGIN_SERVER"
+          RC=1
+          I=0
+          while [ "$I" -lt 5 ]; do
+            /usr/local/bin/tailscale up --login-server "$LOGIN_SERVER" --accept-dns=false >>/data/logs/tailscaled.log 2>&1
+            RC=$?
+            if [ "$RC" -eq 0 ]; then
+              break
+            fi
+            I=$((I + 1))
+            sleep 2
+          done
+          echo "TAILSCALE re-join rc=$RC"
         fi
-        I=$((I + 1))
-        sleep 2
-      done
-      echo "TAILSCALE re-join rc=$RC"
+      ) &
     fi
-  ) &
-fi
-# AI relay 2: the relay agent (R6) — start it when the user enabled
-# it (`sevyn ai relay on` writes /data/ai/relay-agent.json). The
-# bind address comes from the tailnet (`tailscale ip -4`); the
-# backgrounded re-join above may still be in flight, so the address
-# may not exist yet — and if it does, the interface may not be fully
-# up. The agent retries its bind for up to 60s on failure, so a
-# slow re-join does not lose the agent; if `tailscale ip` gives
-# nothing at all, log and skip starting (the agent has no transport
-# without the mesh — starting it would fail outright). No restart
-# (same known gap as tailscaled): if the agent dies it stays dead
-# until reboot, visible in its log + the missing pidfile, and
-# `sevyn ai relay status` reports it as not running.
-if [ -f /data/ai/relay-agent.json ]; then
-  RELAY_IP=$(/usr/local/bin/tailscale ip -4 2>/dev/null | head -n 1 || true)
-  if [ -n "$RELAY_IP" ]; then
+    wait "$_pid"
+    _rc=$?
+    _ran=$(( $(date +%s) - _start ))
+    if [ "$_ran" -gt 60 ]; then
+      _backoff=2
+    fi
+    echo "TAILSCALE tailscaled exited rc=$_rc after ${_ran}s; restarting in ${_backoff}s"
+    echo "TAILSCALE tailscaled exited rc=$_rc after ${_ran}s; restarting in ${_backoff}s" >>/data/logs/tailscaled.log
+    sleep "$_backoff"
+    _backoff=$((_backoff * 2))
+    if [ "$_backoff" -gt 30 ]; then
+      _backoff=30
+    fi
+  done
+}
+tailscaled_supervisor &
+# AI relay 2: the relay agent (R6) — supervised, when the user
+# enabled it (`sevyn ai relay on` writes /data/ai/relay-agent.json).
+# The bind address comes from the tailnet (`tailscale ip -4`), and
+# the re-join above is asynchronous: the address may not exist for
+# a while after boot. The old one-shot start skipped the agent
+# entirely when the address was not there yet (the init race that
+# left the relay dead until reboot). Now the supervisor polls for
+# the address every 2s, indefinitely while the marker exists,
+# starts the agent bound to it, and restarts it with backoff
+# (2s doubling to 30s, reset after a >60s run) when it exits.
+# Removing the marker (`sevyn ai relay off`) stops the agent and
+# the supervisor.
+relay_agent_supervisor() {
+  _backoff=2
+  while [ -f /data/ai/relay-agent.json ]; do
+    RELAY_IP=""
+    while [ -f /data/ai/relay-agent.json ] && [ -z "$RELAY_IP" ]; do
+      RELAY_IP=$(/usr/local/bin/tailscale ip -4 2>/dev/null | head -n 1 || true)
+      if [ -z "$RELAY_IP" ]; then
+        sleep 2
+      fi
+    done
+    if [ ! -f /data/ai/relay-agent.json ]; then
+      break
+    fi
+    _start=$(date +%s)
     echo "RELAY agent starting (bind $RELAY_IP:17893)"
-    /usr/local/bin/sevyn-relay --bind "$RELAY_IP" --port 17893 >/data/logs/sevyn-relay.log 2>&1 &
-  else
-    echo "RELAY agent not started: no tailnet address yet (re-join still in flight?)"
-  fi
+    echo "RELAY agent starting (bind $RELAY_IP:17893)" >>/data/logs/sevyn-relay.log
+    /usr/local/bin/sevyn-relay --bind "$RELAY_IP" --port 17893 >>/data/logs/sevyn-relay.log 2>&1 &
+    _pid=$!
+    while kill -0 "$_pid" 2>/dev/null; do
+      if [ ! -f /data/ai/relay-agent.json ]; then
+        echo "RELAY agent stopping (marker removed)"
+        kill "$_pid" 2>/dev/null || true
+        break
+      fi
+      sleep 2
+    done
+    wait "$_pid" 2>/dev/null
+    _rc=$?
+    if [ ! -f /data/ai/relay-agent.json ]; then
+      break
+    fi
+    _ran=$(( $(date +%s) - _start ))
+    if [ "$_ran" -gt 60 ]; then
+      _backoff=2
+    fi
+    echo "RELAY agent exited rc=$_rc after ${_ran}s; restarting in ${_backoff}s"
+    echo "RELAY agent exited rc=$_rc after ${_ran}s; restarting in ${_backoff}s" >>/data/logs/sevyn-relay.log
+    sleep "$_backoff"
+    _backoff=$((_backoff * 2))
+    if [ "$_backoff" -gt 30 ]; then
+      _backoff=30
+    fi
+  done
+  echo "RELAY agent supervisor stopping (marker removed)"
+}
+if [ -f /data/ai/relay-agent.json ]; then
+  relay_agent_supervisor &
 fi
 # Sevyn Code (M4 + IDE Slice D): code-server serves the IDE on
 # 127.0.0.1:8080 (localhost only). --auth none: the IDE is local

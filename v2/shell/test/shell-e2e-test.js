@@ -5021,6 +5021,243 @@ check("status push re-renders the tray", () => {
     );
   });
 
+  // Custom shell components watchdog + dock position (dock fix
+  // slice C): a fresh shell mount in its own vm context with fake
+  // timers + a fake clock, so the 2 s registry sync, the ~15 s
+  // ready grace, and the 30 s relaunch backoff run in
+  // milliseconds. The exec handler is stateful: the registry
+  // list, the slot status, and the dock position are flipped
+  // between ticks the way appd / Settings flip them on device.
+  // MessageChannel is passed so React's scheduler never falls
+  // back to the fake setTimeout.
+  const wd = {
+    list: "dock=my-dock\n",
+    alive: 1,
+    ready: 0,
+    position: "bottom",
+    launches: [],
+    closes: [],
+  };
+  let wdNow = 1700000000000;
+  const wdTimers = new Map();
+  let wdTimerSeq = 0;
+  const wdSandbox = {
+    module: { exports: {} },
+    console,
+    queueMicrotask: global.queueMicrotask,
+    MessageChannel,
+    setTimeout: (fn, ms, ...args) => {
+      const id = ++wdTimerSeq;
+      wdTimers.set(id, { fn, at: wdNow + (ms || 0), args });
+      return id;
+    },
+    clearTimeout: (id) => wdTimers.delete(id),
+    Date: class extends Date {
+      constructor(...args) {
+        super(...(args.length ? args : [wdNow]));
+      }
+      static now() {
+        return wdNow;
+      }
+    },
+    // No setInterval/clearInterval — see makeDialogContext.
+  };
+  vm.createContext(wdSandbox);
+  vm.runInContext(overlayMockSrc, wdSandbox, { filename: "mock-sevyn.js" });
+  const wdSevyn = wdSandbox.module.exports;
+  wdSandbox.Sevyn = wdSevyn;
+  wdSevyn.width = 1024;
+  wdSevyn.height = 768;
+  wdSevyn._execHandler = (cmd) => {
+    if (cmd === "sevyn shell component list") return "0\n" + wd.list;
+    if (cmd === "sevyn shell component status dock")
+      return (
+        "0\nslot=dock\nid=my-dock\nenabled=1\nalive=" +
+        wd.alive +
+        "\nready=" +
+        wd.ready +
+        "\nposition=" +
+        wd.position +
+        "\n"
+      );
+    if (cmd === "sevyn shell dock-position")
+      return "0\ndockPosition=" + wd.position + "\n";
+    if (cmd === "sevyn settings get dockPosition")
+      return "0\ndockPosition=" + wd.position + "\n";
+    if (cmd.startsWith("sevyn app launch ")) {
+      wd.launches.push(cmd.slice("sevyn app launch ".length));
+      return "0\n";
+    }
+    if (cmd.startsWith("sevyn app close ")) {
+      wd.closes.push(cmd.slice("sevyn app close ".length));
+      return "0\n";
+    }
+    if (cmd === "sevyn settings get onboardingCompleted")
+      return "0\nonboardingCompleted=1\n";
+    if (cmd === "sevyn onboarding skip") return "0\nskip=0\n";
+    return "0\n";
+  };
+  const wdAdvance = async (ms) => {
+    const target = wdNow + ms;
+    for (;;) {
+      let next = null;
+      for (const [id, t] of wdTimers) {
+        if (t.at <= target && (next === null || t.at < next.t.at)) {
+          next = { id, t };
+        }
+      }
+      if (next === null) break;
+      wdTimers.delete(next.id);
+      wdNow = next.t.at;
+      next.t.fn(...next.t.args);
+      await flush(2);
+    }
+    wdNow = target;
+    await flush(2);
+  };
+  const wdTiles = () => tiles(wdSevyn._presents[wdSevyn._presents.length - 1].ops);
+  vm.runInContext(bundle, wdSandbox, { filename: "shell.js" });
+  await flush();
+
+  await checkAsync(
+    "watchdog: launch ack alone does not hide the stock dock (ready gate)",
+    async () => {
+      assert.deepEqual(wd.launches, ["my-dock"], "launched once at mount");
+      assert.ok(wdTiles().length > 0, "stock dock still up while not ready");
+      await wdAdvance(2000);
+      assert.ok(wdTiles().length > 0, "stock dock still up after a not-ready tick");
+      assert.deepEqual(wd.launches, ["my-dock"], "no relaunch while pending");
+      assert.ok(
+        !wdSevyn._logs.some((l) => l.includes("component dock=my-dock live")),
+        "not live yet, logs=" + JSON.stringify(wdSevyn._logs),
+      );
+    },
+  );
+  await checkAsync("watchdog: ready=1 promotes, stock dock hides", async () => {
+    wd.ready = 1;
+    await wdAdvance(2000);
+    assert.equal(wdTiles().length, 0, "stock dock hidden once ready");
+    assert.ok(
+      wdSevyn._logs.some((l) => l === "SHELL component dock=my-dock live"),
+      "live logged, logs=" + JSON.stringify(wdSevyn._logs),
+    );
+  });
+  await checkAsync(
+    "watchdog: dead live component falls back to stock at once, relaunch backs off",
+    async () => {
+      wd.alive = 0;
+      wd.ready = 0;
+      await wdAdvance(2000);
+      assert.ok(wdTiles().length > 0, "stock dock back the tick it died");
+      assert.ok(
+        wdSevyn._logs.some(
+          (l) => l === "SHELL component dock=my-dock dead, stock fallback",
+        ),
+        "dead fallback logged, logs=" + JSON.stringify(wdSevyn._logs),
+      );
+      assert.deepEqual(wd.closes, ["my-dock"], "dead component closed");
+      await wdAdvance(10000);
+      assert.deepEqual(wd.launches, ["my-dock"], "no relaunch inside the backoff");
+      wd.alive = 1;
+      wd.ready = 1;
+      // Land just past the relaunch tick (death + 30 s) but
+      // before the next tick can promote it.
+      await wdAdvance(21000);
+      assert.deepEqual(
+        wd.launches,
+        ["my-dock", "my-dock"],
+        "relaunched after the 30 s backoff",
+      );
+      assert.ok(wdTiles().length > 0, "stock covers the relaunch until ready");
+      await wdAdvance(2000);
+      assert.equal(wdTiles().length, 0, "relaunched component live again");
+    },
+  );
+  await checkAsync(
+    "dock position: switching edge relaunches the custom dock behind stock",
+    async () => {
+      wd.position = "left";
+      await wdAdvance(2000);
+      assert.deepEqual(
+        wd.launches,
+        ["my-dock", "my-dock", "my-dock"],
+        "custom dock relaunched at the new edge",
+      );
+      const leftTiles = wdTiles();
+      assert.ok(leftTiles.length > 0, "stock dock covers the switch");
+      assert.ok(
+        leftTiles.every((t) => t.x < 128),
+        "stock dock on the left edge, tiles=" + JSON.stringify(leftTiles),
+      );
+      const ys = new Set(leftTiles.map((t) => t.y));
+      assert.equal(ys.size, leftTiles.length, "tiles stack vertically");
+      await wdAdvance(2000);
+      assert.equal(wdTiles().length, 0, "custom dock live at the left edge");
+    },
+  );
+  await checkAsync(
+    "dock position: stock pill anchors left, right, then bottom",
+    async () => {
+      wd.list = "";
+      await wdAdvance(2000);
+      let stock = wdTiles();
+      assert.ok(stock.length > 0, "stock dock back after revert");
+      assert.ok(
+        stock.every((t) => t.x < 128),
+        "left stock dock, tiles=" + JSON.stringify(stock),
+      );
+      wd.position = "right";
+      await wdAdvance(2000);
+      stock = wdTiles();
+      assert.ok(
+        stock.every((t) => t.x > 1024 - 128),
+        "right stock dock, tiles=" + JSON.stringify(stock),
+      );
+      assert.equal(
+        new Set(stock.map((t) => t.y)).size,
+        stock.length,
+        "right tiles stack vertically",
+      );
+      wd.position = "bottom";
+      await wdAdvance(2000);
+      stock = wdTiles();
+      assert.ok(
+        stock.every((t) => t.y > 768 - 128),
+        "bottom stock dock, tiles=" + JSON.stringify(stock),
+      );
+      assert.equal(
+        new Set(stock.map((t) => t.x)).size,
+        stock.length,
+        "bottom tiles run horizontally",
+      );
+    },
+  );
+  await checkAsync(
+    "watchdog: pending past the grace is a failed attempt, stock throughout",
+    async () => {
+      wd.list = "dock=my-dock\n";
+      wd.alive = 1;
+      wd.ready = 0;
+      const launchesBefore = wd.launches.length;
+      await wdAdvance(2000);
+      assert.equal(wd.launches.length, launchesBefore + 1, "launched");
+      assert.ok(wdTiles().length > 0, "stock up while pending");
+      await wdAdvance(16000);
+      assert.ok(
+        wdSevyn._logs.some(
+          (l) => l === "SHELL component dock=my-dock not ready, stock fallback",
+        ),
+        "grace expiry logged, logs=" + JSON.stringify(wdSevyn._logs),
+      );
+      assert.ok(wdTiles().length > 0, "stock never hid");
+      assert.equal(
+        wd.launches.length,
+        launchesBefore + 1,
+        "no relaunch inside the backoff",
+      );
+    },
+  );
+
   console.log(`\n${passed} shell e2e checks passed`);
   // The tray clock holds a recurring 30 s timer (as the real shell
   // would — the host process lives forever), so the Node event loop
