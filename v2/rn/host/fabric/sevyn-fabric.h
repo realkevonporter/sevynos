@@ -187,6 +187,19 @@ class FabricRuntime {
       const std::string& type, double x, double y, uint32_t button, bool pressed,
       bool shift, bool ctrl, bool alt, bool meta);
 
+  // Feed one raw multi-touch point change (nav slice): `type` is
+  // "down" / "move" / "up" / "cancel", `id` the wl_touch point id.
+  // All active points ride every TouchEvent (touches/targetTouches
+  // = active set, changedTouches = the point that changed), so JS
+  // pinch/rotation recognisers finally see two fingers. The first
+  // finger resolves the target (same hit-test as dispatchPointer);
+  // later fingers join that target's stream, as on a real platform
+  // where the responder owns the gesture. Single-finger drag past
+  // the threshold drag-scrolls like the mouse; two fingers never
+  // scroll (that stream is a pinch). Runs on the JS thread.
+  __attribute__((weak)) void dispatchTouch(
+      const std::string& type, int id, double x, double y);
+
   // Sevyn Maps S5: render dirty map sessions (gesture frames) and
   // re-present when one published. Called by the host's main loop
   // each tick, next to drainAnimationFrames(). A no-op when no map

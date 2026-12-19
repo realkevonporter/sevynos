@@ -1,9 +1,17 @@
-// SevynOS W7 Wave A — react-native-gesture-handler, SevynOS-side.
+// SevynOS — react-native-gesture-handler, SevynOS-side
+// (real-not-shims nav slice). Byte-identical in v2/tokrah/shim
+// and v2/app-build/stubs — user apps previously got a 75-line
+// no-op; now they get the same recognisers Tokrah gets.
 //
-// There is no native gesture recogniser in the SevynOS host, so this
-// module implements the RNGH public API in plain JS on top of the
-// touch events the host already delivers (onTouchStart/Move/End/
-// Cancel). GestureDetector injects those handlers into its single
+// Host backing: Fabric delivers real multi-touch TouchEvents
+// (wl_touch points, identifier per finger — pinch/rotation fire
+// on device), left-button mouse as touch, right/middle as
+// pointer-only, hover as pointer-only. Recognisers run in JS on
+// those events (onTouchStart/Move/End/Cancel); there is no
+// separate native recogniser thread, so callbacks are JS-thread
+// (runOnJS is a no-op because everything already runs there).
+// Force touch and trackpad two-finger have no hardware/host
+// signal and warn once instead of faking it. GestureDetector injects those handlers into its single
 // child (preserving the child's layout/props and chaining any
 // handlers the child already had); recognisers run a small state
 // machine per gesture and fire the chainable callbacks with RNGH-
@@ -75,6 +83,16 @@ const State = {
   END: 5,
 };
 const Directions = { RIGHT: 1, LEFT: 2, UP: 4, DOWN: 8 };
+// RNGH MouseButton bitmask values.
+const MouseButton = { LEFT: 1, RIGHT: 2, MIDDLE: 4 };
+const gestureWarnedOnce = new Set();
+function warnGestureOnce(key, message) {
+  if (gestureWarnedOnce.has(key)) return;
+  gestureWarnedOnce.add(key);
+  if (typeof console !== "undefined" && console.warn) {
+    console.warn("[sevynos-gesture] " + message);
+  }
+}
 const TouchEventType = {
   UNDETERMINED: 0,
   TOUCHES_DOWN: 1,
@@ -272,7 +290,14 @@ const Gesture = {
   Hover: () => makeGesture("hover"),
   Native: () => makeGesture("native"),
   Manual: () => makeGesture("manual"),
-  ForceTouch: () => makeGesture("tap"),
+  ForceTouch: () => {
+    warnGestureOnce(
+      "force-touch",
+      "ForceTouch: no force hardware signal on SevynOS; " +
+        "recogniser behaves as Tap and minForce is ignored",
+    );
+    return makeGesture("tap");
+  },
   Race: (...gs) => makeGesture("composed", gs, "race"),
   Simultaneous: (...gs) => makeGesture("composed", gs, "simultaneous"),
   Exclusive: (...gs) => makeGesture("composed", gs, "exclusive"),
@@ -793,6 +818,20 @@ function onTouchDown(rt, ctx) {
   const cfg = rt.gesture.config;
   const type = rt.gesture.type;
   if (cfg.enabled === false || type === "hover") return;
+  if (cfg.enableTrackpadTwoFingerGesture) {
+    warnGestureOnce(
+      "trackpad-two-finger",
+      "enableTrackpadTwoFingerGesture: wheel/trackpad scroll is " +
+        "host-owned on SevynOS and never reaches JS recognisers",
+    );
+  }
+  // mouseButton: only the configured button starts the gesture.
+  // Touch events carry no button (finger = left). Pointer-shaped
+  // events carry W3C button (0 left, 1 middle, 2 right).
+  if (cfg.mouseButton != null && ctx.button != null) {
+    const bit = ctx.button === 0 ? 1 : ctx.button === 2 ? 2 : ctx.button === 1 ? 4 : 0;
+    if (!(cfg.mouseButton & bit)) return;
+  }
   const c = centroidOf(ctx.touches, cfg.averageTouches);
   if (
     rt.phase === "idle" ||
@@ -1267,6 +1306,8 @@ function makeCtx(session, event, kind) {
     changed: changed,
     timestamp: timestamp,
     event: event,
+    button: native.button != null ? native.button : null,
+    pointerType: native.pointerType || null,
   };
   // Payloads should describe where the finger is/was even on the
   // final lift, when no touches remain down.
@@ -1453,6 +1494,17 @@ function GestureDetector(props) {
       );
       injected.onHoverIn = chain("onHoverIn", (e) => dispatchHover(session, e, "enter"));
       injected.onHoverOut = chain("onHoverOut", (e) =>
+        dispatchHover(session, e, "leave"),
+      );
+      // Fabric host delivers hover as pointer events (mouse move
+      // with no button held); RN View surfaces these props.
+      injected.onPointerEnter = chain("onPointerEnter", (e) =>
+        dispatchHover(session, e, "enter"),
+      );
+      injected.onPointerMove = chain("onPointerMove", (e) =>
+        dispatchHover(session, e, "move"),
+      );
+      injected.onPointerLeave = chain("onPointerLeave", (e) =>
         dispatchHover(session, e, "leave"),
       );
     }
@@ -1937,6 +1989,109 @@ const Swipeable = React.forwardRef((props, ref) => {
 Swipeable.displayName = "Swipeable";
 
 // ---------------------------------------------------------------------------
+// DrawerLayout: edge-pan drawer over the Pan recogniser. Real
+// open/close state, overlay, imperative openDrawer/closeDrawer,
+// onDrawerOpen/Close/StateChanged. Position left/right, width via
+// drawerWidth, lockMode honoured.
+const DrawerLayout = React.forwardRef((props, ref) => {
+  const [open, setOpen] = safeUseState(false);
+  const stateRef = safeUseRef(null);
+  if (!stateRef.current) stateRef.current = { offset: 0 };
+  const width = (props && props.drawerWidth) || 280;
+  const fromRight = props && props.drawerPosition === "right";
+  const locked =
+    props &&
+    (props.drawerLockMode === "locked-closed" || props.drawerLockMode === "locked-open");
+  const setDrawer = (next, source) => {
+    if (locked && source === "gesture") return;
+    setOpen(next);
+    if (props && props.onDrawerStateChanged) {
+      props.onDrawerStateChanged(next ? "Settling" : "Idle");
+    }
+    if (next && props && props.onDrawerOpen) props.onDrawerOpen();
+    if (!next && props && props.onDrawerClose) props.onDrawerClose();
+  };
+  safeUseImperativeHandle(ref, () => ({
+    openDrawer: () => setDrawer(true, "imperative"),
+    closeDrawer: () => setDrawer(false, "imperative"),
+  }));
+  const edgePan = Gesture.Pan()
+    .enabled(!locked)
+    .activeOffsetX(fromRight ? [-24, 10000] : [-10000, 24])
+    .onEnd((e) => {
+      if (!fromRight && e.translationX > width / 3) setDrawer(true, "gesture");
+      else if (fromRight && e.translationX < -width / 3) setDrawer(true, "gesture");
+      else if (open && !fromRight && e.translationX < -width / 3)
+        setDrawer(false, "gesture");
+      else if (open && fromRight && e.translationX > width / 3)
+        setDrawer(false, "gesture");
+    });
+  const navigation =
+    props && typeof props.renderNavigationView === "function"
+      ? props.renderNavigationView()
+      : null;
+  return React.createElement(
+    View,
+    { style: [{ flex: 1 }, props && props.style] },
+    React.createElement(
+      GestureDetector,
+      { gesture: edgePan },
+      React.createElement(View, { style: { flex: 1 } }, props && props.children),
+    ),
+    open
+      ? React.createElement(View, {
+          style: {
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.4)",
+          },
+          onTouchStart: () => setDrawer(false, "gesture"),
+        })
+      : null,
+    React.createElement(
+      View,
+      {
+        style: {
+          position: "absolute",
+          top: 0,
+          bottom: 0,
+          width: width,
+          [fromRight ? "right" : "left"]: open ? 0 : -width,
+          backgroundColor: (props && props.drawerBackgroundColor) || "#ffffff",
+        },
+      },
+      navigation,
+    ),
+  );
+});
+DrawerLayout.displayName = "DrawerLayout";
+DrawerLayout.positions = { Left: "left", Right: "right" };
+
+// createNativeWrapper: wraps a component so it participates in
+// gesture arbitration as a native handler (ScrollView etc.).
+function createNativeWrapper(Component, config) {
+  const Wrapped = React.forwardRef((props, ref) => {
+    const gesture = Gesture.Native()
+      .enabled(!props || props.enabled !== false)
+      .shouldCancelWhenOutside(!!(config && config.shouldCancelWhenOutside))
+      .disallowInterruption(!!(config && config.disallowInterruption));
+    return React.createElement(
+      GestureDetector,
+      { gesture: gesture },
+      React.createElement(Component, Object.assign({}, props, { ref: ref })),
+    );
+  });
+  Wrapped.displayName =
+    "createNativeWrapper(" +
+    (Component.displayName || Component.name || "Component") +
+    ")";
+  return Wrapped;
+}
+
+// ---------------------------------------------------------------------------
 const exportsObject = {
   Gesture,
   GestureDetector,
@@ -1967,6 +2122,9 @@ const exportsObject = {
   TouchableNativeFeedback,
   Pressable: RNGHPressable,
   Swipeable,
+  DrawerLayout,
+  createNativeWrapper,
+  MouseButton,
 };
 exportsObject.default = exportsObject;
 module.exports = exportsObject;

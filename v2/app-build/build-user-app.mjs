@@ -30,9 +30,10 @@
 // TextInput string constants), plus the P1-B stub set (stubs/ next to
 // this script): react-native-reanimated, react-native-gesture-handler,
 // react-native-safe-area-context, react-native-screens,
-// @expo/vector-icons — file copies of the Tokrah stubs, inert by
-// design (they never throw at load; animations complete instantly,
-// gestures are inert, safe-area insets are zero).
+// @expo/vector-icons — file copies of the Tokrah stubs. Gesture,
+// safe-area and screens are byte-identical to Tokrah's (nav slice:
+// real recognisers, host safe-area metrics, freeze/detents);
+// reanimated still completes animations instantly.
 // No typecheck on-device: esbuild strips types without checking.
 //
 // Validation mirrors the loader's manifest rules
