@@ -58,11 +58,9 @@ guint32 wpe_buffer_dma_buf_get_stride(WPEBufferDMABuf *buffer, guint plane);
 guint32 wpe_buffer_dma_buf_get_offset(WPEBufferDMABuf *buffer, guint plane);
 guint64 wpe_buffer_dma_buf_get_modifier(WPEBufferDMABuf *buffer);
 
+/* Real WPE 2.54: BufferSHM's only supported format. */
 typedef enum {
-    WPE_PIXEL_FORMAT_ARGB8888,
-    WPE_PIXEL_FORMAT_XRGB8888,
-    WPE_PIXEL_FORMAT_ABGR8888,
-    WPE_PIXEL_FORMAT_XBGR8888
+    WPE_PIXEL_FORMAT_ARGB8888
 } WPEPixelFormat;
 
 GBytes *wpe_buffer_shm_get_data(WPEBufferSHM *buffer);
