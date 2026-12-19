@@ -119,6 +119,8 @@ static void respond(long req, Json *result, const char *error)
 
 /* --- state ---------------------------------------------------------- */
 
+static char *g_load_error; /* last main-frame load failure, or NULL */
+
 static void push_state(bool force)
 {
     Tab *t = g_tab;
@@ -156,7 +158,6 @@ static void push_state(bool force)
     /* readerAvailable / pwaInstallable are probed by JS after load
      * (probe_page_features) and patched into the next state push. */
     extern bool g_reader_available, g_pwa_installable;
-static char *g_load_error; /* last main-frame load failure, or NULL */
     json_obj_set(s, "readerAvailable", json_new_bool(g_reader_available));
     json_obj_set(s, "pwaInstallable", json_new_bool(g_pwa_installable));
     json_obj_set(s, "trackersBlocked", json_new_num(t->trackers_this_nav));
@@ -173,7 +174,6 @@ static char *g_load_error; /* last main-frame load failure, or NULL */
     send_msg(msg);
 }
 bool g_reader_available, g_pwa_installable;
-static char *g_load_error; /* last main-frame load failure, or NULL */
 
 /* --- frames ----------------------------------------------------------- */
 
@@ -509,9 +509,15 @@ static void send_history_and_trackers(void)
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
                             gpointer data)
 {
-    (void)view;
     (void)data;
     Tab *t = g_tab;
+    {
+        const char *uri = webkit_web_view_get_uri(view);
+        char *message = g_strdup_printf("load-changed event=%d uri=%s",
+                                        (int)event, uri ? uri : "");
+        send_log(message);
+        g_free(message);
+    }
     switch (event) {
     case WEBKIT_LOAD_STARTED:
         g_clear_pointer(&g_load_error, g_free);
@@ -544,6 +550,33 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
     g_free(message);
     g_free(g_load_error);
     g_load_error = g_strdup(error ? error->message : "Page failed to load");
+    push_state(true);
+    return FALSE;                    /* show WebKit's error page */
+}
+
+/* TLS failures get their own log line + error state. Without this
+ * handler a certificate/trust failure (e.g. an empty staged trust
+ * store) presents as a blank page with nothing in the log to split
+ * TLS from rendering. Returning FALSE keeps WebKit's default error
+ * page; we never auto-accept a bad certificate. */
+static gboolean on_load_failed_with_tls_errors(WebKitWebView *view,
+                                               const char *uri,
+                                               GTlsCertificate *certificate,
+                                               GTlsCertificateFlags errors,
+                                               gpointer data)
+{
+    (void)view;
+    (void)certificate;
+    (void)data;
+    char *message = g_strdup_printf(
+        "load-failed-with-tls-errors %s: certificate flags 0x%x", uri,
+        (unsigned)errors);
+    send_log(message);
+    g_free(message);
+    g_free(g_load_error);
+    g_load_error = g_strdup_printf(
+        "Secure connection failed (certificate error 0x%x)",
+        (unsigned)errors);
     push_state(true);
     return FALSE;                    /* show WebKit's error page */
 }
@@ -1339,6 +1372,8 @@ int tab_process_main(int argc, char **argv)
                      G_CALLBACK(on_buffer_rendered), NULL);
     g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);
     g_signal_connect(t->view, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(t->view, "load-failed-with-tls-errors",
+                     G_CALLBACK(on_load_failed_with_tls_errors), NULL);
     g_signal_connect(t->view, "resource-load-started",
                      G_CALLBACK(on_resource_load_started), NULL);
     g_signal_connect(t->view, "permission-request",
