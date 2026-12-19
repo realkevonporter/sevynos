@@ -33,7 +33,8 @@
 // @expo/vector-icons — file copies of the Tokrah stubs. Gesture,
 // safe-area and screens are byte-identical to Tokrah's (nav slice:
 // real recognisers, host safe-area metrics, freeze/detents);
-// reanimated still completes animations instantly.
+// reanimated + bottom-sheet are byte-identical too (real slice:
+// host-frame animations, native-apply styles, spring sheet + pan).
 // No typecheck on-device: esbuild strips types without checking.
 //
 // Validation mirrors the loader's manifest rules
@@ -188,13 +189,23 @@ function validateManifest(raw) {
     fail(
       `manifest.json: renderer must be 'reconciler' or 'fabric' (got '${m.renderer}')`,
     );
-  const SLOTS = ["dock","top-bar","launcher","control-center","notification-center","desktop-widget"];
+  const SLOTS = [
+    "dock",
+    "top-bar",
+    "launcher",
+    "control-center",
+    "notification-center",
+    "desktop-widget",
+  ];
   if (m.kind !== undefined && m.kind !== "app" && m.kind !== "shell-component")
     fail(`manifest.json: kind must be 'app' or 'shell-component' (got '${m.kind}')`);
   if (m.kind === "shell-component") {
     if (!SLOTS.includes(m.slot))
-      fail(`manifest.json: shell-component slot must be one of ${SLOTS.join(", ")} (lock is never replaceable)`);
-  } else if (m.slot !== undefined) fail("manifest.json: slot requires kind 'shell-component'");
+      fail(
+        `manifest.json: shell-component slot must be one of ${SLOTS.join(", ")} (lock is never replaceable)`,
+      );
+  } else if (m.slot !== undefined)
+    fail("manifest.json: slot requires kind 'shell-component'");
   return {
     kind: m.kind || "app",
     slot: m.slot || null,
@@ -356,6 +367,7 @@ for (const [label, p] of [
   ["list virtualization", join(toolchain, "list-scroll.js")],
   ["legend-list stub", join(toolchain, "stubs", "stub-legend-list.js")],
   ["reanimated stub", join(toolchain, "stubs", "stub-reanimated.js")],
+  ["bottom-sheet stub", join(toolchain, "stubs", "stub-bottom-sheet.js")],
   ["gesture-handler stub", join(toolchain, "stubs", "stub-gesture-handler.js")],
   ["safe-area stub", join(toolchain, "stubs", "stub-safe-area.js")],
   ["screens stub", join(toolchain, "stubs", "stub-screens.js")],
@@ -476,6 +488,7 @@ if (bundler === "metro") {
       // (and the rest) resolves to the inert stub, never throws at
       // load, and fails loudly above if a stub file is missing.
       "react-native-reanimated": join(toolchain, "stubs", "stub-reanimated.js"),
+      "@gorhom/bottom-sheet": join(toolchain, "stubs", "stub-bottom-sheet.js"),
       "react-native-gesture-handler": join(toolchain, "stubs", "stub-gesture-handler.js"),
       "react-native-safe-area-context": join(toolchain, "stubs", "stub-safe-area.js"),
       "react-native-screens": join(toolchain, "stubs", "stub-screens.js"),
@@ -557,7 +570,9 @@ const outManifest = {
   // B1b: the renderer field is written only when fabric (opt-in);
   // reconciler bundles omit it — the field's absence IS the default.
   ...(renderer === "fabric" ? { renderer: "fabric" } : {}),
-  ...(manifest.kind === "shell-component" ? { kind: manifest.kind, slot: manifest.slot } : {}),
+  ...(manifest.kind === "shell-component"
+    ? { kind: manifest.kind, slot: manifest.slot }
+    : {}),
 };
 const entries = [
   {

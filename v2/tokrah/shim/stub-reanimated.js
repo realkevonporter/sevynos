@@ -8,15 +8,29 @@
 // scheduler, derived values and reactions track their dependencies,
 // useAnimatedStyle/useAnimatedProps re-evaluate when the shared
 // values they read change, entering animations play on mount, and
-// gesture/scroll/frame handlers fire. Animations run on the JS
-// thread (there is no UI worklet thread); runOnUI/runOnJS execute
-// the function, which is the correct observable behaviour here.
+// gesture/scroll/frame handlers fire. Animation evaluation runs on
+// the host frame loop (requestAnimationFrame from the Fabric host);
+// animated style/props updates are applied through the host view's
+// setNativeProps (FabricUIManager) so a gesture/shared-value change
+// does NOT re-render React — re-render is only the fallback when a
+// host ref has no setNativeProps. There is still no separate UI
+// worklet thread: runOnUI/runOnJS execute the function, and
+// unsupported surface warns once instead of faking success.
+// Byte-identical copy in v2/app-build/stubs/ (parity test enforces).
 const React = require("react");
 // Fabric: animated components wrap the vendored RN components, not
 // raw host strings — Fabric's view-config registry only knows
 // RCTView/RCTText/... so createElement("View") throws (the Reels
 // tab crash, 2026-12-12). Bare "react-native" resolves per-mode.
 const RN = require("react-native");
+
+const warned = new Set();
+function warnOnce(key, message) {
+  if (warned.has(key)) return;
+  warned.add(key);
+  if (typeof console !== "undefined" && console.warn)
+    console.warn("[sevyn reanimated] " + message);
+}
 
 // ------------------------------------------------------------------
 // Frame scheduler: requestAnimationFrame when the host provides it,
@@ -340,6 +354,18 @@ function runAnimation(anim, from, emit, done) {
       next();
       break;
     }
+    case "clamp": {
+      const min = anim.config.min ?? -Infinity;
+      const max = anim.config.max ?? Infinity;
+      childCancel = runAnimation(
+        anim.inner,
+        from,
+        (v) => emit(typeof v === "number" ? Math.min(max, Math.max(min, v)) : v),
+        (fin, fv) =>
+          finish(fin, typeof fv === "number" ? Math.min(max, Math.max(min, fv)) : fv),
+      );
+      break;
+    }
     default:
       emit(anim.toValue);
       finish(true, anim.toValue);
@@ -385,7 +411,11 @@ const withRepeat = (inner, numberOfReps, reverse, callback) => {
   anim.callback = callback;
   return anim;
 };
-const withClamp = (_config, inner) => inner;
+const withClamp = (config, inner) =>
+  animation("clamp", {
+    config: config || {},
+    inner: isAnimation(inner) ? inner : withTiming(inner, { duration: 0 }),
+  });
 
 // ------------------------------------------------------------------
 // Easing / interpolation
@@ -495,7 +525,11 @@ function parseColor(c) {
   return [0, 0, 0, 1];
 }
 function interpolateColor(value, input, output, colorSpace) {
-  void colorSpace;
+  if (colorSpace && String(colorSpace).toUpperCase() !== "RGB")
+    warnOnce(
+      "colorSpace",
+      "interpolateColor colorSpace " + colorSpace + " unsupported; RGB used",
+    );
   const channels = [0, 1, 2, 3].map((ch) =>
     interpolate(
       value,
@@ -679,6 +713,10 @@ function useAnimatedKeyboard() {
   return ref.current;
 }
 function useAnimatedSensor() {
+  warnOnce(
+    "sensor",
+    "useAnimatedSensor: no host sensor source; isAvailable=false, values stay 0",
+  );
   const ref = React.useRef(null);
   if (ref.current === null) {
     ref.current = {
@@ -989,15 +1027,62 @@ function createAnimatedComponent(Component) {
     if (stateRef.current === null) {
       stateRef.current = {
         unsubscribe: null,
+        innerRef: { current: null },
         enteringProgress: props && props.entering ? 0 : 1,
         enteringDone: !(props && props.entering),
+        descriptors: [],
+        animatedPropsDescriptor: null,
+        plain: [],
+        entering: null,
       };
     }
     const state = stateRef.current;
+    if (props && props.exiting)
+      warnOnce(
+        "exiting",
+        "exiting animations need a keeping-mounted wrapper the host does not provide; component unmounts immediately",
+      );
+    if (props && props.layout)
+      warnOnce(
+        "layout",
+        "layout transition animations are not host-driven yet; layout changes apply immediately",
+      );
 
-    // Entering animation, once on mount.
+    // Apply current animated style/props straight to the host view.
+    // Returns true when the native path took it (no React re-render).
+    const applyNative = () => {
+      const node = state.innerRef.current;
+      if (!node || typeof node.setNativeProps !== "function") return false;
+      const resolved = state.descriptors.map((d) => resolveAnimated(d).value);
+      const style = [...state.plain, ...resolved];
+      if (state.entering && !state.enteringDone)
+        style.push(
+          interpolateStyle(
+            state.entering.from,
+            state.entering.to,
+            state.enteringProgress,
+          ),
+        );
+      const next = { style };
+      if (state.animatedPropsDescriptor)
+        Object.assign(next, resolveAnimated(state.animatedPropsDescriptor).value || {});
+      try {
+        node.setNativeProps(next);
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    };
+    state.applyNative = applyNative;
+    const notify = () => {
+      if (!applyNative()) setTick((n) => n + 1);
+    };
+    state.notify = notify;
+
+    // Entering animation, once on mount; frames go native when possible.
     if (props && props.entering && !state.enteringStarted) {
       state.enteringStarted = true;
+      state.entering = props.entering;
       const builder = props.entering;
       const startAt = now() + (builder._delay || 0);
       const duration = Math.max(1, builder._duration || 300);
@@ -1006,10 +1091,11 @@ function createAnimatedComponent(Component) {
         if (t < startAt) return;
         const p = Math.min(1, (t - startAt) / duration);
         state.enteringProgress = easing(p);
-        setTick((n) => n + 1);
+        notify();
         if (p >= 1) {
           state.enteringDone = true;
           stop();
+          notify();
           if (builder._callback) builder._callback(true);
         }
       });
@@ -1019,6 +1105,12 @@ function createAnimatedComponent(Component) {
       plain: [],
       animated: [],
     });
+    state.plain = plain;
+    state.descriptors = animated;
+    state.animatedPropsDescriptor =
+      props && props.animatedProps && props.animatedProps[ANIMATED_STYLE]
+        ? props.animatedProps
+        : null;
     const deps = new Set();
     const resolved = animated.map((descriptor) => {
       const result = resolveAnimated(descriptor);
@@ -1026,12 +1118,11 @@ function createAnimatedComponent(Component) {
       return result.value;
     });
     let animatedProps = {};
-    if (props && props.animatedProps && props.animatedProps[ANIMATED_STYLE]) {
-      const result = resolveAnimated(props.animatedProps);
+    if (state.animatedPropsDescriptor) {
+      const result = resolveAnimated(state.animatedPropsDescriptor);
       result.deps.forEach((d) => deps.add(d));
       animatedProps = result.value || {};
     }
-    // Re-subscribe when the dependency set changes.
     const depKey = Array.from(deps)
       .map(
         (d) => d._nextListenerId + ":" + (d.__sevynId || (d.__sevynId = Math.random())),
@@ -1040,7 +1131,7 @@ function createAnimatedComponent(Component) {
     if (state.depKey !== depKey) {
       state.depKey = depKey;
       if (state.unsubscribe) state.unsubscribe();
-      state.unsubscribe = subscribeDeps(deps, () => setTick((n) => n + 1));
+      state.unsubscribe = subscribeDeps(deps, () => state.notify());
     }
 
     const style = [...plain, ...resolved];
@@ -1054,12 +1145,18 @@ function createAnimatedComponent(Component) {
     delete nextProps.exiting;
     delete nextProps.layout;
     delete nextProps.animatedProps;
-    // Capture layout for measure().
+    // Merge our host ref with the caller's ref.
+    const userRef = props && props.ref;
+    nextProps.ref = (node) => {
+      state.innerRef.current = node;
+      if (typeof userRef === "function") userRef(node);
+      else if (userRef && typeof userRef === "object") userRef.current = node;
+    };
     const userOnLayout = props && props.onLayout;
     nextProps.onLayout = (event) => {
       const layout = event && event.nativeEvent && event.nativeEvent.layout;
-      if (layout && props.ref && props.ref.current) {
-        props.ref.current.__sevynLayout = Object.assign(
+      if (layout && state.innerRef.current) {
+        state.innerRef.current.__sevynLayout = Object.assign(
           { pageX: layout.x, pageY: layout.y },
           layout,
         );
@@ -1160,6 +1257,6 @@ module.exports = Object.assign({}, builders, {
   KeyboardState: { UNKNOWN: 0, OPENING: 1, OPEN: 2, CLOSING: 3, CLOSED: 4 },
   ReduceMotion: { System: "system", Always: "always", Never: "never" },
   // Test hooks (not part of the upstream API).
-  __test: { SharedValue, runAnimation, interpolateStyle, onFrame },
+  __test: { SharedValue, runAnimation, interpolateStyle, onFrame, warnOnce },
 });
 Object.defineProperty(module.exports, "__esModule", { value: true });

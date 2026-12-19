@@ -82,6 +82,7 @@ const RECONCILER = path.join(NODE_MODULES, "react-reconciler");
 // P1-B stub set (same files the esbuild path aliases).
 const DEDICATED = {
   "react-native-reanimated": "stub-reanimated.js",
+  "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
   "react-native-gesture-handler": "stub-gesture-handler.js",
   "react-native-safe-area-context": "stub-safe-area.js",
   "react-native-screens": "stub-screens.js",

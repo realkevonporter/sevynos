@@ -1,4 +1,5 @@
-// SevynOS — @gorhom/bottom-sheet stub (dedicated, v2).
+// SevynOS — @gorhom/bottom-sheet, SevynOS-side implementation (v3).
+// Byte-identical copy in v2/app-build/stubs/ (parity test enforces).
 //
 // The real package needs Reanimated + gesture-handler, neither of
 // which is ported yet (W7, unscoped until the done-line proof), so
@@ -39,18 +40,13 @@
 //   handling, contentContainerStyle) and flex to fill the sheet, so
 //   the in-flow BottomSheetFooter (composer) lands at the bottom.
 //
-// v2 limitations (no Reanimated / gesture-handler, so no animation):
-// - No animated transitions: index changes apply instantly.
-// - No pan-down-to-close or content-panning gestures
-//   (enablePanDownToClose is accepted but inert); dismiss via the
-//   backdrop tap (pressBehavior="close") or close()/dismiss().
-// - No keyboard interplay (keyboardBehavior is accepted but inert):
-//   the composer does not lift with the keyboard.
-// - The sheet's animatedPosition prop is accepted but ignored, so
-//   callers that derive layout from it (the reel/story shrink) do
-//   not track the sheet; onSheetIndexChange still reports the index,
-//   so the expanded/peek state is visible to callers.
-// - enableDynamicSizing is accepted but inert (snap heights rule).
+// v3: spring-animated snap transitions (host frame loop, height
+// applied via setNativeProps when the host ref supports it), handle
+// pan drag with velocity snap + enablePanDownToClose, live
+// animatedPosition/animatedIndex shared values, dynamic sizing from
+// measured content, backdrop receives animatedIndex/Position.
+// Honest limits (warn once): keyboardBehavior lift (no host keyboard
+// height signal), content panning (handle pan only).
 //
 // Fabric: render the vendored components, not raw host strings — the
 // Fabric view-config registry only knows RCTView/RCTText/... (registered
@@ -72,6 +68,30 @@ const ABSOLUTE_FILL = {
 
 const INITIAL_LAYOUT_VALUE = { x: 0, y: 0, width: 0, height: 0 };
 const KEYBOARD_STATUS = { SHOWN: "shown", HIDDEN: "hidden" };
+const warnedSheet = new Set();
+function warnOnceSheet(key, message) {
+  if (warnedSheet.has(key)) return;
+  warnedSheet.add(key);
+  if (typeof console !== "undefined" && console.warn)
+    console.warn("[sevyn bottom-sheet] " + message);
+}
+function makeShared(initial) {
+  return {
+    _value: initial,
+    get value() {
+      return this._value;
+    },
+    set value(v) {
+      this._value = v;
+    },
+    get() {
+      return this._value;
+    },
+    set(v) {
+      this._value = v;
+    },
+  };
+}
 
 // The handle bar at the top of the sheet. Callers pass
 // handleIndicatorStyle (width/height/color); these are the fallback
@@ -155,10 +175,20 @@ const BottomSheet = React.forwardRef(function BottomSheet(props, ref) {
   const snapPoints = (props && props.snapPoints) || [];
   const snapPointsRef = React.useRef(snapPoints);
   snapPointsRef.current = snapPoints;
+  const propsRef = React.useRef(props);
+  propsRef.current = props;
+  if (props && props.keyboardBehavior && props.keyboardBehavior !== "interactive")
+    warnOnceSheet(
+      "keyboard",
+      "keyboardBehavior lift unsupported: no host keyboard height signal",
+    );
+  if (props && props.enableContentPanningGesture)
+    warnOnceSheet("content-pan", "content panning unsupported; handle pan only");
 
-  const initialIndex =
-    props && typeof props.index === "number" ? props.index : -1;
+  const initialIndex = props && typeof props.index === "number" ? props.index : -1;
   const [index, setIndex] = React.useState(initialIndex);
+  const [mounted, setMounted] = React.useState(initialIndex >= 0);
+  const [, setTick] = React.useState(0);
   const prevIndexRef = React.useRef(initialIndex);
   const prevPropIndexRef = React.useRef(initialIndex);
   const onChangeRef = React.useRef(props && props.onChange);
@@ -166,45 +196,171 @@ const BottomSheet = React.forwardRef(function BottomSheet(props, ref) {
   const onCloseRef = React.useRef(props && props.onClose);
   onCloseRef.current = props && props.onClose;
 
+  const stateRef = React.useRef(null);
+  if (stateRef.current === null) {
+    stateRef.current = {
+      height: 0,
+      velocity: 0,
+      cancel: null,
+      sheetNode: null,
+      contentHeight: 0,
+      handleHeight: 0,
+      animatedPosition: makeShared(windowHeight()),
+      animatedIndex: makeShared(initialIndex),
+      pan: null,
+      closing: false,
+    };
+  }
+  const st = stateRef.current;
+
   const clampIndex = (i) => {
     const pts = snapPointsRef.current;
     if (typeof i !== "number" || Number.isNaN(i)) return -1;
     if (i < 0) return -1;
-    if (!pts || pts.length === 0) return -1;
+    if (!pts || pts.length === 0)
+      return propsRef.current && propsRef.current.enableDynamicSizing ? 0 : -1;
     return Math.min(i, pts.length - 1);
   };
+  const targetHeight = (i) => {
+    if (i < 0) return 0;
+    const wh = windowHeight();
+    const topInset = (propsRef.current && propsRef.current.topInset) || 0;
+    let h;
+    if (
+      propsRef.current &&
+      propsRef.current.enableDynamicSizing &&
+      st.contentHeight > 0 &&
+      (!snapPointsRef.current || snapPointsRef.current.length === 0)
+    )
+      h = st.contentHeight + st.handleHeight;
+    else h = resolveSnapPoint(snapPointsRef.current[i], wh);
+    return Math.max(0, Math.min(h, wh - topInset));
+  };
+  const publishAnimated = () => {
+    const wh = windowHeight();
+    st.animatedPosition.value = wh - st.height;
+    const pts = snapPointsRef.current || [];
+    let frac = -1;
+    if (pts.length) {
+      const heights = pts.map((pt) => resolveSnapPoint(pt, wh));
+      if (st.height <= heights[0])
+        frac = heights[0] > 0 ? st.height / heights[0] - 1 + 1 : 0;
+      else {
+        frac = heights.length - 1;
+        for (let k = 0; k < heights.length - 1; k++) {
+          if (st.height >= heights[k] && st.height <= heights[k + 1]) {
+            const span = heights[k + 1] - heights[k] || 1;
+            frac = k + (st.height - heights[k]) / span;
+            break;
+          }
+        }
+      }
+      if (st.height <= 0) frac = -1;
+    }
+    st.animatedIndex.value = frac;
+    const ap = propsRef.current && propsRef.current.animatedPosition;
+    if (ap && typeof ap === "object") ap.value = st.animatedPosition.value;
+    const ai = propsRef.current && propsRef.current.animatedIndex;
+    if (ai && typeof ai === "object") ai.value = frac;
+  };
+  const applyHeight = () => {
+    publishAnimated();
+    const node = st.sheetNode;
+    if (node && typeof node.setNativeProps === "function") {
+      try {
+        node.setNativeProps({ style: { height: st.height } });
+        return;
+      } catch (_e) {}
+    }
+    setTick((n) => n + 1);
+  };
+  const animateTo = (target, done) => {
+    if (st.cancel) st.cancel();
+    let cancelled = false;
+    st.cancel = () => {
+      cancelled = true;
+    };
+    let last = Date.now();
+    const step = () => {
+      if (cancelled) return;
+      const t = Date.now();
+      const dt = Math.min(0.064, Math.max(0.001, (t - last) / 1000));
+      last = t;
+      // Spring: stiffness/damping tuned like gorhom's default.
+      const stiffness = 300;
+      const damping = 30;
+      let remaining = dt;
+      const h = 1 / 240;
+      while (remaining > 0) {
+        const stepH = Math.min(h, remaining);
+        const force = -stiffness * (st.height - target) - damping * st.velocity;
+        st.velocity += force * stepH;
+        st.height += st.velocity * stepH;
+        remaining -= stepH;
+      }
+      if (Math.abs(st.velocity) < 5 && Math.abs(st.height - target) < 0.5) {
+        st.height = target;
+        st.velocity = 0;
+        applyHeight();
+        st.cancel = null;
+        if (done) done();
+        return;
+      }
+      applyHeight();
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(step);
+      else setTimeout(step, 16);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(step);
+    else setTimeout(step, 16);
+  };
 
-  const close = React.useCallback(() => {
-    setIndex((cur) => (cur === -1 ? cur : -1));
+  const goToIndex = React.useCallback((raw) => {
+    const i = clampIndex(raw);
+    setIndex(i);
+    if (i >= 0) {
+      st.closing = false;
+      setMounted(true);
+      // Next tick so the sheet mounts before height applies natively.
+      setTimeout(() => animateTo(targetHeight(i)), 0);
+    } else {
+      st.closing = true;
+      animateTo(0, () => {
+        if (!st.closing) return;
+        setMounted(false);
+        if (typeof onCloseRef.current === "function") onCloseRef.current();
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const snapToIndex = React.useCallback((i) => {
-    setIndex(() => clampIndex(i));
-  }, []);
+
+  const close = React.useCallback(() => goToIndex(-1), [goToIndex]);
+  const snapToIndex = React.useCallback((i) => goToIndex(i), [goToIndex]);
   const expand = React.useCallback(() => {
-    setIndex(() => {
-      const pts = snapPointsRef.current;
-      return pts && pts.length > 0 ? pts.length - 1 : -1;
-    });
-  }, []);
+    const pts = snapPointsRef.current;
+    goToIndex(pts && pts.length > 0 ? pts.length - 1 : 0);
+  }, [goToIndex]);
   const collapse = React.useCallback(() => snapToIndex(0), [snapToIndex]);
-  // BottomSheetModal: present() opens at the first snap point.
   const present = React.useCallback(() => snapToIndex(0), [snapToIndex]);
   const dismiss = close;
-  const forceClose = close;
+  const forceClose = React.useCallback(() => {
+    if (st.cancel) st.cancel();
+    st.height = 0;
+    st.velocity = 0;
+    setIndex(-1);
+    setMounted(false);
+    publishAnimated();
+    if (typeof onCloseRef.current === "function") onCloseRef.current();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const snapToPosition = React.useCallback(
     (y) => {
-      // y is the sheet top's distance from the container top: pick
-      // the snap point whose height is closest to windowHeight - y.
-      // Tokrah does not call this; best effort only.
       const pts = snapPointsRef.current;
       if (!pts || pts.length === 0 || typeof y !== "number") return;
       const target = windowHeight() - y;
       let best = 0;
       let bestDelta = Infinity;
       for (let i = 0; i < pts.length; i++) {
-        const delta = Math.abs(
-          resolveSnapPoint(pts[i], windowHeight()) - target,
-        );
+        const delta = Math.abs(resolveSnapPoint(pts[i], windowHeight()) - target);
         if (delta < bestDelta) {
           bestDelta = delta;
           best = i;
@@ -230,60 +386,123 @@ const BottomSheet = React.forwardRef(function BottomSheet(props, ref) {
   );
   React.useImperativeHandle(ref, () => handle, [handle]);
 
-  // A caller that drives `index` as state (EventMap mounts with
-  // index={1}) is honored when the prop actually changes.
-  // Imperative calls only touch state, so the constant index={-1}
-  // Tokrah passes never clobbers an imperative open.
   React.useEffect(() => {
-    const propIndex =
-      props && typeof props.index === "number" ? props.index : -1;
+    const propIndex = props && typeof props.index === "number" ? props.index : -1;
     if (propIndex !== prevPropIndexRef.current) {
       prevPropIndexRef.current = propIndex;
-      setIndex(clampIndex(propIndex));
+      goToIndex(propIndex);
     }
   });
 
-  // Fire onChange on every index change and onClose once when the
-  // sheet finishes closing. Never fires on mount.
+  // onChange on target-index change; onClose fires from the close
+  // animation completion (above), once. Never on mount.
   React.useEffect(() => {
     const prev = prevIndexRef.current;
     if (prev === index) return;
     prevIndexRef.current = index;
-    if (typeof onChangeRef.current === "function") {
-      onChangeRef.current(index);
-    }
-    if (
-      prev >= 0 &&
-      index === -1 &&
-      typeof onCloseRef.current === "function"
-    ) {
-      onCloseRef.current();
-    }
+    if (typeof onChangeRef.current === "function") onChangeRef.current(index);
   }, [index]);
 
-  if (index < 0) {
-    // Closed: nothing mounted, exactly as the v1 stub rendered for
-    // index < 0. The ref handle above is still attached, so
-    // expand() / snapToIndex() from a closed sheet work.
-    return null;
-  }
+  // Initial open (index>=0 at mount): set height without animation
+  // on first render, then publish animated values.
+  if (mounted && index >= 0 && st.height === 0 && !st.cancel && !st.pan)
+    st.height = targetHeight(index);
 
-  const height = Math.max(
-    0,
-    Math.min(
-      resolveSnapPoint(snapPoints[index], windowHeight()),
-      windowHeight() - ((props && props.topInset) || 0),
-    ),
-  );
+  if (!mounted && index < 0) return null;
+
+  const height = st.height;
+  const internal = {
+    animatedKeyboardState: {
+      get: () => ({ status: KEYBOARD_STATUS.HIDDEN, heightWithinContainer: 0 }),
+    },
+    animatedLayoutState: {
+      get: () => ({
+        containerHeight: windowHeight(),
+        footerHeight: 0,
+        handleHeight:
+          st.handleHeight > 0
+            ? { x: 0, y: 0, width: 0, height: st.handleHeight }
+            : INITIAL_LAYOUT_VALUE,
+      }),
+    },
+    animatedPosition: st.animatedPosition,
+    animatedIndex: st.animatedIndex,
+  };
 
   const backdropElement =
     props && typeof props.backdropComponent === "function"
-      ? props.backdropComponent({})
+      ? props.backdropComponent({
+          animatedIndex: st.animatedIndex,
+          animatedPosition: st.animatedPosition,
+        })
       : null;
+
+  const panHandlers = {
+    onStartShouldSetResponder: () => true,
+    onMoveShouldSetResponder: () => true,
+    onResponderGrant: (event) => {
+      if (st.cancel) st.cancel();
+      const e = (event && event.nativeEvent) || {};
+      st.pan = {
+        startY: e.pageY ?? e.locationY ?? 0,
+        startHeight: st.height,
+        lastY: e.pageY ?? e.locationY ?? 0,
+        lastT: Date.now(),
+        velocityY: 0,
+      };
+      st.velocity = 0;
+    },
+    onResponderMove: (event) => {
+      if (!st.pan) return;
+      const e = (event && event.nativeEvent) || {};
+      const y = e.pageY ?? e.locationY ?? st.pan.lastY;
+      const t = Date.now();
+      if (t > st.pan.lastT)
+        st.pan.velocityY = ((y - st.pan.lastY) / (t - st.pan.lastT)) * 1000;
+      st.pan.lastY = y;
+      st.pan.lastT = t;
+      const maxH = windowHeight() - ((props && props.topInset) || 0);
+      st.height = Math.max(0, Math.min(maxH, st.pan.startHeight - (y - st.pan.startY)));
+      applyHeight();
+    },
+    onResponderRelease: () => {
+      if (!st.pan) return;
+      const vy = st.pan.velocityY; // + = dragging down
+      st.pan = null;
+      st.velocity = -vy;
+      const pts = snapPointsRef.current || [];
+      const heights = pts.map((pt) => resolveSnapPoint(pt, windowHeight()));
+      const smallest = heights.length ? Math.min(...heights) : 0;
+      if (
+        propsRef.current &&
+        propsRef.current.enablePanDownToClose &&
+        (vy > 800 || st.height < smallest * 0.5)
+      ) {
+        goToIndex(-1);
+        return;
+      }
+      // Project with velocity, snap to nearest point.
+      const projected = st.height - vy * 0.12;
+      let best = 0;
+      let bestDelta = Infinity;
+      heights.forEach((hh, i) => {
+        const d = Math.abs(hh - projected);
+        if (d < bestDelta) {
+          bestDelta = d;
+          best = i;
+        }
+      });
+      goToIndex(best);
+    },
+    onResponderTerminate: () => {
+      st.pan = null;
+      goToIndex(index >= 0 ? index : 0);
+    },
+  };
 
   return React.createElement(
     BottomSheetContext.Provider,
-    { value: { handle, index, internal: NOOP_INTERNAL } },
+    { value: { handle, index, internal } },
     React.createElement(
       View,
       {
@@ -299,6 +518,9 @@ const BottomSheet = React.forwardRef(function BottomSheet(props, ref) {
       React.createElement(
         View,
         {
+          ref: (node) => {
+            st.sheetNode = node;
+          },
           style: [
             props && props.backgroundStyle,
             { height, width: "100%", overflow: "hidden" },
@@ -306,15 +528,42 @@ const BottomSheet = React.forwardRef(function BottomSheet(props, ref) {
         },
         React.createElement(
           View,
-          { style: [HANDLE_WRAP, props && props.handleStyle] },
+          Object.assign(
+            {
+              style: [HANDLE_WRAP, props && props.handleStyle],
+              onLayout: (event) => {
+                const l = event && event.nativeEvent && event.nativeEvent.layout;
+                if (l) st.handleHeight = l.height;
+              },
+            },
+            panHandlers,
+          ),
           React.createElement(View, {
-            style: [
-              DEFAULT_HANDLE_INDICATOR,
-              props && props.handleIndicatorStyle,
-            ],
+            style: [DEFAULT_HANDLE_INDICATOR, props && props.handleIndicatorStyle],
           }),
         ),
-        props && props.children,
+        React.createElement(
+          View,
+          {
+            style: { flex: 1 },
+            onLayout: (event) => {
+              const l = event && event.nativeEvent && event.nativeEvent.layout;
+              if (l && l.height > 0) {
+                const changed = Math.abs(l.height - st.contentHeight) > 1;
+                st.contentHeight = l.height;
+                if (
+                  changed &&
+                  propsRef.current &&
+                  propsRef.current.enableDynamicSizing &&
+                  index >= 0 &&
+                  (!snapPointsRef.current || snapPointsRef.current.length === 0)
+                )
+                  animateTo(targetHeight(index));
+              }
+            },
+          },
+          props && props.children,
+        ),
       ),
     ),
   );
@@ -324,10 +573,7 @@ const BottomSheet = React.forwardRef(function BottomSheet(props, ref) {
 // at the first snap point, dismiss() closes. Delegates to
 // BottomSheet so the modal gets the same overlay, backdrop, and
 // handle; onDismiss is the modal's close callback.
-const BottomSheetModal = React.forwardRef(function BottomSheetModal(
-  props,
-  ref,
-) {
+const BottomSheetModal = React.forwardRef(function BottomSheetModal(props, ref) {
   return React.createElement(
     BottomSheet,
     Object.assign({}, props, {
@@ -364,11 +610,7 @@ function BottomSheetFlatList(props) {
   const renderItem = props && props.renderItem;
   const items = renderItem
     ? data.map((item, index) =>
-        React.createElement(
-          React.Fragment,
-          { key: index },
-          renderItem({ item, index }),
-        ),
+        React.createElement(React.Fragment, { key: index }, renderItem({ item, index })),
       )
     : null;
   const body =
@@ -380,8 +622,7 @@ function BottomSheetFlatList(props) {
     {
       style: [props && props.style, { flex: 1 }],
       contentContainerStyle: props && props.contentContainerStyle,
-      showsVerticalScrollIndicator:
-        props && props.showsVerticalScrollIndicator,
+      showsVerticalScrollIndicator: props && props.showsVerticalScrollIndicator,
       keyboardShouldPersistTaps: props && props.keyboardShouldPersistTaps,
       keyboardDismissMode: props && props.keyboardDismissMode,
       refreshControl: props && props.refreshControl,
@@ -405,8 +646,7 @@ function BottomSheetTextInput(props) {
 function BottomSheetBackdrop(props) {
   const ctx = React.useContext(BottomSheetContext);
   const index = ctx ? ctx.index : -1;
-  const appearsOnIndex =
-    props && props.appearsOnIndex != null ? props.appearsOnIndex : 0;
+  const appearsOnIndex = props && props.appearsOnIndex != null ? props.appearsOnIndex : 0;
   const disappearsOnIndex =
     props && props.disappearsOnIndex != null ? props.disappearsOnIndex : -1;
   const visible = index >= appearsOnIndex && index > disappearsOnIndex;
