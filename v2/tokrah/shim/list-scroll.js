@@ -11,9 +11,17 @@
 // methods, and ignored those props, so chat opened at the top and
 // never followed new messages. Same gap in the reconciler FlatList.
 //
-// Model: the list is one ScrollView with every item rendered
-// eagerly (no virtualization — see stub-legend-list.js). This hook
-// owns everything scroll-shaped around that ScrollView:
+// Model: the list is one ScrollView; this hook owns everything
+// scroll-shaped around it, including real windowed virtualization
+// (2026-12-18, shim-replacement program): only the visible cells
+// plus overscan are mounted, top/bottom spacer Views preserve the
+// full content size, cell sizes come from getItemLayout, then
+// measured onLayout sizes cached by key, then estimatedItemSize,
+// then the measured average. The host has no recycling cells, so
+// cells unmount/mount as the window moves (keys stay stable);
+// recycleItems therefore cannot pool native views — it warns
+// once instead of pretending. Sticky headers are likewise not
+// implemented and warn once when requested. This hook owns:
 //
 //   - imperative handle: scrollToEnd / scrollToOffset /
 //     scrollToIndex / scrollToItem (+ FlatList no-op verbs), backed
@@ -52,6 +60,10 @@
 //     per-shim copies: checked from onScroll AND
 //     onLayout/onContentSizeChange (a short first page never
 //     scrolls), horizontal axis honoured, once per data length.
+//     onStartReached mirrors it at the visual start.
+//   - viewability: onViewableItemsChanged (itemVisiblePercent-
+//     Threshold / viewAreaCoveragePercentThreshold, minimumView-
+//     Time, waitForInteraction) from the same metrics.
 //
 // Item offsets for scrollToIndex come from onLayout chained onto
 // each rendered item element (Fabric), else getItemLayout, else
@@ -138,9 +150,67 @@ function useListScroll(props, options) {
       pendingChange: null,
       pendingScroll: null, // imperative scroll before metrics known
       initialApplied: false,
+      // Virtualization: measured cell lengths by cell key (survive
+      // prepends, unlike index-keyed measurements), separator and
+      // header lengths, last window range/total for change ticks.
+      sizesByKey: new Map(),
+      measuredSizeSum: 0,
+      measuredSizeCount: 0,
+      separatorSize: 0,
+      headerSize: 0,
+      windowStart: -1,
+      windowEnd: -1,
+      windowTotal: -1,
+      startReachedForLength: -1,
+      viewable: new Map(), // key -> entry currently reported
+      pendingViewable: new Map(), // key -> {entry, timer}
+      interacted: false,
+      warned: new Set(),
+      prevContentSize: 0,
     };
   }
   const state = stateRef.current;
+
+  // Window changes re-render through a tick state. Guarded like
+  // useEffect/useImperativeHandle below: the single-slot
+  // minimal-React harness has no useState, and its lists are
+  // small enough to render whole anyway.
+  let setWindowTick = null;
+  if (typeof React.useState === "function") {
+    const tickState = React.useState(0);
+    setWindowTick = tickState[1];
+  }
+  const requestRender = () => {
+    if (setWindowTick) setWindowTick((t) => t + 1);
+  };
+  const warnOnce = (name, message) => {
+    if (state.warned.has(name)) return;
+    state.warned.add(name);
+    if (typeof console !== "undefined" && console.warn) console.warn(message);
+  };
+  if (props && props.recycleItems)
+    warnOnce(
+      "recycleItems",
+      "[sevyn list] recycleItems: host has no recycling cells; " +
+        "windowed mount/unmount is used instead",
+    );
+  if (
+    props &&
+    ((Array.isArray(props.stickyHeaderIndices) && props.stickyHeaderIndices.length > 0) ||
+      props.stickySectionHeadersEnabled)
+  )
+    warnOnce("sticky", "[sevyn list] sticky headers are not implemented on SevynOS yet");
+  if (
+    mvcp &&
+    typeof mvcp === "object" &&
+    isFiniteNumber(mvcp.minIndexForVisible) &&
+    mvcp.minIndexForVisible > 0
+  )
+    warnOnce(
+      "minIndexForVisible",
+      "[sevyn list] maintainVisibleContentPosition.minIndexForVisible " +
+        "is ignored; pinning follows the autoscroll threshold",
+    );
 
   // ---- metrics -------------------------------------------------
   // Reconciler instances carry live content size + offset; Fabric
@@ -169,6 +239,241 @@ function useListScroll(props, options) {
   const refreshPinned = () => {
     if (state.metrics.content <= 0 || state.metrics.layout <= 0) return;
     state.pinned = distanceFromBottom() <= nearBottomThreshold();
+  };
+
+  // ---- virtualization window -----------------------------------
+  // Cells are the mountable units in visual order (one item, one
+  // grid row, or one section header/item/footer), built by the
+  // component and passed as options.cells. Each cell:
+  // {key, indices:[dataIndex...], viewableItems:[{item,index,key}],
+  //  estimatedSize?}. Sizes resolve getItemLayout > measured by
+  // key > cell estimate > estimatedItemSize > measured average >
+  // 100. A cell's size includes its trailing separator (except
+  // the final cell) so spacer math matches rendered height.
+  const cells = () => opts.cells || [];
+  const initialNumToRender = () =>
+    props && isFiniteNumber(props.initialNumToRender) && props.initialNumToRender > 0
+      ? Math.floor(props.initialNumToRender)
+      : 10;
+  const cellLength = (cell) => {
+    if (props && typeof props.getItemLayout === "function" && cell.indices.length) {
+      const layout = props.getItemLayout(props.data, cell.indices[0]);
+      if (layout && isFiniteNumber(layout.length) && layout.length > 0)
+        return layout.length;
+    }
+    const measured = state.sizesByKey.get(cell.key);
+    if (isFiniteNumber(measured) && measured > 0) return measured;
+    if (isFiniteNumber(cell.estimatedSize) && cell.estimatedSize >= 0)
+      return cell.estimatedSize;
+    if (props && isFiniteNumber(props.estimatedItemSize) && props.estimatedItemSize > 0)
+      return props.estimatedItemSize;
+    if (state.measuredSizeCount > 0)
+      return state.measuredSizeSum / state.measuredSizeCount;
+    return 100;
+  };
+  const computeLayout = () => {
+    const list = cells();
+    const sizes = new Array(list.length);
+    const offsets = new Array(list.length);
+    let total = 0;
+    for (let i = 0; i < list.length; i++) {
+      offsets[i] = total;
+      const size = cellLength(list[i]) + (i < list.length - 1 ? state.separatorSize : 0);
+      sizes[i] = size;
+      total += size;
+    }
+    return { sizes, offsets, total };
+  };
+  const cellIndexForDataIndex = (index) => {
+    const list = cells();
+    for (let i = 0; i < list.length; i++)
+      if (list[i].indices.indexOf(index) >= 0) return i;
+    return -1;
+  };
+  const computeWindow = () => {
+    const list = cells();
+    const count = list.length;
+    if (count === 0)
+      return {
+        start: 0,
+        end: 0,
+        topSpacer: 0,
+        bottomSpacer: 0,
+        totalSize: 0,
+        virtualized: false,
+      };
+    const layout = computeLayout();
+    const initial = initialNumToRender();
+    if ((props && props.disableVirtualization) || count <= initial) {
+      return {
+        start: 0,
+        end: count,
+        topSpacer: 0,
+        bottomSpacer: 0,
+        totalSize: layout.total,
+        virtualized: false,
+      };
+    }
+    const viewport = state.metrics.layout;
+    let start;
+    let end;
+    if (viewport <= 0) {
+      // No layout yet: mount the initial batch anchored where the
+      // list opens (initial index, else end for chat, else start).
+      let anchorCell = 0;
+      if (props && isFiniteNumber(props.initialScrollIndex)) {
+        const found = cellIndexForDataIndex(props.initialScrollIndex);
+        if (found >= 0) anchorCell = found;
+      } else if (alignItemsAtEnd || inverted) {
+        anchorCell = count - initial;
+      }
+      start = Math.max(0, Math.min(anchorCell, count - initial));
+      end = Math.min(count, start + initial);
+    } else {
+      let offset = state.metrics.offset;
+      if (!state.initialApplied && (alignItemsAtEnd || inverted) && state.pinned)
+        offset = Math.max(0, layout.total - viewport);
+      const overscan =
+        props && isFiniteNumber(props.drawDistance) && props.drawDistance >= 0
+          ? props.drawDistance
+          : props && isFiniteNumber(props.windowSize) && props.windowSize > 0
+            ? Math.max(0, (props.windowSize - 1) / 2) * viewport
+            : 2 * viewport;
+      const low = offset - overscan;
+      const high = offset + viewport + overscan;
+      start = count;
+      end = 0;
+      for (let i = 0; i < count; i++) {
+        if (layout.offsets[i] + layout.sizes[i] > low && start === count) start = i;
+        if (layout.offsets[i] < high) end = i + 1;
+      }
+      if (start === count) start = Math.max(0, count - initial);
+      if (end <= start) end = Math.min(count, start + initial);
+      // Tiny cells: never mount fewer than the initial batch.
+      if (end - start < initial) {
+        end = Math.min(count, start + initial);
+        start = Math.max(0, end - initial);
+      }
+    }
+    const topSpacer = layout.offsets[start] || 0;
+    const bottomSpacer = layout.total - (layout.offsets[end - 1] + layout.sizes[end - 1]);
+    return {
+      start,
+      end,
+      topSpacer,
+      bottomSpacer: Math.max(0, bottomSpacer),
+      totalSize: layout.total,
+      virtualized: true,
+    };
+  };
+
+  // ---- viewability ---------------------------------------------
+  const viewability = () => {
+    const pairs = props && props.viewabilityConfigCallbackPairs;
+    if (Array.isArray(pairs) && pairs.length > 0) {
+      if (pairs.length > 1)
+        warnOnce(
+          "viewabilityPairs",
+          "[sevyn list] only the first viewabilityConfigCallbackPair is honoured",
+        );
+      return {
+        config: pairs[0].viewabilityConfig || {},
+        callback: pairs[0].onViewableItemsChanged,
+      };
+    }
+    return {
+      config: (props && props.viewabilityConfig) || {},
+      callback: props && props.onViewableItemsChanged,
+    };
+  };
+  const checkViewability = () => {
+    const { config, callback } = viewability();
+    if (typeof callback !== "function") return;
+    if (config.waitForInteraction && !state.interacted) return;
+    const viewport = state.metrics.layout;
+    if (viewport <= 0) return;
+    const offset = state.metrics.offset;
+    const layout = computeLayout();
+    const list = cells();
+    const nowViewable = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const cellStart = layout.offsets[i] + state.headerSize;
+      const cellEnd = cellStart + layout.sizes[i];
+      const visible = Math.min(cellEnd, offset + viewport) - Math.max(cellStart, offset);
+      if (visible <= 0) continue;
+      const percent = isFiniteNumber(config.viewAreaCoveragePercentThreshold)
+        ? (visible / viewport) * 100
+        : (visible / Math.max(1, layout.sizes[i])) * 100;
+      const threshold = isFiniteNumber(config.viewAreaCoveragePercentThreshold)
+        ? config.viewAreaCoveragePercentThreshold
+        : isFiniteNumber(config.itemVisiblePercentThreshold)
+          ? config.itemVisiblePercentThreshold
+          : 50;
+      if (percent < threshold) continue;
+      for (const entry of list[i].viewableItems || [])
+        nowViewable.set(entry.key, {
+          item: entry.item,
+          index: entry.index,
+          key: entry.key,
+          isViewable: true,
+        });
+    }
+    const minimumViewTime =
+      isFiniteNumber(config.minimumViewTime) && config.minimumViewTime > 0
+        ? config.minimumViewTime
+        : 0;
+    const changed = [];
+    // Leaving: report immediately, cancel any pending entry.
+    for (const [key, entry] of state.viewable) {
+      if (!nowViewable.has(key)) {
+        changed.push(Object.assign({}, entry, { isViewable: false }));
+        state.viewable.delete(key);
+      }
+    }
+    for (const [key, pending] of state.pendingViewable) {
+      if (!nowViewable.has(key)) {
+        if (typeof clearTimeout === "function") clearTimeout(pending.timer);
+        state.pendingViewable.delete(key);
+      }
+    }
+    // Entering: immediate, or after minimumViewTime on screen.
+    for (const [key, entry] of nowViewable) {
+      if (state.viewable.has(key) || state.pendingViewable.has(key)) continue;
+      if (minimumViewTime > 0 && typeof setTimeout === "function") {
+        const timer = setTimeout(() => {
+          state.pendingViewable.delete(key);
+          state.viewable.set(key, entry);
+          callback({
+            viewableItems: Array.from(state.viewable.values()),
+            changed: [entry],
+          });
+        }, minimumViewTime);
+        state.pendingViewable.set(key, { entry, timer });
+      } else {
+        state.viewable.set(key, entry);
+        changed.push(entry);
+      }
+    }
+    if (changed.length > 0)
+      callback({
+        viewableItems: Array.from(state.viewable.values()),
+        changed,
+      });
+  };
+
+  // Recompute the window after metrics/size changes; tick a
+  // re-render only when the mounted range or total size moved.
+  const maybeWindowUpdate = () => {
+    const win = computeWindow();
+    const rangeChanged = win.start !== state.windowStart || win.end !== state.windowEnd;
+    const totalChanged =
+      win.virtualized && Math.abs(win.totalSize - state.windowTotal) > 1;
+    state.windowStart = win.start;
+    state.windowEnd = win.end;
+    state.windowTotal = win.totalSize;
+    if (rangeChanged || totalChanged) requestRender();
+    checkViewability();
+    return win;
   };
 
   // ---- raw scrolling -------------------------------------------
@@ -204,6 +509,10 @@ function useListScroll(props, options) {
       // very end of the content counts as pinned.
       state.pinned = target >= state.metrics.content - NEAR_BOTTOM_PX;
     }
+    // Mount the destination window now, not after the scroll
+    // settles — scrollToIndex into unmounted territory must not
+    // land on spacer blank.
+    maybeWindowUpdate();
     return true;
   };
   const scrollToVisualEnd = (animated) => {
@@ -233,6 +542,14 @@ function useListScroll(props, options) {
             : layout.offset;
         return { offset, length };
       }
+    }
+    const cellIndex = cellIndexForDataIndex(index);
+    if (cellIndex >= 0 && cells().length > 0) {
+      const layout = computeLayout();
+      return {
+        offset: layout.offsets[cellIndex] + state.headerSize,
+        length: layout.sizes[cellIndex],
+      };
     }
     if (props && isFiniteNumber(props.estimatedItemSize) && props.estimatedItemSize > 0) {
       const position = inverted ? dataLength - 1 - index : index;
@@ -313,7 +630,10 @@ function useListScroll(props, options) {
     // FlatList verbs with no shim equivalent: harmless no-ops so
     // callers never crash on a missing method.
     flashScrollIndicators() {},
-    recordInteraction() {},
+    recordInteraction() {
+      state.interacted = true;
+      checkViewability();
+    },
     getNativeScrollRef: () => state.node,
     getScrollResponder: () => state.node,
     getScrollableNode: () => state.node,
@@ -383,6 +703,21 @@ function useListScroll(props, options) {
     props.onEndReached({ distanceFromEnd });
   };
 
+  const maybeStartReached = () => {
+    if (!props || typeof props.onStartReached !== "function") return;
+    const { offset, layout, content } = state.metrics;
+    if (![offset, layout, content].every(isFiniteNumber)) return;
+    if (content <= 0 || layout <= 0) return;
+    const threshold =
+      isFiniteNumber(props.onStartReachedThreshold) && props.onStartReachedThreshold >= 0
+        ? props.onStartReachedThreshold
+        : 0.5;
+    if (offset > layout * threshold) return;
+    if (state.startReachedForLength === dataLength) return;
+    state.startReachedForLength = dataLength;
+    props.onStartReached({ distanceFromStart: offset });
+  };
+
   const applyPending = () => {
     if (!metricsKnown()) return;
     // Initial position first: explicit index wins, else the
@@ -436,7 +771,9 @@ function useListScroll(props, options) {
       else if (pending.kind === "offset") handle.scrollToOffset(pending);
       else if (pending.kind === "index") handle.scrollToIndex(pending.params);
     }
+    maybeWindowUpdate();
     maybeEndReached();
+    maybeStartReached();
   };
 
   // Reconciler mode fires no content events; the post-commit
@@ -471,8 +808,11 @@ function useListScroll(props, options) {
           state.metrics.content = native.contentSize[sizeAxis];
         refreshPinned();
       }
+      state.interacted = true;
+      maybeWindowUpdate();
       if (props && typeof props.onScroll === "function") props.onScroll(event);
       maybeEndReached();
+      maybeStartReached();
     },
     onLayout(event) {
       const layout = event && event.nativeEvent && event.nativeEvent.layout;
@@ -481,20 +821,44 @@ function useListScroll(props, options) {
       applyPending();
       if (props && typeof props.onLayout === "function") props.onLayout(event);
       maybeEndReached();
+      maybeStartReached();
     },
     onContentSizeChange(width, height) {
       const size = horizontal ? width : height;
-      if (isFiniteNumber(size)) state.metrics.content = size;
+      const prevSize = state.prevContentSize;
+      if (isFiniteNumber(size)) {
+        state.metrics.content = size;
+        state.prevContentSize = size;
+      }
       applyPending();
+      // Virtualized spacer totals converge as cells measure; if
+      // the user is pinned to the end, follow the size change so
+      // no blank gap opens under the newest item.
+      if (
+        isFiniteNumber(size) &&
+        prevSize > 0 &&
+        size !== prevSize &&
+        state.initialApplied &&
+        state.pinned &&
+        (maintain || alignItemsAtEnd || inverted)
+      )
+        scrollToVisualEnd(false);
       if (props && typeof props.onContentSizeChange === "function")
         props.onContentSizeChange(width, height);
       maybeEndReached();
+      maybeStartReached();
     },
   };
+
+  const win = computeWindow();
+  state.windowStart = win.start;
+  state.windowEnd = win.end;
+  state.windowTotal = win.totalSize;
 
   return {
     handle,
     handlers,
+    window: win,
     // Callback ref for the inner ScrollView.
     scrollRef(node) {
       state.node = node || null;
@@ -505,7 +869,7 @@ function useListScroll(props, options) {
     },
     // onLayout recorder for one item (or a whole grid row: pass
     // every data index the row holds).
-    itemLayoutHandler(indices) {
+    itemLayoutHandler(indices, cellKey) {
       return (event) => {
         const layout = event && event.nativeEvent && event.nativeEvent.layout;
         if (!layout) return;
@@ -517,7 +881,40 @@ function useListScroll(props, options) {
             offset,
             length: isFiniteNumber(length) ? length : 0,
           });
+        if (cellKey != null && isFiniteNumber(length) && length > 0) {
+          const prev = state.sizesByKey.get(cellKey);
+          if (prev !== length) {
+            state.sizesByKey.set(cellKey, length);
+            if (isFiniteNumber(prev)) {
+              state.measuredSizeSum += length - prev;
+            } else {
+              state.measuredSizeSum += length;
+              state.measuredSizeCount += 1;
+            }
+            maybeWindowUpdate();
+          }
+        }
       };
+    },
+    // Header length feeds scrollToIndex/viewability offsets
+    // (cell offsets are list-space, measured offsets are not).
+    headerLayoutHandler(event) {
+      const layout = event && event.nativeEvent && event.nativeEvent.layout;
+      if (!layout) return;
+      const length = horizontal ? layout.width : layout.height;
+      if (isFiniteNumber(length) && length !== state.headerSize) {
+        state.headerSize = length;
+        checkViewability();
+      }
+    },
+    separatorLayoutHandler(event) {
+      const layout = event && event.nativeEvent && event.nativeEvent.layout;
+      if (!layout) return;
+      const length = horizontal ? layout.width : layout.height;
+      if (isFiniteNumber(length) && length !== state.separatorSize) {
+        state.separatorSize = length;
+        maybeWindowUpdate();
+      }
     },
     // alignItemsAtEnd: hug the end while content is short. Merged
     // after the caller's style so the prop wins over a stray
@@ -560,10 +957,179 @@ function forwardRefCompat(render) {
   return typeof React.forwardRef === "function" ? React.forwardRef(render) : render;
 }
 
+// ---- cell building + window rendering (shared by every list) --
+// Data cells in visual order: one cell per item, or one per grid
+// row when numColumns > 1. Inverted lists reverse entry order
+// (data[0] at the visual bottom).
+function buildDataCells(props, data, keys) {
+  const numColumns =
+    props &&
+    Number.isFinite(props.numColumns) &&
+    props.numColumns > 1 &&
+    !props.horizontal
+      ? Math.floor(props.numColumns)
+      : 1;
+  const inverted = !!(props && props.inverted);
+  const entries = data.map((item, index) => ({ item, index }));
+  if (inverted) entries.reverse();
+  const cells = [];
+  if (numColumns > 1) {
+    for (let start = 0; start < entries.length; start += numColumns) {
+      const rowEntries = entries.slice(start, start + numColumns);
+      cells.push({
+        key: "row-" + keys[rowEntries[0].index],
+        indices: rowEntries.map((entry) => entry.index),
+        entries: rowEntries,
+        viewableItems: rowEntries.map((entry) => ({
+          item: entry.item,
+          index: entry.index,
+          key: keys[entry.index],
+        })),
+      });
+    }
+  } else {
+    for (const entry of entries) {
+      cells.push({
+        key: keys[entry.index],
+        indices: [entry.index],
+        entries: [entry],
+        viewableItems: [{ item: entry.item, index: entry.index, key: keys[entry.index] }],
+      });
+    }
+  }
+  return { cells, numColumns };
+}
+
+// Section cells: header / item / footer units in render order.
+// Item cells carry their flat index (scrollToLocation space);
+// headers/footers estimate at 48 until measured.
+function buildSectionCells(sections) {
+  const cells = [];
+  const keys = [];
+  let flat = 0;
+  (sections || []).forEach((section, si) => {
+    cells.push({
+      key: `h${si}`,
+      kind: "header",
+      section,
+      sectionIndex: si,
+      indices: [],
+      entries: [],
+      viewableItems: [],
+      estimatedSize: 48,
+    });
+    ((section && section.data) || []).forEach((item, index) => {
+      const key = `i${si}-${index}`;
+      keys.push(`s${si}-${index}`);
+      cells.push({
+        key,
+        kind: "item",
+        section,
+        sectionIndex: si,
+        item,
+        index,
+        flatIndex: flat,
+        indices: [flat],
+        entries: [{ item, index }],
+        viewableItems: [{ item, index: flat, key }],
+      });
+      flat += 1;
+    });
+    cells.push({
+      key: `f${si}`,
+      kind: "footer",
+      section,
+      sectionIndex: si,
+      indices: [],
+      entries: [],
+      viewableItems: [],
+      estimatedSize: 0,
+    });
+  });
+  return { cells, keys, itemCount: flat };
+}
+
+// Render only the window's cells, with spacer Views preserving
+// the unmounted cells' size and ItemSeparatorComponent between
+// cells (trailing separator of the last window cell included
+// when more cells follow, matching the size math). ViewType is
+// the RN View component (Fabric) or the "View" host string
+// (reconciler).
+function renderWindowedCells(
+  scroll,
+  cells,
+  renderCell,
+  renderSeparator,
+  ViewType,
+  horizontal,
+) {
+  const win = scroll.window;
+  const out = [];
+  const spacer = (size, key) =>
+    size > 0
+      ? React.createElement(ViewType, {
+          key,
+          style: horizontal
+            ? { width: size, flexShrink: 0 }
+            : { height: size, flexShrink: 0 },
+        })
+      : null;
+  const top = spacer(win.topSpacer, "__sevyn_top_spacer");
+  if (top) out.push(top);
+  for (let i = win.start; i < win.end; i++) {
+    out.push(renderCell(cells[i], i));
+    if (renderSeparator && i < cells.length - 1) {
+      const sep = renderSeparator(cells[i]);
+      if (sep) out.push(sep);
+    }
+  }
+  const bottom = spacer(win.bottomSpacer, "__sevyn_bottom_spacer");
+  if (bottom) out.push(bottom);
+  return out;
+}
+
+// ItemSeparatorComponent element for one cell, with its measured
+// length feeding the size math. leadingItem follows RN.
+function separatorElement(props, scroll, cell) {
+  const comp = props && props.ItemSeparatorComponent;
+  if (!comp) return null;
+  const leading =
+    cell.entries && cell.entries.length
+      ? cell.entries[cell.entries.length - 1].item
+      : undefined;
+  const element =
+    typeof comp === "object" && comp.$$typeof != null
+      ? comp
+      : React.createElement(comp, { leadingItem: leading });
+  return React.createElement(
+    React.Fragment,
+    { key: "sep-" + cell.key },
+    withItemLayout(element, scroll.separatorLayoutHandler),
+  );
+}
+
+// Header element with its length recorded for offset math.
+function headerElement(props, scroll) {
+  if (!props || !props.ListHeaderComponent) return null;
+  return React.createElement(
+    React.Fragment,
+    null,
+    withItemLayout(
+      renderComponentProp(props.ListHeaderComponent),
+      scroll.headerLayoutHandler,
+    ),
+  );
+}
+
 module.exports = {
   useListScroll,
   listScrollViewProps,
   renderComponentProp,
   withItemLayout,
   forwardRefCompat,
+  buildDataCells,
+  buildSectionCells,
+  renderWindowedCells,
+  separatorElement,
+  headerElement,
 };

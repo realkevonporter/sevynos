@@ -456,7 +456,7 @@ python3 "$APPS_DIR/make-bundles.py" \
 # the tap through Fabric.
 RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
 mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
-cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$RN_TOOLCHAIN/"
 cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
 cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
 cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"

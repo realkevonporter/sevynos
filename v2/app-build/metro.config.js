@@ -86,6 +86,7 @@ const DEDICATED = {
   "react-native-safe-area-context": "stub-safe-area.js",
   "react-native-screens": "stub-screens.js",
   "@expo/vector-icons": "stub-vector-icons.js",
+  "@legendapp/list": "stub-legend-list.js",
 };
 
 // Host components: real RN's are Fabric components (B1); until then

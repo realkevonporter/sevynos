@@ -3982,6 +3982,27 @@ function unmount() {
 }
 
 // ScrollView imperative API (called through refs from the shell).
+// Dispatch the RN onScroll event after any offset change (user
+// gesture via scrollAt, or programmatic scrollBy/scrollTo):
+// virtualized lists window from these events, and pagination /
+// viewability depend on them. Previously the reconciler never
+// fired onScroll, so a windowed list could not follow scrolling.
+function emitScroll(instance) {
+  const onScroll = instance.props && instance.props.onScroll;
+  if (typeof onScroll !== "function") return;
+  const l = Sevyn.yogaGetLayout(instance.yogaId);
+  onScroll({
+    nativeEvent: {
+      contentOffset: { x: instance.scrollX, y: instance.scrollY },
+      contentSize: {
+        width: instance.contentWidth,
+        height: instance.contentHeight,
+      },
+      layoutMeasurement: { width: l.width, height: l.height },
+    },
+  });
+}
+
 function scrollBy(instance, dx, dy) {
   if (!instance || instance.type !== "ScrollView") return;
   // Clamp against the viewport size from the last layout.
@@ -3999,6 +4020,7 @@ function scrollBy(instance, dx, dy) {
     );
   }
   presentRoot();
+  emitScroll(instance);
 }
 
 function scrollTo(instance, x, y) {
@@ -4011,6 +4033,7 @@ function scrollTo(instance, x, y) {
     instance.scrollY = Math.max(0, Math.min(instance.contentHeight - l.height, y));
   }
   presentRoot();
+  emitScroll(instance);
 }
 
 // Scroll the topmost ScrollView containing (ev.x, ev.y) — the

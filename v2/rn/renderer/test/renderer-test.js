@@ -1453,6 +1453,7 @@ renderer.update(h(App));
 // dy}) — the same shape the host's dispatchScroll produces from
 // Wayland axis events — with the sign convention the host relies on:
 // positive dy scrolls DOWN (content moves up, scrollY grows).
+const scrollEvents = [];
 function ScrollApp() {
   const rows = [];
   for (let i = 0; i < 20; i++) {
@@ -1467,7 +1468,11 @@ function ScrollApp() {
   return h(
     "View",
     { style: { width: 800, height: 500, backgroundColor: "#f9fafb" } },
-    h("ScrollView", { style: { flex: 1 } }, ...rows),
+    h(
+      "ScrollView",
+      { style: { flex: 1 }, onScroll: (e) => scrollEvents.push(e.nativeEvent) },
+      ...rows,
+    ),
   );
 }
 
@@ -1494,6 +1499,14 @@ check("ScrollView: content taller than viewport, starts at top", () => {
 check("ScrollView: wheel down (positive dy) scrolls down", () => {
   wheel(0, 120);
   assert.equal(scrollViewInstance().scrollY, 120);
+});
+
+check("ScrollView: wheel dispatches RN onScroll with metrics", () => {
+  const last = scrollEvents[scrollEvents.length - 1];
+  assert.ok(last, "onScroll fired");
+  assert.equal(last.contentOffset.y, 120);
+  assert.equal(last.contentSize.height, 800);
+  assert.equal(last.layoutMeasurement.height, 500);
 });
 
 check("ScrollView: wheel down clamps at the content edge", () => {

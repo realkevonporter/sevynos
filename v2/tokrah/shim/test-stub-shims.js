@@ -850,6 +850,335 @@ for (const [name, mod] of [
     check("flatlist prepend preserves position", instanceNode.scrollY === 700);
   }
 
+  // -- Virtualization (2026-12-18): 1000 items mount only the
+  //    window; spacers preserve total size; scrolling recycles;
+  //    onStartReached/viewability; inverted + horizontal windows;
+  //    SectionList windows; separator renders.
+  {
+    const mountedItems = (tree) => {
+      const out = [];
+      const walk = (node) => {
+        if (Array.isArray(node)) return node.forEach(walk);
+        if (node && typeof node === "object") {
+          if (node.props && node.props.item !== undefined) out.push(node.props.item);
+          (node.children || []).forEach(walk);
+        }
+      };
+      walk(tree);
+      return out;
+    };
+    const spacers = (tree) => {
+      const out = [];
+      const walk = (node) => {
+        if (Array.isArray(node)) return node.forEach(walk);
+        if (node && typeof node === "object") {
+          const st = node.props && node.props.style;
+          if (st && (st.height > 0 || st.width > 0) && node.props.item === undefined)
+            out.push(st.height || st.width);
+          (node.children || []).forEach(walk);
+        }
+      };
+      walk(tree);
+      return out;
+    };
+    const bigData = Array.from({ length: 1000 }, (_, i) => i);
+    let endCalls = 0;
+    let startCalls = 0;
+    const viewableEvents = [];
+    const bigInst = makeInstance();
+    const bigRef = { current: null };
+    const renderBig = () =>
+      render(bigInst, () =>
+        LegendList({
+          ref: bigRef,
+          data: bigData,
+          keyExtractor: (item) => "k" + item,
+          estimatedItemSize: 100,
+          renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+          onEndReached: () => endCalls++,
+          onStartReached: () => startCalls++,
+          onViewableItemsChanged: (e) => viewableEvents.push(e),
+          viewabilityConfig: { itemVisiblePercentThreshold: 50 },
+        }),
+      );
+    let bigTree = renderBig();
+    check("virtualized initial mount bounded", mountedItems(bigTree).length === 10);
+    check(
+      "virtualized bottom spacer preserves total",
+      spacers(bigTree).length === 1 && spacers(bigTree)[0] === 99000,
+    );
+    const bigNode = {
+      calls: [],
+      scrollTo(o) {
+        this.calls.push(o);
+      },
+    };
+    bigTree.props.ref(bigNode);
+    bigTree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+    bigTree.props.onContentSizeChange(400, 100000);
+    bigTree = renderBig();
+    const atTop = mountedItems(bigTree);
+    check(
+      "virtualized window at top bounded with overscan",
+      atTop.length > 10 && atTop.length <= 40 && atTop[0] === 0,
+    );
+    check("onStartReached fires at top once", startCalls === 1);
+    check(
+      "viewability reports visible items",
+      viewableEvents.length >= 1 &&
+        viewableEvents[viewableEvents.length - 1].viewableItems.length === 8,
+    );
+    // Scroll deep: window recycles to the middle, top items gone.
+    bigTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 50000 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 100000 },
+      },
+    });
+    bigTree = renderBig();
+    const mid = mountedItems(bigTree);
+    check(
+      "virtualized window recycles on scroll",
+      mid.length <= 40 && mid[0] > 400 && mid.indexOf(500) >= 0 && mid.indexOf(0) < 0,
+    );
+    const midSpacers = spacers(bigTree);
+    check(
+      "virtualized spacers sum with window to total",
+      midSpacers.length === 2 &&
+        midSpacers[0] + mid.length * 100 + midSpacers[1] === 100000,
+    );
+    check("onEndReached not fired mid-list", endCalls === 0);
+    // Scroll to the end: end reached once, last item mounted.
+    bigTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 99200 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 100000 },
+      },
+    });
+    bigTree = renderBig();
+    const atEnd = mountedItems(bigTree);
+    check(
+      "virtualized window at end mounts last item",
+      atEnd[atEnd.length - 1] === 999 && atEnd.length <= 40,
+    );
+    check("onEndReached fires once at end", endCalls === 1);
+    // scrollToIndex into unmounted territory mounts destination.
+    bigRef.current.scrollToIndex({ index: 250, animated: false });
+    bigTree = renderBig();
+    check(
+      "scrollToIndex mounts destination window",
+      mountedItems(bigTree).indexOf(250) >= 0,
+    );
+
+    // Inverted big list: initial window is the visual bottom
+    // (data head), rendered reversed.
+    const invBigInst = makeInstance();
+    const invBigTree = render(invBigInst, () =>
+      LegendList({
+        inverted: true,
+        data: bigData,
+        keyExtractor: (item) => "k" + item,
+        estimatedItemSize: 100,
+        renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+      }),
+    );
+    const invMounted = mountedItems(invBigTree);
+    check(
+      "inverted virtualized initial window at data head reversed",
+      invMounted.length === 10 && invMounted[0] === 9 && invMounted[9] === 0,
+    );
+
+    // Horizontal big list windows on x.
+    const horizInst = makeInstance();
+    const renderHoriz = () =>
+      render(horizInst, () =>
+        LegendList({
+          horizontal: true,
+          data: bigData,
+          keyExtractor: (item) => "k" + item,
+          estimatedItemSize: 60,
+          renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+        }),
+      );
+    let horizTree = renderHoriz();
+    check(
+      "horizontal virtualized initial mount bounded",
+      mountedItems(horizTree).length === 10 && spacers(horizTree)[0] === 990 * 60,
+    );
+    horizTree.props.onLayout({ nativeEvent: { layout: { width: 600, height: 60 } } });
+    horizTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 30000, y: 0 },
+        layoutMeasurement: { width: 600, height: 60 },
+        contentSize: { width: 60000, height: 60 },
+      },
+    });
+    horizTree = renderHoriz();
+    const horizMounted = mountedItems(horizTree);
+    check(
+      "horizontal window recycles on x scroll",
+      horizMounted.length <= 60 &&
+        horizMounted.indexOf(500) >= 0 &&
+        horizMounted.indexOf(0) < 0,
+    );
+
+    // Reconciler FlatList: getItemLayout fast path + separator.
+    const flatBigInst = makeInstance();
+    const renderFlatBig = () =>
+      render(flatBigInst, () =>
+        RNShim.FlatList({
+          data: bigData,
+          keyExtractor: (item) => "k" + item,
+          getItemLayout: (_data, index) => ({
+            length: 50,
+            offset: index * 50,
+            index,
+          }),
+          ItemSeparatorComponent: () => ReactStub.createElement("Sep"),
+          renderItem: ({ item }) => ReactStub.createElement("View", { item }),
+        }),
+      );
+    let flatBigTree = renderFlatBig();
+    check(
+      "flatlist virtualized initial mount bounded",
+      mountedItems(flatBigTree).length === 10,
+    );
+    flatBigTree.props.onLayout({
+      nativeEvent: { layout: { width: 400, height: 800 } },
+    });
+    flatBigTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 25000 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 50000 },
+      },
+    });
+    flatBigTree = renderFlatBig();
+    const flatMid = mountedItems(flatBigTree);
+    let sepCount = 0;
+    const countSep = (node) => {
+      if (Array.isArray(node)) return node.forEach(countSep);
+      if (node && typeof node === "object") {
+        if (
+          node.props &&
+          typeof node.props.key === "string" &&
+          node.props.key.indexOf("sep-") === 0
+        )
+          sepCount++;
+        (node.children || []).forEach(countSep);
+      }
+    };
+    countSep(flatBigTree);
+    check(
+      "flatlist window recycles with separators",
+      flatMid.length <= 90 && flatMid.indexOf(500) >= 0 && sepCount >= flatMid.length - 1,
+    );
+
+    // SectionList: 50 sections x 20 items windows too.
+    const sections = Array.from({ length: 50 }, (_, si) => ({
+      title: "S" + si,
+      data: Array.from({ length: 20 }, (_, i) => si * 20 + i),
+    }));
+    const secInst = makeInstance();
+    const renderSec = () =>
+      render(secInst, () =>
+        RNShim.SectionList({
+          sections,
+          estimatedItemSize: 50,
+          renderSectionHeader: ({ section }) =>
+            ReactStub.createElement("Header", { item: "h-" + section.title }),
+          renderItem: ({ item }) => ReactStub.createElement("View", { item }),
+        }),
+      );
+    let secTree = renderSec();
+    check(
+      "sectionlist virtualized initial mount bounded",
+      mountedItems(secTree).length <= 12,
+    );
+    secTree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+    secTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 25000 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 52400 },
+      },
+    });
+    secTree = renderSec();
+    const secMid = mountedItems(secTree);
+    check(
+      "sectionlist window recycles on scroll",
+      secMid.length <= 90 && secMid.indexOf(0) < 0,
+    );
+    // Big chat: virtualized, opens pinned to newest, append
+    // pins, scrolled-up append does not yank, prepend preserves.
+    const chatBigInst = makeInstance();
+    let chatMsgs = Array.from({ length: 500 }, (_, i) => "m" + i);
+    const renderChatBig = () =>
+      render(chatBigInst, () =>
+        LegendList({
+          data: chatMsgs,
+          keyExtractor: (item) => item,
+          estimatedItemSize: 60,
+          alignItemsAtEnd: true,
+          maintainVisibleContentPosition: { autoscrollToBottomThreshold: 0.2 },
+          renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+        }),
+      );
+    let chatBigTree = renderChatBig();
+    const chatBigMounted = mountedItems(chatBigTree);
+    check(
+      "big chat initial window at newest, bounded",
+      chatBigMounted.length === 10 &&
+        chatBigMounted[chatBigMounted.length - 1] === "m499",
+    );
+    const chatBigNode = {
+      calls: [],
+      scrollTo(o) {
+        this.calls.push(o);
+      },
+    };
+    chatBigTree.props.ref(chatBigNode);
+    chatBigTree.props.onLayout({
+      nativeEvent: { layout: { width: 400, height: 800 } },
+    });
+    chatBigTree.props.onContentSizeChange(400, 30000);
+    check(
+      "big chat opens pinned to bottom",
+      chatBigNode.calls[chatBigNode.calls.length - 1].y === 29200,
+    );
+    chatMsgs = [...chatMsgs, "m500"];
+    chatBigTree = renderChatBig();
+    chatBigTree.props.onContentSizeChange(400, 30060);
+    check(
+      "big chat append pins bottom",
+      chatBigNode.calls[chatBigNode.calls.length - 1].y === 29260,
+    );
+    chatBigTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 10000 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 30060 },
+      },
+    });
+    const chatCallsBefore = chatBigNode.calls.length;
+    chatMsgs = [...chatMsgs, "m501"];
+    chatBigTree = renderChatBig();
+    chatBigTree.props.onContentSizeChange(400, 30120);
+    check(
+      "big chat scrolled-up append does not yank",
+      chatBigNode.calls.length === chatCallsBefore,
+    );
+    chatMsgs = ["h0", "h1", ...chatMsgs];
+    chatBigTree = renderChatBig();
+    chatBigTree.props.onContentSizeChange(400, 30240);
+    check(
+      "big chat prepend preserves position",
+      chatBigNode.calls[chatBigNode.calls.length - 1].y === 10120,
+    );
+  }
+
   // -- NativeAd surface (GF65 Reels/Home ad-slot crashes
   //    2026-12-17): createForAdRequest exists and rejects no-fill
   //    (Tokrah .catch collapses the slot); enums/views/TestIds the
