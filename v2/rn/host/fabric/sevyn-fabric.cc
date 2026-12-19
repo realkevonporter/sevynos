@@ -300,6 +300,18 @@ struct FabricRuntime::Impl {
   bool dragScrolling = false;
   double dragAnchorX = 0, dragAnchorY = 0;
   double dragLastX = 0, dragLastY = 0;
+  // Mouse buttons currently held (W3C bitmask: 1 left, 2 right,
+  // 4 middle). Touch synthesis is left-button only: a right/middle
+  // press is a pointer event, never a tap/pan for JS recognisers,
+  // and a hover move (no button) is pointer-only too.
+  int mouseButtonsHeld = 0;
+  // Multi-touch state (nav slice): active wl_touch points by id,
+  // the target the first finger resolved, and whether the stream
+  // was routed into the pointer path (map/web ownership).
+  std::unordered_map<int, std::pair<double, double>> touchPoints;
+  facebook::react::Tag touchTargetTag = 0;
+  int touchPrimaryId = -1;
+  bool touchRoutedToPointer = false;
   // Sevyn Maps S5 — host-side map gesture ownership: a pointer
   // down whose hit target IS a SevynMapView starts a map gesture
   // (chrome children over the map hit first and keep their own
@@ -1519,6 +1531,27 @@ void FabricRuntime::dispatchPointer(
   bool move = type == "motion" || type == "move";
   if (!down && !up && !move)
     return; // "enter" / "leave": press-only scope (B1c).
+  // Button codes: Wayland sends evdev BTN_* (272 left, 273 right,
+  // 274 middle); headless input sends 1 for left. Map to W3C
+  // button numbers (0 left, 1 middle, 2 right) — the raw evdev
+  // code used to leak into PointerEvent.button.
+  const int w3cButton = (button == 272 || button == 1)   ? 0
+                        : button == 274                  ? 1
+                        : button == 273                  ? 2
+                        : button > 272                   ? (int)button - 272
+                                                         : 0;
+  const int buttonBit = 1 << (w3cButton == 0 ? 0 : w3cButton == 2 ? 1 : 2);
+  if (down)
+    impl_->mouseButtonsHeld |= buttonBit;
+  // Clear on up immediately: map/web gesture branches return
+  // early, and a leaked held bit would turn every later hover
+  // move into a touch move. W3C buttons on pointerup already
+  // excludes the released button.
+  if (up)
+    impl_->mouseButtonsHeld &= ~buttonBit;
+  const bool leftHeld = (impl_->mouseButtonsHeld & 1) != 0;
+  const bool leftDown = down && w3cButton == 0;
+  const bool leftUp = up && w3cButton == 0;
   impl_->lastShift = shift;
   impl_->lastCtrl = ctrl;
   impl_->lastAlt = alt;
@@ -1597,7 +1630,7 @@ void FabricRuntime::dispatchPointer(
   // the field is focused when the touch lands, not when the press
   // is released. Only a down focuses (a move/up over the field does
   // not re-focus it).
-  if (down) {
+  if (leftDown) {
     if (isTextInputComponentName(target->getComponentName())) {
       focusTextInput(*impl_, target->getTag());
     } else {
@@ -1677,7 +1710,7 @@ void FabricRuntime::dispatchPointer(
         impl_->webClickCount);
     return;
   }
-  if (down)
+  if (leftDown)
     blurWebFocus(*impl_);
   if (move && !impl_->dragActive &&
       isWebViewComponentName(target->getComponentName()) &&
@@ -1745,7 +1778,7 @@ void FabricRuntime::dispatchPointer(
     if (down)
       return; // a second down mid-gesture: single-pointer host
   }
-  if (down && isMapViewComponentName(target->getComponentName()) &&
+  if (leftDown && isMapViewComponentName(target->getComponentName()) &&
       impl_->mapSessions != nullptr &&
       impl_->mapSessions->sessionFor(target->getTag()) != nullptr) {
     float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
@@ -1772,12 +1805,12 @@ void FabricRuntime::dispatchPointer(
   // so a tap that wiggles a few pixels never jitters the list. The
   // touch events below still reach JS — Pressability deactivates
   // the press on a large move, so no spurious onPress fires.
-  if (down) {
+  if (leftDown) {
     impl_->dragActive = true;
     impl_->dragScrolling = false;
     impl_->dragAnchorX = impl_->dragLastX = x;
     impl_->dragAnchorY = impl_->dragLastY = y;
-  } else if (move && impl_->dragActive) {
+  } else if (move && impl_->dragActive && leftHeld) {
     double stepX = x - impl_->dragLastX;
     double stepY = y - impl_->dragLastY;
     impl_->dragLastX = x;
@@ -1791,7 +1824,7 @@ void FabricRuntime::dispatchPointer(
     if (impl_->dragScrolling && impl_->delegate)
       impl_->delegate->scrollAt(
           (float)x, (float)y, (float)-stepX, (float)-stepY);
-  } else if (up) {
+  } else if (leftUp) {
     impl_->dragActive = false;
     impl_->dragScrolling = false;
   }
@@ -1809,7 +1842,7 @@ void FabricRuntime::dispatchPointer(
   pointerEvent.tiltX = 0;
   pointerEvent.tiltY = 0;
   pointerEvent.detail = down ? 1 : 0;
-  pointerEvent.buttons = down ? 1 : 0;
+  pointerEvent.buttons = impl_->mouseButtonsHeld;
   pointerEvent.tangentialPressure = 0;
   pointerEvent.twist = 0;
   pointerEvent.ctrlKey = ctrl;
@@ -1817,7 +1850,7 @@ void FabricRuntime::dispatchPointer(
   pointerEvent.altKey = alt;
   pointerEvent.metaKey = meta;
   pointerEvent.isPrimary = true;
-  pointerEvent.button = (int)button;
+  pointerEvent.button = move ? -1 : w3cButton;
   pointerEvent.timeStamp = facebook::react::HighResTimeStamp::now();
 
   // The processor's dispatch callback routes each pointer event type
@@ -1868,9 +1901,13 @@ void FabricRuntime::dispatchPointer(
   // alone do not drive the responder system, and touch events alone
   // skip the processor's hover/responder bookkeeping — a real
   // platform sends both, so B1c sends both.
+  // Touch synthesis is left-button only, and only while held: a
+  // right/middle press or a hover move must not reach JS touch
+  // recognisers as a tap/pan (it did — every right-click fired
+  // onTouchStart, every hover move fired onTouchMove).
   auto touchEmitter = std::dynamic_pointer_cast<const facebook::react::TouchEventEmitter>(
       target->getEventEmitter());
-  if (touchEmitter) {
+  if (touchEmitter && (leftDown || leftUp || (move && leftHeld))) {
     facebook::react::Touch touch;
     touch.pagePoint =
         facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y};
@@ -1896,9 +1933,9 @@ void FabricRuntime::dispatchPointer(
       touchEvent.changedTouches = {touch};
       touchEvent.targetTouches = {touch};
     }
-    if (down)
+    if (leftDown)
       touchEmitter->onTouchStart(touchEvent);
-    else if (up)
+    else if (leftUp)
       touchEmitter->onTouchEnd(touchEvent);
     else
       touchEmitter->onTouchMove(touchEvent);
@@ -1906,6 +1943,180 @@ void FabricRuntime::dispatchPointer(
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
             target->getTag());
+}
+
+void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
+                                  double y) {
+  if (!impl_ || !impl_->scheduler)
+    return;
+  const bool down = type == "down";
+  const bool up = type == "up";
+  const bool cancel = type == "cancel";
+  const bool move = type == "move";
+  if (!down && !up && !cancel && !move)
+    return;
+  auto uiManager = impl_->scheduler->getUIManager();
+  if (!uiManager)
+    return;
+  std::shared_ptr<const facebook::react::ShadowNode> root;
+  uiManager->getShadowTreeRegistry().visit(
+      1, [&root](const facebook::react::ShadowTree& shadowTree) {
+        root = shadowTree.getCurrentRevision().rootShadowNode;
+      });
+  if (!root)
+    return;
+
+  const bool firstFinger = down && impl_->touchPoints.empty();
+  if (firstFinger) {
+    // Resolve the target exactly like dispatchPointer: mount
+    // hit-test in painted coordinates, findNodeAtPoint fallback,
+    // then up to the nearest non-text ancestor.
+    std::shared_ptr<const facebook::react::ShadowNode> target;
+    if (impl_->delegate) {
+      facebook::react::Tag hitTag = impl_->delegate->hitTest((float)x, (float)y);
+      if (hitTag != 0)
+        target = findNodeByTag(root, hitTag);
+    }
+    if (!target) {
+      target = uiManager->findNodeAtPoint(
+          root,
+          facebook::react::Point{(facebook::react::Float)x,
+                                 (facebook::react::Float)y});
+    }
+    if (!target)
+      return;
+    std::vector<std::shared_ptr<const facebook::react::ShadowNode>> path;
+    if (findPathToTag(root, target->getTag(), path)) {
+      for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        if (!isTextLeaf(**it)) {
+          target = *it;
+          break;
+        }
+      }
+    }
+    impl_->touchTargetTag = target->getTag();
+    impl_->touchPrimaryId = id;
+    impl_->touchRoutedToPointer = false;
+    // Map/web surfaces own their pointer stream host-side; a
+    // finger on one routes through dispatchPointer (single-finger
+    // pan/tap exactly like the mouse) and later fingers are
+    // ignored until the stream ends. Two-finger map pinch is a
+    // follow-up on the session transforms, not faked here.
+    if (isMapViewComponentName(target->getComponentName()) ||
+        isWebViewComponentName(target->getComponentName())) {
+      impl_->touchRoutedToPointer = true;
+    }
+    if (isTextInputComponentName(target->getComponentName())) {
+      focusTextInput(*impl_, target->getTag());
+    } else {
+      blurFocusedTextInput(*impl_);
+    }
+    impl_->dragActive = true;
+    impl_->dragScrolling = false;
+    impl_->dragAnchorX = impl_->dragLastX = x;
+    impl_->dragAnchorY = impl_->dragLastY = y;
+  }
+  if (impl_->touchRoutedToPointer) {
+    if (id == impl_->touchPrimaryId) {
+      dispatchPointer(down ? "button" : up || cancel ? "button" : "motion", x,
+                      y, /*button=*/272, down, false, false, false, false);
+    }
+    if (down)
+      impl_->touchPoints[id] = {x, y};
+    else if (up || cancel)
+      impl_->touchPoints.erase(id);
+    else
+      impl_->touchPoints[id] = {x, y};
+    if (impl_->touchPoints.empty()) {
+      impl_->touchTargetTag = 0;
+      impl_->touchPrimaryId = -1;
+      impl_->touchRoutedToPointer = false;
+    }
+    return;
+  }
+  if (!down && impl_->touchPoints.find(id) == impl_->touchPoints.end())
+    return;  // stray move/up for a point we never saw go down
+
+  // Apply the change, then build the event: touches/targetTouches
+  // carry the active set AFTER the change (an ended finger leaves
+  // both, per W3C/RN responder rules), changedTouches the point
+  // that changed.
+  if (down || move)
+    impl_->touchPoints[id] = {x, y};
+  else
+    impl_->touchPoints.erase(id);
+
+  // Single-finger drag-scroll, the mouse Fix 1 shape. A second
+  // finger ends scroll ownership: that stream is a pinch.
+  if (move && id == impl_->touchPrimaryId &&
+      impl_->touchPoints.size() == 1 && impl_->dragActive) {
+    double stepX = x - impl_->dragLastX;
+    double stepY = y - impl_->dragLastY;
+    impl_->dragLastX = x;
+    impl_->dragLastY = y;
+    if (!impl_->dragScrolling) {
+      double movedX = x - impl_->dragAnchorX;
+      double movedY = y - impl_->dragAnchorY;
+      if (movedX * movedX + movedY * movedY > 100.0)
+        impl_->dragScrolling = true;
+    }
+    if (impl_->dragScrolling && impl_->delegate)
+      impl_->delegate->scrollAt((float)x, (float)y, (float)-stepX,
+                                (float)-stepY);
+  }
+
+  auto target = findNodeByTag(root, impl_->touchTargetTag);
+  if (!target) {
+    if (impl_->touchPoints.empty()) {
+      impl_->touchTargetTag = 0;
+      impl_->touchPrimaryId = -1;
+    }
+    return;
+  }
+  auto makeTouch = [&](int touchId, double tx, double ty) {
+    facebook::react::Touch touch;
+    touch.pagePoint =
+        facebook::react::Point{(facebook::react::Float)tx,
+                               (facebook::react::Float)ty};
+    touch.offsetPoint = touch.pagePoint;
+    touch.screenPoint = touch.pagePoint;
+    // Identifier space: mouse synthesis uses 1; fingers get id+2
+    // so a simultaneous mouse press never collides with a finger.
+    touch.identifier = touchId + 2;
+    touch.target = impl_->touchTargetTag;
+    touch.timeStamp = facebook::react::HighResTimeStamp::now();
+    return touch;
+  };
+  facebook::react::TouchEvent touchEvent;
+  for (const auto& [pointId, point] : impl_->touchPoints) {
+    touchEvent.touches.insert(makeTouch(pointId, point.first, point.second));
+  }
+  touchEvent.targetTouches = touchEvent.touches;
+  touchEvent.changedTouches = {makeTouch(id, x, y)};
+
+  auto touchEmitter =
+      std::dynamic_pointer_cast<const facebook::react::TouchEventEmitter>(
+          target->getEventEmitter());
+  if (touchEmitter) {
+    if (down)
+      touchEmitter->onTouchStart(touchEvent);
+    else if (up)
+      touchEmitter->onTouchEnd(touchEvent);
+    else if (cancel)
+      touchEmitter->onTouchCancel(touchEvent);
+    else
+      touchEmitter->onTouchMove(touchEvent);
+  }
+  if (down || up || cancel)
+    logLine("FABRIC touch %s id=%d (%.0f,%.0f) -> tag %d active=%zu",
+            type.c_str(), id, x, y, (int)impl_->touchTargetTag,
+            impl_->touchPoints.size());
+  if (impl_->touchPoints.empty()) {
+    impl_->touchTargetTag = 0;
+    impl_->touchPrimaryId = -1;
+    impl_->dragActive = false;
+    impl_->dragScrolling = false;
+  }
 }
 
 void FabricRuntime::dispatchScroll(double x, double y, double dx, double dy) {

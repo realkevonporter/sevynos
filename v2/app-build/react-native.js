@@ -555,30 +555,49 @@ function KeyboardAvoidingView(props) {
     props && props.children,
   );
 }
-// SafeAreaView — real in this copy (P1-B). Maps to View with the
-// shell top bar (32px, design manifest) as the top inset, so an app
-// that wraps its root in SafeAreaView renders below the top bar
-// instead of a blank screen (the Proxy used to resolve it to null).
-// The host may publish Sevyn.topBarHeight to override the default
-// (it does not today). Bottom/left/right insets are 0 on SevynOS: no
-// home indicator, and window content never extends under the dock.
-// The inset applies whether the window is maximized or not — the host
-// publishes no maximized signal yet, so this follows RN's
-// always-apply contract; a windowed app gets the same 32px.
-function topBarHeight() {
-  const s = typeof Sevyn !== "undefined" ? Sevyn : null;
-  return s && typeof s.topBarHeight === "number" ? s.topBarHeight : 32;
+// SafeAreaView — real host insets (nav slice). The host publishes
+// Sevyn.safeAreaInsets from the window mode (see sevyn-rn-host.cc
+// truth table): zero for normal/maximized app windows (maximized
+// fills the work area below the 32px top bar), top=32 only while
+// fullscreen top-edge reveal overlaps content, top=32 on the shell
+// surface. The old copy padded 32px unconditionally — a blank
+// strip on every windowed app. Off-host/older host: zero, honest.
+function safeAreaInsets() {
+  const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
+  const raw = sevyn && sevyn.safeAreaInsets;
+  if (!raw || typeof raw !== "object") return { top: 0, bottom: 0, left: 0, right: 0 };
+  const out = {};
+  for (const edge of ["top", "bottom", "left", "right"]) {
+    out[edge] = typeof raw[edge] === "number" && raw[edge] > 0 ? raw[edge] : 0;
+  }
+  return out;
 }
 function SafeAreaView(props) {
   const p = props || {};
   const edges = p.edges || ["top", "bottom", "left", "right"];
   const mode = p.mode || "padding";
+  const insets = safeAreaInsets();
   const inset = {};
-  if (edges.indexOf("top") !== -1) {
-    if (mode === "margin") inset.marginTop = topBarHeight();
-    else inset.paddingTop = topBarHeight();
+  for (const edge of edges) {
+    const key =
+      mode +
+      (edge === "top"
+        ? "Top"
+        : edge === "bottom"
+          ? "Bottom"
+          : edge === "left"
+            ? "Left"
+            : "Right");
+    inset[key] = insets[edge] || 0;
   }
-  return React.createElement("View", { style: [inset, p.style] }, p.children);
+  const rest = Object.assign({}, p);
+  delete rest.edges;
+  delete rest.mode;
+  return React.createElement(
+    "View",
+    Object.assign({}, rest, { style: [inset, p.style] }),
+    p.children,
+  );
 }
 // Button — real in this copy (P1-B). A Pressable with a Text label:
 // violet accent background (#5B5BD6, the SevynOS accent), white

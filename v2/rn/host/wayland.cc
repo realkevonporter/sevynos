@@ -1748,6 +1748,31 @@ void Wayland::onTouchDown(void* data, wl_touch* touch, uint32_t serial,
   // Only the primary point starts a gesture (touch-input.h): a
   // second finger must not replace the input serial a drag or a
   // copy will carry, nor log as a tap that never pressed.
+  const double rawX = wl_fixed_to_double(x);
+  const double rawY = wl_fixed_to_double(y);
+  // Raw multi-touch path (nav slice): the first finger asks the
+  // host; Fabric consumes the whole gesture as real TouchEvents,
+  // anything else falls through to tap-as-click below. The
+  // decision sticks for the gesture so a mid-gesture renderer
+  // change cannot split the stream.
+  if (self->rawTouchPoints_.empty() && self->touchHandler_) {
+    self->rawTouchConsumed_ = self->touchHandler_("down", id, rawX, rawY);
+    if (self->rawTouchConsumed_) {
+      self->lastInputSerial_ = serial;
+      self->rawTouchPoints_[id] = {rawX, rawY};
+      self->pointerX_ = rawX;
+      self->pointerY_ = rawY;
+      self->updateTopEdgeReveal();
+      logLine("WAYLAND touch down raw (%.0f,%.0f) id %d", rawX, rawY, id);
+      return;
+    }
+  } else if (self->rawTouchConsumed_) {
+    self->rawTouchPoints_[id] = {rawX, rawY};
+    if (self->touchHandler_)
+      self->touchHandler_("down", id, rawX, rawY);
+    logLine("WAYLAND touch down raw (%.0f,%.0f) id %d", rawX, rawY, id);
+    return;
+  }
   if (self->touchTranslator_.active())
     return;
   // The touch-down serial is an implicit-grab serial like a
@@ -1768,6 +1793,17 @@ void Wayland::onTouchUp(void* data, wl_touch* touch, uint32_t serial,
   (void)touch;
   (void)serial;
   (void)time;
+  if (self->rawTouchConsumed_) {
+    auto it = self->rawTouchPoints_.find(id);
+    double px = it != self->rawTouchPoints_.end() ? it->second.first : 0;
+    double py = it != self->rawTouchPoints_.end() ? it->second.second : 0;
+    self->rawTouchPoints_.erase(id);
+    if (self->touchHandler_)
+      self->touchHandler_("up", id, px, py);
+    if (self->rawTouchPoints_.empty())
+      self->rawTouchConsumed_ = false;
+    return;
+  }
   if (!self->touchTranslator_.active())
     return;
   logLine("WAYLAND touch up id %d%s", id,
@@ -1782,6 +1818,14 @@ void Wayland::onTouchMotion(void* data, wl_touch* touch, uint32_t time,
   Wayland* self = static_cast<Wayland*>(data);
   (void)touch;
   (void)time;
+  if (self->rawTouchConsumed_) {
+    const double mx = wl_fixed_to_double(x);
+    const double my = wl_fixed_to_double(y);
+    self->rawTouchPoints_[id] = {mx, my};
+    if (self->touchHandler_)
+      self->touchHandler_("move", id, mx, my);
+    return;
+  }
   // Sub-threshold motion is suppressed inside the translator
   // (tap jitter); past the threshold this is a drag/scroll and
   // emitTouchEvent coalesces it like pointer motion.
@@ -1801,6 +1845,16 @@ void Wayland::onTouchFrame(void* data, wl_touch* touch) {
 void Wayland::onTouchCancel(void* data, wl_touch* touch) {
   Wayland* self = static_cast<Wayland*>(data);
   (void)touch;
+  if (self->rawTouchConsumed_) {
+    for (const auto& [pointId, point] : self->rawTouchPoints_) {
+      if (self->touchHandler_)
+        self->touchHandler_("cancel", pointId, point.first, point.second);
+    }
+    self->rawTouchPoints_.clear();
+    self->rawTouchConsumed_ = false;
+    logLine("WAYLAND touch cancel raw");
+    return;
+  }
   if (!self->touchTranslator_.active())
     return;
   logLine("WAYLAND touch cancel");

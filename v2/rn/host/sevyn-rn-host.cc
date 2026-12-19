@@ -1129,6 +1129,11 @@ class RnHost {
   // (the host uses it for the protocol replies).
   bool dispatchDragDrop(const Wayland::DragEvent& ev);
   void dispatchScroll(double x, double y, double dx, double dy);
+  // Raw multi-touch (nav slice): one wl_touch point change. Fabric
+  // apps get real multi-touch TouchEvents (pinch/rotation can
+  // finally fire); reconciler/shell keep the tap-as-click pointer
+  // translation in the Wayland layer and never see this.
+  void dispatchTouch(const std::string& type, int id, double x, double y);
   void dispatchKey(uint32_t key, bool pressed,
                    const KeyModifiers& modifiers);
   // M9 surface resize: update the host size, Sevyn.width/height,
@@ -1146,6 +1151,27 @@ class RnHost {
   // active), deduped; setWindowState calls it after any string change.
   void setWindowState(const std::string& state);
   void emitWindowStateEvent();
+  // Safe-area / window metrics (real-not-shims nav slice): the host
+  // is the only side that knows the window mode, so it computes the
+  // insets and publishes them as Sevyn.safeAreaInsets +
+  // Sevyn.topBarHeight + Sevyn.windowFullscreen/windowActive, and
+  // pushes every change to the JS Sevyn.onWindowMetrics handler.
+  // Insets truth table (32px shell top bar, exclusive zone 32):
+  //   app normal/maximized: zero — a maximized window fills the
+  //     work area BELOW the top bar, a normal window owns its
+  //     chrome; nothing overlaps the content.
+  //   app fullscreen: zero, except top=32 while the top-edge
+  //     reveal shows the bar over the content.
+  //   shell: top=32 (its surface is full-screen under its own bar).
+  //   lock/overlay: zero (lock owns the screen; the overlay's
+  //     margin-top already clears the bar).
+  struct SafeAreaInsets { double top = 0, bottom = 0, left = 0, right = 0; };
+  SafeAreaInsets safeAreaInsets() const;
+  double topBarHeight() const;
+  // Refresh the Sevyn.* metric properties from current state.
+  void publishWindowMetrics(jsi::Runtime& rt);
+  // Deduped push to the onWindowMetrics handler (resize + state).
+  void emitWindowMetrics();
   // Gap unit 18: report whether this window has a focused text
   // field to the compositor (`text-input-active`). Sends only on a
   // change; true when the state was already that value or the op
@@ -1275,6 +1301,12 @@ class RnHost {
   //   <ms> type <text>   (expands to key down/up pairs, 30 ms/char)
   //   <ms> size <width> <height>  (resize the window — drives dispatchSize,
   //     the headless stand-in for a Wayland configure)
+  //   <ms> state <normal|maximized> [fullscreen] [topedge] [inactive]
+  //     (window-state stand-in: drives setWindowState + the metrics
+  //     emit, so safe-area insets are provable headless)
+  //   <ms> touch <down|move|up|cancel> <id> <x> <y>
+  //     (raw multi-touch point — drives dispatchTouch, the headless
+  //     stand-in for wl_touch; two ids = a pinch)
   // The trailing modifier tokens on pointer/tap lines (gap unit 13)
   // are optional and backward compatible: a bare `tap x y` is a
   // plain click, `tap x y ctrl` a Ctrl-click, `tap x y shift` a
@@ -1284,6 +1316,9 @@ class RnHost {
     bool isPointer = true;
     bool isScroll = false;
     bool isSize = false;  // size event (resize)
+    bool isState = false;  // window-state event (maximized/fullscreen)
+    bool isTouch = false;  // raw multi-touch point event
+    int touchId = 0;
     std::string type;  // down/up/move (pointer) — key uses pressed
     double x = 0, y = 0;
     double dx = 0, dy = 0;  // scroll delta (scroll events)
@@ -1406,6 +1441,7 @@ class RnHost {
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
+  std::optional<jsi::Function> windowMetricsHandler_;
   std::optional<jsi::Function> dragDropHandler_;
   bool hasPointerHandler_ = false;
   bool hasKeyHandler_ = false;
@@ -1427,6 +1463,8 @@ class RnHost {
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
+  bool hasWindowMetricsHandler_ = false;
+  std::string lastEmittedMetricsSig_;
   bool hasDragDropHandler_ = false;
   // Window state ("normal" | "maximized"), tracked by the host:
   // maximized comes from the compositor's configure states
@@ -4386,6 +4424,22 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Window metrics subscription (safe-area): one handler slot, the
+  // JS shim fans out to its subscribers. Registration immediately
+  // delivers the current metrics so a late subscriber never waits
+  // for the next resize/state change to learn the truth.
+  hostFn("onWindowMetrics", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             windowMetricsHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasWindowMetricsHandler_ = true;
+             lastEmittedMetricsSig_.clear();
+             emitWindowMetrics();
+           }
+           return jsi::Value::undefined();
+         });
   // App identity, for the app template (the shell reads these too;
   // its own values are the defaults below).
   sevyn.setProperty(rt, "appId",
@@ -4412,6 +4466,22 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // Window state (see setWindowState): "normal" at startup; the
   // renderer subscribes via Sevyn.onWindowState.
   sevyn.setProperty(rt, "windowState", windowState_.c_str());
+  // Safe-area metrics, initial values (publishWindowMetrics keeps
+  // them current on resize/state change; see the truth table at
+  // the declaration). topBarHeight is the shell bar's real height
+  // for surfaces it can overlap, 0 where it cannot.
+  sevyn.setProperty(rt, "topBarHeight", topBarHeight());
+  {
+    SafeAreaInsets insets = safeAreaInsets();
+    jsi::Object io(rt);
+    io.setProperty(rt, "top", insets.top);
+    io.setProperty(rt, "bottom", insets.bottom);
+    io.setProperty(rt, "left", insets.left);
+    io.setProperty(rt, "right", insets.right);
+    sevyn.setProperty(rt, "safeAreaInsets", io);
+  }
+  sevyn.setProperty(rt, "windowFullscreen", windowFullscreen_);
+  sevyn.setProperty(rt, "windowActive", windowActive_);
   // Kept so dispatchSize can update width/height on resize (M9).
   sevynValue_ = jsi::Value(rt, sevyn);
   rt.global().setProperty(rt, "Sevyn", sevyn);
@@ -4660,8 +4730,11 @@ void RnHost::dispatchSize(int width, int height) {
       sevyn.setProperty(rt, "width", (double)width);
       sevyn.setProperty(rt, "height", (double)height);
     }
-    if (changed)
+    if (changed) {
       emitDimensionsUpdate(rt, width, height);
+      publishWindowMetrics(rt);
+      emitWindowMetrics();
+    }
     if (hasSizeHandler_) {
       jsi::Object ev(rt);
       ev.setProperty(rt, "width", (double)width);
@@ -4735,6 +4808,104 @@ bool RnHost::setTextInputActive(bool active) {
   return true;
 }
 
+RnHost::SafeAreaInsets RnHost::safeAreaInsets() const {
+  SafeAreaInsets insets;
+  if (lockMode_ || overlayMode_)
+    return insets;
+  if (appId_.empty()) {
+    insets.top = 32;  // shell surface runs under its own top bar
+    return insets;
+  }
+  if (windowFullscreen_ && windowTopEdge_)
+    insets.top = 32;  // revealed bar overlaps fullscreen content
+  return insets;
+}
+
+double RnHost::topBarHeight() const {
+  if (lockMode_ || overlayMode_)
+    return 0;
+  return 32;  // shell top bar (exclusive zone 32 in wayland.cc)
+}
+
+void RnHost::publishWindowMetrics(jsi::Runtime& rt) {
+  if (sevynValue_.isUndefined())
+    return;
+  try {
+    jsi::Object sevyn = sevynValue_.asObject(rt);
+    sevyn.setProperty(rt, "topBarHeight", topBarHeight());
+    SafeAreaInsets insets = safeAreaInsets();
+    jsi::Object io(rt);
+    io.setProperty(rt, "top", insets.top);
+    io.setProperty(rt, "bottom", insets.bottom);
+    io.setProperty(rt, "left", insets.left);
+    io.setProperty(rt, "right", insets.right);
+    sevyn.setProperty(rt, "safeAreaInsets", io);
+    sevyn.setProperty(rt, "windowFullscreen", windowFullscreen_);
+    sevyn.setProperty(rt, "windowActive", windowActive_);
+  } catch (const jsi::JSError& e) {
+    logLine("JS window-metrics publish failed: %s", e.getMessage().c_str());
+  }
+}
+
+void RnHost::emitWindowMetrics() {
+  if (!runtime_ || !hasWindowMetricsHandler_)
+    return;
+  SafeAreaInsets insets = safeAreaInsets();
+  std::string sig = std::to_string(width_) + "x" + std::to_string(height_) +
+                    "|" + windowState_ + "|" +
+                    (windowFullscreen_ ? "1" : "0") +
+                    (windowActive_ ? "1" : "0") +
+                    (windowTopEdge_ ? "1" : "0") + "|" +
+                    std::to_string((int)insets.top) + "," +
+                    std::to_string((int)insets.bottom) + "," +
+                    std::to_string((int)insets.left) + "," +
+                    std::to_string((int)insets.right);
+  if (sig == lastEmittedMetricsSig_)
+    return;
+  lastEmittedMetricsSig_ = sig;
+  jsi::Runtime& rt = *runtime_;
+  try {
+    jsi::Object ev(rt);
+    ev.setProperty(rt, "width", (double)width_);
+    ev.setProperty(rt, "height", (double)height_);
+    ev.setProperty(rt, "state", windowState_.c_str());
+    ev.setProperty(rt, "fullscreen", windowFullscreen_);
+    ev.setProperty(rt, "active", windowActive_);
+    ev.setProperty(rt, "topEdge", windowTopEdge_);
+    ev.setProperty(rt, "topBarHeight", topBarHeight());
+    jsi::Object io(rt);
+    io.setProperty(rt, "top", insets.top);
+    io.setProperty(rt, "bottom", insets.bottom);
+    io.setProperty(rt, "left", insets.left);
+    io.setProperty(rt, "right", insets.right);
+    ev.setProperty(rt, "insets", io);
+    jsi::Object frame(rt);
+    frame.setProperty(rt, "x", 0.0);
+    frame.setProperty(rt, "y", 0.0);
+    frame.setProperty(rt, "width", (double)width_);
+    frame.setProperty(rt, "height", (double)height_);
+    ev.setProperty(rt, "frame", frame);
+    windowMetricsHandler_->call(rt, ev);
+    rt.drainMicrotasks();
+  } catch (const jsi::JSError& e) {
+    logLine("JS window-metrics handler failed: %s", e.getMessage().c_str());
+  }
+}
+
+void RnHost::dispatchTouch(const std::string& type, int id, double x,
+                           double y) {
+  // Fabric only: reconciler/shell surfaces keep the Wayland layer's
+  // tap-as-click translation (their pointer handler is the input
+  // path), so a raw touch here would double every tap.
+  if (!fabric_)
+    return;
+  try {
+    fabric_->dispatchTouch(type, id, x, y);
+  } catch (const std::exception& e) {
+    logLine("HOST Fabric touch dispatch failed: %s", e.what());
+  }
+}
+
 void RnHost::setWindowState(const std::string& state) {
   if (state != windowState_) {
     windowState_ = state;
@@ -4757,7 +4928,13 @@ void RnHost::setWindowState(const std::string& state) {
 // Deduped on the 4-tuple — a fullscreen toggle with no string
 // change still emits, and a repeated identical event never does.
 void RnHost::emitWindowStateEvent() {
-  if (!runtime_ || !hasWindowStateHandler_)
+  if (!runtime_)
+    return;
+  // Metrics ride every state change (fullscreen/topEdge move the
+  // top inset); emitWindowMetrics dedupes on its own signature.
+  publishWindowMetrics(*runtime_);
+  emitWindowMetrics();
+  if (!hasWindowStateHandler_)
     return;
   if (windowState_ == lastEmittedWindowState_ &&
       windowFullscreen_ == lastEmittedWindowFullscreen_ &&
@@ -5633,6 +5810,33 @@ void RnHost::loadHeadlessInput() {
       hev.isPointer = false;
       hev.isSize = true;
       headlessEvents_.push_back(hev);
+    } else if (kind == "state") {
+      // Window-state stand-in: `state maximized`, `state normal
+      // fullscreen topedge`, `state normal inactive`. Drives the
+      // same setWindowState/emit path a Wayland configure does.
+      std::string state;
+      if (!(es >> state))
+        continue;
+      hev.isPointer = false;
+      hev.isState = true;
+      hev.type = state;
+      std::string token;
+      while (es >> token) {
+        if (token == "fullscreen") hev.shift = true;
+        if (token == "topedge") hev.ctrl = true;
+        if (token == "inactive") hev.alt = true;
+      }
+      headlessEvents_.push_back(hev);
+    } else if (kind == "touch") {
+      // Raw multi-touch point: `touch down 1 100 200`,
+      // `touch move 2 300 200`, `touch up 1 100 200`.
+      std::string action;
+      if (!(es >> action >> hev.touchId >> hev.x >> hev.y))
+        continue;
+      hev.isPointer = false;
+      hev.isTouch = true;
+      hev.type = action;
+      headlessEvents_.push_back(hev);
     } else if (kind == "key") {
       std::string action;
       int shift = 0;
@@ -5691,6 +5895,14 @@ void RnHost::fireDueHeadlessInput() {
     const HeadlessEvent& ev = headlessEvents_[headlessEventIdx_++];
     if (ev.isSize) {
       dispatchSize((int)ev.x, (int)ev.y);
+    } else if (ev.isState) {
+      windowFullscreen_ = ev.shift;
+      windowTopEdge_ = ev.ctrl;
+      windowActive_ = !ev.alt;
+      setWindowState(ev.type);
+      emitWindowStateEvent();
+    } else if (ev.isTouch) {
+      dispatchTouch(ev.type, ev.touchId, ev.x, ev.y);
     } else if (ev.isScroll) {
       dispatchScroll(ev.x, ev.y, ev.dx, ev.dy);
     } else if (ev.isPointer) {
@@ -5936,6 +6148,16 @@ int RnHost::run() {
       [this](const std::string& type, double x, double y, uint32_t button,
              bool pressed, const KeyModifiers& modifiers) {
         dispatchPointer(type, x, y, button, pressed, modifiers);
+      });
+  // Raw multi-touch (nav slice): Fabric apps consume wl_touch as
+  // real multi-touch TouchEvents; shell/reconciler decline and
+  // the Wayland layer falls back to tap-as-click translation.
+  wayland_->setTouchHandler(
+      [this](const std::string& type, int id, double x, double y) {
+        if (!fabric_)
+          return false;
+        dispatchTouch(type, id, x, y);
+        return true;
       });
   // GF65 scroll fix: wheel/trackpad axis events reach the
   // renderer's scrollAt through the existing dispatchScroll (the

@@ -30,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <wayland-client.h>
@@ -86,6 +87,13 @@ class Wayland {
   // convention (scrollY += dy), so the handler forwards as-is.
   using ScrollHandler =
       std::function<void(double x, double y, double dx, double dy)>;
+  // Raw multi-touch point (nav slice): type "down"|"move"|"up"|
+  // "cancel", wl_touch point id, surface-local position (up/cancel
+  // carry the last known position for that id). Return true when
+  // consumed (Fabric apps: real multi-touch TouchEvents); false
+  // falls back to TouchTranslator tap-as-click (shell/reconciler).
+  using TouchHandler = std::function<bool(const std::string& type, int id,
+                                          double x, double y)>;
   // Key event: evdev keycode (28 Enter, 103 Up, 105 Left, 106 Right,
   // 108 Down, 15 Tab, 1 Esc…), pressed or released. modifiers is the
   // Ctrl / Alt / Super(= Meta) / Shift state at the moment of the
@@ -280,6 +288,7 @@ class Wayland {
   void maybeRepaintLiveImage();
 
   void setPointerHandler(PointerHandler h) { pointerHandler_ = h; }
+  void setTouchHandler(TouchHandler h) { touchHandler_ = h; }
   void setScrollHandler(ScrollHandler h) { scrollHandler_ = h; }
   void setKeyHandler(KeyHandler h) { keyHandler_ = h; }
   void setFrameHandler(FrameHandler h) { frameHandler_ = h; }
@@ -975,6 +984,11 @@ class Wayland {
   KeyModifiers modifiers_;
 
   PointerHandler pointerHandler_;
+  TouchHandler touchHandler_;
+  // Last known position per raw touch id (wl_touch up/cancel carry
+  // no coordinates) + whether the raw path consumed this gesture.
+  std::unordered_map<int, std::pair<double, double>> rawTouchPoints_;
+  bool rawTouchConsumed_ = false;
   ScrollHandler scrollHandler_;
   KeyHandler keyHandler_;
   FrameHandler frameHandler_;
