@@ -204,13 +204,15 @@ std::string modifiersJson(bool shift, bool ctrl, bool alt, bool meta) {
 // Daemon socket candidates, in order: $SEVYN_WEBD_SOCKET (the
 // daemon's own override — when set it is the only candidate, so a
 // test daemon is never shadowed by a production one), then the
-// session init socket /run/sevyn-webd.sock, then the daemon's
+// session init socket /run/sevyn-webd/webd.sock (legacy
+// /run/sevyn-webd.sock second), then the daemon's
 // $XDG_RUNTIME_DIR fallback.
 std::vector<std::string> socketCandidates() {
   const char* env = std::getenv("SEVYN_WEBD_SOCKET");
   if (env != nullptr && env[0] != '\0')
     return {env};
-  std::vector<std::string> paths = {"/run/sevyn-webd.sock"};
+  std::vector<std::string> paths = {"/run/sevyn-webd/webd.sock",
+                                    "/run/sevyn-webd.sock"};
   const char* runtime = std::getenv("XDG_RUNTIME_DIR");
   if (runtime != nullptr && runtime[0] != '\0')
     paths.push_back(std::string(runtime) + "/sevyn-webd.sock");

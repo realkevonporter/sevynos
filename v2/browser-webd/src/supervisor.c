@@ -1401,7 +1401,7 @@ int main(int argc, char **argv)
         perror("sevyn-webd: listen");
         return 1;
     }
-    chmod(socket_path, 0600);
+    chmod(socket_path, 0660);
     set_nonblock(g_listen_fd);
 
     g_store = store_open(g_state_dir);

@@ -11,7 +11,7 @@
 //   node test/browser-webd-test.mjs
 
 import assert from "node:assert/strict";
-import { quoteArg } from "../src/browser/webd.ts";
+import { chooseEngine, quoteArg } from "../src/browser/webd.ts";
 
 let passed = 0;
 function check(name, fn) {
@@ -45,6 +45,16 @@ check("single quote passes through unescaped", () => {
 
 check("empty string is an empty quoted token", () => {
   assert.equal(quoteArg(""), '""');
+});
+
+check("daemon running chooses wpe", () => {
+  assert.equal(chooseEngine(true, false), "wpe");
+});
+check("silent daemon is down in production, never fixture", () => {
+  assert.equal(chooseEngine(false, false), "down");
+});
+check("fixture only under explicit dev preview", () => {
+  assert.equal(chooseEngine(false, true), "mock");
 });
 
 console.log(passed + " checks passed");

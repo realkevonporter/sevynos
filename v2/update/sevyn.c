@@ -27583,7 +27583,7 @@ static int cmd_web(int argc, char **argv)
     }
     const char *bin = env_or("SEVYN_WEB_BIN", "/usr/local/bin/sevyn-web");
     if (!getenv("SEVYN_WEBD_SOCKET"))
-        setenv("SEVYN_WEBD_SOCKET", "/run/sevyn-webd.sock", 1);
+        setenv("SEVYN_WEBD_SOCKET", "/run/sevyn-webd/webd.sock", 1);
     char **child = malloc(sizeof(char *) * (size_t)(argc + 2));
     if (!child) return 1;
     child[0] = (char *)bin;
