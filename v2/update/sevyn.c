@@ -554,10 +554,12 @@ static void print_usage(FILE *f)
             "                              .wav (JSON: path/frames/seconds)\n"
             "  sevyn music dj <subverb>    Radio DJ decks: status, load\n"
             "                              a|b <path|url|station:id>\n"
-            "                              [token], play/pause/cue/eject\n"
-            "                              a|b, seek/pitch/channel/eq/\n"
-            "                              filter a|b, crossfader 0..100,\n"
-            "                              master, fx, fx-amount, pad\n"
+            "                              [token], play/pause/cue/cue-set/\n"
+            "                              cue-play/hotcue/loop/sync/wave/\n"
+            "                              eject a|b, seek/pitch/channel/\n"
+            "                              eq/filter a|b, crossfader\n"
+            "                              0..100 [smooth|sharp], master,\n"
+            "                              fx, fx-amount, fx-param, pad\n"
             "                              1..6, broadcast, stop (JSON)\n"
             "  sevyn cast [--socket <path>] <verb>\n"
             "                              talk to a castd other than the\n"
@@ -10986,6 +10988,17 @@ static int audio_roundtrip(const char *cmd)
  *   cue a|b                      -> DJSEEK to the deck's cueSec
  *                                   (read via DJSTATUS) + DJPAUSE
  *                                   (audiod DJCUE only *sets* a cue)
+ *   cue-set a|b [sec]            -> DJCUE (set cue, default playhead)
+ *   cue-play a|b                 -> DJCUEPLAY (jump to cue + play)
+ *   hotcue a|b <1..8> [set|jump|clear]
+ *                                -> DJHOTCUE (no action: set when
+ *                                   empty, jump when set)
+ *   loop a|b <off|0.5|1|2|4|8|16> -> DJLOOP (beat loop; audiod
+ *                                   refuses without a detected BPM)
+ *   sync a|b                     -> DJSYNC (tempo-match to the
+ *                                   other deck; phase-aligns when
+ *                                   both play; refuses without BPM)
+ *   wave a|b                     -> DJWAVE (240 waveform peaks)
  *   seek|pitch|filter a|b <v>    -> DJSEEK|DJPITCH|DJFILTER
  *   channel a|b <0..100>         -> DJCHANNEL (channel volume)
  *   gain a|b <dB -24..+6>        -> DJCHANNEL, linear map
@@ -10993,7 +11006,8 @@ static int audio_roundtrip(const char *cmd)
  *   eq a|b <low> <mid> <high>    -> DJEQ (all three bands)
  *   eq a|b <low|mid|high> <dB>   -> DJEQ with the other bands read
  *                                   from DJSTATUS first
- *   crossfader <0..100>          -> DJXFADER <-100..100>
+ *   crossfader <0..100> [smooth|sharp]
+ *                                -> DJXFADER <-100..100> [curve]
  *                                   (0 = A, 50 = center, 100 = B)
  *   master <0..100>              -> DJMASTER
  *   fx <echo|reverb|flanger> on|off [wet]
@@ -11006,13 +11020,13 @@ static int audio_roundtrip(const char *cmd)
  *   fx-amount <0..100>           -> DJFX <current type> BOTH <wet>
  *                                   (type read via DJSTATUS; wet is
  *                                   stored even while FX is off)
+ *   fx-param <value>             -> DJFX <current type> BOTH <wet>
+ *                                   <param> (echo delay ms / reverb
+ *                                   decay / flanger rate Hz)
  *   pad <1..6|name>              -> DJPAD airhorn|siren|rewind|
  *                                   scratch|shot|echo-out
  *   broadcast <url> <sess> <tok> -> DJBROADCAST <url> <sess> <tok>
  *   broadcast off                -> DJBROADCAST OFF
- *   sync|loop …                  -> honest unsupported error (no
- *                                   BPM analysis in the engine, so
- *                                   sync/beat-loop cannot be faked)
  *   stop                         -> DJSTOP
  * Every reply is audiod's own JSON ({ok:true,dj:{…}} /
  * {ok:false,code,error}); translator refusals use the same shape
@@ -11075,8 +11089,10 @@ static int dj_status(char *reply, size_t cap)
     return audio_query("DJSTATUS", reply, cap);
 }
 
-/* Current FX type ("off"/"echo"/…) + wet from a DJSTATUS reply. */
-static int dj_status_fx(const char *reply, char *type, size_t cap, int *wet)
+/* Current FX type ("off"/"echo"/…) + wet (+ param when asked) from
+ * a DJSTATUS reply. */
+static int dj_status_fx(const char *reply, char *type, size_t cap, int *wet,
+                        double *param)
 {
     const char *fx = strstr(reply, "\"fx\":");
     const char *p = fx ? strstr(fx, "\"type\":") : NULL;
@@ -11093,6 +11109,10 @@ static int dj_status_fx(const char *reply, char *type, size_t cap, int *wet)
     type[q - p] = '\0';
     const char *w = strstr(q, "\"wet\":");
     *wet = w ? atoi(w + strlen("\"wet\":")) : 50;
+    if (param) {
+        const char *p = strstr(q, "\"param\":");
+        *param = p ? strtod(p + strlen("\"param\":"), NULL) : -1;
+    }
     return 1;
 }
 
@@ -11109,14 +11129,43 @@ static int cmd_music_dj(int argc, char **argv)
     if (strcmp(sub, "stop") == 0 && argc == 4)
         return audio_roundtrip("DJSTOP");
 
-    if (strcmp(sub, "sync") == 0)
-        return dj_fail("unsupported",
-                       "SYNC needs BPM analysis, which the DJ engine "
-                       "does not do yet - match pitch by ear");
-    if (strcmp(sub, "loop") == 0)
-        return dj_fail("unsupported",
-                       "Beat loops need BPM analysis, which the DJ "
-                       "engine does not do yet");
+    if (strcmp(sub, "sync") == 0 && argc == 5 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        snprintf(cmd, sizeof(cmd), "DJSYNC %c", deck);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "loop") == 0 && argc == 6 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        snprintf(cmd, sizeof(cmd), "DJLOOP %c %s", deck, argv[5]);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "hotcue") == 0 && (argc == 6 || argc == 7) &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        if (argc == 7)
+            snprintf(cmd, sizeof(cmd), "DJHOTCUE %c %s %s", deck, argv[5],
+                     argv[6]);
+        else
+            snprintf(cmd, sizeof(cmd), "DJHOTCUE %c %s", deck, argv[5]);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "wave") == 0 && argc == 5 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        snprintf(cmd, sizeof(cmd), "DJWAVE %c", deck);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "cue-play") == 0 && argc == 5 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        snprintf(cmd, sizeof(cmd), "DJCUEPLAY %c", deck);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "cue-set") == 0 && (argc == 5 || argc == 6) &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        if (argc == 6)
+            snprintf(cmd, sizeof(cmd), "DJCUE %c %s", deck, argv[5]);
+        else
+            snprintf(cmd, sizeof(cmd), "DJCUE %c", deck);
+        return audio_roundtrip(cmd);
+    }
 
     if (strcmp(sub, "load") == 0) {
         if (argc < 6 || (deck_idx = dj_deck(argv[4], &deck)) < 0)
@@ -11257,17 +11306,24 @@ static int cmd_music_dj(int argc, char **argv)
                        "<highDb>");
     }
 
-    if (strcmp(sub, "crossfader") == 0 && argc == 5) {
+    if (strcmp(sub, "crossfader") == 0 && (argc == 5 || argc == 6)) {
         double v;
-        if (!dj_parse_num(argv[4], &v))
+        if (!dj_parse_num(argv[4], &v) ||
+            (argc == 6 && strcmp(argv[5], "smooth") != 0 &&
+             strcmp(argv[5], "sharp") != 0))
             return dj_fail("bad-argument",
                            "usage: sevyn music dj crossfader <0..100> "
-                           "(0 = deck A, 50 = center, 100 = deck B)");
+                           "[smooth|sharp] (0 = deck A, 50 = center, "
+                           "100 = deck B)");
         if (v < 0)
             v = 0;
         if (v > 100)
             v = 100;
-        snprintf(cmd, sizeof(cmd), "DJXFADER %d", dj_round(v * 2 - 100));
+        if (argc == 6)
+            snprintf(cmd, sizeof(cmd), "DJXFADER %d %s",
+                     dj_round(v * 2 - 100), argv[5]);
+        else
+            snprintf(cmd, sizeof(cmd), "DJXFADER %d", dj_round(v * 2 - 100));
         return audio_roundtrip(cmd);
     }
 
@@ -11301,7 +11357,7 @@ static int cmd_music_dj(int argc, char **argv)
         char type[16] = "off";
         int wet = 50;
         int have_status = dj_status(reply, sizeof(reply)) == 0 &&
-                          dj_status_fx(reply, type, sizeof(type), &wet);
+                          dj_status_fx(reply, type, sizeof(type), &wet, NULL);
         if (argc == 7) {
             double w;
             if (!dj_parse_num(argv[6], &w))
@@ -11330,9 +11386,31 @@ static int cmd_music_dj(int argc, char **argv)
         char type[16] = "off";
         int cur_wet = 50;
         if (dj_status(reply, sizeof(reply)) != 0 ||
-            !dj_status_fx(reply, type, sizeof(type), &cur_wet))
+            !dj_status_fx(reply, type, sizeof(type), &cur_wet, NULL))
             return dj_fail("unavailable", "cannot reach the audio daemon");
         snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d", type, wet);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "fx-param") == 0 && argc == 5) {
+        double param;
+        if (!dj_parse_num(argv[4], &param))
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj fx-param <value> "
+                           "(echo delay ms, reverb decay, flanger "
+                           "rate Hz - by current FX)");
+        static char reply[65536];
+        char type[16] = "off";
+        int cur_wet = 50;
+        if (dj_status(reply, sizeof(reply)) != 0 ||
+            !dj_status_fx(reply, type, sizeof(type), &cur_wet, NULL))
+            return dj_fail("unavailable", "cannot reach the audio daemon");
+        if (strcmp(type, "off") == 0)
+            return dj_fail("unsupported",
+                           "no FX is on - turn echo, reverb or "
+                           "flanger on before tuning its parameter");
+        snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d %.3f", type, cur_wet,
+                 param);
         return audio_roundtrip(cmd);
     }
 
@@ -11381,8 +11459,9 @@ static int cmd_music_dj(int argc, char **argv)
         char msg[160];
         snprintf(msg, sizeof(msg),
                  "unknown dj subverb - status, load, play, pause, "
-                 "cue, eject, seek, pitch, channel, eq, filter, "
-                 "crossfader, master, fx, fx-amount, pad, "
+                 "cue, cue-set, cue-play, hotcue, loop, sync, wave, "
+                 "eject, seek, pitch, channel, eq, filter, "
+                 "crossfader, master, fx, fx-amount, fx-param, pad, "
                  "broadcast, stop");
         return dj_fail("bad-argument", msg);
     }

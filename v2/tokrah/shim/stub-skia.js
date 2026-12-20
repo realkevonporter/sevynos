@@ -1,5 +1,7 @@
 "use strict";
 // SevynOS W7 — `@shopify/react-native-skia` subset over the host
+// Byte-identical copy in v2/app-build/stubs/ (user apps import
+// the same implementation Tokrah does).
 // painter. Keeps the stub-skia.js name (metro mapping); no longer
 // inert. There is no native Skia JSI module on SevynOS, so this
 // implements the surface Tokrah's editor imports in JS:

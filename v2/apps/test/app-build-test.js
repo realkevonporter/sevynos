@@ -147,6 +147,10 @@ for (const stub of [
   "stub-screens.js",
   "stub-vector-icons.js",
   "stub-legend-list.js",
+  "stub-bottom-sheet.js",
+  "stub-svg.js",
+  "stub-skia.js",
+  "stub-expo-blur.js",
 ]) {
   fs.copyFileSync(
     path.join(REPO, "app-build", "stubs", stub),
@@ -211,6 +215,8 @@ function ensureMetroToolchain() {
     "env.js",
     "react-native.js",
     "list-scroll.js",
+    "shell-sdk.js",
+    "agent-sdk.js",
   ]) {
     fs.copyFileSync(path.join(appBuild, f), path.join(toolchain, f));
   }
@@ -226,6 +232,10 @@ function ensureMetroToolchain() {
     "stub-renderer-proxy.js",
     "stub-native-module.js",
     "stub-legend-list.js",
+    "stub-bottom-sheet.js",
+    "stub-svg.js",
+    "stub-skia.js",
+    "stub-expo-blur.js",
   ]) {
     fs.copyFileSync(
       path.join(appBuild, "stubs", stub),

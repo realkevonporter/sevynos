@@ -167,6 +167,28 @@ decoder libraries, no sound server.
 /usr/local/bin/sevyn-audiod >/data/logs/audiod.log 2>&1 &
 ```
 
+## DJ engine (Sevyn Radio decks)
+
+Two decks decoded to RAM at 48 kHz stereo (15-minute cap), mixed in
+the render path: `DJLOAD/DJPLAY/DJPAUSE/DJCUE/DJCUEPLAY/DJSEEK/
+DJPITCH` (varispeed ±50%), `DJCHANNEL/DJEQ` (3-band, kill at
+−24 dB)`/DJFILTER/DJXFADER` (smooth equal-power or sharp cut)`/
+DJFX` (echo/reverb/flanger + parameter)`/DJPAD/DJMASTER/
+DJBROADCAST` (250 ms s16le PCM chunk POSTs)`/DJSTOP/DJUNLOAD`.
+`DJLOAD` also analyses the decoded PCM: 240 waveform peaks
+(`DJWAVE`) and a BPM/beat-grid estimate (onset-envelope
+autocorrelation, 60–180 BPM, confidence reported in `DJSTATUS`;
+0 = no confident grid). On that grid: `DJLOOP` (½–16 beats,
+grid-quantized, wraps preserving overshoot; seek/cue/hot-cue jumps
+outside exit the loop), `DJHOTCUE` (8 pads/deck, set/jump/clear),
+`DJSYNC` (tempo-match to the other deck, beat-phase align when both
+play; refuses without BPM on either deck or beyond ±50% pitch).
+Honest limits: the BPM estimate can land half/double-time on
+rubato/ambient material; tempo is varispeed — no key-lock/
+time-stretch. The `sevyn music dj …` CLI is the app-facing
+translator (`v2/update/sevyn.c`, pinned by
+`v2/update/test-music-dj.py`).
+
 ## Tests
 
 `node test-audiod.mjs` — exit 0 on pass. Spawns

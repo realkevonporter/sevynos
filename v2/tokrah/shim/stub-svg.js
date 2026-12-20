@@ -1,4 +1,6 @@
 // SevynOS — react-native-svg, SevynOS-side (S3 real-not-shims).
+// Byte-identical copy in v2/app-build/stubs/ (user apps import
+// the same implementation Tokrah does).
 //
 // There is no native SVG renderer module on the host, so this
 // renders SVG through the host painter's real primitives:

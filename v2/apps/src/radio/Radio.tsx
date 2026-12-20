@@ -10,21 +10,33 @@
 // - Track upload is web-console only for now: `sevyn net fetch
 //   --data` carries percent-encoded text, not raw audio bytes, so
 //   this app lists the library and points at the web uploader.
-// - The Live DJ decks (1.1.0) drive the on-device DJ engine
-//   (audiod) over `sevyn music dj …` (contract in radio-lib.ts):
-//   twin decks, crossfader/EQ/filter/FX/dubplate pads. ON AIR
-//   opens a PCM live session with the login token
-//   (POST /api/live/start) and points audiod's chunk poster at it;
-//   off air stops the poster and ends the session, handing back to
-//   AutoDJ. Controls the engine can't do (SYNC/LOOP without BPM,
-//   phaser/gate/crush FX) surface its honest refusal — nothing
-//   pretends to play.
-// - A Fabric Pressable carries no drag location (Music scrub-bar
-//   precedent), so sliders are tap segments and crate assignment
+// - The Live DJ decks drive the on-device DJ engine (audiod) over
+//   `sevyn music dj …` (contract in radio-lib.ts): twin decks,
+//   crossfader/EQ/filter/FX/dubplate pads, hot cues, beat loops
+//   and SYNC on audiod's analysed BPM/beat grid, Skia waveform
+//   over its peaks. ON AIR opens a PCM live session with the
+//   login token (POST /api/live/start) and points audiod's chunk
+//   poster at it; off air stops the poster and ends the session,
+//   handing back to AutoDJ. Controls the engine can't do (SYNC/
+//   LOOP without a confident BPM, phaser/gate/crush FX) surface
+//   its honest refusal — nothing pretends to play.
+// - Tuning/settings controls are real draggable sliders
+//   (Gesture Handler pan/tap + Reanimated spring thumb, controls
+//   .tsx) with center detents and -/+ steppers; DJ settings live
+//   in a bottom sheet over a BlurView backdrop. Crate assignment
 //   is pick-up/drop: tap a track, tap a deck (or use →A / →B).
 
 import * as React from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import Animated, { FadeIn } from "react-native-reanimated";
+import BottomSheet, {
+  BottomSheetBackdrop,
+  BottomSheetScrollView,
+} from "@gorhom/bottom-sheet";
+import type { BottomSheetHandle } from "@gorhom/bottom-sheet";
+import { BlurView } from "expo-blur";
+import { EqCurveSvg, PlatterSvg, SmoothSlider, Waveform } from "./controls";
+import type { SliderPhase } from "./controls";
 import { runCli, runCliAsync } from "./cli";
 import { SevynAudio } from "./sevyn-audio";
 import { typeStyle } from "./theme";
@@ -42,9 +54,13 @@ import {
   djBroadcastOffCommand,
   djChannelCommand,
   djCrossfaderCommand,
+  djCuePlayCommand,
+  djCueSetCommand,
   djEqCommand,
   djFilterCommand,
+  djHotCueCommand,
   djFxAmountCommand,
+  djFxParamCommand,
   djFxCommand,
   djLoadCommand,
   djLoopCommand,
@@ -56,10 +72,10 @@ import {
   djStopCommand,
   djSyncCommand,
   djTransportCommand,
+  djWaveCommand,
   effectiveBpm,
   emptyDjState,
   emptyRadioState,
-  filledSegments,
   filterCrate,
   formatBytes,
   formatSigned,
@@ -72,12 +88,12 @@ import {
   parseDjReply,
   parseLiveSession,
   parseNowPlaying,
+  parseWaveReply,
   parseRadioState,
   parseStation,
   parseStats,
   playerUrl,
   quoteArg,
-  segmentValue,
   serializeRadioState,
   stationHost,
   streamUrl,
@@ -336,92 +352,6 @@ function Field(props: {
   );
 }
 
-/** Tap-segment slider (Music scrub-bar precedent: a Fabric
- * Pressable carries no drag location, so a fader is a row of tap
- * targets). `isActive` paints the filled run — unipolar from the
- * left, or bipolar out from the center detent for EQ/filter/pitch. */
-function SegmentSlider(props: {
-  label: string;
-  valueText: string;
-  segments: number;
-  color: string;
-  isActive: (index: number) => boolean;
-  isDetent?: (index: number) => boolean;
-  onSegment: (index: number) => void;
-  onLabelPress?: () => void;
-  labelActive?: boolean;
-}): React.ReactElement {
-  const label = (
-    <Text
-      style={{
-        fontSize: 11,
-        fontWeight: "bold",
-        letterSpacing: 1,
-        color: props.labelActive ? RED : "#A79FC0",
-      }}
-    >
-      {props.label}
-    </Text>
-  );
-  return (
-    <View style={{ marginTop: 10 }}>
-      <View
-        style={{
-          flexDirection: "row",
-          justifyContent: "space-between",
-          alignItems: "center",
-        }}
-      >
-        {props.onLabelPress ? (
-          <Pressable
-            accessibilityLabel={props.label + " kill toggle"}
-            onPress={props.onLabelPress}
-            style={{ paddingTop: 2, paddingBottom: 2, paddingRight: 10 }}
-          >
-            {label}
-          </Pressable>
-        ) : (
-          label
-        )}
-        <Text style={{ fontSize: 11, color: "#F4F1FF", fontWeight: "bold" }}>
-          {props.valueText}
-        </Text>
-      </View>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          height: 24,
-          marginTop: 2,
-        }}
-      >
-        {Array.from({ length: props.segments }, (_, i) => {
-          const active = props.isActive(i);
-          const detent = props.isDetent ? props.isDetent(i) : false;
-          return (
-            <Pressable
-              key={i}
-              accessibilityLabel={
-                props.label + " " + Math.round(((i + 0.5) / props.segments) * 100) + "%"
-              }
-              onPress={() => props.onSegment(i)}
-              style={{ flex: 1, height: 24, justifyContent: "center", paddingRight: 2 }}
-            >
-              <View
-                style={{
-                  height: detent ? 14 : active ? 10 : 6,
-                  borderRadius: 3,
-                  backgroundColor: active ? props.color : detent ? "#716A8F" : "#342A58",
-                }}
-              />
-            </Pressable>
-          );
-        })}
-      </View>
-    </View>
-  );
-}
-
 export function Radio(): React.ReactElement {
   // Mockup-locked dark-violet theme (Kevon 2026-12-12: app must look
   // exactly like the approved mockup) — NOT the OS light/dark mode.
@@ -466,6 +396,17 @@ export function Radio(): React.ReactElement {
   // Server live-session id while ON AIR (also recoverable from
   // audiod's broadcast.session after an app restart).
   const liveSessionRef = React.useRef("");
+  // DJ settings (bottom sheet): tempo fader range is a UI choice
+  // over the engine's -50..+50; crossfader curve + FX parameter
+  // are engine state (dj.crossfaderCurve / dj.fxParam).
+  const [pitchRange, setPitchRange] = React.useState(8);
+  const settingsSheetRef = React.useRef<BottomSheetHandle | null>(null);
+  // AutoDJ playlist tuning sliders.
+  const [daypartStart, setDaypartStart] = React.useState(0);
+  const [daypartEnd, setDaypartEnd] = React.useState(24);
+  const [playlistWeight, setPlaylistWeight] = React.useState(1);
+  const lastSliderSendRef = React.useRef<Record<string, number>>({});
+  const waveFetchedRef = React.useRef<Record<string, string>>({});
 
   const save = React.useCallback((next: RadioState) => {
     setState(next);
@@ -586,7 +527,12 @@ export function Radio(): React.ReactElement {
         method: "POST",
         path: "/api/playlists",
         token: state.token,
-        json: { name: playlistName.trim(), daypartStart: 0, daypartEnd: 24, weight: 1 },
+        json: {
+          name: playlistName.trim(),
+          daypartStart,
+          daypartEnd: Math.max(daypartStart + 1, daypartEnd),
+          weight: playlistWeight,
+        },
       });
       if (r.error) setError(r.error);
       else {
@@ -689,6 +635,57 @@ export function Radio(): React.ReactElement {
     decks: { ...state.decks, [id]: { ...state.decks[id], ...patch } },
   });
 
+  // Slider change: optimistic local value on every drag frame,
+  // engine command throttled during the drag and always on
+  // release — a 60 Hz drag must not flood cli.exec, and the deck
+  // must still track the thumb live.
+  const sliderChange =
+    (
+      key: string,
+      makeCmd: (value: number) => string,
+      apply: (state: DjState, value: number) => DjState,
+    ) =>
+    (value: number, phase: SliderPhase): void => {
+      const next = apply(djRef.current, value);
+      djRef.current = next;
+      setDj(next);
+      const now = Date.now();
+      if (
+        phase === "end" ||
+        now - (lastSliderSendRef.current[key] || 0) > 180
+      ) {
+        lastSliderSendRef.current[key] = now;
+        void runDj(makeCmd(value));
+      }
+    };
+
+  // Waveform peaks per loaded deck (audiod analysis at load).
+  // Fetched once per track; a refusal leaves the flat baseline.
+  const deckASource = dj.decks.a.loaded ? dj.decks.a.source : "";
+  const deckBSource = dj.decks.b.loaded ? dj.decks.b.source : "";
+  React.useEffect(() => {
+    const fetchWave = async (id: DeckId, source: string): Promise<void> => {
+      if (!source || waveFetchedRef.current[id] === source) return;
+      waveFetchedRef.current[id] = source;
+      try {
+        const { code, out } = await runCliAsync(djWaveCommand(id));
+        const wave = parseWaveReply(code, out);
+        if (!wave.ok || wave.peaks.length === 0) return;
+        setDj((state) => {
+          if (state.decks[id].source !== source) return state;
+          const next = patchDeck(state, id, { peaks: wave.peaks });
+          djRef.current = next;
+          return next;
+        });
+      } catch {
+        // Flat baseline stays; the deck itself still plays.
+      }
+    };
+    void fetchWave("a", deckASource);
+    void fetchWave("b", deckBSource);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deckASource, deckBSource]);
+
   // Engine truth poll while the mixer is open (positions, BPM,
   // ON AIR). Skipped mid-command so it never fights an optimistic
   // update; a missing engine is named once, not spammed.
@@ -771,6 +768,11 @@ export function Radio(): React.ReactElement {
         positionSec: 0,
         durationSec: 0,
         bpm: 0,
+        bpmConfidence: 0,
+        synced: false,
+        loop: 0,
+        hotCues: [-1, -1, -1, -1, -1, -1, -1, -1],
+        peaks: [],
         musicalKey: "",
       }),
     ).finally(() => setDjLoading((cur) => (cur === id ? null : cur)));
@@ -793,7 +795,10 @@ export function Radio(): React.ReactElement {
       action === "eject"
         ? patchDeck(state, id, {
             loaded: false, title: "", artist: "", source: "",
-            playing: false, positionSec: 0, durationSec: 0, cueSec: 0, bpm: 0, musicalKey: "",
+            playing: false, positionSec: 0, durationSec: 0, cueSec: 0, bpm: 0,
+            bpmConfidence: 0, synced: false, loop: 0,
+            hotCues: [-1, -1, -1, -1, -1, -1, -1, -1], peaks: [],
+            musicalKey: "",
           })
         : patchDeck(state, id, {
             playing: action === "play",
@@ -989,6 +994,39 @@ export function Radio(): React.ReactElement {
           : <Text style={{ color: c.textSecondary, fontSize: 13 }}>No playlists yet — add one below.</Text>}
         <View style={{ marginTop: 12 }}>
           <Field palette={palette} label="New playlist" value={playlistName} onChangeText={setPlaylistName} placeholder="Morning Drive" />
+          <SmoothSlider
+            label="DAYPART START"
+            valueText={daypartLabel(daypartStart, daypartStart + 1).split(" – ")[0]}
+            value={daypartStart}
+            min={0}
+            max={23}
+            step={1}
+            color={VIOLET}
+            onChange={(v) => setDaypartStart(Math.round(v))}
+          />
+          <SmoothSlider
+            label="DAYPART END"
+            valueText={daypartEnd >= 24 ? "12 AM" : daypartLabel(daypartEnd, daypartEnd + 1).split(" – ")[0]}
+            value={daypartEnd}
+            min={1}
+            max={24}
+            step={1}
+            color={TEAL}
+            onChange={(v) => setDaypartEnd(Math.round(v))}
+          />
+          <SmoothSlider
+            label="ROTATION WEIGHT"
+            valueText={playlistWeight + "×"}
+            value={playlistWeight}
+            min={1}
+            max={10}
+            step={1}
+            color={AMBER}
+            onChange={(v) => setPlaylistWeight(Math.round(v))}
+          />
+          <Text style={{ color: c.textMuted, fontSize: 12, marginTop: 6 }}>
+            {daypartLabel(daypartStart, Math.max(daypartStart + 1, daypartEnd))} · weight {playlistWeight}× — heavier playlists rotate more often.
+          </Text>
           <View style={{ flexDirection: "row" }}>
             <ActionButton palette={palette} label="Add Playlist" primary disabled={busy || !playlistName.trim()} onPress={() => void addPlaylist()} />
           </View>
@@ -1028,19 +1066,7 @@ export function Radio(): React.ReactElement {
     </View>
   );
 
-  // --- Live DJ decks (1.1.0) --------------------------------------
-  const bipolar =
-    (value: number, min: number, max: number, segments: number) =>
-    (i: number): boolean => {
-      const zero = Math.round(((0 - min) / (max - min)) * segments - 0.5);
-      const at = Math.round(((value - min) / (max - min)) * segments - 0.5);
-      return i >= Math.min(zero, at) && i <= Math.max(zero, at);
-    };
-  const unipolar =
-    (value: number, min: number, max: number, segments: number) =>
-    (i: number): boolean =>
-      i < filledSegments(value, segments, min, max);
-
+  // --- Live DJ decks ------------------------------------------------
   const smallButton = (
     label: string,
     active: boolean,
@@ -1083,21 +1109,37 @@ export function Radio(): React.ReactElement {
     const color = id === "a" ? PINK : TEAL;
     const gain = id === "a" ? gains.a : gains.b;
     const name = "Deck " + id.toUpperCase();
-    // Vinyl orbit dot: 33⅓ rpm = 200°/s of track position. No
-    // transform in the Fabric style surface — the dot is placed
-    // by absolute left/top (stepped, like the rest of the app).
-    const angle = ((deck.positionSec * 200) % 360) * (Math.PI / 180);
-    const dotLeft = 94 + 78 * Math.cos(angle) - 6;
-    const dotTop = 94 + 78 * Math.sin(angle) - 6;
+    // Vinyl orbit dot: 33\u2153 rpm = 200\u00b0/s of track position.
+    const angleDeg = (deck.positionSec * 200) % 360;
     const bpm = effectiveBpm(deck);
+    const progress =
+      deck.durationSec > 0 ? deck.positionSec / deck.durationSec : 0;
+    const seekTo = (target: number, phase: SliderPhase): void => {
+      if (!deck.loaded) {
+        setDjError(name + " is empty \u2014 load a track before seeking.");
+        return;
+      }
+      if (deck.durationSec <= 0) {
+        setDjError("Track length unknown yet \u2014 seek unlocks when the engine reports it.");
+        return;
+      }
+      sliderChange(
+        "seek-" + id,
+        (v) => djSeekCommand(id, v),
+        (state, v) => patchDeck(state, id, { positionSec: v }),
+      )(target, phase);
+    };
     const eqSlider = (band: EqBand, label: string) => (
-      <SegmentSlider
+      <SmoothSlider
         label={label}
         valueText={deck.eq[band] <= -24 ? "KILL" : formatSigned(deck.eq[band], " dB", 0)}
-        segments={15}
+        value={deck.eq[band]}
+        min={-24}
+        max={6}
+        step={1}
+        detent={0}
+        bipolar
         color={color}
-        isActive={bipolar(deck.eq[band], -24, 6, 15)}
-        isDetent={(i) => i === 12}
         labelActive={deck.eq[band] <= -24}
         onLabelPress={() => {
           const next = deck.eq[band] <= -24 ? 0 : -24;
@@ -1105,12 +1147,12 @@ export function Radio(): React.ReactElement {
             patchDeck(state, id, { eq: { ...state.decks[id].eq, [band]: next } }),
           );
         }}
-        onSegment={(i) => {
-          const next = Math.round(segmentValue(i, 15, -24, 6, 0));
-          void runDj(djEqCommand(id, { ...deck.eq, [band]: next }), (state) =>
-            patchDeck(state, id, { eq: { ...state.decks[id].eq, [band]: next } }),
-          );
-        }}
+        onChange={sliderChange(
+          "eq-" + id + "-" + band,
+          (v) => djEqCommand(id, { ...djRef.current.decks[id].eq, [band]: v }),
+          (state, v) =>
+            patchDeck(state, id, { eq: { ...state.decks[id].eq, [band]: v } }),
+        )}
       />
     );
     return (
@@ -1139,7 +1181,7 @@ export function Radio(): React.ReactElement {
                   ? "STATION TRACK"
                   : "LOCAL FILE"
                 : "EMPTY"}
-            {"  ·  XF " + Math.round(gain * 100) + "%"}
+            {"  \u00b7  XF " + Math.round(gain * 100) + "%"}
           </Text>
         </View>
         <Pressable
@@ -1154,113 +1196,36 @@ export function Radio(): React.ReactElement {
             if (carrying) loadTrack(id, carrying);
             else if (deck.loaded) deckTransport(id, deck.playing ? "pause" : "play");
             else
-              setDjError(name + " is empty — pick a track from the crate below.");
+              setDjError(name + " is empty \u2014 pick a track from the crate below.");
           }}
-          style={{ height: 204, marginTop: 8 }}
+          style={{ height: 204, marginTop: 8, alignItems: "center" }}
         >
-          <View
-            style={{
-              position: "absolute",
-              left: "50%",
-              marginLeft: -94,
-              top: 8,
-              width: 188,
-              height: 188,
-              borderRadius: 94,
-              backgroundColor: "#08060F",
-              borderWidth: 2,
-              borderColor: deck.playing ? color : "#2A2049",
-            }}
-          >
-            {[160, 132, 104].map((size) => (
-              <View
-                key={size}
-                style={{
-                  position: "absolute",
-                  left: (188 - size) / 2 - 2,
-                  top: (188 - size) / 2 - 2,
-                  width: size,
-                  height: size,
-                  borderRadius: size / 2,
-                  borderWidth: 1,
-                  borderColor: "#1C1533",
-                }}
-              />
-            ))}
+          <View style={{ width: 188, height: 188, marginTop: 8 }}>
+            <PlatterSvg
+              color={color}
+              loaded={deck.loaded}
+              playing={deck.playing}
+              angleDeg={angleDeg}
+              idSuffix={id}
+            />
             <View
               style={{
                 position: "absolute",
-                left: 54,
-                top: 54,
-                width: 76,
-                height: 76,
-                borderRadius: 38,
-                backgroundColor: deck.loaded ? color : "#241647",
-                justifyContent: "center",
+                left: 0,
+                right: 0,
+                top: 82,
                 alignItems: "center",
               }}
             >
               <Text style={{ color: "#0D0A18", fontSize: 20, fontWeight: "bold" }}>
-                {deck.loaded ? (deck.title.trim()[0] || "♪").toUpperCase() : "—"}
+                {deck.loaded ? (deck.title.trim()[0] || "\u266a").toUpperCase() : "\u2014"}
               </Text>
             </View>
-            <View
-              style={{
-                position: "absolute",
-                left: 88,
-                top: 88,
-                width: 12,
-                height: 12,
-                borderRadius: 6,
-                backgroundColor: "#F4F1FF",
-              }}
-            />
-            {deck.loaded ? (
-              <View
-                style={{
-                  position: "absolute",
-                  left: dotLeft,
-                  top: dotTop,
-                  width: 12,
-                  height: 12,
-                  borderRadius: 6,
-                  backgroundColor: "#FFFFFF",
-                }}
-              />
-            ) : null}
           </View>
-          {/* Tonearm, stepped (no transform on this surface). */}
-          <View
-            style={{
-              position: "absolute",
-              right: 10,
-              top: 2,
-              width: 26,
-              height: 26,
-              borderRadius: 13,
-              backgroundColor: c.elevated,
-              borderWidth: 1,
-              borderColor: c.border,
-            }}
-          />
-          {[0, 1, 2].map((step) => (
-            <View
-              key={step}
-              style={{
-                position: "absolute",
-                right: 26 + step * 16,
-                top: 24 + step * 20,
-                width: 22,
-                height: 5,
-                borderRadius: 3,
-                backgroundColor: deck.playing ? "#A79FC0" : "#342A58",
-              }}
-            />
-          ))}
         </Pressable>
         {carrying ? (
           <Text style={{ color, fontSize: 12, fontWeight: "bold", textAlign: "center" }}>
-            Tap the platter to load “{carrying.title}”
+            Tap the platter to load \u201c{carrying.title}\u201d
           </Text>
         ) : null}
         <Text
@@ -1273,14 +1238,14 @@ export function Radio(): React.ReactElement {
           }}
         >
           {djLoading === id
-            ? "Loading track…"
+            ? "Loading track\u2026"
             : deck.loaded
               ? deck.title || "Station track"
               : "No track loaded"}
         </Text>
         <Text style={{ color: c.textMuted, fontSize: 12, textAlign: "center", marginTop: 2 }}>
           {djLoading === id
-            ? "Downloading and decoding — a big track can take a bit"
+            ? "Downloading and decoding \u2014 a big track can take a bit"
             : deck.loaded
               ? deck.artist || "Unknown artist"
               : "Pick from the crate below"}
@@ -1295,36 +1260,56 @@ export function Radio(): React.ReactElement {
           <Text style={{ color: c.textSecondary, fontSize: 12 }}>
             {formatTime(deck.positionSec)} / {formatTime(deck.durationSec)}
           </Text>
-          <Text style={{ color: c.textSecondary, fontSize: 12 }}>
-            {bpm > 0 ? bpm.toFixed(1) + " BPM" : "— BPM"}
-            {deck.musicalKey ? "  ·  " + deck.musicalKey : ""}
-            {"  ·  " + formatSigned(deck.pitch, "%", 1)}
+          <Text style={{ color: deck.synced ? GREEN : c.textSecondary, fontSize: 12 }}>
+            {bpm > 0
+              ? bpm.toFixed(1) + " BPM" +
+                (deck.bpmConfidence > 0
+                  ? " (" + Math.round(deck.bpmConfidence * 100) + "%)"
+                  : "")
+              : "\u2014 BPM"}
+            {deck.synced ? "  \u00b7  SYNCED" : ""}
+            {"  \u00b7  " + formatSigned(deck.pitch, "%", 1)}
           </Text>
         </View>
-        <SegmentSlider
+        <Waveform
+          peaks={deck.peaks}
+          progress={progress}
+          color={color}
+          cueFrac={
+            deck.durationSec > 0 ? deck.cueSec / deck.durationSec : -1
+          }
+          hotCueFracs={deck.hotCues.map((h) =>
+            h >= 0 && deck.durationSec > 0 ? h / deck.durationSec : -1,
+          )}
+          loopStartFrac={
+            deck.loop > 0 && deck.durationSec > 0
+              ? deck.loopStartSec / deck.durationSec
+              : 0
+          }
+          loopEndFrac={
+            deck.loop > 0 && deck.durationSec > 0
+              ? deck.loopEndSec / deck.durationSec
+              : 0
+          }
+          onSeek={(frac, phase) => seekTo(frac * deck.durationSec, phase)}
+        />
+        {deck.loaded && deck.peaks.length === 0 ? (
+          <Text style={{ color: c.textMuted, fontSize: 11, marginTop: 4 }}>
+            Waveform peaks load from the DJ engine \u2014 flat line until they arrive.
+          </Text>
+        ) : null}
+        <SmoothSlider
           label="POSITION"
           valueText={
-            deck.durationSec > 0
-              ? Math.round((deck.positionSec / deck.durationSec) * 100) + "%"
-              : "—"
+            deck.durationSec > 0 ? Math.round(progress * 100) + "%" : "\u2014"
           }
-          segments={24}
+          value={deck.positionSec}
+          min={0}
+          max={Math.max(1, deck.durationSec)}
+          step={0.1}
+          animate={false}
           color={color}
-          isActive={unipolar(deck.positionSec, 0, Math.max(1, deck.durationSec), 24)}
-          onSegment={(i) => {
-            if (!deck.loaded) {
-              setDjError(name + " is empty — load a track before seeking.");
-              return;
-            }
-            if (deck.durationSec <= 0) {
-              setDjError("Track length unknown yet — seek unlocks when the engine reports it.");
-              return;
-            }
-            const target = segmentValue(i, 24, 0, deck.durationSec);
-            void runDj(djSeekCommand(id, target), (state) =>
-              patchDeck(state, id, { positionSec: target }),
-            );
-          }}
+          onChange={(v, phase) => seekTo(v, phase)}
         />
         <View style={{ flexDirection: "row", marginTop: 14 }}>
           {smallButton("CUE", false, color, () => deckTransport(id, "cue"), true)}
@@ -1342,15 +1327,33 @@ export function Radio(): React.ReactElement {
             }}
           >
             <Text style={{ color: "#FFFFFF", fontSize: 14, fontWeight: "bold" }}>
-              {deck.playing ? "❚❚ PAUSE" : "▶ PLAY"}
+              {deck.playing ? "\u275a\u275a PAUSE" : "\u25b6 PLAY"}
             </Text>
           </Pressable>
-          {smallButton("SYNC", false, color, () => {
+          {smallButton("SYNC", deck.synced, GREEN, () => {
             void runDj(djSyncCommand(id));
           }, true)}
           {smallButton("EJECT", false, color, () => deckTransport(id, "eject"), true)}
         </View>
-        <View style={{ flexDirection: "row", alignItems: "center", marginTop: 12 }}>
+        <View style={{ flexDirection: "row", marginTop: 8 }}>
+          {smallButton("SET CUE", false, color, () => {
+            void runDj(djCueSetCommand(id), (state) =>
+              patchDeck(state, id, { cueSec: state.decks[id].positionSec }),
+            );
+          }, true)}
+          {smallButton("CUE PLAY", false, color, () => {
+            void runDj(djCuePlayCommand(id), (state) =>
+              patchDeck(state, id, {
+                playing: true,
+                positionSec: state.decks[id].cueSec,
+              }),
+            );
+          }, true)}
+          <Text style={{ color: c.textMuted, fontSize: 11, alignSelf: "center" }}>
+            Cue {formatTime(deck.cueSec)}
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", marginTop: 12, flexWrap: "wrap" }}>
           <Text
             style={{
               color: "#A79FC0",
@@ -1373,55 +1376,142 @@ export function Radio(): React.ReactElement {
             }),
           )}
         </View>
-        <SegmentSlider
-          label="PITCH"
+        <Text style={{ color: c.textMuted, fontSize: 11, marginTop: 4 }}>
+          {deck.loop > 0
+            ? "Looping " + deck.loop + " beats \u00b7 " +
+              formatTime(deck.loopStartSec) + "\u2013" + formatTime(deck.loopEndSec)
+            : deck.bpm > 0
+              ? "Beat loop on the analysed grid (" + deck.bpm.toFixed(1) + " BPM)"
+              : "No confident BPM on this track \u2014 loops/sync will say so"}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", marginTop: 12 }}>
+          <Text
+            style={{
+              color: "#A79FC0",
+              fontSize: 11,
+              fontWeight: "bold",
+              letterSpacing: 1,
+              marginRight: 8,
+            }}
+          >
+            HOT CUES
+          </Text>
+          <Text style={{ color: c.textMuted, fontSize: 11 }}>
+            tap empty to set \u00b7 tap set to jump \u00b7 long-press clears
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+          {deck.hotCues.map((hot, i) => (
+            <Pressable
+              key={i}
+              accessibilityLabel={
+                name + " hot cue " + (i + 1) + (hot >= 0 ? " jump" : " set")
+              }
+              onPress={() => {
+                void runDj(djHotCueCommand(id, i + 1), (state) => {
+                  const cues = state.decks[id].hotCues.slice();
+                  if (cues[i] < 0) cues[i] = state.decks[id].positionSec;
+                  return patchDeck(state, id, {
+                    hotCues: cues,
+                    positionSec:
+                      hot >= 0 ? hot : state.decks[id].positionSec,
+                  });
+                });
+              }}
+              onLongPress={() => {
+                void runDj(djHotCueCommand(id, i + 1, "clear"), (state) => {
+                  const cues = state.decks[id].hotCues.slice();
+                  cues[i] = -1;
+                  return patchDeck(state, id, { hotCues: cues });
+                });
+              }}
+              style={{
+                width: "23%",
+                backgroundColor: hot >= 0 ? AMBER : "#221A3D",
+                borderWidth: 1,
+                borderColor: hot >= 0 ? AMBER : c.border,
+                borderRadius: 10,
+                paddingTop: 8,
+                paddingBottom: 8,
+                marginRight: 6,
+                marginBottom: 6,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "bold",
+                  color: hot >= 0 ? "#0D0A18" : c.textPrimary,
+                }}
+              >
+                {i + 1}
+              </Text>
+              <Text
+                style={{
+                  fontSize: 9,
+                  color: hot >= 0 ? "#0D0A18" : c.textMuted,
+                }}
+              >
+                {hot >= 0 ? formatTime(hot) : "EMPTY"}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        <SmoothSlider
+          label={"TEMPO / PITCH \u00b1" + pitchRange + "%"}
           valueText={formatSigned(deck.pitch, "%", 1)}
-          segments={17}
+          value={deck.pitch}
+          min={-pitchRange}
+          max={pitchRange}
+          step={0.1}
+          detent={0}
+          bipolar
           color={color}
-          isActive={bipolar(deck.pitch, -8, 8, 17)}
-          isDetent={(i) => i === 8}
-          onSegment={(i) => {
-            const next = Math.round(segmentValue(i, 17, -8, 8, 0) * 10) / 10;
-            void runDj(djPitchCommand(id, next), (state) =>
-              patchDeck(state, id, { pitch: next }),
-            );
-          }}
+          onChange={sliderChange(
+            "pitch-" + id,
+            (v) => djPitchCommand(id, v),
+            (state, v) => patchDeck(state, id, { pitch: v }),
+          )}
         />
-        <SegmentSlider
+        <SmoothSlider
           label="CHANNEL"
           valueText={Math.round(deck.channel) + "%"}
-          segments={20}
+          value={deck.channel}
+          min={0}
+          max={100}
+          step={1}
           color={color}
-          isActive={unipolar(deck.channel, 0, 100, 20)}
-          onSegment={(i) => {
-            const next = Math.round(segmentValue(i, 20, 0, 100));
-            void runDj(djChannelCommand(id, next), (state) =>
-              patchDeck(state, id, { channel: next }),
-            );
-          }}
+          onChange={sliderChange(
+            "channel-" + id,
+            (v) => djChannelCommand(id, v),
+            (state, v) => patchDeck(state, id, { channel: v }),
+          )}
         />
         {eqSlider("high", "EQ HIGH")}
         {eqSlider("mid", "EQ MID")}
         {eqSlider("low", "EQ LOW")}
-        <SegmentSlider
+        <SmoothSlider
           label="FILTER"
           valueText={
             deck.filter === 0
               ? "OFF"
               : deck.filter < 0
-                ? "LP " + Math.abs(deck.filter)
-                : "HP " + deck.filter
+                ? "LP " + Math.abs(Math.round(deck.filter))
+                : "HP " + Math.round(deck.filter)
           }
-          segments={21}
+          value={deck.filter}
+          min={-100}
+          max={100}
+          step={1}
+          detent={0}
+          bipolar
           color={color}
-          isActive={bipolar(deck.filter, -100, 100, 21)}
-          isDetent={(i) => i === 10}
-          onSegment={(i) => {
-            const next = Math.round(segmentValue(i, 21, -100, 100, 0));
-            void runDj(djFilterCommand(id, next), (state) =>
-              patchDeck(state, id, { filter: next }),
-            );
-          }}
+          onChange={sliderChange(
+            "filter-" + id,
+            (v) => djFilterCommand(id, v),
+            (state, v) => patchDeck(state, id, { filter: v }),
+          )}
         />
       </View>
     );
@@ -1442,11 +1532,16 @@ export function Radio(): React.ReactElement {
         marginBottom: 14,
       }}
     >
+      <BlurView
+        intensity={onAirNow ? 60 : 35}
+        tint="dark"
+        style={{ borderRadius: 14, overflow: "hidden" }}
+      >
       <Pressable
         accessibilityLabel={onAirNow ? "Go off air" : "Go on air"}
         onPress={toggleOnAir}
         style={{
-          backgroundColor: onAirNow ? RED : "#2A1018",
+          backgroundColor: onAirNow ? RED : "rgba(42,16,24,0.72)",
           borderWidth: 1,
           borderColor: RED,
           borderRadius: 14,
@@ -1466,6 +1561,7 @@ export function Radio(): React.ReactElement {
               : "Create your station to broadcast"}
         </Text>
       </Pressable>
+      </BlurView>
       <Text
         style={{
           color: djEngine === "ok" ? GREEN : djEngine === "missing" ? AMBER : c.textMuted,
@@ -1480,8 +1576,8 @@ export function Radio(): React.ReactElement {
             ? "DJ engine not in this OS build — controls will say so"
             : "Checking DJ engine…"}
       </Text>
-      <SegmentSlider
-        label="CROSSFADER"
+      <SmoothSlider
+        label={"CROSSFADER \u00b7 " + dj.crossfaderCurve.toUpperCase()}
         valueText={
           dj.crossfader === 0.5
             ? "CENTER"
@@ -1489,17 +1585,18 @@ export function Radio(): React.ReactElement {
               ? "A " + Math.round(gains.a * 100) + "%"
               : "B " + Math.round(gains.b * 100) + "%"
         }
-        segments={21}
+        value={dj.crossfader}
+        min={0}
+        max={1}
+        step={0.01}
+        detent={0.5}
+        bipolar
         color={VIOLET}
-        isActive={bipolar(dj.crossfader * 2 - 1, -1, 1, 21)}
-        isDetent={(i) => i === 10}
-        onSegment={(i) => {
-          const next = segmentValue(i, 21, 0, 1, 0.5);
-          void runDj(djCrossfaderCommand(next), (state) => ({
-            ...state,
-            crossfader: next,
-          }));
-        }}
+        onChange={sliderChange(
+          "crossfader",
+          (v) => djCrossfaderCommand(v),
+          (state, v) => ({ ...state, crossfader: v }),
+        )}
       />
       <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
         <Text style={{ color: PINK, fontSize: 11, fontWeight: "bold" }}>
@@ -1509,16 +1606,19 @@ export function Radio(): React.ReactElement {
           B · {Math.round(gains.b * 100)}%
         </Text>
       </View>
-      <SegmentSlider
+      <SmoothSlider
         label="MASTER"
         valueText={Math.round(dj.master) + "%"}
-        segments={20}
+        value={dj.master}
+        min={0}
+        max={100}
+        step={1}
         color={AMBER}
-        isActive={unipolar(dj.master, 0, 100, 20)}
-        onSegment={(i) => {
-          const next = Math.round(segmentValue(i, 20, 0, 100));
-          void runDj(djMasterCommand(next), (state) => ({ ...state, master: next }));
-        }}
+        onChange={sliderChange(
+          "master",
+          (v) => djMasterCommand(v),
+          (state, v) => ({ ...state, master: v }),
+        )}
       />
       <Text
         style={{
@@ -1569,16 +1669,19 @@ export function Radio(): React.ReactElement {
           </Pressable>
         ))}
       </View>
-      <SegmentSlider
+      <SmoothSlider
         label="FX AMOUNT"
         valueText={Math.round(dj.fxAmount) + "%"}
-        segments={20}
+        value={dj.fxAmount}
+        min={0}
+        max={100}
+        step={1}
         color={VIOLET}
-        isActive={unipolar(dj.fxAmount, 0, 100, 20)}
-        onSegment={(i) => {
-          const next = Math.round(segmentValue(i, 20, 0, 100));
-          void runDj(djFxAmountCommand(next), (state) => ({ ...state, fxAmount: next }));
-        }}
+        onChange={sliderChange(
+          "fx-amount",
+          (v) => djFxAmountCommand(v),
+          (state, v) => ({ ...state, fxAmount: v }),
+        )}
       />
       <Text
         style={{
@@ -1626,6 +1729,24 @@ export function Radio(): React.ReactElement {
           </Pressable>
         ))}
       </View>
+      <Pressable
+        accessibilityLabel="DJ settings"
+        onPress={() => settingsSheetRef.current?.expand()}
+        style={{
+          borderWidth: 1,
+          borderColor: VIOLET,
+          backgroundColor: "#241647",
+          borderRadius: 10,
+          paddingTop: 9,
+          paddingBottom: 9,
+          marginTop: 10,
+          alignItems: "center",
+        }}
+      >
+        <Text style={{ color: "#F4F1FF", fontSize: 12, fontWeight: "bold" }}>
+          {"\u2699 DJ SETTINGS \u00b7 tempo range, curve, FX tuning"}
+        </Text>
+      </Pressable>
       <Pressable
         accessibilityLabel="Stop both decks"
         onPress={() => {
@@ -1869,9 +1990,179 @@ export function Radio(): React.ReactElement {
     </View>
   );
 
+  const activeFx: FxName | null =
+    FX_NAMES.find((n) => dj.fx[n]) || null;
+  const fxParamRange =
+    activeFx === "echo"
+      ? { min: 50, max: 2000, step: 10, label: "ECHO DELAY", text: Math.round(dj.fxParam) + " ms" }
+      : activeFx === "reverb"
+        ? { min: 0, max: 100, step: 1, label: "REVERB DECAY", text: Math.round(dj.fxParam) + "%" }
+        : activeFx === "flanger"
+          ? { min: 0.05, max: 5, step: 0.05, label: "FLANGER RATE", text: dj.fxParam.toFixed(2) + " Hz" }
+          : null;
+  const settingsSheet = (
+    <BottomSheet
+      ref={settingsSheetRef}
+      index={-1}
+      snapPoints={["58%", "88%"]}
+      enablePanDownToClose
+      backgroundStyle={{ backgroundColor: "#171126" }}
+      handleIndicatorStyle={{ backgroundColor: "#716A8F" }}
+      backdropComponent={(props: Record<string, unknown>) => (
+        <BottomSheetBackdrop {...props} />
+      )}
+    >
+      <BottomSheetScrollView>
+        <BlurView intensity={40} tint="dark" style={{ borderRadius: 16, overflow: "hidden", margin: 16, marginBottom: 0 }}>
+          <View style={{ padding: 16, backgroundColor: "rgba(23,17,38,0.72)" }}>
+            <Text style={{ color: c.textPrimary, fontSize: 20, fontWeight: "bold" }}>
+              DJ Settings
+            </Text>
+            <Text style={{ color: c.textSecondary, fontSize: 12, marginTop: 4 }}>
+              Tuning for the decks \u2014 drag the sliders; changes ride the
+              DJ engine live and the mixer follows.
+            </Text>
+          </View>
+        </BlurView>
+        <View style={{ padding: 16 }}>
+          <SmoothSlider
+            label="TEMPO FADER RANGE"
+            valueText={"\u00b1" + pitchRange + "%"}
+            value={pitchRange}
+            min={8}
+            max={50}
+            step={1}
+            color={VIOLET}
+            onChange={(v) => setPitchRange(Math.round(v))}
+          />
+          <View style={{ flexDirection: "row", marginTop: 8 }}>
+            {[8, 16, 50].map((r) =>
+              smallButton("\u00b1" + r + "%", pitchRange === r, VIOLET, () =>
+                setPitchRange(r),
+              ),
+            )}
+          </View>
+          <Text
+            style={{
+              color: "#A79FC0",
+              fontSize: 11,
+              fontWeight: "bold",
+              letterSpacing: 1,
+              marginTop: 18,
+              marginBottom: 8,
+            }}
+          >
+            CROSSFADER CURVE
+          </Text>
+          <View style={{ flexDirection: "row" }}>
+            {(["smooth", "sharp"] as const).map((curve) =>
+              smallButton(
+                curve === "smooth" ? "SMOOTH (equal-power)" : "SHARP (cut)",
+                dj.crossfaderCurve === curve,
+                VIOLET,
+                () => {
+                  void runDj(
+                    djCrossfaderCommand(djRef.current.crossfader, curve),
+                    (state) => ({ ...state, crossfaderCurve: curve }),
+                  );
+                },
+                true,
+              ),
+            )}
+          </View>
+          {fxParamRange ? (
+            <SmoothSlider
+              label={fxParamRange.label}
+              valueText={fxParamRange.text}
+              value={dj.fxParam}
+              min={fxParamRange.min}
+              max={fxParamRange.max}
+              step={fxParamRange.step}
+              color={TEAL}
+              onChange={sliderChange(
+                "fx-param",
+                (v) => djFxParamCommand(v),
+                (state, v) => ({ ...state, fxParam: v }),
+              )}
+            />
+          ) : (
+            <Text style={{ color: c.textMuted, fontSize: 12, marginTop: 16 }}>
+              FX tuning appears here when echo, reverb or flanger is on
+              (echo delay / reverb decay / flanger rate).
+            </Text>
+          )}
+          <SmoothSlider
+            label="MASTER"
+            valueText={Math.round(dj.master) + "%"}
+            value={dj.master}
+            min={0}
+            max={100}
+            step={1}
+            color={AMBER}
+            onChange={sliderChange(
+              "master",
+              (v) => djMasterCommand(v),
+              (state, v) => ({ ...state, master: v }),
+            )}
+          />
+          <Text
+            style={{
+              color: "#A79FC0",
+              fontSize: 11,
+              fontWeight: "bold",
+              letterSpacing: 1,
+              marginTop: 18,
+              marginBottom: 4,
+            }}
+          >
+            EQ RESPONSE \u00b7 DECK A / DECK B
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            <EqCurveSvg
+              low={dj.decks.a.eq.low}
+              mid={dj.decks.a.eq.mid}
+              high={dj.decks.a.eq.high}
+              color={PINK}
+            />
+            <EqCurveSvg
+              low={dj.decks.b.eq.low}
+              mid={dj.decks.b.eq.mid}
+              high={dj.decks.b.eq.high}
+              color={TEAL}
+            />
+          </View>
+          <Text style={{ color: c.textMuted, fontSize: 12, marginTop: 14 }}>
+            Honest limits: BPM is audiod\u2019s load-time estimate (confidence
+            shows on each deck); SYNC matches tempo and beat phase, it does
+            not time-stretch \u2014 pitch moves with tempo, like vinyl. Loops
+            wrap on the analysed grid. Phaser/gate/crush have no engine
+            equivalent and refuse honestly.
+          </Text>
+          <Pressable
+            accessibilityLabel="Close DJ settings"
+            onPress={() => settingsSheetRef.current?.close()}
+            style={{
+              borderWidth: 1,
+              borderColor: c.border,
+              borderRadius: 10,
+              paddingTop: 10,
+              paddingBottom: 10,
+              marginTop: 16,
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ color: c.textPrimary, fontSize: 13, fontWeight: "bold" }}>
+              Done
+            </Text>
+          </Pressable>
+        </View>
+      </BottomSheetScrollView>
+    </BottomSheet>
+  );
+
   const titles: Record<ViewName, { title: string; sub: string }> = {
     console: { title: station ? station.name : "Sevyn Radio", sub: station ? (station.genre || "Internet radio") + " — broadcasting 24/7. No server to babysit, no panels to decode." : "Free premium internet radio" },
-    mixer: { title: "Live DJ Mixer", sub: "Twin vinyl decks, crossfader, EQ, filter, FX and dubplates — go ON AIR over AutoDJ." },
+    mixer: { title: "Live DJ Mixer", sub: "Twin vinyl decks, waveform, hot cues, beat loops, SYNC, crossfader, EQ, filter, FX and dubplates — drag the sliders, go ON AIR over AutoDJ." },
     schedule: { title: "AutoDJ Schedule", sub: "Playlists and dayparts run your station around the clock." },
     library: { title: "Library & Catalog", sub: "Your uploads plus the Sevyn Radio community catalog — creator-owned tracks you're cleared to play, with tips flowing back to the artists." },
     station: { title: "Domain & Website", sub: "Your station address, player page and stream — SSL automatic." },
@@ -1950,17 +2241,20 @@ export function Radio(): React.ReactElement {
         </View>
         <Text style={{ color: c.textPrimary, fontSize: 34, fontWeight: "bold" }}>{titles[view].title}</Text>
         <Text style={{ color: c.textSecondary, fontSize: 13, marginTop: 6, marginBottom: 20 }}>{titles[view].sub}</Text>
-        {!signedIn ? authCard
-          : !station && view !== "player" ? createStationCard
-          : view === "console" ? consoleView
-          : view === "library" ? libraryView
-          : view === "mixer" ? mixerView
-          : view === "schedule" ? scheduleView
-          : view === "player" ? playerView
-          : view === "security" ? securityView
-          : stationView}
+        <Animated.View key={view} entering={FadeIn.duration(220)}>
+          {!signedIn ? authCard
+            : !station && view !== "player" ? createStationCard
+            : view === "console" ? consoleView
+            : view === "library" ? libraryView
+            : view === "mixer" ? mixerView
+            : view === "schedule" ? scheduleView
+            : view === "player" ? playerView
+            : view === "security" ? securityView
+            : stationView}
+        </Animated.View>
         {signedIn && station && error ? <Text style={{ color: RED, fontSize: 13 }}>{error}</Text> : null}
       </ScrollView>
+      {settingsSheet}
     </View>
   );
 }

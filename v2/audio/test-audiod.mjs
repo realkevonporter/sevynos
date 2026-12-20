@@ -1726,6 +1726,179 @@ async function main() {
     );
     authServer.close();
 
+    // --- BPM / waveform / hot cues / loops / sync -------------------
+    {
+      const wave = await cmd("DJWAVE A");
+      check(
+        "dj: DJWAVE returns 240 real peaks for the sine deck",
+        wave.ok && wave.wave && wave.wave.peaks.length === 240 &&
+          Math.max(...wave.wave.peaks) >= 30,
+        JSON.stringify(wave).slice(0, 160),
+      );
+      const waveBad = await cmd("DJWAVE C");
+      check(
+        "dj: DJWAVE bad deck is clean bad-argument",
+        !waveBad.ok && waveBad.code === "bad-argument",
+      );
+
+      const writeWav = async (file, seconds, gen) => {
+        const rate = 48000;
+        const frames = rate * seconds;
+        const data = Buffer.alloc(frames * 4);
+        for (let i = 0; i < frames; i++) {
+          const v = Math.max(-32767, Math.min(32767, Math.round(gen(i / rate))));
+          data.writeInt16LE(v, i * 4);
+          data.writeInt16LE(v, i * 4 + 2);
+        }
+        const hdr = Buffer.alloc(44);
+        hdr.write("RIFF", 0);
+        hdr.writeUInt32LE(36 + data.length, 4);
+        hdr.write("WAVEfmt ", 8);
+        hdr.writeUInt32LE(16, 16);
+        hdr.writeUInt16LE(1, 20);
+        hdr.writeUInt16LE(2, 22);
+        hdr.writeUInt32LE(rate, 24);
+        hdr.writeUInt32LE(rate * 4, 28);
+        hdr.writeUInt16LE(4, 32);
+        hdr.writeUInt16LE(16, 34);
+        hdr.write("data", 36);
+        hdr.writeUInt32LE(data.length, 40);
+        await fs.writeFile(file, Buffer.concat([hdr, data]));
+      };
+      const dir = path.dirname(SOCK);
+      const silenceWav = path.join(dir, "sevyn-dj-silence.wav");
+      const beatWav = path.join(dir, "sevyn-dj-beat120.wav");
+      await writeWav(silenceWav, 8, () => 0);
+      // 120 BPM kick: a decaying 55 Hz burst + click every 0.5 s.
+      await writeWav(beatWav, 16, (t) => {
+        const phase = t % 0.5;
+        let v = 1500 * Math.sin(2 * Math.PI * 220 * t);
+        if (phase < 0.14)
+          v += 20000 * Math.exp(-phase * 28) *
+            Math.sin(2 * Math.PI * 55 * phase);
+        if (phase < 0.005) v += 12000 * (1 - phase / 0.005);
+        return v;
+      });
+
+      dj = await cmd(`DJLOAD B ${silenceWav}`);
+      check(
+        "dj: silence analyses to no BPM (honest, not invented)",
+        dj.ok && dj.dj.decks[1].bpm === 0,
+        JSON.stringify(dj.dj?.decks?.[1]),
+      );
+      const loopNoBpm = await cmd("DJLOOP B 4");
+      check(
+        "dj: loop without BPM refuses unsupported",
+        !loopNoBpm.ok && loopNoBpm.code === "unsupported",
+        JSON.stringify(loopNoBpm),
+      );
+      const syncNoBpm = await cmd("DJSYNC B");
+      check(
+        "dj: sync without BPM refuses unsupported",
+        !syncNoBpm.ok && syncNoBpm.code === "unsupported",
+        JSON.stringify(syncNoBpm),
+      );
+
+      dj = await cmd(`DJLOAD A ${beatWav}`);
+      check(
+        "dj: 120 BPM kick track analyses near 120 with confidence",
+        dj.ok && Math.abs(dj.dj.decks[0].bpm - 120) < 3 &&
+          dj.dj.decks[0].bpmConfidence >= 0.18,
+        `bpm ${dj.dj?.decks?.[0]?.bpm} conf ${dj.dj?.decks?.[0]?.bpmConfidence}`,
+      );
+      dj = await cmd(`DJLOAD B ${beatWav}`);
+      check(
+        "dj: deck B beat track also analyses",
+        dj.ok && Math.abs(dj.dj.decks[1].bpm - 120) < 3,
+        `bpm ${dj.dj?.decks?.[1]?.bpm}`,
+      );
+      const waveBeat = await cmd("DJWAVE A");
+      check(
+        "dj: DJWAVE beat peaks + bpm",
+        waveBeat.ok && waveBeat.wave.peaks.length === 240 &&
+          Math.max(...waveBeat.wave.peaks) > 50 &&
+          Math.abs(waveBeat.wave.bpm - 120) < 3,
+      );
+
+      // Hot cues: set at playhead, jump back, clear, explicit jump
+      // on an empty pad is a clean idle.
+      await cmd("DJPAUSE A");
+      await cmd("DJSEEK A 3");
+      dj = await cmd("DJHOTCUE A 1");
+      check(
+        "dj: hot cue 1 sets at playhead",
+        dj.ok && Math.abs(dj.dj.decks[0].hotCues[0] - 3) < 0.1,
+        JSON.stringify(dj.dj?.decks?.[0]?.hotCues),
+      );
+      await cmd("DJSEEK A 6");
+      dj = await cmd("DJHOTCUE A 1");
+      check(
+        "dj: hot cue 1 jumps back",
+        dj.ok && Math.abs(dj.dj.decks[0].positionSec - 3) < 0.2,
+        `pos ${dj.dj?.decks?.[0]?.positionSec}`,
+      );
+      dj = await cmd("DJHOTCUE A 1 clear");
+      check(
+        "dj: hot cue clear",
+        dj.ok && dj.dj.decks[0].hotCues[0] === -1,
+      );
+      const hotIdle = await cmd("DJHOTCUE A 1 jump");
+      check(
+        "dj: hot cue jump on empty pad is clean idle",
+        !hotIdle.ok && hotIdle.code === "idle",
+      );
+
+      // Beat loop wraps the playhead inside the loop window.
+      await cmd("DJPITCH A 0");
+      await cmd("DJSEEK A 4");
+      dj = await cmd("DJLOOP A 2");
+      const loopStart = dj.dj.decks[0].loop.startSec;
+      const loopEnd = dj.dj.decks[0].loop.endSec;
+      check(
+        "dj: 2-beat loop engages on the grid",
+        dj.ok && dj.dj.decks[0].loop.active &&
+          dj.dj.decks[0].loop.beats === 2 &&
+          Math.abs(loopEnd - loopStart - 1) < 0.05,
+        JSON.stringify(dj.dj?.decks?.[0]?.loop),
+      );
+      await cmd("DJPLAY A");
+      await sleep(1700);
+      dj = await cmd("DJSTATUS");
+      check(
+        "dj: playhead wraps inside the loop",
+        dj.dj.decks[0].playing &&
+          dj.dj.decks[0].positionSec >= loopStart - 0.05 &&
+          dj.dj.decks[0].positionSec < loopEnd + 0.05,
+        `pos ${dj.dj.decks[0].positionSec} loop ${loopStart}-${loopEnd}`,
+      );
+      dj = await cmd("DJSEEK A 10");
+      check(
+        "dj: seek outside the loop exits it",
+        dj.ok && !dj.dj.decks[0].loop.active,
+      );
+      const loopOor = await cmd("DJLOOP A 16");
+      check(
+        "dj: loop past track end refuses out-of-range",
+        !loopOor.ok && loopOor.code === "out-of-range",
+        JSON.stringify(loopOor),
+      );
+      await cmd("DJPAUSE A");
+
+      // Sync: B pitched +5% (126 effective), A matches tempo.
+      await cmd("DJPITCH B 5");
+      dj = await cmd("DJSYNC A");
+      check(
+        "dj: sync tempo-matches A to B (+5%)",
+        dj.ok && Math.abs(dj.dj.decks[0].pitchPct - 5) < 0.6 &&
+          dj.dj.decks[0].synced,
+        `pitch ${dj.dj?.decks?.[0]?.pitchPct} synced ${dj.dj?.decks?.[0]?.synced}`,
+      );
+      await cmd("DJPITCH A 0");
+      await cmd("DJPITCH B 0");
+      await fs.rm(silenceWav, { force: true });
+      await fs.rm(beatWav, { force: true });
+    }
+
     // Echo-out: decks fade and pause, echo tail rings.
     await cmd("DJPLAY B");
     dj = await cmd("DJPAD echo-out");
@@ -1760,6 +1933,16 @@ async function main() {
     check("dj: unload A", dj.ok && !dj.dj.decks[0].loaded);
     dj = await cmd("DJUNLOAD B");
     check("dj: unload B", dj.ok && !dj.dj.decks[1].loaded);
+    check(
+      "dj: unload clears bpm/hot cues/loop",
+      dj.dj.decks[1].bpm === 0 && !dj.dj.decks[1].loop.active &&
+        dj.dj.decks[1].hotCues.every((h) => h === -1),
+    );
+    const waveEmpty = await cmd("DJWAVE B");
+    check(
+      "dj: DJWAVE empty deck is clean idle",
+      !waveEmpty.ok && waveEmpty.code === "idle",
+    );
     await fs.rm(djWav, { force: true });
   }
 

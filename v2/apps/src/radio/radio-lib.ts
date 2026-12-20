@@ -22,26 +22,36 @@
 //        or an absolute local path ("/data/Music/…", spaces ok).
 //   sevyn music dj play|pause|eject <a|b>
 //   sevyn music dj cue <a|b>   (pause at the deck's cue point)
+//   sevyn music dj cue-set <a|b> [seconds]   (set the cue point)
+//   sevyn music dj cue-play <a|b>  (jump to cue and play)
+//   sevyn music dj hotcue <a|b> <1..8> [set|jump|clear]
+//        (no action: set when empty, jump when set)
 //   sevyn music dj seek <a|b> <seconds>
-//   sevyn music dj pitch <a|b> <percent>     (-8..+8 UI fader)
-//   sevyn music dj sync <a|b>          (honest unsupported: the
-//        engine does no BPM analysis, so there is nothing to sync)
-//   sevyn music dj loop <a|b> <off|1|2|4|8>  (honest unsupported:
-//        beat loops need BPM; the CLI says so, nothing fakes it)
+//   sevyn music dj pitch <a|b> <percent>     (tempo/pitch fader;
+//        UI range is a DJ-settings choice, engine allows -50..+50)
+//   sevyn music dj sync <a|b>   (tempo-match to the other deck,
+//        phase-align when both play; refuses honestly when either
+//        deck has no confident BPM)
+//   sevyn music dj loop <a|b> <off|0.5|1|2|4|8|16>  (beat loop
+//        on the analysed beat grid; refuses without a BPM)
+//   sevyn music dj wave <a|b>   (240 waveform peaks, parseWaveReply)
 //   sevyn music dj channel <a|b> <0..100>    (channel volume)
 //   sevyn music dj eq <a|b> <lowDb> <midDb> <highDb>  (-24..+6;
 //        all three bands every time — audiod DJEQ is all-three)
 //   sevyn music dj filter <a|b> <value>      (-100..+100;
 //        negative = low-pass sweep, 0 = off, positive = high-pass)
-//   sevyn music dj crossfader <0..100>       (0 = deck A only,
-//        50 = center, 100 = deck B only; the CLI maps this to
-//        audiod DJXFADER -100..+100, equal-power curve)
+//   sevyn music dj crossfader <0..100> [smooth|sharp]
+//        (0 = deck A only, 50 = center, 100 = deck B only; the CLI
+//        maps this to audiod DJXFADER -100..+100; smooth is the
+//        equal-power curve, sharp the cut curve)
 //   sevyn music dj master <0..100>
 //   sevyn music dj fx <echo|reverb|flanger> <on|off> [wet 0..100]
 //        One FX unit in audiod (assign BOTH). phaser/gate/crush
 //        have no engine equivalent: the CLI refuses them with an
 //        honest unsupported error instead of faking a toggle.
 //   sevyn music dj fx-amount <0..100>        (shared wet amount)
+//   sevyn music dj fx-param <value>  (echo delay ms / reverb decay
+//        / flanger rate Hz, by the active FX)
 //   sevyn music dj pad <1..6>          (airhorn/siren/rewind/
 //        scratch/shot/echo-out — the CLI maps numbers to names)
 //   sevyn music dj broadcast <chunk-url> <session> <token>
@@ -57,11 +67,14 @@
 //
 // audiod state object (parseDjStatus): {ok, dj:{master, decks:
 // [{loaded, playing, path, positionSec, durationSec, cueSec,
-// pitchPct, channel, eqDb:[low,mid,high], filter}, …], xfader
-// (-100..100), fx:{type, assign, wet}, broadcast:{active, state,
-// session, error}}}. Decks carry no title/artist/BPM/key — the
-// app merges crate metadata back in (mergeDjState) and shows
-// "— BPM" rather than inventing one.
+// pitchPct, channel, eqDb:[low,mid,high], filter, bpm,
+// bpmConfidence, beatOffsetSec, synced, hotCues:[sec|-1 ×8],
+// loop:{active,beats,startSec,endSec}}, …], xfader (-100..100),
+// xfaderCurve, fx:{type, assign, wet, param}, broadcast:{active,
+// state, session, error}}}. BPM is audiod's load-time onset-
+// autocorrelation estimate (0 = none confident; the UI shows
+// "— BPM", never an invented one). Decks carry no title/artist/
+// key — the app merges crate metadata back in (mergeDjState).
 
 export const API_BASE = "https://music.sevynos.org";
 export const STATE_FILE = "/data/.radio-state.json";
@@ -366,7 +379,8 @@ export const FX_NAMES: FxName[] = [
   "gate",
   "crush",
 ];
-export const LOOP_BEATS: number[] = [1, 2, 4, 8];
+export const LOOP_BEATS: number[] = [0.5, 1, 2, 4, 8, 16];
+export const HOT_CUE_COUNT = 8;
 /** FX the engine actually has; phaser/gate/crush are refused by
  * the CLI with an honest unsupported error. */
 export const SUPPORTED_FX: FxName[] = ["echo", "reverb", "flanger"];
@@ -421,8 +435,19 @@ export interface DeckState {
   eq: Record<EqBand, number>;
   /** -100..+100; negative low-pass, 0 off, positive high-pass. */
   filter: number;
-  /** Beat-loop length; 0 = off. */
+  /** Beat-loop length in beats; 0 = off. */
   loop: number;
+  loopStartSec: number;
+  loopEndSec: number;
+  /** audiod BPM confidence 0..1 (0 when bpm is 0/unknown). */
+  bpmConfidence: number;
+  beatOffsetSec: number;
+  /** Effective BPM matches the other deck (engine-computed). */
+  synced: boolean;
+  /** Hot-cue positions in seconds, -1 = unset. Length 8. */
+  hotCues: number[];
+  /** Waveform peaks 0..100 from `dj wave` ([] until fetched). */
+  peaks: number[];
 }
 
 export interface DjState {
@@ -437,11 +462,14 @@ export interface DjState {
   broadcastError: string;
   /** 0..1 (0 = deck A only, 0.5 center, 1 = deck B only). */
   crossfader: number;
+  crossfaderCurve: "smooth" | "sharp";
   /** 0..100. */
   master: number;
   fx: Record<FxName, boolean>;
   /** Shared FX wet amount, 0..100. */
   fxAmount: number;
+  /** Active FX parameter (echo ms / reverb decay / flanger Hz). */
+  fxParam: number;
   padNames: string[];
   decks: Record<DeckId, DeckState>;
 }
@@ -463,6 +491,13 @@ export function emptyDeckState(): DeckState {
     eq: { low: 0, mid: 0, high: 0 },
     filter: 0,
     loop: 0,
+    loopStartSec: 0,
+    loopEndSec: 0,
+    bpmConfidence: 0,
+    beatOffsetSec: 0,
+    synced: false,
+    hotCues: Array.from({ length: HOT_CUE_COUNT }, () => -1),
+    peaks: [],
   };
 }
 
@@ -473,6 +508,7 @@ export function emptyDjState(): DjState {
     broadcastSession: "",
     broadcastError: "",
     crossfader: 0.5,
+    crossfaderCurve: "smooth",
     master: 100,
     fx: {
       echo: false,
@@ -483,6 +519,7 @@ export function emptyDjState(): DjState {
       crush: false,
     },
     fxAmount: 50,
+    fxParam: 375,
     padNames: DEFAULT_PAD_NAMES.slice(),
     decks: { a: emptyDeckState(), b: emptyDeckState() },
   };
@@ -492,7 +529,7 @@ export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
 }
-export const clampPitch = (v: number): number => clamp(v, -8, 8);
+export const clampPitch = (v: number): number => clamp(v, -50, 50);
 export const clampDb = (v: number): number => clamp(v, -24, 6);
 export const clampFilter = (v: number): number => clamp(v, -100, 100);
 export const clampPercent = (v: number): number => clamp(v, 0, 100);
@@ -520,6 +557,50 @@ export function segmentValue(
 }
 
 /** How many of `segments` read as filled for `value` in [min, max]. */
+/** Fraction 0..1 of `value` in [min, max] (slider fill/thumb). */
+export function sliderFraction(value: number, min: number, max: number): number {
+  if (max <= min) return 0;
+  return clamp((value - min) / (max - min), 0, 1);
+}
+
+/** Snap `value` to `step` (when > 0), then to `detent` when within
+ * `detentWindow` of it (center detents on pitch/EQ/filter/
+ * crossfader — the thumb clicks home instead of hunting). */
+export function snapSliderValue(
+  value: number,
+  min: number,
+  max: number,
+  step?: number,
+  detent?: number,
+  detentWindow?: number,
+): number {
+  let v = clamp(value, min, max);
+  if (step && step > 0) v = clamp(Math.round(v / step) * step, min, max);
+  if (detent !== undefined) {
+    const window =
+      detentWindow !== undefined ? detentWindow : (max - min) * 0.03;
+    if (Math.abs(v - detent) <= window) v = detent;
+  }
+  // Kill float dust from step math (0.30000000004 readouts).
+  return Math.round(v * 10000) / 10000;
+}
+
+/** Slider value for a touch at `x` px inside a track `width` px
+ * wide (Gesture Pan/Tap payload x is track-local). */
+export function sliderValueFromX(
+  x: number,
+  width: number,
+  min: number,
+  max: number,
+  step?: number,
+  detent?: number,
+  detentWindow?: number,
+): number {
+  if (width <= 0) return snapSliderValue(min, min, max, step, detent, detentWindow);
+  const frac = clamp(x / width, 0, 1);
+  return snapSliderValue(min + frac * (max - min), min, max, step, detent, detentWindow);
+}
+
 export function filledSegments(
   value: number,
   segments: number,
@@ -668,8 +749,33 @@ export function djFilterCommand(deck: DeckId, value: number): string {
 }
 /** position 0..1 → the CLI's 0..100 (0=A, 50=center, 100=B; the
  * CLI maps that to audiod DJXFADER -100..+100). */
-export function djCrossfaderCommand(position: number): string {
-  return DJ + " crossfader " + String(Math.round(clamp(position, 0, 1) * 100));
+export function djCrossfaderCommand(
+  position: number,
+  curve?: "smooth" | "sharp",
+): string {
+  const base =
+    DJ + " crossfader " + String(Math.round(clamp(position, 0, 1) * 100));
+  return curve ? base + " " + curve : base;
+}
+export function djCueSetCommand(deck: DeckId, seconds?: number): string {
+  return (
+    DJ + " cue-set " + deck +
+    (seconds === undefined ? "" : " " + num1(Math.max(0, seconds)))
+  );
+}
+export function djCuePlayCommand(deck: DeckId): string {
+  return DJ + " cue-play " + deck;
+}
+export function djHotCueCommand(
+  deck: DeckId,
+  pad: number,
+  action?: "set" | "jump" | "clear",
+): string {
+  const n = clamp(Math.floor(pad), 1, HOT_CUE_COUNT);
+  return DJ + " hotcue " + deck + " " + n + (action ? " " + action : "");
+}
+export function djWaveCommand(deck: DeckId): string {
+  return DJ + " wave " + deck;
 }
 export function djMasterCommand(percent: number): string {
   return DJ + " master " + String(Math.round(clampPercent(percent)));
@@ -682,6 +788,9 @@ export function djFxCommand(name: FxName, on: boolean, amount: number): string {
 }
 export function djFxAmountCommand(percent: number): string {
   return DJ + " fx-amount " + String(Math.round(clampPercent(percent)));
+}
+export function djFxParamCommand(value: number): string {
+  return DJ + " fx-param " + String(Math.round(value * 100) / 100);
 }
 export function djPadCommand(pad: number): string {
   return DJ + " pad " + String(clamp(Math.floor(pad), 1, PAD_COUNT));
@@ -752,8 +861,25 @@ function parseDeck(raw: unknown): DeckState {
   deck.positionSec = Math.max(0, num(r.positionSec));
   deck.durationSec = Math.max(0, num(r.durationSec));
   deck.cueSec = Math.max(0, num(r.cueSec));
-  deck.bpm = 0;
+  // audiod load-time tempo estimate; 0 = none confident.
+  deck.bpm = Math.max(0, num(r.bpm));
+  deck.bpmConfidence = clamp(num(r.bpmConfidence), 0, 1);
+  deck.beatOffsetSec = Math.max(0, num(r.beatOffsetSec));
+  deck.synced = r.synced === true;
   deck.musicalKey = "";
+  if (Array.isArray(r.hotCues)) {
+    const hotCues: unknown[] = r.hotCues;
+    deck.hotCues = Array.from({ length: HOT_CUE_COUNT }, (_, i) => {
+      const v = hotCues[i];
+      return typeof v === "number" && v >= 0 ? v : -1;
+    });
+  }
+  if (r.loop && typeof r.loop === "object") {
+    const loop = r.loop as Record<string, unknown>;
+    deck.loop = loop.active === true ? Math.max(0, num(loop.beats)) : 0;
+    deck.loopStartSec = Math.max(0, num(loop.startSec));
+    deck.loopEndSec = Math.max(0, num(loop.endSec));
+  }
   deck.pitch = clamp(num(r.pitchPct), -50, 50);
   deck.channel =
     typeof r.channel === "number" ? clampPercent(r.channel) : 100;
@@ -765,7 +891,6 @@ function parseDeck(raw: unknown): DeckState {
     };
   }
   deck.filter = clampFilter(num(r.filter));
-  deck.loop = 0;
   return deck;
 }
 
@@ -793,12 +918,14 @@ export function parseDjStatus(json: Record<string, unknown> | null): DjState | n
     typeof root.xfader === "number"
       ? clamp((root.xfader + 100) / 200, 0, 1)
       : 0.5;
+  state.crossfaderCurve = root.xfaderCurve === "sharp" ? "sharp" : "smooth";
   if (typeof root.master === "number") state.master = clampPercent(root.master);
   if (root.fx && typeof root.fx === "object") {
     const fx = root.fx as Record<string, unknown>;
     const type = str(fx.type);
     for (const name of FX_NAMES) state.fx[name] = type === name;
     if (typeof fx.wet === "number") state.fxAmount = clampPercent(fx.wet);
+    if (typeof fx.param === "number") state.fxParam = fx.param;
   }
   state.padNames = DEFAULT_PAD_NAMES.slice();
   state.decks = { a: parseDeck(root.decks[0]), b: parseDeck(root.decks[1]) };
@@ -818,8 +945,9 @@ export function mergeDjState(prev: DjState, next: DjState): DjState {
       title: after.title || before.title,
       artist: after.artist || before.artist,
       bpm: after.bpm || before.bpm,
+      bpmConfidence: after.bpm ? after.bpmConfidence : before.bpmConfidence,
       musicalKey: after.musicalKey || before.musicalKey,
-      loop: after.loop || before.loop,
+      peaks: after.peaks.length > 0 ? after.peaks : before.peaks,
     };
   };
   return {
@@ -896,4 +1024,54 @@ export function parseDjReply(code: number, out: string): DjReply {
     state: null,
     error: firstLine || "DJ engine didn't reply (exit " + code + ")",
   };
+}
+
+export interface WaveReply {
+  ok: boolean;
+  peaks: number[];
+  bpm: number;
+  durationSec: number;
+  error: string;
+}
+
+/** Parse a `sevyn music dj wave <a|b>` reply ({ok:true,wave:{…}}).
+ * Never throws; peaks clamp to 0..100. */
+export function parseWaveReply(code: number, out: string): WaveReply {
+  const fail = (error: string): WaveReply => ({
+    ok: false,
+    peaks: [],
+    bpm: 0,
+    durationSec: 0,
+    error,
+  });
+  for (const line of out.trim().split("\n").reverse()) {
+    try {
+      const parsed: unknown = JSON.parse(line.trim());
+      if (!parsed || typeof parsed !== "object") continue;
+      const root = parsed as Record<string, unknown>;
+      if (root.ok === false)
+        return fail(str(root.error) || "DJ engine refused the waveform");
+      const wave =
+        root.wave && typeof root.wave === "object"
+          ? (root.wave as Record<string, unknown>)
+          : null;
+      if (!wave || !Array.isArray(wave.peaks)) continue;
+      return {
+        ok: true,
+        peaks: wave.peaks.map((v) =>
+          typeof v === "number" ? clamp(Math.round(v), 0, 100) : 0,
+        ),
+        bpm: Math.max(0, num(wave.bpm)),
+        durationSec: Math.max(0, num(wave.durationSec)),
+        error: "",
+      };
+    } catch {
+      // keep looking
+    }
+  }
+  return fail(
+    code === 124
+      ? "The DJ engine took too long to reply (host timeout)."
+      : "Waveform unavailable — update SevynOS, then try again.",
+  );
 }

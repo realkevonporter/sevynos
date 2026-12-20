@@ -26,10 +26,15 @@ pcm_s16le/48000/2) and points audiod's chunk poster at
 session, handing back to AutoDJ. SYNC/LOOP (no BPM analysis) and
 phaser/gate/crush FX are refused honestly by the CLI.
 
-Honest limits: track upload is web-console only until a binary
-upload path exists (`net fetch --data` is percent-encoded text);
-stream playback rides audiod's http(s) MP3 stream support
-(PLAY <url>); on an older OS build the app surfaces the daemon's
-error and the web player link.
+Honest limits: BPM is a load-time estimate (onset autocorrelation,
+60–180 BPM) — it can land half/double-time on rubato/ambient/
+broken-beat material, the confidence % shows on each deck, and
+loops/SYNC refuse when no confident BPM exists rather than faking a
+grid. Tempo is varispeed (pitch moves with tempo, like vinyl) —
+there is no key-lock/time-stretch. Track upload is web-console only
+until a binary upload path exists (`net fetch --data` is
+percent-encoded text); stream playback rides audiod's http(s) MP3
+stream support (PLAY <url>); on an older OS build the app surfaces
+the daemon's error and the web player link.
 
 Build: `node v2/app-build/build-user-app.mjs --src v2/apps/src/radio --bundler metro --out radio.sevyn`

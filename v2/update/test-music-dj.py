@@ -9,7 +9,8 @@ contract the Radio app relies on: subverbs -> audiod DJ* verbs,
 crossfader 0..100 -> DJXFADER -100..100, pad numbers -> names,
 EQ band form keeping the other bands, FX wet/type preservation,
 station:<id> resolving to the authenticated track-file URL, and
-honest unsupported errors for sync/loop/phaser/gate/crush.
+sync/loop/hotcue/wave/cue-set/cue-play translation, and honest
+unsupported errors for phaser/gate/crush.
 
 Run: python3 v2/update/test-music-dj.py
 Exit 0 = all checks pass.
@@ -215,12 +216,27 @@ def main():
           rc == 1 and lines == [] and reply.get("code") == "unsupported",
           f"rc={rc} lines={lines} reply={reply}")
 
-    for args in (["sync", "a"], ["loop", "a", "4"]):
-        rc, reply, lines = run(*args)
-        check(f"{args[0]} honest unsupported (no BPM)",
-              rc == 1 and lines == [] and reply.get("code") == "unsupported"
-              and "BPM" in reply.get("error", ""),
-              f"rc={rc} lines={lines} reply={reply}")
+    # BPM-backed verbs translate to audiod (which refuses honestly
+    # when a deck has no confident BPM).
+    expect("sync", ["sync", "a"], ["DJSYNC A"])
+    expect("sync b", ["sync", "b"], ["DJSYNC B"])
+    expect("loop 4 beats", ["loop", "a", "4"], ["DJLOOP A 4"])
+    expect("loop half beat", ["loop", "b", "0.5"], ["DJLOOP B 0.5"])
+    expect("loop off", ["loop", "a", "off"], ["DJLOOP A off"])
+    expect("hotcue set-or-jump", ["hotcue", "a", "3"], ["DJHOTCUE A 3"])
+    expect("hotcue clear", ["hotcue", "b", "8", "clear"],
+           ["DJHOTCUE B 8 clear"])
+    expect("wave", ["wave", "a"], ["DJWAVE A"])
+    expect("cue-set at playhead", ["cue-set", "a"], ["DJCUE A"])
+    expect("cue-set at seconds", ["cue-set", "b", "12.5"],
+           ["DJCUE B 12.5"])
+    expect("cue-play", ["cue-play", "a"], ["DJCUEPLAY A"])
+    expect("crossfader sharp curve",
+           ["crossfader", "50", "sharp"], ["DJXFADER 0 sharp"])
+    expect("crossfader smooth curve",
+           ["crossfader", "25", "smooth"], ["DJXFADER -50 smooth"])
+    expect("fx-param keeps type + wet",
+           ["fx-param", "500"], ["DJSTATUS", "DJFX echo BOTH 40 500.000"])
 
     rc, reply, lines = run("frobnicate")
     check("unknown subverb is JSON bad-argument",
