@@ -181,6 +181,11 @@ const DEDICATED = {
   "expo-image": "stub-expo-image.js",
   "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
   "@legendapp/list": "stub-legend-list.js",
+  // Real slider (2026-12-20): was a generic inert stub, so every
+  // Tokrah slider was dead on SevynOS. Dedicated implementation
+  // claims the responder + refuses termination (drag wins inside
+  // ScrollView), same file as v2/app-build/stubs (byte-identical).
+  "@ptomasroos/react-native-multi-slider": "stub-multi-slider.js",
   // Discover's card deck: the generic stub rendered children only,
   // but Swiper takes data/renderCard — blank card, dead X/heart
   // (2026-12-12 GF65). Dedicated stub renders the deck + ref verbs.
@@ -270,7 +275,6 @@ const GENERIC_PKGS = [
   "react-native-view-shot",
   "react-native-sortables",
   "react-native-image-viewing",
-  "@ptomasroos/react-native-multi-slider",
   "@react-native-firebase/app",
   "@bsky.app/expo-image-crop-tool",
 ];

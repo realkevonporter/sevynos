@@ -338,6 +338,7 @@ for (const f of [
   join("stubs", "stub-svg.js"),
   join("stubs", "stub-skia.js"),
   join("stubs", "stub-expo-blur.js"),
+  join("stubs", "stub-multi-slider.js"),
 ]) {
   mkdirSync(dirname(join(toolchain, f)), { recursive: true });
   writeFileSync(join(toolchain, f), "// stub\n");
