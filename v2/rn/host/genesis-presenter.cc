@@ -237,16 +237,20 @@ const char* kTexFragmentMain =
     "    gl_FragColor = vec4(rgb * cov * clip * u_opacity, 1.0);\n"
     "  } else {\n"
     // Mode 4: backdrop blur (expo-blur). u_tex holds a copy of
-    // the frame so far; 5x5 taps at u_blur_step spacing, tint
-    // mixed over. Alpha is the mask alone — the blurred
-    // backdrop REPLACES what is under it (Crew privacy).
+    // the frame so far; 7x7 taps at u_blur_step spacing (the
+    // step is 4/3 the old 9x9 kernel's, same reach and
+    // gaussian shape, 49 taps instead of 81 — dock hover
+    // replays this every frame and the 9x9 kernel was a fan
+    // driver on the GF65), tint mixed over. Alpha is the mask
+    // alone — the blurred backdrop REPLACES what is under it
+    // (Crew privacy).
     "    vec2 buv = vec2(v_screen.x / u_surface.x,"
     " 1.0 - v_screen.y / u_surface.y);\n"
     "    vec3 acc = vec3(0.0);\n"
     "    float wsum = 0.0;\n"
-    "    for (int i = -4; i <= 4; i++)\n"
-    "      for (int j = -4; j <= 4; j++) {\n"
-    "        float gw = exp(-float(i * i + j * j) / 8.0);\n"
+    "    for (int i = -3; i <= 3; i++)\n"
+    "      for (int j = -3; j <= 3; j++) {\n"
+    "        float gw = exp(-float(i * i + j * j) / 4.5);\n"
     "        acc += gw * texture2D(u_tex, buv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
     "        wsum += gw;\n"
     "      }\n"
@@ -1516,11 +1520,19 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
       }
       case DrawOp::Kind::BackdropBlur: {
         // expo-blur BlurView: copy the frame so far and redraw
-        // the rect sampling it blurred (tex mode 4). The copy is
-        // whole-frame so taps near the rect edge read real
-        // neighbours. If the copy cannot be made the tint rect
-        // still paints at full alpha — obscuring is the contract
-        // (Crew privacy), transparency is never the fallback.
+        // the rect sampling it blurred (tex mode 4). Only the
+        // rect (transformed bounds) expanded by the kernel reach
+        // is copied — the texture stays full-surface sized so
+        // screen-space UVs are unchanged, but a dock pill copies
+        // ~1000x120 instead of the whole 1920x1080 frame, and
+        // the storage is allocated once, not per present
+        // (glCopyTexImage2D reallocates every call; dock hover
+        // replays this at frame rate and it spun the GF65 fans).
+        // Taps near the rect edge still read real neighbours:
+        // the expansion covers the full kernel reach. If the
+        // copy cannot be made the tint rect still paints at
+        // full alpha — obscuring is the contract (Crew privacy),
+        // transparency is never the fallback.
         if (!blurTex_) {
           glGenTextures(1, &blurTex_);
           glBindTexture(GL_TEXTURE_2D, blurTex_);
@@ -1531,9 +1543,27 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         } else {
           glBindTexture(GL_TEXTURE_2D, blurTex_);
         }
-        glDisable(GL_SCISSOR_TEST);
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, width_,
-                         height_, 0);
+        if (blurTexW_ != width_ || blurTexH_ != height_) {
+          glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0,
+                       GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+          blurTexW_ = width_;
+          blurTexH_ = height_;
+        }
+        float step = std::max(1.5f, op.blurRadius * 0.4667f);
+        float bx, by, bw, bh;
+        op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
+        int pad = (int)ceilf(3.0f * step) + 2;
+        int cx0 = std::max(0, (int)floorf(bx) - pad);
+        int cy0 = std::max(0, (int)floorf(by) - pad);
+        int cx1 = std::min(width_, (int)ceilf(bx + bw) + pad);
+        int cy1 = std::min(height_, (int)ceilf(by + bh) + pad);
+        if (cx1 > cx0 && cy1 > cy0) {
+          glDisable(GL_SCISSOR_TEST);
+          // Framebuffer y is bottom-up; the texture keeps
+          // framebuffer orientation, so offsets match source.
+          glCopyTexSubImage2D(GL_TEXTURE_2D, 0, cx0, height_ - cy1,
+                              cx0, height_ - cy1, cx1 - cx0, cy1 - cy0);
+        }
         glUseProgram(progTex_);
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
         setAffineUniforms(texAffine_, texAffineT_, op.transform);
@@ -1544,7 +1574,6 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniform1f(texMode_, 4.0f);
         glUniform4f(texRect_, op.x, op.y, op.w, op.h);
         glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
-        float step = std::max(1.0f, op.blurRadius * 0.35f);
         glUniform2f(texBlurStep_, step / (float)width_,
                     step / (float)height_);
         glActiveTexture(GL_TEXTURE0);

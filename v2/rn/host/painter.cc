@@ -1983,7 +1983,10 @@ void Painter::drawBackdropBlur(const DrawOp& op) {
   int sx0 = std::max(0, x0 - rad), sy0 = std::max(0, y0 - rad);
   int sx1 = std::min(width_, x1 + rad), sy1 = std::min(height_, y1 + rad);
   int sw = sx1 - sx0, sh = sy1 - sy0;
-  std::vector<float> a((size_t)sw * sh * 3), b((size_t)sw * sh * 3);
+  blurScratchA_.resize((size_t)sw * sh * 3);
+  blurScratchB_.resize((size_t)sw * sh * 3);
+  std::vector<float>& a = blurScratchA_;
+  std::vector<float>& b = blurScratchB_;
   for (int y = 0; y < sh; y++)
     for (int x = 0; x < sw; x++) {
       uint32_t cur = *reinterpret_cast<uint32_t*>(
