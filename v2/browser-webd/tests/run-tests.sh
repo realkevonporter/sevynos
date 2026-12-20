@@ -66,6 +66,9 @@ check "unknown verb exit 2" "$OUT" "exit:2"
 
 OUT=$(web open-tab "https://journal.sevyn.app/article?trackers=1")
 check "open-tab returns tab" "$OUT" '"id":"tab-1"'
+sleep 0.3
+check "tab stderr captured prefixed" "$(cat "$TMP/daemon.log")" "tab tab-1 stderr: sevyn-webd tab tab-1: stub starting"
+check "tab exec line captured prefixed" "$(cat "$TMP/daemon.log")" "tab tab-1 stderr: sevyn-webd tab tab-1: exec /proc/self/exe"
 OUT=$(wait_tabs '"canGoBack":false')
 check "tabs lists tab-1" "$OUT" '"id":"tab-1"'
 check "tabs activeId" "$OUT" '"activeId":"tab-1"'
@@ -188,6 +191,24 @@ OUT=$(web tabs)
 check "tabs empty after close" "$OUT" '"tabs":[]'
 OUT=$(web clear-history)
 check "clear history" "$OUT" '"cleared":'
+
+# Exec-failure diagnosis (round 4 silent 127): a tab whose execv
+# fails must log errno verbatim (prefixed) and exit 125, distinct
+# from orphan 124 and loader 127 — never silent.
+kill "$DAEMON_PID" 2>/dev/null; wait "$DAEMON_PID" 2>/dev/null
+SEVYN_WEBD_TAB_EXE=/nonexistent/sevyn-webd-tab \
+  "$BUILD/sevyn-webd-test" --foreground 2>"$TMP/daemon-execfail.log" &
+DAEMON_PID=$!
+for _ in $(seq 1 50); do [ -S "$SEVYN_WEBD_SOCKET" ] && break; sleep 0.1; done
+OUT=$(web open-tab "https://tokrah.app/exec-fail")
+OUT=$(wait_tabs 'tab process exited (125)')
+check "exec failure exits 125" "$OUT" 'tab process exited (125)'
+sleep 0.2
+check "exec failure errno logged prefixed" "$(cat "$TMP/daemon-execfail.log")" "stderr: sevyn-webd tab tab-1: execv /nonexistent/sevyn-webd-tab failed errno=2 (No such file or directory), exiting 125"
+kill "$DAEMON_PID" 2>/dev/null; wait "$DAEMON_PID" 2>/dev/null
+"$BUILD/sevyn-webd-test" --foreground 2>"$TMP/daemon.log" &
+DAEMON_PID=$!
+for _ in $(seq 1 50); do [ -S "$SEVYN_WEBD_SOCKET" ] && break; sleep 0.1; done
 
 # Privilege-drop socket regression (GF65 2026-12-19): webd drops
 # to sevyn-web before bind, so its socket must live in a directory

@@ -159,6 +159,11 @@ int tab_process_main(int argc, char **argv)
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc)
             g_height = atoi(argv[++i]);
     }
+    /* Round 4: prove tab stderr is captured + prefixed by the
+     * supervisor into the web log (silent-127 diagnosis). */
+    fprintf(stderr, "sevyn-webd tab %s: stub starting pid %d\n",
+            g_id, (int)getpid());
+    fflush(stderr);
     Json *ready = json_new_obj();
     json_obj_set(ready, "type", json_new_str("ready"));
     /* state filled by send_state shape: reuse via a state packet */

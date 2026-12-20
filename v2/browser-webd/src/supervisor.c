@@ -52,6 +52,9 @@ typedef struct {
     bool closing;             /* intentional close: reap silently */
     int width, height;
     double scale;
+    int err_fd;               /* tab/helper stderr pipe, -1 none */
+    char *err_buf;            /* partial stderr line */
+    size_t err_len, err_cap;
     long frames_dropped;      /* no host subscribed: released at once */
     int respawns_without_ready; /* capped auto-respawn (navigate) */
 } Tab;
@@ -259,24 +262,127 @@ static Json *default_tab_state(const char *id, const char *url, bool is_private)
 
 /* --- tab process lifecycle ---------------------------------------- */
 
+/* Tab/helper stderr capture (round 4, GF65 2026-12-20): the tab
+ * died silent exit 127 with no loader line and no "tab starting"
+ * line in sevyn web log, even though stderr was inherited. Never
+ * again rely on inheritance: each tab gets a stderr pipe, the
+ * supervisor drains it in the poll loop and re-emits every line
+ * verbatim, prefixed, into its own stderr (the web log). Helper
+ * processes inherit the tab's fd 2, so their loader/sandbox lines
+ * land here too. Drained again on crash/reap so the final lines
+ * precede the crash line in the log. */
+static void emit_tab_stderr_line(Tab *tab, const char *line, size_t len)
+{
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+        len--;
+    fprintf(stderr, "sevyn-webd: tab %s stderr: %.*s\n",
+            tab->id, (int)len, line);
+    fflush(stderr);
+}
+
+static void drain_tab_stderr(Tab *tab, bool close_after)
+{
+    if (tab->err_fd < 0)
+        return;
+    char chunk[4096];
+    for (;;) {
+        ssize_t n = read(tab->err_fd, chunk, sizeof(chunk));
+        if (n > 0) {
+            if (tab->err_len + (size_t)n + 1 > tab->err_cap) {
+                size_t cap = tab->err_cap ? tab->err_cap * 2 : 8192;
+                while (cap < tab->err_len + (size_t)n + 1)
+                    cap *= 2;
+                tab->err_buf = realloc(tab->err_buf, cap);
+                tab->err_cap = cap;
+            }
+            memcpy(tab->err_buf + tab->err_len, chunk, (size_t)n);
+            tab->err_len += (size_t)n;
+            size_t start = 0;
+            for (size_t i = 0; i < tab->err_len; i++) {
+                if (tab->err_buf[i] == '\n') {
+                    emit_tab_stderr_line(tab, tab->err_buf + start,
+                                         i - start + 1);
+                    start = i + 1;
+                }
+            }
+            if (start > 0) {
+                memmove(tab->err_buf, tab->err_buf + start,
+                        tab->err_len - start);
+                tab->err_len -= start;
+            }
+            /* A helper spewing without newlines must not grow
+             * this buffer without bound. */
+            if (tab->err_len > 16384) {
+                emit_tab_stderr_line(tab, tab->err_buf, tab->err_len);
+                tab->err_len = 0;
+            }
+            continue;
+        }
+        if (n == 0) {
+            close_after = true;       /* EOF: writer side gone */
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                   errno != EINTR) {
+            log_msg("tab %s stderr read failed errno=%d (%s)",
+                    tab->id, errno, strerror(errno));
+            close_after = true;
+        }
+        break;
+    }
+    if (close_after) {
+        if (tab->err_len > 0) {
+            emit_tab_stderr_line(tab, tab->err_buf, tab->err_len);
+            tab->err_len = 0;
+        }
+        close(tab->err_fd);
+        tab->err_fd = -1;
+    }
+}
+
 static bool spawn_tab_process(Tab *tab)
 {
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0)
+    int errpipe[2];
+    if (pipe2(errpipe, O_CLOEXEC) != 0) {
+        log_msg("tab %s spawn pipe failed errno=%d (%s)", tab->id,
+                errno, strerror(errno));
         return false;
+    }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0) {
+        log_msg("tab %s spawn socketpair failed errno=%d (%s)",
+                tab->id, errno, strerror(errno));
+        close(errpipe[0]);
+        close(errpipe[1]);
+        return false;
+    }
     pid_t pid = fork();
     if (pid < 0) {
+        log_msg("tab %s spawn fork failed errno=%d (%s)", tab->id,
+                errno, strerror(errno));
         close(pair[0]);
         close(pair[1]);
+        close(errpipe[0]);
+        close(errpipe[1]);
         return false;
     }
     if (pid == 0) {
+        /* fd 2 is the stderr capture pipe from here on: every
+         * pre-exec failure below is written there with errno and
+         * a distinct exit code, never a silent 127 (round 4:
+         * 124 = orphaned before exec, 125 = execv failed,
+         * 127 = loader failure after a successful exec). */
+        if (errpipe[1] != 2)
+            dup2(errpipe[1], 2);
         /* Die with the supervisor: an orphaned tab holds the
          * WebKit profile lock and the next supervisor's tabs fail
          * with permission/lock errors (crash-loop amplifier). */
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() == 1)
-            _exit(127);
+        if (getppid() == 1) {
+            dprintf(2, "sevyn-webd tab %s: orphaned before exec "
+                    "(getppid=1, pid %d uid %d gid %d), exiting 124\n",
+                    tab->id, (int)getpid(), (int)getuid(),
+                    (int)getgid());
+            _exit(124);
+        }
         /* Child: fd 3 is the supervisor channel. Close everything
          * else we inherited so a tab cannot hold the listen socket
          * or another tab's channel open. */
@@ -288,17 +394,44 @@ static bool spawn_tab_process(Tab *tab)
         char w[16], h[16];
         snprintf(w, sizeof(w), "%d", tab->width);
         snprintf(h, sizeof(h), "%d", tab->height);
+        const char *exe = "/proc/self/exe";
+#ifdef SEVYN_WEBD_ALLOW_TAB_EXE_OVERRIDE
+        /* Test build only: lets run-tests.sh prove the execv
+         * failure path (errno line + exit 125) end to end. The
+         * shipped binary always re-execs itself. */
+        const char *override = getenv("SEVYN_WEBD_TAB_EXE");
+        if (override && *override)
+            exe = override;
+#endif
         char *argv[] = {
-            "/proc/self/exe", "--tab-process", tab->id,
+            (char *)exe, "--tab-process", tab->id,
             tab->is_private ? "--private" : "--shared",
             "--width", w, "--height", h,
             "--state-dir", g_state_dir, NULL
         };
-        execv("/proc/self/exe", argv);
-        _exit(127);
+        dprintf(2, "sevyn-webd tab %s: exec %s --tab-process "
+                "pid %d ppid %d uid %d gid %d "
+                "LD_LIBRARY_PATH=%s\n",
+                tab->id, exe, (int)getpid(), (int)getppid(),
+                (int)getuid(), (int)getgid(),
+                getenv("LD_LIBRARY_PATH") ?: "(unset)");
+        execv(exe, argv);
+        int e = errno;
+        dprintf(2, "sevyn-webd tab %s: execv %s failed "
+                "errno=%d (%s), exiting 125\n",
+                tab->id, exe, e, strerror(e));
+        _exit(125);
     }
     close(pair[1]);
-    log_msg("tab %s spawned pid %d", tab->id, (int)pid);
+    close(errpipe[1]);
+    if (tab->err_fd >= 0)
+        drain_tab_stderr(tab, true);
+    tab->err_fd = errpipe[0];
+    set_nonblock(tab->err_fd);
+    log_msg("tab %s spawned pid %d uid %d gid %d "
+            "LD_LIBRARY_PATH=%s", tab->id, (int)pid,
+            (int)getuid(), (int)getgid(),
+            getenv("LD_LIBRARY_PATH") ?: "(unset)");
     tab->pid = pid;
     tab->fd = pair[0];
     tab->closing = false;
@@ -329,6 +462,7 @@ static void drop_frame_records_for_tab(Tab *tab)
 
 static void mark_tab_crashed(Tab *tab, const char *reason)
 {
+    drain_tab_stderr(tab, true);
     if (tab->fd >= 0)
         close(tab->fd);
     tab->fd = -1;
@@ -393,6 +527,7 @@ static void reap_children(void)
             if (tab->pid != pid)
                 continue;
             if (tab->closing) {
+                drain_tab_stderr(tab, true);
                 tab->pid = -1;
                 if (tab->fd >= 0) {
                     close(tab->fd);
@@ -725,6 +860,7 @@ static Reply dispatch(const char *verb, Json *args)
         tab->height = 800;
         tab->scale = 1;
         tab->fd = -1;
+        tab->err_fd = -1;
         tab->pid = -1;
         tab->state = default_tab_state(id, url, is_private);
         g_tabs[g_n_tabs++] = tab;
@@ -765,6 +901,7 @@ static Reply dispatch(const char *verb, Json *args)
             /* Private storage dies with the process; nothing was
              * recorded supervisor-side either. */
             tab->closing = true;
+            drain_tab_stderr(tab, true);
             if (tab->fd >= 0) {
                 Json *cmd = json_new_obj();
                 json_obj_set(cmd, "cmd", json_new_str("close"));
@@ -789,6 +926,7 @@ static Reply dispatch(const char *verb, Json *args)
             Json *r = json_new_obj();
             json_obj_set(r, "closed", json_new_str(id));
             json_free(tab->state);
+            free(tab->err_buf);
             free(tab->id);
             free(tab);
             return reply_ok(r);
@@ -1299,9 +1437,9 @@ static void on_sigchld(int sig)
 
 static void pump_once(int timeout_ms)
 {
-    struct pollfd pfds[2 + MAX_TABS + MAX_CLIENTS];
-    int kinds[2 + MAX_TABS + MAX_CLIENTS];   /* 0 listen 1 wake 2 tab 3 client */
-    void *owners[2 + MAX_TABS + MAX_CLIENTS];
+    struct pollfd pfds[2 + 2 * MAX_TABS + MAX_CLIENTS];
+    int kinds[2 + 2 * MAX_TABS + MAX_CLIENTS]; /* 0 listen 1 wake 2 tab 3 client 4 tab-stderr */
+    void *owners[2 + 2 * MAX_TABS + MAX_CLIENTS];
     int n = 0;
     pfds[n] = (struct pollfd){ .fd = g_listen_fd, .events = POLLIN };
     kinds[n] = 0; owners[n] = NULL; n++;
@@ -1312,6 +1450,12 @@ static void pump_once(int timeout_ms)
             continue;
         pfds[n] = (struct pollfd){ .fd = g_tabs[i]->fd, .events = POLLIN };
         kinds[n] = 2; owners[n] = g_tabs[i]; n++;
+    }
+    for (int i = 0; i < g_n_tabs; i++) {
+        if (g_tabs[i]->err_fd < 0)
+            continue;
+        pfds[n] = (struct pollfd){ .fd = g_tabs[i]->err_fd, .events = POLLIN };
+        kinds[n] = 4; owners[n] = g_tabs[i]; n++;
     }
     for (int i = 0; i < g_n_clients; i++) {
         pfds[n] = (struct pollfd){ .fd = g_clients[i].fd, .events = POLLIN };
@@ -1372,6 +1516,14 @@ static void pump_once(int timeout_ms)
                 if (tab->fd < 0)
                     break;
             }
+        } else if (kinds[i] == 4) {
+            Tab *tab = owners[i];
+            bool alive = false;
+            for (int k = 0; k < g_n_tabs; k++)
+                if (g_tabs[k] == tab)
+                    alive = true;
+            if (alive && tab->err_fd == pfds[i].fd)
+                drain_tab_stderr(tab, false);
         } else if (kinds[i] == 3) {
             int fd = pfds[i].fd;
             if (!find_client(fd))
@@ -1447,11 +1599,20 @@ int main(int argc, char **argv)
      * socket is owned by the same uid webd connects as. */
     if (argc > 4 && strcmp(argv[1], "--exec-as-user") == 0 &&
         strcmp(argv[3], "--") == 0) {
-        if (drop_to_user(argv[2]) != 0)
-            return 1;
+        if (drop_to_user(argv[2]) != 0) {
+            fprintf(stderr, "sevyn-webd: exec-as-user %s drop "
+                    "failed, exiting 124\n", argv[2]);
+            return 124;
+        }
+        fprintf(stderr, "sevyn-webd: exec-as-user %s uid %d gid %d "
+                "exec %s\n", argv[2], (int)getuid(), (int)getgid(),
+                argv[4]);
+        fflush(stderr);
         execvp(argv[4], &argv[4]);
-        perror("sevyn-webd: exec");
-        return 1;
+        fprintf(stderr, "sevyn-webd: exec-as-user %s exec %s "
+                "failed errno=%d (%s), exiting 126\n",
+                argv[2], argv[4], errno, strerror(errno));
+        return 126;
     }
 
     char *socket_path = webd_socket_path();
