@@ -1515,12 +1515,21 @@ fi
 if ! grep -q '^sevyn-web:' "$STAGE/etc/group"; then
   printf 'sevyn-web:x:1000:\n' >>"$STAGE/etc/group"
 fi
-if ! grep -q '^render:' "$STAGE/etc/group"; then
-  printf 'render:x:110:sevyn-web\n' >>"$STAGE/etc/group"
-fi
-if ! grep -q '^video:' "$STAGE/etc/group"; then
-  printf 'video:x:44:sevyn-web\n' >>"$STAGE/etc/group"
-fi
+# render/video usually ALREADY exist in the sysroot group file
+# (empty member list) — only appending when absent left sevyn-web
+# out of both, so init's chgrp render + chmod 0660 on the render
+# node made it inaccessible to the dropped webd (GF65 2026-12-20
+# permission crash loop). Ensure membership either way.
+for _grp in render video; do
+  if ! grep -q "^$_grp:" "$STAGE/etc/group"; then
+    _gid=110; [ "$_grp" = video ] && _gid=44
+    printf '%s:x:%s:sevyn-web\n' "$_grp" "$_gid" >>"$STAGE/etc/group"
+  elif ! grep -q "^$_grp:[^:]*:[^:]*:\([^,]*,\)\?sevyn-web\(,\|$\)" "$STAGE/etc/group"; then
+    sed -i "s/^\($_grp:[^:]*:[^:]*:\)\(.*\)$/\1\2sevyn-web/; s/^\($_grp:[^:]*:[^:]*:[^,].*[^,]\)sevyn-web$/\1,sevyn-web/" "$STAGE/etc/group"
+  fi
+done
+grep -q '^render:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in render group" >&2; exit 1; }
+grep -q '^video:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in video group" >&2; exit 1; }
 if ! grep -q '^sevyn-web:' "$STAGE/etc/passwd"; then
   printf 'sevyn-web:x:1000:1000:Sevyn Browser:/data/browser:/usr/sbin/nologin\n' >>"$STAGE/etc/passwd"
 fi
@@ -3777,18 +3786,23 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     # fixture page, 2026-12-19). Clients connect through this dir.
     chown 1000:1000 /run/sevyn-webd
     chmod 0755 /run/sevyn-webd
-    if [ "$(stat -c %u /data/browser 2>/dev/null)" != "1000" ]; then
-      chown -R 1000:1000 /data/browser 2>/dev/null || echo "WEBD WARNING chown /data/browser to sevyn-web failed"
-    fi
+    # Unconditional recursive chown: top dir owned by sevyn-web
+    # with root-owned profile/cache children (pre-drop era) still
+    # gives WebKit permission failures inside.
+    chown -R 1000:1000 /data/browser 2>/dev/null || echo "WEBD WARNING chown /data/browser to sevyn-web failed"
     for d in /dev/dri/renderD*; do
       [ -e "$d" ] || continue
       chgrp render "$d" 2>/dev/null || true
       chmod 0660 "$d" 2>/dev/null || true
     done
-    rm -f /run/user/1000/bus
-    HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >/data/logs/sevyn-web-session-bus.log 2>&1 \
-      && echo "WEBD session bus started for sevyn-web" \
-      || echo "WEBD WARNING session bus failed (see /data/logs/sevyn-web-session-bus.log)"
+    for d in /dev/dri/card*; do
+      [ -e "$d" ] || continue
+      chgrp video "$d" 2>/dev/null || true
+      chmod 0660 "$d" 2>/dev/null || true
+    done
+    # Session bus is (re)started inside the supervisor loop below:
+    # a bus that died with a previous webd generation must not
+    # leave restarted tabs pointing at a stale socket.
     # Supervised (2026-12-20): a one-shot webd that died at boot
     # stayed dead until reboot and Browser showed engine-down all
     # session. Restart with backoff (2s doubling to 30s, reset
@@ -3801,8 +3815,12 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         chown 1000:1000 /run/user/1000 /run/sevyn-webd
         chmod 0700 /run/user/1000
         chmod 0755 /run/sevyn-webd
+        rm -f /run/user/1000/bus
+        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >>/data/logs/sevyn-web-session-bus.log 2>&1 \
+          || echo "WEBD WARNING session bus failed" >>/data/logs/sevyn-webd.log
         _start=$(date +%s)
         echo "WEBD starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-webd.log
+        ls -l /dev/dri/renderD* /dev/dri/card* /run/sevyn-webd >>/data/logs/sevyn-webd.log 2>&1 || true
         HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >>/data/logs/sevyn-webd.log 2>&1 &
         _pid=$!
         wait "$_pid"
