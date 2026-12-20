@@ -846,6 +846,7 @@ jobs:
         run: |
           python3 v2/image/dedupe-stage.py --self-test
           python3 v2/image/stage-size.py --self-test
+          python3 v2/image/stage-wpe-closure.py --self-test
 
   # lock record (P2): the passcode record + `sevyn lock` verbs.
   # Compiles sevyn.c and drives the verbs against a temp record
