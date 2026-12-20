@@ -123,6 +123,9 @@ echo "bcm4360-kit: on-device relink verified (vermagic/depends/aliases match)"
 mkdir -p "$OUT"
 cp "$WORK/src/bcm4360-c.o" "$OUT/bcm4360-c.o"
 cp "$WORK/src/bcm4360.mod.o" "$OUT/bcm4360.mod.o"
+# Debug info is dead weight in the initramfs (bcm4360-c.o is ~9 MiB
+# raw); the symbol table the on-device relink needs stays.
+strip --strip-debug "$OUT/bcm4360-c.o" "$OUT/bcm4360.mod.o"
 cp "$WORK/src/scripts/mkhybrid.sh" "$OUT/mkhybrid.sh"
 cp "$WORK/src/hybrid/takeover.txt" "$OUT/takeover.txt"
 cp "$WORK/src/LICENSE" "$OUT/LICENSE"
