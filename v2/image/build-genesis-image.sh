@@ -2949,6 +2949,22 @@ fi
 
 cat >"$STAGE/init" <<'EOF'
 #!/bin/busybox sh
+# Browser round 5 (GF65 2026-12-20): WebKit's Bubblewrap sandbox
+# died at "bwrap: pivot_root: Invalid argument" + dbus-proxy launch
+# failure (tab signal 5). pivot_root cannot pivot away from the
+# initramfs rootfs: / is the root of the mount tree, not a real
+# mountpoint with a parent. Documented workaround (LKML/container
+# runtimes on initramfs): bind-mount / onto itself FIRST, before
+# any submounts exist, so / becomes a real mountpoint; bwrap's
+# pivot_root then has a parent mount to pivot from. Sandbox stays
+# ON. rprivate first so the bind cannot propagate anywhere.
+/bin/busybox mount -o rprivate / / 2>/dev/null || true
+if /bin/busybox mount -o bind / / 2>/dev/null; then
+  /bin/busybox mount -o rprivate / / 2>/dev/null || true
+  echo "WEBD root mountpoint ready (bind / / for bwrap pivot_root)"
+else
+  echo "WEBD WARNING root bind mount failed; bwrap pivot_root will fail (Browser sandbox)"
+fi
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
@@ -2966,6 +2982,18 @@ mkdir -p /run /tmp
 # --disable-dev-shm-usage the renderer maps small shm files).
 mkdir -p /dev/shm
 /bin/busybox mount -t tmpfs -o size=256M tmpfs /dev/shm 2>/dev/null || echo "M5 init: /dev/shm mount failed"
+# Browser round 5 proof, every boot: actually run bwrap through a
+# pivot_root (the exact operation WebKit's sandbox + xdg-dbus-proxy
+# launch needs) so a regression is named in the boot log, not
+# discovered as a crashed tab. Best-effort and time-boxed; a
+# failure here warns, it never blocks boot.
+if [ -x /usr/bin/bwrap ]; then
+  if /bin/busybox timeout 5 /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --dev /dev --proc /proc /bin/busybox true 2>/tmp/bwrap-selftest.log; then
+    echo "WEBD bwrap pivot self-test ok"
+  else
+    echo "WEBD WARNING bwrap pivot self-test failed rc=$? $(cat /tmp/bwrap-selftest.log 2>/dev/null)"
+  fi
+fi
 echo "SevynOS v2 - Genesis image (sevyn-compositor standalone + RN shell + app runtime + system updates + system apps + Sevyn Code + AI connector + connectivity + Chromium browser + bare-metal boot + desktop polish + dual-boot installer + browser embed; no Weston)"
 # M11: /usr/sbin (the wifi PATH fix — the daemon spawns
 # wpa_supplicant/wpa_cli by bare name, and they live in /usr/sbin).
@@ -4551,6 +4579,11 @@ grep -q "lease_renew_at" "$STAGE/init" || { echo "error: staged init has no DHCP
 grep -q "sevyn-net-monitor.pid" "$STAGE/init" || { echo "error: staged init has no supervised net monitor pidfile" >&2; exit 1; }
 grep -q "sevyn-net-\$_iface.lock" "$STAGE/init" || { echo "error: staged init has no per-interface DHCP lock" >&2; exit 1; }
 grep -q ".sevyn-b43-installed" "$STAGE/init" || { echo "error: staged init lacks the b43 firmware completion sentinel check" >&2; exit 1; }
+# Browser round 5 (2026-12-20): init must bind-mount / onto itself
+# before submounts so WebKit's bwrap sandbox can pivot_root away
+# from the initramfs rootfs, and must self-test that pivot.
+grep -q "WEBD root mountpoint ready" "$STAGE/init" || { echo "error: staged init lacks the root bind mount for bwrap pivot_root (Browser sandbox dies signal 5)" >&2; exit 1; }
+grep -q "WEBD bwrap pivot self-test ok" "$STAGE/init" || { echo "error: staged init lacks the bwrap pivot self-test" >&2; exit 1; }
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console + sevyn.live boot modes present"
 
 # Initramfs compression is zstd -19, NOT gzip (2026-12-12): the

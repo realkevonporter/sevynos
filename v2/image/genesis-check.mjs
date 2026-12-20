@@ -1415,6 +1415,20 @@ async function main() {
     socketUp <= SOCKET_UP_BUDGET_MS,
     `socket_up_ms=${socketUp} (budget ${SOCKET_UP_BUDGET_MS})`,
   );
+  // Browser round 5: init bind-mounts / onto itself so WebKit's
+  // bwrap sandbox can pivot_root away from the initramfs rootfs,
+  // and self-tests that pivot every boot. Both markers must be in
+  // the boot log — without them the Browser tab dies signal 5 at
+  // dbus-proxy launch (GF65 2026-12-20).
+  const bootLog = readLog(b.logPath);
+  check(
+    "boot: root mountpoint ready for bwrap pivot_root",
+    bootLog.includes("WEBD root mountpoint ready"),
+  );
+  check(
+    "boot: bwrap pivot self-test ok",
+    bootLog.includes("WEBD bwrap pivot self-test ok"),
+  );
 
   const firstLine = await waitForLog(b.logPath, /SEVYN FIRST FRAME PRESENTED/, 60000);
   let firstFrameMs = null;
