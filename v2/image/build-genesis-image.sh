@@ -1319,28 +1319,22 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   rm -f "$STAGE/usr/share/sevyn/wpe/bin/MiniBrowser" \
     "$STAGE/usr/share/sevyn/wpe/bin/jsc"
   ls "$STAGE/usr/share/sevyn/wpe/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE prefix not staged" >&2; exit 1; }
-  # Tab exit 127 (GF65 2026-12-20, f330680): WPEGPUProcess died in
-  # the Bubblewrap sandbox with "libgbm.so.1: cannot open shared
-  # object file" while the supervisor outside the sandbox ran fine.
-  # libgbm was staged only under usr/lib/x86_64-linux-gnu (via the
-  # compositor closure) and the old proof was find-by-name anywhere
-  # in the stage — neither guarantees the loader resolves it inside
-  # the sandbox view. Stage libgbm + its DT_NEEDED closure as real
-  # files inside the WPE prefix lib (sandbox-visible, on
-  # LD_LIBRARY_PATH for webd below), and prove resolution with the
-  # staged loader further down.
+  # Tab exit 127 (GF65 2026-12-20): WPE helpers die in the
+  # Bubblewrap sandbox with "cannot open shared object file"
+  # while the supervisor outside the sandbox runs fine. Round 1
+  # (#700) staged libgbm into the WPE prefix and libgbm started
+  # resolving; round 2 (#702) added the multiarch dirs to
+  # LD_LIBRARY_PATH and the next libraries still died 127 on
+  # device — LD_LIBRARY_PATH is not honored reliably inside the
+  # sandbox, only the prefix (helpers' RUNPATH) is. Round 3:
+  # stage the FULL transitive closure of libWPEWebKit + the
+  # three helpers + the dlopen'd giognutls/GStreamer pieces as
+  # real files into the prefix lib (stage-wpe-closure.py,
+  # invoked below once giognutls/GStreamer are staged), prove
+  # it prefix-only, protect the prefix from dedupe-stage symlink
+  # replacement (hardlinks instead), and re-prove after
+  # dedupe-stage immediately before cpio.
   [ -e "$SYSROOT/usr/lib/x86_64-linux-gnu/libgbm.so.1" ] || { echo "error: missing libgbm.so.1 in sysroot (install libgbm1)" >&2; exit 1; }
-  cp -L "$SYSROOT/usr/lib/x86_64-linux-gnu/libgbm.so.1" "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1"
-  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
-    for _dir in usr/lib/x86_64-linux-gnu lib/x86_64-linux-gnu usr/lib lib; do
-      if [ -e "$SYSROOT/$_dir/$_need" ]; then
-        cp -L "$SYSROOT/$_dir/$_need" "$STAGE/usr/share/sevyn/wpe/lib/$_need"
-        break
-      fi
-    done
-    [ -f "$STAGE/usr/share/sevyn/wpe/lib/$_need" ] || { echo "error: libgbm dep $_need not staged into WPE prefix" >&2; exit 1; }
-  done
-  [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 is not a real file" >&2; exit 1; }
   mkdir -p "$STAGE/etc/ld.so.conf.d" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
   printf '/usr/share/sevyn/wpe/lib\n' >"$STAGE/etc/ld.so.conf.d/sevyn-wpe.conf"
   [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" ] || { echo "error: missing libgiognutls.so (install glib-networking)" >&2; exit 1; }
@@ -1379,6 +1373,39 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src" >&2; exit 1; }
     cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
   done
+  # Round 3: the dlopen'd modules themselves also live in the
+  # prefix (real files), not only their deps — a module GIO /
+  # GStreamer cannot see inside the sandbox is the same 127 one
+  # level up. Init points GIO_EXTRA_MODULES / GST_PLUGIN_PATH at
+  # these prefix dirs first; the multiarch copies stay for
+  # non-sandbox consumers. dedupe-stage hardlinks the duplicates
+  # so the ESP pays once.
+  mkdir -p "$STAGE/usr/share/sevyn/wpe/lib/gio/modules" "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0"
+  cp -L "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/share/sevyn/wpe/lib/gio/modules/libgiognutls.so"
+  for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvertscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
+    cp -L "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/${_gst}.so" "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0/${_gst}.so"
+  done
+  if command -v gio-querymodules >/dev/null 2>&1; then
+    gio-querymodules "$STAGE/usr/share/sevyn/wpe/lib/gio/modules" || { echo "error: gio-querymodules failed on WPE prefix gio modules" >&2; exit 1; }
+    grep -a -q "libgiognutls" "$STAGE/usr/share/sevyn/wpe/lib/gio/modules/giomodule.cache" || { echo "error: WPE prefix giomodule.cache does not list libgiognutls" >&2; exit 1; }
+  fi
+  # Full transitive closure into the prefix lib as real files +
+  # prefix-only proof (--inhibit-cache, prefix lib is the only
+  # library path). Roots: libWPEWebKit, the three helpers,
+  # sevyn-webd, the prefix giognutls/GStreamer modules, and
+  # libgbm explicitly (dlopen-adjacent GPU path; round 1 proved
+  # the GPU helper needs it in the prefix).
+  python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" \
+    "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEGPUProcess" \
+    "$STAGE/usr/local/bin/sevyn-webd" \
+    "$STAGE/usr/share/sevyn/wpe/lib/gio/modules/libgiognutls.so" \
+    "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0"/*.so \
+    "$SYSROOT/usr/lib/x86_64-linux-gnu/libgbm.so.1" \
+    || { echo "error: WPE prefix closure staging/proof failed" >&2; exit 1; }
+  [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 is not a real file" >&2; exit 1; }
   strip --strip-all "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
   # Helper proof: the libexec processes WebKit spawns per tab must
   # be staged AND executable, or the web process dies before its
@@ -1389,29 +1416,21 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   for _bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd"; do
     [ -x "$_bin" ] || { echo "error: $_bin missing/not executable in stage" >&2; exit 1; }
   done
-  # Closure proof: staged-loader resolution, not find-by-name.
-  # Round 2 (89df086): libgbm resolved, next libs (libsoup/glib/
-  # fontconfig/...) died 127 — inside the bwrap sandbox there is
-  # no ld.so.cache, so ONLY the runtime LD_LIBRARY_PATH dirs
-  # resolve. Proof must mirror runtime exactly: --inhibit-cache
-  # and --library-path = stage-mapped runtime LD dirs only.
-  # The old find-anywhere proof passed while WPEGPUProcess died on
-  # device with libgbm unresolvable inside the sandbox (exit 127).
-  # Run the STAGED loader --list on libWPEWebKit, every libexec
-  # helper, bwrap, xdg-dbus-proxy and sevyn-webd with only stage
-  # lib dirs on the path; any "not found" or resolution outside
-  # the stage fails the build. (Re-proven after dedupe+ldconfig
-  # in the stage verification section below.)
+  # Closure proof, round 3: prefix ONLY. stage-wpe-closure.py
+  # already proved the sandbox roots (libWPEWebKit, helpers,
+  # webd, prefix giognutls/GStreamer, libgbm) with
+  # --inhibit-cache and --library-path = prefix lib only; the
+  # round-2 proof (--library-path = runtime LD dirs) passed
+  # while the device still died 127, because LD_LIBRARY_PATH
+  # is not honored reliably inside the sandbox. bwrap and
+  # xdg-dbus-proxy run OUTSIDE the sandbox, so they keep the
+  # runtime-LD-dirs proof. (Sandbox roots are re-proven after
+  # copy-closure dedupe+ldconfig below, and again after
+  # dedupe-stage immediately before cpio.)
   _WPE_LOADER="$STAGE/lib64/ld-linux-x86-64.so.2"
   [ -e "$_WPE_LOADER" ] || _WPE_LOADER="$SYSROOT/lib64/ld-linux-x86-64.so.2"
   [ -e "$_WPE_LOADER" ] || { echo "error: no dynamic loader for WPE closure proof" >&2; exit 1; }
-  for _wpe_bin in "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" \
-      "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" \
-      "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" \
-      "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" \
-      "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEGPUProcess" \
-      "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" \
-      "$STAGE/usr/local/bin/sevyn-webd"; do
+  for _wpe_bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy"; do
     _wpe_list="$("$_WPE_LOADER" --inhibit-cache --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$_wpe_bin" 2>&1)"
     _wpe_missing="$(printf '%s\n' "$_wpe_list" | grep -E '=> not found|cannot open shared object' || true)"
     if [ -n "$_wpe_missing" ]; then
@@ -1426,7 +1445,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
       exit 1
     fi
   done
-  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (staged-loader closure proven, incl. libgbm in prefix + libgiognutls TLS backend)"
+  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (full closure in prefix lib, prefix-only proof passed, incl. libgbm + libgiognutls/GStreamer modules)"
 fi
 
 # ffmpeg shared libraries (videod): the copy-closure above staged
@@ -2792,27 +2811,22 @@ python3 "$ROOT/image/copy-closure.py" --dedupe-only "$STAGE"
 # while everything outside the sandbox looks healthy.
 ldconfig -r "$STAGE" || { echo "error: ldconfig -r $STAGE failed" >&2; exit 1; }
 [ -f "$STAGE/etc/ld.so.cache" ] || { echo "error: ld.so.cache not generated in stage" >&2; exit 1; }
-# WPE closure re-proof AFTER dedupe+ldconfig (dedupe rewrites lib
-# paths into symlinks): helpers must still resolve in-stage, and
-# libgbm must be a real file in the sandbox-visible WPE prefix.
+# WPE closure re-proof AFTER copy-closure dedupe+ldconfig
+# (dedupe rewrites lib paths into symlinks; ldconfig writes
+# SONAME links): prefix-only, exactly the sandbox view. The
+# final re-proof after dedupe-stage runs before cpio below.
 if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 missing/not a real file after dedupe" >&2; exit 1; }
-  for _helper in WPEWebProcess WPENetworkProcess WPEGPUProcess; do
-    _wpe_list="$("$STAGE/lib64/ld-linux-x86-64.so.2" --inhibit-cache --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/$_helper" 2>&1)"
-    _wpe_missing="$(printf '%s\n' "$_wpe_list" | grep -E '=> not found|cannot open shared object' || true)"
-    if [ -n "$_wpe_missing" ]; then
-      echo "error: staged $_helper has unresolved libraries after dedupe:" >&2
-      echo "$_wpe_missing" >&2
-      exit 1
-    fi
-    _wpe_outside="$(printf '%s\n' "$_wpe_list" | grep '=>' | grep -v "=> $STAGE/" || true)"
-    if [ -n "$_wpe_outside" ]; then
-      echo "error: staged $_helper resolves libraries outside the stage after dedupe:" >&2
-      echo "$_wpe_outside" >&2
-      exit 1
-    fi
-  done
-  echo "WPE helpers verified post-dedupe: closure resolves in-stage, libgbm in prefix"
+  python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" --prove-only \
+    "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEGPUProcess" \
+    "$STAGE/usr/local/bin/sevyn-webd" \
+    "$STAGE/usr/share/sevyn/wpe/lib/gio/modules/libgiognutls.so" \
+    "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0"/*.so \
+    || { echo "error: WPE prefix-only closure proof failed after dedupe+ldconfig" >&2; exit 1; }
+  echo "WPE helpers verified post-dedupe: prefix-only closure resolves, libgbm real file in prefix"
 fi
 
 # --- Genesis stage verification (fail loudly, before assembly) -------
@@ -3904,7 +3918,7 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         _start=$(date +%s)
         echo "WEBD starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-webd.log
         ls -l /dev/dri/renderD* /dev/dri/card* /run/sevyn-webd >>/data/logs/sevyn-webd.log 2>&1 || true
-        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 LD_LIBRARY_PATH=/usr/share/sevyn/wpe/lib:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/local/lib GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >>/data/logs/sevyn-webd.log 2>&1 &
+        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 LD_LIBRARY_PATH=/usr/share/sevyn/wpe/lib:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/local/lib GST_PLUGIN_PATH=/usr/share/sevyn/wpe/lib/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GIO_EXTRA_MODULES=/usr/share/sevyn/wpe/lib/gio/modules GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >>/data/logs/sevyn-webd.log 2>&1 &
         _pid=$!
         wait "$_pid"
         _rc=$?
@@ -4487,6 +4501,23 @@ fi
 # report, so growth is visible in every Public build log long
 # before the ESP guard has to refuse a nightly.
 python3 "$ROOT/image/dedupe-stage.py" "$STAGE"
+# FINAL WPE re-proof on the exact stage that goes into cpio
+# (round 3 smoking gun: dedupe-stage used to run after the only
+# WPE proof and could symlink-replace prefix libraries with
+# multiarch targets the sandbox cannot resolve; it now
+# hardlinks prefix duplicates, and this proof verifies the
+# final stage prefix-only before packing).
+if [ "$SEVYN_STAGE_WPE" = "1" ]; then
+  python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" --prove-only \
+    "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" \
+    "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEGPUProcess" \
+    "$STAGE/usr/local/bin/sevyn-webd" \
+    "$STAGE/usr/share/sevyn/wpe/lib/gio/modules/libgiognutls.so" \
+    "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0"/*.so \
+    || { echo "error: WPE prefix-only closure proof failed after dedupe-stage (final stage)" >&2; exit 1; }
+fi
 python3 "$ROOT/image/stage-size.py" --stage "$STAGE" --top 30
 (cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
 

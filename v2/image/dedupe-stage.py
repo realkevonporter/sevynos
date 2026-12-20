@@ -13,7 +13,17 @@ relative symlinks to one kept copy.
 
 Safety: boot-critical and identity-sensitive trees are never
 touched (init, the canonical loader, exec dirs, kernel modules,
-CA certs, pristine bundles, installer bootloader files).
+CA certs, pristine bundles, installer bootloader files). The WPE
+prefix lib/libexec is protected from symlink replacement for a
+different reason (tab exit 127 round 3, 2026-12-20): sandboxed
+WPE helpers only reliably resolve libraries inside their own
+prefix, so a prefix library replaced by a symlink to the
+multiarch copy can die with "cannot open shared object file"
+inside the sandbox while looking fine outside it. Byte-identical
+duplicates of prefix files are therefore replaced with HARDLINKS
+to the kept copy instead: still a real file in the prefix (same
+inode, no symlink to follow), and cpio stores hardlinked data
+once, so the ESP cost is the same as the symlink was.
 Firmware IS deduped: stage-firmware.py stages symlinked firmware
 dirs by content (nvidia/tu117/gsp -> ../tu116/gsp), so identical
 copies ride the ESP twice; request_firmware follows symlinks in
@@ -48,11 +58,22 @@ PROTECTED_PREFIXES = (
 )
 PROTECTED_FILES = {"init", "lib64/ld-linux-x86-64.so.2"}
 
+# WPE prefix: never symlink-replaced (see module docstring), but
+# byte-identical duplicates become hardlinks to the kept copy.
+WPE_PREFIXES = (
+    "usr/share/sevyn/wpe/lib/",
+    "usr/share/sevyn/wpe/libexec/",
+)
+
 
 def is_protected(rel):
     if rel in PROTECTED_FILES:
         return True
     return any(rel.startswith(p) for p in PROTECTED_PREFIXES)
+
+
+def is_wpe_prefix(rel):
+    return any(rel.startswith(p) for p in WPE_PREFIXES)
 
 
 def keep_rank(rel):
@@ -107,7 +128,11 @@ def dedupe_stage(stage):
         for group in by_hash.values():
             if len(group) < 2:
                 continue
-            group.sort(key=keep_rank)
+            # Prefer a non-WPE kept copy so prefix duplicates
+            # hardlink to the canonical multiarch file, never
+            # the other way around.
+            group.sort(key=lambda r: (is_wpe_prefix(r),
+                                      keep_rank(r)))
             keep = group[0]
             keep_path = os.path.join(stage, keep)
             # Preserve executability across the set.
@@ -117,10 +142,17 @@ def dedupe_stage(stage):
                          os.stat(keep_path).st_mode | 0o111)
             for rel in group[1:]:
                 path = os.path.join(stage, rel)
-                target = os.path.relpath(keep_path,
-                                         os.path.dirname(path))
                 os.remove(path)
-                os.symlink(target, path)
+                if is_wpe_prefix(rel):
+                    # Real file, same inode: sandboxed helpers
+                    # resolve it inside the prefix, cpio stores
+                    # the data once. Never a symlink out of the
+                    # prefix (tab exit 127 round 3).
+                    os.link(keep_path, path)
+                else:
+                    target = os.path.relpath(
+                        keep_path, os.path.dirname(path))
+                    os.symlink(target, path)
                 freed += size
                 replaced += 1
     return freed, replaced
@@ -151,9 +183,45 @@ def self_test():
                     "usr/share/b/small.bin"):
             with open(os.path.join(stage, rel), "wb") as f:
                 f.write(small)
+        # WPE prefix duplicate of a multiarch library: must stay
+        # a real file (hardlink), never a symlink out of prefix.
+        wpe_payload = b"w" * (MIN_SIZE + 20)
+        os.makedirs(os.path.join(
+            stage, "usr/lib/x86_64-linux-gnu"))
+        os.makedirs(os.path.join(
+            stage, "usr/share/sevyn/wpe/lib"))
+        os.makedirs(os.path.join(
+            stage, "usr/share/sevyn/wpe/libexec/wpe-webkit-2.0"))
+        for rel in ("usr/lib/x86_64-linux-gnu/libfoo.so.1",
+                    "usr/share/sevyn/wpe/lib/libfoo.so.1",
+                    "usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/"
+                    "libfoo.so.1"):
+            with open(os.path.join(stage, rel), "wb") as f:
+                f.write(wpe_payload)
         freed, replaced = dedupe_stage(stage)
-        check(replaced == 1, "one duplicate replaced")
-        check(freed == len(payload), "freed bytes counted once")
+        check(replaced == 3, "duplicates replaced (1 symlink + "
+                             "2 WPE hardlinks)")
+        check(freed == len(payload) + 2 * len(wpe_payload),
+              "freed bytes counted once per duplicate")
+        wpe_lib = os.path.join(
+            stage, "usr/share/sevyn/wpe/lib/libfoo.so.1")
+        multiarch = os.path.join(
+            stage, "usr/lib/x86_64-linux-gnu/libfoo.so.1")
+        check(not os.path.islink(wpe_lib),
+              "WPE prefix library is not a symlink")
+        check(os.stat(wpe_lib).st_ino
+              == os.stat(multiarch).st_ino,
+              "WPE prefix library is hardlinked to multiarch")
+        with open(wpe_lib, "rb") as f:
+            check(f.read() == wpe_payload,
+                  "WPE hardlink still reads the payload")
+        wpe_exec = os.path.join(
+            stage, "usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/"
+            "libfoo.so.1")
+        check(not os.path.islink(wpe_exec)
+              and os.stat(wpe_exec).st_ino
+              == os.stat(multiarch).st_ino,
+              "WPE libexec duplicate hardlinked, not symlinked")
         dup = os.path.join(stage, "usr/share/b/blob.bin")
         check(os.path.islink(dup), "duplicate is now a symlink")
         with open(dup, "rb") as f:
