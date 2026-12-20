@@ -1,4 +1,4 @@
-// Unit tests for the SevynMusic Radio pure library
+// Unit tests for the Sevyn Radio pure library
 // (v2/apps/src/radio/radio-lib.ts): API command building, reply
 // parsing, station/now-playing/stats normalization, formatting.
 // Run with node 24 from v2/apps:
@@ -401,6 +401,10 @@ ok("parseDjReply success, refusal, and missing engine", () => {
   const silent = parseDjReply(1, "");
   assert.equal(silent.ok, false);
   assert.ok(silent.error.includes("exit 1"));
+  // Host exec deadline (124): named as a timeout, not a bare code.
+  const timedOut = parseDjReply(124, "");
+  assert.equal(timedOut.ok, false);
+  assert.ok(timedOut.error.includes("too long"));
   // Log noise before the JSON line is tolerated.
   const noisy = parseDjReply(0, "audiod: deck a loaded\n" + JSON.stringify({ ok: true, dj }));
   assert.equal(noisy.ok, true);

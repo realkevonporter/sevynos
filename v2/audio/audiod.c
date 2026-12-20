@@ -110,7 +110,7 @@
  *                     STATUS reports outputRoute/outputDevice.
  *   SHUTDOWN          clean exit (tests)
  *
- * DJ engine (SevynMusic Radio): two decks decoded to RAM at 48 kHz
+ * DJ engine (Sevyn Radio): two decks decoded to RAM at 48 kHz
  * stereo (15-minute cap per deck), rendered by a 10 ms mix thread to
  * the ALSA master and/or a broadcast chunk poster. Every DJ verb
  * replies {ok:true, dj:{...full state...}}; STATUS also carries the
@@ -2964,7 +2964,7 @@ static void cmd_route(const char *arg, char *out, size_t cap) {
 
 
 /* ------------------------------------------------------------------ */
-/* DJ engine (SevynMusic Radio live DJ)                                */
+/* DJ engine (Sevyn Radio live DJ)                                */
 /*                                                                     */
 /* Two decks (A/B) decoded fully into RAM at 48 kHz stereo s16 (cap   */
 /* 15 minutes per deck — cue/pitch/scratch/rewind need random         */

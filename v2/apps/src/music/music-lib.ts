@@ -455,7 +455,7 @@ export function tracksForPaths(paths: string[], library: Track[]): Track[] {
   return out;
 }
 
-// --- SevynMusic Radio (stations in Music, Kevon 2026-12-12) ----------
+// --- Sevyn Radio (stations in Music, Kevon 2026-12-12) ----------
 
 export const RADIO_API_BASE = "https://music.sevynos.org";
 

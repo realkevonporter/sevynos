@@ -1,6 +1,6 @@
-// SevynMusic Radio — Fabric entry (React Native, 2026-12-11).
+// Sevyn Radio — Fabric entry (React Native, 2026-12-11).
 //
-// Identity is fixed: this bundle IS SevynMusic Radio (appId
+// Identity is fixed: this bundle IS Sevyn Radio (appId
 // "radio", renderer:"fabric" in the manifest selects Fabric at
 // launch). Store-distributed, not baked into the image — per the
 // all-apps-to-the-Store lock, users can replace it with their own

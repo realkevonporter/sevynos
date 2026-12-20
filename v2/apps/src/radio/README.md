@@ -1,6 +1,6 @@
-# SevynMusic Radio (Fabric RN app)
+# Sevyn Radio (Fabric RN app)
 
-Console + player for the hosted SevynMusic Radio backend
+Console + player for the hosted Sevyn Radio backend
 (https://music.sevynos.org) — free premium internet radio,
 AzuraCast parity-plus direction. Store-distributed (not in the
 image), per the all-apps-to-the-Store lock.
