@@ -9783,6 +9783,13 @@ static int agent_roundtrip(const char *cmd)
         fprintf(stderr, "error: cannot reach the AI daemon\n");
         return 1;
     }
+    /* Bounded wait: a wedged daemon must fail honestly, never hang
+     * the CLI (GF65 `sevyn agent actions` hung ~33 s, 2026-12-20).
+     * 20 s covers catalog builds; consent parks return
+     * consent_required immediately, so no verb waits on a human. */
+    struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     if (send_line(fd, cmd) != 0) {
         fprintf(stderr, "error: cannot talk to the AI daemon\n");
         close(fd);
@@ -9793,7 +9800,8 @@ static int agent_roundtrip(const char *cmd)
         int n = read_line(fd, line, sizeof(line));
         if (n <= 0) {
             close(fd);
-            fprintf(stderr, "error: no reply from the AI daemon\n");
+            fprintf(stderr, "error: no reply from the AI daemon "
+                            "(timed out or closed)\n");
             return 1;
         }
         if (strncmp(line, "OK ", 3) == 0 || strcmp(line, "OK") == 0 ||

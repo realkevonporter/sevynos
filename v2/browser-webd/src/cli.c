@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -60,6 +61,11 @@ int main(int argc, char **argv)
     }
     strcpy(addr.sun_path, socket_path);
     free(socket_path);
+    /* Bounded wait: a wedged daemon reads as daemon-not-running,
+     * never a hung CLI (2026-12-20). */
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         /* Pre-spike images have no daemon: exit 3 and the shell
          * falls back to the mock, labelled "Engine preview". */

@@ -3732,9 +3732,40 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >/data/logs/sevyn-web-session-bus.log 2>&1 \
       && echo "WEBD session bus started for sevyn-web" \
       || echo "WEBD WARNING session bus failed (see /data/logs/sevyn-web-session-bus.log)"
-    HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >/data/logs/sevyn-webd.log 2>&1 &
+    # Supervised (2026-12-20): a one-shot webd that died at boot
+    # stayed dead until reboot and Browser showed engine-down all
+    # session. Restart with backoff (2s doubling to 30s, reset
+    # after a >60s run), re-asserting socket/runtime dir ownership
+    # each start; log appends so the death reason survives.
+    webd_supervisor() {
+      _backoff=2
+      while true; do
+        mkdir -p /run/user/1000 /run/sevyn-webd
+        chown 1000:1000 /run/user/1000 /run/sevyn-webd
+        chmod 0700 /run/user/1000
+        chmod 0755 /run/sevyn-webd
+        _start=$(date +%s)
+        echo "WEBD starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-webd.log
+        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >>/data/logs/sevyn-webd.log 2>&1 &
+        _pid=$!
+        wait "$_pid"
+        _rc=$?
+        _ran=$(( $(date +%s) - _start ))
+        if [ "$_ran" -gt 60 ]; then
+          _backoff=2
+        fi
+        echo "WEBD sevyn-webd exited rc=$_rc after ${_ran}s; restarting in ${_backoff}s" >>/data/logs/sevyn-webd.log
+        sleep "$_backoff"
+        _backoff=$((_backoff * 2))
+        if [ "$_backoff" -gt 30 ]; then
+          _backoff=30
+        fi
+      done
+    }
+    : >/data/logs/sevyn-webd.log
+    webd_supervisor &
     unset SEVYN_WEBD_DRM_DEVICE WPE_DRM_DEVICE
-    echo "WEBD started as sevyn-web (sevyn.web=1)"
+    echo "WEBD supervisor started as sevyn-web (sevyn.web=1)"
   else
     echo "WEBD sevyn.web=1 but sevyn-webd not staged; Chromium browser unchanged"
   fi

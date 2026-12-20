@@ -90,12 +90,17 @@ REPO = HERE.parent.parent
 APPS_TS = REPO / "v2" / "shell" / "src" / "apps.ts"
 SIGN_HELPER = REPO / "v2" / "loader" / "ed25519-sign.c"
 
-# Store version/build stamps: manifest version+build MUST match the
-# Store catalog entry for that app, or the Store's (version, build)
-# update check offers "Update" forever (installed registry records
-# the manifest build; a missing/lower build never satisfies the
-# catalog). Bump version+build here and in the catalog together
-# whenever republishing an app to the Store.
+# Store version/build stamps: pristine manifest version+build must
+# be >= the Store catalog entry for that app. BELOW catalog is the
+# shadowing trap (GF65 2026-12-20): refresh-pristine never replaces
+# an installed Store bundle whose (version, build) is higher, so a
+# stale Store bundle (icon republish preserved an old app.hbc and
+# bumped build) shadows every nightly fix forever. ABOVE catalog is
+# safe: the Store update check only offers when catalog > installed.
+# When republishing to the Store, build from current source and
+# stamp catalog == these values; never republish a preserved old
+# app.hbc with build+1. Catalog audited 2026-12-20: browser
+# 2.0.3/7, settings 2.1.2/7, music 2.1.2/8, store 1.1.0/7.
 #
 # Per-app overrides beyond apps.ts (id -> manifest fields). Terminal
 # is the protected system app (the recovery path); terminal, settings,
@@ -139,9 +144,9 @@ OVERRIDES = {
     "music": {
         "permissions": ["cli.exec", "status.read"],
         "renderer": "fabric",
-        # Match Store catalog (2.1.1 build 4); bump together.
-        "version": "2.1.1",
-        "build": 4,
+        # Above Store catalog (2.1.2 build 8, 2026-12-20 audit).
+        "version": "2.2.0",
+        "build": 9,
     },
     # Photos is a real app with its own hbc (redesign, REPORT.md §7):
     # Library / Albums / Memories + viewer over `sevyn files`, so it
@@ -174,12 +179,12 @@ OVERRIDES = {
     # so it holds cli.exec. It is a stock app, NOT a protected system
     # app — but it is signed with the image key so the loader trusts
     # it as stock (system stays False, protected stays False).
-    # Version/build match the Store catalog entry (1.1.0 build 4):
-    # pristine must never look older than the catalog, or
-    # refresh-pristine / reinstall would silently downgrade the
-    # Store. Bump both together when republishing the Store.
+    # Version/build above the Store catalog entry (1.1.0 build 7,
+    # 2026-12-20 audit): pristine must never look older than the
+    # catalog, or refresh-pristine cannot replace a stale Store
+    # bundle. Republishing stamps catalog == these values.
     "store": {"permissions": ["cli.exec"], "sign": True,
-              "version": "1.1.0", "build": 4},
+              "version": "1.2.0", "build": 8},
 }
 
 
@@ -497,9 +502,9 @@ def main():
         OVERRIDES["settings"] = {
             **OVERRIDES["settings"],
             "renderer": "fabric",
-            # Match Store catalog (2.1.0 build 2); bump together.
-            "version": "2.1.0",
-            "build": 2,
+            # Above Store catalog (2.1.2 build 7, 2026-12-20).
+            "version": "2.2.0",
+            "build": 8,
             "singleInstance": True,
         }
 
@@ -522,9 +527,11 @@ def main():
             "permissions": ["cli.exec"],
             "agent": AGENT_BLOCKS["browser"],
             "renderer": "fabric",
-            # Match Store catalog (2.0.1 build 2); bump together.
-            "version": "2.0.1",
-            "build": 2,
+            # Above Store catalog (2.0.3 build 7, 2026-12-20):
+            # the stale Store Browser (fixture) shadowed nightly
+            # Browser fixes on the GF65 until this stamp passed it.
+            "version": "2.1.0",
+            "build": 8,
             "singleInstance": True,
         }
 
@@ -621,11 +628,16 @@ def main():
                 # bundle still carries app.hbc (the RN fallback).
                 manifest["native"] = True
                 manifest["binary"] = ov["binary"]
-            if ov.get("sign"):
-                manifest["signature"] = sign_bundle(
-                    sign_bin, priv, pub, manifest, app_hbc)
+            # Every pristine stock bundle is signed with the image
+            # key (trusted): refresh-pristine must be able to replace
+            # an installed official-signed Store bundle, and key
+            # continuity only lets a trusted signature do that. An
+            # unsigned pristine Browser could never refresh over the
+            # Store bundle even with a newer stamp (2026-12-20).
+            manifest["signature"] = sign_bundle(
+                sign_bin, priv, pub, manifest, app_hbc)
             write_bundle(out_dir / f"{app['id']}.sevyn", manifest, app_hbc)
-            signed = "signed" if ov.get("sign") else "unsigned"
+            signed = "signed"
             native = (f", native={manifest['binary']}"
                       if ov.get("native") else "")
             renderer = (f", renderer={manifest['renderer']}"

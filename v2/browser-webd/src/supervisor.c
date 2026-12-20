@@ -1318,6 +1318,42 @@ static void pump_once(int timeout_ms)
     reap_children();
 }
 
+/* Ensure the socket's parent dir exists and is owned by the user
+ * webd will drop to. Init also creates it, but unchecked: a silent
+ * init failure left dropped webd unable to bind, dead all session
+ * (GF65 2026-12-20). Runs as root before the drop; a no-op when
+ * the dir already exists with the right owner. */
+static void ensure_socket_dir(const char *socket_path,
+                              const char *user)
+{
+    char *copy = strdup(socket_path);
+    if (!copy)
+        return;
+    char *slash = strrchr(copy, '/');
+    if (!slash || slash == copy) {
+        free(copy);
+        return;
+    }
+    *slash = '\0';
+    /* mkdir -p for the parent chain (best effort). */
+    for (char *q = copy + 1; *q; q++) {
+        if (*q == '/') {
+            *q = '\0';
+            mkdir(copy, 0755);
+            *q = '/';
+        }
+    }
+    mkdir(copy, 0755);
+    if (user && getuid() == 0) {
+        struct passwd *pw = getpwnam(user);
+        if (pw && chown(copy, pw->pw_uid, pw->pw_gid) != 0)
+            fprintf(stderr,
+                    "sevyn-webd: chown %s to %s: %s\n",
+                    copy, user, strerror(errno));
+    }
+    free(copy);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tab-process") == 0)
@@ -1340,6 +1376,7 @@ int main(int argc, char **argv)
 
     char *socket_path = webd_socket_path();
     g_state_dir = webd_state_dir();
+    const char *drop_user = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             free(socket_path);
@@ -1348,8 +1385,7 @@ int main(int argc, char **argv)
             free(g_state_dir);
             g_state_dir = strdup(argv[++i]);
         } else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) {
-            if (drop_to_user(argv[++i]) != 0)
-                return 1;
+            drop_user = argv[++i];
         } else if (strcmp(argv[i], "--foreground") == 0) {
             /* Always foreground; the service manager supervises. */
         } else {
@@ -1359,6 +1395,12 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+
+    /* Socket dir first (as root), then drop: bind happens as the
+     * browser user in a dir it owns. */
+    ensure_socket_dir(socket_path, drop_user);
+    if (drop_user && drop_to_user(drop_user) != 0)
+        return 1;
 
     signal(SIGPIPE, SIG_IGN);
     int wake[2];
@@ -1398,17 +1440,22 @@ int main(int argc, char **argv)
     if (g_listen_fd < 0 || bind(g_listen_fd, (struct sockaddr *)&addr,
                                 sizeof(addr)) != 0 ||
         listen(g_listen_fd, 16) != 0) {
-        perror("sevyn-webd: listen");
+        /* Name path + uid: a bare perror left the GF65 bind failure
+         * undiagnosable from the log (2026-12-20). */
+        fprintf(stderr, "sevyn-webd: listen bind %s uid %d: %s\n",
+                socket_path, (int)getuid(), strerror(errno));
         return 1;
     }
     chmod(socket_path, 0660);
     set_nonblock(g_listen_fd);
-
-    g_store = store_open(g_state_dir);
-    g_downloads = json_new_arr();
+    /* Log before store_open: absence of this line must prove bind
+     * failed, not that state loading wedged after a good bind. */
     log_msg("listening on %s (engine %s %s, state %s, uid %d)",
             socket_path, SEVYN_WEBD_ENGINE, SEVYN_WEBD_VERSION,
             g_state_dir, (int)getuid());
+
+    g_store = store_open(g_state_dir);
+    g_downloads = json_new_arr();
 
     while (!g_shutdown) {
         pump_once(1000);
