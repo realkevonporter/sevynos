@@ -712,6 +712,11 @@ void GenesisPresenter::shutdown() {
   if (blurTex_) {
     glDeleteTextures(1, &blurTex_);
     blurTex_ = 0;
+    // The next texture has no storage yet: forget the allocated
+    // size or present() skips glTexImage2D and the sub-rect copy
+    // lands in an incomplete texture (black pill).
+    blurTexW_ = 0;
+    blurTexH_ = 0;
   }
   if (atlasTex_) {
     glDeleteTextures(1, &atlasTex_);

@@ -375,6 +375,48 @@ int main() {
     check(!plan.partial, "ring: zero surface is not partial");
   }
 
+  // 10. BackdropBlur readback: damage touching a blur op grows to
+  // the blur rect expanded by kernel reach, so partial replay
+  // never samples retained foreground pixels (dock-hover ghost
+  // band). A blur the damage does not touch does not grow it.
+  {
+    DrawOp blur;
+    blur.kind = DrawOp::Kind::BackdropBlur;
+    blur.x = 465;
+    blur.y = 980;
+    blur.w = 990;
+    blur.h = 88;
+    blur.blurRadius = 21.2f;
+    std::vector<DrawOp> prev = {rect(0, 0, kW, kH, 0x111111ff), blur,
+                                rect(900, 990, 56, 56, 0xff0000ff)};
+    std::vector<DrawOp> next = prev;
+    next[2].w = 68; // one dock face magnifies
+    damage::Result d = diff(prev, next);
+    int reach = (int)std::ceil(3.0f * 21.2f) + 2;
+    // Clipped to the surface at the bottom edge.
+    Rect want{465 - reach, 980 - reach, 990 + 2 * reach,
+              kH - (980 - reach)};
+    check(!d.full && d.rect == want,
+          "blur: damage grows to blur rect + kernel reach",
+          "got " + std::to_string(d.rect.x) + "," +
+              std::to_string(d.rect.y) + " " +
+              std::to_string(d.rect.w) + "x" +
+              std::to_string(d.rect.h));
+    // Damage far from the blur: no growth.
+    next = prev;
+    next[0].color = 0x111111ff;
+    std::vector<DrawOp> prev2 = prev;
+    prev2.push_back(rect(100, 40, 50, 50, 0x00ff00ff));
+    std::vector<DrawOp> next2 = prev2;
+    next2[3].x = 120;
+    d = diff(prev2, next2);
+    int pad = damage::kEffectPadPx;
+    check(!d.full &&
+              d.rect == Rect{100 - pad, 40 - pad, 70 + 2 * pad,
+                             50 + 2 * pad},
+          "blur: untouched blur does not grow damage");
+  }
+
   if (failures) {
     printf("\n%d damage-present checks FAILED\n", failures);
     return 1;
