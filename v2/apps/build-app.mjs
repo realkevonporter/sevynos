@@ -77,6 +77,11 @@ await build({
   alias: {
     react: join(root, "node_modules/react"),
     "react-reconciler": join(root, "node_modules/react-reconciler"),
+    // Typed actions (A3): stock apps import the SDK as
+    // "@sevynos/agent". Fabric/Metro bundles resolve it in
+    // v2/app-build's metro config; esbuild bundles alias to the
+    // same SDK file so both runtimes poll/validate identically.
+    "@sevynos/agent": join(root, "../app-build/agent-sdk.js"),
   },
   nodePaths: [join(root, "node_modules")],
   format: "iife",

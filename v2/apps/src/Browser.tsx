@@ -157,6 +157,7 @@ import {
 import { paletteFor } from "./browser-palette";
 import { typeStyle, useTheme } from "./theme";
 import { StartPage } from "./start-page";
+import { action, declareActions, param, ActionError } from "@sevynos/agent";
 
 type Tab = { id: string; title: string; url: string };
 
@@ -235,6 +236,64 @@ function parseEmbedded(out: string): { state: "yes" | "no"; rect: string } | nul
   if (!m) return null;
   return { state: m[1] as "yes" | "no", rect: m[2] ?? "" };
 }
+
+// Typed actions (A3): the component registers its own navigate /
+// closeTab here each render — an agent invoke runs the exact code
+// the address pill and tab strip run. close_tab is sensitive, not
+// routine: closing a tab can lose a half-filled form or a playing
+// video, so it asks first; it is not destructive (history keeps
+// the page reachable).
+interface BrowserAgentBridge {
+  openUrl(url: string): Promise<Record<string, unknown>>;
+  searchWeb(query: string): Promise<Record<string, unknown>>;
+  closeTab(tabId?: string): Promise<Record<string, unknown>>;
+  state(): Record<string, unknown>;
+}
+let browserAgentBridge: BrowserAgentBridge | null = null;
+
+function browserBridge(): BrowserAgentBridge {
+  if (browserAgentBridge === null) {
+    throw new ActionError("not_ready", "Browser is still starting up.");
+  }
+  return browserAgentBridge;
+}
+
+declareActions({
+  description: "Browser — open pages, search the web, manage tabs.",
+  state: () =>
+    browserAgentBridge !== null ? browserAgentBridge.state() : { tabs: [], activeTabId: null },
+  actions: [
+    action("open_url", {
+      description: "Open a web page in the active tab",
+      risk: "routine",
+      foreground: true,
+      params: {
+        url: param.string({ required: true, maxLength: 2048, describe: "The address to open" }),
+      },
+      run: ({ url }) => browserBridge().openUrl(String(url)),
+    }),
+    action("search_web", {
+      description: "Search the web",
+      risk: "routine",
+      foreground: true,
+      params: {
+        query: param.string({ required: true, maxLength: 500, describe: "What to search for" }),
+      },
+      run: ({ query }) => browserBridge().searchWeb(String(query)),
+    }),
+    action("close_tab", {
+      description: "Close a browser tab",
+      risk: "sensitive",
+      params: {
+        tabId: param.string({ maxLength: 128, describe: "Tab to close; defaults to the active tab" }),
+      },
+      run: ({ tabId }) =>
+        browserBridge().closeTab(
+          typeof tabId === "string" && tabId !== "" ? tabId : undefined,
+        ),
+    }),
+  ],
+});
 
 export function Browser(): React.ReactElement {
   const [tabs, setTabs] = React.useState<Tab[]>(() => {
@@ -548,6 +607,30 @@ export function Browser(): React.ReactElement {
   }
 
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0] ?? null;
+
+  // Typed-actions bridge (A3), refreshed each render — the same
+  // declaration as the Fabric Browser (manifest parity), handlers
+  // through this copy's navigateTo/closeTab.
+  browserAgentBridge = {
+    state: () => ({
+      tabs: tabs.map((t) => ({ id: t.id, title: t.title, url: t.url })),
+      activeTabId: active?.id ?? null,
+    }),
+    openUrl: async (url: string) => {
+      navigateTo(url);
+      return { opened: normalizeUrl(url) };
+    },
+    searchWeb: async (query: string) => {
+      navigateTo("https://duckduckgo.com/?q=" + encodeURIComponent(query));
+      return { searched: query };
+    },
+    closeTab: async (tabId?: string) => {
+      const tab = tabId !== undefined ? tabs.find((t) => t.id === tabId) : active;
+      if (!tab) throw new ActionError("not_found", "That tab is not open.");
+      closeTab(tab);
+      return { closed: tab.title || tab.url };
+    },
+  };
 
   // The Safari Start Page: the active tab is blank (about:blank,
   // which the tab list reports as chrome://newtab/) or there are no

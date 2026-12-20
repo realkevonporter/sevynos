@@ -1,1 +1,1 @@
-{ "permissions": ["app.launch", "app.close", "app.list", "status.set"] }
+{ "permissions": ["app.launch", "app.close", "app.list", "status.set", "action.invoke.routine", "action.invoke.sensitive", "action.invoke.destructive"] }

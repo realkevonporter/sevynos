@@ -1,9 +1,110 @@
 {
+  "agent": {
+    "actions": [
+      {
+        "description": "Set the desktop wallpaper style",
+        "foreground": false,
+        "name": "set_wallpaper",
+        "params": {
+          "color": {
+            "describe": "Solid colour as #rrggbb, for the solid style",
+            "maxLength": 7,
+            "pattern": "^#[0-9a-fA-F]{6}$",
+            "type": "string"
+          },
+          "style": {
+            "describe": "Wallpaper style",
+            "required": true,
+            "type": "enum",
+            "values": [
+              "default",
+              "solid",
+              "cosmic",
+              "minimal",
+              "macos",
+              "macos-light",
+              "frost",
+              "glow"
+            ]
+          }
+        },
+        "risk": "routine"
+      },
+      {
+        "description": "Move the dock to the bottom, left or right edge",
+        "foreground": false,
+        "name": "set_dock_position",
+        "params": {
+          "position": {
+            "describe": "Dock edge",
+            "required": true,
+            "type": "enum",
+            "values": [
+              "bottom",
+              "left",
+              "right"
+            ]
+          }
+        },
+        "risk": "routine"
+      },
+      {
+        "description": "Forget a saved Wi-Fi network",
+        "foreground": false,
+        "name": "forget_wifi_network",
+        "params": {
+          "ssid": {
+            "describe": "Network name to forget",
+            "maxLength": 64,
+            "required": true,
+            "type": "string"
+          }
+        },
+        "risk": "sensitive"
+      },
+      {
+        "description": "Open a Settings section",
+        "foreground": true,
+        "name": "open_section",
+        "params": {
+          "section": {
+            "describe": "Settings section to open",
+            "required": true,
+            "type": "enum",
+            "values": [
+              "about",
+              "datetime",
+              "channel",
+              "code",
+              "wifi",
+              "relay",
+              "ai",
+              "agent",
+              "activity",
+              "appearance",
+              "displays",
+              "power",
+              "sound",
+              "notifications",
+              "privacy",
+              "accessibility"
+            ]
+          }
+        },
+        "risk": "routine"
+      }
+    ],
+    "description": "Settings \u2014 wallpaper, dock position, Wi-Fi networks, and opening panes.",
+    "sdk": 1
+  },
   "color": "#6b7280",
   "glyph": "S",
   "id": "settings",
   "name": "Settings",
-  "permissions": ["cli.exec", "status.read"],
+  "permissions": [
+    "cli.exec",
+    "status.read"
+  ],
   "renderer": "fabric",
   "singleInstance": true,
   "version": "2.1.0"

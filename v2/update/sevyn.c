@@ -414,6 +414,17 @@ static void print_usage(FILE *f)
             "                              relay agent: remote AI over\n"
             "                              the tailnet (`on` needs\n"
             "                              --confirm)\n"
+            "  sevyn agent actions [app]   list typed app actions\n"
+            "  sevyn agent invoke <app> <action> [--params <json>]\n"
+            "                              [--dry-run]  run (or validate) "
+            "an action\n"
+            "  sevyn agent state <app>     read an app's agent state\n"
+            "  sevyn agent pending         consent requests waiting\n"
+            "  sevyn agent consent <id> allow|deny|always|confirm\n"
+            "  sevyn agent grants          per-app action grants\n"
+            "  sevyn agent grant <app> <action> <mode>\n"
+            "  sevyn agent receipts [n]    recent action receipts\n"
+            "  sevyn agent memory <args...>  agent memory\n"
             "  sevyn code status           Sevyn Code: running, serving,\n"
             "                              version, terminal shell\n"
             "  sevyn browser open [url]    open a URL (launches Chromium\n"
@@ -9710,6 +9721,736 @@ static int cmd_ai(int argc, char **argv)
         return 1;
     }
     return print_reply(line);
+}
+
+/* ------------------------------------------------------------------ */
+/* agent (A2) — typed app actions: `sevyn agent ...`                   */
+/*                                                                     */
+/* Most verbs proxy to sevyn-aid over the AI socket, one line out,     */
+/* data lines + a final OK/ERR line back (the chat multi-line shape):  */
+/*   actions [app]        -> ACTIONS [app]                             */
+/*   invoke <app> <act> [--params <json>] -> INVOKE <app> <act> <json> */
+/*   state <app>          -> STATE <app>                               */
+/*   pending              -> PENDING                                   */
+/*   consent <id> <mode>  -> CONSENT <id> allow|deny|always|confirm   */
+/*   grants               -> GRANTS                                    */
+/*   grant <app> <act> <mode> -> GRANT <app> <act> <mode>              */
+/*   receipts [n]         -> RECEIPTS [n]                              */
+/*   memory <args...>     -> MEMORY <args...>                          */
+/* The daemon owns grant checks, risk floors, consent, and audit;      */
+/* this CLI never decides whether an invoke may run.                   */
+/*                                                                     */
+/* poll/result are local queue verbs (the @sevynos/agent SDK's wire):   */
+/*   $SEVYN_AI_ACTION_DIR (default /data/ai/actions)                   */
+/*     requests/<id>.json   {"id","appId","action","params",...}       */
+/*     results/<id>.json    {"ok":true,"result":...} |                */
+/*                          {"ok":false,"error":{"code","message"}}   */
+/* `poll <app>` claims the oldest request for that app (rename to      */
+/* <id>.json.claimed, so two pollers cannot take the same request)     */
+/* and prints it; no request prints nothing and exits 0. `result       */
+/* <id> <base64-json>` decodes and writes results/<id>.json            */
+/* atomically (base64 because the exec bridge splits on whitespace     */
+/* with no quoting — raw JSON would not survive as one argument).      */
+/*                                                                     */
+/* `invoke --dry-run` never reaches the daemon: it validates params    */
+/* against the installed manifest catalog                            */
+/* ($SEVYN_APPS_DIR/<app>/manifest.json, default /var/lib/sevyn/apps)   */
+/* and prints the effective (floored) risk + consent that would be     */
+/* needed. Floors here mirror the daemon's for display only — the      */
+/* daemon's verdict on a real invoke is the authority.                 */
+/* ------------------------------------------------------------------ */
+
+static int agent_token_ok(const char *s, size_t max_len)
+{
+    size_t n = strlen(s);
+    if (n == 0 || n > max_len)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return 0;
+    }
+    return strstr(s, "..") == NULL;
+}
+
+/* One daemon round-trip: send `cmd`, print data lines verbatim until
+ * the final OK/ERR line, exit code follows it. */
+static int agent_roundtrip(const char *cmd)
+{
+    int fd = connect_ai();
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot reach the AI daemon\n");
+        return 1;
+    }
+    if (send_line(fd, cmd) != 0) {
+        fprintf(stderr, "error: cannot talk to the AI daemon\n");
+        close(fd);
+        return 1;
+    }
+    static char line[262144];
+    for (;;) {
+        int n = read_line(fd, line, sizeof(line));
+        if (n <= 0) {
+            close(fd);
+            fprintf(stderr, "error: no reply from the AI daemon\n");
+            return 1;
+        }
+        if (strncmp(line, "OK ", 3) == 0 || strcmp(line, "OK") == 0 ||
+            strncmp(line, "ERR ", 4) == 0) {
+            close(fd);
+            if (strcmp(line, "OK") == 0)
+                return 0;
+            return print_reply(line);
+        }
+        printf("%s\n", line);
+        fflush(stdout);
+    }
+}
+
+static const char *agent_action_dir(void)
+{
+    return env_or("SEVYN_AI_ACTION_DIR", "/data/ai/actions");
+}
+
+/* `sevyn agent poll <app>`: claim + print the oldest queued request
+ * for the app, or print nothing (exit 0) when the queue is empty. */
+static int cmd_agent_poll(const char *app)
+{
+    if (!agent_token_ok(app, 64))
+        return usage();
+    char dir[4096];
+    snprintf(dir, sizeof(dir), "%s/requests", agent_action_dir());
+    if (ai_mkdir_p(dir) != 0)
+        return 0; /* no queue yet reads as empty, never an error spam */
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    char best_name[256] = "";
+    char *best_body = NULL;
+    time_t best_mtime = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        size_t nl = strlen(name);
+        if (nl < 6 || strcmp(name + nl - 5, ".json") != 0)
+            continue; /* skips .json.claimed and tmp files */
+        char path[4096];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, name) >=
+            (int)sizeof(path))
+            continue;
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        char *body = read_file_cap(path, 65536);
+        if (!body)
+            continue;
+        char req_app[128] = "";
+        if ((!ai_relay_json_string(body, "appId", req_app,
+                                   sizeof(req_app)) &&
+             !ai_relay_json_string(body, "app", req_app,
+                                   sizeof(req_app))) ||
+            strcmp(req_app, app) != 0) {
+            free(body);
+            continue;
+        }
+        if (!best_body || st.st_mtime < best_mtime ||
+            (st.st_mtime == best_mtime &&
+             strcmp(name, best_name) < 0)) {
+            free(best_body);
+            best_body = body;
+            best_mtime = st.st_mtime;
+            snprintf(best_name, sizeof(best_name), "%s", name);
+        } else {
+            free(body);
+        }
+    }
+    closedir(d);
+    if (!best_body)
+        return 0;
+    /* Claim by rename: if another poller took it first, the rename
+     * fails and this poll honestly reports empty. */
+    char from[4096], to[4096];
+    if (snprintf(from, sizeof(from), "%s/%s", dir, best_name) >=
+            (int)sizeof(from) ||
+        snprintf(to, sizeof(to), "%s/%s.claimed", dir, best_name) >=
+            (int)sizeof(to) ||
+        rename(from, to) != 0) {
+        free(best_body);
+        return 0;
+    }
+    printf("%s\n", best_body);
+    free(best_body);
+    return 0;
+}
+
+/* `sevyn agent result <id> <base64-json>`: decode + atomically write
+ * results/<id>.json for the daemon to collect. */
+static int cmd_agent_result(const char *id, const char *b64)
+{
+    if (!agent_token_ok(id, 128) || strchr(id, '.') != NULL)
+        return usage();
+    size_t cap = strlen(b64) / 4 * 3 + 4;
+    unsigned char *decoded = malloc(cap);
+    if (!decoded)
+        return 1;
+    size_t len = 0;
+    if (ai_relay_b64_decode(b64, decoded, cap, &len) != 0) {
+        fprintf(stderr, "error: result payload is not valid base64\n");
+        free(decoded);
+        return 1;
+    }
+    char path[4096];
+    if (snprintf(path, sizeof(path), "%s/results/%s.json",
+                 agent_action_dir(), id) >= (int)sizeof(path)) {
+        free(decoded);
+        return 1;
+    }
+    int rc = ai_relay_write_atomic(path, decoded, len, 0600);
+    free(decoded);
+    if (rc != 0) {
+        fprintf(stderr, "error: cannot write result: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    printf("recorded\n");
+    return 0;
+}
+
+/* --- dry-run: local manifest validation + floored risk ------------- */
+
+/* End (exclusive) of the JSON value starting at s (object/array/
+ * string/number/bool/null), string- and nesting-aware. NULL on
+ * malformed input. */
+static const char *agent_json_value_end(const char *s)
+{
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
+        s++;
+    if (*s == '"') {
+        s++;
+        while (*s && *s != '"') {
+            if (*s == '\\' && s[1])
+                s++;
+            s++;
+        }
+        return *s == '"' ? s + 1 : NULL;
+    }
+    if (*s == '{' || *s == '[') {
+        char open = *s, close = open == '{' ? '}' : ']';
+        int depth = 0;
+        for (; *s; s++) {
+            if (*s == '"') {
+                const char *e = agent_json_value_end(s);
+                if (!e)
+                    return NULL;
+                s = e - 1;
+            } else if (*s == open) {
+                depth++;
+            } else if (*s == close) {
+                if (--depth == 0)
+                    return s + 1;
+            }
+        }
+        return NULL;
+    }
+    const char *p = s;
+    while (*p && !strchr(",}] \t\n\r", *p))
+        p++;
+    return p > s ? p : NULL;
+}
+
+/* Find `"key": <value>` at the top level of the JSON object spanning
+ * [obj, obj_end). Returns a pointer to the value, or NULL. */
+static const char *agent_json_field(const char *obj, const char *obj_end,
+                                    const char *key)
+{
+    size_t klen = strlen(key);
+    const char *p = obj;
+    int depth = 0;
+    while (p < obj_end && *p) {
+        if (*p == '"') {
+            const char *e = agent_json_value_end(p);
+            if (!e)
+                return NULL;
+            if (depth == 1 && (size_t)(e - p) == klen + 2 &&
+                strncmp(p + 1, key, klen) == 0) {
+                const char *v = e;
+                while (v < obj_end && (*v == ' ' || *v == '\t' ||
+                                       *v == '\n' || *v == '\r'))
+                    v++;
+                if (v < obj_end && *v == ':')
+                    return v + 1;
+            }
+            p = e;
+            continue;
+        }
+        if (*p == '{' || *p == '[')
+            depth++;
+        else if (*p == '}' || *p == ']')
+            depth--;
+        p++;
+    }
+    return NULL;
+}
+
+static int agent_json_string_value(const char *v, char *out, size_t cap)
+{
+    while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')
+        v++;
+    if (*v != '"')
+        return 0;
+    v++;
+    size_t n = 0;
+    while (*v && *v != '"') {
+        char c = *v;
+        if (c == '\\' && v[1]) {
+            v++;
+            c = *v == 'n' ? '\n' : *v == 't' ? '\t' : *v;
+        }
+        if (n + 1 < cap)
+            out[n++] = c;
+        v++;
+    }
+    if (*v != '"')
+        return 0;
+    out[n] = '\0';
+    return 1;
+}
+
+static int agent_risk_rank(const char *risk)
+{
+    if (strcmp(risk, "destructive") == 0)
+        return 2;
+    if (strcmp(risk, "sensitive") == 0)
+        return 1;
+    return 0;
+}
+static const char *agent_rank_risk(int rank)
+{
+    return rank >= 2 ? "destructive" : rank == 1 ? "sensitive" : "routine";
+}
+
+/* Does the snake_case action name carry one of these verb tokens? */
+static int agent_name_has_token(const char *name, const char *const *tokens,
+                                size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        size_t tl = strlen(tokens[i]);
+        const char *p = name;
+        while ((p = strstr(p, tokens[i])) != NULL) {
+            int left_ok = p == name || p[-1] == '_';
+            int right_ok = p[tl] == '\0' || p[tl] == '_';
+            if (left_ok && right_ok)
+                return 1;
+            p += tl;
+        }
+    }
+    return 0;
+}
+
+static int cmd_agent_dry_run(const char *app, const char *action_name,
+                             const char *params_json)
+{
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s/manifest.json",
+             env_or("SEVYN_APPS_DIR", "/var/lib/sevyn/apps"), app);
+    char *manifest = read_file_cap(path, 262144);
+    if (!manifest) {
+        fprintf(stderr,
+                "error: dry-run: no installed manifest for '%s' at %s\n",
+                app, path);
+        return 1;
+    }
+    const char *agent = strstr(manifest, "\"agent\"");
+    /* agent_json_field wants an object; `"agent": {...}` — step to
+     * the object itself first. */
+    const char *agent_obj = agent ? strchr(agent, '{') : NULL;
+    const char *actions =
+        agent_obj ? agent_json_field(agent_obj,
+                                     manifest + strlen(manifest),
+                                     "actions")
+                  : NULL;
+    if (!actions) {
+        fprintf(stderr,
+                "error: dry-run: '%s' declares no agent actions\n", app);
+        free(manifest);
+        return 1;
+    }
+    /* Walk the actions array's objects for the named action. */
+    const char *arr_end = agent_json_value_end(actions);
+    const char *p = actions;
+    const char *found = NULL, *found_end = NULL;
+    while (arr_end && p < arr_end) {
+        if (*p == '{') {
+            const char *e = agent_json_value_end(p);
+            if (!e)
+                break;
+            const char *nv = agent_json_field(p, e, "name");
+            char nm[128] = "";
+            if (nv && agent_json_string_value(nv, nm, sizeof(nm)) &&
+                strcmp(nm, action_name) == 0) {
+                found = p;
+                found_end = e;
+                break;
+            }
+            p = e;
+        } else {
+            p++;
+        }
+    }
+    if (!found) {
+        fprintf(stderr, "error: dry-run: '%s' has no action '%s'\n", app,
+                action_name);
+        free(manifest);
+        return 1;
+    }
+    char declared[32] = "routine";
+    const char *rv = agent_json_field(found, found_end, "risk");
+    if (rv)
+        agent_json_string_value(rv, declared, sizeof(declared));
+    const char *fv = agent_json_field(found, found_end, "foreground");
+    int foreground = 0;
+    if (fv) {
+        while (*fv == ' ' || *fv == '\t')
+            fv++;
+        foreground = strncmp(fv, "true", 4) == 0;
+    }
+    const char *schema = agent_json_field(found, found_end, "params");
+    const char *schema_end = schema ? agent_json_value_end(schema) : NULL;
+
+    /* Validate params against the schema: unknown keys refused,
+     * required present, basic type/range/enum checks (the daemon
+     * re-validates authoritatively on a real invoke). */
+    const char *given_start = params_json;
+    while (*given_start == ' ' || *given_start == '\t')
+        given_start++;
+    const char *given_end = agent_json_value_end(params_json);
+    if (!given_end || *given_start != '{') {
+        fprintf(stderr, "error: dry-run: --params is not valid JSON\n");
+        free(manifest);
+        return 1;
+    }
+    int floor_rank = agent_risk_rank(declared);
+    static const char *const destructive_verbs[] = {
+        "delete", "remove", "erase", "destroy", "wipe",
+    };
+    static const char *const sensitive_verbs[] = {
+        "send", "post", "publish", "share", "message",
+    };
+    static const char *const money_verbs[] = {
+        "gift", "pay", "buy", "transfer", "send",
+    };
+    if (agent_name_has_token(action_name, destructive_verbs, 5))
+        floor_rank = 2;
+    else if (agent_name_has_token(action_name, sensitive_verbs, 5) &&
+             floor_rank < 1)
+        floor_rank = 1;
+
+    /* Schema pass: collect param names/types; floors from param
+     * types (money -> destructive, secret -> sensitive). */
+    char schema_names[32][64];
+    char schema_types[32][16];
+    int schema_required[32];
+    int schema_count = 0;
+    if (schema && schema_end) {
+        const char *q = schema;
+        while (q < schema_end && schema_count < 32) {
+            if (*q != '"') {
+                q++;
+                continue;
+            }
+            const char *ke = agent_json_value_end(q);
+            if (!ke || ke >= schema_end)
+                break;
+            /* A param entry is `"name": { ... }` at schema depth 1;
+             * nested keys sit inside a value object we skip whole. */
+            const char *v = ke;
+            while (v < schema_end && (*v == ' ' || *v == '\t' ||
+                                      *v == '\n' || *v == '\r'))
+                v++;
+            if (v >= schema_end || *v != ':') {
+                q = ke;
+                continue;
+            }
+            v++;
+            while (v < schema_end && (*v == ' ' || *v == '\t' ||
+                                      *v == '\n' || *v == '\r'))
+                v++;
+            if (v >= schema_end || *v != '{') {
+                q = ke;
+                continue;
+            }
+            const char *ve = agent_json_value_end(v);
+            if (!ve)
+                break;
+            char pname[64] = "";
+            agent_json_string_value(q, pname, sizeof(pname));
+            const char *tv = agent_json_field(v, ve, "type");
+            char ptype[16] = "";
+            if (tv)
+                agent_json_string_value(tv, ptype, sizeof(ptype));
+            const char *rq = agent_json_field(v, ve, "required");
+            int required = 0;
+            if (rq) {
+                while (*rq == ' ' || *rq == '\t')
+                    rq++;
+                required = strncmp(rq, "true", 4) == 0;
+            }
+            snprintf(schema_names[schema_count],
+                     sizeof(schema_names[0]), "%s", pname);
+            snprintf(schema_types[schema_count],
+                     sizeof(schema_types[0]), "%s", ptype);
+            schema_required[schema_count] = required;
+            schema_count++;
+            if (strcmp(ptype, "money") == 0)
+                floor_rank = 2;
+            else if (strcmp(ptype, "secret") == 0 && floor_rank < 1)
+                floor_rank = 1;
+            q = ve;
+        }
+    }
+    if (floor_rank < 2 &&
+        agent_name_has_token(action_name, money_verbs, 5)) {
+        for (int i = 0; i < schema_count; i++)
+            if (strcmp(schema_types[i], "money") == 0 ||
+                strcmp(schema_names[i], "amount") == 0)
+                floor_rank = 2;
+    }
+
+    /* Given-params pass: every key must be in the schema, with a
+     * value of the declared basic shape. */
+    int given_seen[32] = {0};
+    const char *g = params_json;
+    while (g < given_end) {
+        if (*g != '"') {
+            g++;
+            continue;
+        }
+        const char *ke = agent_json_value_end(g);
+        if (!ke)
+            break;
+        const char *v = ke;
+        while (v < given_end && (*v == ' ' || *v == '\t' || *v == '\n' ||
+                                 *v == '\r'))
+            v++;
+        if (v >= given_end || *v != ':') {
+            g = ke;
+            continue;
+        }
+        v++;
+        const char *ve = agent_json_value_end(v);
+        if (!ve)
+            break;
+        char key[64] = "";
+        agent_json_string_value(g, key, sizeof(key));
+        int idx = -1;
+        for (int i = 0; i < schema_count; i++)
+            if (strcmp(schema_names[i], key) == 0)
+                idx = i;
+        if (idx < 0) {
+            fprintf(stderr,
+                    "error: dry-run: unknown param '%s' for %s %s\n",
+                    key, app, action_name);
+            free(manifest);
+            return 1;
+        }
+        given_seen[idx] = 1;
+        const char *val = v;
+        while (*val == ' ' || *val == '\t' || *val == '\n' || *val == '\r')
+            val++;
+        const char *type = schema_types[idx];
+        int shape_ok = 1;
+        if (strcmp(type, "string") == 0 || strcmp(type, "file") == 0 ||
+            strcmp(type, "path") == 0 || strcmp(type, "user") == 0 ||
+            strcmp(type, "secret") == 0 || strcmp(type, "enum") == 0)
+            shape_ok = *val == '"';
+        else if (strcmp(type, "number") == 0)
+            shape_ok = (*val >= '0' && *val <= '9') || *val == '-';
+        else if (strcmp(type, "boolean") == 0)
+            shape_ok = strncmp(val, "true", 4) == 0 ||
+                       strncmp(val, "false", 5) == 0;
+        else if (strcmp(type, "money") == 0)
+            shape_ok = *val == '{';
+        if (!shape_ok) {
+            fprintf(stderr,
+                    "error: dry-run: param '%s' must be of type %s\n",
+                    key, type);
+            free(manifest);
+            return 1;
+        }
+        g = ve;
+    }
+    for (int i = 0; i < schema_count; i++) {
+        if (schema_required[i] && !given_seen[i]) {
+            fprintf(stderr,
+                    "error: dry-run: param '%s' is required for %s %s\n",
+                    schema_names[i], app, action_name);
+            free(manifest);
+            return 1;
+        }
+    }
+
+    const char *effective = agent_rank_risk(floor_rank);
+    printf("dry-run=1\n");
+    printf("app=%s\n", app);
+    printf("action=%s\n", action_name);
+    printf("declaredRisk=%s\n", declared);
+    printf("effectiveRisk=%s\n", effective);
+    printf("foreground=%d\n", foreground);
+    printf("consent=%s\n",
+           floor_rank >= 2 ? "ask (allow once only, no always)"
+           : floor_rank == 1 ? "ask (allow once or always for this app)"
+                             : "none (routine, runs immediately)");
+    printf("params=valid\n");
+    free(manifest);
+    return 0;
+}
+
+static int cmd_agent(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    const char *verb = argv[2];
+    char cmd[16384];
+
+    if (strcmp(verb, "help") == 0) {
+        printf(
+            "usage: sevyn agent <verb> ...\n"
+            "  sevyn agent actions [app]     list typed actions\n"
+            "  sevyn agent invoke <app> <action> [--params <json>] "
+            "[--dry-run]\n"
+            "  sevyn agent state <app>       read an app's agent state\n"
+            "  sevyn agent pending           consent requests waiting\n"
+            "  sevyn agent consent <id> allow|deny|always|confirm\n"
+            "  sevyn agent grants            per-app action grants\n"
+            "  sevyn agent grant <app> <action> <mode>\n"
+            "  sevyn agent receipts [n]      recent action receipts\n"
+            "  sevyn agent memory <args...>  agent memory\n"
+            "  sevyn agent poll <app>        claim next invoke request "
+            "(SDK)\n"
+            "  sevyn agent result <id> <base64-json>  post a result "
+            "(SDK)\n");
+        return 0;
+    }
+    if (strcmp(verb, "poll") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_agent_poll(argv[3]);
+    }
+    if (strcmp(verb, "result") == 0) {
+        if (argc != 5)
+            return usage();
+        return cmd_agent_result(argv[3], argv[4]);
+    }
+    if (strcmp(verb, "actions") == 0) {
+        if (argc == 3)
+            return agent_roundtrip("ACTIONS");
+        if (argc == 4 && agent_token_ok(argv[3], 64)) {
+            snprintf(cmd, sizeof(cmd), "ACTIONS %s", argv[3]);
+            return agent_roundtrip(cmd);
+        }
+        return usage();
+    }
+    if (strcmp(verb, "state") == 0) {
+        if (argc != 4 || !agent_token_ok(argv[3], 64))
+            return usage();
+        snprintf(cmd, sizeof(cmd), "STATE %s", argv[3]);
+        return agent_roundtrip(cmd);
+    }
+    if (strcmp(verb, "pending") == 0) {
+        if (argc != 3)
+            return usage();
+        return agent_roundtrip("PENDING");
+    }
+    if (strcmp(verb, "consent") == 0) {
+        if (argc != 5 || !agent_token_ok(argv[3], 128) ||
+            (strcmp(argv[4], "allow") != 0 &&
+             strcmp(argv[4], "deny") != 0 &&
+             strcmp(argv[4], "always") != 0 &&
+             strcmp(argv[4], "confirm") != 0))
+            return usage();
+        snprintf(cmd, sizeof(cmd), "CONSENT %s %s", argv[3], argv[4]);
+        return agent_roundtrip(cmd);
+    }
+    if (strcmp(verb, "grants") == 0) {
+        if (argc != 3)
+            return usage();
+        return agent_roundtrip("GRANTS");
+    }
+    if (strcmp(verb, "grant") == 0) {
+        if (argc != 6 || !agent_token_ok(argv[3], 64) ||
+            !agent_token_ok(argv[4], 64) ||
+            (strcmp(argv[5], "ask") != 0 &&
+             strcmp(argv[5], "always") != 0 &&
+             strcmp(argv[5], "never") != 0 &&
+             strcmp(argv[5], "on") != 0 && strcmp(argv[5], "off") != 0))
+            return usage();
+        snprintf(cmd, sizeof(cmd), "GRANT %s %s %s", argv[3], argv[4],
+                 argv[5]);
+        return agent_roundtrip(cmd);
+    }
+    if (strcmp(verb, "receipts") == 0) {
+        if (argc == 3)
+            return agent_roundtrip("RECEIPTS");
+        if (argc == 4) {
+            for (const char *p = argv[3]; *p; p++)
+                if (*p < '0' || *p > '9')
+                    return usage();
+            snprintf(cmd, sizeof(cmd), "RECEIPTS %s", argv[3]);
+            return agent_roundtrip(cmd);
+        }
+        return usage();
+    }
+    if (strcmp(verb, "memory") == 0) {
+        size_t n = (size_t)snprintf(cmd, sizeof(cmd), "MEMORY");
+        for (int i = 3; i < argc; i++) {
+            if (strchr(argv[i], '\n') != NULL)
+                return usage();
+            n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " %s",
+                                  argv[i]);
+            if (n >= sizeof(cmd) - 1)
+                return usage();
+        }
+        return agent_roundtrip(cmd);
+    }
+    if (strcmp(verb, "invoke") == 0) {
+        if (argc < 5 || !agent_token_ok(argv[3], 64) ||
+            !agent_token_ok(argv[4], 64))
+            return usage();
+        /* --params <json>: the exec bridge splits on whitespace with
+         * no quoting, so a JSON object typed with spaces arrives as
+         * several argv tokens — rejoin everything up to --dry-run. */
+        char params[8192] = "{}";
+        int dry_run = 0;
+        for (int i = 5; i < argc; i++) {
+            if (strcmp(argv[i], "--dry-run") == 0) {
+                dry_run = 1;
+            } else if (strcmp(argv[i], "--params") == 0) {
+                if (i + 1 >= argc)
+                    return usage();
+                size_t n = 0;
+                params[0] = '\0';
+                for (i++; i < argc &&
+                            strcmp(argv[i], "--dry-run") != 0;
+                     i++) {
+                    n += (size_t)snprintf(
+                        params + n, sizeof(params) - n, "%s%s",
+                        n ? " " : "", argv[i]);
+                    if (n >= sizeof(params) - 1)
+                        return usage();
+                }
+                i--; /* outer loop steps past --dry-run / end */
+            } else {
+                return usage();
+            }
+        }
+        if (dry_run)
+            return cmd_agent_dry_run(argv[3], argv[4], params);
+        snprintf(cmd, sizeof(cmd), "INVOKE %s %s %s", argv[3], argv[4],
+                 params);
+        return agent_roundtrip(cmd);
+    }
+    return usage();
 }
 
 /* ------------------------------------------------------------------ */
@@ -27475,6 +28216,8 @@ static int dispatch(int argc, char **argv)
         return cmd_update(argc, argv);
     if (strcmp(argv[1], "ai") == 0)
         return cmd_ai(argc, argv);
+    if (strcmp(argv[1], "agent") == 0)
+        return cmd_agent(argc, argv);
     if (strcmp(argv[1], "shell") == 0)
         return cmd_shell(argc, argv);
     if (strcmp(argv[1], "files") == 0)

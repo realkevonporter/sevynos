@@ -90,6 +90,7 @@
 
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
+import { AgentAccess } from "./agent-access";
 import {
   runCli,
   runCliAsync,
@@ -120,6 +121,7 @@ import {
   restartPendingDetail,
   type UpdateStatus,
 } from "./update-ui";
+import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import {
   WIFI_AUTOSCAN_INTERVAL_MS,
   mergeWifiNetworks,
@@ -293,6 +295,158 @@ function writeDisplayOutputsPref(map: Record<string, string>): boolean {
   if (code === 0) publishSettingChanged("displayOutputs", value);
   return code === 0;
 }
+
+
+// Typed actions (A3): the component registers its own UI
+// functions here each render (setWallpaperStyleTo /
+// setWallpaperColorTo / setDockPositionTo / forgetWifi /
+// selectPane), so an agent invoke runs the exact code the
+// Appearance and Wi-Fi panes run. Before mount, handlers fall
+// back to the identical `sevyn` verbs those functions run.
+// There is no image-file wallpaper in SevynOS today — the
+// wallpaper is a style (+ solid colour), so set_wallpaper takes
+// those, honestly, instead of pretending to set a photo.
+interface SettingsAgentBridge {
+  setWallpaper(style: string, color?: string): void;
+  setDockPosition(position: string): void;
+  forgetWifi(ssid: string): Promise<void>;
+  openSection(section: string): void;
+  section(): string;
+}
+let settingsAgentBridge: SettingsAgentBridge | null = null;
+
+const SETTINGS_SECTIONS = [
+  "about",
+  "datetime",
+  "channel",
+  "code",
+  "wifi",
+  "relay",
+  "ai",
+  "agent",
+  "activity",
+  "appearance",
+  "displays",
+  "power",
+  "sound",
+  "notifications",
+  "privacy",
+  "accessibility",
+];
+
+declareActions({
+  description: "Settings — wallpaper, dock position, Wi-Fi networks, and opening panes.",
+  state: () => ({
+    wallpaperStyle: readWallpaperStyle(),
+    wallpaperColor: readWallpaperColor(),
+    section: settingsAgentBridge !== null ? settingsAgentBridge.section() : null,
+  }),
+  actions: [
+    action("set_wallpaper", {
+      description: "Set the desktop wallpaper style",
+      risk: "routine",
+      params: {
+        style: param.enum(
+          ["default", "solid", "cosmic", "minimal", "macos", "macos-light", "frost", "glow"],
+          { required: true, describe: "Wallpaper style" },
+        ),
+        color: param.string({
+          maxLength: 7,
+          pattern: "^#[0-9a-fA-F]{6}$",
+          describe: "Solid colour as #rrggbb, for the solid style",
+        }),
+      },
+      run: ({ style, color }) => {
+        if (settingsAgentBridge !== null) {
+          settingsAgentBridge.setWallpaper(
+            String(style),
+            typeof color === "string" && color !== "" ? color : undefined,
+          );
+        } else {
+          const { code, out } = runCli("sevyn settings set wallpaperStyle " + String(style));
+          if (code !== 0) {
+            throw new ActionError("failed", out.trim() || "could not set the wallpaper");
+          }
+          publishSettingChanged("wallpaperStyle", String(style));
+          if (typeof color === "string" && color !== "") {
+            const c = runCli("sevyn settings set wallpaperColor " + color);
+            if (c.code === 0) publishSettingChanged("wallpaperColor", color);
+          }
+        }
+        return { wallpaperStyle: readWallpaperStyle() };
+      },
+    }),
+    action("set_dock_position", {
+      description: "Move the dock to the bottom, left or right edge",
+      risk: "routine",
+      params: {
+        position: param.enum(["bottom", "left", "right"], {
+          required: true,
+          describe: "Dock edge",
+        }),
+      },
+      run: ({ position }) => {
+        if (settingsAgentBridge !== null) {
+          settingsAgentBridge.setDockPosition(String(position));
+        } else {
+          const persisted = runCli("sevyn settings set dockPosition " + String(position));
+          if (persisted.code === 0) publishSettingChanged("dockPosition", String(position));
+          const live = runCli("sevyn shell dock-position " + String(position));
+          if (persisted.code !== 0 && live.code !== 0) {
+            throw new ActionError("failed", "could not set the dock position");
+          }
+        }
+        return { dockPosition: String(position) };
+      },
+    }),
+    action("forget_wifi_network", {
+      description: "Forget a saved Wi-Fi network",
+      risk: "sensitive",
+      params: {
+        ssid: param.string({ required: true, maxLength: 64, describe: "Network name to forget" }),
+      },
+      run: async ({ ssid }) => {
+        if (settingsAgentBridge !== null) {
+          await settingsAgentBridge.forgetWifi(String(ssid));
+        } else {
+          const { code, out } = await runCliAsync(
+            "sevyn net wifi forget " + q(String(ssid)),
+          );
+          if (code !== 0) {
+            throw new ActionError(
+              "failed",
+              out.trim() || "could not forget " + String(ssid),
+            );
+          }
+        }
+        return { forgot: String(ssid) };
+      },
+    }),
+    action("open_section", {
+      description: "Open a Settings section",
+      risk: "routine",
+      foreground: true,
+      params: {
+        section: param.enum(SETTINGS_SECTIONS, {
+          required: true,
+          describe: "Settings section to open",
+        }),
+      },
+      run: ({ section }) => {
+        if (settingsAgentBridge !== null) {
+          settingsAgentBridge.openSection(String(section));
+        } else if (typeof Sevyn.setStatus === "function") {
+          // The launcher deep-link: Settings validates and selects
+          // the pane when it mounts.
+          Sevyn.setStatus("settings.section", String(section));
+        } else {
+          throw new ActionError("not_ready", "Settings is not open.");
+        }
+        return { section: String(section) };
+      },
+    }),
+  ],
+});
 
 function readChannel(): string {
   const { out } = runCli("sevyn update status");
@@ -2005,6 +2159,25 @@ export function Settings(): React.ReactElement {
   // switch, the AI select and god mode, so the AI pane shows it
   // too; the Appearance pane reports mode, then wallpaper, then
   // accent, first non-empty wins.
+
+  // Typed-actions bridge (A3), refreshed each render. This copy
+  // has no dock-position picker, so that one runs the same verbs
+  // the Fabric pane runs (persist + live verb).
+  settingsAgentBridge = {
+    setWallpaper: (style, color) => {
+      setWallpaperStyleTo(style);
+      if (color !== undefined) setWallpaperColorTo(color);
+    },
+    setDockPosition: (position) => {
+      const persisted = runCli("sevyn settings set dockPosition " + position);
+      if (persisted.code === 0) publishSettingChanged("dockPosition", position);
+      runCli("sevyn shell dock-position " + position);
+    },
+    forgetWifi: (ssid) => forgetWifi(ssid),
+    openSection: (section) => selectPane(section as PaneId),
+    section: () => pane,
+  };
+
   function paneMessage(): string {
     switch (pane) {
       case "wifi":
@@ -3710,6 +3883,19 @@ export function Settings(): React.ReactElement {
               </>,
             )
           : null}
+        {/* Typed actions (A4): App access grants, Activity
+            receipts, and opt-in Memory. */}
+        <AgentAccess
+          palette={{
+            text: colors.textPrimary,
+            text2: colors.textSecondary,
+            text3: colors.textMuted,
+            card: colors.elevated,
+            sep: colors.border,
+            field: colors.elevated,
+          }}
+          accent={accentFill}
+        />
       </View>
     );
   }

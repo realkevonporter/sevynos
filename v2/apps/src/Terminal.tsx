@@ -43,7 +43,58 @@ import * as React from "react";
 import { View, Text, ScrollView, TextInput } from "./host";
 import { scrollTo } from "../../rn/renderer/sevyn-renderer";
 import { runCli, parseField } from "./cli";
+import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import { colorsFor, typeStyle } from "./theme";
+
+// Typed actions (A3): a routine, read-only subset only. There is
+// deliberately NO arbitrary-exec action — the agent gets the same
+// fixed status verbs a person can type here, nothing wider. Each
+// handler runs the identical `sevyn` verb through runCli (cli.ts),
+// the bridge every submitted Terminal line uses.
+const STATUS_VERBS: Record<string, string> = {
+  update: "sevyn update status",
+  ai: "sevyn ai status",
+  network: "sevyn net status",
+  browser: "sevyn browser status",
+  code: "sevyn code status",
+};
+
+declareActions({
+  description: "Terminal — read-only system status through the sevyn CLI.",
+  state: () => ({ verbs: Object.keys(STATUS_VERBS) }),
+  actions: [
+    action("list_apps", {
+      description: "List the installed apps",
+      risk: "routine",
+      run: () => {
+        const { code, out } = runCli("sevyn app list");
+        if (code !== 0) {
+          throw new ActionError("failed", out.trim() || "could not list apps");
+        }
+        return { output: out.trim() };
+      },
+    }),
+    action("get_status", {
+      description: "Read a system status report (update, AI, network, browser, or code)",
+      risk: "routine",
+      params: {
+        target: param.enum(["update", "ai", "network", "browser", "code"], {
+          required: true,
+          describe: "Which status report to read",
+        }),
+      },
+      run: ({ target }) => {
+        const verb = STATUS_VERBS[String(target)];
+        if (!verb) throw new ActionError("bad_params", "Unknown status target");
+        const { code, out } = runCli(verb);
+        if (code !== 0) {
+          throw new ActionError("failed", out.trim() || "status unavailable");
+        }
+        return { target: String(target), output: out.trim() };
+      },
+    }),
+  ],
+});
 
 const MAX_LINES = 500;
 
