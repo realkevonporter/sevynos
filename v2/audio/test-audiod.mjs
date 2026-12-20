@@ -1401,7 +1401,7 @@ async function main() {
     await fs.rm(sock2, { force: true });
   }
 
-  // --- DJ engine (SevynMusic Radio) -------------------------------------
+  // --- DJ engine (Sevyn Radio) -------------------------------------
   {
     const http = await import("node:http");
     // 8 s stereo sine WAV at 48 kHz so decks have room to cue/pitch.

@@ -1,4 +1,4 @@
-// SevynMusic Radio — pure library (no RN imports, node-testable).
+// Sevyn Radio — pure library (no RN imports, node-testable).
 //
 // The app talks to the hosted backend at https://music.sevynos.org
 // through `sevyn net fetch` via cli.exec (the Store/Maps precedent;
@@ -872,6 +872,17 @@ export function parseDjReply(code: number, out: string): DjReply {
     if (state) return { ok: true, state, error: "" };
   }
   const firstLine = text.split("\n")[0] || "";
+  if (code === 124) {
+    // Host exec deadline killed the CLI (exit 124) before audiod
+    // replied — a deck load downloads + decodes the whole track
+    // first. Name the timeout, never a bare exit code.
+    return {
+      ok: false,
+      state: null,
+      error:
+        "The DJ engine took too long to reply (host timeout) — the track may still be downloading. Try loading it again.",
+    };
+  }
   if (/unknown|usage|no such|not (a )?command|unrecognized/i.test(firstLine)) {
     return {
       ok: false,

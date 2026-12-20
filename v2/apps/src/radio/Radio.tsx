@@ -1,4 +1,4 @@
-// SevynMusic Radio — Fabric console + player (2026-12-11).
+// Sevyn Radio — Fabric console + player (2026-12-11).
 //
 // Same hosted backend as the web console (https://music.sevynos.org):
 // accounts, one free station, AutoDJ playlists/dayparts, live DJ
@@ -454,6 +454,9 @@ export function Radio(): React.ReactElement {
   const [djError, setDjError] = React.useState("");
   const [djEngine, setDjEngine] = React.useState<"unknown" | "ok" | "missing">("unknown");
   const [carrying, setCarrying] = React.useState<CrateTrack | null>(null);
+  // Deck currently downloading/decoding a track (load can take a
+  // while over Wi-Fi; the deck says so instead of looking dead).
+  const [djLoading, setDjLoading] = React.useState<DeckId | null>(null);
   const [crateFilter, setCrateFilter] = React.useState<CrateFilter>("all");
   const [crateQuery, setCrateQuery] = React.useState("");
   const [lastPad, setLastPad] = React.useState(0);
@@ -757,6 +760,7 @@ export function Radio(): React.ReactElement {
       setDjError("Sign in first — station tracks load with your account token.");
       return;
     }
+    setDjLoading(id);
     void runDj(djLoadCommand(id, track, state.token), (state) =>
       patchDeck(state, id, {
         loaded: true,
@@ -769,7 +773,7 @@ export function Radio(): React.ReactElement {
         bpm: 0,
         musicalKey: "",
       }),
-    );
+    ).finally(() => setDjLoading((cur) => (cur === id ? null : cur)));
   };
 
   const deckTransport = (id: DeckId, action: "play" | "pause" | "cue" | "eject"): void => {
@@ -894,7 +898,7 @@ export function Radio(): React.ReactElement {
   );
 
   const authCard = (
-    <Card palette={palette} title="Sign in to SevynMusic Radio">
+    <Card palette={palette} title="Sign in to Sevyn Radio">
       <Text style={{ ...typeStyle("body"), color: c.textSecondary, marginBottom: 14 }}>
         Free premium radio hosting — your station, AutoDJ, live DJ and stats, on music.sevynos.org.
       </Text>
@@ -1128,11 +1132,13 @@ export function Radio(): React.ReactElement {
             {name.toUpperCase()}
           </Text>
           <Text style={{ color: c.textMuted, fontSize: 11 }}>
-            {deck.loaded
-              ? deck.source.startsWith("station:")
-                ? "STATION TRACK"
-                : "LOCAL FILE"
-              : "EMPTY"}
+            {djLoading === id
+              ? "LOADING"
+              : deck.loaded
+                ? deck.source.startsWith("station:")
+                  ? "STATION TRACK"
+                  : "LOCAL FILE"
+                : "EMPTY"}
             {"  ·  XF " + Math.round(gain * 100) + "%"}
           </Text>
         </View>
@@ -1266,10 +1272,18 @@ export function Radio(): React.ReactElement {
             marginTop: 6,
           }}
         >
-          {deck.loaded ? deck.title || "Station track" : "No track loaded"}
+          {djLoading === id
+            ? "Loading track…"
+            : deck.loaded
+              ? deck.title || "Station track"
+              : "No track loaded"}
         </Text>
         <Text style={{ color: c.textMuted, fontSize: 12, textAlign: "center", marginTop: 2 }}>
-          {deck.loaded ? deck.artist || "Unknown artist" : "Pick from the crate below"}
+          {djLoading === id
+            ? "Downloading and decoding — a big track can take a bit"
+            : deck.loaded
+              ? deck.artist || "Unknown artist"
+              : "Pick from the crate below"}
         </Text>
         <View
           style={{
@@ -1846,7 +1860,7 @@ export function Radio(): React.ReactElement {
         <Row palette={palette} label="Live ingest" value="Station key required" />
         <Row palette={palette} label="Account" value={state.email || "—"} />
         <Text style={{ color: c.textMuted, fontSize: 12, marginTop: 8 }}>
-          SevynMusic Radio provides streaming software and hosting only and grants no music rights — you are responsible for owning or licensing everything you broadcast.
+          Sevyn Radio provides streaming software and hosting only and grants no music rights — you are responsible for owning or licensing everything you broadcast.
         </Text>
         <View style={{ flexDirection: "row" }}>
           <ActionButton palette={palette} label="Sign Out" onPress={() => { save(emptyRadioState()); setStation(null); setStats(null); }} />
@@ -1856,10 +1870,10 @@ export function Radio(): React.ReactElement {
   );
 
   const titles: Record<ViewName, { title: string; sub: string }> = {
-    console: { title: station ? station.name : "SevynMusic Radio", sub: station ? (station.genre || "Internet radio") + " — broadcasting 24/7. No server to babysit, no panels to decode." : "Free premium internet radio" },
+    console: { title: station ? station.name : "Sevyn Radio", sub: station ? (station.genre || "Internet radio") + " — broadcasting 24/7. No server to babysit, no panels to decode." : "Free premium internet radio" },
     mixer: { title: "Live DJ Mixer", sub: "Twin vinyl decks, crossfader, EQ, filter, FX and dubplates — go ON AIR over AutoDJ." },
     schedule: { title: "AutoDJ Schedule", sub: "Playlists and dayparts run your station around the clock." },
-    library: { title: "Library & Catalog", sub: "Your uploads plus the SevynMusic community catalog — creator-owned tracks you're cleared to play, with tips flowing back to the artists." },
+    library: { title: "Library & Catalog", sub: "Your uploads plus the Sevyn Radio community catalog — creator-owned tracks you're cleared to play, with tips flowing back to the artists." },
     station: { title: "Domain & Website", sub: "Your station address, player page and stream — SSL automatic." },
     security: { title: "Security", sub: "Firewall, ports and ingest protection, managed for you." },
     player: { title: "Listener Player", sub: "What your listeners hear, everywhere, in sync." },
@@ -1873,7 +1887,7 @@ export function Radio(): React.ReactElement {
             <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "bold" }}>📻</Text>
           </View>
           <View>
-            <Text style={{ color: c.textPrimary, fontSize: 16, fontWeight: "bold" }}>SevynMusic</Text>
+            <Text style={{ color: c.textPrimary, fontSize: 16, fontWeight: "bold" }}>Sevyn</Text>
             <Text style={{ color: c.textMuted, fontSize: 10, letterSpacing: 3 }}>RADIO</Text>
           </View>
         </View>

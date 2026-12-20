@@ -2,12 +2,12 @@
   "color": "#7c3aed",
   "glyph": "R",
   "id": "radio",
-  "name": "SevynMusic Radio",
+  "name": "Sevyn Radio",
   "permissions": [
     "cli.exec",
     "status.read"
   ],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "1.1.0"
+  "version": "1.2.0"
 }

@@ -74,7 +74,7 @@ const byteIdentical = [
   // Software Update pane logic (2026-12-11): canonical in
   // v2/apps/src/update-ui.ts (the reconciler pane imports it).
   [settings, "update-ui.ts", path.join(apps, "update-ui.ts")],
-  // SevynMusic Radio (Fabric, 2026-12-11): same pattern, plus the
+  // Sevyn Radio (Fabric, 2026-12-11): same pattern, plus the
   // audiod adapter its mixer/player drive.
   [radio, "cli.ts", path.join(apps, "cli.ts")],
   [radio, "icons.ts", path.join(apps, "icons.ts")],

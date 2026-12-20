@@ -408,7 +408,7 @@ export function Music(): React.ReactElement {
   const [newPlaylistName, setNewPlaylistName] = React.useState<string>("");
   const [miniPlayerOpen, setMiniPlayerOpen] = React.useState<boolean>(false);
   const [castOpen, setCastOpen] = React.useState<boolean>(false);
-  // SevynMusic Radio stations (Kevon 2026-12-12: radios listenable
+  // Sevyn Radio stations (Kevon 2026-12-12: radios listenable
   // in Music). Directory from music.sevynos.org, stream through
   // audiod like a track; radioSlug is the station on air here.
   const [stations, setStations] = React.useState<RadioStation[]>([]);
@@ -1893,7 +1893,7 @@ export function Music(): React.ReactElement {
                     marginTop: 2,
                   }}
                 >
-                  SevynMusic Radio stations · music.sevynos.org
+                  Sevyn Radio stations · music.sevynos.org
                 </Text>
               </View>
               {controlButton(stationsLoading ? "Loading…" : "Refresh", loadStations)}
@@ -1914,7 +1914,7 @@ export function Music(): React.ReactElement {
             {stations.length === 0 && !stationsLoading && stationsError === "" ? (
               emptyState(
                 "No stations yet",
-                "Stations created in SevynMusic Radio will appear here to listen.",
+                "Stations created in Sevyn Radio will appear here to listen.",
               )
             ) : (
               <ScrollView style={{ flex: 1, paddingTop: 8, paddingBottom: 12 }}>
@@ -2123,7 +2123,7 @@ export function Music(): React.ReactElement {
                 }}
               >
                 {radioStation !== null
-                  ? "SevynMusic Radio · " +
+                  ? "Sevyn Radio · " +
                     (radioStation.nowTitle !== ""
                       ? radioStation.nowTitle
                       : stateLabel)

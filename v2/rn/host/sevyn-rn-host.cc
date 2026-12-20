@@ -389,8 +389,22 @@ std::string runSevynStreaming(
   // 8 s per-operation socket timeouts.
   const bool isNetDownload = tokens.size() >= 3 && tokens[1] == "net" &&
                              tokens[2] == "download";
+  // `sevyn music dj load` downloads (station track over Wi-Fi) and
+  // decodes the WHOLE track to RAM in audiod before it replies —
+  // a multi-MB track routinely exceeds the 10 s exec deadline, so
+  // the host SIGKILLed the CLI with exit 124 and the deck never
+  // loaded (GF65 2026-12-20). audiod serves each client on its own
+  // thread, so the long load blocks nothing else. Give dj load a
+  // 180 s deadline (the wifi-connect precedent).
+  const bool isDjLoad = tokens.size() >= 5 && tokens[1] == "music" &&
+                        tokens[2] == "dj" && tokens[3] == "load";
   const int execTimeoutSec =
-      isInstall ? 300 : (isAi ? 300 : (isWifiConnect ? 150 : (isNetDownload ? 90 : 10)));
+      isInstall ? 300
+                : (isAi ? 300
+                        : (isDjLoad ? 180
+                                    : (isWifiConnect
+                                           ? 150
+                                           : (isNetDownload ? 90 : 10))));
   std::vector<char*> argv;
   for (auto& t : tokens)
     argv.push_back(t.data());
@@ -493,6 +507,11 @@ std::string runSevynStreaming(
   if (tokens.size() >= 4 && tokens[1] == "comms" &&
       tokens[2] == "livekit" && tokens[3] == "join")
     logCmdline = "sevyn comms livekit join <redacted>";
+  // Sevyn Radio: `music dj load <deck> <url> <token>` carries the
+  // account login token in argv; redact it the same way.
+  if (isDjLoad && tokens.size() >= 7)
+    logCmdline = "sevyn music dj load " + tokens[4] + " " + tokens[5] +
+                 " <redacted>";
   logLine("EXEC %s -> %d", logCmdline.c_str(), code);
   return std::to_string(code) + "\n" + out;
 }
