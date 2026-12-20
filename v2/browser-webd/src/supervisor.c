@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -87,6 +88,7 @@ static unsigned long g_tab_seq;
 static long g_req_seq;
 static int g_wake_r = -1, g_wake_w = -1;
 static volatile sig_atomic_t g_shutdown;
+static volatile sig_atomic_t g_shutdown_sig;
 
 /* Pending synchronous reply from a tab (find/reader/pwa-manifest). */
 static struct {
@@ -259,6 +261,12 @@ static bool spawn_tab_process(Tab *tab)
         return false;
     }
     if (pid == 0) {
+        /* Die with the supervisor: an orphaned tab holds the
+         * WebKit profile lock and the next supervisor's tabs fail
+         * with permission/lock errors (crash-loop amplifier). */
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() == 1)
+            _exit(127);
         /* Child: fd 3 is the supervisor channel. Close everything
          * else we inherited so a tab cannot hold the listen socket
          * or another tab's channel open. */
@@ -280,6 +288,7 @@ static bool spawn_tab_process(Tab *tab)
         _exit(127);
     }
     close(pair[1]);
+    log_msg("tab %s spawned pid %d", tab->id, (int)pid);
     tab->pid = pid;
     tab->fd = pair[0];
     tab->closing = false;
@@ -1203,7 +1212,7 @@ static int g_listen_fd = -1;
 
 static void on_signal(int sig)
 {
-    (void)sig;
+    g_shutdown_sig = sig;
     g_shutdown = 1;
     if (g_wake_w >= 0) {
         char b = 'x';
@@ -1344,6 +1353,10 @@ static void ensure_socket_dir(const char *socket_path,
         }
     }
     mkdir(copy, 0755);
+    /* Clients (root host/CLI today, any sevyn-web-group client
+     * tomorrow) must traverse the dir; a pre-existing 0700 dir
+     * would read as daemon-not-running to them. */
+    chmod(copy, 0755);
     if (user && getuid() == 0) {
         struct passwd *pw = getpwnam(user);
         if (pw && chown(copy, pw->pw_uid, pw->pw_gid) != 0)
@@ -1396,11 +1409,32 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Socket dir first (as root), then drop: bind happens as the
-     * browser user in a dir it owns. */
+    /* Socket dir first (as root). Bind also happens as root,
+     * below, then ownership passes to the browser user and only
+     * then do we drop — before listen/accept/tab spawn. Binding
+     * after the drop failed EACCES on the GF65 every restart
+     * (2026-12-20 log: "listen bind /run/sevyn-webd/webd.sock
+     * uid 1000: Permission denied") despite init + ensure_socket_dir
+     * chown/chmod re-asserts, so the dropped bind is not a
+     * reliable primitive in this image's /run layout. */
     ensure_socket_dir(socket_path, drop_user);
-    if (drop_user && drop_to_user(drop_user) != 0)
-        return 1;
+    {
+        struct stat st;
+        char *copy = strdup(socket_path);
+        char *slash = copy ? strrchr(copy, '/') : NULL;
+        if (slash && slash != copy) {
+            *slash = '\0';
+            if (stat(copy, &st) == 0)
+                log_msg("socket dir %s uid %d gid %d mode %o",
+                        copy, (int)st.st_uid, (int)st.st_gid,
+                        (unsigned)(st.st_mode & 07777));
+        }
+        free(copy);
+        if (stat(socket_path, &st) == 0)
+            log_msg("stale socket %s uid %d gid %d mode %o",
+                    socket_path, (int)st.st_uid, (int)st.st_gid,
+                    (unsigned)(st.st_mode & 07777));
+    }
 
     signal(SIGPIPE, SIG_IGN);
     int wake[2];
@@ -1436,23 +1470,59 @@ int main(int argc, char **argv)
         close(probe);
         unlink(socket_path);
     }
+    /* Socket must be connectable the instant it exists: bind
+     * under umask 0, then tighten to 0660 (owner+group) before
+     * listen returns control to clients. */
+    umask(0);
     g_listen_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     if (g_listen_fd < 0 || bind(g_listen_fd, (struct sockaddr *)&addr,
-                                sizeof(addr)) != 0 ||
-        listen(g_listen_fd, 16) != 0) {
+                                sizeof(addr)) != 0) {
         /* Name path + uid: a bare perror left the GF65 bind failure
          * undiagnosable from the log (2026-12-20). */
         fprintf(stderr, "sevyn-webd: listen bind %s uid %d: %s\n",
                 socket_path, (int)getuid(), strerror(errno));
         return 1;
     }
+    if (drop_user && getuid() == 0) {
+        struct passwd *pw = getpwnam(drop_user);
+        if (!pw || chown(socket_path, pw->pw_uid, pw->pw_gid) != 0) {
+            fprintf(stderr, "sevyn-webd: chown socket %s to %s: %s\n",
+                    socket_path, drop_user, strerror(errno));
+            unlink(socket_path);
+            return 1;
+        }
+    }
     chmod(socket_path, 0660);
+    /* Drop before listen/accept: no client or tab ever runs
+     * against a root-owned supervisor. */
+    if (drop_user && drop_to_user(drop_user) != 0) {
+        unlink(socket_path);
+        return 1;
+    }
+    if (listen(g_listen_fd, 16) != 0) {
+        fprintf(stderr, "sevyn-webd: listen %s uid %d: %s\n",
+                socket_path, (int)getuid(), strerror(errno));
+        unlink(socket_path);
+        return 1;
+    }
     set_nonblock(g_listen_fd);
     /* Log before store_open: absence of this line must prove bind
      * failed, not that state loading wedged after a good bind. */
-    log_msg("listening on %s (engine %s %s, state %s, uid %d)",
-            socket_path, SEVYN_WEBD_ENGINE, SEVYN_WEBD_VERSION,
-            g_state_dir, (int)getuid());
+    {
+        gid_t groups[32];
+        int ng = getgroups(32, groups);
+        char gbuf[256] = "";
+        size_t off = 0;
+        for (int i = 0; i < ng && off < sizeof(gbuf) - 16; i++)
+            off += (size_t)snprintf(gbuf + off, sizeof(gbuf) - off,
+                                    "%s%d", i ? "," : "", (int)groups[i]);
+        /* Groups in the log settle render/video membership from
+         * the log alone (GF65 2026-12-20 permission crash loop). */
+        log_msg("listening on %s (engine %s %s, state %s, uid %d "
+                "gid %d groups %s)",
+                socket_path, SEVYN_WEBD_ENGINE, SEVYN_WEBD_VERSION,
+                g_state_dir, (int)getuid(), (int)getgid(), gbuf);
+    }
 
     g_store = store_open(g_state_dir);
     g_downloads = json_new_arr();
@@ -1470,7 +1540,7 @@ int main(int argc, char **argv)
         }
     }
 
-    log_msg("shutting down");
+    log_msg("shutting down (signal %d)", (int)g_shutdown_sig);
     for (int i = 0; i < g_n_tabs; i++) {
         g_tabs[i]->closing = true;
         if (g_tabs[i]->pid > 0)

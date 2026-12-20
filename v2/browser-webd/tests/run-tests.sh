@@ -7,6 +7,8 @@ BUILD=build
 TMP=$(mktemp -d /tmp/sevyn-webd-itest-XXXXXX)
 export SEVYN_WEBD_SOCKET="$TMP/webd.sock"
 export SEVYN_WEBD_STATE_DIR="$TMP/state"
+export SEVYN_WEBD_LOG="$TMP/webd.log"
+printf 'WEBD starting\nsevyn-webd: listen bind /x uid 1000: Permission denied\n' >"$SEVYN_WEBD_LOG"
 FAIL=0
 
 cleanup() {
@@ -41,6 +43,13 @@ wait_tabs() { # poll tabs until needle appears (tab state is async)
 OUT=$(web status)
 check "status exit 3 pre-daemon" "$OUT" "exit:3"
 check "status daemon-not-running" "$OUT" "daemon-not-running"
+check "status down names connect error" "$OUT" "connectError"
+check "status down includes log tail" "$OUT" "Permission denied"
+OUT=$(web log)
+check "web log exit 0 when daemon down" "$OUT" "exit:0"
+check "web log shows last lines" "$OUT" "Permission denied"
+OUT=$(web log 1)
+check_not "web log 1 limits lines" "$OUT" "WEBD starting"
 
 "$BUILD/sevyn-webd-test" --foreground 2>"$TMP/daemon.log" &
 DAEMON_PID=$!
@@ -186,7 +195,11 @@ if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
   kill "$DAEMON_PID" 2>/dev/null; wait "$DAEMON_PID" 2>/dev/null
   chmod 0755 "$TMP"
   mkdir -p "$TMP/sockdir" "$TMP/state2"
-  chown nobody:nogroup "$TMP/sockdir" "$TMP/state2"
+  # Image-like /run layout (GF65 2026-12-20): socket dir stays
+  # ROOT-owned 0755 — dropped-user bind there failed EACCES on
+  # device despite chown re-asserts. Daemon must bind as root,
+  # chown the socket to the drop user, then drop before listen.
+  chown nobody:nogroup "$TMP/state2"
   chmod 0755 "$TMP/sockdir"
   SEVYN_WEBD_SOCKET="$TMP/sockdir/webd.sock" SEVYN_WEBD_STATE_DIR="$TMP/state2" \
     "$BUILD/sevyn-webd-test" --user nobody --foreground 2>"$TMP/daemon2.log" &
