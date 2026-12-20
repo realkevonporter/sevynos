@@ -1968,6 +1968,11 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
         jsi::Object g = gv.asObject(rt);
         op.gradientAngleDeg =
             (float)jsNumber(rt, jsProp(rt, g, "angle"), 180);
+        op.gradientRadial = jsBool(rt, jsProp(rt, g, "radial"), false);
+        op.gradientCx = (float)jsNumber(rt, jsProp(rt, g, "cx"), 0.5);
+        op.gradientCy = (float)jsNumber(rt, jsProp(rt, g, "cy"), 0.5);
+        op.gradientRx = (float)jsNumber(rt, jsProp(rt, g, "rx"), 0.5);
+        op.gradientRy = (float)jsNumber(rt, jsProp(rt, g, "ry"), 0.5);
         jsi::Value sv = jsProp(rt, g, "stops");
         if (sv.isObject() && sv.asObject(rt).isArray(rt)) {
           jsi::Array stops = sv.asObject(rt).getArray(rt);
@@ -2013,6 +2018,10 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
         op.kind == DrawOp::Kind::LiveVideoImage) {
       op.asset = jsString(rt, jsProp(rt, o, "asset"));
       op.cover = jsBool(rt, jsProp(rt, o, "cover"), false);
+      op.imageFit = (int)jsNumber(rt, jsProp(rt, o, "fit"),
+                                  op.cover ? 1 : 0);
+      op.imagePosX = (float)jsNumber(rt, jsProp(rt, o, "posX"), 0.5);
+      op.imagePosY = (float)jsNumber(rt, jsProp(rt, o, "posY"), 0.5);
     }
     ops.push_back(op);
   }

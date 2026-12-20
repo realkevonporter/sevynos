@@ -49,9 +49,12 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include <dlfcn.h>
 
 #include <png.h>
 
@@ -264,11 +267,158 @@ inline bool decodeWebpBytes(const uint8_t* data, size_t size,
 }
 #endif
 
+// AVIF via the system libavif, dlopen'd at first use (S3
+// real-not-shims: Tokrah's media pipeline stores originals as
+// AVIF; until now the JS layer rewrote them to softer WebP
+// siblings). dlopen, not a link dependency: libavif16 is already
+// in the Genesis image closure (WPE/WebKit pulls it; the image
+// build also stages it explicitly), but the 11 inline m*-image
+// host builds and the unit tests must keep linking without it —
+// where the library is absent AVIF decode fails honestly and the
+// JS candidate fallback (WebP sibling) still paints. The ABI
+// declarations below are the public libavif 1.0.x layout
+// (avifRGBImage verified against the 1.0.4 header); the version
+// string is checked at load and a non-1.x library is refused
+// rather than trusted. avifDecoder/avifImage stay opaque:
+// avifDecoderReadMemory + avifImageCreateEmpty avoid depending
+// on the decoder struct layout, and only avifImage's leading
+// width/height are read. The rgb struct is allocated with tail
+// padding so a 1.x field append cannot overflow it.
+struct AvifRgbImage {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t depth = 0;
+  int format = 0; // avifRGBFormat: 1 = RGBA
+  int chromaUpsampling = 0;
+  int chromaDownsampling = 0;
+  int avoidLibYUV = 0;
+  int ignoreAlpha = 0;
+  int alphaPremultiplied = 0;
+  int isFloat = 0;
+  int maxThreads = 1;
+  uint8_t* pixels = nullptr;
+  uint32_t rowBytes = 0;
+  uint8_t tailPadding[64] = {};
+};
+struct AvifApi {
+  void* handle = nullptr;
+  const char* (*version)() = nullptr;
+  void* (*decoderCreate)() = nullptr;
+  void (*decoderDestroy)(void*) = nullptr;
+  void* (*imageCreateEmpty)() = nullptr;
+  void (*imageDestroy)(void*) = nullptr;
+  int (*decoderReadMemory)(void*, void*, const uint8_t*, size_t) =
+      nullptr;
+  void (*rgbSetDefaults)(AvifRgbImage*, const void*) = nullptr;
+  int (*imageYuvToRgb)(const void*, AvifRgbImage*) = nullptr;
+  bool ready = false;
+};
+inline const AvifApi& avifApi() {
+  static AvifApi api = [] {
+    AvifApi a;
+    for (const char* name : {"libavif.so.16", "libavif.so"}) {
+      a.handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+      if (a.handle)
+        break;
+    }
+    if (!a.handle)
+      return a;
+    auto sym = [&](const char* n) { return dlsym(a.handle, n); };
+    a.version = (const char* (*)())sym("avifVersion");
+    a.decoderCreate = (void* (*)())sym("avifDecoderCreate");
+    a.decoderDestroy = (void (*)(void*))sym("avifDecoderDestroy");
+    a.imageCreateEmpty = (void* (*)())sym("avifImageCreateEmpty");
+    a.imageDestroy = (void (*)(void*))sym("avifImageDestroy");
+    a.decoderReadMemory =
+        (int (*)(void*, void*, const uint8_t*, size_t))sym(
+            "avifDecoderReadMemory");
+    a.rgbSetDefaults =
+        (void (*)(AvifRgbImage*, const void*))sym(
+            "avifRGBImageSetDefaults");
+    a.imageYuvToRgb = (int (*)(const void*, AvifRgbImage*))sym(
+        "avifImageYUVToRGB");
+    const char* v = a.version ? a.version() : nullptr;
+    // ABI declarations above are the 1.x layout; refuse others.
+    a.ready = v && v[0] == '1' && v[1] == '.' && a.decoderCreate &&
+        a.decoderDestroy && a.imageCreateEmpty && a.imageDestroy &&
+        a.decoderReadMemory && a.rgbSetDefaults && a.imageYuvToRgb;
+    return a;
+  }();
+  return api;
+}
+// ISOBMFF ftyp box with an AVIF brand (avif/avis still+sequence,
+// mif1/mif2/msf1 generic HEIF brands libavif also reads).
+inline bool isAvif(const uint8_t* data, size_t size) {
+  if (size < 12 || std::memcmp(data + 4, "ftyp", 4) != 0)
+    return false;
+  for (size_t off = 8; off + 4 <= size && off < 64; off += 4) {
+    if (off == 12)
+      continue; // minor version
+    const char* brand = (const char*)data + off;
+    if (std::memcmp(brand, "avif", 4) == 0 ||
+        std::memcmp(brand, "avis", 4) == 0 ||
+        std::memcmp(brand, "mif1", 4) == 0 ||
+        std::memcmp(brand, "mif2", 4) == 0 ||
+        std::memcmp(brand, "msf1", 4) == 0)
+      return true;
+  }
+  return false;
+}
+inline bool decodeAvifBytes(const uint8_t* data, size_t size,
+                            DecodedImage& out) {
+  const AvifApi& api = avifApi();
+  if (!api.ready)
+    return false;
+  void* decoder = api.decoderCreate();
+  void* image = api.imageCreateEmpty();
+  bool ok = false;
+  if (decoder && image &&
+      api.decoderReadMemory(decoder, image, data, size) == 0) {
+    // avifImage leading fields: width, height (1.x layout).
+    uint32_t w = 0, h = 0;
+    std::memcpy(&w, image, 4);
+    std::memcpy(&h, (const uint8_t*)image + 4, 4);
+    if (w > 0 && h > 0 && w <= (uint32_t)kMaxImageDimension &&
+        h <= (uint32_t)kMaxImageDimension &&
+        (long long)w * h <= kMaxImagePixels) {
+      AvifRgbImage rgb;
+      api.rgbSetDefaults(&rgb, image);
+      rgb.format = 1; // AVIF_RGB_FORMAT_RGBA
+      rgb.depth = 8;  // 10/12-bit sources rescale to 8
+      rgb.alphaPremultiplied = 0;
+      out.w = (int)w;
+      out.h = (int)h;
+      out.rgba.resize((size_t)w * h * 4);
+      rgb.pixels = out.rgba.data();
+      rgb.rowBytes = w * 4;
+      ok = api.imageYuvToRgb(image, &rgb) == 0;
+      if (!ok) {
+        out.w = 0;
+        out.h = 0;
+        out.rgba.clear();
+      }
+    }
+  }
+  if (image)
+    api.imageDestroy(image);
+  if (decoder)
+    api.decoderDestroy(decoder);
+  return ok;
+}
+
 } // namespace detail
+
+// True when the host AVIF decoder (system libavif 1.x) is present.
+// Exposed for tests/diagnostics; decode itself fails honestly
+// when this is false.
+inline bool avifDecoderAvailable() {
+  return detail::avifApi().ready;
+}
 
 // Decode from memory, sniffing the format from the magic bytes — the
 // file extension never matters. False when the bytes are neither PNG,
-// JPEG nor WebP, or the image is corrupt / over the size guard.
+// JPEG, WebP nor AVIF (or libavif is absent), or the image is
+// corrupt / over the size guard.
 inline bool decodeImageBytes(const uint8_t* data, size_t size,
                              DecodedImage& out) {
   if (data == nullptr || size == 0 || size > 0x7fffffff)
@@ -277,6 +427,8 @@ inline bool decodeImageBytes(const uint8_t* data, size_t size,
     return detail::decodePngBytes(data, size, out);
   if (detail::isJpeg(data, size))
     return detail::decodeJpegBytes(data, size, out);
+  if (detail::isAvif(data, size))
+    return detail::decodeAvifBytes(data, size, out);
 #ifdef SEVYN_HAVE_WEBP
   if (detail::isWebp(data, size))
     return detail::decodeWebpBytes(data, size, out);

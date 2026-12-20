@@ -530,7 +530,7 @@ class GenesisPresenter {
   // gradient): stop count (0 = solid u_color), axis (dir x/y +
   // gradient-line length), stop colours and positions — the fixed
   // kMaxGradientStops arrays the DrawOp contract resolves to.
-  int rectGradCount_ = -1, rectGradAxis_ = -1;
+  int rectGradCount_ = -1, rectGradAxis_ = -1, rectGradRadial_ = -1;
   int rectGradStops_ = -1, rectGradPos_ = -1;
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
   int texRect_ = -1, texRadius_ = -1;

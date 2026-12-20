@@ -298,15 +298,20 @@ for (const [name, mod] of [
   );
   const avif = "https://media.tokrah.com/users/u1/post/2026/12/abc-123.avif";
   check(
-    "AVIF original rewrites to WebP thumbnail",
-    imageSource.normalizeSource({ uri: avif }, 0).uri ===
+    "AVIF original first (host decodes AVIF since S3)",
+    imageSource.normalizeSource({ uri: avif }, 0).uri === avif,
+  );
+  check(
+    "AVIF error fallback is WebP thumbnail",
+    imageSource.normalizeSource({ uri: avif }, 1).uri ===
       "https://media.tokrah.com/users/u1/post/2026/12/thumbnails/abc-123.webp",
   );
   const profileAvif = "https://media.tokrah.com/users/u1/profile_photo/2026/12/p1.avif";
   check(
-    "profile AVIF rewrites to 512 variant",
-    imageSource.normalizeSource(profileAvif, 0).uri ===
-      "https://media.tokrah.com/users/u1/profile_photo/2026/12/variants/p1-512.webp",
+    "profile AVIF original first, 512 variant fallback",
+    imageSource.normalizeSource(profileAvif, 0).uri === profileAvif &&
+      imageSource.normalizeSource(profileAvif, 1).uri ===
+        "https://media.tokrah.com/users/u1/profile_photo/2026/12/variants/p1-512.webp",
   );
   check(
     "non-Tokrah AVIF untouched",
@@ -321,16 +326,16 @@ for (const [name, mod] of [
     );
   let imgTree = renderImage();
   check(
-    "ExpoImage renders thumbnail candidate",
+    "ExpoImage renders AVIF original candidate",
     imgTree.type === RNStub.Image &&
-      imgTree.props.source.uri.endsWith("/thumbnails/abc-123.webp") &&
+      imgTree.props.source.uri.endsWith("/abc-123.avif") &&
       imgTree.props.resizeMode === "cover",
   );
   imgTree.props.onError({});
   imgTree = renderImage();
   check(
-    "ExpoImage error advances candidate",
-    imgTree.props.source.uri.endsWith("/variants/abc-123-512.webp"),
+    "ExpoImage error advances to WebP thumbnail candidate",
+    imgTree.props.source.uri.endsWith("/thumbnails/abc-123.webp"),
   );
 
   // -- MapLibre raster stub: tiles, markers, circles, refs, press.

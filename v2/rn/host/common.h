@@ -144,6 +144,15 @@ struct DrawOp {
   static constexpr size_t kMaxGradientStops = 8;
   std::vector<GradientStop> gradientStops;
   float gradientAngleDeg = 180;
+  // Radial gradient (backgroundImage radial-gradient / SVG
+  // RadialGradient / Skia RadialGradient): when gradientRadial is
+  // set the stops sample by elliptical distance from the centre
+  // (gradientCx/Cy as fractions of w/h) with radii gradientRx/Ry
+  // as fractions of w/h — t=0 at the centre, t=1 on the ellipse.
+  // gradientAngleDeg is unused for radial.
+  bool gradientRadial = false;
+  float gradientCx = 0.5f, gradientCy = 0.5f;
+  float gradientRx = 0.5f, gradientRy = 0.5f;
   // Text.
   std::string text;
   // The system default is the macOS body size (13pt); the renderer
@@ -177,6 +186,17 @@ struct DrawOp {
   // keeps the legacy stretch, so dock icons and app art are
   // unchanged.
   bool cover = false;
+  // Image fit + position (RN resizeMode / expo-image contentFit +
+  // contentPosition): 0 stretch (legacy), 1 cover, 2 contain,
+  // 3 center/none (natural size), 4 scale-down (contain, never
+  // upscale). imagePosX/Y are the object-position fractions
+  // (0 = left/top edge aligned, 1 = right/bottom, 0.5 centred):
+  // they place the crop window for cover and the letterbox /
+  // natural-size rect for contain/center/scale-down. cover stays
+  // as the legacy alias (cover == (imageFit == 1)); producers set
+  // both so older consumers keep painting cover correctly.
+  int imageFit = 0;
+  float imagePosX = 0.5f, imagePosY = 0.5f;
   // LiveImage: the live camera frame from camd's shared-memory
   // framebuffer (v2/camera/camera-frame.h). The painter reads the
   // current frame at paint time from the segment — the asset is the
@@ -230,6 +250,55 @@ struct DrawOp {
   // Inherited 2D transform (see Affine): layout coords -> screen.
   Affine transform;
 };
+
+// Resolved image-fit geometry shared by the CPU painter and the
+// GPU presenter so both place pixels identically: dst is the
+// destination rect in layout space (may overflow the op box for
+// center/none — painters clip to the op box), src is the source
+// rect in image pixels.
+struct ImageFitRect {
+  float dstX = 0, dstY = 0, dstW = 0, dstH = 0;
+  float srcX = 0, srcY = 0, srcW = 0, srcH = 0;
+};
+inline ImageFitRect resolveImageFit(float x, float y, float w, float h,
+                                    int iw, int ih, int fit, float posX,
+                                    float posY) {
+  ImageFitRect r;
+  r.dstX = x; r.dstY = y; r.dstW = w; r.dstH = h;
+  r.srcW = (float)iw; r.srcH = (float)ih;
+  if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0)
+    return r;
+  if (posX < 0) posX = 0;
+  if (posX > 1) posX = 1;
+  if (posY < 0) posY = 0;
+  if (posY > 1) posY = 1;
+  if (fit == 1) { // cover: crop source, dst = box
+    float targetAspect = w / h;
+    float srcAspect = (float)iw / (float)ih;
+    if (srcAspect > targetAspect) {
+      r.srcW = (float)ih * targetAspect;
+      r.srcX = ((float)iw - r.srcW) * posX;
+    } else if (srcAspect < targetAspect) {
+      r.srcH = (float)iw / targetAspect;
+      r.srcY = ((float)ih - r.srcH) * posY;
+    }
+  } else if (fit == 2 || fit == 4) { // contain / scale-down
+    float scale = w / (float)iw < h / (float)ih ? w / (float)iw
+                                                : h / (float)ih;
+    if (fit == 4 && scale > 1)
+      scale = 1;
+    r.dstW = (float)iw * scale;
+    r.dstH = (float)ih * scale;
+    r.dstX = x + (w - r.dstW) * posX;
+    r.dstY = y + (h - r.dstH) * posY;
+  } else if (fit == 3) { // center / none: natural size
+    r.dstW = (float)iw;
+    r.dstH = (float)ih;
+    r.dstX = x + (w - r.dstW) * posX;
+    r.dstY = y + (h - r.dstH) * posY;
+  }
+  return r;
+}
 
 // Parse "#RRGGBB" / "#RRGGBBAA" / "rgb(r,g,b)" into 0xRRGGBBAA.
 // Returns false on parse failure (caller falls back to a default).

@@ -124,10 +124,25 @@ int main(int argc, char** argv) {
   check(!sevyn::decodeImageBytes(riffNotWebp, sizeof(riffNotWebp), none),
         "RIFF-but-not-WEBP bytes fail");
 
+  // AVIF (S3): the host decoder is the system libavif 1.x,
+  // dlopen'd. A truncated ftyp/avif header must fail gracefully
+  // whether or not the library is present (never crash, never
+  // fake pixels); availability is reported for the log. A real
+  // AVIF fixture decode is GF65/CI-image proof (no AVIF encoder
+  // in the unit-test environment to mint one here).
+  const uint8_t avifHeader[] = {0x00, 0x00, 0x00, 0x1c, 'f', 't', 'y',
+                                'p',  'a',  'v',  'i',  'f', 0x00, 0x00,
+                                0x00, 0x00, 'a',  'v',  'i',  'f', 'm',
+                                'i',  'f',  '1',  'm',  'i',  'a',  'f'};
+  check(!sevyn::decodeImageBytes(avifHeader, sizeof(avifHeader), none),
+        "truncated AVIF fails gracefully");
+  std::printf("avif decoder available: %s\n",
+              sevyn::avifDecoderAvailable() ? "yes" : "no");
+
   if (failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;
   }
-  std::printf("PASS: image decode (PNG + JPEG + WebP)\n");
+  std::printf("PASS: image decode (PNG + JPEG + WebP + AVIF sniff)\n");
   return 0;
 }
