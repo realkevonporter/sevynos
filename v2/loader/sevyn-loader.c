@@ -1942,10 +1942,12 @@ static int cmp_version_build(const char *av, long ab, const char *bv, long bb)
     return 0;
 }
 
-/* Peek a bundle's manifest (id/version/build) without installing.
- * Returns 0 on success; caller frees *id_out. */
+/* Peek a bundle's manifest (id/version/build/bundleHash/trusted)
+ * without installing. Returns 0 on success; caller frees *id_out
+ * and *hash_out. */
 static int peek_bundle(const char *bundle, char **id_out, char *ver,
-                       size_t vercap, long *build_out)
+                       size_t vercap, long *build_out, char **hash_out,
+                       int *trusted_out)
 {
     char tmpl[PATH_MAX];
     if (snprintf(tmpl, sizeof(tmpl), "/tmp/.sevyn-peek-XXXXXX") >=
@@ -1984,8 +1986,18 @@ static int peek_bundle(const char *bundle, char **id_out, char *ver,
     *id_out = strdup(m.id);
     snprintf(ver, vercap, "%s", m.version);
     *build_out = m.build;
+    *hash_out = strdup(m.bundle_hash);
+    *trusted_out = (m.has_signature &&
+                    key_trusted(m.sig_key_id, m.sig_pubkey));
     manifest_free(&m);
-    return *id_out ? 0 : -1;
+    if (!*id_out || !*hash_out) {
+        free(*id_out);
+        free(*hash_out);
+        *id_out = NULL;
+        *hash_out = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 static int cmp_names(const void *a, const void *b)
@@ -1993,15 +2005,40 @@ static int cmp_names(const void *a, const void *b)
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* bundleHash from an installed app's manifest, or NULL. */
+static char *installed_bundle_hash(const char *app_path)
+{
+    char *mp = path_join(app_path, "manifest.json");
+    size_t len = 0;
+    char *data = mp ? read_file(mp, &len) : NULL;
+    free(mp);
+    if (!data)
+        return NULL;
+    char jerr[128];
+    jval_t *root = json_parse(data, jerr, sizeof(jerr));
+    free(data);
+    if (!root)
+        return NULL;
+    const char *h = json_str(json_obj_get(root, "bundleHash"));
+    char *out = h ? strdup(h) : NULL;
+    json_free(root);
+    return out;
+}
+
 /* OS-update stock refresh: for every pristine bundle whose app is
  * INSTALLED and whose (version, build) is strictly newer than the
  * installed entry, install it through the normal verified path.
- * Never downgrades (a Store-updated app newer than the image stays),
- * never resurrects a deleted stock app (not installed = skipped),
- * and touches only the app bundle dir — user data lives under /data
- * and is preserved. This breaks the Store bootstrap trap: an OS
- * update carrying a newer pristine Store refreshes the installed
- * Store even though the old Store could not update itself. */
+ * Same (version, build) with a different bundleHash also refreshes
+ * when the pristine bundle is trusted-signed: the image is the
+ * stock authority at equal stamps, and a same-stamp Store bundle
+ * built from older source must not shadow nightly stock fixes
+ * (GF65 Browser fixture, 2026-12-20). Never downgrades (a
+ * Store-updated app newer than the image stays), never resurrects
+ * a deleted stock app (not installed = skipped), and touches only
+ * the app bundle dir — user data lives under /data and is
+ * preserved. This breaks the Store bootstrap trap: an OS update
+ * carrying a newer pristine Store refreshes the installed Store
+ * even though the old Store could not update itself. */
 static int cmd_refresh_pristine(void)
 {
     DIR *d = opendir(g_pristine_dir);
@@ -2023,10 +2060,12 @@ static int cmd_refresh_pristine(void)
     int refreshed = 0, failures = 0;
     for (size_t i = 0; i < n; i++) {
         char *bundle = path_join(g_pristine_dir, names[i]);
-        char *id = NULL, ver[32];
+        char *id = NULL, *hash = NULL, ver[32];
         long build = 0;
+        int trusted = 0;
         if (!bundle ||
-            peek_bundle(bundle, &id, ver, sizeof(ver), &build) != 0) {
+            peek_bundle(bundle, &id, ver, sizeof(ver), &build, &hash,
+                        &trusted) != 0) {
             log_line("LOADER refresh-pristine: cannot read %s", names[i]);
             failures++;
             free(bundle);
@@ -2037,14 +2076,21 @@ static int cmd_refresh_pristine(void)
         struct registry reg;
         if (registry_load(&reg, err, sizeof(err)) != 0) {
             log_line("LOADER refresh-pristine: %s", err);
-            free(id); free(bundle); free(names[i]);
+            free(id); free(hash); free(bundle); free(names[i]);
             registry_free(&reg);
             failures++;
             continue;
         }
         struct reg_entry *e = registry_find(&reg, id);
-        int newer = e && cmp_version_build(ver, build, e->version,
-                                           e->build) > 0;
+        int cmp = e ? cmp_version_build(ver, build, e->version,
+                                        e->build) : -1;
+        int newer = e && cmp > 0;
+        if (e && cmp == 0 && trusted) {
+            char *installed_hash = installed_bundle_hash(e->path);
+            if (installed_hash && strcmp(installed_hash, hash) != 0)
+                newer = 1;
+            free(installed_hash);
+        }
         char oldver[32];
         long oldbuild = e ? e->build : 0;
         snprintf(oldver, sizeof(oldver), "%s", e ? e->version : "-");
@@ -2060,6 +2106,7 @@ static int cmd_refresh_pristine(void)
             }
         }
         free(id);
+        free(hash);
         free(bundle);
         free(names[i]);
     }

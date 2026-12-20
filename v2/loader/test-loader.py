@@ -604,6 +604,28 @@ def main():
     st = [a for a in reg["apps"] if a["id"] == "store"][0]
     check("still 1.0.2/3 after older pristine",
           st["version"] == "1.0.2" and st["build"] == 3)
+    # Same (version, build), different bundleHash, trusted pristine:
+    # the image is the stock authority at equal stamps, so refresh
+    # replaces a same-stamp bundle built from older source (GF65
+    # Browser fixture shadowing, 2026-12-20).
+    make_bundle(pristine / "store.sevyn", app_id="store", name="Store",
+                version="1.0.2", entry=b"NEW-HBC",
+                extra_manifest={"build": 3}, sign_key=trusted_key)
+    rc, out = run_loader(env, "refresh-pristine")
+    check("same-stamp trusted pristine hash refresh",
+          rc == 0 and "refreshed store 1.0.2/3 -> 1.0.2/3" in out, out)
+    check("refreshed bundle content installed",
+          (apps / "store" / "app.hbc").read_bytes() == b"NEW-HBC")
+    # Same stamp, different hash, UNSIGNED pristine: no refresh —
+    # only a trusted pristine bundle is the stock authority.
+    make_bundle(pristine / "store.sevyn", app_id="store", name="Store",
+                version="1.0.2", entry=b"OTHER-HBC",
+                extra_manifest={"build": 3})
+    rc, out = run_loader(env, "refresh-pristine")
+    check("same-stamp unsigned pristine does not refresh",
+          rc == 0 and "0 refreshed" in out, out)
+    check("installed content unchanged after unsigned pristine",
+          (apps / "store" / "app.hbc").read_bytes() == b"NEW-HBC")
     # Deleted stock app stays deleted.
     rc, out = run_loader(env, "uninstall", "store")
     check("store uninstalls", rc == 0, out)

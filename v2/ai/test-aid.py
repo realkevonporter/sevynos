@@ -1190,6 +1190,40 @@ def main():
               cli_calls.exists() and
               "update status" in cli_calls.read_text())
 
+        # 14h2. EXEC agent actions must NOT fork the CLI: the child
+        #     would connect back to this daemon and self-deadlock
+        #     until the 30 s EXEC kill (GF65 2026-12-20). It runs
+        #     in-process, fast, and never reaches the fake CLI.
+        calls_before = cli_calls.read_text()
+        fake_api.set_scenario([resp_tool_calls(
+            [("call_1", "exec", {"args": "agent actions"})])])
+        t0 = time.time()
+        c.send("ASK list agent actions")
+        reply = c.readline()
+        elapsed = time.time() - t0
+        check("EXEC agent actions in-process -> allowed=1",
+              reply ==
+              "OK backend=muse-ai allowed=1 denied=0 failed=0",
+              reply)
+        check("EXEC agent actions fast (no self-deadlock)",
+              elapsed < 5.0, f"elapsed={elapsed:.1f}s")
+        check("EXEC agent actions never forked the CLI",
+              cli_calls.read_text() == calls_before)
+        # Consent via EXEC is backend self-consent: refused fast.
+        fake_api.set_scenario([resp_tool_calls(
+            [("call_1", "exec",
+              {"args": "agent consent abc123 allow"})])])
+        t0 = time.time()
+        c.send("ASK allow that consent")
+        reply = c.readline()
+        elapsed = time.time() - t0
+        check("EXEC agent consent refused (shell-only)",
+              reply ==
+              "OK backend=muse-ai allowed=0 denied=0 failed=1",
+              reply)
+        check("EXEC agent consent fast refusal",
+              elapsed < 5.0, f"elapsed={elapsed:.1f}s")
+
         # 14i. A bad reload keeps the old grant (never fails open).
         bad = tmp / "grant-bad.json"
         bad.write_text('{"permissions": "not-an-array"}')
@@ -4966,9 +5000,9 @@ def main():
                                "action=rename_file risk=routine")
               and '"echo":"rename_file"' in reply, reply)
         req = sdk_requests[-1]
-        check("request queue shape {id,app,action,params,"
+        check("request queue shape {id,appId,action,params,"
               "consentId,ts}",
-              req["app"] == "files" and
+              req["appId"] == "files" and
               req["action"] == "rename_file" and
               req["id"] == req["consentId"] and "ts" in req,
               str(req))

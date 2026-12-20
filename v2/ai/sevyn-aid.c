@@ -406,6 +406,11 @@ static int eval_god_mode(void);
 struct action;
 static int a1_run_action(const struct action *a, char *detail,
                          size_t detail_cap, int via_relay);
+/* A1 control verb runner (reply_fn is defined with the A1 section;
+ * the function-pointer type is spelled out here for exec_cli). */
+static int a1_run_verb(const char *verb, char *arg,
+                       void (*reply)(void *, const char *), void *ctx,
+                       int from_ctl);
 static char *a1_catalog_history_line(void);
 static void a1_tick(void);
 /* Test-only read root (SEVYN_AI_READ_ROOT): when set, READ may only
@@ -1875,6 +1880,149 @@ static int run_cli_argv(char *const argv[], int timeout_s, char *out,
     return -1;
 }
 
+/* EXEC self-deadlock guard (GF65 2026-12-20): `EXEC agent actions`
+ * forked `sevyn agent actions`, which connects back to this daemon
+ * and waits for a reply the single-threaded loop cannot send while
+ * it waits for the child — 30 s EXEC kill, every time. Agent verbs
+ * that proxy to this daemon run in-process instead; consent/grant
+ * changes are refused (shell-only, never backend self-consent);
+ * poll/result/dry-run are local CLI work and keep the fork path. */
+struct exec_capture {
+    char *buf;
+    size_t cap;
+    size_t len;
+    int saw_err;
+};
+
+static void exec_capture_reply(void *ctx, const char *line)
+{
+    struct exec_capture *c = (struct exec_capture *)ctx;
+    if (strncmp(line, "ERR ", 4) == 0)
+        c->saw_err = 1;
+    size_t n = strlen(line);
+    if (c->len + 1 >= c->cap)
+        return;
+    size_t room = c->cap - c->len - 1;
+    if (n > room)
+        n = room;
+    memcpy(c->buf + c->len, line, n);
+    c->len += n;
+    c->buf[c->len] = '\0';
+}
+
+/* Returns 1 when the EXEC was handled in-process (err = detail,
+ * rc via return of *ok), 0 to fork the CLI as usual. */
+static int exec_agent_in_process(char **argv, int nargs, char *err,
+                                 size_t errcap, int *ok)
+{
+    *ok = 0;
+    if (nargs >= 2 && strcmp(argv[1], "ai") == 0) {
+        /* sevyn ai list/select/status/ask proxy back to this
+         * daemon (ask would recurse a session); key/relay are
+         * local file work and keep the fork path. */
+        if (nargs >= 3 &&
+            (strcmp(argv[2], "list") == 0 ||
+             strcmp(argv[2], "select") == 0 ||
+             strcmp(argv[2], "status") == 0 ||
+             strcmp(argv[2], "ask") == 0 ||
+             strcmp(argv[2], "reload") == 0)) {
+            snprintf(err, errcap,
+                     "sevyn ai %s proxies to the AI daemon and "
+                     "cannot run via EXEC (self-deadlock); use the "
+                     "direct daemon verb or Terminal",
+                     argv[2]);
+            return 1;
+        }
+        return 0;
+    }
+    if (nargs < 3 || strcmp(argv[1], "agent") != 0)
+        return 0;
+    const char *verb = argv[2];
+    if (strcmp(verb, "poll") == 0 || strcmp(verb, "result") == 0 ||
+        strcmp(verb, "help") == 0)
+        return 0;
+    for (int i = 3; i < nargs; i++)
+        if (strcmp(argv[i], "--dry-run") == 0)
+            return 0;
+    if (strcmp(verb, "memory") == 0 && nargs >= 4 &&
+        (strcmp(argv[3], "enable") == 0 ||
+         strcmp(argv[3], "disable") == 0 ||
+         strcmp(argv[3], "delete") == 0)) {
+        snprintf(err, errcap,
+                 "agent memory %s is shell-only: memory opt-in is "
+                 "the user's call in Settings, never via EXEC",
+                 argv[3]);
+        return 1;
+    }
+    if (strcmp(verb, "consent") == 0 || strcmp(verb, "grant") == 0) {
+        snprintf(err, errcap,
+                 "agent %s is shell-only: consent and grants are "
+                 "answered by the user in the shell, never via EXEC",
+                 verb);
+        return 1;
+    }
+    const char *daemon_verb = NULL;
+    if (strcmp(verb, "actions") == 0) daemon_verb = "ACTIONS";
+    else if (strcmp(verb, "invoke") == 0) daemon_verb = "INVOKE";
+    else if (strcmp(verb, "state") == 0) daemon_verb = "STATE";
+    else if (strcmp(verb, "pending") == 0) daemon_verb = "PENDING";
+    else if (strcmp(verb, "grants") == 0) daemon_verb = "GRANTS";
+    else if (strcmp(verb, "receipts") == 0) daemon_verb = "RECEIPTS";
+    else if (strcmp(verb, "memory") == 0) daemon_verb = "MEMORY";
+    if (!daemon_verb)
+        return 0;
+    /* Rebuild the daemon arg tail. INVOKE drops --params (the JSON
+     * follows it, possibly space-split by the EXEC tokenizer). */
+    char arg[8192] = "";
+    size_t w = 0;
+    for (int i = 3; i < nargs; i++) {
+        if (strcmp(argv[i], "--params") == 0)
+            continue;
+        int n = snprintf(arg + w, sizeof(arg) - w, "%s%s",
+                         w ? " " : "", argv[i]);
+        if (n < 0 || (size_t)n >= sizeof(arg) - w) {
+            snprintf(err, errcap, "agent %s arguments too long", verb);
+            return 1;
+        }
+        w += (size_t)n;
+    }
+    if (strcmp(verb, "invoke") == 0 && nargs == 5) {
+        /* sevyn agent invoke <app> <action> with no --params. */
+        int n = snprintf(arg + w, sizeof(arg) - w, " {}");
+        if (n > 0)
+            w += (size_t)n;
+    }
+    char captured[8192] = "";
+    struct exec_capture cap = { captured, sizeof(captured), 0, 0 };
+    if (!a1_run_verb(daemon_verb, w ? arg : NULL,
+                     exec_capture_reply, &cap, 0)) {
+        snprintf(err, errcap, "agent %s not handled by the daemon",
+                 verb);
+        return 1;
+    }
+    /* Flatten to one line for the RESULT detail. */
+    size_t o = 0;
+    int last_space = 1;
+    for (size_t i = 0; captured[i] && o + 1 < errcap; i++) {
+        unsigned char ch = (unsigned char)captured[i];
+        if (ch < 0x20 || ch == 0x7f) {
+            if (!last_space)
+                err[o++] = ' ';
+            last_space = 1;
+        } else {
+            err[o++] = (char)ch;
+            last_space = (ch == ' ');
+        }
+    }
+    while (o > 0 && err[o - 1] == ' ')
+        o--;
+    err[o] = '\0';
+    if (!err[0])
+        snprintf(err, errcap, "ok");
+    *ok = !cap.saw_err;
+    return 1;
+}
+
 static int exec_cli(const struct action *a, char *err, size_t errcap)
 {
     char *argv[34];
@@ -1890,6 +2038,11 @@ static int exec_cli(const struct action *a, char *err, size_t errcap)
     if (nargs < 2) {
         snprintf(err, errcap, "EXEC needs a CLI verb");
         return -1;
+    }
+    {
+        int in_ok = 0;
+        if (exec_agent_in_process(argv, nargs, err, errcap, &in_ok))
+            return in_ok ? 0 : -1;
     }
     /* Build verbs get the long bound (see EXEC_BUILD_TIMEOUT_S);
      * watch verbs (app dev, shell component dev) never return by
