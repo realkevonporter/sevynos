@@ -171,8 +171,11 @@ if [ -n "$TAB_PID" ]; then
   check "crashed tab reported" "$OUT" '"crashed"'
   OUT=$(web status)
   check "daemon survives tab crash" "$OUT" '"running":true'
+  OUT=$(web navigate "$PRIVATE_ID" "https://tokrah.app/after-crash")
+  check "navigate respawns crashed tab" "$OUT" "exit:0"
+  check "navigate respawn lands on new url" "$OUT" "after-crash"
   OUT=$(web reload "$PRIVATE_ID")
-  check "reload respawns crashed tab" "$OUT" "exit:0"
+  check "reload after respawn exit 0" "$OUT" "exit:0"
 else
   echo "FAIL: could not find private tab pid"; FAIL=1
 fi

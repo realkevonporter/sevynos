@@ -1141,6 +1141,8 @@ static void handle_command(Json *cmd)
         push_state(true);
     } else if (strcmp(name, "navigate") == 0) {
         const char *url = json_obj_get_str(cmd, "url", "");
+        fprintf(stderr, "sevyn-webd tab %s: navigate %s\n", t->id, url);
+        fflush(stderr);
         if (webd_is_blank_url(url)) {
             webkit_web_view_load_uri(t->view, "about:blank");
         } else if (!t->filter_ready && !t->filter_failed && !t->load_finished &&
@@ -1232,6 +1234,9 @@ static gboolean on_supervisor_readable(GIOChannel *channel, GIOCondition conditi
     (void)channel;
     (void)data;
     if (condition & (G_IO_HUP | G_IO_ERR)) {
+        fprintf(stderr, "sevyn-webd tab %s: supervisor channel HUP/ERR\n",
+                g_tab->id);
+        fflush(stderr);
         g_main_loop_quit(g_tab->loop);   /* supervisor gone */
         return G_SOURCE_REMOVE;
     }
@@ -1292,6 +1297,15 @@ int tab_process_main(int argc, char **argv)
     }
     t->downloads = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          g_object_unref);
+    fprintf(stderr,
+            "sevyn-webd tab %s: starting pid %d uid %d gid %d "
+            "private=%d state-dir=%s drm=%s runtime=%s bus=%s\n",
+            t->id, (int)getpid(), (int)getuid(), (int)getgid(),
+            t->is_private, t->state_dir,
+            getenv("SEVYN_WEBD_DRM_DEVICE") ?: "(default)",
+            getenv("XDG_RUNTIME_DIR") ?: "(unset)",
+            getenv("DBUS_SESSION_BUS_ADDRESS") ? "set" : "(unset)");
+    fflush(stderr);
 
     /* Headless display on the compositor's DRM device when the
      * host names one (SEVYN_WEBD_DRM_DEVICE=/dev/dri/renderD128,
@@ -1326,8 +1340,11 @@ int tab_process_main(int argc, char **argv)
         (!t->display || !wpe_display_connect(t->display, &error))) {
         fprintf(stderr, "sevyn-webd tab %s: headless display failed: %s\n",
                 t->id, error ? error->message : "?");
+        fflush(stderr);
         return 1;
     }
+    fprintf(stderr, "sevyn-webd tab %s: display connected\n", t->id);
+    fflush(stderr);
 
     /* Network session: private = ephemeral (memory only). Shared
      * tabs use one profile directory. NOTE: each tab process has
@@ -1375,6 +1392,8 @@ int tab_process_main(int argc, char **argv)
                            "is-ephemeral", t->is_private,
                            NULL);
     t->wpe_view = webkit_web_view_get_wpe_view(t->view);
+    fprintf(stderr, "sevyn-webd tab %s: web view created\n", t->id);
+    fflush(stderr);
 
     WebKitSettings *settings = webkit_web_view_get_settings(t->view);
     /* No software-compositing switch exists in WPE WebKit (the
@@ -1428,8 +1447,13 @@ int tab_process_main(int argc, char **argv)
     json_obj_set(ready, "type", json_new_str("ready"));
     send_msg(ready);
     push_state(true);
+    fprintf(stderr, "sevyn-webd tab %s: ready sent, entering main loop\n",
+            t->id);
+    fflush(stderr);
 
     t->loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(t->loop);
+    fprintf(stderr, "sevyn-webd tab %s: main loop exited\n", t->id);
+    fflush(stderr);
     return 0;
 }

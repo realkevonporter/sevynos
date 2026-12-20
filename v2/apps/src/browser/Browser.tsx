@@ -265,10 +265,21 @@ export function Browser(): React.ReactElement {
     setReader(null);
     setPanel("none");
     setEditing(false);
-    const tab = await client().navigate(active.id, url);
-    Sevyn.log("BROWSER open title=" + tab.title + " url=" + tab.url);
-    await syncTabs(client(), tab.id);
-    await refreshChrome(client());
+    try {
+      const tab = await client().navigate(active.id, url);
+      Sevyn.log("BROWSER open title=" + tab.title + " url=" + tab.url);
+      await syncTabs(client(), tab.id);
+      await refreshChrome(client());
+    } catch (e) {
+      // Never silent-reset to Start Page: name the failure and
+      // sync so the crashed overlay (with the attempted URL and
+      // death reason) shows instead of a blank start page.
+      Sevyn.log("BROWSER navigate failed url=" + url + " err=" + String(e));
+      flash("Couldn't open " + url + " — the page process crashed");
+      try {
+        await syncTabs(client(), active.id);
+      } catch {}
+    }
   }
 
   async function newTab(priv: boolean) {
@@ -329,9 +340,16 @@ export function Browser(): React.ReactElement {
   async function navAction(kind: "back" | "forward" | "reload") {
     if (!active) return;
     setReader(null);
-    await client()[kind](active.id);
-    await syncTabs(client(), active.id);
-    await refreshChrome(client());
+    try {
+      await client()[kind](active.id);
+    } catch (e) {
+      Sevyn.log("BROWSER " + kind + " failed err=" + String(e));
+      flash("That didn't work — the page process crashed");
+    }
+    try {
+      await syncTabs(client(), active.id);
+      await refreshChrome(client());
+    } catch {}
   }
 
   async function toggleReader() {

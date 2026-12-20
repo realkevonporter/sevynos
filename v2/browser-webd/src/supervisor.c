@@ -53,6 +53,7 @@ typedef struct {
     int width, height;
     double scale;
     long frames_dropped;      /* no host subscribed: released at once */
+    int respawns_without_ready; /* capped auto-respawn (navigate) */
 } Tab;
 
 typedef struct {
@@ -189,11 +190,20 @@ static Tab *find_tab(const char *id)
     return NULL;
 }
 
-static void tab_send(Tab *tab, Json *cmd)   /* takes ownership */
+static bool tab_send(Tab *tab, Json *cmd)   /* takes ownership */
 {
-    if (tab->fd >= 0)
-        send_packet_retry(tab->fd, cmd, NULL, 0);
+    bool ok = false;
+    if (tab->fd >= 0) {
+        ok = send_packet_retry(tab->fd, cmd, NULL, 0) == 0;
+        if (!ok)
+            log_msg("tab %s send failed cmd=%s: %s", tab->id,
+                    json_obj_get_str(cmd, "cmd", "?"), strerror(errno));
+    } else {
+        log_msg("tab %s send dropped cmd=%s (no process)", tab->id,
+                json_obj_get_str(cmd, "cmd", "?"));
+    }
     json_free(cmd);
+    return ok;
 }
 
 static Json *tab_state_clone(Tab *tab) { return json_clone(tab->state); }
@@ -334,6 +344,45 @@ static void mark_tab_crashed(Tab *tab, const char *reason)
     }
 }
 
+
+#define MAX_RESPAWNS_WITHOUT_READY 3
+/* Respawn a crashed tab and navigate it to url. Auto-respawn is
+ * capped: a tab that dies before "ready" three times in a row is
+ * not respawned again by navigate — the crashed state (with the
+ * death reason) stays visible instead of looping silently.
+ * Explicit reload resets the cap (user intent). */
+static bool respawn_tab(Tab *tab, const char *url, bool explicit_reload)
+{
+    if (explicit_reload)
+        tab->respawns_without_ready = 0;
+    if (tab->respawns_without_ready >= MAX_RESPAWNS_WITHOUT_READY) {
+        log_msg("tab %s respawn cap reached (%d without ready); "
+                "not respawning for %s", tab->id,
+                tab->respawns_without_ready, url);
+        return false;
+    }
+    tab->respawns_without_ready++;
+    json_obj_set(tab->state, "crashed", json_new_null());
+    if (!spawn_tab_process(tab)) {
+        mark_tab_crashed(tab, "could not restart tab process");
+        return false;
+    }
+    log_msg("tab %s respawned (attempt %d) navigate %s", tab->id,
+            tab->respawns_without_ready, url);
+    if (!webd_is_blank_url(url)) {
+        Json *cmd = json_new_obj();
+        json_obj_set(cmd, "cmd", json_new_str("navigate"));
+        json_obj_set(cmd, "url", json_new_str(url));
+        tab_send(tab, cmd);
+    }
+    json_obj_set(tab->state, "url", json_new_str(url));
+    json_obj_set(tab->state, "loading",
+                 json_new_bool(!webd_is_blank_url(url)));
+    json_obj_set(tab->state, "progress", json_new_num(0));
+    broadcast_tab_state(tab);
+    return true;
+}
+
 static void reap_children(void)
 {
     int status;
@@ -444,6 +493,10 @@ static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
     for (int i = 0; i < n_fds; i++)
         close(fds[i]);
 
+    if (strcmp(type, "ready") == 0) {
+        tab->respawns_without_ready = 0;
+        log_msg("tab %s ready", tab->id);
+    }
     if (strcmp(type, "ready") == 0 || strcmp(type, "state") == 0) {
         Json *state = json_obj_get(msg, "state");
         if (state && state->type == JSON_OBJ) {
@@ -765,22 +818,35 @@ static Reply dispatch(const char *verb, Json *args)
             return reply_ok(r);
         }
         if (strcmp(verb, "reload") == 0 && tab->fd < 0) {
-            /* Reload on a crashed tab respawns its process at the
-             * same URL — the shell's crash fallback path. */
-            json_obj_set(tab->state, "crashed", json_new_null());
-            /* remove crashed key semantics: null reads as absent in
-             * the shell (crashed?: string); child state will replace */
-            if (!spawn_tab_process(tab)) {
-                mark_tab_crashed(tab, "could not restart tab process");
-            } else {
-                const char *url = json_obj_get_str(tab->state, "url", "");
-                if (!webd_is_blank_url(url)) {
-                    Json *cmd = json_new_obj();
-                    json_obj_set(cmd, "cmd", json_new_str("navigate"));
-                    json_obj_set(cmd, "url", json_new_str(url));
-                    tab_send(tab, cmd);
-                    json_obj_set(tab->state, "loading", json_new_bool(true));
-                }
+            /* Reload on a crashed tab respawns at the same URL. */
+            const char *url = json_obj_get_str(tab->state, "url", "");
+            char *url_copy = strdup(url);
+            respawn_tab(tab, url_copy, true);
+            free(url_copy);
+            Json *r = json_new_obj();
+            json_obj_set(r, "tab", tab_state_clone(tab));
+            return reply_ok(r);
+        }
+        if (strcmp(verb, "navigate") == 0 && tab->fd < 0) {
+            /* Navigate on a crashed tab respawns it at the new URL
+             * (capped). Before this, navigate returned tab-crashed
+             * and the shell silently reset the address pill to
+             * Start Page (GF65 2026-12-20). */
+            const char *url = arg_str(args, 1);
+            if (!url)
+                return reply_err(2, "usage: navigate <id> <url>");
+            if (!url_acceptable(url))
+                return reply_err(1, "bad-url");
+            log_msg("tab %s navigate %s while crashed; respawning",
+                    tab->id, url);
+            if (!respawn_tab(tab, url, false)) {
+                /* Cap reached or spawn failed: honest error, and
+                 * record the attempted URL so the crash overlay
+                 * names what failed instead of Start Page. */
+                json_obj_set(tab->state, "url", json_new_str(url));
+                json_obj_set(tab->state, "loading", json_new_bool(false));
+                broadcast_tab_state(tab);
+                return reply_err(1, "tab-crashed");
             }
             Json *r = json_new_obj();
             json_obj_set(r, "tab", tab_state_clone(tab));
@@ -800,6 +866,7 @@ static Reply dispatch(const char *verb, Json *args)
                          json_new_bool(!webd_is_blank_url(url)));
             json_obj_set(tab->state, "progress", json_new_num(0));
             json_obj_set(tab->state, "trackersBlocked", json_new_num(0));
+            log_msg("tab %s navigate %s", tab->id, url);
             Json *cmd = json_new_obj();
             json_obj_set(cmd, "cmd", json_new_str("navigate"));
             json_obj_set(cmd, "url", json_new_str(url));
