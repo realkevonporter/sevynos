@@ -2561,44 +2561,71 @@ check("status push re-renders the tray", () => {
     },
   );
 
-  await checkAsync("pointer move over a tile magnifies by distance (slice 1)", () => {
-    // Hover point from the dock's assumed geometry (1024x768, 13
-    // apps, 56px tiles, 14px gaps: 920px pill at x52, tile 3
-    // centre (302, 715.5)). Fixed-slot magnification
-    // (2026-12-18): the pressable slots never move or resize —
-    // only the icon faces grow, bottom-anchored over their
-    // slots, so the pill and neighbours do not shift.
-    const beforeTiles = tiles(lastPresent().ops);
-    Sevyn._handlers.pointer({ type: "enter", x: 302, y: 715.5 });
-    const ops = lastPresent().ops;
-    const afterTiles = tiles(ops);
-    assert.deepEqual(
-      afterTiles.map((t) => [t.x, t.y, t.w, t.h]),
-      beforeTiles.map((t) => [t.x, t.y, t.w, t.h]),
-      "slots fixed during magnification",
-    );
-    const faces = ops
-      .filter(
-        (o) =>
-          o.type === "image" &&
-          typeof o.asset === "string" &&
-          o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
-          !o.asset.includes("/symbols/"),
-      )
-      .sort((a, b) => a.x - b.x)
-      .map((im) => im.w);
-    // Face = 112% of tile size: resting 63, peak (72px) 81.
-    assert.equal(Math.max(...faces), 81, "peak face 81, got " + faces);
-    assert.ok(
-      faces.some((w) => w > 63 && w < 81),
-      "neighbours partial, got " + faces,
-    );
-    assert.equal(faces[0], 63, "far face resting, got " + faces);
-    assert.equal(faces[12], 63, "far face resting, got " + faces);
-  });
+  await checkAsync(
+    "pointer move over a tile magnifies by distance (slice 1)",
+    async () => {
+      // Hover point from the dock's assumed geometry (1024x768, 13
+      // apps, 56px tiles, 14px gaps: 920px pill at x52, tile 3
+      // centre (302, 715.5)). Fixed-slot magnification
+      // (2026-12-18): the pressable slots never move or resize —
+      // only the icon faces grow, bottom-anchored over their
+      // slots, so the pill and neighbours do not shift.
+      const beforeTiles = tiles(lastPresent().ops);
+      Sevyn._handlers.pointer({ type: "enter", x: 302, y: 715.5 });
+      // Magnification is smoothed on a 16ms loop (2026-12-20
+      // jitter fix): poll until it settles (fixed sleeps age the
+      // in-call dialog timer mounted earlier in this suite).
+      for (let i = 0; i < 50; i++) {
+        const w = lastPresent()
+          .ops.filter(
+            (o) => o.type === "image" && String(o.asset).includes("/shell/icons/"),
+          )
+          .map((o) => o.w);
+        if (Math.max(...w) > 80) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const ops = lastPresent().ops;
+      const afterTiles = tiles(ops);
+      assert.deepEqual(
+        afterTiles.map((t) => [t.x, t.y, t.w, t.h]),
+        beforeTiles.map((t) => [t.x, t.y, t.w, t.h]),
+        "slots fixed during magnification",
+      );
+      const faces = ops
+        .filter(
+          (o) =>
+            o.type === "image" &&
+            typeof o.asset === "string" &&
+            o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
+            !o.asset.includes("/symbols/"),
+        )
+        .sort((a, b) => a.x - b.x)
+        .map((im) => im.w);
+      // Face = 112% of tile size, continuous (no integer rounding):
+      // resting 62.72, peak (72px) 80.64.
+      const peak = Math.max(...faces);
+      assert.ok(peak > 80 && peak < 81.5, "peak face ~80.64, got " + faces);
+      assert.ok(
+        faces.some((w) => w > 63 && w < peak),
+        "neighbours partial, got " + faces,
+      );
+      assert.ok(Math.abs(faces[0] - 62.72) < 0.01, "far face resting, got " + faces);
+      assert.ok(Math.abs(faces[12] - 62.72) < 0.01, "far face resting, got " + faces);
+    },
+  );
 
-  await checkAsync("pointer move away leaves every tile flat", () => {
+  await checkAsync("pointer move away leaves every tile flat", async () => {
     Sevyn._handlers.pointer({ type: "move", x: 512, y: 100 });
+    // Deflation is smoothed too — poll until flat again.
+    for (let i = 0; i < 50; i++) {
+      const w = lastPresent()
+        .ops.filter(
+          (o) => o.type === "image" && String(o.asset).includes("/shell/icons/"),
+        )
+        .map((o) => o.w);
+      if (w.every((x) => Math.abs(x - 62.72) < 0.01)) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const afterTiles = tiles(lastPresent().ops);
     assert.ok(
       afterTiles.every((t) => t.h === 56),
@@ -2614,8 +2641,8 @@ check("status push re-renders the tray", () => {
       )
       .map((im) => im.w);
     assert.ok(
-      faces.every((w) => w === 63),
-      "all faces back to resting 63px, got " + faces,
+      faces.every((w) => Math.abs(w - 62.72) < 0.01),
+      "all faces back to resting 62.72px, got " + faces,
     );
   });
 
@@ -4923,7 +4950,7 @@ check("status push re-renders the tray", () => {
       openLauncherViaTray();
       type("notes");
       // The walk is debounced ~250 ms, then resolves off-thread.
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 350));
       await flush();
       const ops = lastPresent().ops;
       // The desktop icon is also titled Notes.txt, at the left —

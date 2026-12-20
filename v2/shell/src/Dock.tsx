@@ -27,7 +27,18 @@
 //     and every neighbour stay put, the magnified face is
 //     absolutely positioned bottom-anchored/centered over its
 //     slot (2026-12-18: the size-step version widened the pill
-//     and shifted the whole dock, Kevon's report);
+//     and shifted the whole dock, Kevon's report). Sizes are
+//     continuous (no integer rounding, no radius-bucket flip)
+//     and the displayed pointer axis/amplitude are smoothed on
+//     a 16ms loop toward the real pointer, so crossing icons
+//     glides instead of stepping and leaving the band deflates
+//     instead of snapping flat (2026-12-20 GF65 video: jitter
+//     as the cursor crossed icons — 4px pointer quantization +
+//     rounded sizes/offsets + instant snap-off). The host has
+//     no transform style, so this is the transform-only
+//     equivalent available: only the absolutely-positioned
+//     face's size/offset change, never layout of slots/pill.
+//     Hit areas stay the fixed slots — stable under the face;
 //   - a 4px dot under each running app, accent when focused;
 //   - right-clicking a tile opens a context menu for that app (M6:
 //     a Genesis-drawn menu): the menu itself lives in Shell.tsx —
@@ -172,17 +183,21 @@ export function dockGlassFor(mode: ThemeMode): {
 // neighbours grow smoothly; at/after the radius, resting size.
 export const DOCK_MAGNIFIED_TILE = 72;
 export const DOCK_MAGNIFY_RADIUS_PITCHES = 2.5;
-export function magnifiedTileSize(distance: number, resting: number): number {
+export function magnifiedTileSize(
+  distance: number,
+  resting: number,
+  amp: number = 1,
+): number {
   const pitch = resting + DOCK_GAP;
   const radius = DOCK_MAGNIFY_RADIUS_PITCHES * pitch;
   const d = Math.abs(distance);
-  if (d >= radius) return resting;
-  const peak = Math.max(
-    resting,
-    Math.round((resting * DOCK_MAGNIFIED_TILE) / DOCK_MAX_TILE),
-  );
+  if (d >= radius || amp <= 0) return resting;
+  const peak = Math.max(resting, (resting * DOCK_MAGNIFIED_TILE) / DOCK_MAX_TILE);
   const t = (1 + Math.cos((Math.PI * d) / radius)) / 2;
-  return Math.round(resting + (peak - resting) * t);
+  // Continuous, never rounded: integer steps (plus rounded
+  // centering offsets) read as jitter while the cursor crosses
+  // icons. Yoga and the painter both take fractional sizes.
+  return resting + (peak - resting) * t * Math.min(1, amp);
 }
 
 export function iconPath(appId: string, mode: ThemeMode = "dark"): string {
@@ -355,19 +370,30 @@ export function Dock(props: DockProps): React.ReactElement {
     : size.height - DOCK_BOTTOM_MARGIN - pillHeight;
   const glass = dockGlassFor(props.mode ?? "dark");
   const accentFill = resolveAccent(props.accent ?? null, props.mode ?? "dark").fill;
-  // Magnification pointer (slice 1): the quantized coordinate
-  // along the tile axis (x at the bottom, y on an edge) while the
-  // pointer is in the dock band, null outside. Quantizing to 4px
-  // keeps re-renders (and the return-true re-present) off
-  // pointer rate.
-  const [pointerAxis, setPointerAxis] = React.useState<number | null>(null);
-  const pointerRef = React.useRef<number | null>(null);
+  // Magnification pointer (slice 1, smoothed 2026-12-20): the
+  // real pointer only sets a target (axis coordinate + amplitude
+  // 1 inside the band, 0 outside); a self-rescheduling 16ms loop
+  // eases the displayed axis/amplitude toward it and presents
+  // each step (resetAfterCommit presents timer setState, the
+  // badge-pop path). No 4px quantization, no snap-flat on exit,
+  // and the loop stops once settled — no idle presents.
+  const [mag, setMag] = React.useState<{ axis: number; amp: number } | null>(
+    null,
+  );
+  const magRef = React.useRef<{ axis: number; amp: number } | null>(null);
+  const magTargetRef = React.useRef<{ axis: number; amp: number }>({
+    axis: 0,
+    amp: 0,
+  });
+  const magTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const bandRef = React.useRef({
     left: 0,
     right: 0,
     top: 0,
     bottom: 0,
     vertical: false,
+    position: "bottom" as DockPosition,
+    overflow: 0,
   });
   bandRef.current = {
     left: pillLeft - DOCK_GAP,
@@ -375,24 +401,73 @@ export function Dock(props: DockProps): React.ReactElement {
     top: vertical ? pillTop - DOCK_GAP : pillTop - 24,
     bottom: pillTop + pillHeight + DOCK_GAP,
     vertical,
+    position,
+    // How far a peak face reaches past the pill toward the
+    // screen centre: the exit band must cover it, or hovering
+    // the magnified tip (vertical docks) drops magnification,
+    // the face shrinks back under the cursor, and the next
+    // move re-enters — a visible oscillation.
+    overflow: Math.max(0, (tile * DOCK_MAGNIFIED_TILE) / DOCK_MAX_TILE - tile) + 8,
   };
+  const stepMag = React.useCallback(() => {
+    magTimerRef.current = null;
+    const cur = magRef.current;
+    const target = magTargetRef.current;
+    if (!cur) return;
+    const axis = cur.axis + (target.axis - cur.axis) * 0.55;
+    const amp = cur.amp + (target.amp - cur.amp) * 0.5;
+    const settled =
+      Math.abs(target.axis - axis) < 0.05 && Math.abs(target.amp - amp) < 0.002;
+    const next = settled
+      ? target.amp <= 0
+        ? null
+        : { axis: target.axis, amp: target.amp }
+      : { axis, amp };
+    magRef.current = next;
+    setMag(next);
+    if (!settled) magTimerRef.current = setTimeout(stepMag, 16);
+  }, []);
   React.useEffect(
     () =>
       subscribePointerMove((ev: { x: number; y: number }) => {
         const band = bandRef.current;
+        // Hysteresis: once magnifying, the exit band is the
+        // enter band widened past the magnified face's reach,
+        // so the band edge cannot oscillate under the cursor.
+        const active = magTargetRef.current.amp > 0;
+        const grow = active ? band.overflow : 0;
+        const left =
+          band.position === "right" ? band.left - grow : band.left;
+        const right =
+          band.position === "left" ? band.right + grow : band.right;
+        const top = band.vertical ? band.top : band.top - grow;
         const inside = band.vertical
-          ? ev.x >= band.left &&
-            ev.x <= band.right &&
-            ev.y >= band.top &&
-            ev.y <= band.bottom
-          : ev.x >= band.left && ev.x <= band.right && ev.y >= band.top;
+          ? ev.x >= left && ev.x <= right && ev.y >= band.top && ev.y <= band.bottom
+          : ev.x >= band.left && ev.x <= band.right && ev.y >= top;
         const axis = band.vertical ? ev.y : ev.x;
-        const next = inside ? Math.round(axis / 4) * 4 : null;
-        if (next === pointerRef.current) return false;
-        pointerRef.current = next;
-        setPointerAxis(next);
-        return true;
+        const prev = magTargetRef.current;
+        magTargetRef.current = inside
+          ? { axis, amp: 1 }
+          : { axis: prev.axis, amp: 0 };
+        if (inside && magRef.current === null) {
+          // Enter at the real axis (no sweep-in from a stale
+          // position); amplitude eases up from flat.
+          magRef.current = { axis, amp: 0 };
+          setMag(magRef.current);
+        }
+        if (magRef.current !== null && magTimerRef.current === null) {
+          magTimerRef.current = setTimeout(stepMag, 16);
+        }
+        // The smoothing loop presents; the move itself must not
+        // (returning true re-presents at pointer rate).
+        return false;
       }),
+    [stepMag],
+  );
+  React.useEffect(
+    () => () => {
+      if (magTimerRef.current !== null) clearTimeout(magTimerRef.current);
+    },
     [],
   );
   const centers = vertical
@@ -518,7 +593,10 @@ export function Dock(props: DockProps): React.ReactElement {
   // tile is the app's own flat colour (the fallback) under its
   // real icon PNG.
   function tileFace(app: ShellApp, ts: number): React.ReactElement {
-    const radius = appIconSizeFor(ts).iconRadius;
+    // Radius scales with the face from the RESTING tile's bucket:
+    // bucketing by the magnified size flipped medium->large at
+    // 57px mid-hover, a visible corner jump.
+    const radius = (appIconSizeFor(tile).iconRadius * ts) / tile;
     return (
       <View
         style={{
@@ -532,7 +610,7 @@ export function Dock(props: DockProps): React.ReactElement {
       >
         <Text
           style={{
-            fontSize: Math.max(16, Math.round(ts * 0.44)),
+            fontSize: Math.max(16, ts * 0.44),
             fontWeight: "bold",
             color: "#ffffff",
             textAlign: "center",
@@ -546,10 +624,10 @@ export function Dock(props: DockProps): React.ReactElement {
           source={iconPath(app.id, props.mode ?? "dark")}
           style={{
             position: "absolute",
-            left: -Math.round(ts * 0.06),
-            top: -Math.round(ts * 0.06),
-            width: Math.round(ts * 1.12),
-            height: Math.round(ts * 1.12),
+            left: -ts * 0.06,
+            top: -ts * 0.06,
+            width: ts * 1.12,
+            height: ts * 1.12,
           }}
         />
         {bundleIconPath(app, props.mode ?? "dark") ? (
@@ -581,12 +659,14 @@ export function Dock(props: DockProps): React.ReactElement {
           marginTop: i === 0 ? 0 : DOCK_GAP,
           flexDirection: "row",
           alignItems: "center",
+          flexShrink: 0,
         }
       : {
           width: tile,
           marginLeft: i === 0 ? 0 : DOCK_GAP,
           flexDirection: "column",
           alignItems: "center",
+          flexShrink: 0,
         };
   const dotStyle = (color: string) =>
     vertical
@@ -611,7 +691,7 @@ export function Dock(props: DockProps): React.ReactElement {
       ? {
           position: "absolute",
           left: 0,
-          top: Math.round((tile - ts) / 2),
+          top: (tile - ts) / 2,
           width: ts,
           height: ts,
         }
@@ -619,13 +699,13 @@ export function Dock(props: DockProps): React.ReactElement {
         ? {
             position: "absolute",
             right: 0,
-            top: Math.round((tile - ts) / 2),
+            top: (tile - ts) / 2,
             width: ts,
             height: ts,
           }
         : {
             position: "absolute",
-            left: Math.round((tile - ts) / 2),
+            left: (tile - ts) / 2,
             bottom: 0,
             width: ts,
             height: ts,
@@ -636,9 +716,9 @@ export function Dock(props: DockProps): React.ReactElement {
       ? tile - ts - 3
       : position === "right"
         ? -3
-        : Math.round((tile - ts) / 2) - 3;
+        : (tile - ts) / 2 - 3;
   const badgeTop = (ts: number) =>
-    vertical ? Math.round((tile - ts) / 2) - 3 : tile - ts - 3;
+    vertical ? (tile - ts) / 2 - 3 : tile - ts - 3;
 
   return (
     <View
@@ -688,8 +768,8 @@ export function Dock(props: DockProps): React.ReactElement {
               shifts. Outside a drag this is the app order. */}
           {preview.map((entry, i) => {
             const ts =
-              pointerAxis !== null && !dragging
-                ? magnifiedTileSize(pointerAxis - (centers[i] ?? pointerAxis), tile)
+              mag !== null && !dragging
+                ? magnifiedTileSize(mag.axis - (centers[i] ?? mag.axis), tile, mag.amp)
                 : tile;
             if (entry === null) {
               return (
