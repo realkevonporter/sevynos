@@ -1390,6 +1390,11 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     [ -x "$_bin" ] || { echo "error: $_bin missing/not executable in stage" >&2; exit 1; }
   done
   # Closure proof: staged-loader resolution, not find-by-name.
+  # Round 2 (89df086): libgbm resolved, next libs (libsoup/glib/
+  # fontconfig/...) died 127 — inside the bwrap sandbox there is
+  # no ld.so.cache, so ONLY the runtime LD_LIBRARY_PATH dirs
+  # resolve. Proof must mirror runtime exactly: --inhibit-cache
+  # and --library-path = stage-mapped runtime LD dirs only.
   # The old find-anywhere proof passed while WPEGPUProcess died on
   # device with libgbm unresolvable inside the sandbox (exit 127).
   # Run the STAGED loader --list on libWPEWebKit, every libexec
@@ -1407,7 +1412,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
       "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEGPUProcess" \
       "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" \
       "$STAGE/usr/local/bin/sevyn-webd"; do
-    _wpe_list="$("$_WPE_LOADER" --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$_wpe_bin" 2>&1)"
+    _wpe_list="$("$_WPE_LOADER" --inhibit-cache --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$_wpe_bin" 2>&1)"
     _wpe_missing="$(printf '%s\n' "$_wpe_list" | grep -E '=> not found|cannot open shared object' || true)"
     if [ -n "$_wpe_missing" ]; then
       echo "error: $_wpe_bin has unresolved libraries in stage:" >&2
@@ -2793,7 +2798,7 @@ ldconfig -r "$STAGE" || { echo "error: ldconfig -r $STAGE failed" >&2; exit 1; }
 if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 missing/not a real file after dedupe" >&2; exit 1; }
   for _helper in WPEWebProcess WPENetworkProcess WPEGPUProcess; do
-    _wpe_list="$("$STAGE/lib64/ld-linux-x86-64.so.2" --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/$_helper" 2>&1)"
+    _wpe_list="$("$STAGE/lib64/ld-linux-x86-64.so.2" --inhibit-cache --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/$_helper" 2>&1)"
     _wpe_missing="$(printf '%s\n' "$_wpe_list" | grep -E '=> not found|cannot open shared object' || true)"
     if [ -n "$_wpe_missing" ]; then
       echo "error: staged $_helper has unresolved libraries after dedupe:" >&2
@@ -3899,7 +3904,7 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         _start=$(date +%s)
         echo "WEBD starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-webd.log
         ls -l /dev/dri/renderD* /dev/dri/card* /run/sevyn-webd >>/data/logs/sevyn-webd.log 2>&1 || true
-        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 LD_LIBRARY_PATH=/usr/share/sevyn/wpe/lib GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >>/data/logs/sevyn-webd.log 2>&1 &
+        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 LD_LIBRARY_PATH=/usr/share/sevyn/wpe/lib:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/local/lib GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >>/data/logs/sevyn-webd.log 2>&1 &
         _pid=$!
         wait "$_pid"
         _rc=$?
