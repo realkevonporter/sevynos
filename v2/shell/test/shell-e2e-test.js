@@ -2581,7 +2581,7 @@ check("status push re-renders the tray", () => {
             (o) => o.type === "image" && String(o.asset).includes("/shell/icons/"),
           )
           .map((o) => o.w);
-        if (Math.max(...w) > 80) break;
+        if (Math.max(...w) > 75) break;
         await new Promise((r) => setTimeout(r, 10));
       }
       const ops = lastPresent().ops;
@@ -2602,9 +2602,21 @@ check("status push re-renders the tray", () => {
         .sort((a, b) => a.x - b.x)
         .map((im) => im.w);
       // Face = 112% of tile size, continuous (no integer rounding):
-      // resting 62.72, peak (72px) 80.64.
+      // resting 62.72, peak (68px) 76.16. Peak/radius are capped
+      // so magnified faces never overlap a neighbour (2026-12-20
+      // "icons are jumbled"): peak + neighbour face widths must
+      // stay under twice the 70px pitch.
       const peak = Math.max(...faces);
-      assert.ok(peak > 80 && peak < 81.5, "peak face ~80.64, got " + faces);
+      assert.ok(peak > 75 && peak < 77, "peak face ~76.16, got " + faces);
+      const peakIndex = faces.indexOf(peak);
+      const neighbour = Math.max(
+        faces[peakIndex - 1] ?? 0,
+        faces[peakIndex + 1] ?? 0,
+      );
+      assert.ok(
+        peak / 1.12 + neighbour / 1.12 < 2 * 70,
+        "magnified faces do not overlap, got " + faces,
+      );
       assert.ok(
         faces.some((w) => w > 63 && w < peak),
         "neighbours partial, got " + faces,

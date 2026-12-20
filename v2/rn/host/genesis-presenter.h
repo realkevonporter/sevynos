@@ -299,6 +299,38 @@ inline Result compute(const std::vector<DrawOp>& prevOps, bool hasPrev,
       dirty = unionRect(dirty, opBounds(*next, kEffectPadPx));
     }
   }
+  // BackdropBlur is a readback op: it samples the frame painted
+  // BEFORE it, out to its kernel reach past its own rect. In a
+  // partial present only the damage rect is cleared/replayed, so
+  // taps reaching outside it would sample the retained FINAL
+  // frame — foreground icons painted after the blur — and smear
+  // their colour into the glass around the damage edge (the
+  // dock-hover ghost band, 2026-12-20 "jumbled icons"). Union
+  // the damage with every blur op it touches, expanded by the
+  // kernel reach (CPU painter: 3 box passes of blurRadius; GPU
+  // reach is smaller, this bound covers both), so everything
+  // within tap reach is cleared and replayed as true backdrop.
+  // Repeat: the grown rect may touch another blur op.
+  if (!dirty.empty()) {
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (const std::vector<DrawOp>* frame : {&prevOps, &ops}) {
+        for (const DrawOp& op : *frame) {
+          if (op.kind != DrawOp::Kind::BackdropBlur)
+            continue;
+          if (!intersects(opBounds(op, 0), dirty))
+            continue;
+          int reach = (int)std::ceil(3.0f * op.blurRadius) + 2;
+          Rect grownRect = unionRect(dirty, opBounds(op, reach));
+          if (grownRect != dirty) {
+            dirty = grownRect;
+            grew = true;
+          }
+        }
+      }
+    }
+  }
   out.rect = clipRect(dirty, width, height);
   if (!out.rect.empty() &&
       out.rect.area() * 100 > surface.area() * kFullAreaPercent)

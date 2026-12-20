@@ -181,8 +181,16 @@ export function dockGlassFor(mode: ThemeMode): {
 // Magnification (slice 1): peak tile under the pointer and the
 // falloff radius in resting-tile pitches. Cosine falloff so
 // neighbours grow smoothly; at/after the radius, resting size.
-export const DOCK_MAGNIFIED_TILE = 72;
-export const DOCK_MAGNIFY_RADIUS_PITCHES = 2.5;
+// Peak/radius are capped so magnified faces never overlap a
+// neighbour's face (2026-12-20 GF65: "icons are jumbled" —
+// slots are fixed, so a 72px peak with a 2.5-pitch radius grew
+// five faces at once and each painted over the next in slot
+// order). At 68px / 1.8 pitches the peak face (68) and its
+// neighbour (~61) sum to less than twice the 70px pitch, so a
+// clear gap survives at full magnification and paint order
+// cannot jumble the row.
+export const DOCK_MAGNIFIED_TILE = 68;
+export const DOCK_MAGNIFY_RADIUS_PITCHES = 1.8;
 export function magnifiedTileSize(
   distance: number,
   resting: number,
@@ -378,15 +386,22 @@ function TileFace(props: {
           height: ts * 1.12,
         }}
       />
+      {/* Bundle icon at the SAME 112% box as the staged icon
+          under it: at 100% the staged artwork peeked out on
+          every side as a misaligned double image (the other
+          half of the 2026-12-20 "jumbled icons" report).
+          Aligned, the bundle artwork covers the staged one
+          exactly; a missing bundle file still draws nothing
+          and the staged icon shows. */}
       {bundleIconPath(app, mode) ? (
         <Image
           source={bundleIconPath(app, mode) as string}
           style={{
             position: "absolute",
-            left: 0,
-            top: 0,
-            width: ts,
-            height: ts,
+            left: -ts * 0.06,
+            top: -ts * 0.06,
+            width: ts * 1.12,
+            height: ts * 1.12,
           }}
         />
       ) : null}
