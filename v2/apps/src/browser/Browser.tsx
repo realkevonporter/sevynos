@@ -46,6 +46,7 @@ import type {
 import { MockWebd } from "./mock-webd";
 import { SevynWebView } from "sevyn-web-view";
 import { paletteFor } from "./theme";
+import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import type { Palette } from "./theme";
 
 declare const Sevyn: {
@@ -55,6 +56,64 @@ declare const Sevyn: {
 };
 
 type Panel = "none" | "privacy" | "extensions" | "downloads" | "history" | "find";
+
+// Typed actions (A3): the component registers its own navigate /
+// closeTab here each render — an agent invoke runs the exact code
+// the address pill and tab strip run. close_tab is sensitive, not
+// routine: closing a tab can lose a half-filled form or a playing
+// video, so it asks first; it is not destructive (history keeps
+// the page reachable).
+interface BrowserAgentBridge {
+  openUrl(url: string): Promise<Record<string, unknown>>;
+  searchWeb(query: string): Promise<Record<string, unknown>>;
+  closeTab(tabId?: string): Promise<Record<string, unknown>>;
+  state(): Record<string, unknown>;
+}
+let browserAgentBridge: BrowserAgentBridge | null = null;
+
+function browserBridge(): BrowserAgentBridge {
+  if (browserAgentBridge === null) {
+    throw new ActionError("not_ready", "Browser is still starting up.");
+  }
+  return browserAgentBridge;
+}
+
+declareActions({
+  description: "Browser — open pages, search the web, manage tabs.",
+  state: () =>
+    browserAgentBridge !== null ? browserAgentBridge.state() : { tabs: [], activeTabId: null },
+  actions: [
+    action("open_url", {
+      description: "Open a web page in the active tab",
+      risk: "routine",
+      foreground: true,
+      params: {
+        url: param.string({ required: true, maxLength: 2048, describe: "The address to open" }),
+      },
+      run: ({ url }) => browserBridge().openUrl(String(url)),
+    }),
+    action("search_web", {
+      description: "Search the web",
+      risk: "routine",
+      foreground: true,
+      params: {
+        query: param.string({ required: true, maxLength: 500, describe: "What to search for" }),
+      },
+      run: ({ query }) => browserBridge().searchWeb(String(query)),
+    }),
+    action("close_tab", {
+      description: "Close a browser tab",
+      risk: "sensitive",
+      params: {
+        tabId: param.string({ maxLength: 128, describe: "Tab to close; defaults to the active tab" }),
+      },
+      run: ({ tabId }) =>
+        browserBridge().closeTab(
+          typeof tabId === "string" && tabId !== "" ? tabId : undefined,
+        ),
+    }),
+  ],
+});
 
 const FAVORITES = [
   { name: "Tokrah", url: "https://tokrah.app", letter: "T", bg: "#5B5BD6" },
@@ -230,6 +289,34 @@ export function Browser(): React.ReactElement {
     }
     await syncTabs(client());
   }
+
+  // Typed-actions bridge (A3), refreshed each render.
+  browserAgentBridge = {
+    state: () => ({
+      tabs: tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, private: t.private })),
+      activeTabId: active?.id ?? null,
+      engine,
+    }),
+    openUrl: async (url: string) => {
+      if (!active) throw new ActionError("not_ready", "No tab is open yet.");
+      await navigate(url);
+      return { opened: resolveAddressInput(url) };
+    },
+    searchWeb: async (query: string) => {
+      if (!active) throw new ActionError("not_ready", "No tab is open yet.");
+      // navigate() resolves a non-address through the same
+      // address-vs-search detection the pill uses.
+      await navigate(query);
+      return { searched: query };
+    },
+    closeTab: async (tabId?: string) => {
+      const tab =
+        tabId !== undefined ? tabs.find((t) => t.id === tabId) : active;
+      if (!tab) throw new ActionError("not_found", "That tab is not open.");
+      await closeTab(tab);
+      return { closed: tab.title || tab.url };
+    },
+  };
 
   async function activate(tab: TabState) {
     await client().activate(tab.id);

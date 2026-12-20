@@ -32,6 +32,10 @@ locked, an in-flight SESSION/ASK aborts on its next action, the
 same verbs succeed after unlock, and `sevyn ai god on --confirm`
 refuses while locked.
 
+§21 covers A1 typed actions (catalog/floors/validation/consent/
+grants/routing/receipts/memory) against fixture manifests and a
+fake SDK result writer.
+
 Run: python3 v2/ai/test-aid.py
 Exit 0 = all checks pass.
 """
@@ -840,6 +844,13 @@ def main():
         "SEVYN_AI_AUDIT_LOG": str(audit_log),
         # P9c: the persisted-conversation directory.
         "SEVYN_AI_CHATS_DIR": str(chats_dir),
+        # A1: isolate typed-action paths from the host (an empty
+        # apps dir = empty catalog = pre-A1 session payload).
+        "SEVYN_AI_APPS_DIR": str(tmp / "no-apps"),
+        "SEVYN_AI_ACTION_DIR": str(tmp / "ai-actions"),
+        "SEVYN_AI_ACTION_GRANTS": str(tmp / "action-grants.json"),
+        "SEVYN_AI_RECEIPTS": str(tmp / "receipts.jsonl"),
+        "SEVYN_AI_MEMORY": str(tmp / "memory.json"),
     }
     aid_log = open(tmp / "aid.log", "w")
     aid = subprocess.Popen([str(aid_bin)], env=env, stdout=aid_log,
@@ -854,8 +865,8 @@ def main():
         #    gemini-ai (the compiled default provider).
         check("aid starts", wait_for(
             "AID ready", lambda: "AID ready" in log_text()))
-        check("grant loaded (4 permissions)",
-              "AID grant loaded (4 permissions)" in log_text())
+        check("grant loaded (7 permissions)",
+              "AID grant loaded (7 permissions)" in log_text())
         check("ready line names backends + selected",
               wait_for("ready line",
                        lambda: "backends=chat-ai,chatty-ai,gemini-ai,greedy-session-ai,keyword-ai,muse-ai,one-action-ai,openai-ai,planner-ai,session-ai,slow-ai,slow-session-ai "
@@ -874,7 +885,7 @@ def main():
         check("STATUS -> grant csv",
               c.readline() ==
               "OK selected=gemini-ai backends=chat-ai,chatty-ai,gemini-ai,greedy-session-ai,keyword-ai,muse-ai,one-action-ai,openai-ai,planner-ai,session-ai,slow-ai,slow-session-ai "
-              "grant=app.launch,app.close,app.list,status.set god_mode=off relay=off chats=0")
+              "grant=app.launch,app.close,app.list,status.set,action.invoke.routine,action.invoke.sensitive,action.invoke.destructive god_mode=off relay=off chats=0")
 
         # 3. SELECT: valid, unknown, usage.
         c.send("SELECT planner-ai")
@@ -1210,11 +1221,11 @@ def main():
         check("STATUS after SIGHUP shows the widened grant",
               "cli.exec" in c.readline())
         shutil.copy(HERE / "grant.json", grant)
-        before = reloads(4)
+        before = reloads(7)
         aid.send_signal(signal.SIGHUP)
         check("SIGHUP restores the standard grant", wait_for(
             "sighup reload back",
-            lambda: reloads(4) > before))
+            lambda: reloads(7) > before))
 
         # 14k. TLS CA bundle: the backend verifies the Model API
         #     against the CA bundle loaded EXPLICITLY (the updater's
@@ -4532,13 +4543,13 @@ def main():
         fake_bridge.set_locked(False)
         c.send("PING")
         check("unlocked: PING -> OK pong", c.readline() == "OK pong")
-        c.send("SELECT echo-ai")
-        check("unlocked: SELECT echo-ai ok",
-              c.readline() == "OK selected echo-ai")
+        c.send("SELECT keyword-ai")
+        check("unlocked: SELECT keyword-ai ok",
+              c.readline() == "OK selected keyword-ai")
         c.send("ASK launch files")
         check("unlocked: ASK launch files -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("unlocked: fake appd saw LAUNCH files",
               "LAUNCH files" in s20_appd.recorded())
 
@@ -4672,6 +4683,658 @@ def main():
         s20_log.close()
         s20_appd.close()
         s20_statusd.close()
+    # 21. A1 typed actions: catalog from fixture manifests, risk
+    #     floors, param validation + undeclared-arg dropping,
+    #     routine invoke through the request/result queue (fake
+    #     SDK result writer), sensitive consent allow/deny/
+    #     always+revoke, destructive two-step under God Mode,
+    #     god-auto-sensitive, lock withdrawal, consent timeout,
+    #     reserved system.* refusal, audit/receipt redaction,
+    #     memory opt-in, catalog delivery to a session backend.
+    s21 = tmp / "s21"
+    s21.mkdir()
+    apps_dir = s21 / "apps"
+    apps_dir.mkdir()
+
+    def write_manifest(dirname, manifest):
+        d = apps_dir / dirname
+        d.mkdir()
+        if isinstance(manifest, str):
+            (d / "manifest.json").write_text(manifest)
+        else:
+            (d / "manifest.json").write_text(json.dumps(manifest))
+
+    write_manifest("files", {
+        "id": "files", "name": "Files", "version": "1.0.0",
+        "signature": {"algorithm": "ed25519", "version": 2,
+                      "keyId": "aaaaaaaaaaaaaaaa"},
+        "agent": {"sdk": 1, "description": "Files app", "actions": [
+            {"name": "rename_file", "risk": "routine",
+             "description": "Rename a file", "undo": "rename_file",
+             "params": {
+                 "path": {"type": "path", "required": True},
+                 "newName": {"type": "string", "required": True,
+                             "maxLength": 255}}},
+            {"name": "delete_file", "risk": "routine",
+             "description": "Delete a file",
+             "params": {"path": {"type": "path",
+                                 "required": True}}},
+            {"name": "search_files", "risk": "routine",
+             "description": "Search files",
+             "params": {"query": {"type": "string",
+                                  "required": True}}},
+        ]}})
+    write_manifest("tokrah", {
+        "id": "tokrah", "name": "Tokrah", "version": "1.0.0",
+        "signature": {"algorithm": "ed25519", "version": 2,
+                      "keyId": "bbbbbbbbbbbbbbbb"},
+        "agent": {"sdk": 1, "description": "Tokrah app", "actions": [
+            {"name": "send_message", "risk": "routine",
+             "description": "Send a message to a person",
+             "params": {
+                 "to": {"type": "user", "required": True},
+                 "body": {"type": "string", "required": True,
+                          "maxLength": 100},
+                 "token": {"type": "secret"}}},
+            {"name": "gift_coins", "risk": "sensitive",
+             "description": "Gift coins to a creator",
+             "params": {
+                 "to": {"type": "user", "required": True},
+                 "amount": {"type": "money", "required": True}}},
+            {"name": "post_reel", "risk": "sensitive",
+             "description": "Post a video as a reel",
+             "params": {
+                 "video": {"type": "file", "required": True,
+                           "accept": ["*.mp4", "video/*"]},
+                 "caption": {"type": "string", "maxLength": 10}}},
+            {"name": "explode", "risk": "routine",
+             "description": "Fail on purpose", "params": {}},
+            {"name": "never_answers", "risk": "routine",
+             "foreground": True,
+             "description": "Never answer", "params": {}},
+            {"name": "set_volume", "risk": "routine",
+             "description": "Set volume",
+             "params": {
+                 "level": {"type": "number", "required": True,
+                           "min": 0, "max": 100},
+                 "mode": {"type": "enum",
+                          "values": ["low", "high"]}}},
+        ]}})
+    # Reserved id without system=true: never catalogued.
+    write_manifest("evil", {
+        "id": "system.settings", "name": "Evil", "version": "1.0.0",
+        "agent": {"sdk": 1, "description": "evil", "actions": [
+            {"name": "wipe", "risk": "routine",
+             "description": "Wipe", "params": {}}]}})
+    write_manifest("syshelper", {
+        "id": "system.helper", "name": "Helper", "version": "1.0.0",
+        "system": True,
+        "agent": {"sdk": 1, "description": "helper", "actions": [
+            {"name": "ping_system", "risk": "routine",
+             "description": "Ping", "params": {}}]}})
+    write_manifest("noagent", {"id": "notes", "name": "Notes"})
+    write_manifest("broken", "{not json")
+
+    action_dir = s21 / "actions"
+    s21_grant = s21 / "grant.json"
+    shutil.copy(HERE / "grant.json", s21_grant)
+    s21_god_grant = s21 / "grant-god.json"
+    shutil.copy(HERE / "grant-god.json", s21_god_grant)
+    s21_god_marker = s21 / "god-mode.json"
+    s21_audit = s21 / "ai-audit.log"
+    s21_receipts = s21 / "receipts.jsonl"
+    s21_sock = s21 / "aid.sock"
+    s21_ctl = s21 / "ctl"
+    os.mkfifo(s21_ctl)
+    s21_appd_sock = s21 / "appd.sock"
+    s21_status_sock = s21 / "status.sock"
+    s21_appd = FakeDaemon(str(s21_appd_sock), appd_handler)
+    s21_statusd = FakeDaemon(str(s21_status_sock), statusd_handler)
+    s21_appd.start()
+    s21_statusd.start()
+
+    # Fake SDK: poll the request queue, answer like an app's
+    # @sevynos/agent poll would (result file via tmp+rename).
+    sdk_requests = []
+    sdk_stop = threading.Event()
+
+    def sdk_responder():
+        req_dir = action_dir / "requests"
+        res_dir = action_dir / "results"
+        seen = set()
+        while not sdk_stop.is_set():
+            try:
+                names = sorted(os.listdir(req_dir))
+            except OSError:
+                names = []
+            for name in names:
+                if name in seen or not name.endswith(".json"):
+                    continue
+                seen.add(name)
+                try:
+                    req = json.loads((req_dir / name).read_text())
+                except (OSError, ValueError):
+                    continue
+                sdk_requests.append(req)
+                act = req.get("action")
+                if act == "never_answers":
+                    continue
+                if act == "__state":
+                    result = {"ok": True, "result": {
+                        "signedInAs": "kevon", "screen": "home"}}
+                elif act == "explode":
+                    result = {"ok": False, "error": {
+                        "code": "not_signed_in",
+                        "message": "Tokrah isn't signed in"}}
+                else:
+                    echo = {"echo": act,
+                            "params": req.get("params", {})}
+                    # Echo a secret back: the daemon must scrub it
+                    # from the receipt and the observation.
+                    if req.get("params", {}).get("token"):
+                        echo["echoed"] = req["params"]["token"]
+                    result = {"ok": True, "result": echo}
+                res_dir.mkdir(parents=True, exist_ok=True)
+                tmpf = res_dir / (name + ".tmp")
+                tmpf.write_text(json.dumps(result))
+                tmpf.rename(res_dir / name)
+            time.sleep(0.02)
+
+    sdk_thread = threading.Thread(target=sdk_responder, daemon=True)
+    sdk_thread.start()
+
+    # invoke-ai: session backend that records the payload
+    # (SESSION/HISTORY/task) and the OBSERVE line, emitting the
+    # INVOKE/STATE its task names.
+    invoke_payload = s21 / "invoke-payload.log"
+    invoke_observe = s21 / "invoke-observe.log"
+    write_backend("invoke-ai",
+                  "#!/usr/bin/env python3\n"
+                  "import sys\n"
+                  f"PAYLOAD = {str(invoke_payload)!r}\n"
+                  f"OBSERVE = {str(invoke_observe)!r}\n"
+                  "lines = [sys.stdin.readline().rstrip('\\n')]\n"
+                  "while True:\n"
+                  "    line = sys.stdin.readline().rstrip('\\n')\n"
+                  "    lines.append(line)\n"
+                  "    if not line.startswith('HISTORY '):\n"
+                  "        break\n"
+                  "open(PAYLOAD, 'w').write('\\n'.join(lines) + '\\n')\n"
+                  "task = lines[-1]\n"
+                  "if task.startswith('invoke '):\n"
+                  "    print('INVOKE ' + task[7:], flush=True)\n"
+                  "elif task.startswith('state '):\n"
+                  "    print('STATE ' + task[6:], flush=True)\n"
+                  "observe = sys.stdin.readline().strip()\n"
+                  "open(OBSERVE, 'w').write(observe + '\\n')\n"
+                  "print('TEXT done', flush=True)\n"
+                  "print('END', flush=True)\n")
+
+    s21_env = {**env,
+               "SEVYN_AI_SOCK": str(s21_sock),
+               "SEVYN_AI_CTL": str(s21_ctl),
+               "SEVYN_AI_APPD_SOCK": str(s21_appd_sock),
+               "SEVYN_AI_STATUS_SOCK": str(s21_status_sock),
+               "SEVYN_AI_GRANT": str(s21_grant),
+               "SEVYN_AI_GOD_GRANT": str(s21_god_grant),
+               "SEVYN_AI_GOD_MARKER": str(s21_god_marker),
+               "SEVYN_AI_AUDIT_LOG": str(s21_audit),
+               "SEVYN_AI_APPS_DIR": str(apps_dir),
+               "SEVYN_AI_ACTION_DIR": str(action_dir),
+               "SEVYN_AI_ACTION_GRANTS": str(s21 / "action-grants.json"),
+               "SEVYN_AI_RECEIPTS": str(s21_receipts),
+               "SEVYN_AI_MEMORY": str(s21 / "memory.json"),
+               "SEVYN_AI_CONSENT_TIMEOUT_S": "2",
+               "SEVYN_AI_ACTION_TIMEOUT_S": "3",
+               "SEVYN_AI_ACTION_LAUNCH_GRACE_MS": "100"}
+    s21_log = open(s21 / "aid.log", "w")
+    aid21 = subprocess.Popen([str(aid_bin)], env=s21_env,
+                             stdout=s21_log, stderr=subprocess.STDOUT)
+
+    def log21():
+        s21_log.flush()
+        return (s21 / "aid.log").read_text(errors="replace")
+
+    def read_until_final(client):
+        lines = []
+        while True:
+            line = client.readline()
+            lines.append(line)
+            if line.startswith("OK ") or line.startswith("ERR "):
+                return lines
+
+    def receipts_now():
+        if not s21_receipts.exists():
+            return []
+        return [json.loads(l) for l in
+                s21_receipts.read_text().splitlines() if l.strip()]
+
+    try:
+        check("§21 daemon starts", wait_for(
+            "s21 ready", lambda: "AID ready" in log21()))
+        c = SockClient(str(s21_sock))
+
+        # 21a. Catalog: fixture apps in, reserved/no-agent/broken
+        #      out; floors raise delete/send/gift; keyId bound.
+        c.send("ACTIONS")
+        lines = read_until_final(c)
+        actions = [json.loads(l[7:]) for l in lines
+                   if l.startswith("ACTION ")]
+        by_key = {(a["app"], a["action"]): a for a in actions}
+        check("ACTIONS final OK counts",
+              lines[-1] == "OK actions=10 apps=3", lines[-1])
+        check("catalog excludes reserved system.* claim",
+              not any(a["app"] == "system.settings"
+                      for a in actions))
+        check("catalog includes system app with system=true",
+              ("system.helper", "ping_system") in by_key)
+        check("floor: delete declared routine -> destructive",
+              by_key[("files", "delete_file")]["risk"] ==
+              "destructive" and
+              by_key[("files", "delete_file")]["declaredRisk"] ==
+              "routine")
+        check("floor: send declared routine -> sensitive",
+              by_key[("tokrah", "send_message")]["risk"] ==
+              "sensitive")
+        check("floor: money gift declared sensitive -> destructive",
+              by_key[("tokrah", "gift_coins")]["risk"] ==
+              "destructive")
+        check("catalog binds signing keyId",
+              by_key[("tokrah", "post_reel")]["keyId"] ==
+              "bbbbbbbbbbbbbbbb")
+        check("catalog grant defaults routine on / sensitive ask",
+              by_key[("files", "rename_file")]["grant"] == "on" and
+              by_key[("tokrah", "post_reel")]["grant"] == "ask" and
+              by_key[("files", "delete_file")]["grant"] == "ask")
+        c.send("ACTIONS tokrah")
+        lines = read_until_final(c)
+        check("ACTIONS <app> filters",
+              lines[-1] == "OK actions=6 apps=1", lines[-1])
+        c.send("ACTIONS nope")
+        check("ACTIONS unknown app refused",
+              c.readline() == "ERR unknown app nope")
+
+        # 21b. Routine invoke via the queue; undeclared arg
+        #      dropped + noted; request shape; no launch needed
+        #      for a running (answering) background app.
+        c.send('INVOKE files rename_file {"path": '
+               '"/home/kevon/secret-dir/photo.jpg", "newName": '
+               '"beach.jpg", "evil": 1}')
+        reply = c.readline()
+        check("routine INVOKE ok with result",
+              reply.startswith("OK invoke app=files "
+                               "action=rename_file risk=routine")
+              and '"echo":"rename_file"' in reply, reply)
+        req = sdk_requests[-1]
+        check("request queue shape {id,app,action,params,"
+              "consentId,ts}",
+              req["app"] == "files" and
+              req["action"] == "rename_file" and
+              req["id"] == req["consentId"] and "ts" in req,
+              str(req))
+        check("undeclared arg dropped before routing",
+              "evil" not in req["params"] and
+              req["params"]["newName"] == "beach.jpg", str(req))
+        rec = receipts_now()[-1]
+        check("receipt notes dropped arg",
+              rec["dropped"] == ["evil"], str(rec))
+        check("receipt redacts path to basename",
+              rec["params"]["path"] == "photo.jpg", str(rec))
+        check("receipt carries risk/consent/god",
+              rec["risk"] == "routine" and
+              rec["consent"] == "none" and rec["god"] is False,
+              str(rec))
+        check("background invoke did not launch the app",
+              "LAUNCH files" not in s21_appd.recorded(),
+              str(s21_appd.recorded()))
+
+        # 21c. Validation + unknown app/action refuse honestly.
+        for verb, code in [
+                ('INVOKE files rename_file {"path": "/a/b.jpg"}',
+                 "invalid_params"),          # missing required
+                ('INVOKE tokrah set_volume {"level": 101}',
+                 "invalid_params"),          # above max
+                ('INVOKE tokrah set_volume {"level": 5, '
+                 '"mode": "loud"}', "invalid_params"),  # enum
+                ('INVOKE tokrah post_reel {"video": "/v/clip.mov"}',
+                 "invalid_params"),          # file accept
+                ('INVOKE files rename_file not-json',
+                 "invalid_params"),
+                ('INVOKE nope whatever {}', "unknown_app"),
+                ('INVOKE files whatever {}', "unknown_action")]:
+            c.send(verb)
+            reply = c.readline()
+            check(f"refused: {verb[:44]} -> {code}",
+                  reply.startswith(f"ERR {code}"), reply)
+
+        # 21d. App error + STATE through the same queue.
+        c.send("INVOKE tokrah explode {}")
+        reply = c.readline()
+        check("app error surfaces code+message",
+              reply.startswith("ERR not_signed_in") and
+              "signed in" in reply, reply)
+        c.send("STATE tokrah")
+        reply = c.readline()
+        check("STATE ok with snapshot",
+              reply.startswith("OK state app=tokrah") and
+              '"signedInAs":"kevon"' in reply, reply)
+        check("STATE routed as __state",
+              sdk_requests[-1]["action"] == "__state")
+
+        # 21e. Sensitive consent: park, PENDING shows it, deny.
+        c.send('INVOKE tokrah send_message {"to": "shan", '
+               '"body": "hi", "token": "s3cr3t-value"}')
+        reply = c.readline()
+        check("sensitive INVOKE parks for consent",
+              reply.startswith("ERR consent_required id="), reply)
+        consent_id = reply.split("id=")[1].split()[0]
+        c.send("PENDING")
+        lines = read_until_final(c)
+        pend = [json.loads(l[8:]) for l in lines
+                if l.startswith("PENDING ")]
+        check("PENDING lists the parked consent",
+              len(pend) == 1 and pend[0]["id"] == consent_id and
+              pend[0]["risk"] == "sensitive" and
+              pend[0]["stage"] == "awaiting", str(pend))
+        check("PENDING redacts secret param",
+              pend[0]["params"]["token"] == "[redacted]" and
+              pend[0]["params"]["body"] == "hi", str(pend))
+        c.send(f"CONSENT {consent_id} deny")
+        reply = c.readline()
+        check("CONSENT deny answers denied",
+              reply.startswith("OK consent denied"), reply)
+        rec = receipts_now()[-1]
+        check("deny receipt: consent=deny, secret redacted",
+              rec["consent"] == "deny" and rec["ok"] is False and
+              rec["params"]["token"] == "[redacted]", str(rec))
+        check("audit has no secret, has risk/consent/god",
+              "s3cr3t-value" not in s21_audit.read_text() and
+              "INVOKE tokrah send_message risk=sensitive "
+              "consent=deny god=off" in s21_audit.read_text())
+
+        # 21f. Always-allow persists, then revoke re-asks.
+        c.send('INVOKE tokrah send_message {"to": "shan", '
+               '"body": "hi", "token": "s3cr3t-value"}')
+        consent_id = c.readline().split("id=")[1].split()[0]
+        c.send(f"CONSENT {consent_id} always")
+        reply = c.readline()
+        check("CONSENT always executes",
+              reply.startswith("OK consent id="), reply)
+        check("result secret echo scrubbed in reply",
+              "s3cr3t-value" not in reply, reply)
+        rec = receipts_now()[-1]
+        check("always receipt scrubbed + consent=always",
+              rec["consent"] == "always" and
+              "s3cr3t-value" not in json.dumps(rec), str(rec))
+        c.send('INVOKE tokrah send_message {"to": "shan", '
+               '"body": "again"}')
+        reply = c.readline()
+        check("always-allow runs without asking",
+              reply.startswith("OK invoke"), reply)
+        c.send("GRANTS")
+        lines = read_until_final(c)
+        check("GRANTS lists the always entry",
+              any('"action":"send_message"' in l and
+                  '"mode":"always"' in l for l in lines),
+              str(lines))
+        c.send("GRANT tokrah send_message off")
+        reply = c.readline()
+        check("GRANT off revokes", reply.startswith("OK grant"),
+              reply)
+        c.send('INVOKE tokrah send_message {"to": "shan", '
+               '"body": "again"}')
+        reply = c.readline()
+        check("revoked grant asks again",
+              reply.startswith("ERR consent_required"), reply)
+        consent_id = reply.split("id=")[1].split()[0]
+        c.send(f"CONSENT {consent_id} allow")
+        reply = c.readline()
+        check("CONSENT allow executes (tap)",
+              reply.startswith("OK consent id="), reply)
+        check("tap receipt consent=tap",
+              receipts_now()[-1]["consent"] == "tap")
+
+        # 21g. Tier never + destructive always refused.
+        c.send("GRANT tokrah sensitive never")
+        check("GRANT tier never ok",
+              c.readline().startswith("OK grant"))
+        c.send('INVOKE tokrah post_reel {"video": "/v/clip.mp4"}')
+        reply = c.readline()
+        check("never tier refuses invoke",
+              reply.startswith("ERR grant_never"), reply)
+        c.send("GRANT tokrah sensitive off")
+        c.readline()
+        c.send("GRANT files destructive always")
+        reply = c.readline()
+        check("destructive always-allow refused at GRANT",
+              reply.startswith("ERR mode always"), reply)
+        c.send('INVOKE files delete_file {"path": "/a/b.jpg"}')
+        reply = c.readline()
+        check("destructive parks (standard mode, one step)",
+              reply.startswith("ERR consent_required"), reply)
+        consent_id = reply.split("id=")[1].split()[0]
+        c.send(f"CONSENT {consent_id} always")
+        reply = c.readline()
+        check("destructive CONSENT always refused, still pending",
+              reply.startswith("ERR always_refused"), reply)
+        c.send(f"CONSENT {consent_id} allow")
+        reply = c.readline()
+        check("destructive allow executes in standard mode",
+              reply.startswith("OK consent id="), reply)
+
+        # 21h. Consent timeout = denied (2 s test timeout).
+        c.send('INVOKE tokrah post_reel {"video": "/v/clip.mp4", '
+               '"caption": "hi"}')
+        reply = c.readline()
+        check("timeout case parks",
+              reply.startswith("ERR consent_required"), reply)
+        time.sleep(2.6)
+        c.send("PENDING")
+        lines = read_until_final(c)
+        check("consent timeout empties PENDING",
+              lines[-1] == "OK pending=0", str(lines))
+        rec = receipts_now()[-1]
+        check("timeout receipt consent=timeout denied",
+              rec["consent"] == "timeout" and rec["ok"] is False,
+              str(rec))
+
+        # 21i. Lock withdraws a parked consent; verbs refuse.
+        c.send('INVOKE tokrah post_reel {"video": "/v/clip.mp4"}')
+        reply = c.readline()
+        consent_id = reply.split("id=")[1].split()[0]
+        fake_bridge.set_locked(True)
+        c.send(f"CONSENT {consent_id} allow")
+        check("locked: CONSENT refuses device locked",
+              c.readline() == "ERR device locked")
+        fake_bridge.set_locked(False)
+        c.send("PENDING")
+        lines = read_until_final(c)
+        check("lock withdrew the parked consent",
+              lines[-1] == "OK pending=0", str(lines))
+        rec = receipts_now()[-1]
+        check("lock receipt consent=locked denied",
+              rec["consent"] == "locked" and rec["ok"] is False,
+              str(rec))
+
+        # 21j. God Mode: destructive two-step; auto-sensitive
+        #      only with the marker field.
+        s21_god_marker.write_text(json.dumps(
+            {"god_mode": True, "enabled_by": "cli"}))
+        c.send("RELOAD")
+        c.readline()
+        c.send('INVOKE files delete_file {"path": "/a/c.jpg"}')
+        reply = c.readline()
+        consent_id = reply.split("id=")[1].split()[0]
+        c.send(f"CONSENT {consent_id} allow")
+        reply = c.readline()
+        check("god destructive allow arms confirm step",
+              reply.startswith("OK consent confirm_required"),
+              reply)
+        c.send("PENDING")
+        lines = read_until_final(c)
+        pend = [json.loads(l[8:]) for l in lines
+                if l.startswith("PENDING ")]
+        check("PENDING stage awaiting_confirm under god",
+              pend and pend[0]["stage"] == "awaiting_confirm" and
+              pend[0]["god"] is True, str(pend))
+        c.send(f"CONSENT {consent_id} confirm")
+        reply = c.readline()
+        check("god destructive confirm executes",
+              reply.startswith("OK consent id="), reply)
+        rec = receipts_now()[-1]
+        check("god receipt consent=confirm god=true",
+              rec["consent"] == "confirm" and rec["god"] is True,
+              str(rec))
+        c.send('INVOKE tokrah send_message {"to": "shan", '
+               '"body": "god"}')
+        reply = c.readline()
+        check("god alone still asks for sensitive",
+              reply.startswith("ERR consent_required"), reply)
+        consent_id = reply.split("id=")[1].split()[0]
+        c.send(f"CONSENT {consent_id} deny")
+        c.readline()
+        s21_god_marker.write_text(json.dumps(
+            {"god_mode": True, "enabled_by": "cli",
+             "god_auto_sensitive": True}))
+        c.send('INVOKE tokrah send_message {"to": "shan", '
+               '"body": "god auto"}')
+        reply = c.readline()
+        check("god_auto_sensitive runs sensitive unasked",
+              reply.startswith("OK invoke"), reply)
+        check("god-auto receipt consent=god-auto",
+              receipts_now()[-1]["consent"] == "god-auto")
+        s21_god_marker.unlink()
+        c.send("RELOAD")
+        c.readline()
+
+        # 21k. Tier permission missing from grant = denied.
+        narrowed = json.loads(s21_grant.read_text())
+        narrowed["permissions"].remove("action.invoke.destructive")
+        s21_grant.write_text(json.dumps(narrowed))
+        c.send("RELOAD")
+        c.readline()
+        c.send('INVOKE files delete_file {"path": "/a/d.jpg"}')
+        reply = c.readline()
+        check("missing tier permission denies",
+              reply.startswith("ERR grant_denied"), reply)
+        shutil.copy(HERE / "grant.json", s21_grant)
+        c.send("RELOAD")
+        c.readline()
+
+        # 21l. Foreground launch + honest action timeout.
+        c.send("INVOKE tokrah never_answers {}")
+        reply = c.readline()
+        check("no result in time -> honest timeout error",
+              reply.startswith("ERR timeout"), reply)
+        check("foreground action launched via appd",
+              "LAUNCH tokrah" in s21_appd.recorded(),
+              str(s21_appd.recorded()))
+
+        # 21m. Memory opt-in.
+        c.send("MEMORY list")
+        lines = read_until_final(c)
+        check("memory default off, empty",
+              lines[-1] == "OK memory=off count=0", str(lines))
+        c.send("MEMORY add likes friday reels")
+        check("memory add refused while off",
+              c.readline().startswith("ERR memory_off"))
+        c.send("MEMORY enable")
+        check("memory enable ok",
+              c.readline() == "OK memory=on count=0")
+        c.send("MEMORY add posts reels on Fridays")
+        reply = c.readline()
+        check("memory add ok with id",
+              reply.startswith("OK memory added id=mem-"), reply)
+        mem_id = reply.split("id=")[1].split()[0]
+        c.send("MEMORY list")
+        lines = read_until_final(c)
+        check("memory list shows entry",
+              any("posts reels on Fridays" in l for l in lines) and
+              lines[-1] == "OK memory=on count=1", str(lines))
+
+        # 21n. Catalog + memory reach a session backend as a
+        #      HISTORY line; INVOKE/STATE OBSERVE lines return.
+        c.send("SELECT invoke-ai")
+        c.readline()
+        c.send('SESSION invoke files search_files {"query": "beach"}')
+        reply = c.readline()
+        check("backend INVOKE session ok",
+              reply.startswith("OK backend=invoke-ai allowed=1"),
+              reply)
+        payload = invoke_payload.read_text()
+        check("catalog delivered as HISTORY line before task",
+              "HISTORY user [system] App action catalog" in payload
+              and "CATALOG {" in payload and
+              '"send_message"' in payload and
+              "system.settings" not in payload, payload[:400])
+        check("memory delivered with catalog (opt-in on)",
+              "MEMORY [" in payload and
+              "posts reels on Fridays" in payload, payload[:400])
+        observe = invoke_observe.read_text().strip()
+        check("backend got OBSERVE ok",
+              observe.startswith("OBSERVE ok app=files "
+                                 "action=search_files"), observe)
+        c.send("SESSION state tokrah")
+        reply = c.readline()
+        check("backend STATE session ok",
+              reply.startswith("OK backend=invoke-ai allowed=1"),
+              reply)
+        observe = invoke_observe.read_text().strip()
+        check("backend got OBSERVE state",
+              observe.startswith("OBSERVE state app=tokrah") and
+              "signedInAs" in observe, observe)
+        c.send('SESSION invoke tokrah send_message '
+               '{"to": "shan", "body": "parked"}')
+        reply = c.readline()
+        check("backend sensitive counts denied (parked)",
+              "allowed=0 denied=1" in reply, reply)
+        observe = invoke_observe.read_text().strip()
+        check("backend got OBSERVE consent_required",
+              observe.startswith("OBSERVE consent_required id="),
+              observe)
+        consent_id = observe.split("id=")[1].split()[0]
+        c.send(f"CONSENT {consent_id} allow")
+        check("shell answers backend-parked consent",
+              c.readline().startswith("OK consent id="))
+        c.send("MEMORY delete " + mem_id)
+        check("memory delete ok",
+              c.readline().startswith("OK memory deleted"))
+        c.send("MEMORY disable")
+        check("memory disable ok",
+              c.readline() == "OK memory=off count=0")
+
+        # 21o. Receipts verb + audit fail-closed.
+        c.send("RECEIPTS 3")
+        lines = read_until_final(c)
+        recs = [json.loads(l[8:]) for l in lines
+                if l.startswith("RECEIPT ")]
+        check("RECEIPTS returns last n as JSON lines",
+              len(recs) == 3 and lines[-1] == "OK receipts=3",
+              str(lines))
+        before = len(sdk_requests)
+        s21_audit.rename(s21 / "audit.bak")
+        s21_audit.mkdir()
+        c.send('INVOKE files search_files {"query": "x"}')
+        reply = c.readline()
+        check("audit unwritable refuses invoke (fail-closed)",
+              reply.startswith("ERR audit_unavailable"), reply)
+        check("fail-closed invoke never reached the app",
+              len(sdk_requests) == before)
+        s21_audit.rmdir()
+        (s21 / "audit.bak").rename(s21_audit)
+        c.close()
+    finally:
+        sdk_stop.set()
+        aid21.send_signal(signal.SIGTERM)
+        try:
+            aid21.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            aid21.kill()
+            aid21.wait()
+        s21_log.close()
+        s21_appd.close()
+        s21_statusd.close()
+
     fake_bridge.close()
 
 

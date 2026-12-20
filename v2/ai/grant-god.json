@@ -10,6 +10,9 @@
     "system.update",
     "file.read",
     "file.write",
-    "cli.exec"
+    "cli.exec",
+    "action.invoke.routine",
+    "action.invoke.sensitive",
+    "action.invoke.destructive"
   ]
 }

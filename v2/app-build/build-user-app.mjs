@@ -42,6 +42,15 @@
 // installs. User builds are NEVER system/protected apps: a manifest
 // claiming system:true or protected:true is refused here (the loader
 // would refuse the install anyway — fail early, with a clear error).
+//
+// Agent actions (A2, @sevynos/agent): a source tree importing
+// '@sevynos/agent' must carry a manifest `agent` block declaring the
+// same catalog (action names + risks) the code declares with
+// declareActions/action — drift fails the build. The validated block
+// is written into the output manifest, so signing v2 covers the menu
+// and its risk labels. This is a validator + drift check, not a
+// generator: the manifest block is authored (or scaffolded) next to
+// the code and the build refuses to ship the two out of sync.
 // User builds are unsigned; the loader installs unsigned normal apps
 // but refuses unsigned shell components (kind shell-component needs
 // a signature — `sevyn shell component apply` builds + signs).
@@ -126,6 +135,200 @@ function validVersion(v) {
 function validColor(c) {
   return typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c);
 }
+
+// --- agent catalog validation (A2) ------------------------------------
+// Schema mirrors agent-sdk.js (param builders + action()) so a block
+// the SDK would produce validates here, and vice versa. Returns a
+// normalized copy (known fields only, defaults filled) for the
+// output manifest, or null when the manifest declares no agent block.
+const AGENT_RISKS = new Set(["routine", "sensitive", "destructive"]);
+const AGENT_PARAM_TYPES = new Set([
+  "string",
+  "number",
+  "boolean",
+  "enum",
+  "file",
+  "path",
+  "user",
+  "money",
+  "secret",
+]);
+function validateAgentParam(actionName, pname, spec) {
+  const where = `manifest.json: agent action '${actionName}' param '${pname}'`;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec))
+    fail(`${where} must be an object`);
+  const allowed = new Set([
+    "type",
+    "required",
+    "describe",
+    "sensitive",
+    "maxLength",
+    "pattern",
+    "min",
+    "max",
+    "values",
+    "accept",
+    "currency",
+  ]);
+  for (const k of Object.keys(spec))
+    if (!allowed.has(k)) fail(`${where}: unknown field '${k}'`);
+  if (!AGENT_PARAM_TYPES.has(spec.type))
+    fail(`${where}: type must be one of ${[...AGENT_PARAM_TYPES].join(", ")}`);
+  const out = { type: spec.type };
+  if (spec.required !== undefined) {
+    if (typeof spec.required !== "boolean") fail(`${where}: required must be a boolean`);
+    out.required = spec.required;
+  }
+  if (spec.describe !== undefined) {
+    if (typeof spec.describe !== "string" || spec.describe.length > 500)
+      fail(`${where}: describe must be a string (<=500 chars)`);
+    out.describe = spec.describe;
+  }
+  if (spec.sensitive !== undefined) {
+    if (typeof spec.sensitive !== "boolean") fail(`${where}: sensitive must be a boolean`);
+    out.sensitive = spec.sensitive;
+  }
+  if (spec.type === "secret") out.sensitive = true;
+  if (spec.maxLength !== undefined) {
+    if (spec.type !== "string") fail(`${where}: maxLength only applies to string params`);
+    if (!Number.isInteger(spec.maxLength) || spec.maxLength < 1)
+      fail(`${where}: maxLength must be a positive integer`);
+    out.maxLength = spec.maxLength;
+  }
+  if (spec.pattern !== undefined) {
+    if (spec.type !== "string") fail(`${where}: pattern only applies to string params`);
+    if (typeof spec.pattern !== "string") fail(`${where}: pattern must be a string`);
+    try {
+      new RegExp(spec.pattern);
+    } catch (e) {
+      fail(`${where}: pattern is not a valid regex: ${e.message}`);
+    }
+    out.pattern = spec.pattern;
+  }
+  for (const k of ["min", "max"]) {
+    if (spec[k] !== undefined) {
+      if (spec.type !== "number") fail(`${where}: ${k} only applies to number params`);
+      if (typeof spec[k] !== "number" || !Number.isFinite(spec[k]))
+        fail(`${where}: ${k} must be a finite number`);
+      out[k] = spec[k];
+    }
+  }
+  if (out.min !== undefined && out.max !== undefined && out.min > out.max)
+    fail(`${where}: min must be <= max`);
+  if (spec.type === "enum") {
+    if (
+      !Array.isArray(spec.values) ||
+      spec.values.length === 0 ||
+      spec.values.some((v) => typeof v !== "string" || !v) ||
+      new Set(spec.values).size !== spec.values.length
+    )
+      fail(`${where}: enum values must be unique non-empty strings`);
+    out.values = spec.values.slice();
+  } else if (spec.values !== undefined) {
+    fail(`${where}: values only applies to enum params`);
+  }
+  if (spec.accept !== undefined) {
+    if (spec.type !== "file") fail(`${where}: accept only applies to file params`);
+    if (
+      !Array.isArray(spec.accept) ||
+      spec.accept.some((a) => typeof a !== "string" || !a)
+    )
+      fail(`${where}: accept must be an array of glob strings`);
+    out.accept = spec.accept.slice();
+  }
+  if (spec.currency !== undefined) {
+    if (spec.type !== "money") fail(`${where}: currency only applies to money params`);
+    if (typeof spec.currency !== "string" || !/^[A-Z]{3}$/.test(spec.currency))
+      fail(`${where}: currency must be a 3-letter code (e.g. USD)`);
+    out.currency = spec.currency;
+  }
+  return out;
+}
+function validateAgentBlock(agent, manifestId) {
+  if (agent === undefined) return null;
+  // The system.* namespace is reserved for stock/system actions; a
+  // user app may not claim it by id, and action names may not use
+  // the system_ prefix (the SDK refuses those too).
+  if (
+    typeof manifestId === "string" &&
+    (manifestId.startsWith("system.") || manifestId.startsWith("system_"))
+  )
+    fail(`manifest.json: id '${manifestId}' is in the reserved system.* namespace`);
+  if (!agent || typeof agent !== "object" || Array.isArray(agent))
+    fail("manifest.json: agent must be an object");
+  for (const k of Object.keys(agent))
+    if (!["sdk", "description", "actions"].includes(k))
+      fail(`manifest.json: agent: unknown field '${k}' (allowed: sdk, description, actions)`);
+  if (agent.sdk !== 1)
+    fail(`manifest.json: agent.sdk must be 1 (got '${agent.sdk}')`);
+  if (
+    typeof agent.description !== "string" ||
+    agent.description.length < 1 ||
+    agent.description.length > 500
+  )
+    fail("manifest.json: agent.description must be a string (1..500 chars)");
+  if (!Array.isArray(agent.actions) || agent.actions.length < 1 || agent.actions.length > 64)
+    fail("manifest.json: agent.actions must be an array of 1..64 actions");
+  const names = new Set();
+  const actions = agent.actions.map((a) => {
+    if (!a || typeof a !== "object" || Array.isArray(a))
+      fail("manifest.json: agent action must be an object");
+    for (const k of Object.keys(a))
+      if (!["name", "description", "risk", "foreground", "params", "undo"].includes(k))
+        fail(`manifest.json: agent action: unknown field '${k}'`);
+    if (typeof a.name !== "string" || !/^[a-z][a-z0-9_]*$/.test(a.name))
+      fail(`manifest.json: agent action name '${a.name}' must be snake_case`);
+    if (a.name.startsWith("system_"))
+      fail(`manifest.json: agent action '${a.name}' is in the reserved system_ namespace`);
+    if (names.has(a.name)) fail(`manifest.json: duplicate agent action '${a.name}'`);
+    names.add(a.name);
+    if (
+      typeof a.description !== "string" ||
+      a.description.length < 1 ||
+      a.description.length > 500
+    )
+      fail(`manifest.json: agent action '${a.name}' needs a plain-English description`);
+    const risk = a.risk === undefined ? "routine" : a.risk;
+    if (!AGENT_RISKS.has(risk))
+      fail(
+        `manifest.json: agent action '${a.name}' risk must be routine|sensitive|destructive`,
+      );
+    if (a.foreground !== undefined && typeof a.foreground !== "boolean")
+      fail(`manifest.json: agent action '${a.name}' foreground must be a boolean`);
+    const params = {};
+    if (a.params !== undefined) {
+      if (!a.params || typeof a.params !== "object" || Array.isArray(a.params))
+        fail(`manifest.json: agent action '${a.name}' params must be an object`);
+      const entries = Object.entries(a.params);
+      if (entries.length > 32)
+        fail(`manifest.json: agent action '${a.name}' has too many params (max 32)`);
+      for (const [pname, pspec] of entries) {
+        if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(pname))
+          fail(`manifest.json: agent action '${a.name}' param '${pname}' has a bad name`);
+        params[pname] = validateAgentParam(a.name, pname, pspec);
+      }
+    }
+    const out = {
+      name: a.name,
+      description: a.description,
+      risk,
+      foreground: a.foreground === true,
+      params,
+    };
+    if (a.undo !== undefined) {
+      if (typeof a.undo !== "string" || !/^[a-z][a-z0-9_]*$/.test(a.undo))
+        fail(`manifest.json: agent action '${a.name}' undo must name another action`);
+      out.undo = a.undo;
+    }
+    return out;
+  });
+  for (const a of actions)
+    if (a.undo !== undefined && !names.has(a.undo))
+      fail(
+        `manifest.json: agent action '${a.name}' undo '${a.undo}' is not a declared action`,
+      );
+  return { sdk: 1, description: agent.description, actions };
+}
 function validateManifest(raw) {
   let m;
   try {
@@ -146,11 +349,12 @@ function validateManifest(raw) {
     "renderer",
     "kind",
     "slot",
+    "agent",
   ]);
   for (const k of Object.keys(m)) {
     if (!allowed.has(k))
       fail(
-        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot)`,
+        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot, agent)`,
       );
   }
   if (m.system === true || m.protected === true)
@@ -217,6 +421,7 @@ function validateManifest(raw) {
     permissions: m.permissions || [],
     singleInstance: m.singleInstance !== undefined ? m.singleInstance : true,
     renderer: m.renderer !== undefined ? m.renderer : "reconciler",
+    agent: validateAgentBlock(m.agent, m.id),
   };
 }
 
@@ -318,6 +523,94 @@ function collectAssets(assetsDir) {
   return out;
 }
 
+// --- agent drift check (A2) -------------------------------------------
+// Static scan of the app source (entry + sibling modules, excluding
+// node_modules/assets): does it import '@sevynos/agent', and which
+// action("name", {risk: "..."}) declarations does it make? Names and
+// risks must be string literals — the catalog is signed, so the build
+// refuses a declaration it cannot read exactly rather than guessing.
+// (Full extraction/generation from declareActions is deliberately not
+// attempted: the manifest block is the authored catalog, this check
+// keeps code and catalog from drifting apart.)
+function collectSourceFiles(dir, rel, out) {
+  for (const name of readdirSync(dir).sort()) {
+    if (name === "node_modules" || name === "assets" || name.startsWith("."))
+      continue;
+    const p = join(dir, name);
+    const r = rel ? rel + "/" + name : name;
+    const st = lstatSync(p);
+    if (st.isDirectory()) collectSourceFiles(p, r, out);
+    else if (st.isFile() && /\.(tsx?|jsx?)$/.test(name) && out.length < 512)
+      out.push({ rel: r, text: readFileSync(p, "utf8") });
+  }
+  return out;
+}
+function scanAgentSource(srcAbs) {
+  const files = collectSourceFiles(srcAbs, "", []);
+  let importsAgent = false;
+  let declares = false;
+  const actions = new Map(); // name -> risk
+  for (const { rel, text } of files) {
+    if (
+      /(?:from\s+|require\(\s*|import\s+)["']@sevynos\/agent["']/.test(text)
+    )
+      importsAgent = true;
+    if (/\bdeclareActions\s*\(/.test(text)) declares = true;
+    const re = /\baction\s*\(\s*["'`]([a-z][a-z0-9_]*)["'`]\s*,/g;
+    let m;
+    const hits = [];
+    while ((m = re.exec(text)) !== null) hits.push({ name: m[1], at: m.index });
+    for (let i = 0; i < hits.length; i++) {
+      const segEnd = i + 1 < hits.length ? hits[i + 1].at : text.length;
+      // The spec object follows the name; bound the risk search to
+      // this action's segment (next action or 4 KiB, whichever first)
+      // so a later action's risk is never attributed to this one.
+      const seg = text.slice(hits[i].at, Math.min(segEnd, hits[i].at + 4096));
+      const riskLit = seg.match(/\brisk\s*:\s*["'`](routine|sensitive|destructive)["'`]/);
+      let risk = "routine"; // the SDK default when risk is omitted
+      if (riskLit) risk = riskLit[1];
+      else if (/\brisk\s*:/.test(seg))
+        fail(
+          `${rel}: agent action '${hits[i].name}' risk must be a string literal ` +
+            `("routine"|"sensitive"|"destructive") so the signed catalog can be verified`,
+        );
+      if (actions.has(hits[i].name) && actions.get(hits[i].name) !== risk)
+        fail(`${rel}: agent action '${hits[i].name}' declared twice with different risks`);
+      actions.set(hits[i].name, risk);
+    }
+  }
+  return { importsAgent, declares, actions };
+}
+function checkAgentDrift(srcAbs, manifest) {
+  const scan = scanAgentSource(srcAbs);
+  if (!scan.importsAgent && !manifest.agent) return scan;
+  if (scan.importsAgent && !manifest.agent)
+    fail(
+      "source imports '@sevynos/agent' but manifest.json has no agent block — " +
+        "declare the same catalog in manifest.json (agent: {sdk: 1, description, actions}) " +
+        "so it is covered by signing",
+    );
+  if (!scan.importsAgent && manifest.agent)
+    fail(
+      "manifest.json declares agent actions but the source never imports " +
+        "'@sevynos/agent' — the catalog would advertise actions nothing implements",
+    );
+  if (!scan.declares)
+    fail("source imports '@sevynos/agent' but never calls declareActions(...)");
+  const declared = new Map(manifest.agent.actions.map((a) => [a.name, a.risk]));
+  const drift = [];
+  for (const [name, risk] of scan.actions) {
+    if (!declared.has(name)) drift.push(`'${name}' in code, missing from manifest`);
+    else if (declared.get(name) !== risk)
+      drift.push(`'${name}' risk ${risk} in code, ${declared.get(name)} in manifest`);
+  }
+  for (const name of declared.keys())
+    if (!scan.actions.has(name)) drift.push(`'${name}' in manifest, missing from code`);
+  if (drift.length)
+    fail("agent catalog drift between code and manifest.json: " + drift.join("; "));
+  return scan;
+}
+
 // --- main --------------------------------------------------------------
 const srcDir = getArg("--src", "");
 if (!srcDir) fail("usage: build-user-app.mjs --src <dir> [--out <bundle.sevyn>]");
@@ -349,9 +642,16 @@ if (!entryName) fail(`no index.tsx / index.ts / index.js in ${srcDir}`);
   }
 }
 
+const agentScan = checkAgentDrift(srcAbs, manifest);
+
 const toolchain = resolve(
   getArg("--toolchain", process.env.SEVYN_APP_BUILD_TOOLCHAIN || HERE),
 );
+if (agentScan.importsAgent && !existsSync(join(toolchain, "agent-sdk.js")))
+  fail(
+    `toolchain incomplete: agent SDK not found at ${join(toolchain, "agent-sdk.js")} ` +
+      "(the app imports '@sevynos/agent'; stage agent-sdk.js in the toolchain)",
+  );
 const hermesc = resolve(
   getArg("--hermesc", process.env.SEVYN_HERMESC || join(toolchain, "hermesc")),
 );
@@ -497,6 +797,7 @@ if (bundler === "metro") {
       "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
       "sevyn-host": hostModule,
       "@sevynos/shell": join(toolchain, "shell-sdk.js"),
+      "@sevynos/agent": join(toolchain, "agent-sdk.js"),
       "sevyn-map-view": join(rendererDir, "sevyn-map-view.tsx"),
       "sevyn-web-view": join(rendererDir, "sevyn-web-view.tsx"),
       // One map platform slice 1: RN MapLibre API over the
@@ -573,6 +874,9 @@ const outManifest = {
   ...(manifest.kind === "shell-component"
     ? { kind: manifest.kind, slot: manifest.slot }
     : {}),
+  // A2: the validated agent catalog rides in the output manifest so
+  // signing v2 covers it; absent when the app declares no actions.
+  ...(manifest.agent ? { agent: manifest.agent } : {}),
 };
 const entries = [
   {

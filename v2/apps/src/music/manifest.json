@@ -1,9 +1,66 @@
 {
+  "agent": {
+    "actions": [
+      {
+        "description": "Play music, optionally the first match for a search",
+        "foreground": false,
+        "name": "play",
+        "params": {
+          "query": {
+            "describe": "Song, artist or album to play",
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        "risk": "routine"
+      },
+      {
+        "description": "Pause playback",
+        "foreground": false,
+        "name": "pause",
+        "params": {},
+        "risk": "routine"
+      },
+      {
+        "description": "Skip to the next track",
+        "foreground": false,
+        "name": "next_track",
+        "params": {},
+        "risk": "routine"
+      },
+      {
+        "description": "Go back to the previous track",
+        "foreground": false,
+        "name": "previous_track",
+        "params": {},
+        "risk": "routine"
+      },
+      {
+        "description": "Search the music library by song, artist or album",
+        "foreground": false,
+        "name": "search_music",
+        "params": {
+          "query": {
+            "describe": "What to search for",
+            "maxLength": 200,
+            "required": true,
+            "type": "string"
+          }
+        },
+        "risk": "routine"
+      }
+    ],
+    "description": "Music \u2014 play, pause and search your music library.",
+    "sdk": 1
+  },
   "color": "#ec4899",
   "glyph": "M",
   "id": "music",
   "name": "Music",
-  "permissions": ["cli.exec", "status.read"],
+  "permissions": [
+    "cli.exec",
+    "status.read"
+  ],
   "renderer": "fabric",
   "singleInstance": true,
   "version": "2.1.2"

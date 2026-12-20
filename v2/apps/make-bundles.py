@@ -183,6 +183,137 @@ OVERRIDES = {
 }
 
 
+# Typed actions (A3, DESIGN.md §4.1): the manifest `agent` block
+# for each stock app that declares actions. These MUST match the
+# declareActions catalog in the app source exactly (name,
+# description, risk, foreground, params, undo) — the daemon
+# disables an app's actions on mismatch, and
+# test/agent-actions-test.mjs pins the parity. Signing v2 covers
+# the block like the rest of the manifest.
+def _act(name, description, risk, params=None, foreground=False, undo=None):
+    a = {"name": name, "description": description, "risk": risk,
+         "foreground": foreground, "params": params or {}}
+    if undo:
+        a["undo"] = undo
+    return a
+
+
+def _param(type_, required=False, describe=None, **kw):
+    p = {"type": type_}
+    if required:
+        p["required"] = True
+    if describe:
+        p["describe"] = describe
+    p.update(kw)
+    return p
+
+
+AGENT_BLOCKS = {
+    "files": {
+        "sdk": 1,
+        "description": "Files — browse, rename, move, trash and restore your files.",
+        "actions": [
+            _act("list_files", "List the files in a folder", "routine",
+                 {"path": _param("path", describe="Folder to list; defaults to the open folder")}),
+            _act("search_files", "Search file names in a folder", "routine",
+                 {"query": _param("string", True, "Name to search for", maxLength=200),
+                  "path": _param("path", describe="Folder to search; defaults to the open folder")}),
+            _act("rename_file", "Rename a file or folder", "routine",
+                 {"path": _param("path", True, "The file or folder to rename"),
+                  "newName": _param("string", True, "The new name", maxLength=255)},
+                 undo="rename_file"),
+            _act("move_file", "Move a file or folder into another folder", "routine",
+                 {"path": _param("path", True, "The file or folder to move"),
+                  "destination": _param("path", True, "The folder to move it into")},
+                 undo="move_file"),
+            _act("delete_file", "Move a file or folder to the Trash", "destructive",
+                 {"path": _param("path", True, "The file or folder to move to Trash")},
+                 undo="restore_from_trash"),
+            _act("restore_from_trash",
+                 "Restore a file or folder from the Trash to where it came from",
+                 "routine",
+                 {"name": _param("string", True, "The name of the item in the Trash",
+                                 maxLength=255)}),
+        ],
+    },
+    "settings": {
+        "sdk": 1,
+        "description": "Settings — wallpaper, dock position, Wi-Fi networks, and opening panes.",
+        "actions": [
+            _act("set_wallpaper", "Set the desktop wallpaper style", "routine",
+                 {"style": _param("enum", True, "Wallpaper style",
+                                  values=["default", "solid", "cosmic", "minimal",
+                                          "macos", "macos-light", "frost", "glow"]),
+                  "color": _param("string", describe="Solid colour as #rrggbb, for the solid style",
+                                  maxLength=7, pattern="^#[0-9a-fA-F]{6}$")}),
+            _act("set_dock_position", "Move the dock to the bottom, left or right edge",
+                 "routine",
+                 {"position": _param("enum", True, "Dock edge",
+                                     values=["bottom", "left", "right"])}),
+            _act("forget_wifi_network", "Forget a saved Wi-Fi network", "sensitive",
+                 {"ssid": _param("string", True, "Network name to forget", maxLength=64)}),
+            _act("open_section", "Open a Settings section", "routine",
+                 {"section": _param("enum", True, "Settings section to open",
+                                    values=["about", "datetime", "channel", "code",
+                                            "wifi", "relay", "ai", "agent", "activity",
+                                            "appearance", "displays", "power", "sound",
+                                            "notifications", "privacy",
+                                            "accessibility"])},
+                 foreground=True),
+        ],
+    },
+    "music": {
+        "sdk": 1,
+        "description": "Music — play, pause and search your music library.",
+        "actions": [
+            _act("play", "Play music, optionally the first match for a search", "routine",
+                 {"query": _param("string", describe="Song, artist or album to play",
+                                  maxLength=200)}),
+            _act("pause", "Pause playback", "routine"),
+            _act("next_track", "Skip to the next track", "routine"),
+            _act("previous_track", "Go back to the previous track", "routine"),
+            _act("search_music", "Search the music library by song, artist or album",
+                 "routine",
+                 {"query": _param("string", True, "What to search for", maxLength=200)}),
+        ],
+    },
+    "browser": {
+        "sdk": 1,
+        "description": "Browser — open pages, search the web, manage tabs.",
+        "actions": [
+            _act("open_url", "Open a web page in the active tab", "routine",
+                 {"url": _param("string", True, "The address to open", maxLength=2048)},
+                 foreground=True),
+            _act("search_web", "Search the web", "routine",
+                 {"query": _param("string", True, "What to search for", maxLength=500)},
+                 foreground=True),
+            _act("close_tab", "Close a browser tab", "sensitive",
+                 {"tabId": _param("string",
+                                  describe="Tab to close; defaults to the active tab",
+                                  maxLength=128)}),
+        ],
+    },
+    "terminal": {
+        "sdk": 1,
+        "description": "Terminal — read-only system status through the sevyn CLI.",
+        "actions": [
+            _act("list_apps", "List the installed apps", "routine"),
+            _act("get_status",
+                 "Read a system status report (update, AI, network, browser, or code)",
+                 "routine",
+                 {"target": _param("enum", True, "Which status report to read",
+                                   values=["update", "ai", "network", "browser",
+                                           "code"])}),
+        ],
+    },
+}
+
+# Fold the agent blocks into the per-app overrides so every
+# manifest variant (stock, fabric, native) carries them.
+for _app_id, _block in AGENT_BLOCKS.items():
+    OVERRIDES.setdefault(_app_id, {})["agent"] = _block
+
+
 def parse_apps_ts():
     """Parse the APPS entries out of apps.ts.
 
@@ -389,6 +520,7 @@ def main():
     if args.browser_fabric:
         OVERRIDES["browser"] = {
             "permissions": ["cli.exec"],
+            "agent": AGENT_BLOCKS["browser"],
             "renderer": "fabric",
             # Match Store catalog (2.0.1 build 2); bump together.
             "version": "2.0.1",
@@ -476,6 +608,10 @@ def main():
                 "permissions": ov.get("permissions", []),
                 "bundleHash": sha256_hex(app_hbc),
             }
+            if ov.get("agent"):
+                # Typed actions (A3): the signed manifest catalog
+                # the daemon offers backends (DESIGN.md §4.1).
+                manifest["agent"] = ov["agent"]
             if ov.get("renderer"):
                 # Fabric stock app (Music): the loader/host mount
                 # renderer:"fabric" manifests through Fabric.

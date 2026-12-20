@@ -1,9 +1,58 @@
 {
+  "agent": {
+    "actions": [
+      {
+        "description": "Open a web page in the active tab",
+        "foreground": true,
+        "name": "open_url",
+        "params": {
+          "url": {
+            "describe": "The address to open",
+            "maxLength": 2048,
+            "required": true,
+            "type": "string"
+          }
+        },
+        "risk": "routine"
+      },
+      {
+        "description": "Search the web",
+        "foreground": true,
+        "name": "search_web",
+        "params": {
+          "query": {
+            "describe": "What to search for",
+            "maxLength": 500,
+            "required": true,
+            "type": "string"
+          }
+        },
+        "risk": "routine"
+      },
+      {
+        "description": "Close a browser tab",
+        "foreground": false,
+        "name": "close_tab",
+        "params": {
+          "tabId": {
+            "describe": "Tab to close; defaults to the active tab",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "risk": "sensitive"
+      }
+    ],
+    "description": "Browser \u2014 open pages, search the web, manage tabs.",
+    "sdk": 1
+  },
   "color": "#0ea5e9",
   "glyph": "B",
   "id": "browser",
   "name": "Browser",
-  "permissions": ["cli.exec"],
+  "permissions": [
+    "cli.exec"
+  ],
   "renderer": "fabric",
   "singleInstance": true,
   "version": "2.0.1"

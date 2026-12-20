@@ -249,6 +249,14 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   if (moduleName === "sevyn-host") {
     return { type: "sourceFile", filePath: path.join(TOOLCHAIN, "host.ts") };
   }
+  if (moduleName === "@sevynos/agent") {
+    // Agent SDK (declareActions/action/param): staged next to
+    // build-user-app.mjs in the toolchain, like shell-sdk.js.
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "agent-sdk.js"),
+    };
+  }
   if (moduleName === "@sevynos/shell") {
     // Shell-component SDK (useApps/useRunningApps/launchApp/...):
     // staged next to build-user-app.mjs in the toolchain, like

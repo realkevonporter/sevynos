@@ -102,6 +102,7 @@ import type {
   ScrollViewInstance,
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli, parseField } from "./cli";
+import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import {
   symbolPath,
   fileIconPath,
@@ -212,6 +213,140 @@ function listDir(path: string): { entries: Entry[]; error: string | null } {
   }
   return { entries, error: null };
 }
+
+// --- Typed actions (A3) -------------------------------------------
+// The one implementation of each file operation: the menus/dialogs
+// below and the agent action handlers call these same helpers, so
+// an agent invoke can never drift from what the user's tap does.
+function filesRename(path: string, newName: string): { code: number; out: string } {
+  return runCli("sevyn files rename " + q(path) + " " + q(newName));
+}
+function filesMove(source: string, target: string): { code: number; out: string } {
+  return runCli("sevyn files move " + q(source) + " " + q(target));
+}
+function filesTrash(path: string): { code: number; out: string } {
+  return runCli("sevyn files trash " + q(path));
+}
+function filesRestore(name: string): { code: number; out: string } {
+  return runCli("sevyn files trash-restore " + q(name));
+}
+
+// The folder this window is showing, for the agent state snapshot.
+// Updated on every navigation (and at mount); multi-instance Files
+// windows each hold their own bundle state, so this is per-window.
+let agentCurrentFolder = "/data";
+
+function agentFail(out: string, fallback: string): never {
+  throw new ActionError("failed", out.trim() || fallback);
+}
+
+declareActions({
+  description: "Files — browse, rename, move, trash and restore your files.",
+  state: () => ({ currentFolder: agentCurrentFolder }),
+  actions: [
+    action("list_files", {
+      description: "List the files in a folder",
+      risk: "routine",
+      params: {
+        path: param.path({ describe: "Folder to list; defaults to the open folder" }),
+      },
+      run: ({ path }) => {
+        const folder = typeof path === "string" && path !== "" ? path : agentCurrentFolder;
+        const r = listDir(folder);
+        if (r.error) agentFail(r.error, "could not list " + folder);
+        return {
+          folder,
+          entries: r.entries.map((e) => ({
+            name: e.name,
+            kind: e.type === "d" ? "folder" : "file",
+          })),
+        };
+      },
+    }),
+    action("search_files", {
+      description: "Search file names in a folder",
+      risk: "routine",
+      params: {
+        query: param.string({ required: true, maxLength: 200, describe: "Name to search for" }),
+        path: param.path({ describe: "Folder to search; defaults to the open folder" }),
+      },
+      run: ({ query, path }) => {
+        const folder = typeof path === "string" && path !== "" ? path : agentCurrentFolder;
+        const r = listDir(folder);
+        if (r.error) agentFail(r.error, "could not list " + folder);
+        // Same filter as the toolbar live search.
+        const needle = String(query).toLowerCase();
+        return {
+          folder,
+          matches: r.entries
+            .filter((e) => e.name.toLowerCase().includes(needle))
+            .map((e) => ({ name: e.name, kind: e.type === "d" ? "folder" : "file" })),
+        };
+      },
+    }),
+    action("rename_file", {
+      description: "Rename a file or folder",
+      risk: "routine",
+      params: {
+        path: param.path({ required: true, describe: "The file or folder to rename" }),
+        newName: param.string({ required: true, maxLength: 255, describe: "The new name" }),
+      },
+      undo: "rename_file",
+      run: ({ path, newName }) => {
+        const { code, out } = filesRename(String(path), String(newName));
+        if (code !== 0) agentFail(out, "could not rename " + String(path));
+        return { path: joinPath(parentOf(String(path)), String(newName)), name: String(newName) };
+      },
+    }),
+    action("move_file", {
+      description: "Move a file or folder into another folder",
+      risk: "routine",
+      params: {
+        path: param.path({ required: true, describe: "The file or folder to move" }),
+        destination: param.path({ required: true, describe: "The folder to move it into" }),
+      },
+      undo: "move_file",
+      run: ({ path, destination }) => {
+        const target = joinPath(String(destination), baseName(String(path)));
+        if (isPasteIntoSelfOrDescendant(String(path), String(destination))) {
+          agentFail("", "Cannot move a folder into itself.");
+        }
+        const { code, out } = filesMove(String(path), target);
+        if (code !== 0) agentFail(out, "could not move " + String(path));
+        return { path: target };
+      },
+    }),
+    action("delete_file", {
+      description: "Move a file or folder to the Trash",
+      risk: "destructive",
+      params: {
+        path: param.path({ required: true, describe: "The file or folder to move to Trash" }),
+      },
+      undo: "restore_from_trash",
+      run: ({ path }) => {
+        const { code, out } = filesTrash(String(path));
+        if (code !== 0) agentFail(out, "could not delete " + String(path));
+        return { trashed: baseName(String(path)), from: String(path) };
+      },
+    }),
+    action("restore_from_trash", {
+      description: "Restore a file or folder from the Trash to where it came from",
+      risk: "routine",
+      params: {
+        name: param.string({
+          required: true,
+          maxLength: 255,
+          describe: "The name of the item in the Trash",
+        }),
+      },
+      run: ({ name }) => {
+        const { code, out } = filesRestore(String(name));
+        if (code !== 0) agentFail(out, "could not restore " + String(name));
+        return { restored: String(name) };
+      },
+    }),
+  ],
+});
 
 function loadVolumes(): Volume[] {
   const { code, out } = runCli("sevyn files volumes");
@@ -609,6 +744,7 @@ export function Files(): React.ReactElement {
     // close it too — it never survives a listing change).
     setInstallDialog(null);
     setPath(next);
+    agentCurrentFolder = next;
     setEntries(r.entries);
     setSelection(clearSelection());
     // A navigation clears the live search and refreshes the
@@ -983,9 +1119,7 @@ export function Files(): React.ReactElement {
     );
     let moved = 0;
     for (const t of targets) {
-      const { code, out } = runCli(
-        "sevyn files move " + q(t.entry.sourcePath) + " " + q(t.targetPath),
-      );
+      const { code, out } = filesMove(t.entry.sourcePath, t.targetPath);
       if (code !== 0) {
         setError(out.trim() || "could not move " + t.entry.sourceName);
         if (moved > 0) setStatus("Moved " + moved + " of " + targets.length + " items");
@@ -1219,14 +1353,15 @@ export function Files(): React.ReactElement {
     const cross = items.some((entry) => isCrossVolumeMove(entry.sourcePath, path, vols));
     let pasted = 0;
     for (const target of targets) {
-      const { code, out } = runCli(
-        "sevyn files " +
-          verb +
-          " " +
-          q(target.entry.sourcePath) +
-          " " +
-          q(target.targetPath),
-      );
+      const { code, out } =
+        verb === "move"
+          ? filesMove(target.entry.sourcePath, target.targetPath)
+          : runCli(
+              "sevyn files copy " +
+                q(target.entry.sourcePath) +
+                " " +
+                q(target.targetPath),
+            );
       if (code !== 0) {
         setError(out.trim() || "could not paste " + target.entry.sourceName);
         if (pasted > 0)
@@ -1262,9 +1397,9 @@ export function Files(): React.ReactElement {
     let deleted = 0;
     for (const e of picked) {
       const target = joinPath(path, e.name);
-      const { code, out } = runCli(
-        (inTrash ? "sevyn files delete " : "sevyn files trash ") + q(target),
-      );
+      const { code, out } = inTrash
+        ? runCli("sevyn files delete " + q(target))
+        : filesTrash(target);
       if (code !== 0) {
         setError(out.trim() || "could not delete " + e.name);
         if (deleted > 0)
@@ -1292,7 +1427,7 @@ export function Files(): React.ReactElement {
     }
     let restored = 0;
     for (const e of picked) {
-      const { code, out } = runCli("sevyn files trash-restore " + q(e.name));
+      const { code, out } = filesRestore(e.name);
       if (code !== 0) {
         setError(out.trim() || "could not restore " + e.name);
         navigate(path);
@@ -1339,9 +1474,7 @@ export function Files(): React.ReactElement {
       setRenameDialog(null);
       return;
     }
-    const { code, out } = runCli(
-      "sevyn files rename " + q(renameDialog.path) + " " + q(newName),
-    );
+    const { code, out } = filesRename(renameDialog.path, newName);
     setRenameDialog(null);
     if (code !== 0) {
       setError(out.trim() || "could not rename");

@@ -88,6 +88,7 @@ import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { AudiodError, SevynAudio } from "./sevyn-audio";
 import type { AudiodStatus } from "./sevyn-audio";
 import { resolveAccent, selectionTint, tokens, typeStyle, useTheme } from "./theme";
+import { action, declareActions, param, ActionError } from "@sevynos/agent";
 
 const STATUS_POLL_MS = 1000;
 const VOLUME_STEP = 10;
@@ -138,6 +139,69 @@ const IDLE_STATUS: PlaybackStatus = {
 };
 
 const EMPTY_LIBRARY: LibraryResult = { tracks: [], source: "files", error: "" };
+
+// Typed actions (A3): the component registers its own transport
+// functions here on every render, so an agent invoke runs the
+// exact code the on-screen controls run (togglePlay's halves,
+// playNext/playPrevious, the grouped search). Before the first
+// render (or after unmount) the bridge is null and handlers fail
+// honestly instead of faking playback.
+interface MusicAgentBridge {
+  play(query?: string): Promise<Record<string, unknown>>;
+  pause(): Promise<Record<string, unknown>>;
+  next(): Promise<Record<string, unknown>>;
+  previous(): Promise<Record<string, unknown>>;
+  search(query: string): Record<string, unknown>;
+  state(): Record<string, unknown>;
+}
+let musicAgentBridge: MusicAgentBridge | null = null;
+
+function musicBridge(): MusicAgentBridge {
+  if (musicAgentBridge === null) {
+    throw new ActionError("not_ready", "Music is still starting up.");
+  }
+  return musicAgentBridge;
+}
+
+declareActions({
+  description: "Music — play, pause and search your music library.",
+  state: () =>
+    musicAgentBridge !== null ? musicAgentBridge.state() : { playing: false, track: null },
+  actions: [
+    action("play", {
+      description: "Play music, optionally the first match for a search",
+      risk: "routine",
+      params: {
+        query: param.string({ maxLength: 200, describe: "Song, artist or album to play" }),
+      },
+      run: ({ query }) =>
+        musicBridge().play(typeof query === "string" && query !== "" ? query : undefined),
+    }),
+    action("pause", {
+      description: "Pause playback",
+      risk: "routine",
+      run: () => musicBridge().pause(),
+    }),
+    action("next_track", {
+      description: "Skip to the next track",
+      risk: "routine",
+      run: () => musicBridge().next(),
+    }),
+    action("previous_track", {
+      description: "Go back to the previous track",
+      risk: "routine",
+      run: () => musicBridge().previous(),
+    }),
+    action("search_music", {
+      description: "Search the music library by song, artist or album",
+      risk: "routine",
+      params: {
+        query: param.string({ required: true, maxLength: 200, describe: "What to search for" }),
+      },
+      run: ({ query }) => musicBridge().search(String(query)),
+    }),
+  ],
+});
 
 function statusFromAdapter(st: AudiodStatus): PlaybackStatus {
   return {
@@ -617,15 +681,23 @@ export function Music(): React.ReactElement {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPath, radioSlug, status.playing, status.paused]);
 
+  async function resumePlayback(): Promise<void> {
+    const next = await callAudio(() => SevynAudio.resume());
+    if (next !== null) setStatus(next);
+  }
+
+  async function pausePlayback(): Promise<void> {
+    const next = await callAudio(() => SevynAudio.pause());
+    if (next !== null) setStatus(next);
+  }
+
   async function togglePlay(): Promise<void> {
     if (status.paused) {
-      const next = await callAudio(() => SevynAudio.resume());
-      if (next !== null) setStatus(next);
+      await resumePlayback();
       return;
     }
     if (status.playing) {
-      const next = await callAudio(() => SevynAudio.pause());
-      if (next !== null) setStatus(next);
+      await pausePlayback();
       return;
     }
     const track = current ?? tracks[0];
@@ -658,6 +730,65 @@ export function Music(): React.ReactElement {
     const target = prevInQueue(effectiveQueue(), currentPath);
     if (target !== null) await playPath(target, "previous");
   }
+
+  // Typed-actions bridge (A3): registered fresh each render so
+  // the handlers close over current state, exactly like the
+  // on-screen controls do.
+  musicAgentBridge = {
+    state: () => ({
+      playing: status.playing,
+      paused: status.paused,
+      track:
+        current !== null
+          ? { title: current.title, artist: current.artist, path: current.path }
+          : null,
+      positionSec: Math.floor(status.positionSec),
+      durationSec: Math.floor(durationSec),
+    }),
+    play: async (query?: string) => {
+      if (query !== undefined) {
+        const found = searchGroups(tracks, query).tracks;
+        if (found.length === 0) {
+          throw new ActionError("not_found", "No music matches \"" + query + "\".");
+        }
+        await playFromHere(found, found[0], "Search");
+        return { playing: found[0].title, artist: found[0].artist };
+      }
+      if (status.playing) {
+        return { playing: current?.title ?? null, alreadyPlaying: true };
+      }
+      await togglePlay();
+      return { playing: current?.title ?? tracks[0]?.title ?? null };
+    },
+    pause: async () => {
+      if (!status.playing) return { paused: false, alreadyPaused: true };
+      await pausePlayback();
+      return { paused: true, track: current?.title ?? null };
+    },
+    next: async () => {
+      await playNext();
+      return { skipped: "next" };
+    },
+    previous: async () => {
+      await playPrevious();
+      return { skipped: "previous" };
+    },
+    search: (query: string) => {
+      // Same grouped search the search field drives; setting the
+      // query shows the results on screen too.
+      setQuery(query);
+      const groups = searchGroups(tracks, query);
+      return {
+        tracks: groups.tracks.slice(0, 20).map((t) => ({
+          title: t.title,
+          artist: t.artist,
+          album: t.album,
+        })),
+        albums: groups.albums.slice(0, 10).map((a) => a.title),
+        artists: groups.artists.slice(0, 10).map((g) => g.key),
+      };
+    },
+  };
 
   async function stopPlayback(): Promise<void> {
     const next = await callAudio(() => SevynAudio.stop());

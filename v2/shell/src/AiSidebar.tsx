@@ -85,6 +85,14 @@ import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { aiTurnFor, unescapeText } from "./ai-reply";
+import {
+  agentCommands,
+  parsePending,
+  parseReceipts,
+  riskLabel,
+  type AgentReceipt,
+  type PendingConsent,
+} from "./agent-cli";
 import { colorsFor, resolveAccent, selectionTint, type ThemeMode } from "./theme";
 import {
   scrollTo,
@@ -481,6 +489,57 @@ export function AiSidebar(props: {
 
   const width = fullScreen ? size.width : AI_SIDEBAR_WIDTH;
   const godMode = status["ai.god_mode"] === "on";
+  // Typed-actions consent (A4): while the sidebar is open, poll
+  // the daemon for pending consent asks and recent receipts.
+  // Consent is answered only by these shell-rendered buttons
+  // (`sevyn agent consent <id> ...`) — never by conversation text.
+  // Destructive asks under God Mode are two-step: Allow arms the
+  // card, Confirm answers. Self-rescheduling setTimeout (the host
+  // has no setInterval guarantee), stopped on unmount.
+  const [pendingConsents, setPendingConsents] = React.useState<PendingConsent[]>([]);
+  const [agentReceipts, setAgentReceipts] = React.useState<AgentReceipt[]>([]);
+  const [confirmingConsent, setConfirmingConsent] = React.useState<string | null>(null);
+  const refreshConsent = React.useCallback(async (): Promise<void> => {
+    const [pending, receipts] = await Promise.all([
+      runCli(agentCommands.pending),
+      runCli(agentCommands.receipts(10)),
+    ]);
+    if (pending.code === 0) setPendingConsents(parsePending(pending.out));
+    if (receipts.code === 0) setAgentReceipts(parseReceipts(receipts.out));
+  }, []);
+  React.useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      if (stopped) return;
+      void refreshConsent().then(() => {
+        if (!stopped) timer = setTimeout(tick, 1500);
+      });
+    };
+    tick();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [refreshConsent]);
+  const answerConsent = (
+    item: PendingConsent,
+    answer: "allow" | "deny" | "always" | "confirm",
+  ): void => {
+    // Destructive + God Mode: the first Allow only arms the
+    // two-step confirm; nothing is sent to the daemon yet.
+    if (
+      answer === "allow" &&
+      item.risk === "destructive" &&
+      (godMode || item.god) &&
+      confirmingConsent !== item.id
+    ) {
+      setConfirmingConsent(item.id);
+      return;
+    }
+    setConfirmingConsent(null);
+    void runCli(agentCommands.consent(item.id, answer)).then(() => refreshConsent());
+  };
   // Redesign §8 — full-screen is a centred column, not a stretch:
   // the header, message list, and composer all sit in a 680px
   // column (undefined in sidebar mode, so they stretch to 360px),
@@ -1878,6 +1937,198 @@ export function AiSidebar(props: {
           </Text>
         ) : null}
       </ScrollView>
+      {/* Typed-actions consent cards (A4): pending asks pin above
+          the composer so they never scroll away; receipts from
+          the daemon render under them. */}
+      {pendingConsents.length > 0 || agentReceipts.length > 0 ? (
+        <View
+          style={{
+            width: columnWidth,
+            paddingLeft: tokens.topbar.padX,
+            paddingRight: tokens.topbar.padX,
+            paddingBottom: tokens.spacing.buttonGap,
+          }}
+        >
+          {pendingConsents.map((item) => {
+            const destructive = item.risk === "destructive";
+            const confirming =
+              confirmingConsent === item.id || item.stage === "awaiting_confirm";
+            return (
+              <View
+                key={item.id}
+                testID={"agent-consent-" + item.id}
+                style={{
+                  backgroundColor: C.sunken,
+                  borderRadius: tokens.radii.window,
+                  paddingTop: tokens.chat.bubblePadY,
+                  paddingBottom: tokens.chat.bubblePadY,
+                  paddingLeft: tokens.chat.bubblePadX,
+                  paddingRight: tokens.chat.bubblePadX,
+                  marginTop: tokens.spacing.buttonGap,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: tokens.type.caption.size,
+                    fontWeight: "bold",
+                    color: destructive ? (props.mode === "dark" ? tokens.color.danger.textDark : tokens.color.danger.textLight) : ACCENT_FILL,
+                  }}
+                >
+                  {riskLabel(item.risk) +
+                    (item.app !== "" ? " · " + item.app : "") +
+                    (godMode || item.god ? " · GOD" : "")}
+                </Text>
+                <Text
+                  style={{
+                    fontSize: tokens.type.body.size,
+                    color: C.textPrimary,
+                    marginTop: tokens.chat.receiptGap,
+                  }}
+                >
+                  {item.summary}
+                </Text>
+                {Object.entries(item.params).map(([k, v]) => (
+                  <Text
+                    key={k}
+                    style={{
+                      fontSize: tokens.type.caption.size,
+                      color: C.textSecondary,
+                      marginTop: tokens.chat.receiptGap,
+                    }}
+                  >
+                    {k + ": " + (typeof v === "string" ? v : JSON.stringify(v))}
+                  </Text>
+                ))}
+                {confirming ? (
+                  <Text
+                    style={{
+                      fontSize: tokens.type.caption.size,
+                      color: (props.mode === "dark" ? tokens.color.danger.textDark : tokens.color.danger.textLight),
+                      marginTop: tokens.chat.receiptGap,
+                    }}
+                  >
+                    God Mode is on — tap Confirm to go ahead. This cannot be undone
+                    from here.
+                  </Text>
+                ) : null}
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    marginTop: tokens.spacing.buttonGap,
+                  }}
+                >
+                  <Pressable
+                    testID={"agent-consent-allow-" + item.id}
+                    onPress={() =>
+                      answerConsent(item, confirming ? "confirm" : "allow")
+                    }
+                    style={{
+                      minHeight: 44,
+                      paddingLeft: tokens.chat.sendPadX,
+                      paddingRight: tokens.chat.sendPadX,
+                      borderRadius: tokens.radii.button,
+                      backgroundColor: destructive
+                        ? tokens.color.danger[props.mode]
+                        : ACCENT_FILL,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      marginRight: tokens.spacing.buttonGap,
+                      marginBottom: tokens.spacing.buttonGap,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: tokens.type.secondary.size,
+                        color: "#ffffff",
+                        fontWeight: "bold",
+                      }}
+                    >
+                      {confirming ? "Confirm" : "Allow once"}
+                    </Text>
+                  </Pressable>
+                  {item.risk === "sensitive" ? (
+                    <Pressable
+                      testID={"agent-consent-always-" + item.id}
+                      onPress={() => answerConsent(item, "always")}
+                      style={{
+                        minHeight: 44,
+                        paddingLeft: tokens.chat.sendPadX,
+                        paddingRight: tokens.chat.sendPadX,
+                        borderRadius: tokens.radii.button,
+                        backgroundColor: BUBBLE_TINT,
+                        justifyContent: "center",
+                        alignItems: "center",
+                        marginRight: tokens.spacing.buttonGap,
+                        marginBottom: tokens.spacing.buttonGap,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: tokens.type.secondary.size,
+                          color: C.textPrimary,
+                          fontWeight: "bold",
+                        }}
+                      >
+                        Always allow this action
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    testID={"agent-consent-deny-" + item.id}
+                    onPress={() => answerConsent(item, "deny")}
+                    style={{
+                      minHeight: 44,
+                      paddingLeft: tokens.chat.sendPadX,
+                      paddingRight: tokens.chat.sendPadX,
+                      borderRadius: tokens.radii.button,
+                      backgroundColor: BUBBLE_TINT,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      marginBottom: tokens.spacing.buttonGap,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: tokens.type.secondary.size,
+                        color: C.textPrimary,
+                        fontWeight: "bold",
+                      }}
+                    >
+                      Don&apos;t allow
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            );
+          })}
+          {agentReceipts.slice(-5).map((r, i) => (
+            <View
+              key={i}
+              style={{ flexDirection: "row", marginTop: tokens.chat.receiptGap }}
+            >
+              <Text
+                style={{
+                  fontSize: tokens.type.caption.size,
+                  color: r.ok === false ? (props.mode === "dark" ? tokens.color.danger.textDark : tokens.color.danger.textLight) : ACCENT_FILL,
+                }}
+              >
+                {r.ok === false ? "✕" : "✓"}
+              </Text>
+              <Text
+                style={{
+                  fontSize: tokens.type.caption.size,
+                  color: C.textMuted,
+                  marginLeft: tokens.chat.receiptCheckGap,
+                  flex: 1,
+                }}
+              >
+                {r.summary}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
       {/* P9c: the composer belongs to the chat view — the list
           view has no input, only the "New conversation" row. */}
       {view === "chat" ? (
