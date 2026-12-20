@@ -223,6 +223,10 @@ class Painter {
                       uint8_t a);
 
   int width_, height_;
+  // Reused backdrop-blur scratch (drawBackdropBlur): allocating
+  // two float planes per blur per present churned megabytes at
+  // frame rate during dock hover on the CPU path.
+  std::vector<float> blurScratchA_, blurScratchB_;
   int shmFd_ = -1;
   uint8_t* pixels_ = nullptr;
   size_t size_ = 0;

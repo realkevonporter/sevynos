@@ -536,6 +536,10 @@ class GenesisPresenter {
   int texRect_ = -1, texRadius_ = -1;
   int texBlurStep_ = -1;
   uint32_t blurTex_ = 0;
+  // Allocated size of blurTex_ (full surface, so screen-space UVs
+  // stay valid); 0 = not allocated yet. The backdrop copy itself
+  // is sub-rect only (see present() BackdropBlur).
+  int blurTexW_ = 0, blurTexH_ = 0;
   // Rounded-clip uniforms (both programs): up to kMaxRoundedClips
   // rounded clips as SDF coverage; square clips ride the scissor.
   static constexpr int kMaxRoundedClips = 8;

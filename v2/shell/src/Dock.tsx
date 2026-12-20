@@ -332,6 +332,206 @@ export function dockTileCentersVertical(
   return centers;
 }
 
+// One tile's face (monogram + real icon). Module-level so the
+// memoized DockTile below can reuse it; the corner radius is
+// the desktop-icon bucket's radius scaled from the RESTING
+// tile (bucketing by the magnified size flipped medium->large
+// at 57px mid-hover, a visible corner jump).
+function TileFace(props: {
+  app: ShellApp;
+  ts: number;
+  tile: number;
+  mode: ThemeMode;
+}): React.ReactElement {
+  const { app, ts, tile, mode } = props;
+  const radius = (appIconSizeFor(tile).iconRadius * ts) / tile;
+  return (
+    <View
+      style={{
+        width: ts,
+        height: ts,
+        backgroundColor: app.color,
+        borderRadius: radius,
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: Math.max(16, ts * 0.44),
+          fontWeight: "bold",
+          color: "#ffffff",
+          textAlign: "center",
+        }}
+      >
+        {app.glyph}
+      </Text>
+      {/* Real icon over the monogram: a missing file
+          draws nothing, so the monogram shows. */}
+      <Image
+        source={iconPath(app.id, mode)}
+        style={{
+          position: "absolute",
+          left: -ts * 0.06,
+          top: -ts * 0.06,
+          width: ts * 1.12,
+          height: ts * 1.12,
+        }}
+      />
+      {bundleIconPath(app, mode) ? (
+        <Image
+          source={bundleIconPath(app, mode) as string}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: ts,
+            height: ts,
+          }}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+interface DockTileProps {
+  app: ShellApp;
+  appIndex: number;
+  index: number;
+  // Face size, quantized to 0.05px by the parent so unchanged
+  // tiles compare equal and memo skips them.
+  ts: number;
+  tile: number;
+  position: DockPosition;
+  mode: ThemeMode;
+  badgeCount: number;
+  badgeSize: number;
+  dotColor: string;
+  onPressTile(app: ShellApp, appIndex: number, ev: PressEvent): void;
+  onContextTile(appId: string, ev: ContextMenuEvent): void;
+}
+
+// Memoized tile (2026-12-20 hover perf): magnification state
+// lives in Dock, so every easing frame re-rendered every tile
+// (face + monogram text + two images + badge + dot) even
+// though only the ~5 faces inside the falloff radius change.
+// With ts quantized, far tiles' props are identical frame to
+// frame and React skips them entirely — only changed faces
+// repaint. Slot/dot/face geometry is exactly the pre-memo
+// inline JSX.
+const DockTile = React.memo(function DockTile(
+  props: DockTileProps,
+): React.ReactElement {
+  const { app, ts, tile, position, index } = props;
+  const vertical = position !== "bottom";
+  const slotStyle = vertical
+    ? {
+        height: tile,
+        marginTop: index === 0 ? 0 : DOCK_GAP,
+        flexDirection: "row",
+        alignItems: "center",
+        flexShrink: 0,
+      }
+    : {
+        width: tile,
+        marginLeft: index === 0 ? 0 : DOCK_GAP,
+        flexDirection: "column",
+        alignItems: "center",
+        flexShrink: 0,
+      };
+  const dotStyle =
+    position === "left"
+      ? {
+          width: DOCK_DOT,
+          height: DOCK_DOT,
+          marginRight: DOCK_DOT_GAP,
+          marginLeft: 0,
+          borderRadius: DOCK_DOT / 2,
+          backgroundColor: props.dotColor,
+        }
+      : position === "right"
+        ? {
+            width: DOCK_DOT,
+            height: DOCK_DOT,
+            marginRight: 0,
+            marginLeft: DOCK_DOT_GAP,
+            borderRadius: DOCK_DOT / 2,
+            backgroundColor: props.dotColor,
+          }
+        : {
+            width: DOCK_DOT,
+            height: DOCK_DOT,
+            marginTop: DOCK_DOT_GAP,
+            borderRadius: DOCK_DOT / 2,
+            backgroundColor: props.dotColor,
+          };
+  const faceStyle =
+    position === "left"
+      ? { position: "absolute", left: 0, top: (tile - ts) / 2, width: ts, height: ts }
+      : position === "right"
+        ? {
+            position: "absolute",
+            right: 0,
+            top: (tile - ts) / 2,
+            width: ts,
+            height: ts,
+          }
+        : {
+            position: "absolute",
+            left: (tile - ts) / 2,
+            bottom: 0,
+            width: ts,
+            height: ts,
+          };
+  const badgeRight =
+    position === "left" ? tile - ts - 3 : position === "right" ? -3 : (tile - ts) / 2 - 3;
+  const badgeTop = vertical ? (tile - ts) / 2 - 3 : tile - ts - 3;
+  const badgeSize = props.badgeSize;
+  return (
+    <View style={slotStyle}>
+      {position === "left" ? <View style={dotStyle} /> : null}
+      <Pressable
+        onPress={(ev: PressEvent) => props.onPressTile(app, props.appIndex, ev)}
+        onContextMenu={(ev: ContextMenuEvent) => props.onContextTile(app.id, ev)}
+        style={{ width: tile, height: tile }}
+      >
+        <View style={faceStyle}>
+          <TileFace app={app} ts={ts} tile={tile} mode={props.mode} />
+        </View>
+        {props.badgeCount > 0 ? (
+          <View
+            style={{
+              position: "absolute",
+              right: badgeRight,
+              top: badgeTop,
+              minWidth: badgeSize,
+              height: badgeSize,
+              borderRadius: badgeSize / 2,
+              backgroundColor: "#ff3b30",
+              justifyContent: "center",
+              alignItems: "center",
+              paddingLeft: 4,
+              paddingRight: 4,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: badgeSize === 22 ? 13 : 11,
+                fontWeight: "bold",
+                color: "#ffffff",
+                textAlign: "center",
+              }}
+            >
+              {props.badgeCount > 99 ? "99+" : String(props.badgeCount)}
+            </Text>
+          </View>
+        ) : null}
+      </Pressable>
+      {position === "left" ? null : <View style={dotStyle} />}
+    </View>
+  );
+});
+
 export function Dock(props: DockProps): React.ReactElement {
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
   const surfaceWidth = size.width;
@@ -414,17 +614,36 @@ export function Dock(props: DockProps): React.ReactElement {
     const cur = magRef.current;
     const target = magTargetRef.current;
     if (!cur) return;
-    const axis = cur.axis + (target.axis - cur.axis) * 0.55;
-    const amp = cur.amp + (target.amp - cur.amp) * 0.5;
+    // Snappy (2026-12-20 GF65: slow + fans): the old 0.55/0.5
+    // coefficients lagged the pointer by several frames once
+    // present cost is counted, and the 0.05px/0.002 settle
+    // thresholds kept the loop presenting an invisible tail.
+    // 0.72/0.62 reaches the pointer in ~3 frames; settling at
+    // 0.2px/0.008 is sub-pixel on every face.
+    const axis = cur.axis + (target.axis - cur.axis) * 0.72;
+    const amp = cur.amp + (target.amp - cur.amp) * 0.62;
     const settled =
-      Math.abs(target.axis - axis) < 0.05 && Math.abs(target.amp - amp) < 0.002;
+      Math.abs(target.axis - axis) < 0.2 && Math.abs(target.amp - amp) < 0.008;
     const next = settled
       ? target.amp <= 0
         ? null
         : { axis: target.axis, amp: target.amp }
       : { axis, amp };
     magRef.current = next;
-    setMag(next);
+    // Present only when a face would visibly change: quantize
+    // the displayed axis to 0.25px and amplitude to 0.01 (peak
+    // face step ~0.16px) and skip the state update when the
+    // quantized value is unchanged — a slow pointer creep no
+    // longer re-renders/re-presents the whole shell surface
+    // for sub-pixel motion. The settled frame always presents
+    // exact, so resting/peak geometry is unchanged.
+    setMag((prev) => {
+      if (settled || next === null || prev === null) return next;
+      const qAxis = Math.round(next.axis * 4) / 4;
+      const qAmp = Math.round(next.amp * 100) / 100;
+      if (prev.axis === qAxis && prev.amp === qAmp) return prev;
+      return { axis: qAxis, amp: qAmp };
+    });
     if (!settled) magTimerRef.current = setTimeout(stepMag, 16);
   }, []);
   React.useEffect(
@@ -585,6 +804,33 @@ export function Dock(props: DockProps): React.ReactElement {
         })()
       : props.apps;
 
+  // Stable tile handlers for the memoized DockTile: identity
+  // must not change across magnification frames or memo never
+  // hits. The ref always holds the latest closures.
+  const tileHandlersRef = React.useRef({
+    onLaunch: props.onLaunch,
+    onTileContextMenu: props.onTileContextMenu,
+    beginDrag: reorder.beginDrag,
+  });
+  tileHandlersRef.current = {
+    onLaunch: props.onLaunch,
+    onTileContextMenu: props.onTileContextMenu,
+    beginDrag: reorder.beginDrag,
+  };
+  const onPressTile = React.useCallback(
+    (app: ShellApp, appIndex: number, ev: PressEvent) => {
+      pressedIdRef.current = app.id;
+      if (!tileHandlersRef.current.beginDrag(ev, appIndex))
+        tileHandlersRef.current.onLaunch(app.id);
+    },
+    [],
+  );
+  const onContextTile = React.useCallback(
+    (appId: string, ev: ContextMenuEvent) =>
+      tileHandlersRef.current.onTileContextMenu(appId, ev),
+    [],
+  );
+
   // One tile's face (monogram + real icon), shared by the tile in
   // the row and the floating tile mid-drag. The corner radius is
   // the desktop-icon bucket's radius (theme.appIconSizeFor), so a
@@ -593,57 +839,7 @@ export function Dock(props: DockProps): React.ReactElement {
   // tile is the app's own flat colour (the fallback) under its
   // real icon PNG.
   function tileFace(app: ShellApp, ts: number): React.ReactElement {
-    // Radius scales with the face from the RESTING tile's bucket:
-    // bucketing by the magnified size flipped medium->large at
-    // 57px mid-hover, a visible corner jump.
-    const radius = (appIconSizeFor(tile).iconRadius * ts) / tile;
-    return (
-      <View
-        style={{
-          width: ts,
-          height: ts,
-          backgroundColor: app.color,
-          borderRadius: radius,
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        <Text
-          style={{
-            fontSize: Math.max(16, ts * 0.44),
-            fontWeight: "bold",
-            color: "#ffffff",
-            textAlign: "center",
-          }}
-        >
-          {app.glyph}
-        </Text>
-        {/* Real icon over the monogram: a missing file
-            draws nothing, so the monogram shows. */}
-        <Image
-          source={iconPath(app.id, props.mode ?? "dark")}
-          style={{
-            position: "absolute",
-            left: -ts * 0.06,
-            top: -ts * 0.06,
-            width: ts * 1.12,
-            height: ts * 1.12,
-          }}
-        />
-        {bundleIconPath(app, props.mode ?? "dark") ? (
-          <Image
-            source={bundleIconPath(app, props.mode ?? "dark") as string}
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              width: ts,
-              height: ts,
-            }}
-          />
-        ) : null}
-      </View>
-    );
+    return <TileFace app={app} ts={ts} tile={tile} mode={props.mode ?? "dark"} />;
   }
 
   // Axis-aware slot/dot/face shapes. Bottom values are exactly
@@ -686,40 +882,6 @@ export function Dock(props: DockProps): React.ReactElement {
           backgroundColor: color,
         };
   const runningDot = (color: string) => <View style={dotStyle(color)} />;
-  const faceStyle = (ts: number) =>
-    position === "left"
-      ? {
-          position: "absolute",
-          left: 0,
-          top: (tile - ts) / 2,
-          width: ts,
-          height: ts,
-        }
-      : position === "right"
-        ? {
-            position: "absolute",
-            right: 0,
-            top: (tile - ts) / 2,
-            width: ts,
-            height: ts,
-          }
-        : {
-            position: "absolute",
-            left: (tile - ts) / 2,
-            bottom: 0,
-            width: ts,
-            height: ts,
-          };
-  // Badge offsets follow the face's top-right corner.
-  const badgeRight = (ts: number) =>
-    position === "left"
-      ? tile - ts - 3
-      : position === "right"
-        ? -3
-        : (tile - ts) / 2 - 3;
-  const badgeTop = (ts: number) =>
-    vertical ? (tile - ts) / 2 - 3 : tile - ts - 3;
-
   return (
     <View
       style={
@@ -767,9 +929,17 @@ export function Dock(props: DockProps): React.ReactElement {
               index — the pill keeps its size, so nothing else
               shifts. Outside a drag this is the app order. */}
           {preview.map((entry, i) => {
+            // Quantized to 0.05px: unchanged faces compare
+            // equal in DockTile's memo and skip re-render.
             const ts =
               mag !== null && !dragging
-                ? magnifiedTileSize(mag.axis - (centers[i] ?? mag.axis), tile, mag.amp)
+                ? Math.round(
+                    magnifiedTileSize(
+                      mag.axis - (centers[i] ?? mag.axis),
+                      tile,
+                      mag.amp,
+                    ) * 20,
+                  ) / 20
                 : tile;
             if (entry === null) {
               return (
@@ -808,74 +978,21 @@ export function Dock(props: DockProps): React.ReactElement {
                 : "#ffffff"
               : "#00000000";
             return (
-              <View
+              <DockTile
                 key={app.id}
-                // Fixed slot: magnification grows only the face
-                // inside, never the slot — pill size, slot
-                // centers, and the dot never move.
-                style={slotStyle(i)}
-              >
-                {position === "left" ? runningDot(dotColor) : null}
-                <Pressable
-                  // A press arms the reorder drag (gap unit 17): a
-                  // drag follows the pointer, a plain press launches
-                  // at release time through the hook's onClick, and
-                  // a keyboard press (no position) launches at once.
-                  onPress={(ev: PressEvent) => {
-                    pressedIdRef.current = app.id;
-                    if (!reorder.beginDrag(ev, appIndex)) props.onLaunch(app.id);
-                  }}
-                  // A right-click dispatches onContextMenu, not
-                  // onPress (renderer, unit 9), so this never
-                  // launches the app — the shell opens the menu.
-                  onContextMenu={(ev: ContextMenuEvent) =>
-                    props.onTileContextMenu(app.id, ev)
-                  }
-                  style={{
-                    width: tile,
-                    height: tile,
-                  }}
-                >
-                  {/* Magnified face: absolutely positioned,
-                      bottom-anchored and centered over the fixed
-                      slot, overflowing it — neighbours and the
-                      pill do not move. */}
-                  <View style={faceStyle(ts)}>{tileFace(app, ts)}</View>
-                  {badgeCount > 0 ? (
-                    <View
-                      style={{
-                        position: "absolute",
-                        right: badgeRight(ts),
-                        top: badgeTop(ts),
-                        minWidth: badgeSize,
-                        height: badgeSize,
-                        borderRadius: badgeSize / 2,
-                        backgroundColor: "#ff3b30",
-                        justifyContent: "center",
-                        alignItems: "center",
-                        paddingLeft: 4,
-                        paddingRight: 4,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: badgeSize === 22 ? 13 : 11,
-                          fontWeight: "bold",
-                          color: "#ffffff",
-                          textAlign: "center",
-                        }}
-                      >
-                        {badgeCount > 99 ? "99+" : String(badgeCount)}
-                      </Text>
-                    </View>
-                  ) : null}
-                </Pressable>
-                {/* The dot spacer keeps every slot the same size
-                    so tiles stay aligned whether or not the app is
-                    running. On a left dock it already rendered
-                    before the tile (edge side). */}
-                {position === "left" ? null : runningDot(dotColor)}
-              </View>
+                app={app}
+                appIndex={appIndex}
+                index={i}
+                ts={ts}
+                tile={tile}
+                position={position}
+                mode={props.mode ?? "dark"}
+                badgeCount={badgeCount}
+                badgeSize={badgeSize}
+                dotColor={dotColor}
+                onPressTile={onPressTile}
+                onContextTile={onContextTile}
+              />
             );
           })}
           {/* Minimized windows (gap unit 36): a separator, then one
