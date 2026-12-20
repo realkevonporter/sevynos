@@ -88,6 +88,9 @@ const DEDICATED = {
   "react-native-screens": "stub-screens.js",
   "@expo/vector-icons": "stub-vector-icons.js",
   "@legendapp/list": "stub-legend-list.js",
+  "react-native-svg": "stub-svg.js",
+  "@shopify/react-native-skia": "stub-skia.js",
+  "expo-blur": "stub-expo-blur.js",
 };
 
 // Host components: real RN's are Fabric components (B1); until then

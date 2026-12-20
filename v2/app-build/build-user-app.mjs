@@ -30,7 +30,9 @@
 // TextInput string constants), plus the P1-B stub set (stubs/ next to
 // this script): react-native-reanimated, react-native-gesture-handler,
 // react-native-safe-area-context, react-native-screens,
-// @expo/vector-icons — file copies of the Tokrah stubs. Gesture,
+// @expo/vector-icons, @legendapp/list, react-native-svg,
+// @shopify/react-native-skia, expo-blur — file copies of the
+// Tokrah stubs. Gesture,
 // safe-area and screens are byte-identical to Tokrah's (nav slice:
 // real recognisers, host safe-area metrics, freeze/detents);
 // reanimated + bottom-sheet are byte-identical too (real slice:
@@ -692,6 +694,9 @@ for (const [label, p] of [
   ["react-native shim", join(toolchain, "react-native.js")],
   ["list virtualization", join(toolchain, "list-scroll.js")],
   ["legend-list stub", join(toolchain, "stubs", "stub-legend-list.js")],
+  ["svg stub", join(toolchain, "stubs", "stub-svg.js")],
+  ["skia stub", join(toolchain, "stubs", "stub-skia.js")],
+  ["expo-blur stub", join(toolchain, "stubs", "stub-expo-blur.js")],
   ["reanimated stub", join(toolchain, "stubs", "stub-reanimated.js")],
   ["bottom-sheet stub", join(toolchain, "stubs", "stub-bottom-sheet.js")],
   ["gesture-handler stub", join(toolchain, "stubs", "stub-gesture-handler.js")],
@@ -820,6 +825,9 @@ if (bundler === "metro") {
       "react-native-screens": join(toolchain, "stubs", "stub-screens.js"),
       "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
       "@legendapp/list": join(toolchain, "stubs", "stub-legend-list.js"),
+      "react-native-svg": join(toolchain, "stubs", "stub-svg.js"),
+      "@shopify/react-native-skia": join(toolchain, "stubs", "stub-skia.js"),
+      "expo-blur": join(toolchain, "stubs", "stub-expo-blur.js"),
       "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
       "sevyn-host": hostModule,
       "@sevynos/shell": join(toolchain, "shell-sdk.js"),

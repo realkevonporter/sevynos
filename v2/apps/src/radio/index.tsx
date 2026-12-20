@@ -12,6 +12,7 @@
 
 import * as React from "react";
 import { AppRegistry, Pressable, Text, View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { Radio } from "./Radio";
 import { tokens } from "./tokens";
 
@@ -98,10 +99,15 @@ class RadioErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBounda
 }
 
 function RadioRoot(): React.ReactElement {
+  // Gesture Handler root: the slider/waveform/sheet pan recognisers
+  // attach under it (SevynOS JS implementation, same contract as
+  // upstream RNGH).
   return (
-    <RadioErrorBoundary>
-      <Radio />
-    </RadioErrorBoundary>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <RadioErrorBoundary>
+        <Radio />
+      </RadioErrorBoundary>
+    </GestureHandlerRootView>
   );
 }
 

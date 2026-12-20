@@ -61,6 +61,13 @@ declare module "react-native" {
     right?: number | string;
     top?: number | string;
     width?: number | string;
+    opacity?: number;
+    transform?: Array<
+      | { translateX: number }
+      | { translateY: number }
+      | { scale: number }
+      | { rotate: string }
+    >;
   }
 
   export interface TextStyle extends ViewStyle {
@@ -96,10 +103,19 @@ declare module "react-native" {
 
   export type StyleProp<T> = T | T[] | false | null | undefined;
 
+  export interface LayoutChangeEvent {
+    nativeEvent: {
+      layout: { x: number; y: number; width: number; height: number };
+    };
+  }
+
   export interface ViewProps {
     children?: React.ReactNode;
     style?: StyleProp<ViewStyle>;
     testID?: string;
+    accessibilityLabel?: string;
+    onLayout?: (event: LayoutChangeEvent) => void;
+    pointerEvents?: "auto" | "none" | "box-none" | "box-only";
   }
 
   export interface TextProps {
@@ -121,6 +137,8 @@ declare module "react-native" {
     children?: React.ReactNode;
     disabled?: boolean;
     onPress?: () => void;
+    onLongPress?: () => void;
+    accessibilityLabel?: string;
     style?: StyleProp<ViewStyle>;
     testID?: string;
   }
@@ -128,10 +146,13 @@ declare module "react-native" {
   export interface ScrollViewProps {
     children?: React.ReactNode;
     style?: StyleProp<ViewStyle>;
+    contentContainerStyle?: StyleProp<ViewStyle>;
     testID?: string;
   }
 
   export interface TextInputProps {
+    accessibilityLabel?: string;
+    placeholderTextColor?: string;
     autoCapitalize?: "none" | "sentences" | "words" | "characters";
     autoCorrect?: boolean;
     multiline?: boolean;

@@ -1,3 +1,6 @@
+// SevynOS — expo-blur, SevynOS-side implementation.
+// Byte-identical copy in v2/app-build/stubs/ (user apps import
+// the same implementation Tokrah does).
 const React = require("react");
 
 // Fabric (Tokrah launch, throw #10): render the vendored component,

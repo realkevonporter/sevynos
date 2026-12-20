@@ -12,6 +12,11 @@ import {
   djBroadcastOffCommand,
   djChannelCommand,
   djCrossfaderCommand,
+  djCuePlayCommand,
+  djCueSetCommand,
+  djFxParamCommand,
+  djHotCueCommand,
+  djWaveCommand,
   djEqCommand,
   djFilterCommand,
   djFxAmountCommand,
@@ -41,6 +46,12 @@ import {
   formatTime,
   parseDjReply,
   parseDjStatus,
+  parseWaveReply,
+  sliderFraction,
+  sliderValueFromX,
+  snapSliderValue,
+  LOOP_BEATS,
+  HOT_CUE_COUNT,
   segmentValue,
   crossfadeGains,
   daypartLabel,
@@ -254,8 +265,9 @@ ok("dj command builders", () => {
 });
 
 ok("dj builders clamp to the contract ranges", () => {
-  assert.equal(djPitchCommand("a", 20), "sevyn music dj pitch a 8");
-  assert.equal(djPitchCommand("a", -20), "sevyn music dj pitch a -8");
+  assert.equal(djPitchCommand("a", 20), "sevyn music dj pitch a 20");
+  assert.equal(djPitchCommand("a", 99), "sevyn music dj pitch a 50");
+  assert.equal(djPitchCommand("a", -99), "sevyn music dj pitch a -50");
   assert.equal(djChannelCommand("b", 140), "sevyn music dj channel b 100");
   assert.equal(djChannelCommand("b", -5), "sevyn music dj channel b 0");
   // EQ always sends all three bands (audiod DJEQ is all-three).
@@ -287,6 +299,10 @@ ok("parseDjStatus parses the audiod dj shape", () => {
           format: "mp3", positionSec: 61, durationSec: 200,
           cueSec: 2.5, pitchPct: 4, channel: 80,
           eqDb: [-24, 0, 99], filter: -40,
+          bpm: 124.5, bpmConfidence: 0.82, beatOffsetSec: 0.31,
+          synced: true,
+          hotCues: [2.5, -1, 30, -1, -1, -1, -1, -1],
+          loop: { active: true, beats: 4, startSec: 60, endSec: 61.93 },
         },
         {
           loaded: true, playing: false, ended: false,
@@ -323,7 +339,15 @@ ok("parseDjStatus parses the audiod dj shape", () => {
   // title/artist/BPM to report.
   assert.equal(st.decks.a.source, "station:42");
   assert.equal(st.decks.a.title, "");
-  assert.equal(st.decks.a.bpm, 0);
+  assert.equal(st.decks.a.bpm, 124.5);
+  assert.equal(st.decks.a.bpmConfidence, 0.82);
+  assert.equal(st.decks.a.beatOffsetSec, 0.31);
+  assert.equal(st.decks.a.synced, true);
+  assert.deepEqual(st.decks.a.hotCues, [2.5, -1, 30, -1, -1, -1, -1, -1]);
+  assert.equal(st.decks.a.loop, 4);
+  assert.equal(st.decks.a.loopStartSec, 60);
+  assert.equal(st.crossfaderCurve, "smooth");
+  assert.equal(st.fxParam, 375);
   assert.equal(st.decks.a.cueSec, 2.5);
   assert.equal(st.decks.a.pitch, 4);
   assert.equal(st.decks.a.channel, 80);
@@ -346,7 +370,7 @@ ok("mergeDjState keeps crate metadata for the same track", () => {
   const prev = emptyDjState();
   prev.decks.a = {
     ...prev.decks.a, loaded: true, source: "station:42",
-    title: "Song", artist: "Artist",
+    title: "Song", artist: "Artist", peaks: [10, 90, 40],
   };
   const next = parseDjStatus({
     ok: true,
@@ -362,6 +386,7 @@ ok("mergeDjState keeps crate metadata for the same track", () => {
   });
   const merged = mergeDjState(prev, next);
   assert.equal(merged.decks.a.title, "Song");
+  assert.deepEqual(merged.decks.a.peaks, [10, 90, 40]);
   assert.equal(merged.decks.a.artist, "Artist");
   assert.equal(merged.decks.a.positionSec, 5);
   assert.equal(merged.onAir, false);
@@ -374,6 +399,7 @@ ok("mergeDjState keeps crate metadata for the same track", () => {
     },
   });
   assert.equal(other.decks.a.title, "");
+  assert.deepEqual(other.decks.a.peaks, []);
 });
 
 ok("parseDjReply success, refusal, and missing engine", () => {
@@ -452,6 +478,57 @@ ok("formatTime, formatSigned, effectiveBpm", () => {
   const deck = { ...emptyDjState().decks.a, bpm: 120, pitch: 8 };
   assert.ok(Math.abs(effectiveBpm(deck) - 129.6) < 1e-9);
   assert.equal(effectiveBpm(emptyDjState().decks.a), 0);
+});
+
+ok("slider math: fraction, snap, detent, x mapping", () => {
+  assert.equal(sliderFraction(50, 0, 100), 0.5);
+  assert.equal(sliderFraction(-5, 0, 100), 0);
+  assert.equal(sliderFraction(5, 5, 5), 0);
+  assert.equal(snapSliderValue(49.6, 0, 100, 1), 50);
+  // Detent: near 0 dB snaps exactly; outside the window it does not.
+  assert.equal(snapSliderValue(0.4, -24, 6, 1, 0), 0);
+  assert.equal(snapSliderValue(-0.4, -24, 6, 1, 0), 0);
+  assert.equal(snapSliderValue(2.4, -24, 6, 1, 0), 2);
+  // Crossfader centre detent.
+  assert.equal(snapSliderValue(0.505, 0, 1, 0.01, 0.5), 0.5);
+  assert.equal(sliderValueFromX(0, 200, 0, 100, 1), 0);
+  assert.equal(sliderValueFromX(200, 200, 0, 100, 1), 100);
+  assert.equal(sliderValueFromX(100, 200, -8, 8, 0.1, 0), 0);
+  assert.equal(sliderValueFromX(50, 0, 0, 100, 1), 0);
+});
+
+ok("hot cue / cue / wave / fx-param / curve command builders", () => {
+  assert.equal(HOT_CUE_COUNT, 8);
+  assert.deepEqual(LOOP_BEATS, [0.5, 1, 2, 4, 8, 16]);
+  assert.equal(djLoopCommand("b", 0.5), "sevyn music dj loop b 0.5");
+  assert.equal(djHotCueCommand("a", 3), "sevyn music dj hotcue a 3");
+  assert.equal(djHotCueCommand("a", 3, "clear"), "sevyn music dj hotcue a 3 clear");
+  assert.equal(djHotCueCommand("b", 99), "sevyn music dj hotcue b 8");
+  assert.equal(djCueSetCommand("a"), "sevyn music dj cue-set a");
+  assert.equal(djCueSetCommand("a", 12.34), "sevyn music dj cue-set a 12.3");
+  assert.equal(djCuePlayCommand("b"), "sevyn music dj cue-play b");
+  assert.equal(djWaveCommand("a"), "sevyn music dj wave a");
+  assert.equal(djFxParamCommand(375), "sevyn music dj fx-param 375");
+  assert.equal(djCrossfaderCommand(0.5, "sharp"), "sevyn music dj crossfader 50 sharp");
+});
+
+ok("parseWaveReply peaks, clamps, honest failures", () => {
+  const good = parseWaveReply(0, JSON.stringify({
+    ok: true,
+    wave: { deck: "A", durationSec: 200, bpm: 124.5, peaks: [0, 55, 130, -4, "x"] },
+  }));
+  assert.equal(good.ok, true);
+  assert.deepEqual(good.peaks, [0, 55, 100, 0, 0]);
+  assert.equal(good.bpm, 124.5);
+  const idle = parseWaveReply(1, '{"ok":false,"code":"idle","error":"deck A is empty"}');
+  assert.equal(idle.ok, false);
+  assert.deepEqual(idle.peaks, []);
+  assert.ok(idle.error.includes("empty"));
+  const timeout = parseWaveReply(124, "");
+  assert.equal(timeout.ok, false);
+  assert.ok(timeout.error.includes("too long"));
+  const junk = parseWaveReply(0, '{"ok":true}');
+  assert.equal(junk.ok, false);
 });
 
 console.log(n + " radio-lib tests passed");
