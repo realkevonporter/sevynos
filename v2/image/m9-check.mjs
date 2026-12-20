@@ -891,7 +891,7 @@ async function termCmdCode(b, cmd, code, timeoutMs = 180000) {
 
 // Absolute-pointer move on the usb-tablet (axes 0..32767) with NO
 // button press — a pure hover (a drag would press the tile and launch
-// the app instead). Slice 1 magnification grows tiles under it —
+// the app instead). Hover is static (highlight + tooltip only) —
 // see the dock section.
 async function pointerMove(qmp, W, H, x, y) {
   const ax = Math.max(0, Math.min(32767, Math.round((x / W) * 32767)));
@@ -1897,9 +1897,10 @@ async function main() {
     check("dock: no scroll chevron in the dock band", false, "no settled frame");
   }
 
-  // Dock hover (slice 1): hovering the Calculator tile magnifies
-  // it (56 -> 72 peak), so its gradient-top count grows well past
-  // the resting value.
+  // Dock hover: hovering the Calculator tile must NOT magnify it
+  // (removed 2026-12-20 — surrounding icons appeared to move).
+  // Only a highlight ring + tooltip appear, so the tile's
+  // gradient-top count stays at its resting value.
   // (No true backdrop blur is claimed: the glass is a translucent
   // fill + highlight, see the PR body.)
   // The baseline is a fresh pre-hover shot, not the settled frame,
@@ -1909,7 +1910,8 @@ async function main() {
   // lighten(#8b5cf6, 0.22) = (165,128,248) — measured (160,122,243)
   // on the settled frame. Thresholds are relative on purpose: only
   // the tile's top ~11 rows match the top colour at rest
-  // (~400-500px), so hovered must stay near the resting count.
+  // (~400-500px), so hovered must stay near the resting count:
+  // growth past +20% would mean magnification crept back.
   {
     const hoverRegion = { x0: 496, y0: 940, x1: 656, y1: 1080 };
     const calcTop = (img) => countColor(img, 165, 128, 248, 12, hoverRegion);
@@ -1920,8 +1922,8 @@ async function main() {
     const hoverImg = await shot(b.qmp, join(OUT, "m9-shot-dock-hover.ppm"));
     const hovered = calcTop(hoverImg);
     check(
-      "dock: hover magnifies the tile (Calculator gradient-top grows)",
-      before > 100 && hovered > before * 1.2,
+      "dock: hover does not magnify the tile (Calculator gradient-top static)",
+      before > 100 && hovered > before * 0.8 && hovered < before * 1.2,
       `calc-top before=${before} hovered=${hovered}`,
     );
     await pointerMove(b.qmp, 1920, 1080, 960, 500);
@@ -2033,8 +2035,8 @@ async function main() {
         15000,
         reorderBefore,
       );
-      // Pointer out of the dock band: magnification (slice 1)
-      // would shift tile centres off their resting slots.
+      // Pointer out of the dock band so the hover highlight /
+      // tooltip clear before measuring tile centres.
       await pointerMove(b.qmp, 1920, 1080, 960, 500);
       await sleep(500);
       const afterImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-after.ppm"));

@@ -22,23 +22,12 @@
 //
 // Behaviour (macOS 27):
 //   - icons shrink to fit the surface (no chevron scrolling);
-//   - magnification (RN shell slice 1, mockup): tiles grow by
-//     pointer distance, face-only inside fixed slots — the pill
-//     and every neighbour stay put, the magnified face is
-//     absolutely positioned bottom-anchored/centered over its
-//     slot (2026-12-18: the size-step version widened the pill
-//     and shifted the whole dock, Kevon's report). Sizes are
-//     continuous (no integer rounding, no radius-bucket flip)
-//     and the displayed pointer axis/amplitude are smoothed on
-//     a 16ms loop toward the real pointer, so crossing icons
-//     glides instead of stepping and leaving the band deflates
-//     instead of snapping flat (2026-12-20 GF65 video: jitter
-//     as the cursor crossed icons — 4px pointer quantization +
-//     rounded sizes/offsets + instant snap-off). The host has
-//     no transform style, so this is the transform-only
-//     equivalent available: only the absolutely-positioned
-//     face's size/offset change, never layout of slots/pill.
-//     Hit areas stay the fixed slots — stable under the face;
+//   - no hover magnification (removed 2026-12-20 at Kevon's
+//     word: surrounding icons appeared to move on hover).
+//     Icons are always resting size; hover only adds a static
+//     highlight ring + app-name tooltip, updated discretely
+//     when the hovered tile changes — no easing loop, no
+//     per-frame presents, neighbours never move;
 //   - a 4px dot under each running app, accent when focused;
 //   - right-clicking a tile opens a context menu for that app (M6:
 //     a Genesis-drawn menu): the menu itself lives in Shell.tsx —
@@ -69,6 +58,7 @@ import {
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
   subscribePointerMove,
+  subscribePointerUp,
 } from "../../rn/renderer/sevyn-renderer";
 import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag";
 import { tokens } from "../../rn/renderer/tokens";
@@ -178,36 +168,6 @@ export function dockGlassFor(mode: ThemeMode): {
   };
 }
 
-// Magnification (slice 1): peak tile under the pointer and the
-// falloff radius in resting-tile pitches. Cosine falloff so
-// neighbours grow smoothly; at/after the radius, resting size.
-// Peak/radius are capped so magnified faces never overlap a
-// neighbour's face (2026-12-20 GF65: "icons are jumbled" —
-// slots are fixed, so a 72px peak with a 2.5-pitch radius grew
-// five faces at once and each painted over the next in slot
-// order). At 68px / 1.8 pitches the peak face (68) and its
-// neighbour (~61) sum to less than twice the 70px pitch, so a
-// clear gap survives at full magnification and paint order
-// cannot jumble the row.
-export const DOCK_MAGNIFIED_TILE = 68;
-export const DOCK_MAGNIFY_RADIUS_PITCHES = 1.8;
-export function magnifiedTileSize(
-  distance: number,
-  resting: number,
-  amp: number = 1,
-): number {
-  const pitch = resting + DOCK_GAP;
-  const radius = DOCK_MAGNIFY_RADIUS_PITCHES * pitch;
-  const d = Math.abs(distance);
-  if (d >= radius || amp <= 0) return resting;
-  const peak = Math.max(resting, (resting * DOCK_MAGNIFIED_TILE) / DOCK_MAX_TILE);
-  const t = (1 + Math.cos((Math.PI * d) / radius)) / 2;
-  // Continuous, never rounded: integer steps (plus rounded
-  // centering offsets) read as jitter while the cursor crosses
-  // icons. Yoga and the painter both take fractional sizes.
-  return resting + (peak - resting) * t * Math.min(1, amp);
-}
-
 export function iconPath(appId: string, mode: ThemeMode = "dark"): string {
   return "/usr/share/sevyn/shell/icons/" + mode + "/" + appId + ".png";
 }
@@ -215,10 +175,7 @@ export function iconPath(appId: string, mode: ThemeMode = "dark"): string {
 // Installed bundle icon for the theme, when the app declares one.
 // Rendered OVER the staged image icon: a missing bundle file draws
 // nothing and the image icon shows; both missing, the monogram.
-export function bundleIconPath(
-  app: ShellApp,
-  mode: ThemeMode = "dark",
-): string | null {
+export function bundleIconPath(app: ShellApp, mode: ThemeMode = "dark"): string | null {
   const p = mode === "light" ? app.iconLight : app.iconDark;
   return p && p.startsWith("/") ? p : null;
 }
@@ -233,9 +190,8 @@ export function minimizedExtraWidth(minimizedCount: number): number {
 // Resting tile size for n tiles (apps + minimized) on a surface of
 // width surfaceWidth: as large as possible up to DOCK_MAX_TILE,
 // shrinking so the whole pill fits between the side margins.
-// extraFixed is minimizedExtraWidth's separator cost. Magnified
-// faces overflow their fixed slots; the pill never widens, so
-// resting size reserves no headroom.
+// extraFixed is minimizedExtraWidth's separator cost. Faces are
+// always resting size and the pill never widens on hover.
 export function restingTileSize(
   n: number,
   surfaceWidth: number,
@@ -341,10 +297,8 @@ export function dockTileCentersVertical(
 }
 
 // One tile's face (monogram + real icon). Module-level so the
-// memoized DockTile below can reuse it; the corner radius is
-// the desktop-icon bucket's radius scaled from the RESTING
-// tile (bucketing by the magnified size flipped medium->large
-// at 57px mid-hover, a visible corner jump).
+// memoized DockTile below can reuse it. The face is always the
+// resting tile size — hover never resizes it.
 function TileFace(props: {
   app: ShellApp;
   ts: number;
@@ -413,10 +367,9 @@ interface DockTileProps {
   app: ShellApp;
   appIndex: number;
   index: number;
-  // Face size, quantized to 0.05px by the parent so unchanged
-  // tiles compare equal and memo skips them.
-  ts: number;
   tile: number;
+  hovered: boolean;
+  accentFill: string;
   position: DockPosition;
   mode: ThemeMode;
   badgeCount: number;
@@ -426,18 +379,13 @@ interface DockTileProps {
   onContextTile(appId: string, ev: ContextMenuEvent): void;
 }
 
-// Memoized tile (2026-12-20 hover perf): magnification state
-// lives in Dock, so every easing frame re-rendered every tile
-// (face + monogram text + two images + badge + dot) even
-// though only the ~5 faces inside the falloff radius change.
-// With ts quantized, far tiles' props are identical frame to
-// frame and React skips them entirely — only changed faces
-// repaint. Slot/dot/face geometry is exactly the pre-memo
-// inline JSX.
-const DockTile = React.memo(function DockTile(
-  props: DockTileProps,
-): React.ReactElement {
-  const { app, ts, tile, position, index } = props;
+// Memoized tile: hover state lives in Dock, but it changes only
+// when the pointer crosses into another tile (or leaves), so a
+// hover transition re-renders at most the old and new tiles.
+// There is no animation loop.
+const DockTile = React.memo(function DockTile(props: DockTileProps): React.ReactElement {
+  const { app, tile, position, index } = props;
+  const ts = tile;
   const vertical = position !== "bottom";
   const slotStyle = vertical
     ? {
@@ -510,6 +458,21 @@ const DockTile = React.memo(function DockTile(
         onContextMenu={(ev: ContextMenuEvent) => props.onContextTile(app.id, ev)}
         style={{ width: tile, height: tile }}
       >
+        {props.hovered ? (
+          <View
+            style={{
+              position: "absolute",
+              left: -3,
+              top: -3,
+              width: tile + 6,
+              height: tile + 6,
+              borderRadius: appIconSizeFor(tile).iconRadius + 4,
+              borderWidth: 2,
+              borderColor: props.accentFill,
+              backgroundColor: "#ffffff2e",
+            }}
+          />
+        ) : null}
         <View style={faceStyle}>
           <TileFace app={app} ts={ts} tile={tile} mode={props.mode} />
         </View>
@@ -580,133 +543,73 @@ export function Dock(props: DockProps): React.ReactElement {
   // dock's root is absolutely positioned at the pill. The
   // floating dragged tile positions against this.
   const rootLeft = vertical ? pillLeft : 0;
-  const rootTop = vertical
-    ? pillTop
-    : size.height - DOCK_BOTTOM_MARGIN - pillHeight;
+  const rootTop = vertical ? pillTop : size.height - DOCK_BOTTOM_MARGIN - pillHeight;
   const glass = dockGlassFor(props.mode ?? "dark");
   const accentFill = resolveAccent(props.accent ?? null, props.mode ?? "dark").fill;
-  // Magnification pointer (slice 1, smoothed 2026-12-20): the
-  // real pointer only sets a target (axis coordinate + amplitude
-  // 1 inside the band, 0 outside); a self-rescheduling 16ms loop
-  // eases the displayed axis/amplitude toward it and presents
-  // each step (resetAfterCommit presents timer setState, the
-  // badge-pop path). No 4px quantization, no snap-flat on exit,
-  // and the loop stops once settled — no idle presents.
-  const [mag, setMag] = React.useState<{ axis: number; amp: number } | null>(
-    null,
-  );
-  const magRef = React.useRef<{ axis: number; amp: number } | null>(null);
-  const magTargetRef = React.useRef<{ axis: number; amp: number }>({
-    axis: 0,
-    amp: 0,
-  });
-  const magTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bandRef = React.useRef({
-    left: 0,
-    right: 0,
-    top: 0,
-    bottom: 0,
-    vertical: false,
-    position: "bottom" as DockPosition,
-    overflow: 0,
-  });
-  bandRef.current = {
-    left: pillLeft - DOCK_GAP,
-    right: pillLeft + pillWidth + DOCK_GAP,
-    top: vertical ? pillTop - DOCK_GAP : pillTop - 24,
-    bottom: pillTop + pillHeight + DOCK_GAP,
-    vertical,
-    position,
-    // How far a peak face reaches past the pill toward the
-    // screen centre: the exit band must cover it, or hovering
-    // the magnified tip (vertical docks) drops magnification,
-    // the face shrinks back under the cursor, and the next
-    // move re-enters — a visible oscillation.
-    overflow: Math.max(0, (tile * DOCK_MAGNIFIED_TILE) / DOCK_MAX_TILE - tile) + 8,
-  };
-  const stepMag = React.useCallback(() => {
-    magTimerRef.current = null;
-    const cur = magRef.current;
-    const target = magTargetRef.current;
-    if (!cur) return;
-    // Snappy (2026-12-20 GF65: slow + fans): the old 0.55/0.5
-    // coefficients lagged the pointer by several frames once
-    // present cost is counted, and the 0.05px/0.002 settle
-    // thresholds kept the loop presenting an invisible tail.
-    // 0.72/0.62 reaches the pointer in ~3 frames; settling at
-    // 0.2px/0.008 is sub-pixel on every face.
-    const axis = cur.axis + (target.axis - cur.axis) * 0.72;
-    const amp = cur.amp + (target.amp - cur.amp) * 0.62;
-    const settled =
-      Math.abs(target.axis - axis) < 0.2 && Math.abs(target.amp - amp) < 0.008;
-    const next = settled
-      ? target.amp <= 0
-        ? null
-        : { axis: target.axis, amp: target.amp }
-      : { axis, amp };
-    magRef.current = next;
-    // Present only when a face would visibly change: quantize
-    // the displayed axis to 0.25px and amplitude to 0.01 (peak
-    // face step ~0.16px) and skip the state update when the
-    // quantized value is unchanged — a slow pointer creep no
-    // longer re-renders/re-presents the whole shell surface
-    // for sub-pixel motion. The settled frame always presents
-    // exact, so resting/peak geometry is unchanged.
-    setMag((prev) => {
-      if (settled || next === null || prev === null) return next;
-      const qAxis = Math.round(next.axis * 4) / 4;
-      const qAmp = Math.round(next.amp * 100) / 100;
-      if (prev.axis === qAxis && prev.amp === qAmp) return prev;
-      return { axis: qAxis, amp: qAmp };
-    });
-    if (!settled) magTimerRef.current = setTimeout(stepMag, 16);
-  }, []);
-  React.useEffect(
-    () =>
-      subscribePointerMove((ev: { x: number; y: number }) => {
-        const band = bandRef.current;
-        // Hysteresis: once magnifying, the exit band is the
-        // enter band widened past the magnified face's reach,
-        // so the band edge cannot oscillate under the cursor.
-        const active = magTargetRef.current.amp > 0;
-        const grow = active ? band.overflow : 0;
-        const left =
-          band.position === "right" ? band.left - grow : band.left;
-        const right =
-          band.position === "left" ? band.right + grow : band.right;
-        const top = band.vertical ? band.top : band.top - grow;
-        const inside = band.vertical
-          ? ev.x >= left && ev.x <= right && ev.y >= band.top && ev.y <= band.bottom
-          : ev.x >= band.left && ev.x <= band.right && ev.y >= top;
-        const axis = band.vertical ? ev.y : ev.x;
-        const prev = magTargetRef.current;
-        magTargetRef.current = inside
-          ? { axis, amp: 1 }
-          : { axis: prev.axis, amp: 0 };
-        if (inside && magRef.current === null) {
-          // Enter at the real axis (no sweep-in from a stale
-          // position); amplitude eases up from flat.
-          magRef.current = { axis, amp: 0 };
-          setMag(magRef.current);
-        }
-        if (magRef.current !== null && magTimerRef.current === null) {
-          magTimerRef.current = setTimeout(stepMag, 16);
-        }
-        // The smoothing loop presents; the move itself must not
-        // (returning true re-presents at pointer rate).
-        return false;
-      }),
-    [stepMag],
-  );
-  React.useEffect(
-    () => () => {
-      if (magTimerRef.current !== null) clearTimeout(magTimerRef.current);
-    },
-    [],
-  );
   const centers = vertical
     ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed)
     : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed);
+  // Static hover (2026-12-20): no magnification, no easing loop.
+  // The pointer feed only resolves which tile is hovered; state
+  // changes (and therefore presents) happen solely when that tile
+  // changes or the pointer leaves the tile band. Moving within a
+  // tile, or across the gaps at pointer rate, presents nothing.
+  const [hoveredId, setHoveredId] = React.useState<string | null>(null);
+  const hoveredIdRef = React.useRef<string | null>(null);
+  const hoverGeometryRef = React.useRef({
+    appIds: [] as string[],
+    centers: [] as number[],
+    tile: DOCK_MAX_TILE,
+    pillLeft: 0,
+    pillTop: 0,
+    pillWidth: 0,
+    pillHeight: 0,
+    vertical: false,
+    position: "bottom" as DockPosition,
+    dragging: false,
+  });
+  React.useEffect(() => {
+    const setHovered = (next: string | null): boolean => {
+      if (hoveredIdRef.current === next) return false;
+      hoveredIdRef.current = next;
+      setHoveredId(next);
+      return true;
+    };
+    const unsubMove = subscribePointerMove((ev: { x: number; y: number }) => {
+      const g = hoverGeometryRef.current;
+      if (g.dragging || g.appIds.length === 0) return setHovered(null);
+      // Only the tile row/column counts — not the dot strip, the
+      // pill padding beyond the end tiles, or the tooltip itself.
+      const crossInside = g.vertical
+        ? g.position === "left"
+          ? ev.x >= g.pillLeft + DOCK_PAD_Y + DOCK_DOT_GAP + DOCK_DOT &&
+            ev.x <= g.pillLeft + g.pillWidth
+          : ev.x >= g.pillLeft &&
+            ev.x <= g.pillLeft + g.pillWidth - DOCK_PAD_Y - DOCK_DOT_GAP - DOCK_DOT
+        : ev.y >= g.pillTop + DOCK_PAD_Y && ev.y <= g.pillTop + DOCK_PAD_Y + g.tile;
+      if (!crossInside) return setHovered(null);
+      const axis = g.vertical ? ev.y : ev.x;
+      let best = -1;
+      let bestDistance = Infinity;
+      for (let i = 0; i < g.centers.length; i += 1) {
+        const distance = Math.abs(axis - g.centers[i]);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = i;
+        }
+      }
+      // Half a pitch either side of a centre: the gaps belong to
+      // the nearer tile, but the pill padding past the end tiles
+      // does not hover anything.
+      if (best < 0 || bestDistance > (g.tile + DOCK_GAP) / 2) return setHovered(null);
+      return setHovered(g.appIds[best] ?? null);
+    });
+    const unsubUp = subscribePointerUp((ev) => (ev.left ? setHovered(null) : false));
+    return () => {
+      unsubMove();
+      unsubUp();
+    };
+  }, []);
   // The pressed tile's id, captured at press time: the click and the
   // drop resolve through it, never through a possibly stale index
   // (the app list can only change on an app event mid-drag).
@@ -808,6 +711,25 @@ export function Dock(props: DockProps): React.ReactElement {
   const dragFrom = reorder.dragFrom;
   const liveIndex =
     dragging && dragFrom !== null ? (reorder.liveIndex ?? dragFrom) : null;
+  hoverGeometryRef.current = {
+    appIds: props.apps.map((a) => a.id),
+    centers,
+    tile,
+    pillLeft,
+    pillTop,
+    pillWidth,
+    pillHeight,
+    vertical,
+    position,
+    dragging,
+  };
+  const hoveredApp =
+    !dragging && hoveredId !== null
+      ? (props.apps.find((a) => a.id === hoveredId) ?? null)
+      : null;
+  const hoveredIndex = hoveredApp
+    ? props.apps.findIndex((a) => a.id === hoveredApp.id)
+    : -1;
   // The preview order: the others in order, with the dragged tile's
   // slot left open at the live insertion index. The pill keeps its
   // size — the spacer holds the slot — so nothing else shifts.
@@ -820,8 +742,8 @@ export function Dock(props: DockProps): React.ReactElement {
       : props.apps;
 
   // Stable tile handlers for the memoized DockTile: identity
-  // must not change across magnification frames or memo never
-  // hits. The ref always holds the latest closures.
+  // must not change across hover transitions or memo never hits.
+  // The ref always holds the latest closures.
   const tileHandlersRef = React.useRef({
     onLaunch: props.onLaunch,
     onTileContextMenu: props.onTileContextMenu,
@@ -860,9 +782,7 @@ export function Dock(props: DockProps): React.ReactElement {
   // Axis-aware slot/dot/face shapes. Bottom values are exactly
   // the pre-position ones (the m-checks measure them); vertical
   // mirrors them: the slot is a row (dot on the screen-edge side,
-  // tile beside it), the magnified face anchors to the edge side
-  // and grows toward the screen center, vertically centered on
-  // its slot.
+  // tile beside it), vertically centered on its slot.
   const slotStyle = (i: number) =>
     vertical
       ? {
@@ -944,18 +864,6 @@ export function Dock(props: DockProps): React.ReactElement {
               index — the pill keeps its size, so nothing else
               shifts. Outside a drag this is the app order. */}
           {preview.map((entry, i) => {
-            // Quantized to 0.05px: unchanged faces compare
-            // equal in DockTile's memo and skip re-render.
-            const ts =
-              mag !== null && !dragging
-                ? Math.round(
-                    magnifiedTileSize(
-                      mag.axis - (centers[i] ?? mag.axis),
-                      tile,
-                      mag.amp,
-                    ) * 20,
-                  ) / 20
-                : tile;
             if (entry === null) {
               return (
                 <View
@@ -998,8 +906,9 @@ export function Dock(props: DockProps): React.ReactElement {
                 app={app}
                 appIndex={appIndex}
                 index={i}
-                ts={ts}
                 tile={tile}
+                hovered={hoveredApp?.id === app.id}
+                accentFill={accentFill}
                 position={position}
                 mode={props.mode ?? "dark"}
                 badgeCount={badgeCount}
@@ -1031,8 +940,7 @@ export function Dock(props: DockProps): React.ReactElement {
                       height: DOCK_SEPARATOR_W,
                       width: tile,
                       marginTop: DOCK_GAP,
-                      marginLeft:
-                        position === "left" ? DOCK_DOT_GAP + DOCK_DOT : 0,
+                      marginLeft: position === "left" ? DOCK_DOT_GAP + DOCK_DOT : 0,
                       backgroundColor: DOCK_SEPARATOR_COLOR,
                     }
                   : {
@@ -1145,6 +1053,70 @@ export function Dock(props: DockProps): React.ReactElement {
           }
         />
       </View>
+      {/* Static hover tooltip: appears/disappears with the hovered
+          tile only. It is outside the pill and never affects tile
+          layout; the icons themselves do not move or resize. */}
+      {hoveredApp && hoveredIndex >= 0 ? (
+        <View
+          style={
+            vertical
+              ? {
+                  position: "absolute",
+                  ...(position === "left"
+                    ? { left: pillWidth + 8 }
+                    : { right: pillWidth + 8 }),
+                  top: Math.max(
+                    0,
+                    Math.min(
+                      pillHeight - 28,
+                      (centers[hoveredIndex] ?? pillTop) - pillTop - 14,
+                    ),
+                  ),
+                  width: 140,
+                  height: 28,
+                  borderRadius: 8,
+                  backgroundColor: props.mode === "light" ? "#ffffffeb" : "#1c1c22e6",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                }
+              : {
+                  position: "absolute",
+                  left: Math.max(
+                    4,
+                    Math.min(
+                      surfaceWidth - 144,
+                      (centers[hoveredIndex] ?? surfaceWidth / 2) - 70,
+                    ),
+                  ),
+                  // Root top is the pill top; -36 puts the 28px
+                  // tooltip 8px above the pill. (bottom: would
+                  // anchor to the root's full column height.)
+                  top: -36,
+                  width: 140,
+                  height: 28,
+                  borderRadius: 8,
+                  backgroundColor: props.mode === "light" ? "#ffffffeb" : "#1c1c22e6",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                }
+          }
+        >
+          <Text
+            style={{
+              fontSize: 13,
+              fontWeight: "bold",
+              color: props.mode === "light" ? "#111827" : "#ffffff",
+              textAlign: "center",
+            }}
+          >
+            {hoveredApp.name}
+          </Text>
+        </View>
+      ) : null}
       {/* The dragged tile, floating at the pointer mid-drag: a plain
           View, never a Pressable, so it cannot swallow a press — and
           mid-drag all pointer handling is host-level anyway (motion /
