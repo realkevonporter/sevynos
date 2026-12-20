@@ -91,6 +91,10 @@ const DEDICATED = {
   "react-native-svg": "stub-svg.js",
   "@shopify/react-native-skia": "stub-skia.js",
   "expo-blur": "stub-expo-blur.js",
+  // Real slider (2026-12-20): responder claim + termination
+  // refusal so drags win inside ScrollView (Studio/Radio);
+  // byte-identical to v2/tokrah/shim/stub-multi-slider.js.
+  "@ptomasroos/react-native-multi-slider": "stub-multi-slider.js",
 };
 
 // Host components: real RN's are Fabric components (B1); until then

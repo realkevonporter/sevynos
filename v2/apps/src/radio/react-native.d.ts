@@ -29,6 +29,7 @@ declare module "react-native" {
     backgroundColor?: string;
     borderBottomWidth?: number;
     borderColor?: string;
+    borderRightColor?: string;
     borderLeftWidth?: number;
     borderRadius?: number;
     borderRightWidth?: number;
@@ -37,6 +38,8 @@ declare module "react-native" {
     bottom?: number | string;
     flex?: number;
     flexDirection?: FlexDirection;
+    flexWrap?: "wrap" | "nowrap" | "wrap-reverse";
+    pointerEvents?: "auto" | "none" | "box-none" | "box-only";
     height?: number | string;
     justifyContent?: FlexJustify;
     left?: number | string;
@@ -116,6 +119,11 @@ declare module "react-native" {
     accessibilityLabel?: string;
     onLayout?: (event: LayoutChangeEvent) => void;
     pointerEvents?: "auto" | "none" | "box-none" | "box-only";
+    // Responder negotiation (real RN surface): claim + refuse
+    // termination so a drag wins inside a ScrollView.
+    onStartShouldSetResponder?: () => boolean;
+    onMoveShouldSetResponder?: () => boolean;
+    onResponderTerminationRequest?: () => boolean;
   }
 
   export interface TextProps {

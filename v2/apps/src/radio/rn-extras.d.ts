@@ -222,3 +222,43 @@ declare module "expo-blur" {
     children?: React.ReactNode;
   }>;
 }
+
+declare module "@ptomasroos/react-native-multi-slider" {
+  import type * as React from "react";
+  import type { ViewStyle } from "react-native";
+
+  export interface MarkerProps {
+    pressed: boolean;
+    pressedMarkerStyle?: ViewStyle;
+    markerStyle?: ViewStyle;
+    enabled: boolean;
+    currentValue: number;
+    valuePrefix: string;
+    valueSuffix: string;
+  }
+  export interface MultiSliderProps {
+    values?: number[];
+    min?: number;
+    max?: number;
+    step?: number;
+    sliderLength?: number;
+    vertical?: boolean;
+    snapped?: boolean;
+    allowOverlap?: boolean;
+    enabled?: boolean;
+    accessibilityLabel?: string;
+    containerStyle?: ViewStyle;
+    trackStyle?: ViewStyle;
+    selectedStyle?: ViewStyle;
+    unselectedStyle?: ViewStyle;
+    markerStyle?: ViewStyle;
+    pressedMarkerStyle?: ViewStyle;
+    markerContainerStyle?: ViewStyle;
+    customMarker?: React.ComponentType<MarkerProps>;
+    onValuesChange?: (values: number[]) => void;
+    onValuesChangeStart?: () => void;
+    onValuesChangeFinish?: (values: number[]) => void;
+  }
+  const MultiSlider: React.ComponentType<MultiSliderProps>;
+  export default MultiSlider;
+}

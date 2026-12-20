@@ -21,7 +21,8 @@
 //   LOOP without a confident BPM, phaser/gate/crush FX) surface
 //   its honest refusal — nothing pretends to play.
 // - Tuning/settings controls are real draggable sliders
-//   (Gesture Handler pan/tap + Reanimated spring thumb, controls
+//   (@ptomasroos/react-native-multi-slider, responder claim +
+//   termination refusal so drags win inside ScrollView, controls
 //   .tsx) with center detents and -/+ steppers; DJ settings live
 //   in a bottom sheet over a BlurView backdrop. Crate assignment
 //   is pick-up/drop: tap a track, tap a deck (or use →A / →B).

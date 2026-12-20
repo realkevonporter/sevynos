@@ -1,27 +1,27 @@
-// Sevyn Radio — DJ controls (1.3.0): real draggable sliders,
+// Sevyn Radio — DJ controls (1.3.1): real draggable sliders,
 // Skia waveform, SVG platter.
 //
 // The 1.1/1.2 mixer used tap-segment sliders because a Fabric
-// Pressable carries no drag location. Gesture Handler now delivers
-// real pan/tap payloads (track-local x) and Reanimated drives the
-// thumb/fill on the host frame loop, so tuning controls are proper
-// sliders: drag anywhere on the track, tap to jump, center detents
-// snap, and the thumb springs to engine truth when a value changes
-// from elsewhere (SYNC, poll, reset). Waveform bars are Skia
+// Pressable carries no drag location. 1.3.0 used Gesture Handler
+// Pan/Tap, but GestureDetector only injects onTouchStart/Move — it
+// never claims the responder and never refuses termination, so the
+// page ScrollView / BottomSheetScrollView wins the drag (same
+// failure Kevon hit in Sevyn Studio). 1.3.1 sliders are
+// @ptomasroos/react-native-multi-slider (Tokrah's slider package;
+// SevynOS-side implementation in v2/app-build/stubs): it claims the
+// responder on start/move and refuses termination, so drags win
+// inside a ScrollView. Drag anywhere on the track, tap to jump,
+// center detents snap. The waveform seek keeps its Gesture pan/tap
+// but now also claims the responder + refuses termination for the
+// same reason. Waveform bars are Skia
 // primitives over audiod's analysed peaks; the platter is SVG
 // (gradient + groove rings + orbit dot). No fake data: an empty
 // peaks array renders a flat baseline, never invented bars.
 
 import * as React from "react";
 import { Pressable, Text, View } from "react-native";
-import Animated, {
-  cancelAnimation,
-  useAnimatedStyle,
-  useSharedValue,
-  withSpring,
-  withTiming,
-} from "react-native-reanimated";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import MultiSlider from "@ptomasroos/react-native-multi-slider";
 import {
   Canvas,
   LinearGradient as SkiaLinearGradient,
@@ -30,7 +30,7 @@ import {
   vec,
 } from "@shopify/react-native-skia";
 import Svg, { Circle, Defs, Line, LinearGradient, Path, Stop } from "react-native-svg";
-import { clamp, sliderFraction, sliderValueFromX, snapSliderValue } from "./radio-lib";
+import { clamp, sliderFraction, snapSliderValue } from "./radio-lib";
 
 export type SliderPhase = "drag" | "end";
 
@@ -45,8 +45,8 @@ export interface SmoothSliderProps {
   color: string;
   /** Fill runs out from the detent instead of from the left. */
   bipolar?: boolean;
-  /** Spring to external value changes (off for position, which
-   * already moves every frame). */
+  /** Kept for call-site compatibility; MultiSlider follows the
+   * controlled value directly (no spring). */
   animate?: boolean;
   labelActive?: boolean;
   onLabelPress?: () => void;
@@ -54,80 +54,27 @@ export interface SmoothSliderProps {
 }
 
 export function SmoothSlider(props: SmoothSliderProps): React.ReactElement {
-  const widthRef = React.useRef(0);
-  const draggingRef = React.useRef(false);
-  const fraction = useSharedValue(sliderFraction(props.value, props.min, props.max));
-  const pressed = useSharedValue(0);
+  const [width, setWidth] = React.useState(0);
   const propsRef = React.useRef(props);
   propsRef.current = props;
 
-  const target = sliderFraction(props.value, props.min, props.max);
-  React.useEffect(() => {
-    if (draggingRef.current) return;
-    if (props.animate === false) {
-      cancelAnimation(fraction);
-      fraction.value = target;
-    } else {
-      fraction.value = withSpring(target, {
-        damping: 20,
-        stiffness: 220,
-        mass: 0.6,
-        overshootClamping: true,
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target, props.animate]);
-
   const detentFrac =
     props.detent !== undefined ? sliderFraction(props.detent, props.min, props.max) : 0;
-  const fillStyle = useAnimatedStyle(() => {
-    const f = fraction.value;
-    if (props.bipolar) {
-      const left = Math.min(detentFrac, f);
-      return {
-        left: left * 100 + "%",
-        width: Math.abs(f - detentFrac) * 100 + "%",
-      };
-    }
-    return { left: "0%", width: f * 100 + "%" };
-  });
-  const thumbStyle = useAnimatedStyle(() => ({
-    left: fraction.value * 100 + "%",
-    transform: [{ scale: 1 + pressed.value * 0.3 }],
-  }));
+  const frac = sliderFraction(props.value, props.min, props.max);
+  // Bipolar fill runs out from the detent; MultiSlider's own selected
+  // segment always runs from min, so the fill is drawn here as a
+  // pointerEvents="none" overlay and the slider's selected segment
+  // is transparent. The parent feeds value back optimistically on
+  // every drag frame, so the overlay tracks the thumb.
+  const fillLeft = props.bipolar ? Math.min(detentFrac, frac) : 0;
+  const fillWidth = props.bipolar ? Math.abs(frac - detentFrac) : frac;
 
-  const emitFromX = (x: number, phase: SliderPhase): void => {
+  const emit = (values: number[], phase: SliderPhase): void => {
     const p = propsRef.current;
-    const next = sliderValueFromX(x, widthRef.current, p.min, p.max, p.step, p.detent);
-    cancelAnimation(fraction);
-    fraction.value = sliderFraction(next, p.min, p.max);
+    if (values.length === 0) return;
+    const next = snapSliderValue(values[0], p.min, p.max, p.step, p.detent);
     p.onChange(next, phase);
   };
-
-  // Gesture objects are stable across renders; callbacks read the
-  // latest props through propsRef.
-  const gesture = React.useMemo(() => {
-    const pan = Gesture.Pan()
-      .minDistance(0)
-      .onBegin((e) => {
-        draggingRef.current = true;
-        pressed.value = withTiming(1, { duration: 90 });
-        emitFromX(e.x, "drag");
-      })
-      .onUpdate((e) => emitFromX(e.x, "drag"))
-      .onEnd((e) => {
-        emitFromX(e.x, "end");
-        draggingRef.current = false;
-        pressed.value = withSpring(0, { damping: 16, stiffness: 260 });
-      })
-      .onFinalize(() => {
-        draggingRef.current = false;
-        pressed.value = withSpring(0, { damping: 16, stiffness: 260 });
-      });
-    const tap = Gesture.Tap().onEnd((e) => emitFromX(e.x, "end"));
-    return Gesture.Simultaneous(pan, tap);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   const stepBy = (dir: number): void => {
     const p = propsRef.current;
@@ -193,71 +140,63 @@ export function SmoothSlider(props: SmoothSliderProps): React.ReactElement {
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2 }}>
         {stepButton("−", -1)}
-        <GestureDetector gesture={gesture}>
+        <View
+          style={{ flex: 1, height: 28, marginLeft: 8, marginRight: 8 }}
+          onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
+        >
+          {width > 0 ? (
+            <MultiSlider
+              accessibilityLabel={props.label + " slider"}
+              values={[props.value]}
+              min={props.min}
+              max={props.max}
+              step={props.step && props.step > 0 ? props.step : undefined}
+              sliderLength={width}
+              onValuesChange={(values) => emit(values, "drag")}
+              onValuesChangeFinish={(values) => emit(values, "end")}
+              containerStyle={{ height: 28 }}
+              trackStyle={{ height: 6, borderRadius: 3 }}
+              unselectedStyle={{ backgroundColor: "#342A58" }}
+              selectedStyle={{ backgroundColor: "transparent" }}
+              markerStyle={{
+                width: 22,
+                height: 22,
+                borderRadius: 11,
+                backgroundColor: "#F4F1FF",
+                borderWidth: 3,
+                borderColor: props.color,
+              }}
+              pressedMarkerStyle={{ transform: [{ scale: 1.3 }] }}
+            />
+          ) : null}
           <View
-            accessibilityLabel={props.label + " slider"}
-            onLayout={(e) => {
-              widthRef.current = e.nativeEvent.layout.width;
-            }}
             style={{
-              flex: 1,
-              height: 28,
-              marginLeft: 8,
-              marginRight: 8,
-              justifyContent: "center",
+              position: "absolute",
+              top: 11,
+              left: fillLeft * 100 + "%",
+              width: fillWidth * 100 + "%",
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: props.color,
+              pointerEvents: "none",
             }}
-          >
+          />
+          {props.detent !== undefined ? (
             <View
               style={{
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: "#342A58",
-                overflow: "hidden",
+                position: "absolute",
+                top: 7,
+                left: detentFrac * 100 + "%",
+                marginLeft: -1,
+                width: 2,
+                height: 14,
+                borderRadius: 1,
+                backgroundColor: "#716A8F",
+                pointerEvents: "none",
               }}
-            >
-              <Animated.View
-                style={[
-                  {
-                    position: "absolute",
-                    top: 0,
-                    bottom: 0,
-                    borderRadius: 3,
-                    backgroundColor: props.color,
-                  },
-                  fillStyle,
-                ]}
-              />
-            </View>
-            {props.detent !== undefined ? (
-              <View
-                style={{
-                  position: "absolute",
-                  left: detentFrac * 100 + "%",
-                  marginLeft: -1,
-                  width: 2,
-                  height: 14,
-                  borderRadius: 1,
-                  backgroundColor: "#716A8F",
-                }}
-              />
-            ) : null}
-            <Animated.View
-              style={[
-                {
-                  position: "absolute",
-                  marginLeft: -11,
-                  width: 22,
-                  height: 22,
-                  borderRadius: 11,
-                  backgroundColor: "#F4F1FF",
-                  borderWidth: 3,
-                  borderColor: props.color,
-                },
-                thumbStyle,
-              ]}
             />
-          </View>
-        </GestureDetector>
+          ) : null}
+        </View>
         {stepButton("+", 1)}
       </View>
     </View>
@@ -334,6 +273,9 @@ export function Waveform(props: WaveformProps): React.ReactElement {
     <GestureDetector gesture={gesture}>
       <View
         accessibilityLabel="Waveform seek"
+        onStartShouldSetResponder={() => true}
+        onMoveShouldSetResponder={() => true}
+        onResponderTerminationRequest={() => false}
         onLayout={(e) => {
           widthRef.current = e.nativeEvent.layout.width;
           setWidth(e.nativeEvent.layout.width);

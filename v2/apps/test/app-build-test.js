@@ -151,6 +151,7 @@ for (const stub of [
   "stub-svg.js",
   "stub-skia.js",
   "stub-expo-blur.js",
+  "stub-multi-slider.js",
 ]) {
   fs.copyFileSync(
     path.join(REPO, "app-build", "stubs", stub),
@@ -236,6 +237,7 @@ function ensureMetroToolchain() {
     "stub-svg.js",
     "stub-skia.js",
     "stub-expo-blur.js",
+    "stub-multi-slider.js",
   ]) {
     fs.copyFileSync(
       path.join(appBuild, "stubs", stub),
