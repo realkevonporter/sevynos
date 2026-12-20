@@ -1561,6 +1561,26 @@ cp "$SYSROOT/usr/share/dbus-1/system.conf" "$STAGE/usr/share/dbus-1/system.conf"
 # configuration); init starts one for sevyn-web below.
 [ -f "$SYSROOT/usr/share/dbus-1/session.conf" ] || { echo "error: missing $SYSROOT/usr/share/dbus-1/session.conf (install dbus)" >&2; exit 1; }
 cp "$SYSROOT/usr/share/dbus-1/session.conf" "$STAGE/usr/share/dbus-1/session.conf"
+# Round 4 session-bus failure (GF65 2026-12-20: "WEBD WARNING
+# session bus failed", reason hidden in a separate log): stage
+# every dir session.conf references (includedir session.d both
+# roots, standard_session_servicedirs) plus the machine-id home,
+# all sevyn-web-traversable/readable. The daemon starts without
+# some of these on a desktop sysroot, but the image must not
+# depend on that tolerance; init generates a per-boot machine-id
+# (see webd_supervisor) since no machine-id was staged at all.
+mkdir -p "$STAGE/usr/share/dbus-1/session.d" \
+         "$STAGE/usr/share/dbus-1/services" \
+         "$STAGE/etc/dbus-1/session.d" "$STAGE/var/lib/dbus"
+if [ -d "$SYSROOT/usr/share/dbus-1/services" ]; then
+  cp -a "$SYSROOT/usr/share/dbus-1/services/." \
+    "$STAGE/usr/share/dbus-1/services/" 2>/dev/null || true
+fi
+chmod 0755 "$STAGE/usr/share/dbus-1" "$STAGE/usr/share/dbus-1/session.d" \
+  "$STAGE/usr/share/dbus-1/services" "$STAGE/etc/dbus-1" \
+  "$STAGE/etc/dbus-1/session.d" "$STAGE/var/lib/dbus"
+chmod 0644 "$STAGE/usr/share/dbus-1/session.conf" \
+  "$STAGE/usr/share/dbus-1/system.conf"
 cp "$SYSROOT/usr/share/dbus-1/system.d/bluetooth.conf" "$STAGE/usr/share/dbus-1/system.d/bluetooth.conf"
 cp "$SYSROOT/usr/share/dbus-1/system.d/bluealsa.conf" "$STAGE/usr/share/dbus-1/system.d/bluealsa.conf"
 cp "$SYSROOT/etc/alsa/conf.d/20-bluealsa.conf" "$STAGE/etc/alsa/conf.d/20-bluealsa.conf"
@@ -1611,6 +1631,10 @@ if ! grep -q '^sevyn-web:' "$STAGE/etc/passwd"; then
 fi
 grep -q '^sevyn-web:x:1000:1000:' "$STAGE/etc/passwd" || { echo "error: sevyn-web user not staged in /etc/passwd" >&2; exit 1; }
 grep -q '^sevyn-web:x:1000:' "$STAGE/etc/group" || { echo "error: sevyn-web group not staged in /etc/group" >&2; exit 1; }
+# sevyn-web must read passwd/group itself (dbus-daemon, glib user
+# lookups run as uid 1000, not root).
+chmod 0644 "$STAGE/etc/passwd" "$STAGE/etc/group"
+chmod 0755 "$STAGE/etc" "$STAGE/usr" "$STAGE/usr/share"
 for f in "$STAGE/usr/libexec/bluetooth/bluetoothd" "$STAGE/usr/bin/bluetoothctl" \
          "$STAGE/usr/bin/dbus-daemon" "$STAGE/usr/bin/bluealsa" \
          "$STAGE/usr/share/dbus-1/system.conf" \
@@ -2817,7 +2841,28 @@ ldconfig -r "$STAGE" || { echo "error: ldconfig -r $STAGE failed" >&2; exit 1; }
 # final re-proof after dedupe-stage runs before cpio below.
 if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 missing/not a real file after dedupe" >&2; exit 1; }
+  # Round 4: normalize sevyn-web-visible modes (prefix chain
+  # other-x, prefix files other-r, helpers/binaries other-x)
+  # and EXECUTE webd + dbus-daemon as nobody under the runtime
+  # LD_LIBRARY_PATH mapped into the stage. Root-run loader
+  # --list proofs passed while the tab re-exec as sevyn-web
+  # died silent 127 and the session bus failed; this proof
+  # runs the exact non-root exec + prefix-libc path.
+  chmod 0755 "$STAGE" "$STAGE/usr" "$STAGE/usr/share" \
+    "$STAGE/usr/share/sevyn" "$STAGE/usr/share/sevyn/wpe" \
+    "$STAGE/usr/local" "$STAGE/usr/local/bin" "$STAGE/usr/bin" \
+    "$STAGE/lib64" "$STAGE/usr/lib" \
+    "$STAGE/usr/lib/x86_64-linux-gnu" "$STAGE/lib" \
+    "$STAGE/lib/x86_64-linux-gnu" 2>/dev/null || true
+  find "$STAGE/usr/share/sevyn/wpe" -type d -exec chmod 0755 {} +
+  find "$STAGE/usr/share/sevyn/wpe" -type f -exec chmod a+r {} +
+  chmod a+x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0"/*
+  chmod 0755 "$STAGE/usr/local/bin/sevyn-webd" \
+    "$STAGE/usr/local/bin/sevyn-web" "$STAGE/usr/bin/dbus-daemon" \
+    "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy"
   python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" --prove-only \
+    --exec-proof "$STAGE/usr/local/bin/sevyn-webd" \
+    --exec-proof "$STAGE/usr/bin/dbus-daemon" --exec-proof-nobody \
     "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" \
     "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" \
     "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" \
@@ -3913,8 +3958,39 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         chmod 0700 /run/user/1000
         chmod 0755 /run/sevyn-webd
         rm -f /run/user/1000/bus
-        HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >>/data/logs/sevyn-web-session-bus.log 2>&1 \
-          || echo "WEBD WARNING session bus failed" >>/data/logs/sevyn-webd.log
+        # Machine-id: none was staged in the image, and D-Bus
+        # clients (GDBus in the tab/helpers) need one. Generate a
+        # per-boot id in the writable initramfs root if absent.
+        if [ ! -s /etc/machine-id ]; then
+          mkdir -p /var/lib/dbus /etc/dbus-1/session.d /usr/share/dbus-1/session.d
+          tr -d '-' </proc/sys/kernel/random/uuid >/etc/machine-id 2>/dev/null || true
+          chmod 0644 /etc/machine-id 2>/dev/null || true
+          cp /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+          chmod 0644 /var/lib/dbus/machine-id 2>/dev/null || true
+        fi
+        # Session-bus output merges into the web log (round 4:
+        # the failure reason used to hide in a separate
+        # sevyn-web-session-bus.log nobody was told to read, and
+        # the web log carried only "session bus failed"). Log
+        # the rc, verify the socket, retry once.
+        _bus_rc=1
+        for _bus_try in 1 2; do
+          HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >>/data/logs/sevyn-webd.log 2>&1
+          _bus_rc=$?
+          if [ "$_bus_rc" = 0 ] && [ -S /run/user/1000/bus ]; then
+            break
+          fi
+          echo "WEBD session bus attempt $_bus_try rc=$_bus_rc socket=$(ls -l /run/user/1000/bus 2>&1)" >>/data/logs/sevyn-webd.log
+          rm -f /run/user/1000/bus
+          sleep 1
+        done
+        if [ "$_bus_rc" != 0 ] || [ ! -S /run/user/1000/bus ]; then
+          echo "WEBD WARNING session bus failed rc=$_bus_rc (output above in this log)" >>/data/logs/sevyn-webd.log
+          ls -ld /run/user/1000 /usr/share/dbus-1 /usr/share/dbus-1/session.d /etc/dbus-1/session.d >>/data/logs/sevyn-webd.log 2>&1 || true
+          ls -l /usr/bin/dbus-daemon /usr/local/bin/sevyn-webd /usr/share/dbus-1/session.conf /etc/machine-id /etc/passwd /etc/group >>/data/logs/sevyn-webd.log 2>&1 || true
+        else
+          echo "WEBD session bus up unix:path=/run/user/1000/bus" >>/data/logs/sevyn-webd.log
+        fi
         _start=$(date +%s)
         echo "WEBD starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-webd.log
         ls -l /dev/dri/renderD* /dev/dri/card* /run/sevyn-webd >>/data/logs/sevyn-webd.log 2>&1 || true
@@ -4508,7 +4584,28 @@ python3 "$ROOT/image/dedupe-stage.py" "$STAGE"
 # hardlinks prefix duplicates, and this proof verifies the
 # final stage prefix-only before packing).
 if [ "$SEVYN_STAGE_WPE" = "1" ]; then
+  # Round 4: normalize sevyn-web-visible modes (prefix chain
+  # other-x, prefix files other-r, helpers/binaries other-x)
+  # and EXECUTE webd + dbus-daemon as nobody under the runtime
+  # LD_LIBRARY_PATH mapped into the stage. Root-run loader
+  # --list proofs passed while the tab re-exec as sevyn-web
+  # died silent 127 and the session bus failed; this proof
+  # runs the exact non-root exec + prefix-libc path.
+  chmod 0755 "$STAGE" "$STAGE/usr" "$STAGE/usr/share" \
+    "$STAGE/usr/share/sevyn" "$STAGE/usr/share/sevyn/wpe" \
+    "$STAGE/usr/local" "$STAGE/usr/local/bin" "$STAGE/usr/bin" \
+    "$STAGE/lib64" "$STAGE/usr/lib" \
+    "$STAGE/usr/lib/x86_64-linux-gnu" "$STAGE/lib" \
+    "$STAGE/lib/x86_64-linux-gnu" 2>/dev/null || true
+  find "$STAGE/usr/share/sevyn/wpe" -type d -exec chmod 0755 {} +
+  find "$STAGE/usr/share/sevyn/wpe" -type f -exec chmod a+r {} +
+  chmod a+x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0"/*
+  chmod 0755 "$STAGE/usr/local/bin/sevyn-webd" \
+    "$STAGE/usr/local/bin/sevyn-web" "$STAGE/usr/bin/dbus-daemon" \
+    "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy"
   python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" --prove-only \
+    --exec-proof "$STAGE/usr/local/bin/sevyn-webd" \
+    --exec-proof "$STAGE/usr/bin/dbus-daemon" --exec-proof-nobody \
     "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" \
     "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPEWebProcess" \
     "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/WPENetworkProcess" \

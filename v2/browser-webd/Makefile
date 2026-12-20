@@ -69,6 +69,7 @@ $(BUILD)/sevyn-web: src/cli.c src/json.c src/util.c src/proto.c src/*.h | $(BUIL
 $(BUILD)/sevyn-webd-test: $(SUPERVISOR_SRC) src/tab_stub.c src/*.h | $(BUILD)
 	$(CC) $(STD) $(CFLAGS) $(WARN) \
 	  -DSEVYN_WEBD_ENGINE='"stub-test"' -DSEVYN_WEBD_VERSION='"0"' \
+	  -DSEVYN_WEBD_ALLOW_TAB_EXE_OVERRIDE \
 	  -o $@ $(SUPERVISOR_SRC) src/tab_stub.c -lm
 
 $(BUILD)/test-unit: tests/test_unit.c $(COMMON_SRC) src/*.h | $(BUILD)
