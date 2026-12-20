@@ -1217,6 +1217,10 @@ fi
 # no libavformat — the sevynos-kvm-1 failure that blocked #329's
 # genesis-check). copy-closure skips prefix-resolved libs at copy
 # time; they are staged explicitly below, not by copy-closure.
+# libavif.so.16 is staged explicitly in the closure below: the RN
+# host dlopens it for AVIF stills (Tokrah originals) — it is not a
+# link dependency of any staged binary, so closure alone would
+# only carry it if WebKit happened to pull it in.
 python3 "$ROOT/image/copy-closure.py" \
   --extra-lib-dir "$FFMPEG_PREFIX/usr/local/lib" \
   "$SYSROOT" "$STAGE" \
@@ -1262,6 +1266,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-videod:/usr/local/bin/sevyn-videod" \
   "$BUILD_TMP/sevyn-relay:/usr/local/bin/sevyn-relay" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
+  "$SYSROOT/usr/lib/x86_64-linux-gnu/libavif.so.16:/usr/lib/x86_64-linux-gnu/libavif.so.16" \
   "$BUILD_TMP/sevyn-browser:/usr/local/bin/sevyn-browser" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \
   "$SYSROOT/usr/bin/git:/usr/bin/git" \

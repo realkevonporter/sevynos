@@ -220,6 +220,61 @@ void testSolidRegression() {
   check(r == 255 && g == 0 && b == 0, "solid rect still paints solid");
 }
 
+void testRadial() {
+  Painter painter(100, 100);
+  painter.beginFrame(kWhite);
+  DrawOp op = gradientRect(0, 0, 100, 100, 180,
+                           {{kRed, kNaN}, {kBlue, kNaN}});
+  op.gradientRadial = true;
+  op.gradientCx = 0.5f;
+  op.gradientCy = 0.5f;
+  op.gradientRx = 0.5f;
+  op.gradientRy = 0.5f;
+  painter.paint({op});
+  int r, g, b;
+  pxAt(painter, 50, 50, r, g, b);
+  check(r > 240 && b < 20, "radial: centre is the first stop");
+  pxAt(painter, 98, 50, r, g, b);
+  check(b > 240 && r < 20, "radial: rim is the last stop");
+  pxAt(painter, 75, 50, r, g, b);
+  check(near(r, 128, 6) && near(b, 128, 6),
+        "radial: half-radius is the midpoint");
+  // Off-centre ellipse: centre at 25% x, radii 25% x / 50% y.
+  Painter p2(100, 100);
+  p2.beginFrame(kWhite);
+  DrawOp op2 = op;
+  op2.gradientCx = 0.25f;
+  op2.gradientRx = 0.25f;
+  p2.paint({op2});
+  pxAt(p2, 25, 50, r, g, b);
+  check(r > 240 && b < 20, "radial: off-centre ellipse centre is red");
+  pxAt(p2, 25, 98, r, g, b);
+  check(b > 240 && r < 20, "radial: ellipse y-rim is blue");
+}
+
+void testImageFitGeometry() {
+  // cover with position: 200x100 into 100x100, posX 0 crops right.
+  auto cover = resolveImageFit(0, 0, 100, 100, 200, 100, 1, 0, 0.5f);
+  check(cover.srcX == 0 && cover.srcW == 100 && cover.dstW == 100,
+        "fit cover posX=0 keeps left crop");
+  auto coverR = resolveImageFit(0, 0, 100, 100, 200, 100, 1, 1, 0.5f);
+  check(coverR.srcX == 100, "fit cover posX=1 keeps right crop");
+  // contain letterbox at bottom.
+  auto contain = resolveImageFit(0, 0, 100, 100, 200, 100, 2, 0.5f, 1);
+  check(contain.dstW == 100 && contain.dstH == 50 && contain.dstY == 50,
+        "fit contain posY=1 letterboxes to bottom");
+  // center natural size, scale-down never upscales.
+  auto center = resolveImageFit(0, 0, 100, 100, 40, 20, 3, 0.5f, 0.5f);
+  check(center.dstX == 30 && center.dstY == 40 && center.dstW == 40,
+        "fit center paints natural size centred");
+  auto sd = resolveImageFit(0, 0, 100, 100, 40, 20, 4, 0.5f, 0.5f);
+  check(sd.dstW == 40 && sd.dstH == 20,
+        "fit scale-down does not upscale");
+  auto stretch = resolveImageFit(0, 0, 100, 100, 40, 20, 0, 0.5f, 0.5f);
+  check(stretch.dstW == 100 && stretch.srcW == 40,
+        "fit stretch is the legacy full-box mapping");
+}
+
 } // namespace
 
 int main() {
@@ -229,6 +284,8 @@ int main() {
   testLocationsAndRadius();
   testAlphaFadeOverBackground();
   testSolidRegression();
+  testRadial();
+  testImageFitGeometry();
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

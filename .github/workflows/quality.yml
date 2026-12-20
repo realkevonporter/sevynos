@@ -322,7 +322,7 @@ jobs:
           $(pkg-config --libs freetype2 libpng egl glesv2
           wayland-egl wayland-client) -ldl -lpthread &&
           LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-web-frame
-      - name: Compile + run the image decode test (PNG + JPEG + WebP)
+      - name: Compile + run the image decode test (PNG + JPEG + WebP + AVIF sniff)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           $(pkg-config --cflags libpng)
@@ -330,7 +330,7 @@ jobs:
           -o /tmp/test-image-decode
           v2/rn/host/test-image-decode.cc
           v2/rn/host/third_party/webpdec-impl.cc
-          $(pkg-config --libs libpng) -lpthread &&
+          $(pkg-config --libs libpng) -ldl -lpthread &&
           /tmp/test-image-decode
           v2/image/sample-media/photos/01-mountain-golden-hour.jpg
           v2/shell/icons/camera.png
@@ -767,6 +767,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-expo-audio.js
       - name: Tokrah camera/skia shim test
         run: node v2/tokrah/shim/test-stub-camera-skia.js
+      - name: Run the SVG/Skia/image real-not-shims test (gradients/clip/path/snapshot/contentPosition/cachePolicy/AVIF-first; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-svg-skia-image-real.js
       - name: Run the W7 WebRTC/LiveKit/callkeep/netinfo shim test (fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-webrtc.js
       - name: Compile + run the output-primary unit test (HDMI P4; no Wayland, no Hermes)

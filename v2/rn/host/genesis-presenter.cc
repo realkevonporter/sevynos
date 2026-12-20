@@ -131,6 +131,7 @@ const char* kRectFragmentShader =
     "uniform float u_linear;\n"
     "uniform int u_grad_count;\n"
     "uniform vec3 u_grad_axis;\n"
+    "uniform vec4 u_grad_radial;\n"
     "uniform vec4 u_grad_stops[8];\n"
     "uniform float u_grad_pos[8];\n"
     "vec3 srgbToLin(vec3 c) {\n"
@@ -166,8 +167,14 @@ const char* kRectFragmentMain =
     "  float a = roundedCov(v_pos, u_rect, u_radius) * clipCov(v_pos);\n"
     "  vec4 col = u_color;\n"
     "  if (u_grad_count > 0) {\n"
-    "    vec2 c = u_rect.xy + u_rect.zw * 0.5;\n"
-    "    float t = 0.5 + dot(v_pos - c, u_grad_axis.xy) / u_grad_axis.z;\n"
+    "    float t;\n"
+    "    if (u_grad_radial.z > 0.0) {\n"
+    "      vec2 n = (v_pos - u_grad_radial.xy) / u_grad_radial.zw;\n"
+    "      t = length(n);\n"
+    "    } else {\n"
+    "      vec2 c = u_rect.xy + u_rect.zw * 0.5;\n"
+    "      t = 0.5 + dot(v_pos - c, u_grad_axis.xy) / u_grad_axis.z;\n"
+    "    }\n"
     "    col = sampleGradient(t);\n"
     "  }\n"
     "  vec3 rgb = u_linear > 0.5 ? srgbToLin(col.rgb) : col.rgb;\n"
@@ -357,33 +364,8 @@ float srgbToLin01(float c) {
   return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
 }
 
-// Cover-fit UVs (CSS object-fit: cover): crop the source to the
-// target aspect — center-crop the overflow — instead of mapping the
-// full texture onto the full rect. Falls back to the full UV rect
-// for degenerate boxes (the legacy stretch). The crop is symmetric
-// in UV space, so the texture orientation is preserved.
-void coverUv(float w, float h, int iw, int ih, float& u0, float& v0,
-             float& u1, float& v1) {
-  u0 = 0;
-  v0 = 0;
-  u1 = 1;
-  v1 = 1;
-  if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0)
-    return;
-  float targetAspect = w / h;
-  float srcAspect = (float)iw / (float)ih;
-  if (srcAspect > targetAspect) {
-    // Source wider than the target: crop the sides.
-    float uCrop = (1 - targetAspect / srcAspect) / 2;
-    u0 = uCrop;
-    u1 = 1 - uCrop;
-  } else if (srcAspect < targetAspect) {
-    // Source taller than the target: crop top and bottom.
-    float vCrop = (1 - srcAspect / targetAspect) / 2;
-    v0 = vCrop;
-    v1 = 1 - vCrop;
-  }
-}
+// Image fit/position geometry is shared with the CPU painter
+// (resolveImageFit in common.h).
 
 } // namespace
 
@@ -555,6 +537,7 @@ bool GenesisPresenter::initGl() {
   rectLinear_ = glGetUniformLocation(progRect_, "u_linear");
   rectGradCount_ = glGetUniformLocation(progRect_, "u_grad_count");
   rectGradAxis_ = glGetUniformLocation(progRect_, "u_grad_axis");
+  rectGradRadial_ = glGetUniformLocation(progRect_, "u_grad_radial");
   rectGradStops_ = glGetUniformLocation(progRect_, "u_grad_stops[0]");
   rectGradPos_ = glGetUniformLocation(progRect_, "u_grad_pos[0]");
   rectPos_ = glGetAttribLocation(progRect_, "a_pos");
@@ -1157,10 +1140,13 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
   glEnableVertexAttribArray((GLuint)texUv_);
   glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                         4 * sizeof(float), (void*)(2 * sizeof(float)));
-  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-  if (op.cover)
-    coverUv(op.w, op.h, img->w, img->h, u0, v0, u1, v1);
-  drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
+  int fit = op.imageFit != 0 ? op.imageFit : (op.cover ? 1 : 0);
+  ImageFitRect fr = resolveImageFit(op.x, op.y, op.w, op.h, img->w,
+                                    img->h, fit, op.imagePosX,
+                                    op.imagePosY);
+  drawQuad(fr.dstX, fr.dstY, fr.dstX + fr.dstW, fr.dstY + fr.dstH,
+           fr.srcX / img->w, fr.srcY / img->h,
+           (fr.srcX + fr.srcW) / img->w, (fr.srcY + fr.srcH) / img->h);
   glDisableVertexAttribArray((GLuint)texPos_);
   glDisableVertexAttribArray((GLuint)texUv_);
 }
@@ -1301,6 +1287,13 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
           const float dx = sinf(rad), dy = -cosf(rad);
           const float len = fabsf(op.w * dx) + fabsf(op.h * dy);
           glUniform3f(rectGradAxis_, dx, dy, len > 0 ? len : 1.0f);
+          if (op.gradientRadial) {
+            glUniform4f(rectGradRadial_, op.x + op.gradientCx * op.w,
+                        op.y + op.gradientCy * op.h,
+                        op.gradientRx * op.w, op.gradientRy * op.h);
+          } else {
+            glUniform4f(rectGradRadial_, 0, 0, 0, 0);
+          }
           float stops[DrawOp::kMaxGradientStops * 4];
           float pos[DrawOp::kMaxGradientStops];
           for (int i = 0; i < gradCount; i++) {
@@ -1481,10 +1474,13 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glEnableVertexAttribArray((GLuint)texUv_);
         glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                               4 * sizeof(float), (void*)(2 * sizeof(float)));
-        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-        if (op.cover)
-          coverUv(op.w, op.h, iw, ih, u0, v0, u1, v1);
-        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
+        int fit = op.imageFit != 0 ? op.imageFit : (op.cover ? 1 : 0);
+        ImageFitRect fr = resolveImageFit(op.x, op.y, op.w, op.h, iw,
+                                          ih, fit, op.imagePosX,
+                                          op.imagePosY);
+        drawQuad(fr.dstX, fr.dstY, fr.dstX + fr.dstW,
+                 fr.dstY + fr.dstH, fr.srcX / iw, fr.srcY / ih,
+                 (fr.srcX + fr.srcW) / iw, (fr.srcY + fr.srcH) / ih);
         glDisableVertexAttribArray((GLuint)texPos_);
         glDisableVertexAttribArray((GLuint)texUv_);
         break;

@@ -1355,13 +1355,118 @@ void SevynMount::emitNode(
       // vendored props carry the parsed gradient (direction angle
       // in CSS degrees or a corner keyword, colour stops with
       // percent/point/unspecified positions); resolve to the
-      // DrawOp form here. Radial layers are not painted yet (the
-      // Tokrah vehicle is linear; radial is a named follow-up).
+      // DrawOp form here. Radial layers paint too (S3).
       // Colour-hint stops (a position with no colour) are dropped:
       // they only bend the interpolation curve, and nothing in
-      // Tokrah emits them.
+      // Tokrah emits them. Radial layers paint through the same
+      // DrawOp gradient stops with gradientRadial set (centre /
+      // radii resolved to fractions of the frame here, CSS
+      // size-keyword geometry; length stops convert against the
+      // mean radius — exact for circles, approximate for
+      // ellipses).
       for (auto layerIt = props->backgroundImage.rbegin();
            layerIt != props->backgroundImage.rend(); ++layerIt) {
+        if (const auto* radial =
+                std::get_if<facebook::react::RadialGradient>(&*layerIt)) {
+          const float fw = (float)frame.size.width;
+          const float fh = (float)frame.size.height;
+          if (fw <= 0 || fh <= 0)
+            continue;
+          float cx = fw / 2, cy = fh / 2;
+          if (radial->position.left)
+            cx = radial->position.left->resolve(fw);
+          else if (radial->position.right)
+            cx = fw - radial->position.right->resolve(fw);
+          if (radial->position.top)
+            cy = radial->position.top->resolve(fh);
+          else if (radial->position.bottom)
+            cy = fh - radial->position.bottom->resolve(fh);
+          float rx = 0, ry = 0;
+          bool circle =
+              radial->shape == facebook::react::RadialGradientShape::Circle;
+          if (const auto* dims = std::get_if<
+                  facebook::react::RadialGradientSize::Dimensions>(
+                  &radial->size.value)) {
+            rx = dims->x.resolve(fw);
+            ry = circle ? rx : dims->y.resolve(fh);
+          } else {
+            auto keyword = std::get<
+                facebook::react::RadialGradientSize::SizeKeyword>(
+                radial->size.value);
+            using KW = facebook::react::RadialGradientSize::SizeKeyword;
+            bool closest = keyword == KW::ClosestSide ||
+                keyword == KW::ClosestCorner;
+            float sideX = closest ? std::min(cx, fw - cx)
+                                  : std::max(cx, fw - cx);
+            float sideY = closest ? std::min(cy, fh - cy)
+                                  : std::max(cy, fh - cy);
+            if (circle) {
+              if (keyword == KW::ClosestSide)
+                rx = std::min(sideX, sideY);
+              else if (keyword == KW::FarthestSide)
+                rx = std::max(sideX, sideY);
+              else {
+                float dx = closest ? std::min(cx, fw - cx)
+                                   : std::max(cx, fw - cx);
+                float dy = closest ? std::min(cy, fh - cy)
+                                   : std::max(cy, fh - cy);
+                rx = sqrtf(dx * dx + dy * dy);
+              }
+              ry = rx;
+            } else {
+              rx = sideX;
+              ry = sideY;
+              if (keyword == KW::ClosestCorner ||
+                  keyword == KW::FarthestCorner) {
+                float dx = closest ? std::min(cx, fw - cx)
+                                   : std::max(cx, fw - cx);
+                float dy = closest ? std::min(cy, fh - cy)
+                                   : std::max(cy, fh - cy);
+                if (rx > 0 && ry > 0) {
+                  float k = sqrtf((dx / rx) * (dx / rx) +
+                                  (dy / ry) * (dy / ry));
+                  rx *= k;
+                  ry *= k;
+                }
+              }
+            }
+          }
+          if (rx <= 0 || ry <= 0)
+            continue;
+          std::vector<sevyn::DrawOp::GradientStop> stops;
+          for (const auto& stop : radial->colorStops) {
+            if (!stop.color)
+              continue;
+            float position = std::numeric_limits<float>::quiet_NaN();
+            if (stop.position.unit ==
+                facebook::react::UnitType::Percent) {
+              position = stop.position.value / 100.0f;
+            } else if (stop.position.unit ==
+                       facebook::react::UnitType::Point) {
+              position = stop.position.value / ((rx + ry) / 2);
+            }
+            stops.push_back({colorToRgba(*stop.color), position});
+          }
+          if (stops.empty())
+            continue;
+          sevyn::DrawOp op;
+          op.kind = sevyn::DrawOp::Kind::Rect;
+          op.x = absX;
+          op.y = absY;
+          op.w = fw;
+          op.h = fh;
+          op.gradientStops = sevyn::resolveGradientStops(std::move(stops));
+          op.color = op.gradientStops.front().color;
+          op.gradientRadial = true;
+          op.gradientCx = cx / fw;
+          op.gradientCy = cy / fh;
+          op.gradientRx = rx / fw;
+          op.gradientRy = ry / fh;
+          op.radius = radius;
+          op.nodeId = isPressable(view) ? (int)view.tag : -1;
+          ops.push_back(std::move(op));
+          continue;
+        }
         const auto* gradient =
             std::get_if<facebook::react::LinearGradient>(&*layerIt);
         if (gradient == nullptr)
@@ -1469,13 +1574,30 @@ void SevynMount::emitNode(
       if (haveSource) {
         auto* imageProps =
             dynamic_cast<const facebook::react::ImageProps*>(view.props.get());
-        // Cover-fit (CSS object-fit: cover) — the painter crops the
-        // source to the target aspect. Any other resizeMode keeps
-        // the legacy stretch (contain/center/repeat are B2: the
-        // painter implements cover vs stretch only).
-        bool cover = imageProps != nullptr &&
-            imageProps->resizeMode ==
-                facebook::react::ImageResizeMode::Cover;
+        // Image fit (RN resizeMode): cover crops, contain
+        // letterboxes, center/none paint natural size, stretch is
+        // the legacy full-box mapping. Repeat has no painter
+        // tiling yet and falls back to stretch (named limit).
+        int imageFit = 0;
+        if (imageProps != nullptr) {
+          switch (imageProps->resizeMode) {
+            case facebook::react::ImageResizeMode::Cover:
+              imageFit = 1;
+              break;
+            case facebook::react::ImageResizeMode::Contain:
+              imageFit = 2;
+              break;
+            case facebook::react::ImageResizeMode::Center:
+            case facebook::react::ImageResizeMode::None:
+              imageFit = 3;
+              break;
+            case facebook::react::ImageResizeMode::Stretch:
+            case facebook::react::ImageResizeMode::Repeat:
+              imageFit = 0;
+              break;
+          }
+        }
+        bool cover = imageFit == 1;
         sevyn::DrawOp op;
         op.x = absX;
         op.y = absY;
@@ -1487,6 +1609,7 @@ void SevynMount::emitNode(
         // every Tokrah image square.
         op.radius = radius;
         op.cover = cover;
+        op.imageFit = imageFit;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         const std::string& uri = imageSource.uri;
         const char* kindName = nullptr;

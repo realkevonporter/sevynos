@@ -8,20 +8,16 @@
 //     {uri} and renders nothing for a string.
 //   * AVIF originals — Tokrah's media pipeline stores still
 //     images as AVIF (media.url …/users/<id>/<purpose>/<y>/<m>/
-//     <media-id>.avif) and the host decoder covers PNG/JPEG/WebP
-//     only, so every feed photo / event cover / profile original
-//     painted grey while WebP thumbnails rendered. The pipeline
-//     also writes a WebP thumbnail next to every original
+//     <media-id>.avif). The host now decodes AVIF (S3: system
+//     libavif dlopen in image-decode.h), so the original paints
+//     at full resolution. The pipeline's WebP siblings
 //     (…/thumbnails/<media-id>.webp; profile photos get
-//     …/variants/<media-id>-512.webp instead), so rewrite AVIF
-//     originals under the Tokrah /users/ storage shape to the
-//     WebP sibling. Interim until the host grows an AVIF decoder
-//     (thumbnail is a 420px crop — softer, but visible).
+//     …/variants/<media-id>-512.webp instead) stay as error
+//     fallbacks for hosts without libavif — the rewrite is no
+//     longer the primary path (it served a softer 420px crop).
 //
 // candidatesFor(source) returns the ordered URI list to try:
-// rewritten WebP first, then the other sibling shape, then the
-// original (in case a future host decodes AVIF or a thumbnail is
-// missing and the error event fires).
+// AVIF original first, then the WebP siblings on error.
 
 function avifCandidates(uri) {
   const match = /^(https?:\/\/[^/]+\/users\/.+)\/([^/]+)\.avif(\?.*)?$/i.exec(uri);
@@ -35,7 +31,7 @@ function avifCandidates(uri) {
   // folder) write variants, not thumbnails; everything else
   // writes thumbnails. Try the expected sibling first.
   const isProfilePhoto = /\/(profile_photo|profile-photo)(\/|$)/.test(dir + "/");
-  return isProfilePhoto ? [variant, thumbnail, uri] : [thumbnail, variant, uri];
+  return isProfilePhoto ? [uri, variant, thumbnail] : [uri, thumbnail, variant];
 }
 
 function candidatesFor(source) {

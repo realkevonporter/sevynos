@@ -567,8 +567,7 @@ function visualLines(text, font, maxWidth) {
 // position a fraction of the gradient line or null = unspecified),
 // in CSS layer order (first listed paints on top). Corner keywords
 // resolve against the frame aspect, exactly as the Fabric mount
-// resolves them. Radial layers are not painted yet (the Tokrah
-// vehicle is linear; radial is a named follow-up).
+// resolves them. Radial layers parse too (S3).
 function gradientsOf(style, w, h) {
   const bg = style && (style.backgroundImage ?? style.experimental_backgroundImage);
   if (!bg) return [];
@@ -624,7 +623,91 @@ function gradientsOf(style, w, h) {
     if (m[3] === "%") return { color: m[1].trim(), position: value / 100 };
     return { color: m[1].trim(), position: null, positionPx: value };
   };
+  const parseRadial = (inner) => {
+    // radial-gradient([circle|ellipse] [rx ry|closest-side|...]
+    //   [at cx cy], stops...) — the form the SVG/Skia adapters
+    // emit, plus plain CSS. Centre/radii resolve to fractions of
+    // the frame; default is the CSS farthest-corner ellipse.
+    const parts = splitTopLevel(inner).map((part) => part.trim());
+    let cx = 0.5,
+      cy = 0.5,
+      rx = null,
+      ry = null,
+      circle = false,
+      stopParts = parts;
+    const head = parts[0].toLowerCase();
+    if (
+      /^(circle|ellipse|closest-|farthest-|at\b|[\d.]+(%|px))/.test(head) &&
+      !/^(#|rgb|hsl|[a-z]+\s*$)/.test(head.replace(/^(circle|ellipse)\s*/, ""))
+    ) {
+      stopParts = parts.slice(1);
+      const at = head.split(/\bat\b/);
+      const sizePart = at[0].trim();
+      circle = sizePart.startsWith("circle");
+      const nums = sizePart.match(/-?[\d.]+(%|px)?/g) || [];
+      const dim = (tok, ref) =>
+        tok.endsWith("%") ? parseFloat(tok) / 100 : parseFloat(tok) / ref;
+      if (nums.length >= 1 && /closest|farthest/.test(sizePart) === false) {
+        rx = dim(nums[0], w);
+        ry = circle || nums.length < 2 ? (rx * w) / h : dim(nums[1], h);
+      } else if (/closest-side/.test(sizePart)) {
+        rx = Math.min(cx, 1 - cx);
+        ry = Math.min(cy, 1 - cy);
+        if (circle) rx = ry = Math.min(rx * w, ry * h) / w;
+      } else if (/farthest-side/.test(sizePart)) {
+        rx = Math.max(cx, 1 - cx);
+        ry = Math.max(cy, 1 - cy);
+        if (circle) rx = ry = Math.max(rx * w, ry * h) / w;
+      }
+      if (at[1]) {
+        const pos = at[1].trim().split(/\s+/);
+        const coord = (tok, ref) => {
+          if (tok === "left" || tok === "top") return 0;
+          if (tok === "right" || tok === "bottom") return 1;
+          if (tok === "center") return 0.5;
+          return tok.endsWith("%") ? parseFloat(tok) / 100 : parseFloat(tok) / ref;
+        };
+        if (pos.length >= 1) cx = coord(pos[0], w);
+        if (pos.length >= 2) cy = coord(pos[1], h);
+        // Re-resolve keyword sizes against the real centre.
+        if (/closest-side/.test(sizePart)) {
+          rx = Math.min(cx, 1 - cx);
+          ry = Math.min(cy, 1 - cy);
+        } else if (/farthest-side/.test(sizePart)) {
+          rx = Math.max(cx, 1 - cx);
+          ry = Math.max(cy, 1 - cy);
+        }
+      }
+    }
+    if (rx === null) {
+      // CSS default: farthest-corner ellipse through the farthest
+      // corner, preserving the farthest-side aspect.
+      const sx = Math.max(cx, 1 - cx),
+        sy = Math.max(cy, 1 - cy);
+      const k = Math.sqrt(2);
+      rx = sx * k;
+      ry = sy * k;
+      if (circle) rx = ry = Math.hypot(sx * w, sy * h) / w;
+    }
+    const stops = stopParts.map(parseStop);
+    if (stops.some((stop) => stop === null) || stops.length === 0) return null;
+    const meanR = (rx * w + ry * h) / 2 || 1;
+    return {
+      radial: true,
+      cx,
+      cy,
+      rx,
+      ry,
+      angle: 180,
+      stops: stops.map((stop) => ({
+        color: stop.color,
+        position: stop.positionPx !== undefined ? stop.positionPx / meanR : stop.position,
+      })),
+    };
+  };
   const parseLayer = (layerText) => {
+    const rm = layerText.trim().match(/^radial-gradient\((.*)\)$/s);
+    if (rm) return parseRadial(rm[1]);
     const m = layerText.trim().match(/^linear-gradient\((.*)\)$/s);
     if (!m) return null;
     const parts = splitTopLevel(m[1]).map((part) => part.trim());
@@ -664,6 +747,34 @@ function gradientsOf(style, w, h) {
   if (Array.isArray(bg)) {
     const layers = [];
     for (const layer of bg) {
+      if (layer && layer.type === "radial-gradient") {
+        const stops = (layer.colorStops || []).map((stop) => {
+          if (!stop || stop.color === undefined) return null;
+          const positions = stop.positions;
+          if (Array.isArray(positions) && positions.length > 0) {
+            const pos = positions[0];
+            if (typeof pos === "string" && pos.endsWith("%"))
+              return { color: stop.color, position: parseFloat(pos) / 100 };
+            if (typeof pos === "number")
+              return { color: stop.color, position: null, positionPx: pos };
+          }
+          return { color: stop.color, position: null };
+        });
+        if (stops.some((stop) => stop === null) || stops.length === 0) continue;
+        layers.push({
+          radial: true,
+          cx: 0.5,
+          cy: 0.5,
+          rx: Math.SQRT1_2,
+          ry: Math.SQRT1_2,
+          angle: 180,
+          stops: stops.map((s) => ({
+            color: s.color,
+            position: s.position,
+          })),
+        });
+        continue;
+      }
       if (!layer || layer.type !== "linear-gradient") continue;
       let angle = 180;
       const dir = layer.direction;
@@ -951,8 +1062,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     const alpha = Math.round(255 * (0.2 + 0.5 * (intensity / 100)));
     const tintHex =
       st.backgroundColor ||
-      (dark ? "#000000" : "#ffffff") +
-        alpha.toString(16).padStart(2, "0");
+      (dark ? "#000000" : "#ffffff") + alpha.toString(16).padStart(2, "0");
     ops.push({
       type: "backdropBlur",
       x,
@@ -1097,6 +1207,39 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // default (no resizeMode, or anything else) is the legacy
     // stretch, so dock icons and app art are unchanged.
     const cover = !!(inst.props && inst.props.resizeMode === "cover");
+    const fitModes = {
+      cover: 1,
+      contain: 2,
+      center: 3,
+      none: 3,
+      "scale-down": 4,
+      stretch: 0,
+      repeat: 0,
+    };
+    const fit =
+      fitModes[inst.props && inst.props.resizeMode] ?? fitModes[st.objectFit] ?? 0;
+    // objectPosition: "left top" / "25% 75%" / {x, y} fractions.
+    let posX = 0.5,
+      posY = 0.5;
+    const op = st.objectPosition;
+    if (op && typeof op === "object") {
+      if (typeof op.x === "number") posX = op.x;
+      if (typeof op.y === "number") posY = op.y;
+    } else if (typeof op === "string") {
+      const toks = op.trim().toLowerCase().split(/\s+/);
+      const coord = (tok) =>
+        tok === "left" || tok === "top"
+          ? 0
+          : tok === "right" || tok === "bottom"
+            ? 1
+            : tok === "center"
+              ? 0.5
+              : tok.endsWith("%")
+                ? parseFloat(tok) / 100
+                : 0.5;
+      if (toks[0]) posX = coord(toks[0]);
+      if (toks[1]) posY = coord(toks[1]);
+    }
     if (src === "camera:live") {
       // Live camera preview: the host paints the current frame from
       // camd's shared-memory framebuffer at present time and
@@ -1113,6 +1256,9 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         asset: "/sevyn-camera-frame",
         nodeId,
         cover,
+        fit,
+        posX,
+        posY,
         radius: st.borderRadius || 0,
       });
     } else if (src === "video:remote") {
@@ -1129,6 +1275,9 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         asset: "/sevyn-remote-video",
         nodeId,
         cover,
+        fit,
+        posX,
+        posY,
         radius: st.borderRadius || 0,
       });
     } else if (typeof src === "string" && src.startsWith("video:live:")) {
@@ -1146,6 +1295,9 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         asset: "/sevyn-video-" + src.slice("video:live:".length),
         nodeId,
         cover,
+        fit,
+        posX,
+        posY,
         radius: st.borderRadius || 0,
       });
     } else if (src) {
@@ -1158,6 +1310,9 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         asset: String(src),
         nodeId,
         cover,
+        fit,
+        posX,
+        posY,
         radius: st.borderRadius || 0,
       });
     }

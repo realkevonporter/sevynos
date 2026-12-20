@@ -892,7 +892,16 @@ void Painter::fillGradientRect(const DrawOp& op) {
                                       op.radius);
       if (cov <= 0.0f)
         continue;
-      float t = 0.5f + ((px - cx) * dx + (py - cy) * dy) / len;
+      float t;
+      if (op.gradientRadial) {
+        float rx = op.gradientRx * op.w;
+        float ry = op.gradientRy * op.h;
+        float nx = rx > 0 ? (px - (op.x + op.gradientCx * op.w)) / rx : 0;
+        float ny = ry > 0 ? (py - (op.y + op.gradientCy * op.h)) / ry : 0;
+        t = sqrtf(nx * nx + ny * ny);
+      } else {
+        t = 0.5f + ((px - cx) * dx + (py - cy) * dy) / len;
+      }
       blendPixel(x, y,
                  withOpacity(sampleGradient(op.gradientStops, t),
                              op.opacity),
@@ -1759,20 +1768,15 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
   // cropped rect is what the target maps onto, so the image fills
   // the box edge to edge with its aspect preserved. Default (cover
   // off) is the legacy stretch.
-  float srcX = 0, srcY = 0, srcW = (float)iw, srcH = (float)ih;
-  if (op.cover && op.w > 0 && op.h > 0) {
-    float targetAspect = op.w / op.h;
-    float srcAspect = (float)iw / (float)ih;
-    if (srcAspect > targetAspect) {
-      // Source wider than the target: crop the sides.
-      srcW = (float)ih * targetAspect;
-      srcX = ((float)iw - srcW) / 2;
-    } else if (srcAspect < targetAspect) {
-      // Source taller than the target: crop top and bottom.
-      srcH = (float)iw / targetAspect;
-      srcY = ((float)ih - srcH) / 2;
-    }
-  }
+  // Fit + position (cover/contain/center/scale-down/stretch with
+  // object-position): shared geometry with the GPU presenter.
+  // Legacy ops that only set cover map to fit 1 centred.
+  int fit = op.imageFit != 0 ? op.imageFit : (op.cover ? 1 : 0);
+  ImageFitRect fr = resolveImageFit(op.x, op.y, op.w, op.h, iw, ih, fit,
+                                    op.imagePosX, op.imagePosY);
+  float srcX = fr.srcX, srcY = fr.srcY, srcW = fr.srcW, srcH = fr.srcH;
+  if (fr.dstW <= 0 || fr.dstH <= 0)
+    return;
   // Bilinear sampling (dock redesign: icons magnify, so icon art is
   // drawn at non-native sizes — nearest-neighbour would crunch it).
   // Premultiplied-alpha interpolation keeps transparent edges clean.
@@ -1803,8 +1807,11 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       if (lx < op.x || ly < op.y || lx >= op.x + op.w ||
           ly >= op.y + op.h)
         continue;
-      float sx = srcX + (lx - op.x) / op.w * srcW - 0.5f;
-      float sy = srcY + (ly - op.y) / op.h * srcH - 0.5f;
+      if (lx < fr.dstX || ly < fr.dstY || lx >= fr.dstX + fr.dstW ||
+          ly >= fr.dstY + fr.dstH)
+        continue;
+      float sx = srcX + (lx - fr.dstX) / fr.dstW * srcW - 0.5f;
+      float sy = srcY + (ly - fr.dstY) / fr.dstH * srcH - 0.5f;
       float a = 0, r = 0, g = 0, b = 0;
       // Minification AA: one destination pixel covers footX x footY
       // source texels (a 256px icon in a 56px dock tile covers
@@ -1813,8 +1820,8 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       // footprint area (premultiplied) instead; sub-sample stride
       // caps the cost at 8x8 taps for huge photos.
       float invScale = inv.scale();
-      float footX = srcW / op.w * invScale;
-      float footY = srcH / op.h * invScale;
+      float footX = srcW / fr.dstW * invScale;
+      float footY = srcH / fr.dstH * invScale;
       if (footX > 1.25f || footY > 1.25f) {
         float xLo = sx + 0.5f - footX / 2, xHi = sx + 0.5f + footX / 2;
         float yLo = sy + 0.5f - footY / 2, yHi = sy + 0.5f + footY / 2;
