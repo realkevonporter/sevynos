@@ -205,9 +205,10 @@ export function useStatus() {
 }
 
 // Pointer position over this component's surface ({x, y} or null),
-// for dock magnification. Uses the renderer's pointer-move store;
-// without it (no renderer in the bundle) it stays null and the
-// dock simply does not magnify.
+// for discrete hover state. Uses the renderer's pointer-move store;
+// without it (no renderer in the bundle) it stays null. Prefer
+// reacting only when the hovered item changes — the stock dock
+// deliberately has no hover magnification or animation loop.
 export function usePointer() {
   const store = loadRendererStore();
   const [pos, setPos] = React.useState(null);

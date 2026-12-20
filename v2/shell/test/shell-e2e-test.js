@@ -3,7 +3,7 @@
 // Loads the bundle with the mock Sevyn host and drives it like the real
 // host would: mount -> present, pointer click on a dock tile -> LAUNCH
 // + "Starting …" state, status push -> tray re-render, pointer move
-// over the dock -> magnification (slice 1). The wallpaper
+// over the dock -> static hover highlight/tooltip. The wallpaper
 // (default variant) and the desktop icons (/data/Desktop, canned)
 // are asserted from the same mount. Dock tiles and desktop icons
 // launch at release time and drag to reorder (gap unit 17, audit
@@ -605,8 +605,8 @@ const tiles = (ops) => {
           (im) =>
             Math.abs(im.x + im.w / 2 - (o.x + o.w / 2)) <= 2 &&
             // Bottom-anchored face: the icon's bottom sits a few
-            // px below the slot's (112% face), resting or
-            // magnified — the center rises as the face grows.
+            // px below the slot's (112% face). Hover never resizes
+            // the face, so this relationship is constant.
             im.y + im.h - (o.y + o.h) >= 0 &&
             im.y + im.h - (o.y + o.h) <= 8,
         ),
@@ -2562,89 +2562,91 @@ check("status push re-renders the tray", () => {
   );
 
   await checkAsync(
-    "pointer move over a tile magnifies by distance (slice 1)",
+    "pointer hover is static: highlight + tooltip, icons never move",
     async () => {
       // Hover point from the dock's assumed geometry (1024x768, 13
       // apps, 56px tiles, 14px gaps: 920px pill at x52, tile 3
-      // centre (302, 715.5)). Fixed-slot magnification
-      // (2026-12-18): the pressable slots never move or resize —
-      // only the icon faces grow, bottom-anchored over their
-      // slots, so the pill and neighbours do not shift.
-      const beforeTiles = tiles(lastPresent().ops);
-      Sevyn._handlers.pointer({ type: "enter", x: 302, y: 715.5 });
-      // Magnification is smoothed on a 16ms loop (2026-12-20
-      // jitter fix): poll until it settles (fixed sleeps age the
-      // in-call dialog timer mounted earlier in this suite).
-      for (let i = 0; i < 50; i++) {
-        const w = lastPresent()
-          .ops.filter(
-            (o) => o.type === "image" && String(o.asset).includes("/shell/icons/"),
+      // centre (302, 715.5)). Kevon removed magnification
+      // 2026-12-20 because surrounding icons appeared to move:
+      // every slot and every icon face must stay exactly resting
+      // size/position, with only a highlight + tooltip added.
+      const dockFaces = (ops) =>
+        ops
+          .filter(
+            (o) =>
+              o.type === "image" &&
+              typeof o.asset === "string" &&
+              o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
+              !o.asset.includes("/symbols/"),
           )
-          .map((o) => o.w);
-        if (Math.max(...w) > 75) break;
-        await new Promise((r) => setTimeout(r, 10));
-      }
+          .sort((a, b) => a.x - b.x)
+          .map((im) => [im.x, im.y, im.w, im.h]);
+      const beforeTiles = tiles(lastPresent().ops).map((t) => [t.x, t.y, t.w, t.h]);
+      const beforeFaces = dockFaces(lastPresent().ops);
+      const presentsBefore = Sevyn._presents.length;
+      Sevyn._handlers.pointer({ type: "enter", x: 302, y: 715.5 });
+      await flush();
       const ops = lastPresent().ops;
-      const afterTiles = tiles(ops);
       assert.deepEqual(
-        afterTiles.map((t) => [t.x, t.y, t.w, t.h]),
-        beforeTiles.map((t) => [t.x, t.y, t.w, t.h]),
-        "slots fixed during magnification",
+        tiles(ops).map((t) => [t.x, t.y, t.w, t.h]),
+        beforeTiles,
+        "slots unchanged on hover",
       );
-      const faces = ops
-        .filter(
+      assert.deepEqual(dockFaces(ops), beforeFaces, "faces unchanged on hover");
+      assert.ok(
+        dockFaces(ops).every((f) => Math.abs(f[2] - 62.72) < 0.01),
+        "all faces resting 62.72px, got " + dockFaces(ops),
+      );
+      assert.ok(
+        ops.some(
+          (o) => o.type === "rect" && o.color === "#ffffff2e" && o.w === 62 && o.h === 62,
+        ),
+        "hover highlight ring present",
+      );
+      assert.ok(
+        ops.some(
           (o) =>
-            o.type === "image" &&
-            typeof o.asset === "string" &&
-            o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
-            !o.asset.includes("/symbols/"),
-        )
-        .sort((a, b) => a.x - b.x)
-        .map((im) => im.w);
-      // Face = 112% of tile size, continuous (no integer rounding):
-      // resting 62.72, peak (68px) 76.16. Peak/radius are capped
-      // so magnified faces never overlap a neighbour (2026-12-20
-      // "icons are jumbled"): peak + neighbour face widths must
-      // stay under twice the 70px pitch.
-      const peak = Math.max(...faces);
-      assert.ok(peak > 75 && peak < 77, "peak face ~76.16, got " + faces);
-      const peakIndex = faces.indexOf(peak);
-      const neighbour = Math.max(
-        faces[peakIndex - 1] ?? 0,
-        faces[peakIndex + 1] ?? 0,
+            o.type === "rect" &&
+            o.color === "#1c1c22e6" &&
+            o.w === 140 &&
+            o.h === 28 &&
+            o.y < 688,
+        ),
+        "hover tooltip present above the dock",
       );
-      assert.ok(
-        peak / 1.12 + neighbour / 1.12 < 2 * 70,
-        "magnified faces do not overlap, got " + faces,
+      // Moving within the same tile presents nothing: no easing
+      // loop and no pointer-rate re-render.
+      const presentsAfterHover = Sevyn._presents.length;
+      assert.ok(presentsAfterHover > presentsBefore, "hover presented once");
+      Sevyn._handlers.pointer({ type: "move", x: 306, y: 718 });
+      Sevyn._handlers.pointer({ type: "move", x: 298, y: 712 });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(
+        Sevyn._presents.length,
+        presentsAfterHover,
+        "same-tile pointer moves present nothing",
       );
-      assert.ok(
-        faces.some((w) => w > 63 && w < peak),
-        "neighbours partial, got " + faces,
-      );
-      assert.ok(Math.abs(faces[0] - 62.72) < 0.01, "far face resting, got " + faces);
-      assert.ok(Math.abs(faces[12] - 62.72) < 0.01, "far face resting, got " + faces);
     },
   );
 
-  await checkAsync("pointer move away leaves every tile flat", async () => {
+  await checkAsync("pointer move away clears hover, tiles stay flat", async () => {
     Sevyn._handlers.pointer({ type: "move", x: 512, y: 100 });
-    // Deflation is smoothed too — poll until flat again.
-    for (let i = 0; i < 50; i++) {
-      const w = lastPresent()
-        .ops.filter(
-          (o) => o.type === "image" && String(o.asset).includes("/shell/icons/"),
-        )
-        .map((o) => o.w);
-      if (w.every((x) => Math.abs(x - 62.72) < 0.01)) break;
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    const afterTiles = tiles(lastPresent().ops);
+    await flush();
+    const ops = lastPresent().ops;
     assert.ok(
-      afterTiles.every((t) => t.h === 56),
-      "all tiles back to 56px, got " + JSON.stringify(afterTiles.map((t) => t.h)),
+      tiles(ops).every((t) => t.h === 56),
+      "all tiles 56px, got " + JSON.stringify(tiles(ops).map((t) => t.h)),
     );
-    const faces = lastPresent()
-      .ops.filter(
+    assert.ok(
+      !ops.some((o) => o.type === "rect" && o.color === "#ffffff2e"),
+      "hover highlight cleared",
+    );
+    assert.ok(
+      !ops.some((o) => o.type === "rect" && o.color === "#1c1c22e6" && o.w === 140),
+      "hover tooltip cleared",
+    );
+    const faces = ops
+      .filter(
         (o) =>
           o.type === "image" &&
           typeof o.asset === "string" &&
@@ -2654,7 +2656,7 @@ check("status push re-renders the tray", () => {
       .map((im) => im.w);
     assert.ok(
       faces.every((w) => Math.abs(w - 62.72) < 0.01),
-      "all faces back to resting 62.72px, got " + faces,
+      "all faces resting 62.72px, got " + faces,
     );
   });
 

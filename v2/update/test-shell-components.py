@@ -124,8 +124,9 @@ with tempfile.TemporaryDirectory() as td:
     index = (d / "index.tsx").read_text()
     check("dock template uses live apps",
           "useApps" in index and "@sevynos/shell" in index)
-    check("dock template glass + magnification",
-          "BlurView" in index and "magnifiedSize" in index)
+    check("dock template glass, static icons (no magnification)",
+          "BlurView" in index and "magnifiedSize" not in index
+          and "usePointer" not in index)
     check("dock template bundle icons by mode",
           "iconLight" in index and "iconDark" in index)
     check("dock template running dots", "useRunningApps" in index)

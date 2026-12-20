@@ -509,7 +509,7 @@ async function main() {
   // fails there (the first tile lands at x212, not x84, and the pill
   // extends past x984). Everything below derives from W/H.
   // Resting size divides the available width by the app count
-  // (mirrors Dock.tsx; magnification only widens under pointer).
+  // (mirrors Dock.tsx; hover never resizes tiles).
   const restingTileSize = (n, surfaceWidth) => {
     const cap = surfaceWidth - 2 * 24;
     const fixed = 2 * 12 + (n - 1) * 14;
