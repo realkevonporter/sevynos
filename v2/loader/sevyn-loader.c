@@ -364,11 +364,13 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * cli.exec (it drives `sevyn browser ...` through Sevyn.exec).
  * Notifications: "notifications" — post via Sevyn.notify / `sevyn
  * notify`; the host gates notify on it, and the overlay only
- * delivers posts from apps whose manifest declares it. */
+ * delivers posts from apps whose manifest declares it.
+ * Location: "location" — `sevyn location get` (S4); permission-gated
+ * IP-based fix, Settings Privacy can revoke per app. */
 static const char *kKnownPermissions[] = { "status.read", "cli.exec",
                                            "camera", "microphone",
                                            "browser", "notifications",
-                                           NULL };
+                                           "location", NULL };
 
 static int permission_known(const char *p)
 {
@@ -850,6 +852,51 @@ static int parse_manifest(const jval_t *obj, const char *bundle_dir,
                 goto fail;
             }
             m->permissions[m->npermissions++] = strdup(p);
+        }
+    }
+    /* Optional deep-link schemes (S4): "schemes": ["tokrah"] — URL
+     * schemes `sevyn open` routes to this app. Each must be a valid
+     * scheme token and not a reserved one (http/https/file/about/
+     * sevyn/mailto/tel belong to the system). The registry scan in
+     * sevyn.c reads this array from the installed manifest. */
+    v = json_obj_get(obj, "schemes");
+    if (v) {
+        if (v->type != J_ARR) {
+            snprintf(err, errcap, "manifest: schemes must be an array");
+            goto fail;
+        }
+        size_t n = json_arr_len(v);
+        if (n > 8) {
+            snprintf(err, errcap, "manifest: at most 8 schemes");
+            goto fail;
+        }
+        static const char *reserved[] = { "http", "https", "file",
+                                          "about", "sevyn", "mailto",
+                                          "tel", NULL };
+        for (size_t i = 0; i < n; i++) {
+            const char *sc = json_str(json_arr_get(v, i));
+            if (!sc || !islower((unsigned char)sc[0]) ||
+                strlen(sc) > 32) {
+                snprintf(err, errcap, "manifest: invalid scheme '%s'",
+                         sc ? sc : "?");
+                goto fail;
+            }
+            int bad = 0;
+            for (const char *c = sc; *c; c++) {
+                unsigned char ch = (unsigned char)*c;
+                if (!(islower(ch) || isdigit(ch) || ch == '+' ||
+                      ch == '-' || ch == '.'))
+                    bad = 1;
+            }
+            for (int r = 0; reserved[r]; r++)
+                if (strcmp(sc, reserved[r]) == 0)
+                    bad = 1;
+            if (bad) {
+                snprintf(err, errcap,
+                         "manifest: scheme '%s' is invalid or reserved",
+                         sc);
+                goto fail;
+            }
         }
     }
     /* Optional renderer (B1b): reconciler (default) or fabric. */

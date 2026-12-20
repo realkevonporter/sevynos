@@ -696,6 +696,21 @@ static void print_usage(FILE *f)
             "                              installed app (the app's\n"
             "                              manifest must declare the\n"
             "                              notifications permission)\n"
+            "  sevyn notify schedule|list|cancel|cancel-all|due|\n"
+            "               presented|dismiss|dismiss-all|badge|badges|\n"
+            "               event|events|last-response|permission\n"
+            "                              notification daemon surface\n"
+            "                              (persistent schedule, tray,\n"
+            "                              badge, response events)\n"
+            "  sevyn open <url>          open a URL: http(s) in the\n"
+            "                              Browser, a registered app\n"
+            "                              scheme in its app (deep link)\n"
+            "  sevyn open can <url>      can any handler open this URL?\n"
+            "  sevyn open poll --app <id>  drain queued deep links\n"
+            "  sevyn location get|last|geocode|reverse|permission|\n"
+            "               status --app <id>\n"
+            "                              permission-gated IP-based\n"
+            "                              location (honest accuracy)\n"
             "  sevyn tokrah run [--seconds N] [--width W] [--height H]\n"
             "                   [--input <f>] [--out <f>]\n"
             "                              run Tokrah headless (M6 bring-up:\n"
@@ -21434,8 +21449,8 @@ static int cmd_app_uninstall(int argc, char **argv)
 static int manifest_has_notifications(const char *app_id)
 {
     char path[512];
-    if (snprintf(path, sizeof(path), "%s/%s/manifest.json", APPS_DIR,
-                 app_id) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/%s/manifest.json",
+                 env_or("SEVYN_APPS_DIR", APPS_DIR), app_id) >= (int)sizeof(path))
         return 0;
     char *text = read_file_cap(path, 8192);
     if (!text)
@@ -21513,7 +21528,8 @@ struct notify_action {
 static int notify_post_inbox(const char *app, const char *title,
                              const char *body, const char *icon,
                              const struct notify_action *actions,
-                             int n_actions, char *post_id_out,
+                             int n_actions, const char *data_b64,
+                             const char *identifier, char *post_id_out,
                              size_t post_id_cap)
 {
     char title_t[49];
@@ -21542,6 +21558,16 @@ static int notify_post_inbox(const char *app, const char *title,
     fputs("\",\"body\":\"", f);
     fprint_json_escaped(f, body_t);
     fprintf(f, "\",\"ts\":%lld", epoch_ms);
+    if (identifier && *identifier) {
+        fputs(",\"identifier\":\"", f);
+        fprint_json_escaped(f, identifier);
+        fputc('"', f);
+    }
+    if (data_b64 && *data_b64) {
+        fputs(",\"dataB64\":\"", f);
+        fprint_json_escaped(f, data_b64);
+        fputc('"', f);
+    }
     if (icon && *icon) {
         fputs(",\"icon\":\"", f);
         fprint_json_escaped(f, icon);
@@ -21584,8 +21610,14 @@ static int notify_post_inbox(const char *app, const char *title,
     return 0;
 }
 
+static int cmd_notify_subverb(int argc, char **argv);
+
 static int cmd_notify(int argc, char **argv)
 {
+    /* S4 subverbs: `sevyn notify schedule|list|cancel|due|...`.
+     * The original post form starts with --title/--app flags. */
+    if (argc >= 3 && argv[2][0] != '-')
+        return cmd_notify_subverb(argc, argv);
     const char *title = NULL;
     const char *body = NULL;
     const char *app = NULL;
@@ -21641,7 +21673,8 @@ static int cmd_notify(int argc, char **argv)
     }
     char app_dir[512];
     struct stat st;
-    if (snprintf(app_dir, sizeof(app_dir), "%s/%s", APPS_DIR, app) >=
+    if (snprintf(app_dir, sizeof(app_dir), "%s/%s",
+                 env_or("SEVYN_APPS_DIR", APPS_DIR), app) >=
         (int)sizeof(app_dir))
         return usage();
     if (stat(app_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -21658,7 +21691,8 @@ static int cmd_notify(int argc, char **argv)
     }
     char post_id[64];
     int post_rc = notify_post_inbox(app, title, body, icon, actions,
-                                    n_actions, post_id, sizeof(post_id));
+                                    n_actions, NULL, NULL, post_id,
+                                    sizeof(post_id));
     if (post_rc == 1) {
         fprintf(stderr, "error: notify: cannot create %s: %s\n",
                 env_or("SEVYN_NOTIFY_INBOX_DIR", NOTIFY_INBOX_DIR),
@@ -21682,6 +21716,1529 @@ static int cmd_notify(int argc, char **argv)
     }
     printf("ok id=%s app=%s\n", post_id, app);
     return 0;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* S4 real-not-shims (2026-12-20): notifications daemon surface,      */
+/* deep-link registry, location service.                              */
+/*                                                                    */
+/* Notifications: the overlay (AiOverlay.tsx) already owns the tray  */
+/* store, banner, Center and unread badge; what was missing is the   */
+/* app-facing daemon half. This section adds it as `sevyn notify`    */
+/* subverbs backed by persistent files under /data/.sevyn/:          */
+/*   schedule/list/cancel — a persistent schedule store (JSONL).     */
+/*     The overlay ticks `sevyn notify due` every 15 s; due entries  */
+/*     post through the same inbox + statusd mechanism as            */
+/*     `sevyn notify`, so a scheduled notification fires with the    */
+/*     app closed and survives reboot (overdue entries fire on the   */
+/*     first tick after boot). Repeats: interval/daily/weekly.       */
+/*   presented/dismiss — read the overlay store; dismiss asks the    */
+/*     overlay (statusd key) to remove the item.                     */
+/*   badge/badges — per-app badge counts the Dock renders.           */
+/*   permission/request — manifest declaration is the install-time   */
+/*     grant (the camera/microphone model); Settings Privacy can     */
+/*     revoke per app (`sevyn perm set`). An app that did not        */
+/*     declare the permission, or whose grant was revoked, is        */
+/*     denied and cannot re-grant itself.                            */
+/*   event/events/last-response — the overlay appends presented /    */
+/*     dismissed / response events to a per-app queue; the app       */
+/*     drains it (the expo-notifications shim polls while listeners  */
+/*     exist). Response = the user tapped the notification.          */
+/* Push tokens stay an honest reject in the shim: there is no push   */
+/* service, and nothing here fabricates one.                         */
+/*                                                                    */
+/* Deep links: an app declares "schemes": ["tokrah"] in its          */
+/* manifest. `sevyn open <url>` routes http(s) to the Browser and a  */
+/* registered scheme to its app: the URL is queued in                */
+/* /data/.sevyn/deeplinks/<app>.jsonl and the app is launched (or    */
+/* focused); the app drains the queue (`sevyn open poll --app <id>`) */
+/* for initial-URL + event delivery. Unregistered schemes refuse.    */
+/*                                                                    */
+/* Location: permission-gated ("location" manifest permission,       */
+/* Settings-revocable). The only fix source today is IP-based        */
+/* geolocation over the existing net-fetch transport, reported with  */
+/* honest city-level accuracy (25 km) and source "ip" — never a      */
+/* fabricated precise fix. No network / lookup failure is an error,  */
+/* not a coordinate. Geocode/reverse use Nominatim (OSM) and fail    */
+/* honestly offline. There is no GPS/compass, so heading and         */
+/* background location stay unsupported in the shim.                 */
+/* ------------------------------------------------------------------ */
+
+static long long s4_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+        return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static const char *s4_apps_dir(void)
+{
+    return env_or("SEVYN_APPS_DIR", APPS_DIR);
+}
+
+/* mkdir -p the parent directory of path. 0 on success. */
+static int s4_mkdir_parent(const char *path)
+{
+    char dir[512];
+    if (snprintf(dir, sizeof(dir), "%s", path) >= (int)sizeof(dir))
+        return -1;
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir)
+        return 0;
+    *slash = '\0';
+    return ai_mkdir_p(dir);
+}
+
+/* JSON-escape s into a malloc'd string (no surrounding quotes). */
+static char *s4_json_escape(const char *s)
+{
+    size_t cap = strlen(s) * 6 + 1;
+    char *out = malloc(cap);
+    if (!out)
+        return NULL;
+    size_t n = 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            out[n++] = '\\';
+            out[n++] = (char)c;
+        } else if (c < 0x20) {
+            n += (size_t)snprintf(out + n, cap - n, "\\u%04x", c);
+        } else {
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = '\0';
+    return out;
+}
+
+/* Extract + unescape the string value of "key" from one JSON object
+ * text. Returns malloc'd value or NULL. Handles the escapes
+ * s4_json_escape / JSON.stringify produce (\" \\ \/ \b \f \n \r \t
+ * \uXXXX incl. surrogate pairs). */
+static char *s4_json_str_field(const char *text, const char *key)
+{
+    char pat[80];
+    if (snprintf(pat, sizeof(pat), "\"%s\"", key) >= (int)sizeof(pat))
+        return NULL;
+    const char *p = strstr(text, pat);
+    if (!p)
+        return NULL;
+    p = strchr(p + strlen(pat), ':');
+    if (!p)
+        return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p != '"')
+        return NULL;
+    p++;
+    size_t cap = strlen(p) + 1;
+    char *out = malloc(cap);
+    if (!out)
+        return NULL;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        if (*p != '\\') {
+            out[n++] = *p++;
+            continue;
+        }
+        p++;
+        switch (*p) {
+        case '"': out[n++] = '"'; p++; break;
+        case '\\': out[n++] = '\\'; p++; break;
+        case '/': out[n++] = '/'; p++; break;
+        case 'b': out[n++] = '\b'; p++; break;
+        case 'f': out[n++] = '\f'; p++; break;
+        case 'n': out[n++] = '\n'; p++; break;
+        case 'r': out[n++] = '\r'; p++; break;
+        case 't': out[n++] = '\t'; p++; break;
+        case 'u': {
+            unsigned cp = 0;
+            int ok = 1;
+            for (int i = 1; i <= 4; i++) {
+                char h = p[i];
+                cp <<= 4;
+                if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                else { ok = 0; break; }
+            }
+            if (!ok) { free(out); return NULL; }
+            p += 5;
+            if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                unsigned lo = 0;
+                int ok2 = 1;
+                for (int i = 2; i <= 5; i++) {
+                    char h = p[i];
+                    lo <<= 4;
+                    if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+                    else { ok2 = 0; break; }
+                }
+                if (ok2 && lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    p += 6;
+                }
+            }
+            if (cp < 0x80) {
+                out[n++] = (char)cp;
+            } else if (cp < 0x800) {
+                out[n++] = (char)(0xC0 | (cp >> 6));
+                out[n++] = (char)(0x80 | (cp & 0x3F));
+            } else if (cp < 0x10000) {
+                out[n++] = (char)(0xE0 | (cp >> 12));
+                out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                out[n++] = (char)(0x80 | (cp & 0x3F));
+            } else {
+                out[n++] = (char)(0xF0 | (cp >> 18));
+                out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                out[n++] = (char)(0x80 | (cp & 0x3F));
+            }
+            break;
+        }
+        default:
+            free(out);
+            return NULL;
+        }
+    }
+    if (*p != '"') {
+        free(out);
+        return NULL;
+    }
+    out[n] = '\0';
+    return out;
+}
+
+static long long s4_json_ll_field(const char *text, const char *key,
+                                  long long dflt)
+{
+    char pat[80];
+    if (snprintf(pat, sizeof(pat), "\"%s\"", key) >= (int)sizeof(pat))
+        return dflt;
+    const char *p = strstr(text, pat);
+    if (!p)
+        return dflt;
+    p = strchr(p + strlen(pat), ':');
+    if (!p)
+        return dflt;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    char *end = NULL;
+    long long v = strtoll(p, &end, 10);
+    return end == p ? dflt : v;
+}
+
+static double s4_json_double_field(const char *text, const char *key,
+                                   int *found)
+{
+    char pat[80];
+    *found = 0;
+    if (snprintf(pat, sizeof(pat), "\"%s\"", key) >= (int)sizeof(pat))
+        return 0;
+    const char *p = strstr(text, pat);
+    if (!p)
+        return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p)
+        return 0;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '"')
+        p++; /* Nominatim quotes lat/lon */
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p)
+        return 0;
+    *found = 1;
+    return v;
+}
+
+/* Does the installed app's manifest declare permission `perm`?
+ * Same small string check as manifest_has_notifications. */
+static int manifest_has_permission(const char *app_id, const char *perm)
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/%s/manifest.json", s4_apps_dir(),
+                 app_id) >= (int)sizeof(path))
+        return 0;
+    char *text = read_file_cap(path, 65536);
+    if (!text)
+        return 0;
+    int ok = 0;
+    const char *perms = strstr(text, "\"permissions\"");
+    if (perms) {
+        const char *open = strchr(perms, '[');
+        const char *close = open ? strchr(open, ']') : NULL;
+        if (open && close) {
+            char pat[80];
+            snprintf(pat, sizeof(pat), "\"%s\"", perm);
+            const char *hit = strstr(open, pat);
+            ok = hit != NULL && hit < close;
+        }
+    }
+    free(text);
+    return ok;
+}
+
+static int s4_app_installed(const char *app)
+{
+    char dir[512];
+    struct stat st;
+    if (snprintf(dir, sizeof(dir), "%s/%s", s4_apps_dir(), app) >=
+        (int)sizeof(dir))
+        return 0;
+    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Permission state for (app, perm): 2 granted, 1 declared but
+ * revoked by the user, 0 not declared / not installed. */
+static int s4_permission_state(const char *app, const char *perm)
+{
+    if (!valid_app_id(app) || !s4_app_installed(app))
+        return 0;
+    if (!manifest_has_permission(app, perm))
+        return 0;
+    return perm_override(app, perm) ? 2 : 1;
+}
+
+static int s4_print_permission(const char *app, const char *perm)
+{
+    int state = s4_permission_state(app, perm);
+    printf("{\"ok\":true,\"app\":\"%s\",\"permission\":\"%s\","
+           "\"status\":\"%s\",\"granted\":%s,\"canAskAgain\":false,"
+           "\"declared\":%s}\n",
+           app, perm, state == 2 ? "granted" : "denied",
+           state == 2 ? "true" : "false", state > 0 ? "true" : "false");
+    return 0;
+}
+
+static int s4_error(const char *msg)
+{
+    char *esc = s4_json_escape(msg);
+    printf("{\"ok\":false,\"error\":\"%s\"}\n", esc ? esc : msg);
+    free(esc);
+    return 1;
+}
+
+/* Read a JSONL store into lines (malloc'd array of malloc'd lines).
+ * Missing file = zero lines. Returns count, or -1 on OOM. */
+static int s4_read_lines(const char *path, char ***out_lines)
+{
+    *out_lines = NULL;
+    char *text = read_file_cap(path, 1 << 20);
+    if (!text)
+        return 0;
+    int cap = 16, n = 0;
+    char **lines = malloc(sizeof(char *) * (size_t)cap);
+    if (!lines) {
+        free(text);
+        return -1;
+    }
+    char *save = NULL;
+    for (char *tok = strtok_r(text, "\n", &save); tok;
+         tok = strtok_r(NULL, "\n", &save)) {
+        if (!*tok)
+            continue;
+        if (n == cap) {
+            cap *= 2;
+            char **grown = realloc(lines, sizeof(char *) * (size_t)cap);
+            if (!grown) {
+                for (int i = 0; i < n; i++)
+                    free(lines[i]);
+                free(lines);
+                free(text);
+                return -1;
+            }
+            lines = grown;
+        }
+        lines[n] = strdup(tok);
+        if (!lines[n]) {
+            for (int i = 0; i < n; i++)
+                free(lines[i]);
+            free(lines);
+            free(text);
+            return -1;
+        }
+        n++;
+    }
+    free(text);
+    *out_lines = lines;
+    return n;
+}
+
+static void s4_free_lines(char **lines, int n)
+{
+    for (int i = 0; i < n; i++)
+        free(lines[i]);
+    free(lines);
+}
+
+/* Atomically rewrite a JSONL store (temp + rename). */
+static int s4_write_lines(const char *path, char **lines, int n)
+{
+    if (s4_mkdir_parent(path) != 0)
+        return -1;
+    char tmp[560];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return -1;
+    for (int i = 0; i < n; i++)
+        fprintf(f, "%s\n", lines[i]);
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int s4_append_line(const char *path, const char *line, int cap_lines)
+{
+    char **lines = NULL;
+    int n = s4_read_lines(path, &lines);
+    if (n < 0)
+        return -1;
+    char **grown = realloc(lines, sizeof(char *) * (size_t)(n + 1));
+    if (!grown) {
+        s4_free_lines(lines, n);
+        return -1;
+    }
+    lines = grown;
+    lines[n] = strdup(line);
+    if (!lines[n]) {
+        s4_free_lines(lines, n);
+        return -1;
+    }
+    n++;
+    int start = 0;
+    if (cap_lines > 0 && n > cap_lines)
+        start = n - cap_lines;
+    int rc = s4_write_lines(path, lines + start, n - start);
+    s4_free_lines(lines, n);
+    return rc;
+}
+
+/* --- notification schedule ------------------------------------------ */
+
+static const char *notify_schedule_path(void)
+{
+    return env_or("SEVYN_NOTIFY_SCHEDULE_PATH",
+                  "/data/.sevyn/notify-schedule.jsonl");
+}
+
+static const char *notify_events_dir(void)
+{
+    return env_or("SEVYN_NOTIFY_EVENTS_DIR", "/data/.sevyn/notify-events");
+}
+
+static const char *notify_badges_path(void)
+{
+    return env_or("SEVYN_NOTIFY_BADGES_PATH",
+                  "/data/.sevyn/notify-badges.json");
+}
+
+/* Parse "--app <id>" style flags shared by the subverbs. Returns the
+ * value or NULL. */
+static const char *s4_flag(int argc, char **argv, const char *name)
+{
+    for (int i = 2; i + 1 < argc; i++)
+        if (strcmp(argv[i], name) == 0)
+            return argv[i + 1];
+    return NULL;
+}
+
+static int s4_has_flag(int argc, char **argv, const char *name)
+{
+    for (int i = 2; i < argc; i++)
+        if (strcmp(argv[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+static int cmd_notify_schedule(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    const char *title = s4_flag(argc, argv, "--title");
+    const char *body = s4_flag(argc, argv, "--body");
+    const char *data_b64 = s4_flag(argc, argv, "--data-b64");
+    const char *id_in = s4_flag(argc, argv, "--id");
+    const char *at = s4_flag(argc, argv, "--at");
+    const char *in = s4_flag(argc, argv, "--in");
+    const char *repeat = s4_flag(argc, argv, "--repeat");
+    if (!app || !title || !*title)
+        return s4_error("notify schedule needs --app and --title");
+    if (!valid_app_id(app))
+        return s4_error("invalid app id");
+    if (s4_permission_state(app, "notifications") != 2)
+        return s4_error("app does not have the notifications permission "
+                        "(not declared in its manifest, or revoked in "
+                        "Settings Privacy)");
+    long long now = s4_now_ms();
+    long long fire_at = now;
+    if (at) {
+        fire_at = strtoll(at, NULL, 10);
+        if (fire_at <= 0)
+            return s4_error("--at must be epoch milliseconds");
+    } else if (in) {
+        double secs = strtod(in, NULL);
+        if (secs < 0)
+            return s4_error("--in must be >= 0 seconds");
+        fire_at = now + (long long)(secs * 1000.0);
+    }
+    long long repeat_sec = 0;
+    if (repeat) {
+        if (strcmp(repeat, "daily") == 0)
+            repeat_sec = 86400;
+        else if (strcmp(repeat, "weekly") == 0)
+            repeat_sec = 604800;
+        else if (strncmp(repeat, "interval:", 9) == 0) {
+            repeat_sec = strtoll(repeat + 9, NULL, 10);
+            if (repeat_sec < 60)
+                return s4_error("repeating interval must be >= 60 seconds");
+        } else {
+            return s4_error("--repeat must be daily, weekly or "
+                            "interval:<seconds>");
+        }
+    }
+    char id[96];
+    if (id_in && *id_in) {
+        if (strlen(id_in) >= sizeof(id))
+            return s4_error("notification id too long");
+        snprintf(id, sizeof(id), "%s", id_in);
+    } else {
+        snprintf(id, sizeof(id), "s_%lld_%04x", now,
+                 (unsigned)((now & 0xffff) ^ ((unsigned)getpid() << 4)) &
+                     0xffff);
+    }
+    /* Immediate, non-repeating: post now through the inbox. */
+    if (!at && !in && repeat_sec == 0) {
+        char post_id[64];
+        int rc = notify_post_inbox(app, title, body ? body : "", NULL, NULL,
+                                   0, data_b64, id, post_id, sizeof(post_id));
+        if (rc != 0)
+            return s4_error(rc == 4 ? "statusd unreachable — no "
+                                      "notification posted"
+                                    : "cannot write notification inbox");
+        char *esc = s4_json_escape(id);
+        printf("{\"ok\":true,\"id\":\"%s\",\"presented\":true}\n",
+               esc ? esc : id);
+        free(esc);
+        return 0;
+    }
+    char *e_id = s4_json_escape(id);
+    char *e_app = s4_json_escape(app);
+    char *e_title = s4_json_escape(title);
+    char *e_body = s4_json_escape(body ? body : "");
+    char *e_data = s4_json_escape(data_b64 ? data_b64 : "");
+    if (!e_id || !e_app || !e_title || !e_body || !e_data) {
+        free(e_id); free(e_app); free(e_title); free(e_body); free(e_data);
+        return s4_error("out of memory");
+    }
+    size_t cap = strlen(e_id) + strlen(e_app) + strlen(e_title) +
+                 strlen(e_body) + strlen(e_data) + 160;
+    char *line = malloc(cap);
+    if (!line) {
+        free(e_id); free(e_app); free(e_title); free(e_body); free(e_data);
+        return s4_error("out of memory");
+    }
+    snprintf(line, cap,
+             "{\"id\":\"%s\",\"app\":\"%s\",\"title\":\"%s\","
+             "\"body\":\"%s\",\"dataB64\":\"%s\",\"fireAt\":%lld,"
+             "\"repeatSec\":%lld}",
+             e_id, e_app, e_title, e_body, e_data, fire_at, repeat_sec);
+    free(e_id); free(e_app); free(e_title); free(e_body); free(e_data);
+    /* Replace any existing entry with the same id+app (expo semantics:
+     * scheduling with an existing identifier replaces it). */
+    char **lines = NULL;
+    int n = s4_read_lines(notify_schedule_path(), &lines);
+    if (n < 0) {
+        free(line);
+        return s4_error("cannot read schedule store");
+    }
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        char *lid = s4_json_str_field(lines[i], "id");
+        char *lapp = s4_json_str_field(lines[i], "app");
+        int same = lid && lapp && strcmp(lid, id) == 0 &&
+                   strcmp(lapp, app) == 0;
+        free(lid);
+        free(lapp);
+        if (same)
+            free(lines[i]);
+        else
+            lines[kept++] = lines[i];
+    }
+    char **grown = realloc(lines, sizeof(char *) * (size_t)(kept + 1));
+    if (!grown) {
+        s4_free_lines(lines, kept);
+        free(line);
+        return s4_error("out of memory");
+    }
+    lines = grown;
+    lines[kept++] = line;
+    int rc = s4_write_lines(notify_schedule_path(), lines, kept);
+    s4_free_lines(lines, kept);
+    if (rc != 0)
+        return s4_error("cannot write schedule store");
+    char *esc = s4_json_escape(id);
+    printf("{\"ok\":true,\"id\":\"%s\",\"fireAt\":%lld,"
+           "\"repeatSec\":%lld}\n",
+           esc ? esc : id, fire_at, repeat_sec);
+    free(esc);
+    return 0;
+}
+
+static int cmd_notify_list(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify list needs --app <id>");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_schedule_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read schedule store");
+    printf("{\"ok\":true,\"scheduled\":[");
+    int first = 1;
+    for (int i = 0; i < n; i++) {
+        char *lapp = s4_json_str_field(lines[i], "app");
+        int mine = lapp && strcmp(lapp, app) == 0;
+        free(lapp);
+        if (!mine)
+            continue;
+        printf("%s%s", first ? "" : ",", lines[i]);
+        first = 0;
+    }
+    printf("]}\n");
+    s4_free_lines(lines, n);
+    return 0;
+}
+
+static int cmd_notify_cancel(int argc, char **argv, int all)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    const char *id = s4_flag(argc, argv, "--id");
+    if (!app || !valid_app_id(app) || (!all && !id))
+        return s4_error("notify cancel needs --app <id> --id <id>");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_schedule_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read schedule store");
+    int kept = 0, removed = 0;
+    for (int i = 0; i < n; i++) {
+        char *lapp = s4_json_str_field(lines[i], "app");
+        char *lid = s4_json_str_field(lines[i], "id");
+        int mine = lapp && strcmp(lapp, app) == 0 &&
+                   (all || (lid && strcmp(lid, id) == 0));
+        free(lapp);
+        free(lid);
+        if (mine) {
+            free(lines[i]);
+            removed++;
+        } else {
+            lines[kept++] = lines[i];
+        }
+    }
+    int rc = s4_write_lines(notify_schedule_path(), lines, kept);
+    s4_free_lines(lines, kept);
+    if (rc != 0)
+        return s4_error("cannot write schedule store");
+    printf("{\"ok\":true,\"removed\":%d}\n", removed);
+    return 0;
+}
+
+/* The overlay tick: post every due schedule entry through the inbox.
+ * One-shots are removed; repeats advance past now (missed firings
+ * while the machine was off collapse into one). Entries whose app
+ * lost the permission are dropped, never posted. */
+static int cmd_notify_due(void)
+{
+    char **lines = NULL;
+    int n = s4_read_lines(notify_schedule_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read schedule store");
+    long long now = s4_now_ms();
+    int kept = 0, fired = 0, dropped = 0, changed = 0;
+    for (int i = 0; i < n; i++) {
+        long long fire_at = s4_json_ll_field(lines[i], "fireAt", 0);
+        if (fire_at > now) {
+            lines[kept++] = lines[i];
+            continue;
+        }
+        changed = 1;
+        char *app = s4_json_str_field(lines[i], "app");
+        char *id = s4_json_str_field(lines[i], "id");
+        char *title = s4_json_str_field(lines[i], "title");
+        char *body = s4_json_str_field(lines[i], "body");
+        char *data = s4_json_str_field(lines[i], "dataB64");
+        long long repeat_sec = s4_json_ll_field(lines[i], "repeatSec", 0);
+        if (!app || !title ||
+            s4_permission_state(app, "notifications") != 2) {
+            dropped++;
+            fprintf(stderr,
+                    "notify due: dropping %s (app %s lacks permission)\n",
+                    id ? id : "?", app ? app : "?");
+        } else {
+            char post_id[64];
+            int rc = notify_post_inbox(app, title, body ? body : "", NULL,
+                                       NULL, 0,
+                                       data && *data ? data : NULL,
+                                       id, post_id, sizeof(post_id));
+            if (rc == 0) {
+                fired++;
+            } else {
+                /* statusd down (overlay not up yet): keep the entry
+                 * for the next tick instead of losing it. */
+                lines[kept++] = lines[i];
+                free(app); free(id); free(title); free(body); free(data);
+                continue;
+            }
+        }
+        if (repeat_sec > 0 && app && title &&
+            s4_permission_state(app, "notifications") == 2) {
+            long long next = fire_at;
+            while (next <= now)
+                next += repeat_sec * 1000;
+            char *e_id = s4_json_escape(id ? id : "");
+            char *e_app = s4_json_escape(app);
+            char *e_title = s4_json_escape(title);
+            char *e_body = s4_json_escape(body ? body : "");
+            char *e_data = s4_json_escape(data ? data : "");
+            size_t cap = strlen(e_id) + strlen(e_app) + strlen(e_title) +
+                         strlen(e_body) + strlen(e_data) + 160;
+            char *line = malloc(cap);
+            if (line) {
+                snprintf(line, cap,
+                         "{\"id\":\"%s\",\"app\":\"%s\",\"title\":\"%s\","
+                         "\"body\":\"%s\",\"dataB64\":\"%s\","
+                         "\"fireAt\":%lld,\"repeatSec\":%lld}",
+                         e_id, e_app, e_title, e_body, e_data, next,
+                         repeat_sec);
+                lines[kept++] = line;
+            }
+            free(e_id); free(e_app); free(e_title); free(e_body);
+            free(e_data);
+        }
+        free(app); free(id); free(title); free(body); free(data);
+        free(lines[i]);
+    }
+    if (changed) {
+        int rc = s4_write_lines(notify_schedule_path(), lines, kept);
+        if (rc != 0) {
+            s4_free_lines(lines, kept);
+            return s4_error("cannot write schedule store");
+        }
+    }
+    s4_free_lines(lines, kept);
+    printf("{\"ok\":true,\"fired\":%d,\"dropped\":%d}\n", fired, dropped);
+    return 0;
+}
+
+/* --- presented / dismiss --------------------------------------------- */
+
+/* Extract the top-level objects of the "items" array from the
+ * overlay store file (brace matching that respects strings). */
+static int cmd_notify_presented(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify presented needs --app <id>");
+    const char *path =
+        env_or("SEVYN_NOTIFICATIONS_PATH", "/data/.sevyn/notifications.json");
+    char *text = read_file_cap(path, 1 << 20);
+    printf("{\"ok\":true,\"presented\":[");
+    int first = 1;
+    if (text) {
+        const char *p = strstr(text, "\"items\"");
+        p = p ? strchr(p, '[') : NULL;
+        while (p && *p) {
+            p = strchr(p, '{');
+            if (!p)
+                break;
+            const char *start = p;
+            int depth = 0, in_str = 0, esc = 0;
+            for (; *p; p++) {
+                char c = *p;
+                if (in_str) {
+                    if (esc) esc = 0;
+                    else if (c == '\\') esc = 1;
+                    else if (c == '"') in_str = 0;
+                } else if (c == '"') {
+                    in_str = 1;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        p++;
+                        break;
+                    }
+                }
+            }
+            size_t len = (size_t)(p - start);
+            char *obj = malloc(len + 1);
+            if (!obj)
+                break;
+            memcpy(obj, start, len);
+            obj[len] = '\0';
+            char *item_app = s4_json_str_field(obj, "appId");
+            if (item_app && strcmp(item_app, app) == 0) {
+                char *id = s4_json_str_field(obj, "id");
+                char *identifier = s4_json_str_field(obj, "identifier");
+                char *title = s4_json_str_field(obj, "title");
+                char *body = s4_json_str_field(obj, "body");
+                char *data = s4_json_str_field(obj, "dataB64");
+                long long ts = s4_json_ll_field(obj, "ts", 0);
+                char *e_id = s4_json_escape(id ? id : "");
+                char *e_ident = s4_json_escape(identifier ? identifier
+                                               : (id ? id : ""));
+                char *e_title = s4_json_escape(title ? title : "");
+                char *e_body = s4_json_escape(body ? body : "");
+                char *e_data = s4_json_escape(data ? data : "");
+                printf("%s{\"id\":\"%s\",\"identifier\":\"%s\","
+                       "\"title\":\"%s\",\"body\":\"%s\","
+                       "\"dataB64\":\"%s\",\"ts\":%lld}",
+                       first ? "" : ",", e_id, e_ident, e_title, e_body,
+                       e_data, ts);
+                first = 0;
+                free(id); free(identifier); free(title); free(body);
+                free(data); free(e_id); free(e_ident); free(e_title);
+                free(e_body); free(e_data);
+            }
+            free(item_app);
+            free(obj);
+            /* Stop at the end of the items array. */
+            const char *q = p;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == ',')
+                q++;
+            if (*q == ']')
+                break;
+        }
+        free(text);
+    }
+    printf("]}\n");
+    return 0;
+}
+
+static int cmd_notify_dismiss(int argc, char **argv, int all)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    const char *id = s4_flag(argc, argv, "--id");
+    if (!app || !valid_app_id(app) || (!all && !id))
+        return s4_error("notify dismiss needs --app <id> --id <id>");
+    char value[128];
+    if (all)
+        snprintf(value, sizeof(value), "all:%s", app);
+    else
+        snprintf(value, sizeof(value), "%s", id);
+    if (statusd_set_key("notifications.dismiss", value) != 0)
+        return s4_error("statusd unreachable — notification not dismissed");
+    printf("{\"ok\":true}\n");
+    return 0;
+}
+
+/* --- badge ------------------------------------------------------------ */
+
+/* Flat {"<app>": "<count>"} file, the permissions.json idiom. */
+static int s4_badge_read(const char *app)
+{
+    char *text = read_file_cap(notify_badges_path(), 16384);
+    if (!text)
+        return 0;
+    char pat[96];
+    snprintf(pat, sizeof(pat), "\"%s\"", app);
+    char *v = json_string_after(text, NULL, pat);
+    int n = v ? atoi(v) : 0;
+    free(v);
+    free(text);
+    return n < 0 ? 0 : n;
+}
+
+static int cmd_notify_badge(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    const char *set = s4_flag(argc, argv, "--set");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify badge needs --app <id>");
+    if (!set) {
+        printf("{\"ok\":true,\"app\":\"%s\",\"badge\":%d}\n", app,
+               s4_badge_read(app));
+        return 0;
+    }
+    long v = strtol(set, NULL, 10);
+    if (v < 0)
+        v = 0;
+    if (v > 9999)
+        v = 9999;
+    /* Read-modify-write preserving other apps' counts. */
+    char *text = read_file_cap(notify_badges_path(), 16384);
+    char keys[128][96];
+    char vals[128][16];
+    size_t n = 0;
+    if (text) {
+        const char *p = text;
+        while (n < 128 && (p = strchr(p, '"')) != NULL) {
+            const char *kend = strchr(p + 1, '"');
+            if (!kend) break;
+            const char *colon = strchr(kend, ':');
+            if (!colon) break;
+            const char *vstart = strchr(colon, '"');
+            if (!vstart) break;
+            const char *vend = strchr(vstart + 1, '"');
+            if (!vend) break;
+            size_t klen = (size_t)(kend - (p + 1));
+            size_t vlen = (size_t)(vend - (vstart + 1));
+            if (klen < sizeof(keys[0]) && vlen < sizeof(vals[0])) {
+                memcpy(keys[n], p + 1, klen);
+                keys[n][klen] = '\0';
+                memcpy(vals[n], vstart + 1, vlen);
+                vals[n][vlen] = '\0';
+                n++;
+            }
+            p = vend + 1;
+        }
+        free(text);
+    }
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (strcmp(keys[i], app) == 0)
+            break;
+    if (i == n) {
+        if (n >= 128)
+            return s4_error("too many badge entries");
+        snprintf(keys[n], sizeof(keys[n]), "%s", app);
+        n++;
+    }
+    snprintf(vals[i], sizeof(vals[i]), "%ld", v);
+    const char *path = notify_badges_path();
+    if (s4_mkdir_parent(path) != 0)
+        return s4_error("cannot create badge store directory");
+    char tmp[560];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return s4_error("cannot write badge store");
+    fprintf(f, "{");
+    for (size_t j = 0; j < n; j++)
+        fprintf(f, "%s\"%s\": \"%s\"", j == 0 ? "" : ", ", keys[j], vals[j]);
+    fprintf(f, "}\n");
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return s4_error("cannot write badge store");
+    }
+    char value[128];
+    snprintf(value, sizeof(value), "%s:%ld", app, v);
+    statusd_set_key("notifications.badge", value); /* best-effort */
+    printf("{\"ok\":true,\"app\":\"%s\",\"badge\":%ld}\n", app, v);
+    return 0;
+}
+
+static int cmd_notify_badges(void)
+{
+    char *text = read_file_cap(notify_badges_path(), 16384);
+    printf("{\"ok\":true,\"badges\":%s}\n", text && *text ? text : "{}");
+    free(text);
+    return 0;
+}
+
+/* --- events (overlay -> app) ------------------------------------------ */
+
+static void s4_event_paths(const char *app, char *queue, size_t qcap,
+                           char *last, size_t lcap)
+{
+    snprintf(queue, qcap, "%s/%s.jsonl", notify_events_dir(), app);
+    snprintf(last, lcap, "%s/%s.last.json", notify_events_dir(), app);
+}
+
+static int cmd_notify_event(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    const char *kind = s4_flag(argc, argv, "--kind");
+    const char *id = s4_flag(argc, argv, "--id");
+    const char *identifier = s4_flag(argc, argv, "--identifier");
+    const char *title = s4_flag(argc, argv, "--title");
+    const char *body = s4_flag(argc, argv, "--body");
+    const char *data_b64 = s4_flag(argc, argv, "--data-b64");
+    if (!app || !valid_app_id(app) || !kind || !id)
+        return s4_error("notify event needs --app --kind --id");
+    if (strcmp(kind, "presented") != 0 && strcmp(kind, "dismissed") != 0 &&
+        strcmp(kind, "response") != 0)
+        return s4_error("notify event kind must be presented, dismissed "
+                        "or response");
+    char *e_kind = s4_json_escape(kind);
+    char *e_id = s4_json_escape(id);
+    char *e_ident = s4_json_escape(identifier ? identifier : id);
+    char *e_title = s4_json_escape(title ? title : "");
+    char *e_body = s4_json_escape(body ? body : "");
+    char *e_data = s4_json_escape(data_b64 ? data_b64 : "");
+    size_t cap = strlen(e_kind) + strlen(e_id) + strlen(e_ident) +
+                 strlen(e_title) + strlen(e_body) + strlen(e_data) + 160;
+    char *line = malloc(cap);
+    if (!line) {
+        free(e_kind); free(e_id); free(e_ident); free(e_title);
+        free(e_body); free(e_data);
+        return s4_error("out of memory");
+    }
+    snprintf(line, cap,
+             "{\"kind\":\"%s\",\"id\":\"%s\",\"identifier\":\"%s\","
+             "\"title\":\"%s\",\"body\":\"%s\",\"dataB64\":\"%s\","
+             "\"ts\":%lld}",
+             e_kind, e_id, e_ident, e_title, e_body, e_data, s4_now_ms());
+    free(e_kind); free(e_id); free(e_ident); free(e_title); free(e_body);
+    free(e_data);
+    char queue[512], last[512];
+    s4_event_paths(app, queue, sizeof(queue), last, sizeof(last));
+    int rc = s4_append_line(queue, line, 100);
+    if (rc == 0 && strcmp(kind, "response") == 0) {
+        char *one[1] = { line };
+        rc = s4_write_lines(last, one, 1);
+    }
+    free(line);
+    if (rc != 0)
+        return s4_error("cannot write notification event queue");
+    printf("{\"ok\":true}\n");
+    return 0;
+}
+
+static int cmd_notify_events(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify events needs --app <id>");
+    char queue[512], last[512];
+    s4_event_paths(app, queue, sizeof(queue), last, sizeof(last));
+    char **lines = NULL;
+    int n = s4_read_lines(queue, &lines);
+    if (n < 0)
+        return s4_error("cannot read notification event queue");
+    printf("{\"ok\":true,\"events\":[");
+    for (int i = 0; i < n; i++)
+        printf("%s%s", i ? "," : "", lines[i]);
+    printf("]}\n");
+    s4_free_lines(lines, n);
+    if (!s4_has_flag(argc, argv, "--peek"))
+        s4_write_lines(queue, NULL, 0);
+    return 0;
+}
+
+static int cmd_notify_last_response(int argc, char **argv, int clear)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify last-response needs --app <id>");
+    char queue[512], last[512];
+    s4_event_paths(app, queue, sizeof(queue), last, sizeof(last));
+    if (clear) {
+        unlink(last);
+        printf("{\"ok\":true}\n");
+        return 0;
+    }
+    char *text = read_file_cap(last, 65536);
+    printf("{\"ok\":true,\"response\":%s}\n",
+           text && *text ? text : "null");
+    free(text);
+    return 0;
+}
+
+static int cmd_notify_subverb(int argc, char **argv)
+{
+    const char *sub = argv[2];
+    if (strcmp(sub, "schedule") == 0)
+        return cmd_notify_schedule(argc, argv);
+    if (strcmp(sub, "list") == 0)
+        return cmd_notify_list(argc, argv);
+    if (strcmp(sub, "cancel") == 0)
+        return cmd_notify_cancel(argc, argv, 0);
+    if (strcmp(sub, "cancel-all") == 0)
+        return cmd_notify_cancel(argc, argv, 1);
+    if (strcmp(sub, "due") == 0)
+        return cmd_notify_due();
+    if (strcmp(sub, "presented") == 0)
+        return cmd_notify_presented(argc, argv);
+    if (strcmp(sub, "dismiss") == 0)
+        return cmd_notify_dismiss(argc, argv, 0);
+    if (strcmp(sub, "dismiss-all") == 0)
+        return cmd_notify_dismiss(argc, argv, 1);
+    if (strcmp(sub, "badge") == 0)
+        return cmd_notify_badge(argc, argv);
+    if (strcmp(sub, "badges") == 0)
+        return cmd_notify_badges();
+    if (strcmp(sub, "event") == 0)
+        return cmd_notify_event(argc, argv);
+    if (strcmp(sub, "events") == 0)
+        return cmd_notify_events(argc, argv);
+    if (strcmp(sub, "last-response") == 0)
+        return cmd_notify_last_response(argc, argv, 0);
+    if (strcmp(sub, "clear-last-response") == 0)
+        return cmd_notify_last_response(argc, argv, 1);
+    if (strcmp(sub, "permission") == 0 || strcmp(sub, "request") == 0) {
+        const char *app = s4_flag(argc, argv, "--app");
+        if (!app || !valid_app_id(app))
+            return s4_error("notify permission needs --app <id>");
+        return s4_print_permission(app, "notifications");
+    }
+    return usage();
+}
+
+/* --- deep links -------------------------------------------------------- */
+
+static const char *deeplink_dir(void)
+{
+    return env_or("SEVYN_DEEPLINK_DIR", "/data/.sevyn/deeplinks");
+}
+
+/* Extract the URL scheme (lowercased) into out. 1 on success. */
+static int s4_url_scheme(const char *url, char *out, size_t cap)
+{
+    const char *colon = strchr(url, ':');
+    if (!colon || colon == url || (size_t)(colon - url) >= cap)
+        return 0;
+    if (!isalpha((unsigned char)url[0]))
+        return 0;
+    for (const char *p = url; p < colon; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '+' || c == '-' || c == '.'))
+            return 0;
+        out[p - url] = (char)tolower(c);
+    }
+    out[colon - url] = '\0';
+    return 1;
+}
+
+/* Find the installed app whose manifest declares scheme in its
+ * "schemes" array. Writes the app id, returns 1 when found. Reserved
+ * schemes (http/https/file/about/sevyn) never resolve to an app. */
+static int s4_scheme_handler(const char *scheme, char *app_out, size_t cap)
+{
+    static const char *reserved[] = { "http", "https", "file", "about",
+                                      "sevyn", "mailto", "tel", NULL };
+    for (int i = 0; reserved[i]; i++)
+        if (strcmp(scheme, reserved[i]) == 0)
+            return 0;
+    DIR *d = opendir(s4_apps_dir());
+    if (!d)
+        return 0;
+    int found = 0;
+    struct dirent *ent;
+    while (!found && (ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.' || !valid_app_id(ent->d_name))
+            continue;
+        char path[512];
+        if (snprintf(path, sizeof(path), "%s/%s/manifest.json",
+                     s4_apps_dir(), ent->d_name) >= (int)sizeof(path))
+            continue;
+        char *text = read_file_cap(path, 65536);
+        if (!text)
+            continue;
+        const char *schemes = strstr(text, "\"schemes\"");
+        if (schemes) {
+            const char *open = strchr(schemes, '[');
+            const char *close = open ? strchr(open, ']') : NULL;
+            if (open && close) {
+                char pat[96];
+                snprintf(pat, sizeof(pat), "\"%s\"", scheme);
+                const char *hit = strstr(open, pat);
+                if (hit && hit < close) {
+                    snprintf(app_out, cap, "%s", ent->d_name);
+                    found = 1;
+                }
+            }
+        }
+        free(text);
+    }
+    closedir(d);
+    return found;
+}
+
+static int cmd_open_url(const char *url)
+{
+    char scheme[64];
+    if (!url || !s4_url_scheme(url, scheme, sizeof(scheme)))
+        return s4_error("not a valid URL (missing scheme)");
+    if (strcmp(scheme, "http") == 0 || strcmp(scheme, "https") == 0) {
+        char *args[] = { (char *)"sevyn", (char *)"browser",
+                         (char *)"open", (char *)url, NULL };
+        return cmd_browser(4, args);
+    }
+    char app[96];
+    if (!s4_scheme_handler(scheme, app, sizeof(app))) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "no SevynOS handler for URL scheme: %s", scheme);
+        return s4_error(msg);
+    }
+    char *e_url = s4_json_escape(url);
+    size_t cap = strlen(e_url) + 80;
+    char *line = malloc(cap);
+    if (!line) {
+        free(e_url);
+        return s4_error("out of memory");
+    }
+    snprintf(line, cap, "{\"url\":\"%s\",\"ts\":%lld}", e_url, s4_now_ms());
+    free(e_url);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.jsonl", deeplink_dir(), app);
+    int rc = s4_append_line(path, line, 20);
+    free(line);
+    if (rc != 0)
+        return s4_error("cannot queue deep link");
+    statusd_set_key("deeplink.pending", app); /* best-effort wake */
+    char *launch_args[] = { (char *)"sevyn", (char *)"app",
+                            (char *)"launch", app, NULL };
+    /* cmd_app_launch prints its own line; this verb's stdout is one
+     * JSON object, so silence the launch chatter. */
+    fflush(stdout);
+    int saved_stdout = dup(STDOUT_FILENO);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (saved_stdout >= 0 && devnull >= 0)
+        dup2(devnull, STDOUT_FILENO);
+    int launch_rc = cmd_app_launch(4, launch_args);
+    fflush(stdout);
+    if (saved_stdout >= 0) {
+        dup2(saved_stdout, STDOUT_FILENO);
+        close(saved_stdout);
+    }
+    if (devnull >= 0)
+        close(devnull);
+    char *esc = s4_json_escape(url);
+    printf("{\"ok\":true,\"app\":\"%s\",\"url\":\"%s\","
+           "\"launched\":%s}\n",
+           app, esc ? esc : url, launch_rc == 0 ? "true" : "false");
+    free(esc);
+    /* The link is queued even when the launch failed (appd down):
+     * the app drains it on next start. Report honestly either way. */
+    return launch_rc == 0 ? 0 : 1;
+}
+
+static int cmd_open(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "can") == 0) {
+        if (argc != 4)
+            return usage();
+        char scheme[64], app[96];
+        if (!s4_url_scheme(argv[3], scheme, sizeof(scheme))) {
+            printf("{\"ok\":true,\"canOpen\":false}\n");
+            return 0;
+        }
+        if (strcmp(scheme, "http") == 0 || strcmp(scheme, "https") == 0) {
+            printf("{\"ok\":true,\"canOpen\":true,\"handler\":\"browser\"}\n");
+            return 0;
+        }
+        if (s4_scheme_handler(scheme, app, sizeof(app)))
+            printf("{\"ok\":true,\"canOpen\":true,\"handler\":\"%s\"}\n",
+                   app);
+        else
+            printf("{\"ok\":true,\"canOpen\":false}\n");
+        return 0;
+    }
+    if (strcmp(argv[2], "poll") == 0) {
+        const char *app = s4_flag(argc, argv, "--app");
+        if (!app || !valid_app_id(app))
+            return s4_error("open poll needs --app <id>");
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s.jsonl", deeplink_dir(), app);
+        char **lines = NULL;
+        int n = s4_read_lines(path, &lines);
+        if (n < 0)
+            return s4_error("cannot read deep-link queue");
+        printf("{\"ok\":true,\"urls\":[");
+        int first = 1;
+        for (int i = 0; i < n; i++) {
+            char *url = s4_json_str_field(lines[i], "url");
+            if (!url)
+                continue;
+            char *esc = s4_json_escape(url);
+            printf("%s\"%s\"", first ? "" : ",", esc ? esc : url);
+            first = 0;
+            free(esc);
+            free(url);
+        }
+        printf("]}\n");
+        s4_free_lines(lines, n);
+        if (!s4_has_flag(argc, argv, "--peek"))
+            s4_write_lines(path, NULL, 0);
+        return 0;
+    }
+    if (argc != 3)
+        return usage();
+    return cmd_open_url(argv[2]);
+}
+
+/* --- location ---------------------------------------------------------- */
+
+static const char *location_cache_path(void)
+{
+    return env_or("SEVYN_LOCATION_CACHE_PATH",
+                  "/data/.sevyn/location-cache.json");
+}
+
+/* One HTTP(S) GET through the net-fetch transport into a malloc'd
+ * body. NULL on transport error or non-200 (detail in net_detail). */
+static char *s4_http_get(const char *url)
+{
+    static char body_buf[NET_FETCH_CAP + 1];
+    struct net_mem_sink mem = { .buf = body_buf, .len = 0,
+                                .cap = NET_FETCH_CAP };
+    struct net_sink sink = { .write = net_mem_write, .ctx = &mem };
+    struct net_result res;
+    res.headers_json[0] = '\0';
+    if (net_do_request("GET", url, "User-Agent: SevynOS/1.0 "
+                                     "(location service)",
+                       "", &sink, 0, 0, &res) != 0)
+        return NULL;
+    if (res.status != 200)
+        return NULL;
+    body_buf[mem.len] = '\0';
+    return strdup(body_buf);
+}
+
+static int cmd_location_get(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("location get needs --app <id>");
+    if (s4_permission_state(app, "location") != 2)
+        return s4_error("location permission denied (not declared in "
+                        "the app manifest, or revoked in Settings "
+                        "Privacy)");
+    long long now = s4_now_ms();
+    /* Cache: an IP fix is city-level; refetching more than every
+     * 10 minutes buys nothing and leaks query timing. */
+    char *cached = read_file_cap(location_cache_path(), 65536);
+    if (cached && !s4_has_flag(argc, argv, "--fresh")) {
+        long long ts = s4_json_ll_field(cached, "ts", 0);
+        if (ts > 0 && now - ts < 10 * 60 * 1000) {
+            printf("%s\n", cached);
+            free(cached);
+            return 0;
+        }
+    }
+    free(cached);
+    const char *url =
+        env_or("SEVYN_LOCATION_URL", "https://ipapi.co/json/");
+    char *body = s4_http_get(url);
+    if (!body)
+        return s4_error("location unavailable: IP geolocation lookup "
+                        "failed (no network, or the service refused) — "
+                        "no fix, nothing fabricated");
+    int lat_found = 0, lon_found = 0;
+    double lat = s4_json_double_field(body, "latitude", &lat_found);
+    double lon = s4_json_double_field(body, "longitude", &lon_found);
+    if (!lat_found || !lon_found) {
+        free(body);
+        return s4_error("location unavailable: lookup returned no "
+                        "coordinates");
+    }
+    char *city = s4_json_str_field(body, "city");
+    char *region = s4_json_str_field(body, "region");
+    char *country = s4_json_str_field(body, "country_name");
+    free(body);
+    char *e_city = s4_json_escape(city ? city : "");
+    char *e_region = s4_json_escape(region ? region : "");
+    char *e_country = s4_json_escape(country ? country : "");
+    char out[1024];
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"latitude\":%.6f,\"longitude\":%.6f,"
+             "\"accuracy\":25000,\"source\":\"ip\",\"city\":\"%s\","
+             "\"region\":\"%s\",\"country\":\"%s\",\"ts\":%lld}",
+             lat, lon, e_city, e_region, e_country, now);
+    free(city); free(region); free(country);
+    free(e_city); free(e_region); free(e_country);
+    const char *cache = location_cache_path();
+    if (s4_mkdir_parent(cache) == 0) {
+        char *one[1] = { out };
+        s4_write_lines(cache, one, 1);
+    }
+    printf("%s\n", out);
+    return 0;
+}
+
+static int cmd_location_last(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("location last needs --app <id>");
+    if (s4_permission_state(app, "location") != 2)
+        return s4_error("location permission denied");
+    char *cached = read_file_cap(location_cache_path(), 65536);
+    printf("{\"ok\":true,\"fix\":%s}\n",
+           cached && *cached ? cached : "null");
+    free(cached);
+    return 0;
+}
+
+/* URL-encode into a malloc'd string (query component). */
+static char *s4_url_encode(const char *s)
+{
+    size_t cap = strlen(s) * 3 + 1;
+    char *out = malloc(cap);
+    if (!out)
+        return NULL;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' ||
+            *p == '~') {
+            out[n++] = (char)*p;
+        } else {
+            n += (size_t)snprintf(out + n, cap - n, "%%%02X", *p);
+        }
+    }
+    out[n] = '\0';
+    return out;
+}
+
+static int cmd_location_geocode(int argc, char **argv, int reverse)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("location geocode needs --app <id>");
+    if (s4_permission_state(app, "location") != 2)
+        return s4_error("location permission denied");
+    const char *base = env_or("SEVYN_GEOCODE_URL",
+                              "https://nominatim.openstreetmap.org");
+    char url[1200];
+    if (reverse) {
+        const char *lat = s4_flag(argc, argv, "--lat");
+        const char *lon = s4_flag(argc, argv, "--lon");
+        if (!lat || !lon)
+            return s4_error("location reverse needs --lat and --lon");
+        snprintf(url, sizeof(url),
+                 "%s/reverse?format=jsonv2&zoom=10&lat=%s&lon=%s", base,
+                 lat, lon);
+    } else {
+        const char *q = s4_flag(argc, argv, "--query");
+        if (!q || !*q)
+            return s4_error("location geocode needs --query <text>");
+        char *enc = s4_url_encode(q);
+        if (!enc)
+            return s4_error("out of memory");
+        snprintf(url, sizeof(url), "%s/search?format=jsonv2&limit=5&q=%s",
+                 base, enc);
+        free(enc);
+    }
+    char *body = s4_http_get(url);
+    if (!body)
+        return s4_error(reverse ? "reverse geocode unavailable "
+                                  "(offline, or the service refused)"
+                                : "geocode unavailable (offline, or the "
+                                  "service refused)");
+    if (reverse) {
+        char *display = s4_json_str_field(body, "display_name");
+        char *city = s4_json_str_field(body, "city");
+        if (!city)
+            city = s4_json_str_field(body, "town");
+        if (!city)
+            city = s4_json_str_field(body, "village");
+        char *region = s4_json_str_field(body, "state");
+        char *country = s4_json_str_field(body, "country");
+        char *postal = s4_json_str_field(body, "postcode");
+        char *e_display = s4_json_escape(display ? display : "");
+        char *e_city = s4_json_escape(city ? city : "");
+        char *e_region = s4_json_escape(region ? region : "");
+        char *e_country = s4_json_escape(country ? country : "");
+        char *e_postal = s4_json_escape(postal ? postal : "");
+        printf("{\"ok\":true,\"address\":{\"name\":\"%s\","
+               "\"city\":\"%s\",\"region\":\"%s\",\"country\":\"%s\","
+               "\"postalCode\":\"%s\"}}\n",
+               e_display, e_city, e_region, e_country, e_postal);
+        free(display); free(city); free(region); free(country);
+        free(postal); free(e_display); free(e_city); free(e_region);
+        free(e_country); free(e_postal);
+    } else {
+        /* Nominatim search returns a JSON array; extract lat/lon +
+         * display_name per object with the same brace scanner shape
+         * as presented. */
+        printf("{\"ok\":true,\"results\":[");
+        int first = 1;
+        const char *p = body;
+        while (p && *p) {
+            p = strchr(p, '{');
+            if (!p)
+                break;
+            const char *start = p;
+            int depth = 0, in_str = 0, esc = 0;
+            for (; *p; p++) {
+                char c = *p;
+                if (in_str) {
+                    if (esc) esc = 0;
+                    else if (c == '\\') esc = 1;
+                    else if (c == '"') in_str = 0;
+                } else if (c == '"') {
+                    in_str = 1;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        p++;
+                        break;
+                    }
+                }
+            }
+            size_t len = (size_t)(p - start);
+            char *obj = malloc(len + 1);
+            if (!obj)
+                break;
+            memcpy(obj, start, len);
+            obj[len] = '\0';
+            int lat_found = 0, lon_found = 0;
+            double lat = s4_json_double_field(obj, "lat", &lat_found);
+            double lon = s4_json_double_field(obj, "lon", &lon_found);
+            if (lat_found && lon_found) {
+                char *display = s4_json_str_field(obj, "display_name");
+                char *e_display = s4_json_escape(display ? display : "");
+                printf("%s{\"latitude\":%.6f,\"longitude\":%.6f,"
+                       "\"name\":\"%s\"}",
+                       first ? "" : ",", lat, lon, e_display);
+                first = 0;
+                free(display);
+                free(e_display);
+            }
+            free(obj);
+        }
+        printf("]}\n");
+    }
+    free(body);
+    return 0;
+}
+
+static int cmd_location(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "get") == 0)
+        return cmd_location_get(argc, argv);
+    if (strcmp(argv[2], "last") == 0)
+        return cmd_location_last(argc, argv);
+    if (strcmp(argv[2], "geocode") == 0)
+        return cmd_location_geocode(argc, argv, 0);
+    if (strcmp(argv[2], "reverse") == 0)
+        return cmd_location_geocode(argc, argv, 1);
+    if (strcmp(argv[2], "permission") == 0 ||
+        strcmp(argv[2], "request") == 0) {
+        const char *app = s4_flag(argc, argv, "--app");
+        if (!app || !valid_app_id(app))
+            return s4_error("location permission needs --app <id>");
+        return s4_print_permission(app, "location");
+    }
+    if (strcmp(argv[2], "status") == 0) {
+        /* The service exists (IP fix + geocode); whether a fix is
+         * obtainable right now depends on the network, which `get`
+         * reports honestly per call. */
+        printf("{\"ok\":true,\"enabled\":true,\"source\":\"ip\","
+               "\"accuracy\":25000}\n");
+        return 0;
+    }
+    return usage();
 }
 
 /* ------------------------------------------------------------------ */
@@ -21934,7 +23491,7 @@ static int cmd_screenshot(int argc, char **argv)
     snprintf(action.type, sizeof(action.type), "open-app");
     snprintf(action.target, sizeof(action.target), "photos");
     if (notify_post_inbox(SCREENSHOT_SYSTEM_APP, "Screenshot saved",
-                          body, NULL, &action, 1, NULL, 0) != 0)
+                          body, NULL, &action, 1, NULL, NULL, NULL, 0) != 0)
         fprintf(stderr,
                 "warning: screenshot saved but the notification "
                 "could not be posted\n");
@@ -28668,6 +30225,10 @@ static int dispatch(int argc, char **argv)
         return cmd_bt(argc, argv);
     if (strcmp(argv[1], "notify") == 0)
         return cmd_notify(argc, argv);
+    if (strcmp(argv[1], "open") == 0)
+        return cmd_open(argc, argv);
+    if (strcmp(argv[1], "location") == 0)
+        return cmd_location(argc, argv);
     if (strcmp(argv[1], "screenshot") == 0)
         return cmd_screenshot(argc, argv);
     if (strcmp(argv[1], "tailscale") == 0)

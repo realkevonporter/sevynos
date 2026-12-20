@@ -65,6 +65,7 @@ import {
   updateRestartNotification,
   readCommsStatus,
   readCommsRooms,
+  recordNotificationEvent,
   type NotificationItem,
   type NotificationFile,
   type CommsRoom,
@@ -79,6 +80,7 @@ interface AiOverlayStatusSnapshot {
   "notifications.newestUnread"?: string;
   "notifications.banner"?: string;
   "notifications.bannerEngaged"?: string;
+  "notifications.dismiss"?: string;
   "messages.openRoom"?: string;
   "shell.focusedApp"?: string;
   "store.downloadComplete"?: string;
@@ -150,6 +152,7 @@ export function AiOverlay(): React.ReactElement | null {
   const roomsRef = React.useRef<CommsRoom[]>([]);
   const ownUserIdRef = React.useRef<string | null>(null);
   const lastPostRef = React.useRef<string>("");
+  const lastDismissRef = React.useRef<string>("");
   const lastDownloadRef = React.useRef<string>("");
   const lastUpdateRef = React.useRef<string>("");
   const lastUpdatePhaseRef = React.useRef<string>("");
@@ -235,7 +238,20 @@ export function AiOverlay(): React.ReactElement | null {
   // --- open an item's action ----------------------------------------------
   const openItem = React.useCallback(
     (item: NotificationItem): void => {
-      if (item.action.type === "open-room") {
+      // S4: a tap is the expo-notifications "response" — record it
+      // for the app (kind "app" only; the helper filters).
+      recordNotificationEvent(item, "response");
+      if (item.action.type === "open-url") {
+        // Deep-link registry: http(s) to the Browser, a registered
+        // scheme to its app; unregistered schemes refuse in the CLI.
+        Sevyn.exec(
+          "sevyn open " +
+            '"' +
+            item.action.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"') +
+            '"',
+        );
+        storeFile(markItemRead(notifRef.current, item.id));
+      } else if (item.action.type === "open-room") {
         Sevyn.setStatus(NOTIFICATION_KEYS.openRoom, item.action.roomId);
         Sevyn.launchApp("messages");
         storeFile(markRoomRead(notifRef.current, item.action.roomId));
@@ -268,6 +284,7 @@ export function AiOverlay(): React.ReactElement | null {
       const next = addNotification(notifRef.current, item);
       if (next === notifRef.current) return; // duplicate id
       storeFile(next);
+      recordNotificationEvent(item, "presented");
       if (!opts.banner) return;
       const focused = getStatusSnapshot()[NOTIFICATION_KEYS.focusedApp] as
         string | undefined;
@@ -283,6 +300,18 @@ export function AiOverlay(): React.ReactElement | null {
     // Publish the persisted counts on boot, so the shell's badge is
     // right after a reboot even before the first new arrival.
     publishCounts(notifRef.current);
+    // S4 scheduler tick: the overlay is the always-running
+    // notification owner, so it fires due scheduled notifications
+    // (persistent store; overdue entries fire on this first tick).
+    const tickDue = (): void => {
+      try {
+        Sevyn.exec("sevyn notify due");
+      } catch {
+        /* CLI absent in harness */
+      }
+    };
+    tickDue();
+    const dueTimer = setInterval(tickDue, 15000);
     Sevyn.setStatus(NOTIFICATION_KEYS.focus, notifRef.current.focus ? "on" : "off");
     const st = readCommsStatus();
     ownUserIdRef.current = st && st.loggedIn ? st.userId : null;
@@ -308,7 +337,11 @@ export function AiOverlay(): React.ReactElement | null {
     const host = Sevyn as unknown as {
       subscribeComms?: (fn: (ev: CommsEvent) => void) => () => void;
     };
-    if (typeof host.subscribeComms !== "function") return () => unsubMove();
+    if (typeof host.subscribeComms !== "function")
+      return () => {
+        unsubMove();
+        clearInterval(dueTimer);
+      };
     const unsubComms = host.subscribeComms((ev) => {
       if (!ev || typeof ev.kind !== "string") return;
       if (ev.kind === "comms-event") {
@@ -369,6 +402,7 @@ export function AiOverlay(): React.ReactElement | null {
     return () => {
       unsubMove();
       unsubComms();
+      clearInterval(dueTimer);
     };
   }, []);
 
@@ -399,7 +433,7 @@ export function AiOverlay(): React.ReactElement | null {
           const first = post.actions && post.actions[0];
           const action =
             first && first.type === "open-url"
-              ? { type: "open-app" as const, appId: "browser" }
+              ? { type: "open-url" as const, url: first.url }
               : first && first.type === "open-room"
                 ? { type: "open-room" as const, roomId: first.roomId }
                 : first && first.type === "open-app"
@@ -407,6 +441,9 @@ export function AiOverlay(): React.ReactElement | null {
                   : { type: "open-app" as const, appId: post.appId };
           intake(
             {
+              // A scheduled/repeating notification keeps its
+              // app-chosen identifier; the store id stays unique per
+              // firing (postId) so repeats are not deduped away.
               id: postId,
               kind: "app",
               appId: post.appId,
@@ -415,6 +452,8 @@ export function AiOverlay(): React.ReactElement | null {
               ts: Date.now(),
               read: false,
               action,
+              identifier: post.identifier,
+              dataB64: post.dataB64,
             },
             { banner: true },
           );
@@ -487,6 +526,27 @@ export function AiOverlay(): React.ReactElement | null {
       Sevyn.log("NOTIFY update-restart-pending=" + upd);
     }
     if (updPhase !== "") lastUpdatePhaseRef.current = updPhase;
+    // S4 dismiss requests (`sevyn notify dismiss`): an item id, or
+    // "all:<appId>". Remove, record dismissed events, clear the key.
+    const dismissVal = status[NOTIFICATION_KEYS.dismiss] ?? "";
+    if (dismissVal !== "" && dismissVal !== lastDismissRef.current) {
+      lastDismissRef.current = dismissVal;
+      const items = notifRef.current.items;
+      const doomed = dismissVal.startsWith("all:")
+        ? items.filter((n) => n.appId === dismissVal.slice(4))
+        : items.filter((n) => n.id === dismissVal || n.identifier === dismissVal);
+      if (doomed.length > 0) {
+        let next = notifRef.current;
+        for (const item of doomed) {
+          next = removeNotification(next, item.id);
+          recordNotificationEvent(item, "dismissed");
+          if (bannerRef.current && bannerRef.current.id === item.id) dismissBanner();
+        }
+        storeFile(next);
+      }
+      Sevyn.setStatus(NOTIFICATION_KEYS.dismiss, "");
+      lastDismissRef.current = "";
+    }
     const focusVal = status[NOTIFICATION_KEYS.focus];
     if (
       (focusVal === "on" || focusVal === "off") &&
@@ -657,10 +717,15 @@ export function AiOverlay(): React.ReactElement | null {
           accent={accent}
           focusOn={notif.focus}
           onToggleFocus={toggleFocus}
-          onClearAll={() => storeFile(clearAll(notifRef.current))}
-          onDismissItem={(item) =>
-            storeFile(removeNotification(notifRef.current, item.id))
-          }
+          onClearAll={() => {
+            for (const item of notifRef.current.items)
+              recordNotificationEvent(item, "dismissed");
+            storeFile(clearAll(notifRef.current));
+          }}
+          onDismissItem={(item) => {
+            recordNotificationEvent(item, "dismissed");
+            storeFile(removeNotification(notifRef.current, item.id));
+          }}
           onOpenItem={(item) => {
             openItem(item);
             closeCenter();

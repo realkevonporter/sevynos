@@ -1,67 +1,231 @@
-// SevynOS — expo-notifications (S1, 2026-12-18). No push service or
-// notification daemon exists. Truthful state:
-//  * Permissions are NOT granted: get reports undetermined, request
-//    reports denied (no system prompt exists to grant them). The old
-//    always-granted claim is gone.
-//  * Push tokens reject instead of resolving an empty string a caller
-//    might register with a server.
-//  * Local scheduled notifications ARE real while the app runs
-//    (timers fire received-listeners + handler) and keep working,
-//    but they do NOT survive app exit — scheduling warns once, and
-//    repeating/calendar triggers (which imply persistence) reject.
-//  * Badge set resolves false (no system badge), dismiss resolves
-//    (nothing is presented to dismiss), channel creation resolves
-//    null (no channel was created).
+// SevynOS — expo-notifications, real (S4, 2026-12-20).
+//
+// On device this is a thin adapter over the notification daemon
+// surface (`sevyn notify ...`): the overlay owns the tray/banner/
+// Center/badge, the schedule store persists in /data and fires with
+// the app closed (overlay ticks `sevyn notify due`), presented /
+// dismissed / response (tap) events queue per app and are delivered
+// to listeners by polling while any listener exists. Permission is
+// the manifest "notifications" declaration (install-time grant,
+// revocable in Settings Privacy) — requestPermissionsAsync reports
+// that truth; an app that never declared it, or whose grant was
+// revoked, is denied and cannot re-grant itself.
+//
+// Honest limits: there is NO push service — push tokens reject
+// instead of resolving an empty string a caller might register with
+// a server. No notification channels (Android concept): channel
+// creation resolves null. Off device (no host) the S1 behavior
+// stands: permissions denied, local timers only, repeating triggers
+// reject — nothing pretends a daemon answered.
 "use strict";
 const { rejectUnsupported, warnUnsupported } = require("./unsupported.js");
+const svc = require("./sevyn-services.js");
+
 let seq = 0;
-const scheduled = new Map(),
-  received = new Set(),
-  responses = new Set();
-let handler = null,
-  lastResponse = null;
-function fire(id, content) {
-  const notification = {
-    request: { identifier: id, content: content || {}, trigger: null },
-    date: Date.now(),
+const localScheduled = new Map();
+const received = new Set();
+const responses = new Set();
+const dismissed = new Set();
+let handler = null;
+let lastResponse = null;
+let pollTimer = null;
+let polling = false;
+
+function notificationFromEvent(ev) {
+  return {
+    request: {
+      identifier: ev.identifier || ev.id,
+      content: {
+        title: ev.title || "",
+        body: ev.body || "",
+        data: svc.decodeDataB64(ev.dataB64),
+      },
+      trigger: null,
+    },
+    date: ev.ts || Date.now(),
   };
-  if (handler && handler.handleNotification) handler.handleNotification(notification);
-  received.forEach((fn) => {
-    try {
-      fn(notification);
-    } catch {}
-  });
 }
-module.exports = {
-  getPermissionsAsync: () =>
-    Promise.resolve({ status: "undetermined", canAskAgain: false, granted: false }),
-  requestPermissionsAsync: () =>
-    Promise.resolve({ status: "denied", canAskAgain: false, granted: false }),
-  getExpoPushTokenAsync: () =>
-    rejectUnsupported("expo-notifications.getExpoPushTokenAsync() (no push service)"),
-  getDevicePushTokenAsync: () =>
-    rejectUnsupported("expo-notifications.getDevicePushTokenAsync() (no push service)"),
-  setNotificationHandler: (h) => {
-    handler = h;
-  },
-  addNotificationReceivedListener: (fn) => {
-    received.add(fn);
-    return {
-      remove() {
-        received.delete(fn);
-      },
+
+function deliver(ev) {
+  const notification = notificationFromEvent(ev);
+  if (ev.kind === "presented") {
+    if (handler && handler.handleNotification) {
+      try {
+        handler.handleNotification(notification);
+      } catch {}
+    }
+    received.forEach((fn) => {
+      try {
+        fn(notification);
+      } catch {}
+    });
+  } else if (ev.kind === "response") {
+    const response = {
+      notification,
+      actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
     };
-  },
-  addNotificationResponseReceivedListener: (fn) => {
-    responses.add(fn);
-    return {
-      remove() {
-        responses.delete(fn);
-      },
-    };
-  },
-  scheduleNotificationAsync: (request) => {
-    const trigger = request && request.trigger;
+    lastResponse = response;
+    responses.forEach((fn) => {
+      try {
+        fn(response);
+      } catch {}
+    });
+  } else if (ev.kind === "dismissed") {
+    dismissed.forEach((fn) => {
+      try {
+        fn(notification);
+      } catch {}
+    });
+  }
+}
+
+function ensurePolling() {
+  if (!svc.hostPresent()) return;
+  if (received.size === 0 && responses.size === 0 && dismissed.size === 0) return;
+  const tick = () => {
+    if (polling) return;
+    polling = true;
+    svc
+      .execJson("sevyn notify events --app " + svc.quote(svc.appId()))
+      .then((reply) => {
+        const events = reply && Array.isArray(reply.events) ? reply.events : [];
+        events.forEach(deliver);
+      })
+      .catch(() => {})
+      .then(() => {
+        polling = false;
+      });
+  };
+  tick();
+  if (pollTimer === null) pollTimer = setInterval(tick, 3000);
+  if (pollTimer && typeof pollTimer.unref === "function") pollTimer.unref();
+}
+
+function stopPollingIfIdle() {
+  if (
+    received.size === 0 &&
+    responses.size === 0 &&
+    dismissed.size === 0 &&
+    pollTimer !== null
+  ) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function permissionShape(reply) {
+  const granted = !!(reply && reply.granted);
+  return {
+    status: granted ? "granted" : "denied",
+    granted,
+    canAskAgain: false,
+    ios: {
+      status: granted ? 2 : 1,
+      allowsAlert: granted,
+      allowsBadge: granted,
+      allowsSound: granted,
+    },
+  };
+}
+
+function getPermissions() {
+  if (!svc.hostPresent())
+    return Promise.resolve({
+      status: "undetermined",
+      canAskAgain: false,
+      granted: false,
+    });
+  return svc
+    .execJson("sevyn notify permission --app " + svc.quote(svc.appId()))
+    .then(permissionShape);
+}
+
+function requestPermissions() {
+  if (!svc.hostPresent())
+    return Promise.resolve({
+      status: "denied",
+      canAskAgain: false,
+      granted: false,
+    });
+  return svc
+    .execJson("sevyn notify request --app " + svc.quote(svc.appId()))
+    .then(permissionShape);
+}
+
+// Convert an expo trigger to CLI flags. Returns {flags} or {error}.
+function triggerFlags(trigger) {
+  if (!trigger) return { flags: "" };
+  const type = trigger.type;
+  if (type === "date" || trigger.date !== undefined) {
+    const ms = new Date(trigger.date).getTime();
+    if (!Number.isFinite(ms)) return { error: "invalid date trigger" };
+    return { flags: " --at " + ms };
+  }
+  if (type === "timeInterval" || trigger.seconds !== undefined) {
+    const seconds = Number(trigger.seconds) || 0;
+    if (trigger.repeats) {
+      if (seconds < 60)
+        return {
+          error: "repeating time-interval triggers under 60 seconds are not supported",
+        };
+      return { flags: " --in " + seconds + " --repeat interval:" + Math.round(seconds) };
+    }
+    return { flags: " --in " + seconds };
+  }
+  if (type === "daily") {
+    const next = nextDaily(trigger.hour || 0, trigger.minute || 0, 1);
+    return { flags: " --at " + next + " --repeat daily" };
+  }
+  if (type === "weekly") {
+    const next = nextWeekly(trigger.weekday, trigger.hour || 0, trigger.minute || 0);
+    return { flags: " --at " + next + " --repeat weekly" };
+  }
+  if (
+    type === "calendar" ||
+    trigger.weekday !== undefined ||
+    trigger.hour !== undefined
+  ) {
+    if (trigger.weekday !== undefined) {
+      const next = nextWeekly(trigger.weekday, trigger.hour || 0, trigger.minute || 0);
+      return trigger.repeats
+        ? { flags: " --at " + next + " --repeat weekly" }
+        : { flags: " --at " + next };
+    }
+    const next = nextDaily(
+      trigger.hour || 0,
+      trigger.minute || 0,
+      trigger.repeats ? 1 : 0,
+    );
+    return trigger.repeats
+      ? { flags: " --at " + next + " --repeat daily" }
+      : { flags: " --at " + next };
+  }
+  return { error: "unsupported notification trigger: " + String(type) };
+}
+
+function nextDaily(hour, minute, _repeats) {
+  const d = new Date();
+  d.setHours(hour, minute, 0, 0);
+  if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+function nextWeekly(weekday, hour, minute) {
+  // Expo weekday: 1 = Sunday .. 7 = Saturday.
+  const target = ((Number(weekday) || 1) - 1 + 7) % 7;
+  const d = new Date();
+  d.setHours(hour, minute, 0, 0);
+  let add = (target - d.getDay() + 7) % 7;
+  if (add === 0 && d.getTime() <= Date.now()) add = 7;
+  d.setDate(d.getDate() + add);
+  return d.getTime();
+}
+
+function schedule(request) {
+  const content = (request && request.content) || {};
+  const trigger = request && request.trigger;
+  if (!svc.hostPresent()) {
+    // S1 off-device behavior: local timers only, repeats reject.
     if (
       trigger &&
       (trigger.repeats === true ||
@@ -72,11 +236,11 @@ module.exports = {
         trigger.type === "weekly")
     ) {
       return rejectUnsupported(
-        "expo-notifications.scheduleNotificationAsync() repeating/calendar trigger (no notification daemon; local timers do not survive app exit)",
+        "expo-notifications.scheduleNotificationAsync() repeating/calendar trigger (no notification daemon in this runtime; local timers do not survive app exit)",
       );
     }
     warnUnsupported(
-      "expo-notifications.scheduleNotificationAsync() local timer only (does not survive app exit; no notification daemon)",
+      "expo-notifications.scheduleNotificationAsync() local timer only (does not survive app exit; no host in this runtime)",
     );
     const id = "sevyn-local-" + ++seq;
     let delay = 0;
@@ -84,53 +248,211 @@ module.exports = {
     else if (trigger && trigger.date)
       delay = Math.max(0, new Date(trigger.date).getTime() - Date.now());
     const timer = setTimeout(() => {
-      scheduled.delete(id);
-      fire(id, request && request.content);
+      localScheduled.delete(id);
+      deliver({
+        kind: "presented",
+        id,
+        identifier: id,
+        title: content.title || "",
+        body: content.body || "",
+        dataB64: svc.encodeDataB64(content.data),
+        ts: Date.now(),
+      });
     }, delay);
     if (timer.unref) timer.unref();
-    scheduled.set(id, { timer, request });
+    localScheduled.set(id, { timer, request });
     return Promise.resolve(id);
+  }
+  const t = triggerFlags(trigger);
+  if (t.error) return Promise.reject(new Error(t.error));
+  const identifier = request && request.identifier ? String(request.identifier) : "";
+  const dataB64 = svc.encodeDataB64(content.data);
+  const cmd =
+    "sevyn notify schedule --app " +
+    svc.quote(svc.appId()) +
+    " --title " +
+    svc.quote(content.title || "") +
+    " --body " +
+    svc.quote(content.body || "") +
+    (dataB64 ? " --data-b64 " + svc.quote(dataB64) : "") +
+    (identifier ? " --id " + svc.quote(identifier) : "") +
+    t.flags;
+  return svc.execJson(cmd).then((reply) => reply.id);
+}
+
+module.exports = {
+  getPermissionsAsync: getPermissions,
+  requestPermissionsAsync: requestPermissions,
+  getExpoPushTokenAsync: () =>
+    rejectUnsupported("expo-notifications.getExpoPushTokenAsync() (no push service)"),
+  getDevicePushTokenAsync: () =>
+    rejectUnsupported("expo-notifications.getDevicePushTokenAsync() (no push service)"),
+  setNotificationHandler: (h) => {
+    handler = h;
   },
+  addNotificationReceivedListener: (fn) => {
+    received.add(fn);
+    ensurePolling();
+    return {
+      remove() {
+        received.delete(fn);
+        stopPollingIfIdle();
+      },
+    };
+  },
+  addNotificationResponseReceivedListener: (fn) => {
+    responses.add(fn);
+    ensurePolling();
+    return {
+      remove() {
+        responses.delete(fn);
+        stopPollingIfIdle();
+      },
+    };
+  },
+  addNotificationDismissedListener: (fn) => {
+    dismissed.add(fn);
+    ensurePolling();
+    return {
+      remove() {
+        dismissed.delete(fn);
+        stopPollingIfIdle();
+      },
+    };
+  },
+  scheduleNotificationAsync: schedule,
   cancelScheduledNotificationAsync: (id) => {
-    const entry = scheduled.get(id);
-    if (entry) clearTimeout(entry.timer);
-    scheduled.delete(id);
-    return Promise.resolve();
+    const entry = localScheduled.get(id);
+    if (entry) {
+      clearTimeout(entry.timer);
+      localScheduled.delete(id);
+      return Promise.resolve();
+    }
+    if (!svc.hostPresent()) return Promise.resolve();
+    return svc
+      .execJson(
+        "sevyn notify cancel --app " + svc.quote(svc.appId()) + " --id " + svc.quote(id),
+      )
+      .then(() => undefined);
   },
   cancelAllScheduledNotificationsAsync: () => {
-    scheduled.forEach((entry) => clearTimeout(entry.timer));
-    scheduled.clear();
-    return Promise.resolve();
+    localScheduled.forEach((entry) => clearTimeout(entry.timer));
+    localScheduled.clear();
+    if (!svc.hostPresent()) return Promise.resolve();
+    return svc
+      .execJson("sevyn notify cancel-all --app " + svc.quote(svc.appId()))
+      .then(() => undefined);
   },
-  getAllScheduledNotificationsAsync: () =>
-    Promise.resolve(
-      Array.from(scheduled.entries()).map(([identifier, entry]) => ({
-        identifier,
-        content: (entry.request && entry.request.content) || {},
-        trigger: (entry.request && entry.request.trigger) || null,
-      })),
-    ),
-  getPresentedNotificationsAsync: () => Promise.resolve([]),
-  dismissNotificationAsync: () => {
-    warnUnsupported(
-      "expo-notifications.dismissNotificationAsync() (nothing is presented; no notification tray)",
-    );
-    return Promise.resolve();
+  getAllScheduledNotificationsAsync: () => {
+    if (!svc.hostPresent())
+      return Promise.resolve(
+        Array.from(localScheduled.entries()).map(([identifier, entry]) => ({
+          identifier,
+          content: (entry.request && entry.request.content) || {},
+          trigger: (entry.request && entry.request.trigger) || null,
+        })),
+      );
+    return svc
+      .execJson("sevyn notify list --app " + svc.quote(svc.appId()))
+      .then((reply) =>
+        (reply.scheduled || []).map((entry) => ({
+          identifier: entry.id,
+          content: {
+            title: entry.title || "",
+            body: entry.body || "",
+            data: svc.decodeDataB64(entry.dataB64),
+          },
+          trigger: {
+            type: "date",
+            date: entry.fireAt,
+            repeats: entry.repeatSec > 0,
+          },
+        })),
+      );
   },
-  dismissAllNotificationsAsync: () => Promise.resolve(),
-  setBadgeCountAsync: () => {
-    warnUnsupported("expo-notifications.setBadgeCountAsync() (no system badge)");
-    return Promise.resolve(false);
+  getPresentedNotificationsAsync: () => {
+    if (!svc.hostPresent()) return Promise.resolve([]);
+    return svc
+      .execJson("sevyn notify presented --app " + svc.quote(svc.appId()))
+      .then((reply) =>
+        (reply.presented || []).map((item) =>
+          notificationFromEvent({
+            id: item.id,
+            identifier: item.identifier,
+            title: item.title,
+            body: item.body,
+            dataB64: item.dataB64,
+            ts: item.ts,
+          }),
+        ),
+      );
   },
-  getBadgeCountAsync: () => Promise.resolve(0),
-  getLastNotificationResponseAsync: () => Promise.resolve(lastResponse),
+  dismissNotificationAsync: (id) => {
+    if (!svc.hostPresent()) {
+      warnUnsupported(
+        "expo-notifications.dismissNotificationAsync() (nothing is presented; no host in this runtime)",
+      );
+      return Promise.resolve();
+    }
+    return svc
+      .execJson(
+        "sevyn notify dismiss --app " + svc.quote(svc.appId()) + " --id " + svc.quote(id),
+      )
+      .then(() => undefined);
+  },
+  dismissAllNotificationsAsync: () => {
+    if (!svc.hostPresent()) return Promise.resolve();
+    return svc
+      .execJson("sevyn notify dismiss-all --app " + svc.quote(svc.appId()))
+      .then(() => undefined);
+  },
+  setBadgeCountAsync: (count) => {
+    if (!svc.hostPresent()) {
+      warnUnsupported(
+        "expo-notifications.setBadgeCountAsync() (no system badge in this runtime)",
+      );
+      return Promise.resolve(false);
+    }
+    return svc
+      .execJson(
+        "sevyn notify badge --app " +
+          svc.quote(svc.appId()) +
+          " --set " +
+          Math.max(0, Math.round(Number(count) || 0)),
+      )
+      .then(() => true);
+  },
+  getBadgeCountAsync: () => {
+    if (!svc.hostPresent()) return Promise.resolve(0);
+    return svc
+      .execJson("sevyn notify badge --app " + svc.quote(svc.appId()))
+      .then((reply) => reply.badge || 0);
+  },
+  getLastNotificationResponseAsync: () => {
+    if (lastResponse) return Promise.resolve(lastResponse);
+    if (!svc.hostPresent()) return Promise.resolve(null);
+    return svc
+      .execJson("sevyn notify last-response --app " + svc.quote(svc.appId()))
+      .then((reply) => {
+        if (!reply.response) return null;
+        return {
+          notification: notificationFromEvent(reply.response),
+          actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
+        };
+      })
+      .catch(() => null);
+  },
   clearLastNotificationResponseAsync: () => {
     lastResponse = null;
-    return Promise.resolve();
+    if (!svc.hostPresent()) return Promise.resolve();
+    return svc
+      .execJson("sevyn notify clear-last-response --app " + svc.quote(svc.appId()))
+      .then(() => undefined)
+      .catch(() => undefined);
   },
   setNotificationChannelAsync: () => {
     warnUnsupported(
-      "expo-notifications.setNotificationChannelAsync() (no channels; returns null)",
+      "expo-notifications.setNotificationChannelAsync() (no channels on SevynOS; returns null)",
     );
     return Promise.resolve(null);
   },

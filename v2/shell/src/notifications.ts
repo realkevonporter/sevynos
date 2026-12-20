@@ -21,7 +21,11 @@ import { q } from "./order-store";
 export type NotificationKind = "message" | "call" | "download" | "app" | "system";
 
 export type NotificationAction =
-  { type: "open-room"; roomId: string } | { type: "open-app"; appId: string };
+  | { type: "open-room"; roomId: string }
+  | { type: "open-app"; appId: string }
+  // S4: a deep link / URL the tap routes through `sevyn open`
+  // (http(s) to the Browser, a registered scheme to its app).
+  | { type: "open-url"; url: string };
 
 export interface NotificationItem {
   // eventId (message) | callId (call) | post id (app/download).
@@ -40,6 +44,11 @@ export interface NotificationItem {
   ts: number;
   read: boolean;
   action: NotificationAction;
+  // S4: the app-chosen notification identifier (expo-notifications
+  // request.identifier) and its opaque data payload (base64 JSON),
+  // carried so presented/response delivery can hand them back.
+  identifier?: string;
+  dataB64?: string;
 }
 
 export interface NotificationFile {
@@ -51,11 +60,8 @@ export interface NotificationFile {
 }
 
 // Developer-post payload (the inbox file's JSON). Actions: at least one
-// of open-app / open-url / open-room. open-url is delivered as opening
-// the browser — the overlay converts it to an open-app of the browser,
-// because the browser has no URL-launch path today (deep-link delivery
-// is a follow-up); the URL stays in the payload so the intent is
-// explicit and the body can carry it.
+// of open-app / open-url / open-room. open-url routes through
+// `sevyn open` on tap (S4 deep-link registry).
 export type DeveloperAction = NotificationAction | { type: "open-url"; url: string };
 
 export interface DeveloperPost {
@@ -64,6 +70,8 @@ export interface DeveloperPost {
   appId: string;
   icon?: string;
   actions?: DeveloperAction[];
+  identifier?: string;
+  dataB64?: string;
 }
 
 /**
@@ -107,6 +115,12 @@ export const NOTIFICATION_KEYS = {
   banner: "notifications.banner",
   // "1"/"0" — overlay sets on banner press / reply-TextInput focus.
   bannerEngaged: "notifications.bannerEngaged",
+  // Item id, or "all:<appId>" — `sevyn notify dismiss` sets; the
+  // overlay removes the item(s) and clears the key (S4).
+  dismiss: "notifications.dismiss",
+  // "<appId>:<count>" — `sevyn notify badge --set` sets; the shell
+  // re-reads the badge store for the Dock (S4).
+  badge: "notifications.badge",
   // RoomId — overlay sets; Messages consumes + clears.
   openRoom: "messages.openRoom",
   // Settings pane id — shell sets (Launcher deep-link, gap unit
@@ -334,6 +348,8 @@ export function parseNotificationFile(raw: string): NotificationFile | null {
       ts: e.ts,
       read: e.read === true,
       action: e.action as NotificationAction,
+      identifier: typeof e.identifier === "string" ? e.identifier : undefined,
+      dataB64: typeof e.dataB64 === "string" ? e.dataB64 : undefined,
     });
   }
   return { v: 1, focus: obj.focus === true, items };
@@ -406,16 +422,17 @@ export function readInboxPost(postId: string): DeveloperPost | null {
     body: p.body.slice(0, BODY_MAX_CHARS),
     appId: p.appId,
     icon: typeof p.icon === "string" ? p.icon : undefined,
+    identifier: typeof p.identifier === "string" ? p.identifier : undefined,
+    dataB64: typeof p.dataB64 === "string" ? p.dataB64 : undefined,
     actions: Array.isArray(p.actions)
       ? (p.actions.filter((a) => {
           if (!a || typeof a !== "object") return false;
           if (a.type === "open-app" || a.type === "open-room") return true;
           if (a.type === "open-url") {
             const u = (a as { url?: unknown }).url;
-            return (
-              typeof u === "string" &&
-              (u.startsWith("https://") || u.startsWith("http://"))
-            );
+            // Any scheme: `sevyn open` validates the handler at tap
+            // time and refuses unregistered schemes honestly.
+            return typeof u === "string" && /^[a-z][a-z0-9+.-]*:/i.test(u);
           }
           return false;
         }) as DeveloperAction[])
@@ -499,5 +516,58 @@ export function readCommsRooms(): CommsRoom[] {
     return rooms;
   } catch {
     return [];
+  }
+}
+
+// --- S4 app-facing events + badges ---------------------------------------
+// The overlay records presented/dismissed/response for app-kind items
+// into the per-app event queue (`sevyn notify event`); the app drains
+// it for expo-notifications listener delivery. Fire-and-forget: a
+// failed exec loses the event, never the notification itself.
+
+export type NotificationEventKind = "presented" | "dismissed" | "response";
+
+export function recordNotificationEvent(
+  item: NotificationItem,
+  kind: NotificationEventKind,
+): void {
+  if (item.kind !== "app") return;
+  try {
+    Sevyn.exec(
+      "sevyn notify event --app " +
+        q(item.appId) +
+        " --kind " +
+        kind +
+        " --id " +
+        q(item.id) +
+        " --identifier " +
+        q(item.identifier ?? item.id) +
+        " --title " +
+        q(item.title) +
+        " --body " +
+        q(item.body) +
+        (item.dataB64 ? " --data-b64 " + q(item.dataB64) : ""),
+    );
+  } catch {
+    /* event delivery is best-effort */
+  }
+}
+
+/** Per-app badge counts (`sevyn notify badges`) for the Dock. */
+export function readNotificationBadges(): Record<string, number> {
+  const res = execOut("sevyn notify badges");
+  if (!res || res.code !== 0) return {};
+  try {
+    const parsed = JSON.parse(res.out.trim()) as {
+      badges?: Record<string, unknown>;
+    };
+    const out: Record<string, number> = {};
+    for (const [app, raw] of Object.entries(parsed.badges ?? {})) {
+      const n = typeof raw === "string" ? parseInt(raw, 10) : Number(raw);
+      if (Number.isFinite(n) && n > 0) out[app] = n;
+    }
+    return out;
+  } catch {
+    return {};
   }
 }
