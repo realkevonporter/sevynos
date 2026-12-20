@@ -208,12 +208,138 @@ const Alert = {
   },
   prompt: () => {},
 };
+// Linking (S4): real deep-link delivery over the host registry
+// (`sevyn open`): http(s) opens in the Browser, a scheme an installed
+// app declared in its manifest "schemes" routes to that app (queued +
+// launched), unregistered schemes reject honestly. Initial URL and
+// "url" events drain this app's queue; listeners poll while any exist.
+// Off device: http(s) canOpenURL is true, initial is null, openURL
+// rejects for non-http schemes — no fabricated delivery.
+const linkingListeners = new Set();
+let linkingInitialURL = null;
+let linkingInitialResolved = false;
+let linkingPollTimer = null;
+function linkingHost() {
+  return typeof Sevyn !== "undefined" ? Sevyn : null;
+}
+function linkingQuote(s) {
+  return (
+    '"' +
+    String(s)
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\$/g, "\\$")
+      .replace(/`/g, "\\`") +
+    '"'
+  );
+}
+function linkingExec(command) {
+  const h = linkingHost();
+  const run =
+    h && typeof h.execAsync === "function"
+      ? h.execAsync
+      : h && typeof h.exec === "function"
+        ? h.exec
+        : null;
+  if (!run) return Promise.reject(new Error("SevynOS host unavailable"));
+  return Promise.resolve(run(command)).then((raw) => {
+    const text = String(raw == null ? "" : raw);
+    const nl = text.indexOf("\n");
+    const code = nl >= 0 ? parseInt(text.slice(0, nl), 10) : 1;
+    const out = nl >= 0 ? text.slice(nl + 1).trim() : text;
+    if (code !== 0) {
+      let reason = out;
+      try {
+        const parsed = JSON.parse(out);
+        if (parsed && parsed.error) reason = parsed.error;
+      } catch {}
+      throw new Error(reason || "sevyn open failed");
+    }
+    try {
+      return JSON.parse(out);
+    } catch {
+      return null;
+    }
+  });
+}
+function linkingDrain() {
+  const h = linkingHost();
+  if (!h || !h.appId) return Promise.resolve();
+  return linkingExec("sevyn open poll --app " + linkingQuote(h.appId))
+    .then((reply) => {
+      const urls = reply && Array.isArray(reply.urls) ? reply.urls : [];
+      for (const url of urls) {
+        if (!linkingInitialResolved) {
+          linkingInitialURL = url;
+          linkingInitialResolved = true;
+        }
+        linkingListeners.forEach((fn) => {
+          try {
+            fn({ url });
+          } catch {}
+        });
+      }
+      linkingInitialResolved = true;
+    })
+    .catch(() => {
+      linkingInitialResolved = true;
+    });
+}
 const Linking = {
-  openURL: () => Promise.resolve(),
-  canOpenURL: () => Promise.resolve(false),
-  getInitialURL: () => Promise.resolve(null),
-  addEventListener: () => ({ remove() {} }),
-  removeEventListener: () => {},
+  openURL: (url) => {
+    const target = String(url);
+    if (!linkingHost()) {
+      if (!/^https?:\/\//i.test(target))
+        return Promise.reject(
+          new Error("No SevynOS handler for URL scheme: " + target.split(":")[0]),
+        );
+      return Promise.reject(new Error("SevynOS host unavailable"));
+    }
+    return linkingExec("sevyn open " + linkingQuote(target)).then(() => undefined);
+  },
+  canOpenURL: (url) => {
+    const target = String(url);
+    if (/^https?:\/\//i.test(target)) return Promise.resolve(true);
+    if (!linkingHost()) return Promise.resolve(false);
+    return linkingExec("sevyn open can " + linkingQuote(target))
+      .then((reply) => !!(reply && reply.canOpen))
+      .catch(() => false);
+  },
+  getInitialURL: () => linkingDrain().then(() => linkingInitialURL),
+  addEventListener: (type, fn) => {
+    if (type === "url" && typeof fn === "function") {
+      linkingListeners.add(fn);
+      linkingDrain();
+      if (linkingPollTimer === null) {
+        linkingPollTimer = setInterval(linkingDrain, 3000);
+        if (linkingPollTimer && typeof linkingPollTimer.unref === "function")
+          linkingPollTimer.unref();
+      }
+    }
+    return {
+      remove() {
+        linkingListeners.delete(fn);
+        if (linkingListeners.size === 0 && linkingPollTimer !== null) {
+          clearInterval(linkingPollTimer);
+          linkingPollTimer = null;
+        }
+      },
+    };
+  },
+  removeEventListener: (type, fn) => {
+    linkingListeners.delete(fn);
+  },
+  openSettings: () => {
+    const h = linkingHost();
+    try {
+      if (h && typeof h.setStatus === "function")
+        h.setStatus("settings.section", "privacy");
+    } catch {}
+    return linkingExec("sevyn app launch settings").then(
+      () => undefined,
+      () => undefined,
+    );
+  },
 };
 const Share = {
   share: () => Promise.resolve({ action: "dismissedActivity" }),

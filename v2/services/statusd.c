@@ -204,7 +204,11 @@ struct value {
  * triggers (gap unit 30): the shell SETs "<pct>:<nonce>" on a
  * hardware-key step (never on a Control Center drag — the slider
  * already shows the value) and the overlay renders the pill. The
- * nonce makes a repeat step to the same value a fresh broadcast. */
+ * nonce makes a repeat step to the same value a fresh broadcast.
+ * S4: `notifications.dismiss` is an item id (or "all:<appId>") the
+ * CLI asks the overlay to remove; `notifications.badge` is
+ * "<appId>:<count>" for the Dock per-app badge; `deeplink.pending`
+ * is the app id a deep link was just queued for. */
 static struct value values[] = {
     { "battery", "unknown" },
     { "battery.state", "unknown" },
@@ -226,6 +230,9 @@ static struct value values[] = {
     { "notifications.newestUnread", "" },
     { "notifications.banner", "0" },
     { "notifications.bannerEngaged", "0" },
+    { "notifications.dismiss", "" },
+    { "notifications.badge", "" },
+    { "deeplink.pending", "" },
     { "messages.openRoom", "" },
     { "shell.focusedApp", "" },
     { "store.downloadComplete", "" },

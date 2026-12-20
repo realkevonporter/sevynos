@@ -769,6 +769,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-camera-skia.js
       - name: Run the SVG/Skia/image real-not-shims test (gradients/clip/path/snapshot/contentPosition/cachePolicy/AVIF-first; fake host, no Hermes)
         run: node v2/tokrah/shim/test-svg-skia-image-real.js
+      - name: Run the S4 services shim test (notifications/deep-links/location adapters; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-s4-services.js
       - name: Run the W7 WebRTC/LiveKit/callkeep/netinfo shim test (fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-webrtc.js
       - name: Compile + run the output-primary unit test (HDMI P4; no Wayland, no Hermes)
@@ -826,6 +828,8 @@ jobs:
         run: node v2/app-build/test-shell-sdk.mjs
       - name: Run the CLI screenshot tests (fake compositor bridge)
         run: python3 v2/update/test-screenshot.py
+      - name: Run the CLI S4 services tests (notify schedule/events/badge, deep-link registry, IP location; fake sockets)
+        run: python3 v2/update/test-s4-services.py
       - name: Run the CLI Bluetooth tests (mock bluetoothctl)
         run: python3 v2/update/test-bluetooth.py
       - name: Run the CLI Wi-Fi connect-reporting tests (mock wpa_cli)

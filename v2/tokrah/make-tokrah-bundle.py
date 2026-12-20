@@ -4,7 +4,8 @@
 Writes tokrah.sevyn (zip: manifest.json + app.hbc + icon fonts) for the image build:
   - manifest id "tokrah", name "Tokrah", color "#E52B42", glyph "T",
   - version from Tokrah's package.json (or --version),
-  - permissions ["cli.exec", "camera", "microphone"] — Tokrah's fetch/XHR go through the
+  - permissions ["cli.exec", "camera", "microphone", "notifications",
+    "location"] + schemes ["tokrah"] (S4) — Tokrah's fetch/XHR go through the
     `sevyn net fetch` CLI via the host's Sevyn.exec bridge,
   - bundleHash = sha256(app.hbc),
   - icon fonts from --fonts-dir (Tokrah's @expo/vector-icons Fonts
@@ -94,7 +95,9 @@ def main():
         "glyph": "T",
         "system": False,
         "protected": False,
-        "permissions": ["cli.exec", "camera", "microphone"],
+        "permissions": ["cli.exec", "camera", "microphone",
+                        "notifications", "location"],
+        "schemes": ["tokrah"],
         "bundleHash": sha256_hex(hbc),
     }
     if args.renderer == "fabric":

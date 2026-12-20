@@ -101,7 +101,10 @@ import {
   type WifiMenuNetwork,
 } from "./wifi-menu";
 import { WifiPasswordDialog } from "./WifiPasswordDialog";
-import { NOTIFICATION_KEYS } from "./notifications";
+import {
+  NOTIFICATION_KEYS,
+  readNotificationBadges,
+} from "./notifications";
 import { createLockTriggers, type LockTriggers } from "./lock-triggers";
 import {
   PLACEMENT_POLICY,
@@ -544,6 +547,7 @@ export function Shell(): React.ReactElement {
     "notifications.newestUnread"?: string;
     "notifications.banner"?: string;
     "notifications.bannerEngaged"?: string;
+    "notifications.badge"?: string;
   };
   const aiOpen = aiStatus["ai.overlay"] === "open";
   // Notifications (overlay-owned store): the unread total drives the
@@ -555,6 +559,17 @@ export function Shell(): React.ReactElement {
     parseInt(aiStatus[NOTIFICATION_KEYS.unread] ?? "0", 10) || 0,
   );
   const notificationsFocusOn = aiStatus[NOTIFICATION_KEYS.focus] === "on";
+  // S4 per-app badges (`sevyn notify badge --set`): the status key
+  // carries "<appId>:<count>" as the change signal; the counts
+  // themselves come from the badge store. Messages keeps the unread
+  // total (its badge is the tray count, not an app-set number).
+  const badgeSignal = aiStatus[NOTIFICATION_KEYS.badge] ?? "";
+  const appBadges = React.useMemo(
+    () => readNotificationBadges(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [badgeSignal],
+  );
+  const dockBadges = { ...appBadges, messages: unreadNotifications };
   const newestUnreadRoom = aiStatus[NOTIFICATION_KEYS.newestUnread] ?? "";
   // Quick Ask (redesign §8, fix #1): the transient popover above
   // the AI disc. The shell owns open/closed — the popover lives in
@@ -1980,7 +1995,7 @@ export function Shell(): React.ReactElement {
             mode={mode}
             accent={accent}
             focusedAppId={focused?.appId ?? null}
-            badges={{ messages: unreadNotifications }}
+            badges={dockBadges}
             minimized={minimized}
             onRestoreMinimized={(appId) => {
               // Restore = focus the running app; Genesis

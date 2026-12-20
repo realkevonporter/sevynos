@@ -1579,16 +1579,18 @@ export function Settings(): React.ReactElement {
     setRegion(readSettingValue("region", "US"));
     setKeyboardLayout(readSettingValue("keyboard", "us"));
   }
-  // Per-app camera/microphone permissions: apps whose manifest
-  // declares camera/microphone, with the user's revocation state
-  // from `sevyn perm` (/data/permissions.json; host-enforced).
+  // Per-app permissions: apps whose manifest declares camera /
+  // microphone / notifications / location, with the user's
+  // revocation state from `sevyn perm` (/data/permissions.json;
+  // host-enforced). The manifest declaration is the install-time
+  // grant; these toggles revoke it (S4 for notifications/location).
   type AppPerm = { appId: string; appName: string; name: string; on: boolean };
   const [appPerms, setAppPerms] = React.useState<AppPerm[]>([]);
   function refreshAppPerms(): void {
     const out: AppPerm[] = [];
     try {
       for (const app of Sevyn.listApps() || []) {
-        for (const name of ["camera", "microphone"]) {
+        for (const name of ["camera", "microphone", "notifications", "location"]) {
           if (!(app.permissions || []).includes(name)) continue;
           const { out: line } = runCli("sevyn perm get " + app.id + " " + name);
           out.push({
@@ -5686,7 +5688,7 @@ export function Settings(): React.ReactElement {
             </Text>
             {appPerms.length === 0 ? (
               <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2 }}>
-                No installed app declares camera or microphone access.
+                No installed app declares camera, microphone, notifications, or location access.
               </Text>
             ) : (
               appPerms.map((perm, i) => (
@@ -5703,7 +5705,14 @@ export function Settings(): React.ReactElement {
                 >
                   <View style={{ flex: 1, marginRight: 16 }}>
                     <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text }}>
-                      {perm.appName} — {perm.name === "camera" ? "Camera" : "Microphone"}
+                      {perm.appName} —{" "}
+                      {perm.name === "camera"
+                        ? "Camera"
+                        : perm.name === "microphone"
+                          ? "Microphone"
+                          : perm.name === "notifications"
+                            ? "Notifications"
+                            : "Location"}
                     </Text>
                     <Text
                       style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}

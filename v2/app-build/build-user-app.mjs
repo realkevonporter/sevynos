@@ -117,6 +117,7 @@ const KNOWN_PERMISSIONS = new Set([
   "microphone",
   "browser",
   "notifications",
+  "location",
 ]);
 
 // --- manifest validation (loader parity: sevyn-loader.c) --------------
@@ -350,11 +351,12 @@ function validateManifest(raw) {
     "kind",
     "slot",
     "agent",
+    "schemes",
   ]);
   for (const k of Object.keys(m)) {
     if (!allowed.has(k))
       fail(
-        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot, agent)`,
+        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot, agent, schemes)`,
       );
   }
   if (m.system === true || m.protected === true)
@@ -383,6 +385,29 @@ function validateManifest(raw) {
     for (const p of m.permissions) {
       if (typeof p !== "string" || !KNOWN_PERMISSIONS.has(p))
         fail(`manifest.json: unknown permission '${p}'`);
+    }
+  }
+  if (m.schemes !== undefined) {
+    // Deep-link schemes (S4): `sevyn open <scheme>://...` routes to
+    // this app. Reserved schemes belong to the system.
+    const RESERVED = new Set([
+      "http",
+      "https",
+      "file",
+      "about",
+      "sevyn",
+      "mailto",
+      "tel",
+    ]);
+    if (!Array.isArray(m.schemes) || m.schemes.length > 8)
+      fail("manifest.json: schemes must be an array of at most 8 URL schemes");
+    for (const sc of m.schemes) {
+      if (
+        typeof sc !== "string" ||
+        !/^[a-z][a-z0-9+.-]{0,31}$/.test(sc) ||
+        RESERVED.has(sc)
+      )
+        fail(`manifest.json: scheme '${sc}' is invalid or reserved`);
     }
   }
   if (m.singleInstance !== undefined && typeof m.singleInstance !== "boolean")
@@ -419,6 +444,7 @@ function validateManifest(raw) {
     color: m.color,
     glyph: m.glyph,
     permissions: m.permissions || [],
+    schemes: m.schemes || [],
     singleInstance: m.singleInstance !== undefined ? m.singleInstance : true,
     renderer: m.renderer !== undefined ? m.renderer : "reconciler",
     agent: validateAgentBlock(m.agent, m.id),
@@ -877,6 +903,11 @@ const outManifest = {
   // A2: the validated agent catalog rides in the output manifest so
   // signing v2 covers it; absent when the app declares no actions.
   ...(manifest.agent ? { agent: manifest.agent } : {}),
+  // S4: deep-link schemes ride in the output manifest (signing v2
+  // covers them); absent when the app declares none.
+  ...(manifest.schemes && manifest.schemes.length
+    ? { schemes: manifest.schemes }
+    : {}),
 };
 const entries = [
   {
