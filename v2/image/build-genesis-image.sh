@@ -1227,6 +1227,9 @@ python3 "$ROOT/image/copy-closure.py" \
   "$SYSROOT/usr/sbin/wpa_cli:/usr/sbin/wpa_cli" \
   "$SYSROOT/usr/sbin/iw:/usr/sbin/iw" \
   "$SYSROOT/usr/bin/b43-fwcutter:/usr/bin/b43-fwcutter" \
+  "$SYSROOT/usr/bin/ld:/usr/bin/ld" \
+  "$SYSROOT/usr/bin/objcopy:/usr/bin/objcopy" \
+  "$SYSROOT/usr/bin/nm:/usr/bin/nm" \
   "$SYSROOT/usr/libexec/bluetooth/bluetoothd:/usr/libexec/bluetooth/bluetoothd" \
   "$SYSROOT/usr/bin/bluetoothctl:/usr/bin/bluetoothctl" \
   "$SYSROOT/usr/bin/dbus-daemon:/usr/bin/dbus-daemon" \
@@ -2610,7 +2613,8 @@ fi
 # already covered above -- i915 (HD 4000/Iris; Ivy/Haswell need
 # no GuC/HuC/DMC firmware), nouveau (GT 650M/750M GK107), amdgpu
 # (2015 R9 M370X = Tonga, firmware in stage-firmware.py),
-# brcmfmac (BCM4360/43602; firmware warn-not-fail there), b43
+# brcmfmac (BCM43602/4350 FullMAC; NOT BCM4360 — that SoftMAC
+# chip needs the relink kit below), b43
 # (10,1's BCM4331), btusb/btbcm, hid-apple/bcm5974/applesmc,
 # snd-hda-codec-cirrus, ahci (10,1/11,x PCIe-AHCI SSD) + nvme
 # (2015 SSD), sdhci_pci (SD slot), thunderbolt + tg3 (Apple TB
@@ -2680,6 +2684,33 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
 # (warn, don't fail).
 python3 "$ROOT/image/stage-firmware.py" "$SYSROOT" "$STAGE" --curated \
   || { echo "error: firmware staging failed" >&2; exit 1; }
+
+# BCM4360 (MacBook Air 2013-2017, 14e4:43a0 family) relink kit.
+# brcmfmac cannot drive this SoftMAC chip and b43 marks it
+# unsupported; the working xZinio/bcm4360 hybrid driver links
+# Broadcom's proprietary core, which may not ship in the image.
+# Stage only the open objects + transform script; the device
+# downloads Broadcom's tarball itself and relinks on-device
+# (`sevyn net wifi firmware install`). Needs the exact kernel
+# headers; without them the kit is skipped and status reports
+# driver=missing honestly (public-build installs headers and
+# guards the kit's presence, so nightlies always carry it).
+if [ -d "$SYSROOT/lib/modules/$kernel_version/build" ] || [ -d "/lib/modules/$kernel_version/build" ]; then
+  mkdir -p "$STAGE/usr/share/sevyn/bcm4360"
+  KDIR="/lib/modules/$kernel_version/build" \
+    sh "$ROOT/image/build-bcm4360-kit.sh" "$kernel_version" \
+       "$STAGE/usr/share/sevyn/bcm4360" \
+    || { echo "error: BCM4360 kit build failed" >&2; exit 1; }
+  # mkhybrid.sh needs busybox awk/tr/mktemp + tar -xzf on-device.
+  for _applet in awk tr mktemp tar gzip; do
+    "$STAGE/bin/busybox" --list | grep -qx "$_applet" || {
+      echo "error: busybox lacks $_applet (BCM4360 on-device build needs it)" >&2
+      exit 1
+    }
+  done
+else
+  echo "warning: no kernel headers for $kernel_version - BCM4360 kit skipped (driver=missing on Air)"
+fi
 
 mkdir -p "$STAGE/etc/ld.so.conf.d"
 cp -a "$SYSROOT/etc/ld.so.conf" "$STAGE/etc/" 2>/dev/null || true
@@ -3070,6 +3101,32 @@ if [ -n "$DATA_MOUNTED" ] && ls /data/firmware/b43/*.fw >/dev/null 2>&1; then
     done
   else
     echo "B43 init: firmware in /data/firmware/b43 is incomplete (no .sevyn-b43-installed sentinel) - not reprobing"
+  fi
+fi
+# BCM4360 (MacBook Air 2013-2017): the relinked module persists in
+# /data/firmware/bcm4360 (built on-device from Broadcom's own
+# download; never in the image). Load it before wpa starts: unbind
+# whatever grabbed the chip (bcma/b43/brcmfmac), then insmod. The
+# sentinel proves a complete on-device build.
+if [ -n "$DATA_MOUNTED" ] && [ -f /data/firmware/bcm4360/bcm4360.ko ]; then
+  if [ -f /data/firmware/bcm4360/.sevyn-bcm4360-installed ]; then
+    for _pci in /sys/bus/pci/devices/*; do
+      if [ "$(cat "$_pci/vendor" 2>/dev/null)" = "0x14e4" ]; then
+        case "$(cat "$_pci/device" 2>/dev/null)" in
+          0x43a0|0x43a1|0x43a2|0x4360)
+            _slot=$(basename "$_pci")
+            echo "$_slot" > "$_pci/driver/unbind" 2>/dev/null || true
+            if /bin/busybox insmod /data/firmware/bcm4360/bcm4360.ko 2>/dev/null; then
+              echo "BCM4360 init: loaded on-device module for $_slot"
+            else
+              echo "BCM4360 init: WARNING insmod failed for $_slot (kernel changed? re-run sevyn net wifi firmware install)"
+            fi
+            ;;
+        esac
+      fi
+    done
+  else
+    echo "BCM4360 init: module in /data/firmware/bcm4360 is incomplete (no .sevyn-bcm4360-installed sentinel) - not loading"
   fi
 fi
 # Wi-Fi (M9): start wpa_supplicant when a wireless interface

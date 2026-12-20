@@ -607,11 +607,12 @@ static void print_usage(FILE *f)
             "  sevyn net wifi saved        list saved networks\n"
             "  sevyn net wifi on|off       turn the radio on or off\n"
             "  sevyn net wifi firmware status\n"
-            "                              BCM4331 firmware state\n"
+            "                              Broadcom Wi-Fi state\n"
+            "                              (BCM4331 / BCM4360)\n"
             "  sevyn net wifi firmware install [--file <tarball>]\n"
-            "                              download + extract the\n"
-            "                              Broadcom firmware this\n"
-            "                              chip needs (2.4 GHz)\n"
+            "                              download + build the\n"
+            "                              Broadcom driver/firmware\n"
+            "                              this chip needs on-device\n"
             "  sevyn net wifi log [n]      last n signal lines\n"
             "                              (default 200; scan/BSS\n"
             "                              noise filtered out)\n"
@@ -18327,7 +18328,8 @@ static const char *b43_fw_dir(void)
 }
 /* PCI slot of a 14e4:4331 device, or 0. Test hook:
  * SEVYN_SYS_BUS_PCI points at a fake tree. */
-static int b43_chip_slot(char *slot, size_t cap)
+static int pci_chip_slot(const char *const *devices, char *slot,
+                         size_t cap, char *device, size_t dcap)
 {
     DIR *d = opendir(env_or("SEVYN_SYS_BUS_PCI", "/sys/bus/pci/devices"));
     if (!d)
@@ -18339,7 +18341,7 @@ static int b43_chip_slot(char *slot, size_t cap)
             continue;
         char path[1024], buf[64];
         int ok = 1;
-        const char *want[2] = { "0x14e4", "0x4331" };
+        const char *want[2] = { "0x14e4", NULL };
         const char *leaf[2] = { "vendor", "device" };
         for (int i = 0; i < 2 && ok; i++) {
             snprintf(path, sizeof(path), "%s/%s/%s",
@@ -18350,8 +18352,18 @@ static int b43_chip_slot(char *slot, size_t cap)
                 ok = 0;
             else {
                 buf[strcspn(buf, " \t\r\n")] = '\0';
-                if (strcasecmp(buf, want[i]) != 0)
+                if (i == 0) {
+                    if (strcasecmp(buf, want[i]) != 0)
+                        ok = 0;
+                } else {
                     ok = 0;
+                    for (int j = 0; devices[j]; j++)
+                        if (strcasecmp(buf, devices[j]) == 0) {
+                            ok = 1;
+                            if (device && dcap)
+                                snprintf(device, dcap, "%s", buf);
+                        }
+                }
             }
             if (f)
                 fclose(f);
@@ -18363,6 +18375,11 @@ static int b43_chip_slot(char *slot, size_t cap)
     }
     closedir(d);
     return found;
+}
+static int b43_chip_slot(char *slot, size_t cap)
+{
+    static const char *const devices[] = { "0x4331", NULL };
+    return pci_chip_slot(devices, slot, cap, NULL, 0);
 }
 /* W1: "installed" means a COMPLETE extraction, not any stray
  * .fw file. A cutter run interrupted halfway (power loss, kill)
@@ -18436,30 +18453,41 @@ static int b43_remove_tree(const char *path)
         rc = -1;
     return rc;
 }
+static int fw_persistent(void);
+static int cmd_bcm4360_status(const char *slot, const char *device);
+static int cmd_bcm4360_install(int argc, char **argv, const char *slot);
+static int bcm4360_chip_slot(char *slot, size_t cap, char *device, size_t dcap);
 static int cmd_net_wifi_firmware_status(void)
 {
+    char slot4360[64] = "", device[64] = "";
+    if (bcm4360_chip_slot(slot4360, sizeof(slot4360), device,
+                          sizeof(device)))
+        return cmd_bcm4360_status(slot4360, device);
     char slot[64] = "";
     int chip = b43_chip_slot(slot, sizeof(slot));
     int fw = b43_firmware_installed();
     char iface[IFNAMSIZ] = "";
     int has_iface = wifi_iface(iface, sizeof(iface));
-    printf("chip=%s slot=%s firmware=%s iface=%s needs_download=%s\n",
+    printf("chip=%s slot=%s firmware=%s iface=%s needs_download=%s "
+           "persistent=%s\n",
            chip ? "bcm4331" : "none", chip ? slot : "none",
            fw ? "installed" : "missing", has_iface ? iface : "none",
-           (chip && !fw) ? "yes" : "no");
+           (chip && !fw) ? "yes" : "no",
+           fw_persistent() ? "yes" : "no");
     if (chip && !fw)
         printf("Wi-Fi needs a Broadcom firmware download (2.4 GHz "
                "only on this chip). Run: sevyn net wifi firmware "
                "install\n");
     return 0;
 }
-static int b43_sha512_file(const char *path, char hex[129])
+static int fw_digest_file(const char *path, const EVP_MD *md_alg,
+                          char *hex)
 {
     FILE *f = fopen(path, "rb");
     if (!f)
         return -1;
     EVP_MD_CTX *md = EVP_MD_CTX_new();
-    if (!md || EVP_DigestInit_ex(md, EVP_sha512(), NULL) != 1) {
+    if (!md || EVP_DigestInit_ex(md, md_alg, NULL) != 1) {
         if (md)
             EVP_MD_CTX_free(md);
         fclose(f);
@@ -18483,6 +18511,10 @@ static int b43_sha512_file(const char *path, char hex[129])
         return -1;
     ai_relay_hex(digest, dlen, hex);
     return 0;
+}
+static int b43_sha512_file(const char *path, char hex[129])
+{
+    return fw_digest_file(path, EVP_sha512(), hex);
 }
 /* Point the kernel firmware loader at /data/firmware and reprobe
  * the chip so b43 retries with firmware present. Best-effort:
@@ -18521,10 +18553,14 @@ static int cmd_net_wifi_firmware_install(int argc, char **argv)
         else
             return usage();
     }
+    char slot4360[64] = "", device[64] = "";
+    if (bcm4360_chip_slot(slot4360, sizeof(slot4360), device,
+                          sizeof(device)))
+        return cmd_bcm4360_install(argc, argv, slot4360);
     char slot[64] = "";
     if (!b43_chip_slot(slot, sizeof(slot))) {
-        fprintf(stderr, "error: no BCM4331 Wi-Fi chip on this "
-                        "device; nothing to install\n");
+        fprintf(stderr, "error: no BCM4331 or BCM4360 Wi-Fi chip on "
+                        "this device; nothing to install\n");
         return 1;
     }
     if (b43_firmware_installed()) {
@@ -18707,6 +18743,364 @@ static int cmd_net_wifi_firmware_install(int argc, char **argv)
         printf("Wi-Fi firmware installed in %s. If no interface "
                "appears, restart and check Settings > Wi-Fi.\n",
                b43_fw_dir());
+    return 0;
+}
+/* ---- BCM4360 Wi-Fi assistant (2026-12-20) -------------------- */
+/* MacBook Air 2013-2017: BCM4360 (14e4:43a0/43a1/43a2/4360) is a
+ * SoftMAC chip — brcmfmac cannot drive it and b43 marks it
+ * unsupported. The working driver is xZinio/bcm4360 (GPL-2.0);
+ * its fully-open bcm4360_open build needs kernel >= 6.17 and
+ * SevynOS ships 6.8, so the scoped fallback is the hybrid build:
+ * open code takes over parts of Broadcom's proprietary core at
+ * link time. That core may not ship in the image, so the image
+ * carries only the open objects (the relink kit under
+ * /usr/share/sevyn/bcm4360: bcm4360-c.o + bcm4360.mod.o +
+ * mkhybrid.sh + takeover.txt, built by
+ * v2/image/build-bcm4360-kit.sh) and this install verb downloads
+ * Broadcom's own tarball on the user's machine (pinned SHA-256),
+ * extracts wlc_hybrid.o_shipped, transforms + relinks it with
+ * the staged binutils into /data/firmware/bcm4360/bcm4360.ko,
+ * unbinds whatever grabbed the chip (bcma/b43/brcmfmac), and
+ * insmods it. No Broadcom code in the image, ever. Dual-band
+ * 2.4 + 5 GHz, WPA2; WPA3/802.1X unproven upstream. */
+#define BCM4360_TARBALL_SHA256 \
+    "5f79774d5beec8f7636b59c0fb07a03108eef1e3fd3245638b20858c714144be"
+#define BCM4360_OBJECT_SHA256 \
+    "352a6e349f74c69b78e76f68c63752c99b8f6b22dc942af531b754211d7f4743"
+static const char *const BCM4360_URLS[] = {
+    "https://docs.broadcom.com/docs-and-downloads/docs/linux_sta/"
+    "hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz",
+    "https://web.archive.org/web/20240000000000id_/"
+    "https://docs.broadcom.com/docs-and-downloads/docs/linux_sta/"
+    "hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz",
+    NULL,
+};
+#define BCM4360_SENTINEL ".sevyn-bcm4360-installed"
+static const char *bcm4360_dir(void)
+{
+    return env_or("SEVYN_BCM4360_DIR", "/data/firmware/bcm4360");
+}
+static const char *bcm4360_kit_dir(void)
+{
+    return env_or("SEVYN_BCM4360_KIT_DIR", "/usr/share/sevyn/bcm4360");
+}
+static int bcm4360_chip_slot(char *slot, size_t cap, char *device,
+                             size_t dcap)
+{
+    static const char *const devices[] = {
+        "0x43a0", "0x43a1", "0x43a2", "0x4360", NULL
+    };
+    return pci_chip_slot(devices, slot, cap, device, dcap);
+}
+static int bcm4360_kit_present(void)
+{
+    static const char *const need[] = {
+        "bcm4360-c.o", "bcm4360.mod.o", "mkhybrid.sh", "takeover.txt",
+        NULL
+    };
+    for (int i = 0; need[i]; i++) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/%s", bcm4360_kit_dir(),
+                 need[i]);
+        if (!b43_file_nonempty(path))
+            return 0;
+    }
+    return 1;
+}
+static int bcm4360_dir_complete(const char *dir)
+{
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/%s", dir, BCM4360_SENTINEL);
+    if (!b43_file_nonempty(path))
+        return 0;
+    snprintf(path, sizeof(path), "%s/bcm4360.ko", dir);
+    return b43_file_nonempty(path);
+}
+static int bcm4360_installed(void)
+{
+    return bcm4360_dir_complete(bcm4360_dir());
+}
+/* Try/install live modes keep /data in RAM: an install there works
+ * for the session only. Report that honestly instead of implying
+ * persistence. */
+static int fw_persistent(void)
+{
+    FILE *f = fopen(env_or("SEVYN_BOOT_MARKER", "/run/sevyn-boot-mode"),
+                    "r");
+    if (!f)
+        return 1;
+    char line[256];
+    int persistent = 1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "mode=", 5) == 0) {
+            line[strcspn(line, " \t\r\n")] = '\0';
+            persistent = strcmp(line + 5, "persistent") == 0;
+        }
+    }
+    fclose(f);
+    return persistent;
+}
+static void bcm4360_unbind(const char *slot)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s/driver/unbind",
+             env_or("SEVYN_SYS_BUS_PCI", "/sys/bus/pci/devices"), slot);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s", slot);
+        fclose(f);
+    }
+}
+/* insmod the relinked module (cfg80211 is already staged by init;
+ * if it is not loaded, insmod fails honestly and we say so). */
+static int bcm4360_load(const char *slot)
+{
+    char ko[1200];
+    snprintf(ko, sizeof(ko), "%s/bcm4360.ko", bcm4360_dir());
+    bcm4360_unbind(slot);
+    char *argv[] = { (char *)env_or("SEVYN_BUSYBOX", "/bin/busybox"),
+                     "insmod", ko, NULL };
+    char *out = NULL;
+    int rc = run_capture(argv, &out);
+    free(out);
+    if (rc != 0)
+        return -1;
+    char iface[IFNAMSIZ] = "";
+    for (int i = 0; i < 50 && !wifi_iface(iface, sizeof(iface)); i++) {
+        struct timespec ts = { 0, 100000000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!iface[0])
+        return -1;
+    wifi_iface_set_up(iface, 1);
+    wifi_ensure_supplicant(iface);
+    printf("Wi-Fi driver loaded; interface %s is up. Scan in "
+           "Settings > Wi-Fi (2.4 + 5 GHz).\n", iface);
+    return 0;
+}
+static int cmd_bcm4360_status(const char *slot, const char *device)
+{
+    int fw = bcm4360_installed();
+    int kit = bcm4360_kit_present();
+    char iface[IFNAMSIZ] = "";
+    int has_iface = wifi_iface(iface, sizeof(iface));
+    printf("chip=bcm4360 device=%s slot=%s driver=%s firmware=%s "
+           "iface=%s needs_download=%s persistent=%s\n",
+           device, slot, kit ? "bcm4360" : "missing",
+           fw ? "installed" : "missing", has_iface ? iface : "none",
+           (kit && !fw) ? "yes" : "no",
+           fw_persistent() ? "yes" : "no");
+    if (!kit)
+        printf("This build has no BCM4360 driver kit; update SevynOS "
+               "to enable Wi-Fi on this MacBook Air.\n");
+    else if (!fw)
+        printf("Wi-Fi needs a one-time Broadcom driver download "
+               "(ethernet or phone tether), then it is built on "
+               "this device. Run: sevyn net wifi firmware install\n");
+    return 0;
+}
+static int cmd_bcm4360_install(int argc, char **argv, const char *slot)
+{
+    const char *file = NULL;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--file") == 0 && i + 1 < argc)
+            file = argv[++i];
+        else
+            return usage();
+    }
+    if (!bcm4360_kit_present()) {
+        fprintf(stderr, "error: this build has no BCM4360 driver kit "
+                        "(%s); update SevynOS first\n",
+                bcm4360_kit_dir());
+        return 1;
+    }
+    if (bcm4360_installed()) {
+        printf("BCM4360 driver already built in %s\n", bcm4360_dir());
+        if (bcm4360_load(slot) != 0)
+            printf("Driver is built but did not load; restart and "
+                   "check Settings > Wi-Fi.\n");
+        return 0;
+    }
+    char tarball[1024];
+    int downloaded = 0;
+    if (file) {
+        snprintf(tarball, sizeof(tarball), "%s", file);
+    } else {
+        snprintf(tarball, sizeof(tarball),
+                 "%s/hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz",
+                 env_or("SEVYN_FIRMWARE_ROOT", "/data/firmware"));
+        if (ai_mkdir_p(env_or("SEVYN_FIRMWARE_ROOT",
+                              "/data/firmware")) != 0) {
+            fprintf(stderr, "error: cannot create firmware dir\n");
+            return 1;
+        }
+        const char *override = getenv("SEVYN_BCM4360_URL");
+        for (int i = 0; !downloaded; i++) {
+            const char *url = override ? override : BCM4360_URLS[i];
+            if (!url)
+                break;
+            printf("downloading Broadcom driver package...\n");
+            fflush(stdout);
+            char *dl_argv[] = { "sevyn", "net", "download",
+                                "--method", "GET", (char *)url,
+                                "--out", tarball, NULL };
+            if (cmd_net_download(9, dl_argv) == 0)
+                downloaded = 1;
+            if (override)
+                break;
+        }
+        if (!downloaded) {
+            fprintf(stderr,
+                    "error: driver download failed (ethernet or "
+                    "phone tether connected?). Or copy "
+                    "hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz "
+                    "to the device and run: sevyn net wifi firmware "
+                    "install --file <path>\n");
+            return 1;
+        }
+    }
+    char hex[129] = "";
+    const char *want = env_or("SEVYN_BCM4360_SHA256",
+                              BCM4360_TARBALL_SHA256);
+    if (fw_digest_file(tarball, EVP_sha256(), hex) != 0 ||
+        strcasecmp(hex, want) != 0) {
+        fprintf(stderr, "error: driver package checksum mismatch; "
+                        "refusing to extract\n");
+        if (downloaded)
+            unlink(tarball);
+        return 1;
+    }
+    printf("checksum verified; building driver on this device...\n");
+    char fwdir[1024], staging[1100], olddir[1100], parent[1024],
+        work[1024];
+    snprintf(fwdir, sizeof(fwdir), "%s", bcm4360_dir());
+    size_t fwlen = strlen(fwdir);
+    while (fwlen > 1 && fwdir[fwlen - 1] == '/')
+        fwdir[--fwlen] = '\0';
+    snprintf(staging, sizeof(staging), "%s.build-%d", fwdir,
+             (int)getpid());
+    snprintf(olddir, sizeof(olddir), "%s.old-%d", fwdir,
+             (int)getpid());
+    snprintf(work, sizeof(work), "%s/.bcm4360-extract-%d",
+             env_or("SEVYN_FIRMWARE_ROOT", "/data/firmware"),
+             (int)getpid());
+    if (ai_dirname(fwdir, parent, sizeof(parent)) != 0 ||
+        ai_mkdir_p(work) != 0 || ai_mkdir_p(parent) != 0 ||
+        b43_remove_tree(staging) != 0 ||
+        b43_remove_tree(olddir) != 0 || mkdir(staging, 0755) != 0) {
+        fprintf(stderr, "error: cannot create firmware dirs\n");
+        return 1;
+    }
+    char *out = NULL;
+    char *tar_argv[] = { (char *)env_or("SEVYN_BUSYBOX", "/bin/busybox"),
+                         "tar", "-xzf", tarball, "-C", work, NULL };
+    int rc = run_capture(tar_argv, &out);
+    free(out);
+    out = NULL;
+    /* The Broadcom object: lib/wlc_hybrid.o_shipped in the tarball
+     * (some packagings name it wlc_hybrid.o_amd64). Verify its own
+     * pinned hash before it is linked into anything. */
+    char blob[1200] = "";
+    const char *names[] = { "lib/wlc_hybrid.o_shipped",
+                            "lib/wlc_hybrid.o_amd64", NULL };
+    for (int i = 0; rc == 0 && names[i] && !blob[0]; i++) {
+        char cand[1200];
+        snprintf(cand, sizeof(cand), "%s/%s", work, names[i]);
+        if (b43_file_nonempty(cand))
+            snprintf(blob, sizeof(blob), "%s", cand);
+    }
+    if (rc != 0 || !blob[0] ||
+        fw_digest_file(blob, EVP_sha256(), hex) != 0 ||
+        strcasecmp(hex, env_or("SEVYN_BCM4360_OBJECT_SHA256",
+                               BCM4360_OBJECT_SHA256)) != 0) {
+        fprintf(stderr, "error: Broadcom core object missing or "
+                        "checksum mismatch; refusing to build\n");
+        b43_remove_tree(staging);
+        b43_remove_tree(work);
+        return 1;
+    }
+    char hybrid[1200], ko[1300], kit_c[1200], kit_mod[1200],
+        mkhybrid[1200], takeover[1200];
+    snprintf(hybrid, sizeof(hybrid), "%s/wlc_hybrid_open.o", work);
+    snprintf(ko, sizeof(ko), "%s/bcm4360.ko", staging);
+    snprintf(kit_c, sizeof(kit_c), "%s/bcm4360-c.o",
+             bcm4360_kit_dir());
+    snprintf(kit_mod, sizeof(kit_mod), "%s/bcm4360.mod.o",
+             bcm4360_kit_dir());
+    snprintf(mkhybrid, sizeof(mkhybrid), "%s/mkhybrid.sh",
+             bcm4360_kit_dir());
+    snprintf(takeover, sizeof(takeover), "%s/takeover.txt",
+             bcm4360_kit_dir());
+    setenv("NM", env_or("SEVYN_NM", "/usr/bin/nm"), 1);
+    setenv("OBJCOPY", env_or("SEVYN_OBJCOPY", "/usr/bin/objcopy"), 1);
+    char *mk_argv[] = { (char *)env_or("SEVYN_BUSYBOX", "/bin/busybox"),
+                        "sh", mkhybrid, blob, hybrid, takeover, NULL };
+    rc = run_capture(mk_argv, &out);
+    free(out);
+    out = NULL;
+    if (rc == 0) {
+        char *ld_argv[] = { (char *)env_or("SEVYN_LD", "/usr/bin/ld"),
+                            "-r", "-o", ko, kit_c, hybrid, kit_mod,
+                            NULL };
+        rc = run_capture(ld_argv, &out);
+        free(out);
+        out = NULL;
+    }
+    b43_remove_tree(work);
+    if (rc != 0 || !b43_file_nonempty(ko)) {
+        fprintf(stderr, "error: on-device driver build failed "
+                        "(mkhybrid/ld); nothing installed\n");
+        b43_remove_tree(staging);
+        return 1;
+    }
+    {
+        char sentinel[1300];
+        snprintf(sentinel, sizeof(sentinel), "%s/%s", staging,
+                 BCM4360_SENTINEL);
+        int sfd = open(sentinel, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int sok = sfd >= 0;
+        if (sok) {
+            const char *body = "bcm4360.ko\n";
+            sok = write(sfd, body, strlen(body)) ==
+                      (ssize_t)strlen(body) &&
+                  fsync(sfd) == 0;
+            if (close(sfd) != 0)
+                sok = 0;
+        }
+        if (!sok || !bcm4360_dir_complete(staging)) {
+            fprintf(stderr, "error: driver build incomplete; not "
+                            "installing a partial module\n");
+            b43_remove_tree(staging);
+            return 1;
+        }
+    }
+    struct stat st;
+    int have_old = lstat(fwdir, &st) == 0;
+    if ((have_old && rename(fwdir, olddir) != 0) ||
+        rename(staging, fwdir) != 0) {
+        fprintf(stderr, "error: cannot move built driver into %s "
+                        "(%s)\n", fwdir, strerror(errno));
+        if (have_old)
+            rename(olddir, fwdir);
+        b43_remove_tree(staging);
+        return 1;
+    }
+    b43_remove_tree(olddir);
+    if (!bcm4360_installed()) {
+        fprintf(stderr, "error: driver install did not verify in "
+                        "%s\n", fwdir);
+        return 1;
+    }
+    if (downloaded)
+        unlink(tarball);
+    if (!fw_persistent())
+        printf("Note: Try mode keeps nothing on disk, so this "
+               "install lasts for this session only. Install "
+               "SevynOS to make Wi-Fi permanent.\n");
+    if (bcm4360_load(slot) != 0)
+        printf("Wi-Fi driver built and installed in %s, but it did "
+               "not load yet. Restart and check Settings > Wi-Fi.\n",
+               fwdir);
     return 0;
 }
 static int cmd_net_wifi_firmware(int argc, char **argv)
