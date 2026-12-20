@@ -89,8 +89,9 @@ OPTIONAL = [
 # Sized 2026-12-14 against linux-firmware on the KVM box: the whole
 # curated set is ~24 MiB compressed, inside the ESP guard headroom
 # alongside the expanded module list. Known honest limits: BCM4360
-# (2013-15 MacBook Wi-Fi) firmware is not in linux-firmware at all
-# (Apple-extracted only), ath11k WCN6855 and rtw89 8922 (Wi-Fi 7)
+# (2013-17 MacBook Air Wi-Fi) is SoftMAC — brcmfmac cannot drive it
+# at any firmware; it uses the on-device relink kit instead
+# (build-bcm4360-kit.sh). ath11k WCN6855 and rtw89 8922 (Wi-Fi 7)
 # are skipped for size, amdgpu covers APUs + Steam Deck, not every
 # discrete card. Long tail = future firmware packs, not base image.
 CURATED = [
@@ -193,13 +194,9 @@ CURATED = [
     ("all", "brcm/BCM20703*.hcd*"),
     ("all", "brcm/BCM43142*.hcd*"),
     # Retina MacBookPro10,1/11,x Wi-Fi: 10,1 is BCM4331 (b43
-    # above); 11,x is BCM4360 (2013-14) / BCM43602 (2015).
-    # BCM4360/4352 firmware is Apple-extracted and usually
-    # absent; stage if present. BCM43602 firmware IS in
-    # linux-firmware (bin + ap.bin staged by the curated entry
-    # above; clm_blob here, warn-not-fail if the sysroot lacks
-    # it). No proprietary wl anywhere.
-    ("all", "brcm/brcmfmac4360-pcie*"),
+    # above); 11,x is BCM4360 (2013-14, relink kit — no brcmfmac
+    # firmware exists for it) / BCM43602 (2015, FullMAC, firmware
+    # in linux-firmware: bin + ap.bin above, clm_blob here).
     ("all", "brcm/brcmfmac4352-pcie*"),
     ("all", "brcm/brcmfmac43602-pcie.clm_blob*"),
     # 2015 Retina 15" (MacBookPro11,5) R9 M370X = amdgpu Tonga.

@@ -730,11 +730,24 @@ function readWifi(): WifiState {
   };
 }
 
-// BCM4331 (2012 MacBook Pro): driver ships, firmware is
-// Broadcom-proprietary and downloads on-device with consent.
-function readWifiFirmwareNeedsDownload(): boolean {
+// Broadcom Wi-Fi assistant: BCM4331 (2012 MacBook Pro, firmware
+// download, 2.4 GHz only) and BCM4360 (2013-2017 MacBook Air,
+// driver built on-device from Broadcom's download, dual-band).
+// Neither can be bundled; both install on-device with consent.
+type WifiFirmwareState = {
+  needsDownload: boolean;
+  chip: string;
+  persistent: boolean;
+};
+function readWifiFirmwareState(): WifiFirmwareState {
   const { code, out } = runCli("sevyn net wifi firmware status");
-  return code === 0 && out.includes("needs_download=yes");
+  const field = (name: string) =>
+    out.match(new RegExp(name + "=([^\\s]+)"))?.[1] ?? "";
+  return {
+    needsDownload: code === 0 && out.includes("needs_download=yes"),
+    chip: field("chip"),
+    persistent: !out.includes("persistent=no"),
+  };
 }
 
 type WifiNetwork = { ssid: string; signal: number; secured: boolean; saved: boolean };
@@ -1110,8 +1123,8 @@ export function Settings(): React.ReactElement {
   const [selected, setSelected] = React.useState<string>("");
   const [password, setPassword] = React.useState<string>("");
   const [wifiMessage, setWifiMessage] = React.useState<string>("");
-  const [fwNeedsDownload, setFwNeedsDownload] = React.useState<boolean>(() =>
-    readWifiFirmwareNeedsDownload(),
+  const [fwState, setFwState] = React.useState<WifiFirmwareState>(() =>
+    readWifiFirmwareState(),
   );
   const [fwInstalling, setFwInstalling] = React.useState<boolean>(false);
   // Automatic scanning (wifi-autoscan.ts): the timer tick reads
@@ -2037,11 +2050,13 @@ export function Settings(): React.ReactElement {
       "sevyn net wifi firmware install",
     );
     setFwInstalling(false);
-    setFwNeedsDownload(readWifiFirmwareNeedsDownload());
+    setFwState(readWifiFirmwareState());
     setWifi(readWifi());
     setWifiMessage(
       code === 0
-        ? "Wi-Fi firmware installed. Networks appear automatically (2.4 GHz only on this chip)."
+        ? fwState.chip === "bcm4360"
+          ? "Wi-Fi driver installed. Networks appear automatically (2.4 + 5 GHz)."
+          : "Wi-Fi firmware installed. Networks appear automatically (2.4 GHz only on this chip)."
         : out.trim().split("\n").pop() ||
             "Firmware download failed. Plug in ethernet and try again.",
     );
@@ -3004,7 +3019,7 @@ export function Settings(): React.ReactElement {
     return (
       <View>
         {paneTitle("Wi-Fi", wifiStatusLine())}
-        {fwNeedsDownload
+        {fwState.needsDownload
           ? card(
               <>
                 <Text style={{ ...typeStyle("body"), color: colors.text }}>
@@ -3018,12 +3033,19 @@ export function Settings(): React.ReactElement {
                     marginBottom: 12,
                   }}
                 >
-                  This MacBook's Wi-Fi chip needs Broadcom firmware
-                  SevynOS can't bundle. Download it now (ethernet
-                  connected); Wi-Fi will be 2.4 GHz only.
+                  {fwState.chip === "bcm4360"
+                    ? "This MacBook Air's Wi-Fi chip needs a Broadcom driver SevynOS can't bundle. Download it now (ethernet or phone tether connected) and it builds on this device; Wi-Fi will be 2.4 + 5 GHz." +
+                      (fwState.persistent
+                        ? ""
+                        : " Try mode keeps nothing on disk, so this lasts for this session only.")
+                    : "This MacBook's Wi-Fi chip needs Broadcom firmware SevynOS can't bundle. Download it now (ethernet connected); Wi-Fi will be 2.4 GHz only."}
                 </Text>
                 {primaryButton(
-                  fwInstalling ? "Downloading…" : "Download firmware",
+                  fwInstalling
+                    ? "Downloading…"
+                    : fwState.chip === "bcm4360"
+                      ? "Download driver"
+                      : "Download firmware",
                   () => void installWifiFirmware(),
                   fwInstalling,
                 )}

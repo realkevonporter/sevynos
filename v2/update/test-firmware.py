@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests for the BCM4331 firmware assistant verbs.
+"""Host tests for the BCM4331/BCM4360 firmware assistant verbs.
 
 Fake PCI tree (14e4:4331), fake tarball, mock busybox tar and
 mock b43-fwcutter via the SEVYN_* test hooks. Checks status
@@ -163,6 +163,97 @@ def main():
           and not list(fwroot2.glob("b43.extract-*"))
           and not list(fwroot2.glob("b43.old-*")),
           str(list(fwroot2.iterdir())) if fwroot2.exists() else "")
+    # ---- BCM4360 (MacBook Air 2013-2017) ----
+    pci4360 = tmp / "pci4360" / "0000:03:00.0"
+    pci4360.mkdir(parents=True)
+    (pci4360 / "vendor").write_text("0x14e4\n")
+    (pci4360 / "device").write_text("0x43a0\n")
+    kit = tmp / "kit"
+    kit.mkdir()
+    for name in ("bcm4360-c.o", "bcm4360.mod.o", "takeover.txt"):
+        (kit / name).write_bytes(b"kit")
+    mk = kit / "mkhybrid.sh"
+    mk.write_text('#!/bin/sh\n# IN OUT LIST\ncp "$1" "$2"\n')
+    mk.chmod(0o755)
+    fake_ld = tmp / "ld"
+    fake_ld.write_text(
+        '#!/bin/sh\n# -r -o KO inputs...\n'
+        'while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then shift; '
+        'printf ko > "$1"; fi; shift; done\n')
+    fake_ld.chmod(0o755)
+    # busybox mock: tar passes through, sh runs the script, insmod ok
+    busybox4360 = tmp / "busybox4360"
+    busybox4360.write_text(
+        '#!/bin/sh\ncase "$1" in\n'
+        ' tar) shift; exec tar "$@";;\n'
+        ' sh) shift; exec /bin/sh "$@";;\n'
+        ' insmod) exit 0;;\n'
+        'esac\nexit 1\n')
+    busybox4360.chmod(0o755)
+    blob_src = tmp / "blobpkg" / "lib"
+    blob_src.mkdir(parents=True)
+    (blob_src / "wlc_hybrid.o_shipped").write_bytes(b"fake-core")
+    blob_tar = tmp / "hybrid.tar.gz"
+    with tarfile.open(blob_tar, "w:gz") as tf:
+        tf.add(tmp / "blobpkg" / "lib", arcname="lib")
+    blob_sha = hashlib.sha256(blob_tar.read_bytes()).hexdigest()
+    obj_sha = hashlib.sha256(b"fake-core").hexdigest()
+    fw4360 = tmp / "firmware4360"
+    env4360 = {
+        "SEVYN_SYS_BUS_PCI": str(tmp / "pci4360"),
+        "SEVYN_FIRMWARE_ROOT": str(fw4360),
+        "SEVYN_BCM4360_DIR": str(fw4360 / "bcm4360"),
+        "SEVYN_BCM4360_KIT_DIR": str(kit),
+        "SEVYN_BUSYBOX": str(busybox4360),
+        "SEVYN_LD": str(fake_ld),
+        "SEVYN_BCM4360_SHA256": blob_sha,
+        "SEVYN_BCM4360_OBJECT_SHA256": obj_sha,
+    }
+    code, out = run("net", "wifi", "firmware", "status", extra=env4360)
+    check("4360 status needs download", code == 0
+          and "chip=bcm4360" in out and "device=0x43a0" in out
+          and "driver=bcm4360" in out and "needs_download=yes" in out,
+          out)
+    code, out = run("net", "wifi", "firmware", "status",
+                    extra=dict(env4360,
+                               SEVYN_BCM4360_KIT_DIR=str(tmp / "no-kit")))
+    check("4360 without kit is honest", "driver=missing" in out
+          and "needs_download=no" in out, out)
+    code, out = run("net", "wifi", "firmware", "install",
+                    "--file", str(blob_tar),
+                    extra=dict(env4360, SEVYN_BCM4360_SHA256="0" * 64))
+    check("4360 checksum mismatch refused", code != 0
+          and "checksum mismatch" in out
+          and not (fw4360 / "bcm4360").exists(), out)
+    code, out = run("net", "wifi", "firmware", "install",
+                    "--file", str(blob_tar),
+                    extra=dict(env4360,
+                               SEVYN_BCM4360_OBJECT_SHA256="0" * 64))
+    check("4360 core-object mismatch refused", code != 0
+          and "core object" in out
+          and not (fw4360 / "bcm4360").exists(), out)
+    code, out = run("net", "wifi", "firmware", "install",
+                    "--file", str(blob_tar), extra=env4360)
+    check("4360 install relinks module", code == 0
+          and (fw4360 / "bcm4360" / "bcm4360.ko").exists()
+          and (fw4360 / "bcm4360"
+               / ".sevyn-bcm4360-installed").exists(), out)
+    code, out = run("net", "wifi", "firmware", "status", extra=env4360)
+    check("4360 status installed", "firmware=installed" in out
+          and "needs_download=no" in out, out)
+    # Try mode: persistent=no, honest session-only copy.
+    marker = tmp / "boot-mode"
+    marker.write_text("mode=try\nlive=1\n")
+    code, out = run("net", "wifi", "firmware", "status",
+                    extra=dict(env4360, SEVYN_BOOT_MARKER=str(marker)))
+    check("4360 try mode not persistent", "persistent=no" in out, out)
+    # 43a1/43a2/4360 family members are detected too.
+    for dev in ("43a1", "43a2", "4360"):
+        (pci4360 / "device").write_text(f"0x{dev}\n")
+        code, out = run("net", "wifi", "firmware", "status",
+                        extra=env4360)
+        check(f"4360 family {dev} detected",
+              "chip=bcm4360" in out, out)
     print("FAILURES:", FAILURES or "none")
     return 1 if FAILURES else 0
 

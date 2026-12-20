@@ -131,6 +131,10 @@ jobs:
           # build-m13-image.sh picks.
           KVER="$(basename "$(ls /boot/vmlinuz-*-generic | sort -V | tail -n 1)" | sed 's/^vmlinuz-//')"
           sudo apt-get install -y -qq "linux-modules-extra-${KVER}"
+          # BCM4360 relink kit (MacBook Air 2013-2017 Wi-Fi) builds
+          # the open driver objects against the exact shipped
+          # kernel; headers must match the picked KVER.
+          sudo apt-get install -y -qq "linux-headers-${KVER}" binutils
       - name: Cache v2 native deps (Hermes + Yoga)
         uses: actions/cache@v4
         with:
@@ -189,6 +193,22 @@ jobs:
           # stays published.
           zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
           grep -qx "usr/share/zoneinfo/America/New_York" /tmp/initramfs-list.txt || { echo "error: missing usr/share/zoneinfo/America/New_York in initramfs (tzdata not staged)" >&2; exit 1; }
+      - name: Guard BCM4360 relink kit in initramfs
+        run: |
+          # MacBook Air 2013-2017 Wi-Fi: open objects + transform
+          # script ship, Broadcom's core never does (the device
+          # downloads + relinks it on-device). Fail closed so a
+          # nightly without the kit never publishes.
+          zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          for f in bcm4360-c.o bcm4360.mod.o mkhybrid.sh takeover.txt VERSION LICENSE; do
+            grep -qx "usr/share/sevyn/bcm4360/$f" /tmp/initramfs-list.txt || { echo "error: missing BCM4360 kit file usr/share/sevyn/bcm4360/$f in initramfs" >&2; exit 1; }
+          done
+          for f in usr/bin/ld usr/bin/objcopy usr/bin/nm; do
+            grep -qx "$f" /tmp/initramfs-list.txt || { echo "error: missing $f in initramfs (on-device relink needs binutils)" >&2; exit 1; }
+          done
+          if grep -q "wlc_hybrid" /tmp/initramfs-list.txt; then
+            echo "error: Broadcom core object in initramfs - it must never ship" >&2; exit 1
+          fi
       - name: Prepare v2 nightly artifacts
         run: |
           cd v2/image/build
