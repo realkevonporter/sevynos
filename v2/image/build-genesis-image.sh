@@ -3965,6 +3965,22 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     webd_supervisor() {
       _backoff=2
       while true; do
+        # User namespaces (GF65 2026-12-20 round 6): bwrap runs as
+        # sevyn-web (uid 1000) and WebKit's sandbox needs an
+        # unprivileged user namespace; Ubuntu defaults restrict it
+        # ("bwrap: No permissions to create new namespace", dbus-proxy
+        # fails, tab signal 5). Enable boot-safe/best-effort before
+        # webd starts, log resulting values; sandbox stays ON.
+        # Never blocks boot: missing sysctl nodes are logged, not fatal.
+        for _sysctl in kernel/apparmor_restrict_unprivileged_userns=0 kernel/unprivileged_userns_clone=1 user/max_user_namespaces=65536; do
+          _node="/proc/sys/${_sysctl%%=*}"; _val="${_sysctl#*=}"
+          if [ -w "$_node" ]; then
+            echo "$_val" >"$_node" 2>/dev/null || echo "WEBD WARNING sysctl $_sysctl write failed" >>/data/logs/sevyn-webd.log
+          else
+            echo "WEBD sysctl $_node not writable/absent (skipped)" >>/data/logs/sevyn-webd.log
+          fi
+          echo "WEBD sysctl ${_sysctl%%=*}=$(cat "$_node" 2>/dev/null || echo absent)" >>/data/logs/sevyn-webd.log
+        done
         mkdir -p /run/user/1000 /run/sevyn-webd
         chown 1000:1000 /run/user/1000 /run/sevyn-webd
         chmod 0700 /run/user/1000
@@ -4029,10 +4045,13 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
                 /bin/busybox mount -o rprivate / / 2>/dev/null || true
                 echo "WEBD root mountpoint ready (private mount ns rbind / / for bwrap pivot_root)"
                 if [ -x /usr/bin/bwrap ]; then
-                  if /bin/busybox timeout 5 /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --dev /dev --proc /proc /bin/busybox true 2>/tmp/bwrap-selftest.log; then
-                    echo "WEBD bwrap pivot self-test ok"
+                  # Self-test AS sevyn-web: root can create user
+                  # namespaces regardless, so a root test proves
+                  # nothing about the tab path (round 6).
+                  if /bin/busybox timeout 5 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --dev /dev --proc /proc /bin/busybox true 2>/tmp/bwrap-selftest.log; then
+                    echo "WEBD bwrap pivot self-test ok (as sevyn-web, user namespace allowed)"
                   else
-                    echo "WEBD WARNING bwrap pivot self-test failed rc=$? $(cat /tmp/bwrap-selftest.log 2>/dev/null)"
+                    echo "WEBD WARNING bwrap pivot self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest.log 2>/dev/null)"
                   fi
                 fi
               else
@@ -4608,6 +4627,8 @@ grep -q ".sevyn-b43-installed" "$STAGE/init" || { echo "error: staged init lacks
 # desktop). Assert both markers and the absence of the global bind.
 grep -q "WEBD root mountpoint ready (private mount ns rbind" "$STAGE/init" || { echo "error: staged init lacks the private-ns rbind for bwrap pivot_root (Browser sandbox dies signal 5)" >&2; exit 1; }
 grep -q "WEBD bwrap pivot self-test ok" "$STAGE/init" || { echo "error: staged init lacks the bwrap pivot self-test" >&2; exit 1; }
+grep -q "apparmor_restrict_unprivileged_userns=0" "$STAGE/init" || { echo "error: staged init lacks unprivileged user-namespace enablement (bwrap No permissions, Browser signal 5)" >&2; exit 1; }
+grep -q "bwrap pivot self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init bwrap self-test does not run as sevyn-web (root test proves nothing)" >&2; exit 1; }
 if grep -q "mount -o bind / /" "$STAGE/init"; then echo "error: staged init bind-mounts / globally (GF65 boot hang b593a5f) — rbind belongs in webd private mount ns only" >&2; exit 1; fi
 "$STAGE/bin/busybox" --list | grep -qx "unshare" || echo "warning: busybox lacks unshare applet — webd will start without its private mount namespace (Browser bwrap pivot_root will fail, desktop still boots)" >&2
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console + sevyn.live boot modes present"
