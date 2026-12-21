@@ -12,14 +12,27 @@ shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
 
 ## Targets (in order — phone first, Kevon 2026-12-21)
 
-1. **Phone (aarch64)** — first boot target; Kevon has a Samsung Galaxy
-   to test on (exact model TBD — A1 starts by identifying it). Core =
-   texts + calls first. Honest constraints: bootloader unlock varies
-   by model/carrier (US carrier Galaxies are often locked for good),
-   Samsung Knox trips on custom images, modem/telephony drivers are
-   the long pole. Nothing gets flashed until the exact model, unlock
-   state, and a recovery path back to stock are known — no bricking
-   the test phone.
+1. **Phone (aarch64)** — first boot target: Kevon's **Galaxy Note 10**
+   (variant/carrier TBD — A1 starts by identifying it). Core = texts +
+   calls first. Variant decides feasibility:
+   - `SM-N970F` (international, Exynos 9825): bootloader unlockable via
+     OEM-unlock toggle — the workable path. Mali-G76 GPU (Panfrost is
+     immature; expect software rendering first), Exynos modem.
+   - `SM-N970U`/`SM-N970U1` (US carrier/unlocked, Snapdragon 855):
+     bootloader locked, no OEM-unlock toggle — custom boot image is
+     effectively impossible without an exploit. Adreno 640 would be
+     the better GPU (Freedreno) if it were unlockable; it isn't.
+   - `SM-N9700` (China, Snapdragon) / `SM-N970N` (Korea, Exynos):
+     unlock varies; verify on-device.
+   - Note 10 5G is `SM-N971*`, same split.
+   All variants: Knox warranty bit trips permanently on custom images,
+   modem/telephony drivers are the long pole. **Ask Kevon for the
+   model number (Settings → About phone) and carrier before any
+   flashing step.** Nothing gets flashed until exact variant, unlock
+   state, and a stock-firmware (Odin) recovery path are in hand — no
+   bricking the test phone. If it is a US Snapdragon unit, A1 pivots:
+   phone shell developed against QEMU/aarch64 + Pi hardware, Note 10
+   stays stock.
 2. **Raspberry Pi 4/5 (aarch64)** — V3D/Mesa GPU, HDMI, USB,
    redistributable Wi-Fi/BT firmware; doubles as the TV-stick /
    Sevyn Auto prototype.
