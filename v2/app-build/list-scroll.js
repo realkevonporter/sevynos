@@ -128,6 +128,13 @@ function useListScroll(props, options) {
   const alignItemsAtEnd = !!(props && props.alignItemsAtEnd);
   const mvcp = props && props.maintainVisibleContentPosition;
   const maintain = !!mvcp;
+  const hasInitialIndex = !!(props && isFiniteNumber(props.initialScrollIndex));
+  // Chat lists declare maintainVisibleContentPosition (Tokrah DM
+  // passes boolean true, no alignItemsAtEnd) and expect to open
+  // on the newest message. Treat maintain like the other
+  // open-at-end declarations for the initial pin; an explicit
+  // initialScrollIndex still wins.
+  const opensAtEnd = (alignItemsAtEnd || inverted || maintain) && !hasInitialIndex;
 
   const stateRef = React.useRef(null);
   if (stateRef.current == null) {
@@ -138,7 +145,7 @@ function useListScroll(props, options) {
       // Starts pinned when the list declares it opens at the end
       // (chat: alignItemsAtEnd / inverted / maintain), so the
       // first async history load lands on the newest message.
-      pinned: alignItemsAtEnd || inverted || maintain,
+      pinned: opensAtEnd,
       endReachedForLength: -1,
       measured: new Map(), // data index -> {offset, length}
       prevKeys: null,
@@ -150,6 +157,15 @@ function useListScroll(props, options) {
       pendingChange: null,
       pendingScroll: null, // imperative scroll before metrics known
       initialApplied: false,
+      // Initial pin stays armed through async history load and
+      // cell measurement: content growth re-pins, and a stale
+      // host onScroll at offset 0 cannot clear pinned before
+      // the pin lands. Released by a user drag, or after a
+      // quiet period with no further growth (see settle timer).
+      initialPinActive: opensAtEnd,
+      initialPinTimer: null,
+      initialPinConfirmed: false,
+      userDragged: false,
       // Virtualization: measured cell lengths by cell key (survive
       // prepends, unlike index-keyed measurements), separator and
       // header lengths, last window range/total for change ticks.
@@ -236,9 +252,50 @@ function useListScroll(props, options) {
   };
   const distanceFromBottom = () =>
     state.metrics.content - (state.metrics.offset + state.metrics.layout);
-  const refreshPinned = () => {
+  const refreshPinned = (fromHost) => {
     if (state.metrics.content <= 0 || state.metrics.layout <= 0) return;
+    // While the initial pin is armed and the user has not
+    // dragged, a scroll event reporting far-from-bottom is the
+    // host's stale pre-pin offset, not the user reading
+    // history — it must not clear pinned (2026-12-21 GF65:
+    // chat opened on old messages and never followed).
+    if (state.initialPinActive && !state.userDragged) {
+      if (distanceFromBottom() <= nearBottomThreshold()) {
+        state.pinned = true;
+        if (fromHost) state.initialPinConfirmed = true;
+        return;
+      }
+      // Once the host has confirmed the pin landed, a later
+      // far-from-bottom scroll is the user (wheel/trackpad
+      // fires no drag-begin): release and honour it.
+      if (!state.initialPinConfirmed) return;
+      releaseInitialPin();
+    }
     state.pinned = distanceFromBottom() <= nearBottomThreshold();
+  };
+  const settleInitialPin = () => {
+    state.initialPinTimer = null;
+    state.initialPinActive = false;
+    // Never confirmed by the host: the recorded offset may be
+    // the stale pre-pin 0, so keep pinned (the pin scroll was
+    // issued) instead of trusting it.
+    if (state.initialPinConfirmed) refreshPinned();
+    else state.pinned = true;
+  };
+  const armInitialPinSettle = () => {
+    if (!state.initialPinActive || state.userDragged) return;
+    if (typeof setTimeout !== "function") return;
+    if (state.initialPinTimer != null && typeof clearTimeout === "function")
+      clearTimeout(state.initialPinTimer);
+    state.initialPinTimer = setTimeout(settleInitialPin, 750);
+    if (state.initialPinTimer && typeof state.initialPinTimer.unref === "function")
+      state.initialPinTimer.unref();
+  };
+  const releaseInitialPin = () => {
+    state.initialPinActive = false;
+    if (state.initialPinTimer != null && typeof clearTimeout === "function")
+      clearTimeout(state.initialPinTimer);
+    state.initialPinTimer = null;
   };
 
   // ---- virtualization window -----------------------------------
@@ -324,14 +381,14 @@ function useListScroll(props, options) {
       if (props && isFiniteNumber(props.initialScrollIndex)) {
         const found = cellIndexForDataIndex(props.initialScrollIndex);
         if (found >= 0) anchorCell = found;
-      } else if (alignItemsAtEnd || inverted) {
+      } else if (opensAtEnd) {
         anchorCell = count - initial;
       }
       start = Math.max(0, Math.min(anchorCell, count - initial));
       end = Math.min(count, start + initial);
     } else {
       let offset = state.metrics.offset;
-      if (!state.initialApplied && (alignItemsAtEnd || inverted) && state.pinned)
+      if (!state.initialApplied && opensAtEnd && state.pinned)
         offset = Math.max(0, layout.total - viewport);
       const overscan =
         props && isFiniteNumber(props.drawDistance) && props.drawDistance >= 0
@@ -679,7 +736,10 @@ function useListScroll(props, options) {
       state.measured.clear();
       state.initialApplied = false;
       state.pendingChange = null;
-      state.pinned = alignItemsAtEnd || inverted || maintain;
+      state.pinned = opensAtEnd;
+      state.initialPinActive = opensAtEnd;
+      state.initialPinConfirmed = false;
+      state.userDragged = false;
     } else if (inverted && keys.length !== prev.length) {
       state.measured.clear();
     }
@@ -730,8 +790,9 @@ function useListScroll(props, options) {
           index: props.initialScrollIndex,
           animated: false,
         });
-      } else if (alignItemsAtEnd || inverted) {
+      } else if (opensAtEnd) {
         scrollToVisualEnd(false);
+        armInitialPinSettle();
       }
     }
     const change = state.pendingChange;
@@ -806,7 +867,7 @@ function useListScroll(props, options) {
           state.metrics.layout = native.layoutMeasurement[sizeAxis];
         if (native.contentSize && isFiniteNumber(native.contentSize[sizeAxis]))
           state.metrics.content = native.contentSize[sizeAxis];
-        refreshPinned();
+        refreshPinned(true);
       }
       state.interacted = true;
       maybeWindowUpdate();
@@ -823,6 +884,16 @@ function useListScroll(props, options) {
       maybeEndReached();
       maybeStartReached();
     },
+    onScrollBeginDrag(event) {
+      // A real user drag releases the initial pin: from here
+      // onScroll decides pinned (reading history must not be
+      // yanked by later appends/growth).
+      state.userDragged = true;
+      releaseInitialPin();
+      refreshPinned();
+      if (props && typeof props.onScrollBeginDrag === "function")
+        props.onScrollBeginDrag(event);
+    },
     onContentSizeChange(width, height) {
       const size = horizontal ? width : height;
       const prevSize = state.prevContentSize;
@@ -836,13 +907,19 @@ function useListScroll(props, options) {
       // no blank gap opens under the newest item.
       if (
         isFiniteNumber(size) &&
-        prevSize > 0 &&
         size !== prevSize &&
         state.initialApplied &&
         state.pinned &&
+        distanceFromBottom() > 1 &&
         (maintain || alignItemsAtEnd || inverted)
-      )
+      ) {
+        // Includes the first real content size (prevSize 0):
+        // async history landing after the initial pin must
+        // re-pin to the newest message, not leave the viewport
+        // wherever the stale metrics put it.
         scrollToVisualEnd(false);
+        if (state.initialPinActive) armInitialPinSettle();
+      }
       if (props && typeof props.onContentSizeChange === "function")
         props.onContentSizeChange(width, height);
       maybeEndReached();
@@ -938,7 +1015,7 @@ function listScrollViewProps(props, scroll) {
     onScroll: scroll.handlers.onScroll,
     onLayout: scroll.handlers.onLayout,
     onContentSizeChange: scroll.handlers.onContentSizeChange,
-    onScrollBeginDrag: props && props.onScrollBeginDrag,
+    onScrollBeginDrag: scroll.handlers.onScrollBeginDrag,
     onScrollEndDrag: props && props.onScrollEndDrag,
     onMomentumScrollBegin: props && props.onMomentumScrollBegin,
     onMomentumScrollEnd: props && props.onMomentumScrollEnd,

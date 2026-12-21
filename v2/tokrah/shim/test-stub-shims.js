@@ -656,6 +656,7 @@ for (const [name, mod] of [
         chatNode.calls[chatNode.calls.length - 1].animated === true,
     );
     // Scrolled up reading history: append must not yank.
+    chatTree.props.onScrollBeginDrag({});
     chatTree.props.onScroll({
       nativeEvent: {
         contentOffset: { x: 0, y: 200 },
@@ -673,6 +674,7 @@ for (const [name, mod] of [
     );
     // History prepend while scrolled up: offset shifts by the
     // content delta so the same messages stay on screen.
+    chatTree.props.onScrollBeginDrag({});
     chatTree.props.onScroll({
       nativeEvent: {
         contentOffset: { x: 0, y: 500 },
@@ -783,6 +785,83 @@ for (const [name, mod] of [
     );
   }
 
+  // -- Maintain-only chat (Tokrah DM, 2026-12-21 GF65): no
+  //    alignItemsAtEnd, maintainVisibleContentPosition: true.
+  //    Opens on newest, stale host onScroll at 0 does not clear
+  //    the pin, async content growth re-pins, user drag releases.
+  {
+    const fakeNode2 = () => {
+      const calls = [];
+      return { calls, scrollTo: (o) => calls.push(o) };
+    };
+    const dmRef = { current: null };
+    const dmInst = makeInstance();
+    let dmData = [];
+    const renderDm = () =>
+      render(dmInst, () =>
+        LegendList({
+          ref: dmRef,
+          data: dmData,
+          keyExtractor: (item) => item,
+          renderItem: ({ item }) =>
+            ReactStub.createElement(RNStub.View, { item }),
+          maintainVisibleContentPosition: true,
+        }),
+      );
+    let dmTree = renderDm();
+    const dmNode = fakeNode2();
+    dmTree.props.ref(dmNode);
+    dmTree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+    dmTree.props.onContentSizeChange(400, 0);
+    // History loads async.
+    dmData = Array.from({ length: 30 }, (_, i) => "d" + (i + 1));
+    dmTree = renderDm();
+    dmTree.props.onContentSizeChange(400, 3000);
+    check(
+      "maintain-only chat opens on newest",
+      dmNode.calls.length > 0 && dmNode.calls[dmNode.calls.length - 1].y === 2200,
+    );
+    // Stale host scroll event at offset 0 must not clear pin.
+    dmTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 0 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 3000 },
+      },
+    });
+    // Cells measure / more history lands: growth re-pins.
+    dmTree.props.onContentSizeChange(400, 3400);
+    check(
+      "maintain-only growth re-pins after stale onScroll",
+      dmNode.calls[dmNode.calls.length - 1].y === 2600,
+    );
+    // User drags up to read history: append must not yank.
+    dmTree.props.onScrollBeginDrag({});
+    dmTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 400 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 3400 },
+      },
+    });
+    const dmCalls = dmNode.calls.length;
+    dmData = [...dmData, "d31"];
+    dmTree = renderDm();
+    dmTree.props.onContentSizeChange(400, 3500);
+    check(
+      "maintain-only append after drag does not yank",
+      dmNode.calls.length === dmCalls,
+    );
+    // Prepend while reading history preserves position.
+    dmData = ["h1", "h2", ...dmData];
+    dmTree = renderDm();
+    dmTree.props.onContentSizeChange(400, 3700);
+    check(
+      "maintain-only prepend preserves position",
+      dmNode.calls[dmNode.calls.length - 1].y === 600,
+    );
+  }
+
   // -- Reconciler FlatList scroll: same contract, plus the raw
   //    renderer-instance node path (no scrollTo method, no
   //    layout events — renderer.scrollTo does the move).
@@ -841,6 +920,7 @@ for (const [name, mod] of [
     flatRef.current.scrollToEnd({ animated: false });
     check("flatlist scrollToEnd", instanceNode.scrollY === 1300);
     // Prepend preserves: scrolled to 500, history adds 200px.
+    flatChatTree.props.onScrollBeginDrag({});
     flatChatTree.props.onScroll({
       nativeEvent: {
         contentOffset: { x: 0, y: 500 },
@@ -1160,6 +1240,7 @@ for (const [name, mod] of [
       "big chat append pins bottom",
       chatBigNode.calls[chatBigNode.calls.length - 1].y === 29260,
     );
+    chatBigTree.props.onScrollBeginDrag({});
     chatBigTree.props.onScroll({
       nativeEvent: {
         contentOffset: { x: 0, y: 10000 },
