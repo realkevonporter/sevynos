@@ -1,0 +1,110 @@
+# SevynOS ARM slice A0 (2026-12-21): prove the shared core builds for
+# aarch64 before any Pi image exists. Two jobs:
+#   arm64-native    — GitHub arm64 runner: arch-neutrality audit gate,
+#                     RN host core (v2/rn/host-rs) + pinned Genesis
+#                     compositor cargo builds, aarch64 ELF asserts.
+#   qemu-aarch64    — x86 runner cross-builds host-rs for
+#                     aarch64-unknown-linux-gnu and runs the RN host
+#                     stub under qemu-aarch64 (the emulator path A1's
+#                     boot smoke will use).
+# Not proven here: Hermes/Yoga/WPE arm64, V3D GBM, Pi boot (slice A1).
+# See v2/arm/README.md.
+name: SevynOS v2 ARM (A0)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "v2/arm/**"
+      - "v2/rn/host-rs/**"
+      - "v2/image/genesis-pin.txt"
+      - "v2/image/fetch-genesis.sh"
+      - ".github/workflows/v2-arm.yml"
+  pull_request:
+    paths:
+      - "v2/arm/**"
+      - "v2/rn/host-rs/**"
+      - "v2/image/genesis-pin.txt"
+      - "v2/image/fetch-genesis.sh"
+      - ".github/workflows/v2-arm.yml"
+
+concurrency:
+  group: v2-arm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64-native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Arch-neutrality audit (no new x86_64 assumptions)
+        run: python3 v2/arm/arch-neutrality-audit.py --check
+
+      - name: Build RN host core (host-rs) for aarch64
+        working-directory: v2/rn/host-rs
+        run: cargo build --locked --release
+
+      - name: Install Genesis compositor build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libudev-dev \
+            libinput-dev \
+            libgbm-dev \
+            libseat-dev \
+            libpixman-1-dev \
+            wayland-protocols
+
+      - name: Fetch pinned Genesis tree (digest-verified)
+        run: |
+          GENESIS_TREE="$(v2/image/fetch-genesis.sh tree "$RUNNER_TEMP/genesis")"
+          echo "GENESIS_TREE=$GENESIS_TREE" >> "$GITHUB_ENV"
+
+      - name: Build Genesis compositor for aarch64
+        run: cargo build --locked --release --manifest-path "$GENESIS_TREE/compositor/Cargo.toml"
+
+      - name: Assert aarch64 ELF binaries
+        run: |
+          file v2/rn/host-rs/target/release/sevyn-rn-host
+          file v2/rn/host-rs/target/release/sevyn-relay
+          file "$GENESIS_TREE/compositor/target/release/sevyn-compositor"
+          for bin in \
+            v2/rn/host-rs/target/release/sevyn-rn-host \
+            v2/rn/host-rs/target/release/sevyn-relay \
+            "$GENESIS_TREE/compositor/target/release/sevyn-compositor"; do
+            file "$bin" | grep -q "ARM aarch64" || {
+              echo "error: $bin is not an aarch64 ELF" >&2; exit 1; }
+          done
+          echo "A0 arm64-native ok: RN host core + Genesis compositor build for aarch64"
+
+  qemu-aarch64-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install qemu-user and aarch64 cross linker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static gcc-aarch64-linux-gnu
+
+      - name: Cross-build RN host core for aarch64
+        working-directory: v2/rn/host-rs
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          cargo build --locked --release --target aarch64-unknown-linux-gnu
+
+      - name: QEMU aarch64 smoke (RN host stub runs under emulation)
+        run: |
+          BIN=v2/rn/host-rs/target/aarch64-unknown-linux-gnu/release/sevyn-rn-host
+          file "$BIN" | grep -q "ARM aarch64"
+          qemu-aarch64 -L /usr/aarch64-linux-gnu "$BIN"
+          echo "A0 qemu-aarch64 smoke ok"
