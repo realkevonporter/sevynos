@@ -81,6 +81,12 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // when an offset changed.
   bool scrollAt(float x, float y, float dx, float dy);
 
+  // Programmatic scroll commands (2026-12-21): JS ScrollView
+  // scrollTo/scrollToEnd land here via the command handler; the
+  // mount clamps + fires onScroll, we re-present when it moved.
+  bool scrollToTag(facebook::react::Tag tag, float x, float y, bool animated);
+  bool scrollToEndTag(facebook::react::Tag tag, bool animated);
+
   // Close idle scroll bursts (mount's tickScrollEvents): fires
   // onScrollEndDrag/onMomentumScrollEnd for bursts idle >120ms.
   // Called on the host tick before the event beat flushes.

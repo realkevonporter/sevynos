@@ -96,7 +96,7 @@ const { GestureHandlerRootView } = require("./stub-gesture-handler");
 const imageSource = require("./image-source");
 const ExpoImageFabric = require("./stub-expo-image-fabric").Image;
 const MapLibre = require("./stub-maplibre");
-const { LegendList } = require("./stub-legend-list");
+const { LegendList } = require("./legend-list");
 const MobileAds = require("./stub-google-mobile-ads");
 const GenericStub = require("./stub-generic");
 const NativeModuleStub = require("./stub-native-module");
@@ -859,6 +859,44 @@ for (const [name, mod] of [
     check(
       "maintain-only prepend preserves position",
       dmNode.calls[dmNode.calls.length - 1].y === 600,
+    );
+    // Host anchoring contract (2026-12-21): MVCP must reach the
+    // host ScrollView normalized to the vendored prop shape —
+    // boolean true dropped/normalized, never forwarded raw (the
+    // Fabric props parser cannot read a boolean, and the host
+    // anchors only when the prop is present).
+    check(
+      "maintain-only MVCP reaches ScrollView normalized",
+      dmTree.props.maintainVisibleContentPosition != null &&
+        dmTree.props.maintainVisibleContentPosition.minIndexForVisible === 0,
+    );
+  }
+  {
+    const mvcpRef = { current: null };
+    const mvcpInst = makeInstance();
+    const mvcpTree = render(mvcpInst, () =>
+      LegendList({
+        ref: mvcpRef,
+        data: ["a"],
+        keyExtractor: (item) => item,
+        renderItem: ({ item }) =>
+          ReactStub.createElement(RNStub.View, { item }),
+        maintainVisibleContentPosition: {
+          minIndexForVisible: 2,
+          autoscrollToBottomThreshold: 120,
+        },
+        contentOffset: { x: 0, y: 42 },
+      }),
+    );
+    check(
+      "MVCP object normalized for host",
+      mvcpTree.props.maintainVisibleContentPosition.minIndexForVisible === 2 &&
+        mvcpTree.props.maintainVisibleContentPosition
+          .autoscrollToTopThreshold === 120,
+    );
+    check(
+      "contentOffset forwarded to ScrollView",
+      mvcpTree.props.contentOffset.y === 42,
     );
   }
 

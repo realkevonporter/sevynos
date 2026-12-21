@@ -189,6 +189,24 @@ class SevynMount {
   // a vertical one dy only.
   bool scrollByTag(facebook::react::Tag tag, float dx, float dy);
 
+  // Real host scroll anchoring (2026-12-21, Tokrah chat pin):
+  // programmatic scroll commands from JS. The vendored ScrollView
+  // ref scrollTo/scrollToEnd dispatch native commands
+  // (scrollTo [x, y, animated], scrollToEnd [animated]); the host
+  // command handler used to route only Map/TextInput commands and
+  // silently drop these, so every JS pin (LegendList initial pin,
+  // Tokrah's onContentSizeChange scrollToEnd, append-follow,
+  // prepend-preserve) was a no-op on Fabric while wheel scrolling
+  // worked — chat opened on old messages through #668/#682/#714.
+  // scrollToTag clamps to the content, writes scrollOffsets_,
+  // fires onScroll with platform metrics (even when unchanged, so
+  // JS can confirm the pin landed), and returns true when the
+  // offset changed (caller re-presents). `animated` is honoured
+  // as an immediate jump: there is no scroll animation engine yet,
+  // and landing at the right offset now beats a fake animation.
+  bool scrollToTag(facebook::react::Tag tag, float x, float y, bool animated);
+  bool scrollToEndTag(facebook::react::Tag tag, bool animated);
+
   // Pagination events (2026-12-17): a wheel/drag burst fires
   // onScrollBeginDrag on its first delta; when the burst goes idle
   // (>120ms with no delta) the host tick calls this to fire
@@ -315,13 +333,57 @@ class SevynMount {
   // shadow tree: the shadow ScrollViewState's contentOffset comes
   // from props only (a JS scrollTo), and a gesture scroll never
   // commits — the same split the reconciler keeps (its scroll state
-  // lives in the JS renderer). A JS contentOffset prop therefore
-  // does not move the host offset, and vice versa; programmatic
-  // scrollTo / scrollToEnd via native commands is a follow-up, not
-  // this fix. `mutable` because emitNode (const) reads it while
-  // scrollAt/scrollByTag (non-const) write it.
+  // lives in the JS renderer). Programmatic scrollTo/scrollToEnd
+  // commands and the contentOffset prop move the host offset
+  // (2026-12-21; before that both were dropped and JS pinning was
+  // a no-op). `mutable` because emitNode (const) reads it while
+  // scrollAt/scrollByTag/scrollToTag (non-const) write it.
   mutable std::unordered_map<facebook::react::Tag, facebook::react::Point> scrollOffsets_;
   facebook::react::Point scrollOffsetFor(facebook::react::Tag tag) const;
+
+  // maintainVisibleContentPosition anchoring (2026-12-21): before
+  // each apply() transaction, snapshot every MVCP ScrollView's
+  // content size, offset, and an anchor descendant (the first
+  // mounted cell at/after the viewport top, by accumulated origin
+  // relative to the ScrollView). After the mutations: a view that
+  // was at/near the bottom (<=64px, or autoscrollToTopThreshold
+  // when larger) re-pins to the new bottom (new message while
+  // reading the latest); otherwise the offset shifts by the
+  // anchor's origin delta (history prepend / measurement growth
+  // above the viewport keeps the same items on screen; appends
+  // below move nothing). JS list code also scrolls to absolute
+  // targets after content changes, so the two layers agree
+  // idempotently instead of double-shifting.
+  struct ScrollAnchor {
+    facebook::react::Tag tag = 0;
+    facebook::react::Tag anchorTag = 0;
+    float anchorOrigin = 0;
+    float offset = 0;
+    float content = 0;
+    bool horizontal = false;
+    bool nearBottom = false;
+  };
+  std::vector<ScrollAnchor> snapshotScrollAnchors() const;
+  void applyScrollAnchors(const std::vector<ScrollAnchor>& anchors);
+  // Accumulated origins (relative to `tag`) of its mounted
+  // descendants, paint order; nested ScrollView subtrees are
+  // recorded by frame only, never descended into.
+  void collectDescendantOrigins(
+      facebook::react::Tag tag,
+      float originX,
+      float originY,
+      int depth,
+      std::vector<std::pair<facebook::react::Tag, facebook::react::Point>>& out,
+      std::vector<int>& depths) const;
+  // Fire onScroll for one ScrollView with current metrics.
+  void emitScrollEvent(facebook::react::Tag tag);
+  // Last contentOffset prop seen per ScrollView (change-only
+  // application, applied at the end of apply() once children are
+  // mounted so clamping uses the real content size).
+  std::unordered_map<facebook::react::Tag, facebook::react::Point>
+      lastContentOffsetProp_;
+  std::unordered_map<facebook::react::Tag, facebook::react::Point>
+      pendingContentOffset_;
 
   // Active scroll bursts (see tickScrollEvents): last delta time
   // per ScrollView tag; presence means beginDrag fired and the

@@ -328,7 +328,7 @@ for (const f of [
   join("renderer", "sevyn-renderer.js"),
   join("renderer", "sevyn-map-view.tsx"),
   join("renderer", "sevyn-web-view.tsx"),
-  join("stubs", "stub-legend-list.js"),
+  join("stubs", "legend-list.js"),
   join("stubs", "stub-reanimated.js"),
   join("stubs", "stub-bottom-sheet.js"),
   join("stubs", "stub-gesture-handler.js"),

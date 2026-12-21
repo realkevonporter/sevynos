@@ -1,5 +1,5 @@
-// SevynOS — shared list scroll behaviour for the LegendList stub
-// (stub-legend-list.js, both renderer modes) and the reconciler
+// SevynOS — shared list scroll behaviour for the real LegendList
+// implementation (legend-list.js, both renderer modes) and the reconciler
 // FlatList/SectionList (react-native.js).
 //
 // Why this exists (Tokrah chat, 2026-12-18): the chat screen drives
@@ -32,7 +32,7 @@
 //     goes through renderer.scrollTo(instance, x, y), which clamps
 //     against the instance's measured content size — callers pass
 //     it in as options.rendererScrollTo (react-native.js has the
-//     renderer; the LegendList stub reads it off the shim's
+//     renderer; the LegendList module reads it off the shim's
 //     __sevynRenderer export, absent in Fabric).
 //   - metrics {offset, layout, content} along the scroll axis,
 //     from onScroll/onLayout/onContentSizeChange when the host
@@ -1005,9 +1005,40 @@ function useListScroll(props, options) {
   };
 }
 
-// ScrollView props shared by both list shims.
+// ScrollView props shared by both list implementations.
+// maintainVisibleContentPosition MUST reach the host ScrollView:
+// the Fabric host anchors MVCP scroll views itself (pin-to-end
+// when near the bottom, anchor-cell shift on prepend —
+// sevyn-mount.cc), and dropping the prop here (the pre-2026-12-21
+// bug, alongside the host dropping scrollTo commands) meant no
+// layer ever anchored Tokrah chat. LegendList/Tokrah pass boolean
+// true or {autoscrollToBottomThreshold}; the vendored ScrollView
+// prop shape is {minIndexForVisible, autoscrollToTopThreshold}, so
+// normalize instead of forwarding a boolean the Fabric props
+// parser cannot read. contentOffset forwards as-is (host applies
+// it on change).
+function normalizedMaintainVisibleContentPosition(props) {
+  const mvcp = props && props.maintainVisibleContentPosition;
+  if (!mvcp) return undefined;
+  const out = { minIndexForVisible: 0 };
+  if (typeof mvcp === "object") {
+    if (isFiniteNumber(mvcp.minIndexForVisible))
+      out.minIndexForVisible = mvcp.minIndexForVisible;
+    const threshold = isFiniteNumber(mvcp.autoscrollToTopThreshold)
+      ? mvcp.autoscrollToTopThreshold
+      : isFiniteNumber(mvcp.autoscrollToBottomThreshold) &&
+          mvcp.autoscrollToBottomThreshold > 1
+        ? mvcp.autoscrollToBottomThreshold
+        : null;
+    if (threshold != null) out.autoscrollToTopThreshold = threshold;
+  }
+  return out;
+}
+
 function listScrollViewProps(props, scroll) {
   return {
+    maintainVisibleContentPosition: normalizedMaintainVisibleContentPosition(props),
+    contentOffset: props && props.contentOffset,
     ref: scroll.scrollRef,
     style: props && props.style,
     horizontal: !!(props && props.horizontal),
