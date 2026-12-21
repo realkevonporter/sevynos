@@ -100,6 +100,12 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     if (painter_)
       painter_->loadBundledFonts(bundleDir);
   }
+  bool loadFontAs(const std::string& path, const std::string& family) {
+    return painter_ && painter_->loadFontAs(path, family);
+  }
+  bool hasFont(const std::string& family) const {
+    return painter_ && painter_->hasFont(family);
+  }
 
  private:
   // One wrapped line: its text, its measured width, its line height,

@@ -219,6 +219,24 @@ void Wayland::loadBundledFonts(const std::string& bundleDir) {
   }
 }
 
+bool Wayland::loadFontAs(const std::string& path,
+                         const std::string& family) {
+  bool ok = false;
+  for (auto& painter : painters_) {
+    if (painter)
+      ok = painter->loadFontAs(path, family) || ok;
+  }
+  return ok;
+}
+
+bool Wayland::hasFont(const std::string& family) {
+  for (auto& painter : painters_) {
+    if (painter && painter->hasFont(family))
+      return true;
+  }
+  return false;
+}
+
 void Wayland::createSurface() {
   static const xdg_surface_listener kXdgSurfaceListener = {
       &Wayland::onXdgSurfaceConfigure};

@@ -351,9 +351,27 @@ function treeText(tree) {
   Widgets.createWidget("w").updateSnapshot({ a: 1 }); // void + loud log
   check("widgets snapshot drop is loud, not silent", loudLogs > 0);
 
-  const Font = require("./stub-expo-font.js");
+  // Real expo-font (2026-12-21): host-registry backed. Fake host
+  // mirrors Sevyn.fontLoad/fontIsLoaded: bundled families resolve,
+  // a bundle-relative path registers a new family, anything else
+  // truthfully fails.
+  const fontRegistry = new Set(["ionicons", "materialcommunityicons", "materialicons"]);
+  const fontAliases = { "material-community": "materialcommunityicons", material: "materialicons" };
+  const fontKey = (n) => fontAliases[String(n).toLowerCase()] || String(n).toLowerCase();
+  globalThis.Sevyn = {
+    fontIsLoaded: (family) => fontRegistry.has(fontKey(family)),
+    fontLoad: (family, path) => {
+      if (fontRegistry.has(fontKey(family))) return true;
+      if (path && /\.ttf$/i.test(path) && !path.includes("..")) {
+        fontRegistry.add(fontKey(family));
+        return true;
+      }
+      return false;
+    },
+  };
+  const Font = require("./expo-font.js");
   check(
-    "font bundled families loaded, unknown not",
+    "font bundled families loaded, unknown not (host-truthful)",
     Font.isLoaded("Ionicons") === true &&
       Font.isLoaded("MaterialCommunityIcons") === true &&
       Font.isLoaded("ComicSans") === false,
@@ -366,19 +384,33 @@ function treeText(tree) {
   await Font.loadAsync({ "material-community": 1 });
   await Font.loadAsync({ ionicons: 1 });
   await Font.loadAsync("material", 1);
+  const renderHook = (fn) => {
+    currentInstance = { slots: [], index: 0, effectsRun: false };
+    const out = fn();
+    const inst = currentInstance;
+    currentInstance = null;
+    return { out, inst, rerender: () => { currentInstance = inst; inst.index = 0; const o = fn(); currentInstance = null; return o; } };
+  };
   check(
     "font vector-icon alias families loaded",
     Font.isLoaded("ionicons") === true &&
       Font.isLoaded("material-community") === true &&
       Font.isLoaded("material") === true &&
-      Font.useFonts({ "material-community": 1 })[0] === true,
+      renderHook(() => Font.useFonts({ "material-community": 1 })).out[0] === true,
   );
-  await rejectsUnsupported("font loadAsync unknown rejects", () =>
-    Font.loadAsync({ ComicSans: 1 }),
-  );
+  // Runtime registration: a non-bundled family loads from a
+  // bundle-relative path and then reports loaded.
+  await Font.loadAsync({ MyFont: "assets/fonts/MyFont.ttf" });
+  check("font runtime-registered family isLoaded", Font.isLoaded("MyFont") === true);
+  let fontErr = null;
+  try { await Font.loadAsync({ ComicSans: 1 }); } catch (e) { fontErr = e; }
+  check("font loadAsync unknown rejects", !!fontErr && fontErr.code === "ERR_SEVYNOS_FONT");
+  const unknownHook = renderHook(() => Font.useFonts({ ComicSans: 1 }));
+  check("font useFonts unknown starts unloaded", unknownHook.out[0] === false);
+  await new Promise((r) => setTimeout(r, 10));
   check(
-    "font useFonts unknown reports error",
-    Font.useFonts({ ComicSans: 1 })[0] === false,
+    "font useFonts unknown reports error after load attempt",
+    unknownHook.rerender()[1] !== null,
   );
 
   delete globalThis.Sevyn;

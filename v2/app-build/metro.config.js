@@ -91,6 +91,9 @@ const DEDICATED = {
   "react-native-svg": "stub-svg.js",
   "@shopify/react-native-skia": "stub-skia.js",
   "expo-blur": "stub-expo-blur.js",
+  // Real expo-font (2026-12-21): host-registry backed;
+  // byte-identical to v2/tokrah/shim/expo-font.js.
+  "expo-font": "expo-font.js",
   // Real slider (2026-12-20): responder claim + termination
   // refusal so drags win inside ScrollView (Studio/Radio);
   // byte-identical to v2/tokrah/shim/stub-multi-slider.js.

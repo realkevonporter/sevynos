@@ -212,7 +212,8 @@ const DEDICATED = {
   // open. Stub until the W7 Skia port (finish-line, 2026-12-10).
   "@shopify/react-native-skia": "stub-skia.js",
   "expo-glass-effect": "stub-expo-glass-effect.js",
-  "expo-font": "stub-expo-font.js",
+  // Real expo-font (2026-12-21): host-registry backed, not a stub.
+  "expo-font": "expo-font.js",
   "expo-splash-screen": "stub-expo-splash-screen.js",
   "expo-haptics": "stub-expo-haptics.js",
   "expo-crypto": "stub-expo-crypto.js",

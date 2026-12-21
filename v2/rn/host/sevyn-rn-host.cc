@@ -64,6 +64,7 @@
 #include <cstdlib>
 #include <csignal>
 #include <cstring>
+#include <dirent.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <fstream>
@@ -2235,6 +2236,106 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            o.setProperty(rt, "width", w);
            o.setProperty(rt, "height", h);
            return o;
+         });
+  // Sevyn.fontLoad(family, bundleRelativePath) / fontIsLoaded(family):
+  // the real expo-font backing. Registration goes to every painter
+  // registry (Wayland paint + Fabric measure) so they agree. Paths
+  // are bundle-relative only: absolute paths, ".." components and
+  // non-font suffixes refuse. An empty path means "the bundled asset
+  // for this family" (Metro asset ids carry no path): true only when
+  // the family already resolves or a matching file sits in
+  // assets/fonts. Returns truthful success — never fake-loaded.
+  hostFn("fontIsLoaded", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1)
+             return jsi::Value(false);
+           std::string family = jsString(rt, args[0]);
+           bool ok = (wayland_ && wayland_->hasFont(family)) ||
+                     (fabric_ && fabric_->hasFont(family));
+           return jsi::Value(ok);
+         });
+  hostFn("fontLoad", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1)
+             return jsi::Value(false);
+           std::string family = jsString(rt, args[0]);
+           std::string rel = count >= 2 ? jsString(rt, args[1]) : "";
+           if (family.empty())
+             return jsi::Value(false);
+           auto has = [&] {
+             return (wayland_ && wayland_->hasFont(family)) ||
+                    (fabric_ && fabric_->hasFont(family));
+           };
+           auto loadAs = [&](const std::string& path) {
+             bool ok = false;
+             if (wayland_)
+               ok = wayland_->loadFontAs(path, family) || ok;
+             if (fabric_)
+               ok = fabric_->loadFontAs(path, family) || ok;
+             return ok && has();
+           };
+           std::string dir = bundleDir();
+           if (rel.empty()) {
+             if (has())
+               return jsi::Value(true);
+             // Bundled-asset form: find assets/fonts/<stem>.ttf|otf
+             // whose stem matches the family (case-insensitive, icon
+             // aliases included via the registry's own resolution
+             // after load).
+             std::string fontsDir = dir + "/assets/fonts";
+             DIR* d = dir.empty() ? nullptr : opendir(fontsDir.c_str());
+             if (!d)
+               return jsi::Value(false);
+             auto lower = [](std::string s) {
+               for (char& c : s)
+                 c = (char)std::tolower((unsigned char)c);
+               return s;
+             };
+             std::string want = lower(family);
+             if (want == "material-community")
+               want = "materialcommunityicons";
+             if (want == "material")
+               want = "materialicons";
+             bool ok = false;
+             while (dirent* e = readdir(d)) {
+               std::string name = e->d_name;
+               size_t dot = name.find_last_of('.');
+               if (dot == std::string::npos)
+                 continue;
+               std::string ext = lower(name.substr(dot));
+               if (ext != ".ttf" && ext != ".otf")
+                 continue;
+               if (lower(name.substr(0, dot)) == want) {
+                 ok = loadAs(fontsDir + "/" + name);
+                 break;
+               }
+             }
+             closedir(d);
+             return jsi::Value(ok);
+           }
+           // Bundle-relative confinement.
+           if (rel[0] == '/' || dir.empty())
+             return jsi::Value(false);
+           for (size_t i = 0; i <= rel.size();) {
+             size_t slash = rel.find('/', i);
+             std::string part = rel.substr(
+                 i, slash == std::string::npos ? slash : slash - i);
+             if (part == ".." || part.empty())
+               return jsi::Value(false);
+             if (slash == std::string::npos)
+               break;
+             i = slash + 1;
+           }
+           std::string lowerRel = rel;
+           for (char& c : lowerRel)
+             c = (char)std::tolower((unsigned char)c);
+           if (lowerRel.size() <= 4 ||
+               (lowerRel.compare(lowerRel.size() - 4, 4, ".ttf") != 0 &&
+                lowerRel.compare(lowerRel.size() - 4, 4, ".otf") != 0))
+             return jsi::Value(false);
+           return jsi::Value(loadAs(dir + "/" + rel));
          });
   hostFn("present", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,

@@ -65,6 +65,17 @@ FontRegistry::~FontRegistry() {
 
 void FontRegistry::init(void* ftLibrary) { ftLibrary_ = ftLibrary; }
 
+bool FontRegistry::loadFileAs(const std::string& path,
+                              const std::string& alias) {
+  if (!loadFile(path))
+    return false;
+  if (!alias.empty()) {
+    // loadFile registered the new entry last; point the alias at it.
+    keys_[lowercased(alias)] = entries_.back().get();
+  }
+  return true;
+}
+
 bool FontRegistry::loadFile(const std::string& path, bool isEmoji) {
   if (!ftLibrary_ || path.empty())
     return false;

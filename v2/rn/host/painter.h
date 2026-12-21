@@ -46,6 +46,10 @@ class Painter {
   // measurement painter each load the same dir, so measure and paint
   // agree on every family.
   void loadBundledFonts(const std::string& bundleDir);
+  // Runtime registration (real expo-font): load `path` and register
+  // under `family`; hasFont is host-truthful isLoaded.
+  bool loadFontAs(const std::string& path, const std::string& family);
+  bool hasFont(const std::string& family) const;
   // Faces in the registry (emoji face included when loaded).
   size_t registeredFontCount() const {
     return registry_ ? registry_->count() : 0;

@@ -248,6 +248,8 @@ class Wayland {
   // Painter::loadBundledFonts). The host calls this once per bundle,
   // before it evaluates, so measure and paint agree on every family.
   void loadBundledFonts(const std::string& bundleDir);
+  bool loadFontAs(const std::string& path, const std::string& family);
+  bool hasFont(const std::string& family);
 
   // Paint ops into a free back buffer and present it. If both buffers
   // are busy, the frame is remembered and presented on the next frame
