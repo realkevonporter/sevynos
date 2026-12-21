@@ -10,7 +10,7 @@
 # Not proven here: Hermes/Yoga/WPE arm64, phone boot (slice A1,
 # phone-first per Kevon 2026-12-21; Pi/stick/tablet after).
 # See v2/arm/README.md.
-name: SevynOS v2 ARM (A0+A1+A2)
+name: SevynOS v2 ARM (A0+A1+A2+A3)
 
 on:
   push:
@@ -22,6 +22,14 @@ on:
       - "v2/shell/src/phone-shell-model.js"
       - "v2/shell/test/phone-shell-test.js"
       - "v2/shell/src/phone-shell-model.d.ts"
+      - "v2/shell/src/TvShell.tsx"
+      - "v2/shell/src/TabletShell.tsx"
+      - "v2/shell/src/tv-main.tsx"
+      - "v2/shell/src/tablet-main.tsx"
+      - "v2/shell/src/form-factor-shell-model.js"
+      - "v2/shell/src/form-factor-shell-model.d.ts"
+      - "v2/shell/test/form-factor-shell-test.js"
+      - "v2/shell/build-shell.mjs"
       - "v2/rn/host/build-deps.sh"
       - "v2/rn/host-rs/**"
       - "v2/image/genesis-pin.txt"
@@ -35,6 +43,14 @@ on:
       - "v2/shell/src/phone-shell-model.js"
       - "v2/shell/test/phone-shell-test.js"
       - "v2/shell/src/phone-shell-model.d.ts"
+      - "v2/shell/src/TvShell.tsx"
+      - "v2/shell/src/TabletShell.tsx"
+      - "v2/shell/src/tv-main.tsx"
+      - "v2/shell/src/tablet-main.tsx"
+      - "v2/shell/src/form-factor-shell-model.js"
+      - "v2/shell/src/form-factor-shell-model.d.ts"
+      - "v2/shell/test/form-factor-shell-test.js"
+      - "v2/shell/build-shell.mjs"
       - "v2/rn/host/build-deps.sh"
       - "v2/rn/host-rs/**"
       - "v2/image/genesis-pin.txt"
@@ -58,6 +74,8 @@ jobs:
       - name: A1/A2 phone shell model + Pi layout + Pi image (offline firmware proof)
         run: |
           node v2/shell/test/phone-shell-test.js
+          node v2/shell/test/form-factor-shell-test.js
+          python3 v2/arm/test-arm-a3.py
           python3 v2/arm/pi-image-layout.py --dry-run --disk-gib 16
           sudo apt-get update -qq
           sudo apt-get install -y -qq dosfstools mtools e2fsprogs fdisk
@@ -161,6 +179,8 @@ jobs:
           file "$RUNNER_TEMP/phone-geometry" | grep -q "ARM aarch64"
           qemu-aarch64-static "$RUNNER_TEMP/phone-geometry"
           node v2/shell/test/phone-shell-test.js
+          node v2/shell/test/form-factor-shell-test.js
+          python3 v2/arm/test-arm-a3.py
 
   hermes-arm64:
     runs-on: ubuntu-24.04-arm
