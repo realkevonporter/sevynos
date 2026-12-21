@@ -10,13 +10,17 @@
 # Not proven here: Hermes/Yoga/WPE arm64, phone boot (slice A1,
 # phone-first per Kevon 2026-12-21; Pi/stick/tablet after).
 # See v2/arm/README.md.
-name: SevynOS v2 ARM (A0)
+name: SevynOS v2 ARM (A0+A1)
 
 on:
   push:
     branches: [main]
     paths:
       - "v2/arm/**"
+      - "v2/shell/src/PhoneShell.tsx"
+      - "v2/shell/src/phone-main.tsx"
+      - "v2/shell/src/phone-shell-model.js"
+      - "v2/shell/test/phone-shell-test.js"
       - "v2/rn/host-rs/**"
       - "v2/image/genesis-pin.txt"
       - "v2/image/fetch-genesis.sh"
@@ -24,6 +28,10 @@ on:
   pull_request:
     paths:
       - "v2/arm/**"
+      - "v2/shell/src/PhoneShell.tsx"
+      - "v2/shell/src/phone-main.tsx"
+      - "v2/shell/src/phone-shell-model.js"
+      - "v2/shell/test/phone-shell-test.js"
       - "v2/rn/host-rs/**"
       - "v2/image/genesis-pin.txt"
       - "v2/image/fetch-genesis.sh"
@@ -42,6 +50,11 @@ jobs:
 
       - name: Arch-neutrality audit (no new x86_64 assumptions)
         run: python3 v2/arm/arch-neutrality-audit.py --check
+
+      - name: A1 phone shell model + Pi layout (dry-run)
+        run: |
+          node v2/shell/test/phone-shell-test.js
+          python3 v2/arm/pi-image-layout.py --dry-run --disk-gib 16
 
       - name: Build RN host core (host-rs) for aarch64
         working-directory: v2/rn/host-rs
