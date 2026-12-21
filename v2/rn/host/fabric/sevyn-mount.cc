@@ -195,6 +195,8 @@ void SevynMount::clearAnimatedOverride(facebook::react::Tag tag) {
 
 void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutations) {
   using Type = facebook::react::ShadowViewMutation::Type;
+  // MVCP anchoring snapshot BEFORE the transaction moves content.
+  const auto scrollAnchors = snapshotScrollAnchors();
   for (const auto& mutation : mutations) {
     switch (mutation.type) {
       case Type::Create: {
@@ -226,6 +228,15 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
           syncWebSession(*webSessions_, view);
         if (isModalComponentName(view.componentName))
           syncModal(view);
+        if (nameIs(view.componentName, "ScrollView")) {
+          auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
+              view.props.get());
+          if (props != nullptr) {
+            lastContentOffsetProp_[view.tag] = props->contentOffset;
+            if (props->contentOffset.x != 0 || props->contentOffset.y != 0)
+              pendingContentOffset_[view.tag] = props->contentOffset;
+          }
+        }
         dispatchLayout(view);
         break;
       }
@@ -248,6 +259,8 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         // remounted ScrollView starts at the top).
         scrollOffsets_.erase(mutation.oldChildShadowView.tag);
         scrollBursts_.erase(mutation.oldChildShadowView.tag);
+        lastContentOffsetProp_.erase(mutation.oldChildShadowView.tag);
+        pendingContentOffset_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
         animatedOverrides_.erase(mutation.oldChildShadowView.tag);
         modalStates_.erase(mutation.oldChildShadowView.tag);
@@ -311,11 +324,34 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
           syncWebSession(*webSessions_, view);
         if (isModalComponentName(view.componentName))
           syncModal(view);
+        if (nameIs(view.componentName, "ScrollView")) {
+          auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
+              view.props.get());
+          if (props != nullptr) {
+            auto last = lastContentOffsetProp_.find(view.tag);
+            if (last == lastContentOffsetProp_.end() ||
+                last->second.x != props->contentOffset.x ||
+                last->second.y != props->contentOffset.y) {
+              lastContentOffsetProp_[view.tag] = props->contentOffset;
+              pendingContentOffset_[view.tag] = props->contentOffset;
+            }
+          }
+        }
         if (frameChanged)
           dispatchLayout(view);
         break;
       }
     }
+  }
+  // Content is mounted/laid out now: MVCP anchoring first (it
+  // preserves/pins against the new content), then any changed
+  // contentOffset prop wins as the explicit JS position.
+  applyScrollAnchors(scrollAnchors);
+  if (!pendingContentOffset_.empty()) {
+    auto pending = pendingContentOffset_;
+    pendingContentOffset_.clear();
+    for (const auto& [tag, offset] : pending)
+      scrollToTag(tag, (float)offset.x, (float)offset.y, false);
   }
 }
 
@@ -678,6 +714,194 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
   logLine("FABRIC scroll tag=%d offset=%.0f,%.0f content=%.0fx%.0f", (int)tag,
           (double)newX, (double)newY, (double)content.width, (double)content.height);
   return true;
+}
+
+
+void SevynMount::emitScrollEvent(facebook::react::Tag tag) {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return;
+  const auto& view = it->second.view;
+  auto* emitter = dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
+      view.eventEmitter.get());
+  if (emitter == nullptr)
+    return;
+  emitter->onScroll(scrollMetrics(
+      scrollOffsetFor(tag), contentSizeFor(tag), view.layoutMetrics.frame));
+}
+
+bool SevynMount::scrollToTag(
+    facebook::react::Tag tag, float x, float y, bool animated) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !nameIs(it->second.view.componentName, "ScrollView"))
+    return false;
+  const auto& frame = it->second.view.layoutMetrics.frame;
+  auto content = contentSizeFor(tag);
+  float maxX = std::max(0.0f, (float)content.width - (float)frame.size.width);
+  float maxY = std::max(0.0f, (float)content.height - (float)frame.size.height);
+  auto before = scrollOffsetFor(tag);
+  facebook::react::Point target{
+      std::clamp(x, 0.0f, maxX), std::clamp(y, 0.0f, maxY)};
+  scrollOffsets_[tag] = target;
+  // Fire even when unchanged: JS pin confirmation (initialPin)
+  // waits for a host onScroll at the pinned offset.
+  emitScrollEvent(tag);
+  logLine(
+      "FABRIC scrollTo tag=%d offset=%.0f,%.0f content=%.0fx%.0f animated=%d",
+      (int)tag, (double)target.x, (double)target.y, (double)content.width,
+      (double)content.height, animated ? 1 : 0);
+  return target.x != before.x || target.y != before.y;
+}
+
+bool SevynMount::scrollToEndTag(facebook::react::Tag tag, bool animated) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !nameIs(it->second.view.componentName, "ScrollView"))
+    return false;
+  auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
+      it->second.view.props.get());
+  bool horizontal = props != nullptr && props->horizontal;
+  auto content = contentSizeFor(tag);
+  // scrollToTag clamps, so the raw content extent is the end.
+  return scrollToTag(
+      tag, horizontal ? (float)content.width : scrollOffsetFor(tag).x,
+      horizontal ? scrollOffsetFor(tag).y : (float)content.height, animated);
+}
+
+void SevynMount::collectDescendantOrigins(
+    facebook::react::Tag tag,
+    float originX,
+    float originY,
+    int depth,
+    std::vector<std::pair<facebook::react::Tag, facebook::react::Point>>& out,
+    std::vector<int>& depths) const {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return;
+  for (auto childTag : it->second.children) {
+    auto child = views_.find(childTag);
+    if (child == views_.end())
+      continue;
+    const auto& frame = child->second.view.layoutMetrics.frame;
+    float childX = originX + (float)frame.origin.x;
+    float childY = originY + (float)frame.origin.y;
+    out.emplace_back(childTag, facebook::react::Point{childX, childY});
+    depths.push_back(depth);
+    if (!nameIs(child->second.view.componentName, "ScrollView"))
+      collectDescendantOrigins(childTag, childX, childY, depth + 1, out, depths);
+  }
+}
+
+std::vector<SevynMount::ScrollAnchor> SevynMount::snapshotScrollAnchors() const {
+  std::vector<ScrollAnchor> anchors;
+  for (const auto& [tag, mounted] : views_) {
+    if (!nameIs(mounted.view.componentName, "ScrollView"))
+      continue;
+    auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
+        mounted.view.props.get());
+    if (props == nullptr || !props->maintainVisibleContentPosition.has_value())
+      continue;
+    const bool horizontal = props->horizontal;
+    const auto& frame = mounted.view.layoutMetrics.frame;
+    auto content = contentSizeFor(tag);
+    float contentAxis = horizontal ? (float)content.width : (float)content.height;
+    float frameAxis =
+        horizontal ? (float)frame.size.width : (float)frame.size.height;
+    auto offsetPoint = scrollOffsetFor(tag);
+    float offset = horizontal ? offsetPoint.x : offsetPoint.y;
+    float threshold = 64.0f;
+    const auto& mvcp = props->maintainVisibleContentPosition.value();
+    if (mvcp.autoscrollToTopThreshold.has_value())
+      threshold = std::max(threshold, (float)mvcp.autoscrollToTopThreshold.value());
+    ScrollAnchor anchor;
+    anchor.tag = tag;
+    anchor.offset = offset;
+    anchor.content = contentAxis;
+    anchor.horizontal = horizontal;
+    // Near-bottom only once real content exists: an empty mount
+    // (async history) is JS's initial pin to make, not a host yank
+    // of a list that merely starts short.
+    anchor.nearBottom =
+        contentAxis > 0 && contentAxis - (offset + frameAxis) <= threshold;
+    std::vector<std::pair<facebook::react::Tag, facebook::react::Point>> origins;
+    std::vector<int> depths;
+    collectDescendantOrigins(tag, 0, 0, 0, origins, depths);
+    // Anchor cell: first descendant deeper than the content
+    // container at/after the viewport top (the container itself
+    // and spacer Views at origin 0 would report no shift on
+    // prepend); fall back to any descendant, then none.
+    for (int pass = 0; pass < 2 && anchor.anchorTag == 0; pass++) {
+      float best = std::numeric_limits<float>::max();
+      for (size_t i = 0; i < origins.size(); i++) {
+        if (pass == 0 && depths[i] < 1)
+          continue;
+        float origin = horizontal ? origins[i].second.x : origins[i].second.y;
+        if (origin >= offset - 0.5f && origin < best) {
+          best = origin;
+          anchor.anchorTag = origins[i].first;
+          anchor.anchorOrigin = origin;
+        }
+      }
+    }
+    anchors.push_back(anchor);
+  }
+  return anchors;
+}
+
+void SevynMount::applyScrollAnchors(const std::vector<ScrollAnchor>& anchors) {
+  for (const auto& anchor : anchors) {
+    auto it = views_.find(anchor.tag);
+    if (it == views_.end() ||
+        !nameIs(it->second.view.componentName, "ScrollView"))
+      continue;
+    const auto& frame = it->second.view.layoutMetrics.frame;
+    auto content = contentSizeFor(anchor.tag);
+    float contentAxis =
+        anchor.horizontal ? (float)content.width : (float)content.height;
+    float frameAxis = anchor.horizontal ? (float)frame.size.width
+                                        : (float)frame.size.height;
+    if (std::abs(contentAxis - anchor.content) < 0.5f)
+      continue; // content did not move; nothing to anchor
+    auto current = scrollOffsetFor(anchor.tag);
+    float targetAxis;
+    if (anchor.nearBottom) {
+      targetAxis = std::max(0.0f, contentAxis - frameAxis);
+    } else if (anchor.anchorTag != 0) {
+      std::vector<std::pair<facebook::react::Tag, facebook::react::Point>> origins;
+      std::vector<int> depths;
+      collectDescendantOrigins(anchor.tag, 0, 0, 0, origins, depths);
+      float newOrigin = anchor.anchorOrigin;
+      bool found = false;
+      for (const auto& [childTag, origin] : origins) {
+        if (childTag == anchor.anchorTag) {
+          newOrigin = anchor.horizontal ? origin.x : origin.y;
+          found = true;
+          break;
+        }
+      }
+      if (!found)
+        continue; // anchor unmounted (window moved): JS absolute scroll covers it
+      targetAxis = anchor.offset + (newOrigin - anchor.anchorOrigin);
+    } else {
+      continue;
+    }
+    float maxAxis = std::max(0.0f, contentAxis - frameAxis);
+    targetAxis = std::clamp(targetAxis, 0.0f, maxAxis);
+    float currentAxis = anchor.horizontal ? current.x : current.y;
+    if (std::abs(targetAxis - currentAxis) < 0.5f)
+      continue;
+    if (anchor.horizontal)
+      current.x = targetAxis;
+    else
+      current.y = targetAxis;
+    scrollOffsets_[anchor.tag] = current;
+    emitScrollEvent(anchor.tag);
+    logLine(
+        "FABRIC scroll-anchor tag=%d offset=%.0f content=%.0f nearBottom=%d",
+        (int)anchor.tag, (double)targetAxis, (double)contentAxis,
+        anchor.nearBottom ? 1 : 0);
+  }
 }
 
 void SevynMount::endScrollBurst(facebook::react::Tag tag) {

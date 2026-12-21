@@ -261,8 +261,8 @@ global.Sevyn = {
     if (request === "react-native") return RNStub;
     return originalLoad.call(this, request, ...args);
   };
-  delete require.cache[require.resolve("./stub-legend-list.js")];
-  const { LegendList } = require("./stub-legend-list.js");
+  delete require.cache[require.resolve("./legend-list.js")];
+  const { LegendList } = require("./legend-list.js");
   Module._load = originalLoad;
   let endReached = 0;
   const grid = LegendList({

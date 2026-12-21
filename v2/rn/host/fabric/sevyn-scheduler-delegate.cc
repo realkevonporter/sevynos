@@ -191,6 +191,22 @@ bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
   return true;
 }
 
+bool SevynSchedulerDelegate::scrollToTag(
+    facebook::react::Tag tag, float x, float y, bool animated) {
+  if (!mount_ || !mount_->scrollToTag(tag, x, y, animated))
+    return false;
+  represent();
+  return true;
+}
+
+bool SevynSchedulerDelegate::scrollToEndTag(
+    facebook::react::Tag tag, bool animated) {
+  if (!mount_ || !mount_->scrollToEndTag(tag, animated))
+    return false;
+  represent();
+  return true;
+}
+
 void SevynSchedulerDelegate::tickModals() {
   if (mount_ && mount_->tickModals())
     represent();

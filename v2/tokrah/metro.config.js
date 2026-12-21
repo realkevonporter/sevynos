@@ -180,7 +180,7 @@ const DEDICATED = {
   "react-native-webview": "stub-webview.js",
   "expo-image": "stub-expo-image.js",
   "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
-  "@legendapp/list": "stub-legend-list.js",
+  "@legendapp/list": "legend-list.js",
   // Real slider (2026-12-20): was a generic inert stub, so every
   // Tokrah slider was dead on SevynOS. Dedicated implementation
   // claims the responder + refuses termination (drag wins inside

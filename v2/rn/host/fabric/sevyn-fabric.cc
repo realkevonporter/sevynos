@@ -586,6 +586,16 @@ double dynamicAsDouble(const folly::dynamic& value, double fallback) {
   return fallback;
 }
 
+bool dynamicAsBool(const folly::dynamic& value, bool fallback) {
+  if (value.isBool())
+    return value.asBool();
+  if (value.isInt())
+    return value.asInt() != 0;
+  if (value.isDouble())
+    return value.asDouble() != 0;
+  return fallback;
+}
+
 // Sevyn Maps S5: parse a JS marker array ([{id, latitude,
 // longitude, title?, color?}], color 0xRRGGBBAA as a number) from
 // a folly::dynamic command arg or a JSI array (converted by the
@@ -914,6 +924,34 @@ void handleTextInputKey(
   }
 }
 
+// Real host scroll anchoring (2026-12-21): the vendored ScrollView
+// commands. scrollTo args are [x, y, animated], scrollToEnd args
+// are [animated] (Libraries/Components/ScrollView/ScrollView.js
+// Commands). These used to fall through to the TextInput handler,
+// which ignored them — every JS scrollTo/scrollToEnd (Tokrah chat
+// pin included) was a silent no-op on Fabric.
+void handleScrollCommand(
+    FabricRuntime::Impl& impl,
+    facebook::react::Tag tag,
+    const std::string& command,
+    const folly::dynamic& args) {
+  if (!impl.delegate)
+    return;
+  if (command == "scrollTo") {
+    if (!args.isArray() || args.size() < 2)
+      return;
+    impl.delegate->scrollToTag(
+        tag, (float)dynamicAsDouble(args[0], 0),
+        (float)dynamicAsDouble(args[1], 0),
+        args.size() >= 3 ? dynamicAsBool(args[2], true) : true);
+  } else if (command == "scrollToEnd") {
+    impl.delegate->scrollToEndTag(
+        tag,
+        args.isArray() && !args.empty() ? dynamicAsBool(args[0], true) : true);
+  }
+  // flashScrollIndicators: no indicator UI yet — honest no-op.
+}
+
 void handleTextInputCommand(
     FabricRuntime::Impl& impl,
     facebook::react::Tag tag,
@@ -1108,6 +1146,10 @@ FabricRuntime::FabricRuntime(
           if (command == "setCamera" || command == "setMarkers" ||
               command == "setRoute")
             handleMapCommand(*impl, tag, command, args);
+          else if (
+              command == "scrollTo" || command == "scrollToEnd" ||
+              command == "flashScrollIndicators")
+            handleScrollCommand(*impl, tag, command, args);
           else
             handleTextInputCommand(*impl, tag, command, args);
         } catch (const std::exception& e) {

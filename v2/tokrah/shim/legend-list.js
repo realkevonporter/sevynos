@@ -1,4 +1,8 @@
-// SevynOS — @legendapp/list implementation.
+// SevynOS — real @legendapp/list implementation (renamed from
+// stub-legend-list.js 2026-12-21 under the shim rule: the chat-pin
+// failure was the host dropping scrollTo commands and this module
+// dropping maintainVisibleContentPosition, not a stub to patch —
+// host scroll anchoring now lives in sevyn-mount.cc).
 // Real windowed virtualization (2026-12-18, shim-replacement
 // program): only visible cells plus overscan (drawDistance, or
 // two viewports) are mounted inside the ScrollView; spacer Views
@@ -144,6 +148,6 @@ const LegendList = forwardRefCompat(renderLegendList);
 module.exports = { LegendList, default: LegendList };
 
 // Mark as an ES module (the real package is ESM with a default
-// export): without this, Babel wraps the stub as { default: exports }
+// export): without this, Babel wraps the module as { default: exports }
 // and `X.default` resolves to the exports object, not the default.
 Object.defineProperty(module.exports, "__esModule", { value: true });

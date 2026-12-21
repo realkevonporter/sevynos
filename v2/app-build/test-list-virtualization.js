@@ -1,7 +1,7 @@
 "use strict";
 // Node test: user-app toolchain lists (FlatList from
 // v2/app-build/react-native.js, LegendList from
-// stubs/stub-legend-list.js) window like the Tokrah shim copies —
+// stubs/legend-list.js) window like the Tokrah shim copies —
 // parity, not the old eager render-everything FlatList.
 // Run: node v2/app-build/test-list-virtualization.js
 const assert = require("node:assert/strict");
@@ -71,7 +71,7 @@ Module._load = function (request, ...args) {
   if (request === "react-native") return RNShim;
   return originalLoad.call(this, request, ...args);
 };
-const { LegendList } = require("./stubs/stub-legend-list.js");
+const { LegendList } = require("./stubs/legend-list.js");
 Module._load = originalLoad;
 
 let passed = 0;

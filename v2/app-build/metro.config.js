@@ -87,7 +87,7 @@ const DEDICATED = {
   "react-native-safe-area-context": "stub-safe-area.js",
   "react-native-screens": "stub-screens.js",
   "@expo/vector-icons": "stub-vector-icons.js",
-  "@legendapp/list": "stub-legend-list.js",
+  "@legendapp/list": "legend-list.js",
   "react-native-svg": "stub-svg.js",
   "@shopify/react-native-skia": "stub-skia.js",
   "expo-blur": "stub-expo-blur.js",
