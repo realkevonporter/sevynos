@@ -1415,19 +1415,18 @@ async function main() {
     socketUp <= SOCKET_UP_BUDGET_MS,
     `socket_up_ms=${socketUp} (budget ${SOCKET_UP_BUDGET_MS})`,
   );
-  // Browser round 5: init bind-mounts / onto itself so WebKit's
-  // bwrap sandbox can pivot_root away from the initramfs rootfs,
-  // and self-tests that pivot every boot. Both markers must be in
-  // the boot log — without them the Browser tab dies signal 5 at
-  // dbus-proxy launch (GF65 2026-12-20).
+  // Browser pivot_root: the rbind that lets WebKit's bwrap sandbox
+  // pivot away from the initramfs rootfs lives in sevyn-webd's
+  // private mount namespace and self-tests there; its markers land
+  // in the web log (/data/logs/sevyn-webd.log), not the boot log.
+  // The global early-init bind of / hung the GF65 on the boot
+  // console with no desktop (b593a5f, 2026-12-20) — assert that
+  // marker never returns to the boot log. Desktop reaching first
+  // frame (below) is the boot-regression proof.
   const bootLog = readLog(b.logPath);
   check(
-    "boot: root mountpoint ready for bwrap pivot_root",
-    bootLog.includes("WEBD root mountpoint ready"),
-  );
-  check(
-    "boot: bwrap pivot self-test ok",
-    bootLog.includes("WEBD bwrap pivot self-test ok"),
+    "boot: no global root bind mount (GF65 hang b593a5f)",
+    !bootLog.includes("WEBD root mountpoint ready (bind / /"),
   );
 
   const firstLine = await waitForLog(b.logPath, /SEVYN FIRST FRAME PRESENTED/, 60000);
