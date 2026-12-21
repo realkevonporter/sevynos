@@ -10,6 +10,25 @@
 "use strict";
 const { rejectUnsupported, unsupportedError } = require("./unsupported.js");
 const BUNDLED = new Set(["Ionicons", "MaterialCommunityIcons", "MaterialIcons"]);
+// @expo/vector-icons createIconSet registers its families under the
+// RN font names 'ionicons' / 'material-community' / 'material'
+// (the same aliases the host font registry maps to the bundled
+// stems) and gates rendering on Font.isLoaded(fontName) after
+// loadAsync({ [fontName]: <ttf asset> }). Accept those names too:
+// rejecting them (S1, 2026-12-18) left every Tokrah vector icon
+// gated blank on the GF65 while the fonts sat in the bundle.
+const ALIASES = {
+  ionicons: "Ionicons",
+  "material-community": "MaterialCommunityIcons",
+  material: "MaterialIcons",
+  materialcommunityicons: "MaterialCommunityIcons",
+  materialicons: "MaterialIcons",
+};
+function canonical(name) {
+  if (typeof name !== "string") return name;
+  if (BUNDLED.has(name)) return name;
+  return ALIASES[name.toLowerCase()] || name;
+}
 const loaded = new Set(BUNDLED);
 
 function familyNames(fontMapOrFamily) {
@@ -25,15 +44,16 @@ function sourceIsBundled(source) {
       : source && typeof source === "object"
         ? String(source.uri || source.name || "")
         : "";
-  return Array.from(BUNDLED).some((name) => text.includes(name));
+  const lower = text.toLowerCase();
+  return Array.from(BUNDLED).some((name) => lower.includes(name.toLowerCase()));
 }
 
 module.exports = {
   loadAsync: (fontMapOrFamily, source) => {
     const names = familyNames(fontMapOrFamily);
     if (typeof fontMapOrFamily === "string" && source !== undefined) {
-      if (BUNDLED.has(fontMapOrFamily) || sourceIsBundled(source)) {
-        loaded.add(fontMapOrFamily);
+      if (BUNDLED.has(canonical(fontMapOrFamily)) || sourceIsBundled(source)) {
+        loaded.add(canonical(fontMapOrFamily));
         return Promise.resolve();
       }
       return rejectUnsupported(
@@ -44,7 +64,8 @@ module.exports = {
     }
     const unknown = names.filter(
       (name) =>
-        !BUNDLED.has(name) && !sourceIsBundled(fontMapOrFamily && fontMapOrFamily[name]),
+        !BUNDLED.has(canonical(name)) &&
+        !sourceIsBundled(fontMapOrFamily && fontMapOrFamily[name]),
     );
     if (unknown.length) {
       return rejectUnsupported(
@@ -53,14 +74,14 @@ module.exports = {
           ") (font is not bundled in assets/fonts)",
       );
     }
-    names.forEach((name) => loaded.add(name));
+    names.forEach((name) => loaded.add(canonical(name)));
     return Promise.resolve();
   },
-  isLoaded: (family) => typeof family === "string" && loaded.has(family),
+  isLoaded: (family) => typeof family === "string" && loaded.has(canonical(family)),
   isLoading: () => false,
   useFonts: (fontMap) => {
     const names = familyNames(fontMap);
-    const unknown = names.filter((name) => !loaded.has(name));
+    const unknown = names.filter((name) => !loaded.has(canonical(name)));
     if (!unknown.length) return [true, null];
     return [
       false,

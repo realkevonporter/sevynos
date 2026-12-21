@@ -359,6 +359,20 @@ function treeText(tree) {
       Font.isLoaded("ComicSans") === false,
   );
   await Font.loadAsync({ Ionicons: 1 });
+  // @expo/vector-icons createIconSet gates on the RN font names
+  // ('ionicons' / 'material-community' / 'material'), not the file
+  // stems — those must load + report loaded or every Tokrah icon
+  // renders blank (GF65 2026-12-21).
+  await Font.loadAsync({ "material-community": 1 });
+  await Font.loadAsync({ ionicons: 1 });
+  await Font.loadAsync("material", 1);
+  check(
+    "font vector-icon alias families loaded",
+    Font.isLoaded("ionicons") === true &&
+      Font.isLoaded("material-community") === true &&
+      Font.isLoaded("material") === true &&
+      Font.useFonts({ "material-community": 1 })[0] === true,
+  );
   await rejectsUnsupported("font loadAsync unknown rejects", () =>
     Font.loadAsync({ ComicSans: 1 }),
   );
