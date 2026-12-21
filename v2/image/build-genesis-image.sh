@@ -1300,7 +1300,8 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   python3 "$ROOT/image/copy-closure.py" --extra-lib-dir "$WPE_PREFIX/lib" "$SYSROOT" "$STAGE" \
     "$BUILD_TMP/webd-build/sevyn-webd:/usr/local/bin/sevyn-webd" \
     "$BUILD_TMP/webd-build/sevyn-web:/usr/local/bin/sevyn-web" \
-    "$SYSROOT/usr/bin/bwrap:/usr/bin/bwrap" \
+    "$BUILD_TMP/webd-build/sevyn-bwrap:/usr/bin/bwrap" \
+    "$SYSROOT/usr/bin/bwrap:/usr/bin/bwrap.real" \
     "$SYSROOT/usr/bin/xdg-dbus-proxy:/usr/bin/xdg-dbus-proxy"
   cp -a "$WPE_PREFIX/." "$STAGE/usr/share/sevyn/wpe/"
   # Dev files are build-time only (sevyn-webd compile above); keep
@@ -1406,14 +1407,14 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     "$SYSROOT/usr/lib/x86_64-linux-gnu/libgbm.so.1" \
     || { echo "error: WPE prefix closure staging/proof failed" >&2; exit 1; }
   [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 is not a real file" >&2; exit 1; }
-  strip --strip-all "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
+  strip --strip-all "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" "$STAGE/usr/bin/bwrap" 2>/dev/null || true
   # Helper proof: the libexec processes WebKit spawns per tab must
   # be staged AND executable, or the web process dies before its
   # first frame while webd itself looks healthy (the GF65 blank).
   for _helper in WPEWebProcess WPENetworkProcess WPEGPUProcess; do
     [ -x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0/$_helper" ] || { echo "error: WPE helper $_helper missing/not executable in stage" >&2; exit 1; }
   done
-  for _bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd"; do
+  for _bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/bwrap.real" "$STAGE/usr/bin/xdg-dbus-proxy" "$STAGE/usr/local/bin/sevyn-webd"; do
     [ -x "$_bin" ] || { echo "error: $_bin missing/not executable in stage" >&2; exit 1; }
   done
   # Closure proof, round 3: prefix ONLY. stage-wpe-closure.py
@@ -1430,7 +1431,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   _WPE_LOADER="$STAGE/lib64/ld-linux-x86-64.so.2"
   [ -e "$_WPE_LOADER" ] || _WPE_LOADER="$SYSROOT/lib64/ld-linux-x86-64.so.2"
   [ -e "$_WPE_LOADER" ] || { echo "error: no dynamic loader for WPE closure proof" >&2; exit 1; }
-  for _wpe_bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy"; do
+  for _wpe_bin in "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/bwrap.real" "$STAGE/usr/bin/xdg-dbus-proxy"; do
     _wpe_list="$("$_WPE_LOADER" --inhibit-cache --list --library-path "$STAGE/usr/share/sevyn/wpe/lib:$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$_wpe_bin" 2>&1)"
     _wpe_missing="$(printf '%s\n' "$_wpe_list" | grep -E '=> not found|cannot open shared object' || true)"
     if [ -n "$_wpe_missing" ]; then
@@ -2865,7 +2866,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   chmod a+x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0"/*
   chmod 0755 "$STAGE/usr/local/bin/sevyn-webd" \
     "$STAGE/usr/local/bin/sevyn-web" "$STAGE/usr/bin/dbus-daemon" \
-    "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy"
+    "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/bwrap.real" "$STAGE/usr/bin/xdg-dbus-proxy"
   python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" --prove-only \
     --exec-proof "$STAGE/usr/local/bin/sevyn-webd" \
     --exec-proof "$STAGE/usr/bin/dbus-daemon" --exec-proof-nobody \
@@ -2961,12 +2962,17 @@ cat >"$STAGE/init" <<'EOF'
 # rootfs — and the GF65 then hung on the boot console after Wi-Fi
 # association, no desktop. The global mount tree is boot-critical
 # (udevd, seatd/VT, Genesis DRM, every daemon); a Browser sandbox
-# workaround must never reshape it. The staging pivot now happens
-# inside sevyn-webd's own private mount namespace (webd_supervisor),
-# where only webd and its tab/helper children see it. Sandbox
-# stays ON; if the private namespace is unavailable webd still
-# starts and the tab failure is named in the web log — the desktop
-# boots either way.
+# workaround must never reshape it. Rounds 7-8 tried a staging
+# pivot inside webd's private mount namespace; round 9 proved in
+# a QEMU initramfs repro that pivot_root always EINVALs from the
+# rootfs root and chrooting webd makes CLONE_NEWUSER EPERM, so no
+# staging arrangement can save upstream bwrap here. The sandbox
+# is now sevyn-bwrap (v2/browser-webd/src/sevyn_bwrap.c), a
+# bubblewrap-compatible chroot launcher staged as /usr/bin/bwrap
+# (upstream kept as bwrap.real): namespaces first, tmpfs sandbox
+# root, binds, chroot, caps dropped, seccomp applied. Sandbox
+# stays ON; webd self-tests it as sevyn-web in the web log and
+# starts either way — the desktop boots regardless.
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
@@ -4028,138 +4034,50 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         _start=$(date +%s)
         echo "WEBD starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-webd.log
         ls -l /dev/dri/renderD* /dev/dri/card* /run/sevyn-webd >>/data/logs/sevyn-webd.log 2>&1 || true
-        # Private mount namespace (GF65 2026-12-20/21): WebKit's
-        # bwrap sandbox needs / to be a real mountpoint so pivot_root
-        # can pivot away from the initramfs rootfs (tab signal 5,
-        # "bwrap: pivot_root: Invalid argument"). Round 5 bind-mounted
-        # / globally in early init and the GF65 hung on the boot
-        # console with no desktop — never again. Round 6/711 rbind-ed
-        # / onto itself inside webd's private mount namespace; that
-        # fixed pivot_root but a mount stacked on / itself makes
-        # unprivileged CLONE_NEWUSER fail EPERM, so bwrap as sevyn-web
-        # died "No permissions to create new namespace" even with the
-        # round-6 sysctls read back correct (reproduced locally).
-        # Round 7: inside webd's OWN mount namespace, rbind / to a
-        # staging dir, pivot_root into it, lazy-detach the old root.
-        # Then / is a real mountpoint AND sevyn-web can create user
-        # namespaces. rbind replicates the submounts (/run tmpfs with
-        # the sockets, /data, /dev, /proc) so webd and its tab/helper
-        # children see the same files, while init/seatd/Genesis keep
-        # the untouched global mount tree. The bwrap self-test runs
-        # as sevyn-web in that namespace and names itself in the web
-        # log. Any failure is boot-safe: webd still starts (desktop
-        # boots; Browser tab failure stays named, never a boot hang).
-        # Round 8 (GF65 a5e75d8 still failing, no log photo, relay
-        # dead): audit with real busybox 1.36 proved both round-7
-        # propagation calls were dead code — the -o rprivate form
-        # fails rc=255 EINVAL (two args) / rc=1 fstab (one arg),
-        # rc=1 fstab lookup, errors swallowed by 2>/dev/null || true
-        # (busybox unshare -m happens to default to private
-        # propagation, so this alone did not break the GF65, but the
-        # claimed rprivate never ran). Correct form is
-        # --make-rprivate, now logged on failure. Also: staging
-        # failure was misattributed (mkdir failure reported as rbind
-        # failure), mkdir-old and umount-old were unchecked/silent
-        # (a still-mounted old root leaves locked mounts that can
-        # break bwrap pivot), and there was no fallback if the
-        # rootfs staging dir cannot be created. Round 8: per-stage
-        # rc+stderr, /run tmpfs staging fallback, umount-old retry
-        # + distinct warning, post-pivot submount markers, and a
-        # second WebKit-like bwrap self-test (pid/ipc/uts +
-        # runtime/home/dri binds) so one log photo names the layer.
+        # Sandbox (GF65 2026-12-20/21, Browser rounds 5-9):
+        # WebKit's BubblewrapLauncher spawns helpers through
+        # bwrap, whose pivot_root always EINVALs from the
+        # initramfs rootfs root (tab signal 5). Round 5's global
+        # bind hung the boot console; round 6/711's rbind / /
+        # blocked unprivileged user namespaces; rounds 7-8's
+        # private-ns staging pivot could never work — round 9's
+        # QEMU initramfs repro proved pivot_root EINVAL from
+        # rootfs into any staging root (bind or tmpfs), and
+        # chroot/overmount staging makes CLONE_NEWUSER EPERM
+        # (kernel refuses user namespaces for chrooted
+        # processes). /usr/bin/bwrap is now sevyn-bwrap, a
+        # bubblewrap-compatible chroot launcher (namespaces
+        # first, tmpfs sandbox root, binds, chroot, caps
+        # dropped, seccomp by fd; upstream kept as bwrap.real).
+        # Self-test it AS sevyn-web before starting webd: root
+        # can create user namespaces regardless, so a root test
+        # proves nothing about the tab path. Stage 1 is the
+        # minimal userns+bind proof; stage 2 is WebKit-like
+        # (pid/ipc/uts + runtime/home/dri binds) so one log
+        # photo names the layer. Boot-safe: webd starts either
+        # way, desktop boots, failure stays named in this log.
         (
           export HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 LD_LIBRARY_PATH=/usr/share/sevyn/wpe/lib:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/local/lib GST_PLUGIN_PATH=/usr/share/sevyn/wpe/lib/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GIO_EXTRA_MODULES=/usr/share/sevyn/wpe/lib/gio/modules GST_REGISTRY=/run/user/1000/gst-registry.bin
-          if /bin/busybox unshare -m /bin/busybox true 2>/dev/null; then
-            exec /bin/busybox unshare -m /bin/busybox sh -c '
-              _old=sevyn-webd-oldroot
-              /bin/busybox mount --make-rprivate / 2>/tmp/webd-pivot.log || echo "WEBD WARNING make-rprivate / failed rc=$? $(cat /tmp/webd-pivot.log 2>/dev/null)"
-              if ! /bin/busybox --list | grep -qx pivot_root; then
-                echo "WEBD WARNING busybox lacks pivot_root applet; starting webd without pivot (bwrap will fail, Browser sandbox)"
-              else
-                _pivoted=0
-                for _new in /sevyn-webd-newroot /run/sevyn-webd-newroot; do
-                  /bin/busybox mkdir -p "$_new" 2>/tmp/webd-pivot.log
-                  _rc=$?
-                  if [ "$_rc" != 0 ]; then
-                    echo "WEBD WARNING pivot staging mkdir $_new failed rc=$_rc $(cat /tmp/webd-pivot.log 2>/dev/null)"
-                    continue
-                  fi
-                  /bin/busybox mount -o rbind / "$_new" 2>/tmp/webd-pivot.log
-                  _rc=$?
-                  if [ "$_rc" != 0 ]; then
-                    echo "WEBD WARNING pivot staging rbind / to $_new failed rc=$_rc $(cat /tmp/webd-pivot.log 2>/dev/null)"
-                    /bin/busybox rmdir "$_new" 2>/dev/null || true
-                    continue
-                  fi
-                  /bin/busybox mount --make-rprivate "$_new" 2>/tmp/webd-pivot.log || echo "WEBD WARNING make-rprivate $_new failed rc=$? $(cat /tmp/webd-pivot.log 2>/dev/null)"
-                  /bin/busybox mkdir -p "$_new/$_old" 2>/tmp/webd-pivot.log
-                  _rc=$?
-                  if [ "$_rc" != 0 ]; then
-                    echo "WEBD WARNING pivot staging mkdir $_new/$_old failed rc=$_rc $(cat /tmp/webd-pivot.log 2>/dev/null)"
-                    /bin/busybox umount -l "$_new" 2>/dev/null || true
-                    /bin/busybox rmdir "$_new" 2>/dev/null || true
-                    continue
-                  fi
-                  cd "$_new" && /bin/busybox pivot_root . "$_old" 2>/tmp/webd-pivot.log
-                  _rc=$?
-                  if [ "$_rc" = 0 ]; then
-                    cd /
-                    _pivoted=1
-                    echo "WEBD root mountpoint ready (private mount ns pivot_root staging for bwrap, staging=$_new)"
-                    /bin/busybox umount -l "/$_old" 2>/tmp/webd-pivot.log
-                    _rc=$?
-                    if [ "$_rc" != 0 ]; then
-                      echo "WEBD WARNING umount old root /$_old failed rc=$_rc $(cat /tmp/webd-pivot.log 2>/dev/null); retrying"
-                      /bin/busybox umount -l "/$_old" 2>/tmp/webd-pivot.log || echo "WEBD WARNING old root still mounted at /$_old (locked mounts may break bwrap pivot)"
-                    fi
-                    /bin/busybox rmdir "/$_old" "$_new" 2>/dev/null || true
-                    break
-                  fi
-                  echo "WEBD WARNING pivot_root into $_new failed rc=$_rc $(cat /tmp/webd-pivot.log 2>/dev/null)"
-                  cd /
-                  /bin/busybox umount -l "$_new" 2>/dev/null || true
-                  /bin/busybox rmdir "$_new" 2>/dev/null || true
-                done
-                if [ "$_pivoted" = 1 ]; then
-                  _mounts=""
-                  for _m in run data dev proc sys; do
-                    if grep -q " /$_m " /proc/self/mountinfo 2>/dev/null; then _mounts="$_mounts $_m=mount"; else _mounts="$_mounts $_m=dir"; fi
-                  done
-                  echo "WEBD pivot mounts:$_mounts"
-                  if [ -x /usr/bin/bwrap ]; then
-                    # Self-test AS sevyn-web: root can create user
-                    # namespaces regardless, so a root test proves
-                    # nothing about the tab path (round 6). Stage 1
-                    # is the minimal userns+pivot proof; stage 2 is
-                    # WebKit-like (pid/ipc/uts namespaces plus the
-                    # runtime/home/dri binds BubblewrapLauncher
-                    # needs) so a stage-1 pass with a stage-2 fail
-                    # names the bind/namespace layer, not pivot.
-                    if /bin/busybox timeout 5 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --dev /dev --proc /proc /bin/busybox true 2>/tmp/bwrap-selftest.log; then
-                      echo "WEBD bwrap pivot self-test ok (as sevyn-web, user namespace allowed)"
-                    else
-                      echo "WEBD WARNING bwrap pivot self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest.log 2>/dev/null)"
-                    fi
-                    set -- --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --ro-bind /etc /etc --dev /dev --proc /proc --tmpfs /tmp
-                    [ -d /run/user/1000 ] && set -- "$@" --bind /run/user/1000 /run/user/1000
-                    [ -d /data/browser ] && set -- "$@" --bind /data/browser /data/browser
-                    [ -d /dev/dri ] && set -- "$@" --dev-bind /dev/dri /dev/dri
-                    if /bin/busybox timeout 5 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/bwrap "$@" /bin/busybox true 2>/tmp/bwrap-selftest2.log; then
-                      echo "WEBD bwrap webkit-like self-test ok (as sevyn-web, pid/ipc/uts + runtime/home/dri binds)"
-                    else
-                      echo "WEBD WARNING bwrap webkit-like self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest2.log 2>/dev/null)"
-                    fi
-                  fi
-                else
-                  echo "WEBD WARNING pivot staging failed on all staging dirs; starting webd without pivot (bwrap pivot_root will fail, Browser sandbox)"
-                fi
-              fi
-              exec /usr/local/bin/sevyn-webd --user sevyn-web
-            '
+          if [ -x /usr/bin/bwrap ]; then
+            echo "WEBD sandbox launcher: $(/usr/bin/bwrap --version 2>&1)"
+            if /bin/busybox timeout 5 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/bwrap --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --dev /dev --proc /proc /bin/busybox true 2>/tmp/bwrap-selftest.log; then
+              echo "WEBD bwrap sandbox self-test ok (as sevyn-web, user namespace allowed)"
+            else
+              echo "WEBD WARNING bwrap sandbox self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest.log 2>/dev/null)"
+            fi
+            set -- --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin --ro-bind /etc /etc --dev /dev --proc /proc --tmpfs /tmp
+            [ -d /run/user/1000 ] && set -- "$@" --bind /run/user/1000 /run/user/1000
+            [ -d /data/browser ] && set -- "$@" --bind /data/browser /data/browser
+            [ -d /dev/dri ] && set -- "$@" --dev-bind /dev/dri /dev/dri
+            if /bin/busybox timeout 5 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/bwrap "$@" /bin/busybox true 2>/tmp/bwrap-selftest2.log; then
+              echo "WEBD bwrap webkit-like self-test ok (as sevyn-web, pid/ipc/uts + runtime/home/dri binds)"
+            else
+              echo "WEBD WARNING bwrap webkit-like self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest2.log 2>/dev/null)"
+            fi
           else
-            echo "WEBD WARNING private mount namespace unavailable; starting webd without pivot (bwrap pivot_root will fail)"
-            exec /usr/local/bin/sevyn-webd --user sevyn-web
+            echo "WEBD WARNING /usr/bin/bwrap missing; WebKit sandbox helpers will fail"
           fi
+          exec /usr/local/bin/sevyn-webd --user sevyn-web
         ) >>/data/logs/sevyn-webd.log 2>&1 &
         _pid=$!
         wait "$_pid"
@@ -4717,32 +4635,27 @@ grep -q "lease_renew_at" "$STAGE/init" || { echo "error: staged init has no DHCP
 grep -q "sevyn-net-monitor.pid" "$STAGE/init" || { echo "error: staged init has no supervised net monitor pidfile" >&2; exit 1; }
 grep -q "sevyn-net-\$_iface.lock" "$STAGE/init" || { echo "error: staged init has no per-interface DHCP lock" >&2; exit 1; }
 grep -q ".sevyn-b43-installed" "$STAGE/init" || { echo "error: staged init lacks the b43 firmware completion sentinel check" >&2; exit 1; }
-# Browser pivot_root (2026-12-20/21): the staging pivot that lets
-# WebKit's bwrap sandbox pivot away from the initramfs rootfs must
-# live in sevyn-webd's private mount namespace, NEVER as a global
-# early-init bind of / — that hung the GF65 on the boot console
-# (b593a5f, no desktop) — and NEVER as rbind / onto itself, which
-# blocks unprivileged CLONE_NEWUSER (round 6/711, bwrap "No
-# permissions" despite correct sysctls). Assert the markers, the
-# busybox pivot_root applet, and the absence of both bad binds.
-grep -q "WEBD root mountpoint ready (private mount ns pivot_root staging" "$STAGE/init" || { echo "error: staged init lacks the private-ns staging pivot for bwrap (Browser sandbox dies signal 5)" >&2; exit 1; }
-grep -q "WEBD bwrap pivot self-test ok" "$STAGE/init" || { echo "error: staged init lacks the bwrap pivot self-test" >&2; exit 1; }
+# Browser sandbox (2026-12-20/21, rounds 5-9): upstream bwrap
+# pivot_root always EINVALs from the initramfs rootfs root, and
+# every staging arrangement around webd is QEMU-proven dead
+# (global bind hung the GF65 boot console b593a5f; rbind / /
+# blocks CLONE_NEWUSER; private-ns staging pivot EINVAL;
+# chroot/overmount staging makes CLONE_NEWUSER EPERM). The
+# sandbox is sevyn-bwrap, a bubblewrap-compatible chroot
+# launcher staged as /usr/bin/bwrap (upstream as bwrap.real),
+# self-tested as sevyn-web in the web log. Assert the markers
+# and launcher, forbid the bad binds and pivot staging from
+# returning.
+grep -q "WEBD sandbox launcher:" "$STAGE/init" || { echo "error: staged init lacks the sevyn-bwrap launcher marker (Browser sandbox dies signal 5)" >&2; exit 1; }
+grep -q "WEBD bwrap sandbox self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init lacks the bwrap sandbox self-test as sevyn-web (root test proves nothing)" >&2; exit 1; }
 grep -q "apparmor_restrict_unprivileged_userns=0" "$STAGE/init" || { echo "error: staged init lacks unprivileged user-namespace enablement (bwrap No permissions, Browser signal 5)" >&2; exit 1; }
-grep -q "bwrap pivot self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init bwrap self-test does not run as sevyn-web (root test proves nothing)" >&2; exit 1; }
-# Round 8: busybox propagation is --make-rprivate; the round-7
-# "mount -o rprivate" form fails rc=255/1 in busybox 1.36 (dead
-# code, errors swallowed). Assert the working form, the /run
-# staging fallback, the submount markers, and the WebKit-like
-# second self-test; forbid the dead form from returning.
-grep -q "mount --make-rprivate" "$STAGE/init" || { echo "error: staged init lacks busybox --make-rprivate for the webd pivot namespace" >&2; exit 1; }
-if grep -q "busybox mount -o rprivate" "$STAGE/init"; then echo "error: staged init uses dead busybox form mount -o rprivate (fails rc=255/1, round 8) — use --make-rprivate" >&2; exit 1; fi
-grep -q "/run/sevyn-webd-newroot" "$STAGE/init" || { echo "error: staged init lacks the /run tmpfs pivot staging fallback (rootfs staging dir may be uncreatable)" >&2; exit 1; }
-grep -q "WEBD pivot mounts:" "$STAGE/init" || { echo "error: staged init lacks post-pivot submount markers (run/data/dev/proc replication proof)" >&2; exit 1; }
 grep -q "WEBD bwrap webkit-like self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init lacks the WebKit-like bwrap self-test as sevyn-web (pid/ipc/uts + runtime/home/dri binds)" >&2; exit 1; }
-if grep -q "mount -o bind / /" "$STAGE/init"; then echo "error: staged init bind-mounts / globally (GF65 boot hang b593a5f) — pivot belongs in webd private mount ns only" >&2; exit 1; fi
-if grep -q "mount -o rbind / /" "$STAGE/init"; then echo "error: staged init rbinds / onto itself (blocks unprivileged user namespaces, round 6) — rbind to staging + pivot_root instead" >&2; exit 1; fi
-"$STAGE/bin/busybox" --list | grep -qx "pivot_root" || { echo "error: staged busybox lacks pivot_root applet (webd staging pivot impossible, Browser sandbox dies signal 5)" >&2; exit 1; }
-"$STAGE/bin/busybox" --list | grep -qx "unshare" || echo "warning: busybox lacks unshare applet — webd will start without its private mount namespace (Browser bwrap pivot_root will fail, desktop still boots)" >&2
+if grep -q "mount -o bind / /" "$STAGE/init"; then echo "error: staged init bind-mounts / globally (GF65 boot hang b593a5f) — sandbox belongs in sevyn-bwrap only" >&2; exit 1; fi
+if grep -q "mount -o rbind / /" "$STAGE/init"; then echo "error: staged init rbinds / onto itself (blocks unprivileged user namespaces, round 6)" >&2; exit 1; fi
+if grep -q "sevyn-webd-newroot" "$STAGE/init"; then echo "error: staged init still has pivot staging (round 9 QEMU proof: pivot_root EINVAL from rootfs, chroot staging EPERM userns) — sevyn-bwrap replaces it" >&2; exit 1; fi
+if grep -q "busybox pivot_root" "$STAGE/init"; then echo "error: staged init still calls busybox pivot_root (always EINVAL from rootfs, round 9)" >&2; exit 1; fi
+[ -x "$STAGE/usr/bin/bwrap" ] || { echo "error: staged sevyn-bwrap launcher missing at /usr/bin/bwrap" >&2; exit 1; }
+[ -x "$STAGE/usr/bin/bwrap.real" ] || { echo "error: staged upstream bwrap missing at /usr/bin/bwrap.real" >&2; exit 1; }
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console + sevyn.live boot modes present"
 
 # Initramfs compression is zstd -19, NOT gzip (2026-12-12): the
@@ -4794,7 +4707,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   chmod a+x "$STAGE/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0"/*
   chmod 0755 "$STAGE/usr/local/bin/sevyn-webd" \
     "$STAGE/usr/local/bin/sevyn-web" "$STAGE/usr/bin/dbus-daemon" \
-    "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/xdg-dbus-proxy"
+    "$STAGE/usr/bin/bwrap" "$STAGE/usr/bin/bwrap.real" "$STAGE/usr/bin/xdg-dbus-proxy"
   python3 "$ROOT/image/stage-wpe-closure.py" --sysroot "$SYSROOT" --stage "$STAGE" --prove-only \
     --exec-proof "$STAGE/usr/local/bin/sevyn-webd" \
     --exec-proof "$STAGE/usr/bin/dbus-daemon" --exec-proof-nobody \

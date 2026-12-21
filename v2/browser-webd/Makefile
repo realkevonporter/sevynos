@@ -41,7 +41,7 @@ COMMON_SRC = src/json.c src/util.c src/store.c src/proto.c
 SUPERVISOR_SRC = src/supervisor.c $(COMMON_SRC)
 
 .PHONY: all test syntax clean check-wpe
-all: check-wpe $(BUILD)/sevyn-webd $(BUILD)/sevyn-web
+all: check-wpe $(BUILD)/sevyn-webd $(BUILD)/sevyn-web $(BUILD)/sevyn-bwrap
 
 check-wpe:
 	@$(WPE_PKG_CONFIG) --exists wpe-webkit-2.0 wpe-platform-2.0 \
@@ -61,6 +61,13 @@ $(BUILD)/sevyn-webd: $(SUPERVISOR_SRC) src/tab_wpe.c src/*.h | $(BUILD)
 	  -o $@ $(SUPERVISOR_SRC) src/tab_wpe.c \
 	  $$($(WPE_PKG_CONFIG) --libs wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 glib-2.0 gio-2.0) \
 	  -lm -Wl,-rpath,$(WPE_RPATH)
+
+# sevyn-bwrap: bubblewrap-compatible chroot sandbox launcher.
+# Upstream bwrap pivot_root always EINVALs on the initramfs
+# rootfs (Browser round 9, QEMU-proven); this is staged as
+# /usr/bin/bwrap in the image, upstream kept as bwrap.real.
+$(BUILD)/sevyn-bwrap: src/sevyn_bwrap.c | $(BUILD)
+	$(CC) $(STD) $(CFLAGS) $(WARN) -Wno-format-truncation -o $@ src/sevyn_bwrap.c
 
 $(BUILD)/sevyn-web: src/cli.c src/json.c src/util.c src/proto.c src/*.h | $(BUILD)
 	$(CC) $(STD) $(CFLAGS) $(WARN) -o $@ src/cli.c src/json.c src/util.c src/proto.c -lm
@@ -85,9 +92,10 @@ syntax: | $(BUILD)
 	@echo "syntax: tab_wpe.c OK against stub headers (real headers win)"
 
 test: $(BUILD)/sevyn-webd-test $(BUILD)/sevyn-web $(BUILD)/test-unit \
-      $(BUILD)/test-frame-client syntax
+      $(BUILD)/test-frame-client $(BUILD)/sevyn-bwrap syntax
 	./$(BUILD)/test-unit
 	bash tests/run-tests.sh
+	bash tests/test-bwrap.sh ./$(BUILD)/sevyn-bwrap
 
 clean:
 	rm -rf $(BUILD)

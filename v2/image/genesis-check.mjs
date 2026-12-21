@@ -1415,10 +1415,10 @@ async function main() {
     socketUp <= SOCKET_UP_BUDGET_MS,
     `socket_up_ms=${socketUp} (budget ${SOCKET_UP_BUDGET_MS})`,
   );
-  // Browser pivot_root: the rbind that lets WebKit's bwrap sandbox
-  // pivot away from the initramfs rootfs lives in sevyn-webd's
-  // private mount namespace and self-tests there; its markers land
-  // in the web log (/data/logs/sevyn-webd.log), not the boot log.
+  // Browser sandbox: sevyn-bwrap (chroot launcher, round 9 —
+  // upstream bwrap pivot_root always EINVALs from the initramfs
+  // rootfs) self-tests as sevyn-web; its markers land in the web
+  // log (/data/logs/sevyn-webd.log), not the boot log.
   // The global early-init bind of / hung the GF65 on the boot
   // console with no desktop (b593a5f, 2026-12-20) — assert that
   // marker never returns to the boot log. Desktop reaching first
