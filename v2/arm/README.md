@@ -65,10 +65,21 @@ shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
   arm64 CI job via `build-deps.sh` (aarch64 hermesc assert, phone
   bytecode compile). QEMU aarch64 geometry/layout proof (full
   framebuffer screenshot not claimed). Note 10 stays stock.
-- **A2b:** Pi hardware boot + Wi-Fi/Store, unlockable phone
-  hardware for real telephony (texts + calls).
-- **A3:** TV shell on Pi/stick.
-- **A4:** Tablet touch shell.
+- **A3 (this slice):** TV shell (`TvShell.tsx`: left-rail launcher,
+  D-pad focus model, overscan-safe layout, media apps first) +
+  tablet touch shell (`TabletShell.tsx`: larger targets, glass
+  dock, split-view-ready, on-screen keyboard hook), both shared
+  tokens/theme/icons/Wallpaper, `tv.js`/`tablet.js` bundle entries.
+  Pi Wi-Fi staging (`pi-wifi-staging.py`: brcmfmac firmware list +
+  credential-free wpa template, missing firmware reported honestly).
+  Store per-arch variants (`store-arch.py`: pure-RN `.sevyn` installs
+  everywhere, native bundles refused on arch mismatch, install
+  smoke validator). OnePlus 6T A6013 bring-up path
+  (`oneplus6t/`: mainline kernel config fragment, SDM845 DT,
+  freedreno, ModemManager/QMI, fastboot boot-image plan + recovery;
+  no purchase, no flashing, hardware not proven).
+- **A4:** Pi hardware boot + OnePlus 6T hardware bring-up (once
+  bought), real telephony (texts + calls).
 
 ## A0: what CI proves
 

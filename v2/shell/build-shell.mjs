@@ -120,3 +120,6 @@ await buildEntry("src/dialog-main.tsx", "dialog");
 // ARM A1 phone shell (src/phone-main.tsx -> phone.js/phone.hbc):
 // lock/home/texts/calls core for QEMU aarch64 + Pi; desktop unchanged.
 await buildEntry("src/phone-main.tsx", "phone");
+// ARM A3 TV + tablet shells (left-rail TV, touch tablet).
+await buildEntry("src/tv-main.tsx", "tv");
+await buildEntry("src/tablet-main.tsx", "tablet");
