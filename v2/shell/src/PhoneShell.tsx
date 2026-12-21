@@ -251,7 +251,7 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
         </Text>
         <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>
           {isTelephony && !telephonyRef.current.hasModem
-            ? "No modem on this device — texts and calls need telephony hardware."
+            ? "No modem on this device — texts and calls need telephony hardware (ModemManager/QMI on OnePlus 6T; VoLTE audio unproven)."
             : "Coming with the phone app bundle."}
         </Text>
         <Pressable

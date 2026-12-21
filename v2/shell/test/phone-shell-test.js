@@ -9,6 +9,8 @@ const {
   PHONE_APPS,
   createPhoneShell,
   createTelephony,
+  createMmcliTelephony,
+  validNumber,
   PHONE_DOCK_APPS,
   formatPhoneClock,
   formatPhoneDate,
@@ -124,6 +126,31 @@ check("A2 passcode: host verify only, lockout, unavailable honest", () => {
   assert.equal(none.press("1").state, "unavailable");
 });
 
-telephonyChecks().then(() => {
+async function a4Checks() {
+  const t = createTelephony(null);
+  assert.equal(t.volteAudio, "unproven");
+  for (const v of [() => t.answerCall(), () => t.hangupCall(), () => t.signalState(), () => t.listMessages()]) {
+    await assert.rejects(v, (e) => e.code === "no-modem");
+  }
+  await assert.rejects(() => createTelephony({placeCall: async () => {}}).placeCall("abc"), (e) => e.code === "invalid-number");
+  assert.ok(validNumber("+1 555-0100") && !validNumber("x"));
+  const seen = [];
+  const mm = createMmcliTelephony(async (argv) => {
+    seen.push(argv);
+    return JSON.stringify({ ok: true, signal: "72" });
+  });
+  assert.equal(mm.hasModem, true);
+  await mm.sendText("5550100", "hi");
+  await mm.signalState();
+  assert.deepEqual(seen[0], ["telephony", "send", "--to", "5550100", "--body", "hi"]);
+  const noModem = createMmcliTelephony(async () =>
+    JSON.stringify({ ok: false, code: "no-modem", error: "none" }));
+  await assert.rejects(() => noModem.placeCall("5550100"), (e) => e.code === "no-modem");
+  assert.equal(createMmcliTelephony(null).hasModem, false);
+  passed++;
+  console.log("ok - A4 telephony verbs, mmcli backend, honest no-modem/VoLTE");
+}
+
+telephonyChecks().then(a4Checks).then(() => {
   console.log(passed + " phone-shell checks passed");
 });

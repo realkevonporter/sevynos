@@ -1847,6 +1847,27 @@ static int fetch_feed(struct feed *feed, char *err, size_t errcap)
         free(text);
         return -1;
     }
+    /* ARM A4: arch-mismatch refusal. Feed "arch" must match this
+     * device's build arch; legacy feeds without arch are x86-only,
+     * so an aarch64 device refuses them and vice versa. */
+    {
+        const char *arch = json_str(json_obj_get(v, "arch"));
+        const char *device_arch =
+#if defined(__aarch64__)
+            "aarch64";
+#else
+            "x86" "_64";
+#endif
+        if (!arch || !*arch) arch = "x86" "_64";
+        if (strcmp(arch, device_arch) != 0) {
+            snprintf(err, errcap,
+                     "arch mismatch: feed is %s, device is %s", arch,
+                     device_arch);
+            json_free(v);
+            free(text);
+            return -1;
+        }
+    }
     if (strcmp(channel, g_channel) != 0) {
         snprintf(err, errcap,
                  "channel mismatch: feed is %s, device is %s", channel,
