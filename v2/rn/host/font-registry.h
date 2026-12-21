@@ -39,6 +39,15 @@ class FontRegistry {
   // the file cannot be loaded; never throws.
   bool loadFile(const std::string& path, bool isEmoji = false);
 
+  // Load one font file and also register it under `alias` (the family
+  // name JS asked for, e.g. expo-font loadAsync({'MyFont': asset})).
+  // Internal family + file stem register as in loadFile. False when
+  // the file cannot be loaded.
+  bool loadFileAs(const std::string& path, const std::string& alias);
+
+  // True when `family` resolves to a registered face (aliases incl.).
+  bool has(const std::string& family) const { return find(family) != nullptr; }
+
   // Load every .ttf/.otf in dir (non-recursive). A missing dir is a
   // no-op — most bundles ship no fonts. Returns faces loaded.
   int loadDir(const std::string& dir);

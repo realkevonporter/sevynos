@@ -1247,6 +1247,17 @@ void FabricRuntime::loadBundledFonts(const std::string& bundleDir) {
     impl_->textLayoutManager->loadBundledFonts(bundleDir);
 }
 
+bool FabricRuntime::loadFontAs(const std::string& path,
+                               const std::string& family) {
+  return impl_ && impl_->textLayoutManager &&
+         impl_->textLayoutManager->loadFontAs(path, family);
+}
+
+bool FabricRuntime::hasFont(const std::string& family) {
+  return impl_ && impl_->textLayoutManager &&
+         impl_->textLayoutManager->hasFont(family);
+}
+
 facebook::jsi::Value FabricRuntime::getTurboModule(
     facebook::jsi::Runtime& runtime, const std::string& name) {
   using namespace facebook::react;

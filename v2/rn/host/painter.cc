@@ -688,6 +688,15 @@ void Painter::loadBundledFonts(const std::string& bundleDir) {
             bundleDir.c_str());
 }
 
+bool Painter::loadFontAs(const std::string& path,
+                         const std::string& family) {
+  return registry_ && registry_->loadFileAs(path, family);
+}
+
+bool Painter::hasFont(const std::string& family) const {
+  return registry_ && registry_->has(family);
+}
+
 float Painter::clipCoverage(int px, int py) const {
   float cov = 1.0f;
   for (const Clip& c : clips_) {

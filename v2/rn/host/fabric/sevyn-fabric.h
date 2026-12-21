@@ -127,6 +127,9 @@ class FabricRuntime {
   // the host once per bundle, before it evaluates, so measure and
   // paint agree on every family. A no-op when there is no runtime.
   __attribute__((weak)) void loadBundledFonts(const std::string& bundleDir);
+  __attribute__((weak)) bool loadFontAs(const std::string& path,
+                                        const std::string& family);
+  __attribute__((weak)) bool hasFont(const std::string& family);
 
   // The host side of react-native's TurboModuleRegistry (W5). Returns
   // the JSI object for a TurboModule the host provides natively, or
