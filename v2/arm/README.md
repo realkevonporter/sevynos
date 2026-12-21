@@ -52,9 +52,21 @@ shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
   shared tokens, honest `no-modem` telephony), a `phone.js` bundle
   entry, QEMU aarch64 smoke in CI, and the Pi image layout planner
   (`pi-image-layout.py`: FAT32 firmware + A/B rootfs + data, dry-run).
-- **A2:** Pi 4/5 bootable image (firmware partition, arm64 kernel +
-  DTBs, Genesis on HDMI), phone shell on device, Wi-Fi, Store;
-  unlockable phone hardware for real telephony (texts + calls).
+- **A2 (this slice):** Pi 4/5 bootable image builder
+  (`build-pi-image.py`: pinned raspberrypi/firmware commit, FAT32
+  firmware + A/B rootfs + data GPT image, config/cmdline init to
+  phone lock/home, staged arm64 Genesis + RN host + phone bundle,
+  manifest with firmware/staged sha256; CI builds + GPT-verifies
+  with honestly-labeled offline placeholder firmware — Pi hardware
+  boot not claimed until a Pi exists). Phone shell polish: live
+  clock/date, passcode pad via host `Sevyn.verifyPasscode` (host
+  lockout), real shared app icons, BlurView glass dock, shared
+  Wallpaper, honest battery (absent on QEMU = no fake %). Hermes
+  arm64 CI job via `build-deps.sh` (aarch64 hermesc assert, phone
+  bytecode compile). QEMU aarch64 geometry/layout proof (full
+  framebuffer screenshot not claimed). Note 10 stays stock.
+- **A2b:** Pi hardware boot + Wi-Fi/Store, unlockable phone
+  hardware for real telephony (texts + calls).
 - **A3:** TV shell on Pi/stick.
 - **A4:** Tablet touch shell.
 

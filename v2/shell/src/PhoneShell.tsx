@@ -1,19 +1,25 @@
-// SevynOS ARM A1 — phone shell (lock / home / texts / calls core).
-//
-// Same shared core as the desktop shell: same renderer host
-// components, same tokens (via phone-shell-model layout), same theme
-// colours. Only the form factor differs — full-screen apps, a home
-// grid + dock, no windows/top bar. Telephony is honest: on QEMU/Pi
-// there is no modem, so Messages/Phone say so instead of faking a
-// sent text or a connected call (createTelephony rejects no-modem).
+// SevynOS ARM A2 — phone shell (lock / home / texts / calls core).
+// Same shared core as desktop: tokens, theme, Wallpaper, app icons
+// (icons.ts staged paths), BlurView glass dock, host verifyPasscode
+// (host enforces lockout). Telephony/battery honest-absent on
+// QEMU/Pi: no fake modem, no fake battery %.
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
+import { View, Text, Pressable, Image, BlurView } from "./host";
 import { colorsFor, type ThemeMode } from "./theme";
+import { Wallpaper } from "./Wallpaper";
+import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
+import { appIconPath } from "./icons";
+import { getStatusSnapshot, subscribeStatus } from "../../rn/renderer/sevyn-renderer";
 import {
   PHONE_APPS,
+  PHONE_DOCK_APPS,
+  batteryLabel,
+  createPasscodeEntry,
   createPhoneShell,
   createTelephony,
+  formatPhoneClock,
+  formatPhoneDate,
   phoneLayout,
 } from "./phone-shell-model";
 
@@ -23,15 +29,98 @@ export interface PhoneShellProps {
   mode?: ThemeMode;
 }
 
+function readSetting(key: string): string | null {
+  try {
+    const raw = Sevyn.exec("sevyn settings get " + key);
+    const nl = raw.indexOf("\n");
+    if (nl < 0) return null;
+    const m = raw.slice(nl + 1).match(new RegExp(key + "=([^\\s]+)"));
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
 export function PhoneShell(props: PhoneShellProps): React.ReactElement {
   const mode = props.mode ?? "dark";
   const colors = colorsFor(mode);
   const layout = phoneLayout(props.width, props.height);
   const shellRef = React.useRef(createPhoneShell());
   const telephonyRef = React.useRef(createTelephony(null));
+  const passcodeRef = React.useRef(
+    createPasscodeEntry(
+      typeof Sevyn.verifyPasscode === "function"
+        ? (code: string) => Sevyn.verifyPasscode(code)
+        : null,
+    ),
+  );
   const [, setTick] = React.useState(0);
   const rerender = () => setTick((t) => t + 1);
   const shell = shellRef.current;
+  const [now, setNow] = React.useState(() => new Date());
+  const [padShown, setPadShown] = React.useState(false);
+  const [padMessage, setPadMessage] = React.useState("");
+  const status = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot) as Record<
+    string,
+    string | undefined
+  >;
+  const battery = batteryLabel(status);
+  const [wallpaperStyle] = React.useState(() =>
+    normalizeWallpaperStyle(readSetting("wallpaperStyle")),
+  );
+  const [wallpaperColor] = React.useState(() =>
+    normalizeWallpaperColor(readSetting("wallpaperColor")),
+  );
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => setNow(new Date()), 1000);
+    return () => clearTimeout(timer);
+  }, [now]);
+
+  const pressDigit = (d: string) => {
+    const res = passcodeRef.current.press(d);
+    if (res.state === "unlocked") {
+      setPadMessage("");
+      setPadShown(false);
+      shell.unlock();
+    } else if (res.state === "wrong") {
+      setPadMessage(
+        res.retryAfter && res.retryAfter > 0
+          ? "Try again in " + res.retryAfter + " seconds"
+          : "Wrong passcode",
+      );
+    } else if (res.state === "locked-out") {
+      setPadMessage("Try again in " + res.retryAfter + " seconds");
+    } else if (res.state === "unavailable") {
+      setPadMessage("No passcode set on this device");
+    } else if (res.state === "error") {
+      setPadMessage("Passcode unavailable");
+    } else {
+      setPadMessage("");
+    }
+    rerender();
+  };
+
+  const appTile = (appId: string, size: number) => {
+    const app = PHONE_APPS.find((a) => a.id === appId);
+    if (!app) return null;
+    return (
+      <Pressable
+        key={app.id}
+        onPress={() => {
+          shell.openApp(app.id);
+          rerender();
+        }}
+        style={{ width: size, height: size + 20, alignItems: "center", justifyContent: "center" }}
+      >
+        <Image
+          source={appIconPath(app.iconId, mode)}
+          style={{ width: size - 12, height: size - 12, borderRadius: layout.radius }}
+        />
+        <Text style={{ color: colors.textPrimary, fontSize: 12 }}>{app.label}</Text>
+      </Pressable>
+    );
+  };
 
   const statusBar = (
     <View
@@ -48,21 +137,19 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
         paddingRight: layout.margin,
       }}
     >
-      <Text style={{ color: colors.textPrimary, fontSize: 15 }}>SevynOS</Text>
+      <Text style={{ color: colors.textPrimary, fontSize: 15 }}>{formatPhoneClock(now)}</Text>
       <Text style={{ color: colors.textSecondary, fontSize: 13 }}>
-        {telephonyRef.current.hasModem ? "Cellular" : "No modem"}
+        {(telephonyRef.current.hasModem ? "Cellular" : "No modem") +
+          (battery ? "  " + battery : "")}
       </Text>
     </View>
   );
 
   let body: React.ReactElement;
   if (shell.screen === "lock") {
+    const digits = passcodeRef.current.digits;
     body = (
-      <Pressable
-        onPress={() => {
-          shell.unlock();
-          rerender();
-        }}
+      <View
         style={{
           position: "absolute",
           left: 0,
@@ -70,14 +157,79 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
           width: layout.width,
           height: layout.height - layout.statusBarHeight,
           alignItems: "center",
-          justifyContent: "center",
         }}
       >
-        <Text style={{ color: colors.textPrimary, fontSize: 56 }}>SevynOS</Text>
-        <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>
-          Tap to unlock
+        <Text style={{ color: colors.textSecondary, fontSize: 17, marginTop: 48 }}>
+          {formatPhoneDate(now)}
         </Text>
-      </Pressable>
+        <Text style={{ color: colors.textPrimary, fontSize: 72 }}>{formatPhoneClock(now)}</Text>
+        {!padShown ? (
+          <Pressable
+            onPress={() => {
+              if (passcodeRef.current.available) setPadShown(true);
+              else shell.unlock();
+              rerender();
+            }}
+            style={{
+              height: layout.touchTarget,
+              alignItems: "center",
+              justifyContent: "center",
+              marginTop: 120,
+            }}
+          >
+            <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>
+              {passcodeRef.current.available ? "Tap to enter passcode" : "Tap to unlock"}
+            </Text>
+          </Pressable>
+        ) : (
+          <View style={{ alignItems: "center", marginTop: 24 }}>
+            <Text style={{ color: colors.textPrimary, fontSize: 20 }}>
+              {"●".repeat(digits.length) + "○".repeat(6 - digits.length)}
+            </Text>
+            {padMessage ? (
+              <Text style={{ color: colors.textSecondary, fontSize: 14 }}>{padMessage}</Text>
+            ) : null}
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                width: 264,
+                justifyContent: "center",
+                marginTop: 16,
+              }}
+            >
+              {["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "DEL"].map((d) =>
+                d === "" ? (
+                  <View key="blank" style={{ width: 72, height: 72, margin: 8 }} />
+                ) : (
+                  <Pressable
+                    key={d}
+                    onPress={() => {
+                      if (d === "DEL") {
+                        passcodeRef.current.delete();
+                        rerender();
+                      } else pressDigit(d);
+                    }}
+                    style={{
+                      width: 72,
+                      height: 72,
+                      margin: 8,
+                      borderRadius: 36,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: colors.surface,
+                    }}
+                  >
+                    <Text style={{ color: colors.textPrimary, fontSize: d === "DEL" ? 14 : 28 }}>
+                      {d}
+                    </Text>
+                  </Pressable>
+                ),
+              )}
+            </View>
+          </View>
+        )}
+      </View>
     );
   } else if (shell.screen === "app" && shell.app) {
     const app = PHONE_APPS.find((a) => a.id === shell.app);
@@ -127,37 +279,37 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
           left: 0,
           top: layout.statusBarHeight,
           width: layout.width,
-          height: layout.height - layout.statusBarHeight - layout.homeIndicatorHeight,
+          height:
+            layout.height - layout.statusBarHeight - layout.homeIndicatorHeight - layout.dockHeight,
           paddingLeft: layout.margin,
           paddingRight: layout.margin,
           flexDirection: "row",
           flexWrap: "wrap",
         }}
       >
-        {PHONE_APPS.map((app) => (
-          <Pressable
-            key={app.id}
-            onPress={() => {
-              shell.openApp(app.id);
-              rerender();
-            }}
-            style={{
-              width: layout.iconSize,
-              height: layout.iconSize + 20,
-              marginRight: layout.gap,
-              marginBottom: layout.gap,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: colors.surface,
-              borderRadius: layout.radius,
-            }}
-          >
-            <Text style={{ color: colors.textPrimary, fontSize: 13 }}>{app.label}</Text>
-          </Pressable>
-        ))}
+        {PHONE_APPS.map((app) => appTile(app.id, layout.iconSize))}
       </View>
     );
   }
+
+  const dock =
+    shell.screen === "home" ? (
+      <BlurView
+        style={{
+          position: "absolute",
+          left: layout.margin,
+          top: layout.height - layout.homeIndicatorHeight - layout.dockHeight,
+          width: layout.width - layout.margin * 2,
+          height: layout.dockHeight,
+          borderRadius: layout.radius,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-around",
+        }}
+      >
+        {PHONE_DOCK_APPS.map((id) => appTile(id, 64))}
+      </BlurView>
+    ) : null;
 
   return (
     <View
@@ -170,8 +322,10 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
         backgroundColor: colors.background,
       }}
     >
+      <Wallpaper style={wallpaperStyle} color={wallpaperColor} />
       {statusBar}
       {body}
+      {dock}
       <View
         style={{
           position: "absolute",

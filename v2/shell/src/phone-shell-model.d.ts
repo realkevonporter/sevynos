@@ -19,6 +19,16 @@ export interface PhoneApp {
   id: string;
   label: string;
   core: boolean;
+  iconId: string;
+}
+export interface PasscodeEntry {
+  readonly digits: string;
+  readonly lockedUntil: number;
+  readonly lastError: string | null;
+  readonly available: boolean;
+  press(d: string): { state: string; count?: number; retryAfter?: number; error?: string };
+  delete(): number;
+  clear(): void;
 }
 export interface PhoneShellState {
   readonly screen: "lock" | "home" | "app";
@@ -37,5 +47,13 @@ export interface Telephony {
 export function formFactor(width: number, height: number): FormFactor;
 export function phoneLayout(width: number, height: number): PhoneLayout;
 export const PHONE_APPS: readonly PhoneApp[];
+export const PHONE_DOCK_APPS: readonly string[];
+export function formatPhoneClock(date: Date): string;
+export function formatPhoneDate(date: Date): string;
+export function batteryLabel(status: Record<string, string | undefined> | null | undefined): string | null;
+export function createPasscodeEntry(
+  verify: ((code: string) => { ok: boolean; retryAfter: number; error?: string }) | null | undefined,
+  nowFn?: () => number,
+): PasscodeEntry;
 export function createPhoneShell(): PhoneShellState;
 export function createTelephony(modem: unknown): Telephony;
