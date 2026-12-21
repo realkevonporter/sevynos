@@ -1664,11 +1664,17 @@ cp "$BUILD_TMP/shell-dist/dialog.hbc" "$STAGE/usr/share/sevyn/shell/dialog.hbc"
 # they are staged with the shell. All 15 dock icons must exist or
 # the build fails — a missing icon would silently fall back to the
 # monogram in the dock and hide a broken asset.
-for f in files terminal browser settings music photos calendar notes calculator camera video messages store calls installer; do
-  if [ ! -f "$ROOT/shell/icons/$f.png" ]; then
-    echo "error: missing app icon $ROOT/shell/icons/$f.png (run v2/shell/icons/build_icons.py)" >&2
-    exit 1
-  fi
+# All 21 APP_ICON_IDS (icons.ts) in both modes, master + every
+# variant: a missing file silently falls back to the monogram.
+for f in browser calculator calendar calls camera code files installer maps messages music notes photos radio settings solitaire store studio terminal tokrah video; do
+  for m in light dark; do
+    for v in "" hero/ large/ small/ title/; do
+      if [ ! -f "$ROOT/shell/icons/$m/$v$f.png" ]; then
+        echo "error: missing app icon $ROOT/shell/icons/$m/$v$f.png (run v2/shell/icons/build_icons.py)" >&2
+        exit 1
+      fi
+    done
+  done
 done
 # ESP slice-1 trim (2026-12-18): the bare icons/<id>.png set and the
 # bare hero/large/small/title variants are byte-identical copies of
