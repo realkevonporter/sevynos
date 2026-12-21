@@ -43,14 +43,19 @@ shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
 
 - **A0 (this slice):** CI arm64 build of Genesis + RN host core, QEMU
   aarch64 smoke, arch-neutrality audit gate. No device needed.
-- **A1:** Phone boot path — identify Kevon's Galaxy (model, carrier,
-  bootloader unlock state), kernel/DTB for that SoC, boot image,
-  Genesis to lock screen on the phone display; stock recovery path
-  documented before any flash.
-- **A2:** Phone shell + RN apps, Wi-Fi, Store install; telephony core
-  (texts + calls).
-- **A3:** Pi 4/5 image (firmware partition, arm64 kernel + DTBs,
-  Genesis on HDMI), then TV shell on Pi/stick.
+- **A1 (this slice):** Phone shell on QEMU + Pi path. Kevon's Note 10
+  is `SM-N970U1` rev 8 — bootloader unlock is impossible (no official
+  flow, paid token only worked on rev <=5), so it stays stock, no
+  flashing. A1 ships the phone shell in the shared core
+  (`v2/shell/src/PhoneShell.tsx` + `phone-shell-model.js`: lock /
+  home / texts+calls core, responsive phone tokens derived from the
+  shared tokens, honest `no-modem` telephony), a `phone.js` bundle
+  entry, QEMU aarch64 smoke in CI, and the Pi image layout planner
+  (`pi-image-layout.py`: FAT32 firmware + A/B rootfs + data, dry-run).
+- **A2:** Pi 4/5 bootable image (firmware partition, arm64 kernel +
+  DTBs, Genesis on HDMI), phone shell on device, Wi-Fi, Store;
+  unlockable phone hardware for real telephony (texts + calls).
+- **A3:** TV shell on Pi/stick.
 - **A4:** Tablet touch shell.
 
 ## A0: what CI proves

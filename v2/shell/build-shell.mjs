@@ -117,3 +117,6 @@ await buildEntry("src/main.tsx", "shell");
 await buildEntry("src/lock-main.tsx", "lock");
 await buildEntry("src/ai-overlay-main.tsx", "ai-overlay");
 await buildEntry("src/dialog-main.tsx", "dialog");
+// ARM A1 phone shell (src/phone-main.tsx -> phone.js/phone.hbc):
+// lock/home/texts/calls core for QEMU aarch64 + Pi; desktop unchanged.
+await buildEntry("src/phone-main.tsx", "phone");
