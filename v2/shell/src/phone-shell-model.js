@@ -166,6 +166,9 @@ function createPhoneShell() {
  * Telephony backend interface. `modem` is null on QEMU/Pi today.
  * Every verb rejects honestly instead of pretending success.
  */
+function validNumber(to) {
+  return typeof to === "string" && /^\+?[0-9][0-9 ()-]{2,}$/.test(to.trim());
+}
 function createTelephony(modem) {
   const unavailable = (verb) => {
     const err = new Error(
@@ -174,23 +177,64 @@ function createTelephony(modem) {
     err.code = "no-modem";
     return Promise.reject(err);
   };
+  const badNumber = () => {
+    const err = new Error("invalid phone number");
+    err.code = "invalid-number";
+    return Promise.reject(err);
+  };
+  const delegate = (verb, args) => {
+    if (!modem) return unavailable(verb);
+    if (typeof modem[verb] !== "function") return unavailable(verb);
+    return modem[verb](...args);
+  };
   return {
     get hasModem() {
       return modem != null;
     },
+    // VoLTE call audio unproven until OnePlus 6T hardware (A4 label).
+    volteAudio: "unproven",
     sendText(to, body) {
       if (!modem) return unavailable("sendText");
-      return modem.sendText(to, body);
+      if (!validNumber(to) || !body) return badNumber();
+      return delegate("sendText", [to, body]);
     },
     placeCall(to) {
       if (!modem) return unavailable("placeCall");
-      return modem.placeCall(to);
+      if (!validNumber(to)) return badNumber();
+      return delegate("placeCall", [to]);
     },
-    listConversations() {
-      if (!modem) return unavailable("listConversations");
-      return modem.listConversations();
-    },
+    answerCall() { return delegate("answerCall", []); },
+    hangupCall() { return delegate("hangupCall", []); },
+    listConversations() { return delegate("listConversations", []); },
+    listMessages() { return delegate("listMessages", []); },
+    signalState() { return delegate("signalState", []); },
   };
 }
+/**
+ * ModemManager/QMI backend (A4): run(argv) -> Promise<JSON string>
+ * from v2/arm/telephony-backend.py. No modem -> backend rejects
+ * code "no-modem"; propagated honestly, never faked.
+ */
+function createMmcliTelephony(run) {
+  if (typeof run !== "function") return createTelephony(null);
+  const call = async (verb, extra) => {
+    const out = JSON.parse(await run(["telephony", verb, ...(extra || [])]));
+    if (!out.ok) {
+      const err = new Error(out.error || verb + " failed");
+      err.code = out.code || "modem-error";
+      throw err;
+    }
+    return out;
+  };
+  return createTelephony({
+    sendText: (to, body) => call("send", ["--to", to, "--body", body]),
+    placeCall: (to) => call("call", ["--to", to]),
+    answerCall: () => call("answer"),
+    hangupCall: () => call("hangup"),
+    listConversations: () => call("messages"),
+    listMessages: () => call("messages"),
+    signalState: () => call("status"),
+  });
+}
 
-module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, createPhoneShell, createTelephony };
+module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, createPhoneShell, createTelephony, createMmcliTelephony, validNumber };

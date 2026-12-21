@@ -49,6 +49,7 @@ def main():
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--anchor", default=None)
     ap.add_argument("--channel", default="nightly")
+    ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
     args = ap.parse_args()
 
     build = Path(args.build_dir)
@@ -67,6 +68,7 @@ def main():
     feed = {
         "version": version,
         "channel": args.channel,
+        "arch": args.arch,
         "publishedAt": datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%S.000Z"),
         "releaseNotes": f"SevynOS nightly {version}.",

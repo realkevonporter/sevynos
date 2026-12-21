@@ -40,9 +40,14 @@ export interface PhoneShellState {
 }
 export interface Telephony {
   readonly hasModem: boolean;
+  readonly volteAudio: string;
   sendText(to: string, body: string): Promise<unknown>;
   placeCall(to: string): Promise<unknown>;
+  answerCall(): Promise<unknown>;
+  hangupCall(): Promise<unknown>;
   listConversations(): Promise<unknown>;
+  listMessages(): Promise<unknown>;
+  signalState(): Promise<unknown>;
 }
 export function formFactor(width: number, height: number): FormFactor;
 export function phoneLayout(width: number, height: number): PhoneLayout;
@@ -57,3 +62,5 @@ export function createPasscodeEntry(
 ): PasscodeEntry;
 export function createPhoneShell(): PhoneShellState;
 export function createTelephony(modem: unknown): Telephony;
+export function createMmcliTelephony(run: unknown): Telephony;
+export function validNumber(to: unknown): boolean;

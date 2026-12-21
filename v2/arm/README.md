@@ -78,8 +78,17 @@ shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
   (`oneplus6t/`: mainline kernel config fragment, SDM845 DT,
   freedreno, ModemManager/QMI, fastboot boot-image plan + recovery;
   no purchase, no flashing, hardware not proven).
-- **A4:** Pi hardware boot + OnePlus 6T hardware bring-up (once
-  bought), real telephony (texts + calls).
+- **A4 (this slice):** ModemManager/QMI telephony backend
+  (`telephony-backend.py` + `createMmcliTelephony`: send/call/answer/
+  hangup/messages/signal, honest `no-modem`, VoLTE audio labeled
+  unproven until 6T hardware), OnePlus 6T boot image v2 builder/
+  verifier in CI (`oneplus6t/build-boot-image.py`, synthetic payload
+  proof, `fastboot boot` RAM-first, no purchase/flashing), multi-arch
+  nightly feeds (`multi-arch-feed.py`, `make-v2-feed.py --arch`,
+  updater arch-mismatch refusal in `sevyn-updated.c`), Store per-arch
+  variants live via `store-arch.py`, harmony audit
+  (`harmony-audit.py`: shared tokens/theme/icons/Wallpaper, arch
+  baseline held). Pi/6T hardware boot still owed hardware.
 
 ## A0: what CI proves
 

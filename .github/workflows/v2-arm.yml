@@ -10,7 +10,7 @@
 # Not proven here: Hermes/Yoga/WPE arm64, phone boot (slice A1,
 # phone-first per Kevon 2026-12-21; Pi/stick/tablet after).
 # See v2/arm/README.md.
-name: SevynOS v2 ARM (A0+A1+A2+A3)
+name: SevynOS v2 ARM (A0+A1+A2+A3+A4)
 
 on:
   push:
@@ -76,6 +76,10 @@ jobs:
           node v2/shell/test/phone-shell-test.js
           node v2/shell/test/form-factor-shell-test.js
           python3 v2/arm/test-arm-a3.py
+          python3 v2/arm/test-arm-a4.py
+          python3 v2/arm/harmony-audit.py
+          python3 v2/arm/oneplus6t/build-boot-image.py --out "$RUNNER_TEMP/boot.img"
+          python3 v2/arm/oneplus6t/build-boot-image.py --verify "$RUNNER_TEMP/boot.img"
           python3 v2/arm/pi-image-layout.py --dry-run --disk-gib 16
           sudo apt-get update -qq
           sudo apt-get install -y -qq dosfstools mtools e2fsprogs fdisk
