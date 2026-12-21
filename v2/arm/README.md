@@ -10,26 +10,35 @@ One shared core, per-form-factor shells. Every desktop change from now
 on must be arch-neutral or explicitly gated: no x86_64 assumptions in
 shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
 
-## Targets (in order)
+## Targets (in order — phone first, Kevon 2026-12-21)
 
-1. **Raspberry Pi 4/5 (aarch64)** — first boot target. V3D/Mesa GPU,
-   HDMI, USB, redistributable Wi-Fi/BT firmware; doubles as the TV-stick
-   / Sevyn Auto prototype.
-2. **TV stick / box (aarch64)** — same image family, TV shell (left rail).
-3. **Tablet** — touch shell variant of desktop.
-4. **Phone** — last; core = texts + calls first. Modem/telephony is
-   the long pole, not the shell.
+1. **Phone (aarch64)** — first boot target; Kevon has a Samsung Galaxy
+   to test on (exact model TBD — A1 starts by identifying it). Core =
+   texts + calls first. Honest constraints: bootloader unlock varies
+   by model/carrier (US carrier Galaxies are often locked for good),
+   Samsung Knox trips on custom images, modem/telephony drivers are
+   the long pole. Nothing gets flashed until the exact model, unlock
+   state, and a recovery path back to stock are known — no bricking
+   the test phone.
+2. **Raspberry Pi 4/5 (aarch64)** — V3D/Mesa GPU, HDMI, USB,
+   redistributable Wi-Fi/BT firmware; doubles as the TV-stick /
+   Sevyn Auto prototype.
+3. **TV stick / box (aarch64)** — same image family, TV shell (left rail).
+4. **Tablet** — touch shell variant of desktop.
 
 ## Slices
 
 - **A0 (this slice):** CI arm64 build of Genesis + RN host core, QEMU
   aarch64 smoke, arch-neutrality audit gate. No device needed.
-- **A1:** Pi 4/5 image — firmware partition (FAT32: start4.elf,
-  fixup4.dat, config.txt, cmdline.txt), arm64 kernel + DTBs,
-  initramfs, Genesis to lock screen on HDMI.
-- **A2:** Shell + dock + RN apps on Pi, Wi-Fi, Store install.
-- **A3:** TV shell on Pi/stick; tablet touch shell.
-- **A4:** Phone shell + telephony core (texts/calls).
+- **A1:** Phone boot path — identify Kevon's Galaxy (model, carrier,
+  bootloader unlock state), kernel/DTB for that SoC, boot image,
+  Genesis to lock screen on the phone display; stock recovery path
+  documented before any flash.
+- **A2:** Phone shell + RN apps, Wi-Fi, Store install; telephony core
+  (texts + calls).
+- **A3:** Pi 4/5 image (firmware partition, arm64 kernel + DTBs,
+  Genesis on HDMI), then TV shell on Pi/stick.
+- **A4:** Tablet touch shell.
 
 ## A0: what CI proves
 
@@ -45,7 +54,7 @@ shell, apps, `.sevyn` bundles, Store, agent actions, or image scripts.
   `qemu-aarch64` — proves the cross toolchain + emulator path A1's
   boot smoke will use.
 
-Not proven by A0: Hermes/Yoga/WPE arm64 builds, V3D GBM, Pi boot.
+Not proven by A0: Hermes/Yoga/WPE arm64 builds, phone GPU/boot.
 Those are A1.
 
 ## Arch-neutrality audit
@@ -72,7 +81,8 @@ Today: one feed, `nightly/updates-v2.json`, x86_64 only. Design:
   `"arch"` does not match — an arm64 image can never be offered to an
   x86 device or vice versa.
 - A/B slot layout is arch-neutral; only the boot partition differs
-  (ESP/GRUB on x86, Pi firmware partition on Pi).
+  (ESP/GRUB on x86, Android boot image on phone, Pi firmware
+  partition on Pi).
 - Store: pure-RN `.sevyn` bundles are arch-neutral (Hermes bytecode)
   and install everywhere; bundles with native code declare `arch` in
   the manifest and the catalog serves per-arch variants under one

@@ -7,7 +7,8 @@
 #                     aarch64-unknown-linux-gnu and runs the RN host
 #                     stub under qemu-aarch64 (the emulator path A1's
 #                     boot smoke will use).
-# Not proven here: Hermes/Yoga/WPE arm64, V3D GBM, Pi boot (slice A1).
+# Not proven here: Hermes/Yoga/WPE arm64, phone boot (slice A1,
+# phone-first per Kevon 2026-12-21; Pi/stick/tablet after).
 # See v2/arm/README.md.
 name: SevynOS v2 ARM (A0)
 
@@ -106,5 +107,5 @@ jobs:
         run: |
           BIN=v2/rn/host-rs/target/aarch64-unknown-linux-gnu/release/sevyn-rn-host
           file "$BIN" | grep -q "ARM aarch64"
-          qemu-aarch64 -L /usr/aarch64-linux-gnu "$BIN"
+          qemu-aarch64-static -L /usr/aarch64-linux-gnu "$BIN"
           echo "A0 qemu-aarch64 smoke ok"
