@@ -83,6 +83,14 @@ const char* kVertexShader =
     "  v_screen = sp;\n"
     "}\n";
 
+// Fragment precision: highp where available. mediump is fp16 on
+// many GPUs; v_pos reaches ~1000px, where fp16 quantizes to
+// ~0.5-1px steps, so the SDF distance (and every rounded corner /
+// clip edge) came out stepped/aliased on the GF65 (2026-12-21
+// photos) even though the AA band itself is 1.5px. highp keeps
+// the distance smooth; mediump remains the fallback only where
+// the GPU has no highp fragment support.
+//
 // Rounded-rect SDF coverage, shared by both fragment shaders:
 // the rect fill's own corners, the image mask (borderRadius on an
 // Image), and rounded clips (overflow:"hidden" on a rounded
@@ -122,7 +130,11 @@ const char* kRoundedSdfGlsl =
 // gradient. The stop arrays are sized to
 // DrawOp::kMaxGradientStops; producers resample beyond that.
 const char* kRectFragmentShader =
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
     "precision mediump float;\n"
+    "#endif\n"
     "varying vec2 v_uv;\n"
     "varying vec2 v_pos;\n"
     "uniform vec4 u_color;\n"
@@ -192,7 +204,11 @@ const char* kRectFragmentMain =
 // set and multiplies by the raw coverage — exactly like mode 0's
 // single pass, but per channel.
 const char* kTexFragmentShader =
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
     "precision mediump float;\n"
+    "#endif\n"
     "varying vec2 v_uv;\n"
     "varying vec2 v_pos;\n"
     "varying vec2 v_screen;\n"
@@ -268,7 +284,11 @@ const char* kTexFragmentMain =
 // the window surface. One fullscreen quad, 1:1 texels, NEAREST
 // sampling — no filtering, no blur. (L2 gamma.)
 const char* kBlitFragmentShader =
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
     "precision mediump float;\n"
+    "#endif\n"
     "varying vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "vec3 linToSrgb(vec3 c) {\n"
