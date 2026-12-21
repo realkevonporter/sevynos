@@ -52,15 +52,73 @@ function phoneLayout(width, height) {
 
 /** Home-screen apps: texts + calls core first (Kevon: mobile core). */
 const PHONE_APPS = Object.freeze([
-  { id: "messages", label: "Messages", core: true },
-  { id: "phone", label: "Phone", core: true },
-  { id: "browser", label: "Browser", core: false },
-  { id: "camera", label: "Camera", core: false },
-  { id: "photos", label: "Photos", core: false },
-  { id: "music", label: "Music", core: false },
-  { id: "store", label: "Store", core: false },
-  { id: "settings", label: "Settings", core: false },
+  { id: "messages", label: "Messages", core: true, iconId: "messages" },
+  { id: "phone", label: "Phone", core: true, iconId: "calls" },
+  { id: "browser", label: "Browser", core: false, iconId: "browser" },
+  { id: "camera", label: "Camera", core: false, iconId: "camera" },
+  { id: "photos", label: "Photos", core: false, iconId: "photos" },
+  { id: "music", label: "Music", core: false, iconId: "music" },
+  { id: "store", label: "Store", core: false, iconId: "store" },
+  { id: "settings", label: "Settings", core: false, iconId: "settings" },
 ]);
+
+/** Glass dock apps (A2), same order family as desktop dock core. */
+const PHONE_DOCK_APPS = Object.freeze(["messages", "phone", "browser", "settings"]);
+
+const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+function formatPhoneClock(date) {
+  const h24 = date.getHours();
+  const h = h24 % 12 === 0 ? 12 : h24 % 12;
+  const m = String(date.getMinutes()).padStart(2, "0");
+  return h + ":" + m;
+}
+function formatPhoneDate(date) {
+  return DAYS[date.getDay()] + ", " + MONTHS[date.getMonth()] + " " + date.getDate();
+}
+/** Honest battery: null/absent data (QEMU) -> null, never a fake %. */
+function batteryLabel(status) {
+  if (!status || status.battery === undefined || status.battery === null || status.battery === "") return null;
+  const pct = Number(status.battery);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+  return Math.round(pct) + "%" + (status["battery.state"] === "charging" ? " charging" : "");
+}
+/**
+ * Passcode entry (A2): 6 digits, verified ONLY via host verify
+ * (Sevyn.verifyPasscode — host enforces escalating lockout).
+ * verify(code) -> {ok, retryAfter, error?}. No verify fn = honest
+ * "unavailable", never a fake unlock.
+ */
+function createPasscodeEntry(verify, nowFn) {
+  const now = nowFn || (() => Date.now());
+  let digits = "";
+  let lockedUntil = 0;
+  let lastError = null;
+  return {
+    get digits() { return digits; },
+    get lockedUntil() { return lockedUntil; },
+    get lastError() { return lastError; },
+    get available() { return typeof verify === "function"; },
+    press(d) {
+      if (!/^[0-9]$/.test(d)) return { state: "ignored" };
+      if (now() < lockedUntil) return { state: "locked-out", retryAfter: Math.ceil((lockedUntil - now()) / 1000) };
+      if (typeof verify !== "function") { lastError = "unavailable"; return { state: "unavailable" }; }
+      digits += d;
+      if (digits.length < 6) return { state: "entering", count: digits.length };
+      const code = digits; digits = "";
+      let res;
+      try { res = verify(code); } catch (e) { res = { ok: false, retryAfter: 0, error: "verify" }; }
+      if (res && res.ok) { lastError = null; return { state: "unlocked" }; }
+      if (res && res.error) { lastError = res.error; return { state: "error", error: res.error }; }
+      lastError = null;
+      const retry = res && res.retryAfter > 0 ? res.retryAfter : 0;
+      if (retry > 0) lockedUntil = now() + retry * 1000;
+      return { state: "wrong", retryAfter: retry };
+    },
+    delete() { digits = digits.slice(0, -1); return digits.length; },
+    clear() { digits = ""; },
+  };
+}
 
 /**
  * Phone navigation state machine.
@@ -135,4 +193,4 @@ function createTelephony(modem) {
   };
 }
 
-module.exports = { formFactor, phoneLayout, PHONE_APPS, createPhoneShell, createTelephony };
+module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, createPhoneShell, createTelephony };

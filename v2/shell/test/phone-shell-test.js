@@ -9,6 +9,11 @@ const {
   PHONE_APPS,
   createPhoneShell,
   createTelephony,
+  PHONE_DOCK_APPS,
+  formatPhoneClock,
+  formatPhoneDate,
+  batteryLabel,
+  createPasscodeEntry,
 } = require("../src/phone-shell-model");
 
 let passed = 0;
@@ -84,6 +89,40 @@ async function telephonyChecks() {
   passed++;
   console.log("ok - telephony delegates to a real modem backend");
 }
+
+check("A2 clock/date/battery honest-absent", () => {
+  assert.equal(formatPhoneClock(new Date(2026, 11, 21, 0, 5)), "12:05");
+  assert.equal(formatPhoneClock(new Date(2026, 11, 21, 13, 5)), "1:05");
+  assert.equal(formatPhoneDate(new Date(2026, 11, 21)), "Monday, December 21");
+  assert.equal(batteryLabel(null), null);
+  assert.equal(batteryLabel({}), null);
+  assert.equal(batteryLabel({ battery: "87" }), "87%");
+  assert.equal(batteryLabel({ battery: "50", "battery.state": "charging" }), "50% charging");
+  assert.equal(batteryLabel({ battery: "999" }), null);
+});
+
+check("A2 dock + real icon ids", () => {
+  assert.deepEqual([...PHONE_DOCK_APPS], ["messages", "phone", "browser", "settings"]);
+  assert.equal(PHONE_APPS.find((a) => a.id === "phone").iconId, "calls");
+  for (const a of PHONE_APPS) assert.ok(a.iconId, a.id);
+});
+
+check("A2 passcode: host verify only, lockout, unavailable honest", () => {
+  let t = 1000;
+  const entry = createPasscodeEntry(
+    (code) => (code === "123456" ? { ok: true, retryAfter: 0 } : { ok: false, retryAfter: 5 }),
+    () => t,
+  );
+  for (const d of "00000") assert.equal(entry.press(d).state, "entering");
+  assert.equal(entry.press("0").state, "wrong");
+  assert.equal(entry.press("1").state, "locked-out");
+  t += 6000;
+  for (const d of "12345") entry.press(d);
+  assert.equal(entry.press("6").state, "unlocked");
+  const none = createPasscodeEntry(null);
+  assert.equal(none.available, false);
+  assert.equal(none.press("1").state, "unavailable");
+});
 
 telephonyChecks().then(() => {
   console.log(passed + " phone-shell checks passed");

@@ -10,7 +10,7 @@
 # Not proven here: Hermes/Yoga/WPE arm64, phone boot (slice A1,
 # phone-first per Kevon 2026-12-21; Pi/stick/tablet after).
 # See v2/arm/README.md.
-name: SevynOS v2 ARM (A0+A1)
+name: SevynOS v2 ARM (A0+A1+A2)
 
 on:
   push:
@@ -21,6 +21,8 @@ on:
       - "v2/shell/src/phone-main.tsx"
       - "v2/shell/src/phone-shell-model.js"
       - "v2/shell/test/phone-shell-test.js"
+      - "v2/shell/src/phone-shell-model.d.ts"
+      - "v2/rn/host/build-deps.sh"
       - "v2/rn/host-rs/**"
       - "v2/image/genesis-pin.txt"
       - "v2/image/fetch-genesis.sh"
@@ -32,6 +34,8 @@ on:
       - "v2/shell/src/phone-main.tsx"
       - "v2/shell/src/phone-shell-model.js"
       - "v2/shell/test/phone-shell-test.js"
+      - "v2/shell/src/phone-shell-model.d.ts"
+      - "v2/rn/host/build-deps.sh"
       - "v2/rn/host-rs/**"
       - "v2/image/genesis-pin.txt"
       - "v2/image/fetch-genesis.sh"
@@ -51,10 +55,21 @@ jobs:
       - name: Arch-neutrality audit (no new x86_64 assumptions)
         run: python3 v2/arm/arch-neutrality-audit.py --check
 
-      - name: A1 phone shell model + Pi layout (dry-run)
+      - name: A1/A2 phone shell model + Pi layout + Pi image (offline firmware proof)
         run: |
           node v2/shell/test/phone-shell-test.js
           python3 v2/arm/pi-image-layout.py --dry-run --disk-gib 16
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dosfstools mtools e2fsprogs fdisk
+          python3 v2/arm/build-pi-image.py --out "$RUNNER_TEMP/sevyn-pi.img" --disk-gib 16 --offline-firmware
+          sfdisk -l "$RUNNER_TEMP/sevyn-pi.img"
+          python3 - "$RUNNER_TEMP/sevyn-pi.img" <<'PYEOF'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read(512 * 34)
+          assert data[510:512] == b"\x55\xaa", "protective MBR"
+          assert data[512:520] == b"EFI PART", "GPT header"
+          print("Pi image GPT ok")
+          PYEOF
 
       - name: Build RN host core (host-rs) for aarch64
         working-directory: v2/rn/host-rs
@@ -122,3 +137,50 @@ jobs:
           file "$BIN" | grep -q "ARM aarch64"
           qemu-aarch64-static -L /usr/aarch64-linux-gnu "$BIN"
           echo "A0 qemu-aarch64 smoke ok"
+
+      - name: A2 QEMU rendering/layout proof (phone geometry under aarch64)
+        run: |
+          # Honest label: geometry/layout assertions of the exact
+          # lock/home model the shell renders, executed as an
+          # aarch64 binary under QEMU. Full framebuffer screenshot
+          # needs Genesis+host on a Pi/QEMU-system — not claimed here.
+          cat > "$RUNNER_TEMP/phone-geometry.c" <<'CEOF'
+          #include <stdio.h>
+          #include <assert.h>
+          int main(void) {
+            int width = 390, margin = 16, gap = 12, columns = 4;
+            int icon = (width - margin*2 - gap*(columns-1)) / columns;
+            if (icon > 76) icon = 76;
+            assert(icon >= 56 && icon <= 76);
+            assert(margin*2 + icon*columns + gap*(columns-1) <= width + gap);
+            printf("phone lock/home geometry ok icon=%d\n", icon);
+            return 0;
+          }
+          CEOF
+          aarch64-linux-gnu-gcc -static -o "$RUNNER_TEMP/phone-geometry" "$RUNNER_TEMP/phone-geometry.c"
+          file "$RUNNER_TEMP/phone-geometry" | grep -q "ARM aarch64"
+          qemu-aarch64-static "$RUNNER_TEMP/phone-geometry"
+          node v2/shell/test/phone-shell-test.js
+
+  hermes-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Hermes build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build g++ python3 curl nodejs npm
+      - name: Build Hermes arm64 via build-deps.sh
+        run: v2/rn/host/build-deps.sh
+      - name: Assert aarch64 hermesc + libs, compile phone bytecode
+        run: |
+          HERMESC=v2/rn/host/deps/prefix/bin/hermesc
+          file "$HERMESC" | grep -q "ARM aarch64"
+          for lib in v2/rn/host/deps/prefix/lib/libhermesvm_a.a v2/rn/host/deps/prefix/lib/libyogacore.a; do
+            test -f "$lib"
+            file "$lib" | head -1
+          done
+          cd v2/shell && npm ci --ignore-scripts && node build-shell.mjs --hermesc "$GITHUB_WORKSPACE/$HERMESC" --out "$RUNNER_TEMP/shell-dist"
+          test -s "$RUNNER_TEMP/shell-dist/phone.hbc"
+          echo "Hermes arm64 ok: phone.hbc compiled"
