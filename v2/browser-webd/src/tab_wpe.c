@@ -960,6 +960,9 @@ static void compile_content_filter(void)
     } else {
         store_path = g_build_filename(t->state_dir, "content-filters", NULL);
     }
+    /* Store dir must exist or save fails "Internal I/O error"
+     * (GF65 2026-12-20) and every tab navigates unfiltered. */
+    g_mkdir_with_parents(store_path, 0700);
     WebKitUserContentFilterStore *store =
         webkit_user_content_filter_store_new(store_path);
     GBytes *source = g_bytes_new_take(text, strlen(text));
@@ -1389,7 +1392,6 @@ int tab_process_main(int argc, char **argv)
                            "display", t->display,
                            "network-session", t->session,
                            "user-content-manager", t->content_manager,
-                           "is-ephemeral", t->is_private,
                            NULL);
     t->wpe_view = webkit_web_view_get_wpe_view(t->view);
     fprintf(stderr, "sevyn-webd tab %s: web view created\n", t->id);
