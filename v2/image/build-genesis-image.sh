@@ -4074,6 +4074,24 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
             else
               echo "WEBD WARNING bwrap webkit-like self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest2.log 2>/dev/null)"
             fi
+            # Stage 3 (round 10, GF65 2026-12-21): the exact
+            # WebKit sequence that died EROFS — ro-bind /usr,
+            # then ro-bind the timezone file onto the existing
+            # file inside that ro bind, localtime symlink, and
+            # ro-bind-data over an existing file in a ro bind.
+            set -- --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /bin /bin
+            if [ -f /usr/share/zoneinfo/America/New_York ]; then
+              set -- "$@" --ro-bind /usr/share/zoneinfo/America/New_York /usr/share/zoneinfo/America/New_York --dir /etc --symlink /usr/share/zoneinfo/America/New_York /etc/localtime
+            fi
+            if [ -f /etc/passwd ]; then
+              set -- "$@" --ro-bind /etc/passwd /etc/passwd --ro-bind-data 3 /etc/passwd
+            fi
+            set -- "$@" --chmod 0755 /usr --dev /dev --proc /proc --tmpfs /tmp
+            if /bin/busybox timeout 5 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/bwrap "$@" /bin/busybox true 3</dev/null 2>/tmp/bwrap-selftest3.log; then
+              echo "WEBD bwrap webkit-sequence self-test ok (as sevyn-web, ro timezone + localtime symlink + ro-bind-data)"
+            else
+              echo "WEBD WARNING bwrap webkit-sequence self-test failed as sevyn-web rc=$? $(cat /tmp/bwrap-selftest3.log 2>/dev/null)"
+            fi
           else
             echo "WEBD WARNING /usr/bin/bwrap missing; WebKit sandbox helpers will fail"
           fi
@@ -4650,6 +4668,7 @@ grep -q "WEBD sandbox launcher:" "$STAGE/init" || { echo "error: staged init lac
 grep -q "WEBD bwrap sandbox self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init lacks the bwrap sandbox self-test as sevyn-web (root test proves nothing)" >&2; exit 1; }
 grep -q "apparmor_restrict_unprivileged_userns=0" "$STAGE/init" || { echo "error: staged init lacks unprivileged user-namespace enablement (bwrap No permissions, Browser signal 5)" >&2; exit 1; }
 grep -q "WEBD bwrap webkit-like self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init lacks the WebKit-like bwrap self-test as sevyn-web (pid/ipc/uts + runtime/home/dri binds)" >&2; exit 1; }
+grep -q "WEBD bwrap webkit-sequence self-test ok (as sevyn-web" "$STAGE/init" || { echo "error: staged init lacks the WebKit-sequence bwrap self-test as sevyn-web (ro timezone inside ro /usr, round 10 EROFS)" >&2; exit 1; }
 if grep -q "mount -o bind / /" "$STAGE/init"; then echo "error: staged init bind-mounts / globally (GF65 boot hang b593a5f) — sandbox belongs in sevyn-bwrap only" >&2; exit 1; fi
 if grep -q "mount -o rbind / /" "$STAGE/init"; then echo "error: staged init rbinds / onto itself (blocks unprivileged user namespaces, round 6)" >&2; exit 1; fi
 if grep -q "sevyn-webd-newroot" "$STAGE/init"; then echo "error: staged init still has pivot staging (round 9 QEMU proof: pivot_root EINVAL from rootfs, chroot staging EPERM userns) — sevyn-bwrap replaces it" >&2; exit 1; fi
