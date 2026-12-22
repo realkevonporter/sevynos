@@ -1369,9 +1369,33 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
       cp -a "$SYSROOT/$_p11" "$STAGE/$_p11"
     fi
   done
-  for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvertscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
+  # GStreamer plugin set for WPE media (Browser video/audio).
+  # YouTube on the GF65 (2026-12-22) painted but the player said
+  # "Your browser can't play this video": the old 12-plugin set
+  # staged demuxers (isomp4/matroska) with NO decoders and NO
+  # video parsers, so MSE isTypeSupported found no playable
+  # codec. The set below adds the parsers (videoparsersbad:
+  # h264parse/vp9parse), the decoders for the codecs YouTube
+  # actually serves (openh264dec for avc1, vp9dec/vp8dec for
+  # vp09/vp8, faad for mp4a AAC, opusdec, vorbisdec), the
+  # coreelements/audioresample pipeline pieces, and alsasink
+  # (autodetect had no audio sink to find). AV1 (av01) has no
+  # decoder here, so sites fall back to VP9/H.264.
+  # libgstlibav is deliberately NOT staged even though CI
+  # installs gstreamer1.0-libav: Ubuntu's libavcodec closure
+  # (libx264/libx265/libaom/SvtAv1/rav1e/jxl/dav1d/rsvg/...)
+  # is tens of MiB and would push the initramfs past the
+  # legacy-transition ESP ceiling (~481 MiB at the 476 MiB
+  # baseline; check-esp-budget.py), so the nightly guard
+  # would refuse to publish and the fix would never reach a
+  # device. The native decoders above add ~8 MB raw
+  # (~2.6 MiB zstd) instead, inside the ESP headroom.
+  # One list for both copies (multiarch + WPE prefix) so the
+  # two can never drift apart again.
+  _GST_PLUGINS="libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvertscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect libgstcoreelements libgstaudioresample libgstvpx libgstopus libgstvorbis libgstogg libgstvideoparsersbad libgstopenh264 libgstfaad libgstalsa"
+  for _gst in $_GST_PLUGINS; do
     _src="$SYSROOT/usr/lib/x86_64-linux-gnu/gstreamer-1.0/${_gst}.so"
-    [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src" >&2; exit 1; }
+    [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src (install gstreamer1.0-plugins-base/good/bad + gstreamer1.0-alsa)" >&2; exit 1; }
     cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
   done
   # Round 3: the dlopen'd modules themselves also live in the
@@ -1383,7 +1407,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # so the ESP pays once.
   mkdir -p "$STAGE/usr/share/sevyn/wpe/lib/gio/modules" "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0"
   cp -L "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/share/sevyn/wpe/lib/gio/modules/libgiognutls.so"
-  for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvertscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
+  for _gst in $_GST_PLUGINS; do
     cp -L "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/${_gst}.so" "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0/${_gst}.so"
   done
   if command -v gio-querymodules >/dev/null 2>&1; then
@@ -1407,6 +1431,27 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     "$SYSROOT/usr/lib/x86_64-linux-gnu/libgbm.so.1" \
     || { echo "error: WPE prefix closure staging/proof failed" >&2; exit 1; }
   [ -f "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] && [ ! -L "$STAGE/usr/share/sevyn/wpe/lib/libgbm.so.1" ] || { echo "error: WPE prefix libgbm.so.1 is not a real file" >&2; exit 1; }
+  # Element assert (YouTube "can't play this video", 2026-12-22):
+  # staging plugin files is not proof the elements register —
+  # a plugin whose deps do not resolve registers nothing and
+  # MSE silently reports no playable codec. Run gst-inspect
+  # against the STAGED prefix plugins only
+  # (GST_PLUGIN_SYSTEM_PATH points at the stage, so host
+  # plugins cannot mask a staging miss; the prefix-only
+  # closure proof above covers dep resolution inside the
+  # sandbox) and fail the build if any element Browser media
+  # needs is missing. Hard-fail when gst-inspect is absent:
+  # a skipped assert is how this bug shipped.
+  command -v gst-inspect-1.0 >/dev/null 2>&1 || { echo "error: gst-inspect-1.0 not on build host (install gstreamer1.0-tools); cannot prove staged GStreamer elements register" >&2; exit 1; }
+  for _gst_el in openh264dec vp9dec vp8dec opusdec vorbisdec faad h264parse vp9parse aacparse qtdemux matroskademux souphttpsrc audioconvert audioresample autoaudiosink alsasink decodebin3; do
+    GST_PLUGIN_SYSTEM_PATH="$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0" \
+    GST_PLUGIN_PATH="" \
+    GST_REGISTRY="$BUILD_TMP/gst-registry-assert.bin" \
+    LD_LIBRARY_PATH="$STAGE/usr/share/sevyn/wpe/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      gst-inspect-1.0 "$_gst_el" >/dev/null 2>&1 \
+      || { echo "error: staged GStreamer element $_gst_el does not register from the WPE prefix (Browser media would break)" >&2; exit 1; }
+  done
+  echo "GStreamer element assert passed: openh264dec vp9dec vp8dec opusdec vorbisdec faad h264parse vp9parse aacparse qtdemux matroskademux souphttpsrc audioconvert audioresample autoaudiosink alsasink decodebin3"
   strip --strip-all "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" "$STAGE/usr/bin/bwrap" 2>/dev/null || true
   # Helper proof: the libexec processes WebKit spawns per tab must
   # be staged AND executable, or the web process dies before its
