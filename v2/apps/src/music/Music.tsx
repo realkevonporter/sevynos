@@ -97,6 +97,10 @@ const SCRUB_SEGMENTS = 24;
 const VOLUME_SEGMENTS = 10;
 
 const SIDEBAR_WIDTH = 208;
+const SIDEBAR_COMPACT_WIDTH = 64;
+const SIDEBAR_COMPACT_BREAKPOINT = 760;
+const CONTROL_BAR_WRAP_BREAKPOINT = 980;
+const CONTROL_BAR_COMPACT_BREAKPOINT = 640;
 const SIDEBAR_ROW_HEIGHT = 32;
 const NOW_PLAYING_ART = 56;
 const ROW_HEIGHT = 44;
@@ -452,7 +456,12 @@ export function Music(): React.ReactElement {
   const liveRef = React.useRef({ queue, tracks, repeat: musicState.repeat });
   liveRef.current = { queue, tracks, repeat: musicState.repeat };
 
-  const contentWidth = Math.max(320, (winWidth > 0 ? winWidth : 800) - SIDEBAR_WIDTH);
+  const effectiveWinWidth = winWidth > 0 ? winWidth : 1024;
+  const compactSidebar = effectiveWinWidth < SIDEBAR_COMPACT_BREAKPOINT;
+  const sidebarWidth = compactSidebar ? SIDEBAR_COMPACT_WIDTH : SIDEBAR_WIDTH;
+  const wrapControlBar = effectiveWinWidth < CONTROL_BAR_WRAP_BREAKPOINT;
+  const compactControlBar = effectiveWinWidth < CONTROL_BAR_COMPACT_BREAKPOINT;
+  const contentWidth = Math.max(240, effectiveWinWidth - sidebarWidth);
   const gridCols = contentWidth < 560 ? 2 : 3;
   const tileSize = Math.floor(
     (contentWidth - GRID_PAD * 2 - GRID_GAP * (gridCols - 1)) / gridCols,
@@ -881,9 +890,12 @@ export function Music(): React.ReactElement {
           alignItems: "center",
           justifyContent: "center",
           flexDirection: "row",
+          flexShrink: 0,
+          minWidth: Math.max(44, label.length * 8 + 24),
         }}
       >
         <Text
+          numberOfLines={1}
           style={{
             color: primary
               ? accentResolved.onFill
@@ -915,6 +927,7 @@ export function Music(): React.ReactElement {
           borderRadius: box / 2,
           justifyContent: "center",
           alignItems: "center",
+          flexShrink: 0,
         }}
       >
         <Image
@@ -939,6 +952,7 @@ export function Music(): React.ReactElement {
           backgroundColor: accentFill,
           justifyContent: "center",
           alignItems: "center",
+          flexShrink: 0,
         }}
       >
         <Image
@@ -1086,28 +1100,37 @@ export function Music(): React.ReactElement {
           borderRadius: 16,
           flexDirection: "row",
           alignItems: "center",
-          paddingLeft: 12,
-          paddingRight: 12,
+          paddingLeft: compactSidebar ? 0 : 12,
+          paddingRight: compactSidebar ? 0 : 12,
+          justifyContent: compactSidebar ? "center" : "flex-start",
           marginTop: 4,
           backgroundColor: selected ? sidebarSelectedTint : colors.hover,
         }}
       >
         <Image
           source={{ uri: "file://" + glyph(icon) }}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          numberOfLines={1}
           style={{
-            flex: 1,
-            ...typeStyle("title3"),
-            fontWeight: selected ? "600" : "normal",
-            color: selected ? accentResolved.text : colors.textPrimary,
+            width: 20,
+            height: 20,
+            marginRight: compactSidebar ? 0 : 8,
+            flexShrink: 0,
           }}
-        >
-          {label}
-        </Text>
-        {badge !== undefined && badge !== "" ? (
+        />
+        {compactSidebar ? null : (
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              ...typeStyle("title3"),
+              fontWeight: selected ? "600" : "normal",
+              color: selected ? accentResolved.text : colors.textPrimary,
+            }}
+          >
+            {label}
+          </Text>
+        )}
+        {!compactSidebar && badge !== undefined && badge !== "" ? (
           <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
             {badge}
           </Text>
@@ -1121,10 +1144,12 @@ export function Music(): React.ReactElement {
     return (
       <View
         style={{
-          width: SIDEBAR_WIDTH,
+          width: sidebarWidth,
+          flexShrink: 0,
+          minHeight: 0,
           backgroundColor: colors.hover,
-          paddingLeft: 12,
-          paddingRight: 8,
+          paddingLeft: compactSidebar ? 8 : 12,
+          paddingRight: compactSidebar ? 8 : 8,
           paddingTop: 16,
           paddingBottom: 12,
         }}
@@ -1134,138 +1159,185 @@ export function Music(): React.ReactElement {
             ...typeStyle("title2"),
             fontWeight: "bold",
             color: colors.textPrimary,
-            paddingLeft: 12,
+            paddingLeft: compactSidebar ? 0 : 12,
             marginBottom: 12,
+            textAlign: compactSidebar ? "center" : "left",
           }}
         >
-          Music
+          {compactSidebar ? "♪" : "Music"}
         </Text>
-        <Text
-          style={{ ...typeStyle("body"), color: colors.textSecondary, paddingLeft: 12 }}
+        <ScrollView
+          style={{ flex: 1, minHeight: 0 }}
+          contentContainerStyle={{ paddingBottom: 12 }}
         >
-          Library
-        </Text>
-        {sidebarItem("Recently Added", "clock", view === "recent", () =>
-          setView("recent"),
-        )}
-        {sidebarItem("Artists", "mic", view === "artists", () => setView("artists"))}
-        {sidebarItem("Albums", "disc", view === "albums", () => setView("albums"))}
-        {sidebarItem(
-          "Songs",
-          "note",
-          view === "songs",
-          () => setView("songs"),
-          String(tracks.length),
-        )}
-        {sidebarItem("Up Next", "play", view === "upnext", () => setView("upnext"))}
-        <View
-          style={{
-            height: 1,
-            backgroundColor: colors.border,
-            marginLeft: 12,
-            marginRight: 8,
-            marginTop: 14,
-            marginBottom: 12,
-          }}
-        />
-        <Text
-          style={{ ...typeStyle("body"), color: colors.textSecondary, paddingLeft: 12 }}
-        >
-          Radio
-        </Text>
-        {sidebarItem(
-          "Stations",
-          "play",
-          view === "radio",
-          () => {
-            setView("radio");
-            loadStations();
-          },
-          stations.length > 0 ? String(stations.length) : "",
-        )}
-        <View
-          style={{
-            height: 1,
-            backgroundColor: colors.border,
-            marginLeft: 12,
-            marginRight: 8,
-            marginTop: 14,
-            marginBottom: 12,
-          }}
-        />
-        <Text
-          style={{ ...typeStyle("body"), color: colors.textSecondary, paddingLeft: 12 }}
-        >
-          Playlists
-        </Text>
-        {sidebarItem(
-          "Favorites",
-          "heart",
-          view === "favorites",
-          () => setView("favorites"),
-          favCount > 0 ? String(favCount) : "",
-        )}
-        {musicState.playlists.map((p) =>
-          sidebarItem(
-            p.name,
-            "note",
-            view === "playlist" && playlistId === p.id,
-            () => {
-              setPlaylistId(p.id);
-              setView("playlist");
-            },
-            p.tracks.length > 0 ? String(p.tracks.length) : "",
-          ),
-        )}
-        {namingPlaylist ? (
-          <View style={{ marginTop: 12, paddingLeft: 4, paddingRight: 4 }}>
-            <TextInput
-              value={newPlaylistName}
-              onChangeText={setNewPlaylistName}
-              placeholder="Playlist name"
-              autoCapitalize="words"
-              returnKeyType="done"
-              onSubmitEditing={() => {
-                updateMusicState(createPlaylist(musicState, newPlaylistName));
-                setNewPlaylistName("");
-                setNamingPlaylist(false);
-              }}
+          {compactSidebar ? null : (
+            <Text
               style={{
-                height: 32,
-                borderRadius: 8,
-                backgroundColor: colors.sunken,
-                paddingLeft: 10,
-                paddingRight: 10,
                 ...typeStyle("body"),
-                color: colors.textPrimary,
+                color: colors.textSecondary,
+                paddingLeft: 12,
               }}
-            />
-            <View style={{ flexDirection: "row", marginTop: 8 }}>
-              <View style={{ marginRight: 8 }}>
-                {controlButton(
-                  "Create",
-                  () => {
-                    updateMusicState(createPlaylist(musicState, newPlaylistName));
-                    setNewPlaylistName("");
-                    setNamingPlaylist(false);
-                  },
-                  { primary: true },
-                )}
+            >
+              Library
+            </Text>
+          )}
+          {sidebarItem("Recently Added", "clock", view === "recent", () =>
+            setView("recent"),
+          )}
+          {sidebarItem("Artists", "mic", view === "artists", () => setView("artists"))}
+          {sidebarItem("Albums", "disc", view === "albums", () => setView("albums"))}
+          {sidebarItem(
+            "Songs",
+            "note",
+            view === "songs",
+            () => setView("songs"),
+            String(tracks.length),
+          )}
+          {sidebarItem("Up Next", "play", view === "upnext", () => setView("upnext"))}
+          <View
+            style={{
+              height: 1,
+              backgroundColor: colors.border,
+              marginLeft: 12,
+              marginRight: 8,
+              marginTop: 14,
+              marginBottom: 12,
+            }}
+          />
+          {compactSidebar ? null : (
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: colors.textSecondary,
+                paddingLeft: 12,
+              }}
+            >
+              Radio
+            </Text>
+          )}
+          {sidebarItem(
+            "Stations",
+            "play",
+            view === "radio",
+            () => {
+              setView("radio");
+              loadStations();
+            },
+            stations.length > 0 ? String(stations.length) : "",
+          )}
+          <View
+            style={{
+              height: 1,
+              backgroundColor: colors.border,
+              marginLeft: 12,
+              marginRight: 8,
+              marginTop: 14,
+              marginBottom: 12,
+            }}
+          />
+          {compactSidebar ? null : (
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: colors.textSecondary,
+                paddingLeft: 12,
+              }}
+            >
+              Playlists
+            </Text>
+          )}
+          {sidebarItem(
+            "Favorites",
+            "heart",
+            view === "favorites",
+            () => setView("favorites"),
+            favCount > 0 ? String(favCount) : "",
+          )}
+          {musicState.playlists.map((p) =>
+            sidebarItem(
+              p.name,
+              "note",
+              view === "playlist" && playlistId === p.id,
+              () => {
+                setPlaylistId(p.id);
+                setView("playlist");
+              },
+              p.tracks.length > 0 ? String(p.tracks.length) : "",
+            ),
+          )}
+          {namingPlaylist && !compactSidebar ? (
+            <View style={{ marginTop: 12, paddingLeft: 4, paddingRight: 4 }}>
+              <TextInput
+                value={newPlaylistName}
+                onChangeText={setNewPlaylistName}
+                placeholder="Playlist name"
+                autoCapitalize="words"
+                returnKeyType="done"
+                onSubmitEditing={() => {
+                  updateMusicState(createPlaylist(musicState, newPlaylistName));
+                  setNewPlaylistName("");
+                  setNamingPlaylist(false);
+                }}
+                style={{
+                  height: 32,
+                  borderRadius: 8,
+                  backgroundColor: colors.sunken,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  ...typeStyle("body"),
+                  color: colors.textPrimary,
+                }}
+              />
+              <View style={{ flexDirection: "row", marginTop: 8 }}>
+                <View style={{ marginRight: 8 }}>
+                  {controlButton(
+                    "Create",
+                    () => {
+                      updateMusicState(createPlaylist(musicState, newPlaylistName));
+                      setNewPlaylistName("");
+                      setNamingPlaylist(false);
+                    },
+                    { primary: true },
+                  )}
+                </View>
+                {controlButton("Cancel", () => {
+                  setNewPlaylistName("");
+                  setNamingPlaylist(false);
+                })}
               </View>
-              {controlButton("Cancel", () => {
-                setNewPlaylistName("");
-                setNamingPlaylist(false);
+            </View>
+          ) : (
+            <View
+              style={{
+                marginTop: 12,
+                paddingLeft: compactSidebar ? 0 : 4,
+                alignItems: compactSidebar ? "center" : "flex-start",
+              }}
+            >
+              {controlButton(compactSidebar ? "+" : "New Playlist", () => {
+                if (compactSidebar) {
+                  updateMusicState(
+                    createPlaylist(
+                      musicState,
+                      "Playlist " + String(musicState.playlists.length + 1),
+                    ),
+                  );
+                } else {
+                  setNamingPlaylist(true);
+                }
               })}
             </View>
-          </View>
-        ) : (
-          <View style={{ marginTop: 12, paddingLeft: 4 }}>
-            {controlButton("New Playlist", () => setNamingPlaylist(true))}
-          </View>
-        )}
-        <View style={{ flex: 1 }} />
-        <View style={{ paddingLeft: 4 }}>
-          {controlButton("Rescan Library", () => {
+          )}
+        </ScrollView>
+        <View
+          style={{
+            paddingLeft: compactSidebar ? 0 : 4,
+            paddingTop: 8,
+            alignItems: compactSidebar ? "center" : "flex-start",
+            flexShrink: 0,
+          }}
+        >
+          {controlButton(compactSidebar ? "↻" : "Rescan Library", () => {
             void rescan();
           })}
         </View>
@@ -1984,9 +2056,7 @@ export function Music(): React.ReactElement {
                           {station.nowTitle !== ""
                             ? "Now playing: " +
                               station.nowTitle +
-                              (station.nowArtist !== ""
-                                ? " — " + station.nowArtist
-                                : "")
+                              (station.nowArtist !== "" ? " — " + station.nowArtist : "")
                             : "Now playing: —"}
                         </Text>
                       </View>
@@ -2063,140 +2133,206 @@ export function Music(): React.ReactElement {
   // --- Now playing ----------------------------------------------------------
 
   function nowPlayingBar(): React.ReactElement {
+    const trackInfo = (
+      <Pressable
+        onPress={() => {
+          if (current !== null) setExpanded(true);
+        }}
+        style={{
+          flex: wrapControlBar ? undefined : 1,
+          flexShrink: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+        }}
+      >
+        {current !== null ? (
+          coverArt(
+            current.artworkPath,
+            current.album + "\n" + current.artist,
+            NOW_PLAYING_ART,
+          )
+        ) : (
+          <View
+            style={{
+              width: NOW_PLAYING_ART,
+              height: NOW_PLAYING_ART,
+              flexShrink: 0,
+              borderRadius: 8,
+              backgroundColor: colors.hover,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Image
+              source={{ uri: "file://" + glyph("note") }}
+              style={{ width: 24, height: 24 }}
+            />
+          </View>
+        )}
+        <View style={{ flex: 1, minWidth: 0, marginLeft: 12, justifyContent: "center" }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              ...typeStyle("title3"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
+            {radioStation !== null
+              ? radioStation.name
+              : current !== null
+                ? current.title
+                : "Nothing playing"}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              ...typeStyle("callout"),
+              color: colors.textSecondary,
+              marginTop: 2,
+            }}
+          >
+            {radioStation !== null
+              ? "Sevyn Radio · " +
+                (radioStation.nowTitle !== "" ? radioStation.nowTitle : stateLabel)
+              : current !== null
+                ? current.artist + " · " + current.album + " · " + stateLabel
+                : "Tap a track to play it."}
+          </Text>
+        </View>
+      </Pressable>
+    );
+    const transport = (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          flexShrink: 0,
+          flexWrap: "wrap",
+          justifyContent: "center",
+        }}
+      >
+        <View style={{ marginRight: 6 }}>
+          {controlButton("−10s", () => {
+            void seekBy(-SEEK_STEP);
+          })}
+        </View>
+        <View style={{ marginRight: 4 }}>
+          {iconButton("previous", () => {
+            void playPrevious();
+          })}
+        </View>
+        <View style={{ marginRight: 4 }}>{playPauseButton(44)}</View>
+        <View style={{ marginRight: 6 }}>
+          {iconButton("next", () => {
+            void playNext();
+          })}
+        </View>
+        {controlButton("+10s", () => {
+          void seekBy(SEEK_STEP);
+        })}
+      </View>
+    );
+    const actions = (
+      <View
+        style={{
+          flex: wrapControlBar ? undefined : 1,
+          flexShrink: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: wrapControlBar ? "center" : "flex-end",
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
+          {controlButton("Stop", () => {
+            void stopPlayback();
+          })}
+        </View>
+        <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
+          {controlButton(compactControlBar ? "Vol −" : "Volume −", () => {
+            void setVolumeTo(status.volume - VOLUME_STEP);
+          })}
+        </View>
+        <Text
+          numberOfLines={1}
+          style={{
+            ...typeStyle("title3"),
+            color: colors.textPrimary,
+            marginRight: 8,
+            marginBottom: wrapControlBar ? 6 : 0,
+            flexShrink: 0,
+            minWidth: compactControlBar ? 44 : 88,
+            textAlign: "center",
+          }}
+        >
+          {compactControlBar
+            ? String(clampVolume(status.volume)) + "%"
+            : "Volume " + String(clampVolume(status.volume)) + "%"}
+        </Text>
+        <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
+          {controlButton(compactControlBar ? "Vol +" : "Volume +", () => {
+            void setVolumeTo(status.volume + VOLUME_STEP);
+          })}
+        </View>
+        <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
+          {controlButton("Cast", () => setCastOpen(true), {
+            active: castOpen,
+          })}
+        </View>
+        <View style={{ marginBottom: wrapControlBar ? 6 : 0 }}>
+          {controlButton(
+            compactControlBar
+              ? miniPlayerOpen
+                ? "Hide mini"
+                : "Mini"
+              : miniPlayerOpen
+                ? "Hide mini player"
+                : "Mini player",
+            toggleMiniPlayer,
+          )}
+        </View>
+      </View>
+    );
     return (
-      <View style={{ backgroundColor: colors.surface }}>
+      <View style={{ backgroundColor: colors.surface, flexShrink: 0 }}>
         <View style={{ height: 1, backgroundColor: colors.border }} />
         <View style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 8 }}>
           {scrubBar()}
         </View>
-        <View
-          style={{
-            height: 72,
-            flexDirection: "row",
-            alignItems: "center",
-            paddingLeft: 16,
-            paddingRight: 16,
-          }}
-        >
-          <Pressable
-            onPress={() => {
-              if (current !== null) setExpanded(true);
-            }}
-            style={{ flex: 1, flexDirection: "row", alignItems: "center" }}
-          >
-            {current !== null ? (
-              coverArt(current.artworkPath, current.album + "\n" + current.artist, NOW_PLAYING_ART)
-            ) : (
-              <View
-                style={{
-                  width: NOW_PLAYING_ART,
-                  height: NOW_PLAYING_ART,
-                  borderRadius: 8,
-                  backgroundColor: colors.hover,
-                  justifyContent: "center",
-                  alignItems: "center",
-                }}
-              >
-                <Image
-                  source={{ uri: "file://" + glyph("note") }}
-                  style={{ width: 24, height: 24 }}
-                />
-              </View>
-            )}
-            <View style={{ flex: 1, marginLeft: 12, justifyContent: "center" }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  ...typeStyle("title3"),
-                  fontWeight: "bold",
-                  color: colors.textPrimary,
-                }}
-              >
-                {radioStation !== null ? radioStation.name : current !== null ? current.title : "Nothing playing"}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  ...typeStyle("callout"),
-                  color: colors.textSecondary,
-                  marginTop: 2,
-                }}
-              >
-                {radioStation !== null
-                  ? "Sevyn Radio · " +
-                    (radioStation.nowTitle !== ""
-                      ? radioStation.nowTitle
-                      : stateLabel)
-                  : current !== null
-                    ? current.artist + " · " + current.album + " · " + stateLabel
-                    : "Tap a track to play it."}
-              </Text>
-            </View>
-          </Pressable>
-          <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <View style={{ marginRight: 6 }}>
-              {controlButton("−10s", () => {
-                void seekBy(-SEEK_STEP);
-              })}
-            </View>
-            <View style={{ marginRight: 4 }}>
-              {iconButton("previous", () => {
-                void playPrevious();
-              })}
-            </View>
-            <View style={{ marginRight: 4 }}>{playPauseButton(44)}</View>
-            <View style={{ marginRight: 6 }}>
-              {iconButton("next", () => {
-                void playNext();
-              })}
-            </View>
-            {controlButton("+10s", () => {
-              void seekBy(SEEK_STEP);
-            })}
-          </View>
+        {wrapControlBar ? (
           <View
-            style={{
-              flex: 1,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "flex-end",
-            }}
+            style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 8, paddingBottom: 8 }}
           >
-            <View style={{ marginRight: 8 }}>
-              {controlButton("Stop", () => {
-                void stopPlayback();
-              })}
-            </View>
-            <View style={{ marginRight: 8 }}>
-              {controlButton("Volume −", () => {
-                void setVolumeTo(status.volume - VOLUME_STEP);
-              })}
-            </View>
-            <Text
+            <View
               style={{
-                ...typeStyle("title3"),
-                color: colors.textPrimary,
-                marginRight: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
               }}
             >
-              {"Volume " + String(clampVolume(status.volume)) + "%"}
-            </Text>
-            <View style={{ marginRight: 8 }}>
-              {controlButton("Volume +", () => {
-                void setVolumeTo(status.volume + VOLUME_STEP);
-              })}
+              <View style={{ flex: 1, minWidth: 180, marginRight: 12 }}>{trackInfo}</View>
+              {transport}
             </View>
-            <View style={{ marginRight: 8 }}>
-              {controlButton("Cast", () => setCastOpen(true), {
-                active: castOpen,
-              })}
-            </View>
-            {controlButton(
-              miniPlayerOpen ? "Hide mini player" : "Mini player",
-              toggleMiniPlayer,
-            )}
+            <View style={{ marginTop: 8 }}>{actions}</View>
           </View>
-        </View>
+        ) : (
+          <View
+            style={{
+              minHeight: 72,
+              flexDirection: "row",
+              alignItems: "center",
+              paddingLeft: 16,
+              paddingRight: 16,
+            }}
+          >
+            {trackInfo}
+            {transport}
+            {actions}
+          </View>
+        )}
       </View>
     );
   }
@@ -2226,7 +2362,11 @@ export function Music(): React.ReactElement {
         <View style={{ flex: 1, flexDirection: "row", marginTop: 20 }}>
           <View style={{ alignItems: "center", justifyContent: "center" }}>
             {current !== null
-              ? coverArt(current.artworkPath, current.album + "\n" + current.artist, artSize)
+              ? coverArt(
+                  current.artworkPath,
+                  current.album + "\n" + current.artist,
+                  artSize,
+                )
               : albumArt("nothing", artSize)}
           </View>
           <View style={{ flex: 1, marginLeft: 28, justifyContent: "center" }}>
@@ -2258,6 +2398,7 @@ export function Music(): React.ReactElement {
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "center",
+                flexWrap: "wrap",
                 marginTop: 16,
               }}
             >
@@ -2298,6 +2439,7 @@ export function Music(): React.ReactElement {
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "center",
+                flexWrap: "wrap",
                 marginTop: 18,
               }}
             >
@@ -2488,7 +2630,7 @@ export function Music(): React.ReactElement {
     <View style={{ flex: 1, backgroundColor: colors.appBody }}>
       <View style={{ flex: 1, flexDirection: "row" }}>
         {sidebar()}
-        <View style={{ flex: 1 }}>
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
           {searchBar()}
           {library.error !== "" ? (
             <Text

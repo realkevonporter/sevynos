@@ -144,9 +144,9 @@ OVERRIDES = {
     "music": {
         "permissions": ["cli.exec", "status.read"],
         "renderer": "fabric",
-        # Above Store catalog (2.1.2 build 8, 2026-12-20 audit).
+        # At Store catalog after 2.2.0 build 10 republish (2026-12-22 responsive fix).
         "version": "2.2.0",
-        "build": 9,
+        "build": 10,
     },
     # Photos is a real app with its own hbc (redesign, REPORT.md §7):
     # Library / Albums / Memories + viewer over `sevyn files`, so it
