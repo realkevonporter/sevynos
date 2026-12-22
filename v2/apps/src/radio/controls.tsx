@@ -31,6 +31,7 @@ import {
 } from "@shopify/react-native-skia";
 import Svg, { Circle, Defs, Line, LinearGradient, Path, Stop } from "react-native-svg";
 import { clamp, sliderFraction, snapSliderValue } from "./radio-lib";
+import { VectorIcon } from "./vector-icon";
 
 export type SliderPhase = "drag" | "end";
 
@@ -95,7 +96,7 @@ export function SmoothSlider(props: SmoothSliderProps): React.ReactElement {
       {props.label}
     </Text>
   );
-  const stepButton = (glyph: string, dir: number) => (
+  const stepButton = (icon: string, dir: number) => (
     <Pressable
       accessibilityLabel={props.label + (dir < 0 ? " decrease" : " increase")}
       onPress={() => stepBy(dir)}
@@ -110,7 +111,7 @@ export function SmoothSlider(props: SmoothSliderProps): React.ReactElement {
         alignItems: "center",
       }}
     >
-      <Text style={{ color: "#F4F1FF", fontSize: 14, fontWeight: "bold" }}>{glyph}</Text>
+      <VectorIcon name={icon} size={15} color="#F4F1FF" />
     </Pressable>
   );
 
@@ -139,7 +140,7 @@ export function SmoothSlider(props: SmoothSliderProps): React.ReactElement {
         </Text>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2 }}>
-        {stepButton("−", -1)}
+        {stepButton("remove", -1)}
         <View
           style={{ flex: 1, height: 28, marginLeft: 8, marginRight: 8 }}
           onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
@@ -197,7 +198,7 @@ export function SmoothSlider(props: SmoothSliderProps): React.ReactElement {
             />
           ) : null}
         </View>
-        {stepButton("+", 1)}
+        {stepButton("add", 1)}
       </View>
     </View>
   );

@@ -8,9 +8,9 @@
 // has its own close button.
 //
 // Visual: a disc in the user's accent (the manifest's accent
-// appliesTo lists the AI button) with the onFill "AI" monogram (the
-// dock tiles use text monograms too, so no new icon asset is
-// needed). The fill + label come from theme.resolveAccent, so the
+// appliesTo lists the AI button) with the onFill sparkles glyph
+// (@expo/vector-icons). The fill + glyph colour come from
+// theme.resolveAccent, so the
 // disc follows the accent and the mode. Size + corner offset come
 // from the manifest's `chat` section (P9e).
 //
@@ -25,7 +25,7 @@
 // is no pointer-up to wait for.
 
 import * as React from "react";
-import { Text, Pressable } from "./host";
+import { Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import {
   subscribePointerMove,
@@ -33,6 +33,7 @@ import {
   type PressEvent,
 } from "../../rn/renderer/sevyn-renderer";
 import { resolveAccent, type ThemeMode } from "./theme";
+import { VectorIcon } from "./vector-icon";
 
 export interface AiButtonProps {
   mode: ThemeMode;
@@ -143,16 +144,7 @@ export function AiButton(props: AiButtonProps): React.ReactElement {
         alignItems: "center",
       }}
     >
-      <Text
-        style={{
-          fontSize: 20,
-          fontWeight: "bold",
-          color: accent.onFill,
-          textAlign: "center",
-        }}
-      >
-        AI
-      </Text>
+      <VectorIcon name="sparkles" size={26} color={accent.onFill} />
     </Pressable>
   );
 }

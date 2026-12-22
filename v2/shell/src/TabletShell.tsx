@@ -6,6 +6,7 @@ import { View, Text, Pressable, Image, BlurView } from "./host";
 import { colorsFor, type ThemeMode } from "./theme";
 import { Wallpaper } from "./Wallpaper";
 import { appIconPath } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import {
   TABLET_APPS, tabletLayout, createTabletSplit, createKeyboardHook,
 } from "./form-factor-shell-model";
@@ -53,7 +54,8 @@ export function TabletShell(props: TabletShellProps): React.ReactElement {
             <Text style={{ color: colors.textPrimary, fontSize: 28 }}>
               {TABLET_APPS.find((a) => a.id === split.primary)?.label ?? split.primary}
             </Text>
-            <Pressable onPress={() => { keyboardRef.current.focus("search"); rerender(); }} style={{ minHeight: layout.touchTarget, justifyContent: "center" }}>
+            <Pressable onPress={() => { keyboardRef.current.focus("search"); rerender(); }} style={{ minHeight: layout.touchTarget, flexDirection: "row", alignItems: "center" }}>
+              <VectorIcon name="search" size={18} color={colors.textSecondary} style={{ marginRight: 6 }} />
               <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>Tap to search</Text>
             </Pressable>
           </View>
@@ -73,7 +75,8 @@ export function TabletShell(props: TabletShellProps): React.ReactElement {
       {keyboardRef.current.visible ? (
         <BlurView style={{ position: "absolute", left: 0, right: 0, bottom: layout.dockHeight, height: layout.keyboardHeight, alignItems: "center", justifyContent: "center" }}>
           <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>On-screen keyboard</Text>
-          <Pressable onPress={() => { keyboardRef.current.blur(); rerender(); }} style={{ minHeight: layout.touchTarget, justifyContent: "center" }}>
+          <Pressable onPress={() => { keyboardRef.current.blur(); rerender(); }} style={{ minHeight: layout.touchTarget, flexDirection: "row", alignItems: "center", justifyContent: "center" }}>
+            <VectorIcon name="checkmark" size={18} color={colors.textPrimary} style={{ marginRight: 6 }} />
             <Text style={{ color: colors.textPrimary, fontSize: layout.bodySize }}>Done</Text>
           </Pressable>
         </BlurView>
@@ -84,7 +87,8 @@ export function TabletShell(props: TabletShellProps): React.ReactElement {
             <Image source={appIconPath(app.iconId, mode)} style={{ width: 52, height: 52 }} />
           </Pressable>
         ))}
-        <Pressable onPress={() => { split.goHome(); rerender(); }} style={{ minWidth: layout.touchTarget, minHeight: layout.touchTarget, alignItems: "center", justifyContent: "center" }}>
+        <Pressable onPress={() => { split.goHome(); rerender(); }} style={{ minWidth: layout.touchTarget, minHeight: layout.touchTarget, flexDirection: "row", alignItems: "center", justifyContent: "center" }}>
+          <VectorIcon name="home-outline" size={18} color={colors.textPrimary} style={{ marginRight: 6 }} />
           <Text style={{ color: colors.textPrimary, fontSize: layout.bodySize }}>Home</Text>
         </Pressable>
       </BlurView>

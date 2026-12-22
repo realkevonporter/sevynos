@@ -46,6 +46,7 @@ import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, selectionTint, typeStyle, useTheme } from "./theme";
 import { runCli, runCliAsync } from "./cli";
 import { appIconHeroPath, appIconSmallPath, isStockAppIcon } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import {
   installBundle,
   verifyBundle,
@@ -607,7 +608,10 @@ export function Store(): React.ReactElement {
             paddingBottom: 4,
           }}
         >
-          <Text style={{ ...typeStyle("caption2"), color: accentFill }}>✓ Verified</Text>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <VectorIcon name="checkmark-circle" size={12} color={accentFill} style={{ marginRight: 4 }} />
+            <Text style={{ ...typeStyle("caption2"), color: accentFill }}>Verified</Text>
+          </View>
         </View>
       );
     }
@@ -801,10 +805,14 @@ export function Store(): React.ReactElement {
             >
               {app.name}
             </Text>
-            <Text style={{ ...typeStyle("body"), color: accentFill, marginTop: 2 }}>
-              {developerName(app)}
-              {isVerifiedDeveloper(app) ? " ✓" : ""}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2 }}>
+              <Text style={{ ...typeStyle("body"), color: accentFill }}>
+                {developerName(app)}
+              </Text>
+              {isVerifiedDeveloper(app) ? (
+                <VectorIcon name="checkmark-circle" size={13} color={accentFill} style={{ marginLeft: 4 }} />
+              ) : null}
+            </View>
             <Text
               style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 2 }}
             >
@@ -841,15 +849,18 @@ export function Store(): React.ReactElement {
             marginTop: 4,
           }}
         >
-          <Text
-            style={{
-              ...typeStyle("body"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-            }}
-          >
-            ‹ All apps
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <VectorIcon name="chevron-back" size={15} color={colors.textPrimary} style={{ marginRight: 3 }} />
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: colors.textPrimary,
+              }}
+            >
+              All apps
+            </Text>
+          </View>
         </Pressable>
         <View style={{ flexDirection: "row", alignItems: "center", marginTop: 16 }}>
           {appTile(app, 96)}
@@ -863,10 +874,17 @@ export function Store(): React.ReactElement {
             >
               {app.name}
             </Text>
-            <Text style={{ ...typeStyle("body"), color: accentFill, marginTop: 4 }}>
-              {developerName(app)}
-              {isVerifiedDeveloper(app) ? " ✓ Verified" : ""}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", marginTop: 4 }}>
+              <Text style={{ ...typeStyle("body"), color: accentFill }}>
+                {developerName(app)}
+              </Text>
+              {isVerifiedDeveloper(app) ? (
+                <>
+                  <VectorIcon name="checkmark-circle" size={13} color={accentFill} style={{ marginLeft: 4, marginRight: 3 }} />
+                  <Text style={{ ...typeStyle("body"), color: accentFill }}>Verified</Text>
+                </>
+              ) : null}
+            </View>
             <Text
               style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
             >
@@ -901,7 +919,7 @@ export function Store(): React.ReactElement {
         </Text>
         <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}>
           {developerName(app)}
-          {isVerifiedDeveloper(app) ? " ✓ Verified" : ""} • {developerKind(app)} • @
+          {isVerifiedDeveloper(app) ? " — Verified" : ""} • {developerKind(app)} • @
           {app.publisherId}
         </Text>
         {catalog !== null &&
@@ -1050,26 +1068,36 @@ export function Store(): React.ReactElement {
             " developers"
           : ""}
       </Text>
-      <TextInput
-        value={query}
-        onChangeText={(text: string) => {
-          setQuery(text);
-        }}
-        placeholder="Search apps or developers"
-        // The search is the Store's front door: it takes focus on
-        // mount so typing filters immediately (the Terminal input's
-        // autoFocus precedent — the first autoFocus input wins).
-        autoFocus
+      <View
         style={{
+          flexDirection: "row",
+          alignItems: "center",
           backgroundColor: colors.elevated,
           borderRadius: 8,
           height: 36,
           paddingLeft: 12,
           paddingRight: 12,
           marginTop: 12,
-          color: colors.textPrimary,
         }}
-      />
+      >
+        <VectorIcon name="search" size={16} color={colors.textSecondary} style={{ marginRight: 8 }} />
+        <TextInput
+          value={query}
+          onChangeText={(text: string) => {
+            setQuery(text);
+          }}
+          placeholder="Search apps or developers"
+        // The search is the Store's front door: it takes focus on
+        // mount so typing filters immediately (the Terminal input's
+        // autoFocus precedent — the first autoFocus input wins).
+          autoFocus
+          style={{
+            flex: 1,
+            height: 36,
+            color: colors.textPrimary,
+          }}
+        />
+      </View>
       {selected === null ? (
         <View style={{ flexDirection: "row", marginTop: 12 }}>
           <Pressable

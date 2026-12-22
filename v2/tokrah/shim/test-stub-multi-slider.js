@@ -129,12 +129,67 @@ const ev = (locationX, locationY) => ({ locationX, locationY });
 {
   const m = mount({ values: [0], min: 0, max: 100, step: 5, sliderLength: 200 });
   m.fire("onResponderGrant", ev(83, 0)); // 41.5 -> 40
-  m.fire("onResponderMove", ev(9999, 0)); // clamp 100
-  m.fire("onResponderMove", ev(-50, 0)); // clamp 0
-  m.fire("onResponderRelease", ev(-50, 0));
+  // Overshoot within the sanity slop still clamps to the ends. (A
+  // location far beyond the track is treated as absolute/bogus —
+  // see the next block — not as a clamp.)
+  m.fire("onResponderMove", ev(230, 0)); // past the end -> clamp 100
+  m.fire("onResponderMove", ev(-30, 0)); // before the start -> clamp 0
+  m.fire("onResponderRelease", ev(-30, 0));
   assert.deepEqual(m.calls.change, [[40], [100], [0]]);
   assert.deepEqual(m.calls.finish, [[0]]);
   console.log("ok step quantise + clamp");
+}
+
+// --- absolute locationX/Y (host sent page coords as location) -----
+{
+  // No measured origin: begin must not jump, drag runs by page delta.
+  const m = mount({ values: [50], min: 0, max: 100, step: 1, sliderLength: 200 });
+  m.fire("onTouchStart", { locationX: 450, pageX: 450, locationY: 25, pageY: 325 });
+  assert.equal(m.calls.start, 1);
+  assert.deepEqual(m.calls.change, []); // no jump to max
+  m.fire("onTouchMove", { locationX: 500, pageX: 500, locationY: 25, pageY: 325 });
+  m.fire("onTouchMove", { locationX: 430, pageX: 430, locationY: 25, pageY: 325 });
+  m.fire("onTouchEnd", { locationX: 430, pageX: 430, locationY: 25, pageY: 325 });
+  assert.deepEqual(m.calls.change, [[75], [40]]); // +50px, then -20px of 200
+  assert.deepEqual(m.calls.finish, [[40]]);
+
+  // Measured origin: page-minus-origin recovers the true coord.
+  const o = mount({ values: [50], min: 0, max: 100, step: 1, sliderLength: 200 });
+  o.tree().props.ref({
+    measure: (cb) => cb(0, 0, 200, 50, 400, 300),
+  });
+  o.fire("onLayout", {});
+  o.fire("onTouchStart", { locationX: 450, pageX: 450, locationY: 25, pageY: 325 });
+  o.fire("onTouchMove", { locationX: 550, pageX: 550, locationY: 25, pageY: 325 });
+  o.fire("onTouchEnd", { locationX: 550, pageX: 550, locationY: 25, pageY: 325 });
+  assert.deepEqual(o.calls.change, [[25], [75]]);
+  assert.deepEqual(o.calls.finish, [[75]]);
+
+  // In-range location wins over a stale measured origin (scroll).
+  const stale = mount({ values: [50], min: 0, max: 100, step: 1, sliderLength: 200 });
+  stale.tree().props.ref({
+    measure: (cb) => cb(0, 0, 200, 50, 400, 300),
+  });
+  stale.fire("onLayout", {});
+  stale.fire("onTouchStart", { locationX: 50, pageX: 900, locationY: 25, pageY: 325 });
+  stale.fire("onTouchEnd", { locationX: 50, pageX: 900, locationY: 25, pageY: 325 });
+  assert.deepEqual(stale.calls.finish, [[25]]);
+
+  // Vertical mirror: absolute locationY, delta drag upward.
+  const v = mount({
+    values: [50],
+    min: 0,
+    max: 100,
+    step: 1,
+    sliderLength: 112,
+    vertical: true,
+  });
+  v.fire("onTouchStart", { locationX: 17, pageX: 417, locationY: 556, pageY: 556 });
+  assert.deepEqual(v.calls.change, []); // no jump
+  v.fire("onTouchMove", { locationX: 17, pageX: 417, locationY: 528, pageY: 528 });
+  v.fire("onTouchEnd", { locationX: 17, pageX: 417, locationY: 528, pageY: 528 });
+  assert.deepEqual(v.calls.finish, [[75]]); // up 28px of 112 -> +25
+  console.log("ok absolute location sanity (delta / origin / stale / vertical)");
 }
 
 // --- two markers: nearest wins, no overlap by default --------------

@@ -162,21 +162,43 @@ function MultiSlider(props) {
   // container (children are pointerEvents="none", so the container is
   // always the target); pageX/Y needs the measured container origin;
   // otherwise the caller falls back to drag deltas.
+  //
+  // Sanity (slider-drag fix): a location far outside the track
+  // cannot be container-relative — the host used to send the
+  // absolute page point as locationX/Y, so a slider sitting at
+  // x=400 reported locationX=450 on a 200px track and the value
+  // jumped/clamped to max. Treat out-of-range location as bogus:
+  // try page-minus-measured-origin, else return null so begin()
+  // starts in delta mode (no jump) and move() drags by page delta.
+  // The slop allows a real drag to overshoot the ends a little and
+  // still clamp. An in-range location is trusted even if the
+  // measured origin disagrees — the origin goes stale when an
+  // enclosing ScrollView scrolls, the location does not. The
+  // page-origin coord gets the same range check for that reason:
+  // a stale origin yields null (delta) instead of a wrong jump.
   const coordFromEvent = (event) => {
     const e = (event && event.nativeEvent) || {};
     const t =
       (Array.isArray(e.changedTouches) && e.changedTouches[0]) ||
       (Array.isArray(e.touches) && e.touches[0]) ||
       e;
-    const loc = vertical ? t.locationY : t.locationX;
-    if (isNum(loc)) return vertical ? length - loc : loc;
-    const page = vertical ? t.pageY : t.pageX;
-    const origin = originRef.current;
-    if (isNum(page) && origin) {
+    const SLOP = 40;
+    const inRange = (coord) => coord >= -SLOP && coord <= length + SLOP;
+    const pageCoord = () => {
+      const page = vertical ? t.pageY : t.pageX;
+      const origin = originRef.current;
+      if (!isNum(page) || !origin) return null;
       const rel = page - (vertical ? origin.pageY : origin.pageX);
-      return vertical ? length - rel : rel;
+      const coord = vertical ? length - rel : rel;
+      return inRange(coord) ? coord : null;
+    };
+    const loc = vertical ? t.locationY : t.locationX;
+    if (isNum(loc)) {
+      const coord = vertical ? length - loc : loc;
+      if (inRange(coord)) return coord;
+      return pageCoord();
     }
-    return null;
+    return pageCoord();
   };
   const pageFromEvent = (event) => {
     const e = (event && event.nativeEvent) || {};

@@ -86,7 +86,14 @@ const DEDICATED = {
   "react-native-gesture-handler": "stub-gesture-handler.js",
   "react-native-safe-area-context": "stub-safe-area.js",
   "react-native-screens": "stub-screens.js",
-  "@expo/vector-icons": "stub-vector-icons.js",
+  // Real @expo/vector-icons (2026-12-22, Kevon: expo vector icons
+  // for all SevynOS icons): deliberately NOT stubbed — the pinned
+  // package in the toolchain node_modules runs its real
+  // createIconSet, Ionicons/MaterialCommunityIcons fonts ride in
+  // each bundle's assets/fonts (make-bundles.py / build-user-app
+  // pack them when the bundle references the families), and the
+  // host font registry loads them at app start. The old stub
+  // rendered each icon name's first letter.
   "@legendapp/list": "legend-list.js",
   "react-native-svg": "stub-svg.js",
   "@shopify/react-native-skia": "stub-skia.js",

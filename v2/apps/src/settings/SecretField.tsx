@@ -14,13 +14,12 @@
 // (sevynos-settings-rn-mockup): .secret is a field-filled box,
 // radius 10, padding 2px 4px 2px 12px, the input 36px mono 13px,
 // the eye a 38x38 target whose glyph turns accent while shown.
-// The eye itself is drawn with Views (the mockup's SVG has no
-// Fabric equivalent and no eye symbol is staged): an oval outline
-// with a pupil; while shown, a stepped slash crosses it (the
-// mockup's eye-off) in the accent colour.
+// The eye is the Ionicons eye-outline / eye-off-outline vector
+// glyph; while shown it turns accent (the mockup's eye-off).
 
 import * as React from "react";
 import { Pressable, TextInput, View } from "react-native";
+import { VectorIcon } from "./vector-icon";
 
 /** The slice of the Settings palette a secret field paints with. */
 export interface SecretFieldPalette {
@@ -47,57 +46,12 @@ export interface SecretFieldProps {
 }
 
 function EyeGlyph(props: { shown: boolean; color: string }): React.ReactElement {
-  const { shown, color } = props;
   return (
-    <View
-      style={{
-        width: 22,
-        height: 16,
-        justifyContent: "center",
-        alignItems: "center",
-      }}
-    >
-      <View
-        style={{
-          width: 20,
-          height: 13,
-          borderRadius: 7,
-          borderWidth: 1.8,
-          borderColor: color,
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        <View
-          style={{
-            width: shown ? 5 : 6,
-            height: shown ? 5 : 6,
-            borderRadius: 3,
-            backgroundColor: color,
-          }}
-        />
-      </View>
-      {shown ? (
-        // The eye-off slash, stepped (no transform in the proven
-        // Fabric surface): five dots on the mockup's diagonal.
-        <>
-          {[0, 1, 2, 3, 4].map((i) => (
-            <View
-              key={i}
-              style={{
-                position: "absolute",
-                left: 2 + i * 4,
-                top: 1 + i * 3,
-                width: 3,
-                height: 3,
-                borderRadius: 2,
-                backgroundColor: color,
-              }}
-            />
-          ))}
-        </>
-      ) : null}
-    </View>
+    <VectorIcon
+      name={props.shown ? "eye-off-outline" : "eye-outline"}
+      size={20}
+      color={props.color}
+    />
   );
 }
 

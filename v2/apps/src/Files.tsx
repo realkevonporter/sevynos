@@ -104,7 +104,6 @@ import type {
 import { runCli, parseField } from "./cli";
 import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import {
-  symbolPath,
   fileIconPath,
   fileIconWidth,
   normalizeAccent,
@@ -158,6 +157,7 @@ import {
   type FilesView,
 } from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
+import { VectorIcon } from "./vector-icon";
 import { getOpenFile } from "./open-file";
 import { isArchiveName } from "./archive";
 import {
@@ -1681,9 +1681,7 @@ export function Files(): React.ReactElement {
   }
 
   // One half of the view toggle: the active segment is raised
-  // (white), the inactive one is flat; the drawn icon follows.
-  // List is three 16×2 bars; grid is 2×2 7×7 squares (mockup
-  // geometry — no glyph font exists, so both are drawn Views).
+  // (white), the inactive one is flat; the vector icon follows.
   function viewToggleSegment(kind: FilesView) {
     const active = view === kind;
     const iconColor = active ? colors.textPrimary : colors.textMuted;
@@ -1698,77 +1696,11 @@ export function Files(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        {kind === "list" ? (
-          <View style={{ flexDirection: "column", alignItems: "center" }}>
-            <View
-              style={{
-                width: 16,
-                height: 2,
-                borderRadius: 1,
-                backgroundColor: iconColor,
-                marginBottom: 3,
-              }}
-            />
-            <View
-              style={{
-                width: 16,
-                height: 2,
-                borderRadius: 1,
-                backgroundColor: iconColor,
-                marginBottom: 3,
-              }}
-            />
-            <View
-              style={{
-                width: 16,
-                height: 2,
-                borderRadius: 1,
-                backgroundColor: iconColor,
-              }}
-            />
-          </View>
-        ) : (
-          <View style={{ flexDirection: "column" }}>
-            <View style={{ flexDirection: "row", marginBottom: 2 }}>
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 1,
-                  backgroundColor: iconColor,
-                  marginRight: 2,
-                }}
-              />
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 1,
-                  backgroundColor: iconColor,
-                }}
-              />
-            </View>
-            <View style={{ flexDirection: "row" }}>
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 1,
-                  backgroundColor: iconColor,
-                  marginRight: 2,
-                }}
-              />
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 1,
-                  backgroundColor: iconColor,
-                }}
-              />
-            </View>
-          </View>
-        )}
+        <VectorIcon
+          name={kind === "list" ? "list" : "grid-outline"}
+          size={16}
+          color={iconColor}
+        />
       </View>
     );
   }
@@ -1806,8 +1738,8 @@ export function Files(): React.ReactElement {
         >
           {(
             [
-              ["‹", goBack, backStack.length > 0],
-              ["›", goForward, forwardStack.length > 0],
+              ["chevron-back", goBack, backStack.length > 0],
+              ["chevron-forward", goForward, forwardStack.length > 0],
             ] as [string, () => void, boolean][]
           ).map(([glyph, go, enabled]) => (
             <Pressable
@@ -1824,21 +1756,13 @@ export function Files(): React.ReactElement {
                 opacity: enabled ? 1 : 0.35,
               }}
             >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  color: colors.textPrimary,
-                  fontWeight: "bold",
-                }}
-              >
-                {glyph}
-              </Text>
+<VectorIcon name={glyph} size={16} color={colors.textPrimary} />
             </Pressable>
           ))}
           {crumbs.map((seg, i) => (
             <React.Fragment key={seg.path}>
               {i > 0 ? (
-                <Text style={{ ...typeStyle("body"), color: colors.textMuted }}>›</Text>
+                <VectorIcon name="chevron-forward" size={13} color={colors.textMuted} />
               ) : null}
               <Pressable
                 onPress={() => navigate(seg.path)}
@@ -1870,7 +1794,7 @@ export function Files(): React.ReactElement {
         </View>
         {/* Live search (the redesign): filters the current listing
             by name as the user types; empty means no filter. */}
-        <TextInput
+        <View
           style={{
             width: SEARCH_WIDTH,
             height: BREADCRUMB_HEIGHT,
@@ -1879,15 +1803,21 @@ export function Files(): React.ReactElement {
             paddingLeft: 10,
             paddingRight: 10,
             marginRight: 8,
-            color: colors.textPrimary,
+            flexDirection: "row",
+            alignItems: "center",
           }}
-          placeholder="Search"
-          value={query}
-          onChangeText={setQuery}
-        />
+        >
+          <VectorIcon name="search" size={14} color={colors.textSecondary} style={{ marginRight: 6 }} />
+          <TextInput
+            style={{ flex: 1, height: BREADCRUMB_HEIGHT, color: colors.textPrimary }}
+            placeholder="Search"
+            value={query}
+            onChangeText={setQuery}
+          />
+        </View>
         {/* View toggle (macOS-look program): one 64×28 segmented
-            control — List | Grid, drawn icons (no glyph font
-            exists). One Pressable, so it is one Tab stop; Enter
+            control — List | Grid vector icons. One Pressable, so
+            it is one Tab stop; Enter
             flips the view. The choice persists as the global
             filesView setting. */}
         <Pressable
@@ -1905,7 +1835,7 @@ export function Files(): React.ReactElement {
           {viewToggleSegment("list")}
           {viewToggleSegment("grid")}
         </Pressable>
-        {/* Info drawer toggle (the redesign): a bordered "i",
+        {/* Info drawer toggle (the redesign): a bordered info icon,
             accent-tinted while the drawer is open. */}
         <Pressable
           onPress={() => setInfoOpen(!infoOpen)}
@@ -1921,16 +1851,11 @@ export function Files(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text
-            style={{
-              ...typeStyle("body"),
-              fontWeight: "bold",
-              color: infoOpen ? resolveAccent(accent, mode).text : colors.textPrimary,
-              textAlign: "center",
-            }}
-          >
-            i
-          </Text>
+          <VectorIcon
+            name="information-circle-outline"
+            size={18}
+            color={infoOpen ? resolveAccent(accent, mode).text : colors.textPrimary}
+          />
         </Pressable>
       </View>
       <View style={{ flex: 1, flexDirection: "row" }}>
@@ -2195,9 +2120,11 @@ export function Files(): React.ReactElement {
                     }}
                   >
                     <View style={{ flexDirection: "row", alignItems: "center" }}>
-                      <Image
-                        source={symbolPath("up")}
-                        style={{ width: 16, height: 16, marginRight: 4 }}
+                      <VectorIcon
+                        name="arrow-up"
+                        size={16}
+                        color={colors.textPrimary}
+                        style={{ marginRight: 4 }}
                       />
                       <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                         ..
@@ -2323,10 +2250,7 @@ export function Files(): React.ReactElement {
                         alignItems: "center",
                       }}
                     >
-                      <Image
-                        source={symbolPath("up")}
-                        style={{ width: 32, height: 32 }}
-                      />
+<VectorIcon name="arrow-up" size={32} color={colors.textPrimary} />
                     </View>
                     <Text
                       style={{

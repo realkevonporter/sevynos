@@ -44,9 +44,9 @@
 // 800x500 the same rows render with wider gaps, never compressed.
 
 import * as React from "react";
-import { View, Text, Image, Pressable } from "./host";
+import { View, Text, Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import { resolveAccent, typeStyle, useTheme } from "./theme";
 import { AudiodError, SevynAudio } from "../../rn/renderer/sevyn-audio";
 import type { AudiodStatus, AudiodTrack } from "../../rn/renderer/sevyn-audio";
@@ -115,10 +115,8 @@ async function loadLibrary(): Promise<Track[]> {
 
 export function MiniPlayer(): React.ReactElement {
   const { mode, colors, accent, accentFill } = useTheme();
-  // Transport / volume glyphs: dark on light surfaces, white on
-  // dark ones (the existing symbolDarkPath pattern, mode-aware).
-  const glyph = (icon: string): string =>
-    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
+  // Transport glyphs take the theme's primary text colour (dark
+  // on light surfaces, white on dark ones).
   const [tracks, setTracks] = React.useState<Track[]>([]);
   const [status, setStatus] = React.useState<PlaybackStatus>(IDLE_STATUS);
   const [currentPath, setCurrentPath] = React.useState<string | null>(null);
@@ -372,7 +370,7 @@ export function MiniPlayer(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Image source={glyph(icon)} style={{ width: 20, height: 20 }} />
+        <VectorIcon name={icon} size={20} color={colors.textPrimary} />
       </Pressable>
     );
   }
@@ -410,7 +408,7 @@ export function MiniPlayer(): React.ReactElement {
               alignItems: "center",
             }}
           >
-            <Image source={glyph("note")} style={{ width: 24, height: 24 }} />
+            <VectorIcon name="musical-note" size={24} color={colors.textPrimary} />
           </View>
         )}
         <View style={{ flex: 1, marginLeft: 12, justifyContent: "center" }}>
@@ -445,7 +443,7 @@ export function MiniPlayer(): React.ReactElement {
           marginTop: ROW_GAP,
         }}
       >
-        {iconButton("previous", playPrevious)}
+        {iconButton("play-skip-back", playPrevious)}
         <View style={{ marginLeft: 8, marginRight: 8 }}>
           <Pressable
             onPress={() => {
@@ -460,10 +458,10 @@ export function MiniPlayer(): React.ReactElement {
               alignItems: "center",
             }}
           >
-            <Image source={symbolPath(playIcon)} style={{ width: 20, height: 20 }} />
+            <VectorIcon name={playIcon} size={20} color="#ffffff" />
           </Pressable>
         </View>
-        {iconButton("next", playNext)}
+        {iconButton("play-skip-forward", playNext)}
         <View style={{ flex: 1 }} />
         <View style={{ marginRight: 8 }}>
           {controlButton("Vol −", () => {

@@ -59,7 +59,7 @@ import * as React from "react";
 import { View, Text, TextInput, Image, Pressable, ScrollView } from "./host";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon, volumeIconName } from "./vector-icon";
 import { resolveAccent, typeStyle, useTheme } from "./theme";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { SevynVideo, VideodError } from "../../rn/renderer/sevyn-video";
@@ -195,10 +195,8 @@ function describeError(e: unknown): string {
 export function Video(): React.ReactElement {
   const { mode, colors, accent } = useTheme();
   const accentResolved = resolveAccent(accent, mode);
-  // Transport glyphs: white symbols on the black stage always; the
-  // library search/clear glyphs follow the surface mode.
-  const glyph = (icon: string): string =>
-    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
+  // Transport glyphs: white on the black stage always; the
+  // library search/chevron glyphs follow the surface theme.
   const surfaceSize = React.useSyncExternalStore(
     subscribeSurfaceSize,
     getSurfaceSizeSnapshot,
@@ -595,7 +593,7 @@ export function Video(): React.ReactElement {
         alignItems: "center",
       }}
     >
-      <Image source={symbolPath(icon)} style={{ width: size, height: size }} />
+      <VectorIcon name={icon} size={size} color="#ffffff" />
     </Pressable>
   );
 
@@ -649,7 +647,7 @@ export function Video(): React.ReactElement {
             backgroundColor: colors.surface,
           }}
         >
-          <Image source={glyph("search")} style={{ width: 16, height: 16 }} />
+          <VectorIcon name="search" size={16} color={colors.textPrimary} />
           <TextInput
             value={query}
             onChangeText={setQuery}
@@ -732,7 +730,7 @@ export function Video(): React.ReactElement {
                     alignItems: "center",
                   }}
                 >
-                  <Image source={symbolPath("play")} style={{ width: 18, height: 18 }} />
+                  <VectorIcon name="play" size={18} color="#ffffff" />
                   <Text
                     style={{
                       ...typeStyle("caption1"),
@@ -763,10 +761,7 @@ export function Video(): React.ReactElement {
                     {file.name + "  ·  " + dirOf(file.path)}
                   </Text>
                 </View>
-                <Image
-                  source={glyph("chevron-right")}
-                  style={{ width: 16, height: 16 }}
-                />
+<VectorIcon name="chevron-forward" size={16} color={colors.textPrimary} />
               </Pressable>
             ))}
           </ScrollView>
@@ -833,9 +828,12 @@ export function Video(): React.ReactElement {
             onPress={() => void backToLibrary()}
             style={{ height: 36, justifyContent: "center", paddingRight: 12 }}
           >
-            <Text style={{ ...typeStyle("body"), fontWeight: "600", color: "#ffffff" }}>
-              ‹ Library
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <VectorIcon name="chevron-back" size={16} color="#ffffff" style={{ marginRight: 2 }} />
+              <Text style={{ ...typeStyle("body"), fontWeight: "600", color: "#ffffff" }}>
+                Library
+              </Text>
+            </View>
           </Pressable>
           <View style={{ flex: 1 }}>
             <Text
@@ -910,7 +908,7 @@ export function Video(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Image source={symbolPath("play")} style={{ width: 34, height: 34 }} />
+              <VectorIcon name="play" size={34} color="#ffffff" />
             </Pressable>
           ) : null}
           {st !== null && st.buffering ? (
@@ -1011,7 +1009,7 @@ export function Video(): React.ReactElement {
               marginTop: 2,
             }}
           >
-            {iconButton("previous", 22, () => step(-1))}
+            {iconButton("play-skip-back", 22, () => step(-1))}
             <Pressable
               onPress={() => seekBy(-SEEK_STEP_SEC)}
               style={{
@@ -1038,9 +1036,10 @@ export function Video(): React.ReactElement {
                 marginRight: 6,
               }}
             >
-              <Image
-                source={symbolPath(st !== null && st.playing ? "pause" : "play")}
-                style={{ width: 24, height: 24 }}
+              <VectorIcon
+                name={st !== null && st.playing ? "pause" : "play"}
+                size={24}
+                color="#ffffff"
               />
             </Pressable>
             <Pressable
@@ -1056,7 +1055,7 @@ export function Video(): React.ReactElement {
                 +10s
               </Text>
             </Pressable>
-            {iconButton("next", 22, () => step(1))}
+            {iconButton("play-skip-forward", 22, () => step(1))}
           </View>
           <View
             style={{
@@ -1081,13 +1080,9 @@ export function Video(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Text
-                style={{ ...typeStyle("title3"), fontWeight: "600", color: "#ffffff" }}
-              >
-                −
-              </Text>
+<VectorIcon name="remove" size={20} color="#ffffff" />
             </Pressable>
-            <Image source={symbolPath("volume")} style={{ width: 18, height: 18 }} />
+            <VectorIcon name={volumeIconName(volume)} size={18} color="#ffffff" />
             <Text
               style={{
                 ...typeStyle("body"),
@@ -1107,11 +1102,7 @@ export function Video(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Text
-                style={{ ...typeStyle("title3"), fontWeight: "600", color: "#ffffff" }}
-              >
-                +
-              </Text>
+<VectorIcon name="add" size={20} color="#ffffff" />
             </Pressable>
           </View>
         </View>

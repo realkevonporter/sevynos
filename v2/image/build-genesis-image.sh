@@ -1716,6 +1716,20 @@ cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
 cp "$BUILD_TMP/shell-dist/ai-overlay.hbc" "$STAGE/usr/share/sevyn/shell/ai-overlay.hbc"
 cp "$BUILD_TMP/shell-dist/dialog.hbc" "$STAGE/usr/share/sevyn/shell/dialog.hbc"
+# Expo vector icon fonts for the shell (Kevon, 2026-12-22: all
+# SevynOS icons): the host loads <bundleDir>/assets/fonts at
+# startup, and the shell bundle dir is /usr/share/sevyn/shell.
+# Missing fonts would paint every tray/control-center glyph as
+# tofu, so fail the build if the pinned package is absent.
+SHELL_ICON_FONTS="$ROOT/shell/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts"
+mkdir -p "$STAGE/usr/share/sevyn/shell/assets/fonts"
+for f in Ionicons.ttf MaterialCommunityIcons.ttf; do
+  if [ ! -f "$SHELL_ICON_FONTS/$f" ]; then
+    echo "error: missing shell icon font $SHELL_ICON_FONTS/$f (npm ci in v2/shell)" >&2
+    exit 1
+  fi
+  cp "$SHELL_ICON_FONTS/$f" "$STAGE/usr/share/sevyn/shell/assets/fonts/"
+done
 # App icons (direction C, v2/shell/icons/build_icons.py): the dock,
 # the Store, and the title bars reference them by absolute path, so
 # they are staged with the shell. All 15 dock icons must exist or
@@ -1944,7 +1958,7 @@ cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/sign-bundle.mjs" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$ROOT/app-build/shell-sdk.js" "$ROOT/app-build/agent-sdk.js" "$STAGE/usr/share/sevyn/app-build/"
-cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-vector-icons.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$ROOT/app-build/stubs/legend-list.js" "$ROOT/app-build/stubs/stub-bottom-sheet.js" "$ROOT/app-build/stubs/stub-svg.js" "$ROOT/app-build/stubs/stub-skia.js" "$ROOT/app-build/stubs/stub-expo-blur.js" "$ROOT/app-build/stubs/stub-multi-slider.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
+cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$ROOT/app-build/stubs/legend-list.js" "$ROOT/app-build/stubs/stub-bottom-sheet.js" "$ROOT/app-build/stubs/stub-svg.js" "$ROOT/app-build/stubs/stub-skia.js" "$ROOT/app-build/stubs/stub-expo-blur.js" "$ROOT/app-build/stubs/stub-multi-slider.js" "$ROOT/app-build/stubs/expo-font.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
 cp "$ROOT/app-build/rn/"*.js "$STAGE/usr/share/sevyn/app-build/rn/"
 cp -a "$ROOT/rn/vendor/react-native-0.88" "$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88"
 cp "$ROOT/apps/src/host.ts" "$STAGE/usr/share/sevyn/app-build/host.ts"
@@ -2003,6 +2017,17 @@ find "$NM_STAGE" -type f -name '*.d.ts' -delete
 # the vendor __tests__ prune above).
 find "$NM_STAGE" -type d -name '__tests__' -prune -exec rm -rf {} +
 find "$VENDOR_STAGE" -type f -name '*.d.ts' -delete
+# Expo vector icons in the staged toolchain: SevynOS uses the
+# Ionicons + MaterialCommunityIcons sets; the other sets' fonts
+# (~2 MB) and glyphmaps are pruned from the STAGED copy only (the
+# repo package stays whole for CI builds). A user app importing
+# another set on-device fails its build loudly at font packing,
+# never paints tofu.
+VI_STAGE="$NM_STAGE/@expo/vector-icons/build/vendor/react-native-vector-icons"
+if [ -d "$VI_STAGE/Fonts" ]; then
+  find "$VI_STAGE/Fonts" -type f ! -name 'Ionicons.ttf' ! -name 'MaterialCommunityIcons.ttf' -delete
+  find "$VI_STAGE/glyphmaps" -type f ! -name 'Ionicons.json' ! -name 'MaterialCommunityIcons.json' -delete
+fi
 find "$NM_STAGE" -type d -name prebuilds \
   -exec sh -c 'for d in "$1"/*/; do case "$d" in */linux-x64/) ;; *) rm -rf "$d" ;; esac; done' _ {} \; 2>/dev/null || true
 [ ! -d "$VENDOR_STAGE/ReactCommon" ] || { echo "error: vendor prune did not run" >&2; exit 1; }

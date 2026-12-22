@@ -303,6 +303,13 @@ for (const [name, params] of [
 // hermesc (copies js to the -out path), empty staged files.
 const tmp = mkdtempSync(join(tmpdir(), "agent-sdk-test-"));
 const toolchain = join(tmp, "toolchain");
+mkdirSync(join(toolchain, "node_modules", "@expo", "vector-icons"), {
+  recursive: true,
+});
+writeFileSync(
+  join(toolchain, "node_modules", "@expo", "vector-icons", "package.json"),
+  JSON.stringify({ name: "@expo/vector-icons", version: "15.1.1" }),
+);
 mkdirSync(join(toolchain, "node_modules", "esbuild"), { recursive: true });
 mkdirSync(join(toolchain, "renderer"), { recursive: true });
 mkdirSync(join(toolchain, "stubs"), { recursive: true });
@@ -334,11 +341,11 @@ for (const f of [
   join("stubs", "stub-gesture-handler.js"),
   join("stubs", "stub-safe-area.js"),
   join("stubs", "stub-screens.js"),
-  join("stubs", "stub-vector-icons.js"),
   join("stubs", "stub-svg.js"),
   join("stubs", "stub-skia.js"),
   join("stubs", "stub-expo-blur.js"),
   join("stubs", "stub-multi-slider.js"),
+  join("stubs", "expo-font.js"),
 ]) {
   mkdirSync(dirname(join(toolchain, f)), { recursive: true });
   writeFileSync(join(toolchain, f), "// stub\n");

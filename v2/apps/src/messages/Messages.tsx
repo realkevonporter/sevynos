@@ -71,7 +71,6 @@ import * as React from "react";
 import {
   View,
   Text,
-  Image,
   Pressable,
   ScrollView,
   TextInput,
@@ -82,7 +81,7 @@ import {
 import { runCli, runCliAsync } from "./cli";
 import { resolveAccent, stateStyle, tokens, typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import { SevynIdFlow, type SevynIdFlowState } from "./sevyn-id-flow";
 
 // Double-quote one CLI argument (the host's tokenizer strips the
@@ -366,7 +365,6 @@ type MessagesStyles = {
   bubbleMetaThem: TextStyle;
   composerBar: ViewStyle;
   attachButton: ViewStyle;
-  attachButtonText: TextStyle;
   composerInput: TextStyle;
   sendButton: ViewStyle;
   sendText: TextStyle;
@@ -755,10 +753,6 @@ function messagesStyles(
       justifyContent: "center",
       marginRight: 10,
     },
-    attachButtonText: {
-      fontSize: 20,
-      color: colors.textSecondary,
-    },
     composerInput: {
       flex: 1,
       height: 36,
@@ -1107,13 +1101,9 @@ type MessagesTwoPaneProps = {
  * hover; the accent-tint selection is the live state. */
 function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
   const S = useMessagesStyles();
-  const { mode } = useTheme();
-  // Search glyph: dark on light surfaces, white on dark ones (the
-  // existing symbolDarkPath pattern, mode-aware — the same helper
-  // Music uses). The plus glyph is white on the violet circle in
-  // both modes (only symbols/plus.png is staged — there is no
-  // symbols-dark/plus.png). Fabric Image takes a file:// URI.
-  const searchGlyph = mode === "light" ? symbolDarkPath("search") : symbolPath("search");
+  const { mode, colors, accent } = useTheme();
+  // Search glyph follows the surface theme; the plus is the
+  // accent's on-fill colour on the violet circle in both modes.
   const selectedRoom = props.roomId
     ? props.rooms.find((r) => r.roomId === props.roomId) || null
     : null;
@@ -1180,10 +1170,7 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
         </View>
         <View style={S.searchWrap}>
           <View style={S.searchRow}>
-            <Image
-              source={{ uri: "file://" + searchGlyph }}
-              style={{ width: 16, height: 16 }}
-            />
+<VectorIcon name="search" size={16} color={colors.textPrimary} />
             <TextInput
               style={S.searchInput}
               placeholder="Search conversations"
@@ -1192,10 +1179,7 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
             />
           </View>
           <Pressable style={S.plusButton} onPress={() => setNewMsgOpen((o) => !o)}>
-            <Image
-              source={{ uri: "file://" + symbolPath("plus") }}
-              style={{ width: 16, height: 16 }}
-            />
+<VectorIcon name="add" size={16} color={resolveAccent(accent, mode).onFill} />
           </Pressable>
         </View>
         {newMsgOpen ? (
@@ -1384,7 +1368,7 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
             <View style={S.hairline} />
             <View style={S.composerBar}>
               <Pressable style={S.attachButton} onPress={props.onAttach}>
-                <Text style={S.attachButtonText}>+</Text>
+                <VectorIcon name="add" size={20} color={colors.textSecondary} />
               </Pressable>
               <TextInput
                 style={S.composerInput}

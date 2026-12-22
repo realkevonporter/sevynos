@@ -30,6 +30,19 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 global.Sevyn = require("../../rn/renderer/test/mock-sevyn");
+// Expo vector icons (2026-12-22): tray/control glyphs are font
+// text ops (family ionicons / material-community, private-use
+// codepoint from the package glyphmap), not symbol PNG images.
+const IONICONS_GLYPHS = require("../node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Ionicons.json");
+const MCI_GLYPHS = require("../node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/MaterialCommunityIcons.json");
+const glyphOp = (ops, family, name) => {
+  const map = family === "ionicons" ? IONICONS_GLYPHS : MCI_GLYPHS;
+  const ch = String.fromCodePoint(map[name]);
+  return ops.find(
+    (o) => o.type === "text" && o.family === family && o.text === ch,
+  );
+};
+const hasGlyph = (ops, family, name) => !!glyphOp(ops, family, name);
 // Hermes has no setTimeout-driven microtask queue issues here; the
 // bundle only needs the globals the host provides.
 global.queueMicrotask = global.queueMicrotask || ((fn) => Promise.resolve().then(fn));
@@ -897,9 +910,7 @@ const controlPanelTexts = (ops) => {
 // The control icon in the tray (28x28 hit area, 20x20 symbol): the
 // smallest hit rect containing the symbol's centre is its Pressable.
 const trayControlRect = (ops) => {
-  const img = ops.find(
-    (o) => o.type === "image" && o.asset.endsWith("symbols/control-center.png"),
-  );
+  const img = glyphOp(ops, "ionicons", "options-outline");
   assert.ok(img, "control center icon in tray");
   const cx = img.x + img.w / 2;
   const cy = img.y + img.h / 2;
@@ -917,7 +928,7 @@ const openControlCenter = () => {
 // scan (execAsync) and opens the Genesis inline menu, so the open
 // needs a flush for the Promise.all + re-render to settle.
 const trayWifiRect = (ops) => {
-  const img = ops.find((o) => o.type === "image" && o.asset.endsWith("symbols/wifi.png"));
+  const img = glyphOp(ops, "ionicons", "wifi");
   assert.ok(img, "wifi icon in tray");
   const cx = img.x + img.w / 2;
   const cy = img.y + img.h / 2;
@@ -1134,19 +1145,19 @@ check("shell mounts and presents the full frame", () => {
     texts.some((t) => t.includes("Wi-Fi")),
     "wifi in tray",
   );
-  // Tray symbols: wifi + battery + volume drawn next to the labels.
-  const images = last.ops.filter((o) => o.type === "image").map((o) => o.asset);
+  // Tray glyphs: wifi + battery + volume vector icons next to labels.
+  assert.ok(hasGlyph(last.ops, "ionicons", "wifi"), "wifi glyph in tray");
   assert.ok(
-    images.some((a) => a.endsWith("symbols/wifi.png")),
-    "wifi symbol in tray",
+    hasGlyph(last.ops, "ionicons", "battery-full") ||
+      hasGlyph(last.ops, "ionicons", "battery-half") ||
+      hasGlyph(last.ops, "ionicons", "battery-charging"),
+    "battery glyph in tray",
   );
   assert.ok(
-    images.some((a) => a.endsWith("symbols/battery.png")),
-    "battery symbol in tray",
-  );
-  assert.ok(
-    images.some((a) => a.endsWith("symbols/volume.png")),
-    "volume symbol in tray",
+    ["volume-high", "volume-medium", "volume-low", "volume-mute"].some((n) =>
+      hasGlyph(last.ops, "ionicons", n),
+    ),
+    "volume glyph in tray",
   );
 });
 
@@ -3569,15 +3580,17 @@ check("status push re-renders the tray", () => {
   // are what this test proves — the mock's vertical layout ignores
   // auto-height siblings (see the hover check above); placement is
   // proven in QEMU (m9-check).
-  await checkAsync("AI button present, 56px, with AI monogram", () => {
+  await checkAsync("AI button present, 56px, with sparkles glyph", () => {
     const last = lastPresent();
     const btn = aiButtonRect(last.ops);
     assert.ok(btn, "AI button rect present");
     // P2: the disc is the resolved accent fill for the mode
     // (violet dark here), not a hardcoded violet.
     assert.equal(btn.color, "#8B8BFF", "AI button uses the accent fill");
-    const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
-    assert.ok(texts.includes("AI"), "AI monogram present");
+    assert.ok(
+      hasGlyph(last.ops, "ionicons", "sparkles"),
+      "AI sparkles glyph present",
+    );
   });
 
   await checkAsync("click the AI button opens the sidebar", () => {
@@ -3615,7 +3628,7 @@ check("status push re-renders the tray", () => {
       Sevyn._handlers.status({ key: "ai.god_mode", value: "on" });
       setOverlayStatus("ai.god_mode", "on");
       const after = lastOverlayPresent();
-      // #297: the tray GOD pill is a drawn crown (symbols/god.png), not
+      // The tray GOD pill is a vector crown glyph, not
       // text — the sidebar header still shows the GOD text mark.
       const gods = after.ops.filter((o) => o.type === "text" && o.text === "GOD");
       assert.equal(gods.length, 1, "GOD text in sidebar header, got " + gods.length);
@@ -3624,12 +3637,9 @@ check("status push re-renders the tray", () => {
       assert.ok(godPill, "GOD pill rect present");
       assert.equal(godPill.h, 20, "GOD pill 20px high, got " + godPill.h);
       assert.equal(godPill.radius, 6, "GOD pill radius 6");
-      const images = lastPresent()
-        .ops.filter((o) => o.type === "image")
-        .map((o) => o.asset);
       assert.ok(
-        images.some((a) => a.endsWith("symbols/god.png")),
-        "crown icon in tray, images=" + JSON.stringify(images),
+        hasGlyph(lastPresent().ops, "material-community", "crown"),
+        "crown glyph in tray",
       );
       Sevyn._status["ai.god_mode"] = "off";
       Sevyn._handlers.status({ key: "ai.god_mode", value: "off" });
@@ -3978,19 +3988,13 @@ check("status push re-renders the tray", () => {
         ),
         "bar flips to light glass",
       );
-      let images = after.ops.filter((o) => o.type === "image").map((o) => o.asset);
-      assert.ok(
-        images.some((a) => a.endsWith("symbols-dark/wifi.png")),
-        "tray wifi goes dark in light mode",
-      );
-      assert.ok(
-        images.some((a) => a.endsWith("symbols-dark/control-center.png")),
-        "control icon goes dark in light mode",
-      );
-      assert.ok(
-        images.some((a) => a.endsWith("symbols-dark/volume.png")),
-        "tray volume goes dark in light mode",
-      );
+      // Vector glyphs take the mode's primary text colour: dark
+      // glyphs on the light bar (the old symbols-dark rule).
+      for (const name of ["wifi", "options-outline"]) {
+        const op = glyphOp(after.ops, "ionicons", name);
+        assert.ok(op, "tray " + name + " glyph in light mode");
+        assert.equal(op.color, "#14141A", "tray " + name + " goes dark");
+      }
       // Dark (restore).
       tap(segmentRect(after.ops, "Dark"));
       await flush();
@@ -4005,11 +4009,9 @@ check("status push re-renders the tray", () => {
         ),
         "bar flips back to dark glass",
       );
-      images = after.ops.filter((o) => o.type === "image").map((o) => o.asset);
-      assert.ok(
-        images.some((a) => a.endsWith("symbols/wifi.png")),
-        "tray wifi back to white",
-      );
+      const wifiOp = glyphOp(after.ops, "ionicons", "wifi");
+      assert.ok(wifiOp, "tray wifi glyph back in dark mode");
+      assert.notEqual(wifiOp.color, "#14141A", "tray wifi back to light");
     },
   );
 

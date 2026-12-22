@@ -25,6 +25,7 @@
 
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
+import { VectorIcon } from "./vector-icon";
 import {
   subscribePointerMove,
   subscribePointerUp,
@@ -610,8 +611,16 @@ export function Solitaire(): React.ReactElement {
               paddingTop: 6,
               paddingBottom: 6,
               marginRight: GAP,
+              flexDirection: "row",
+              alignItems: "center",
             }}
           >
+            <VectorIcon
+              name={muted ? "volume-mute" : "volume-high"}
+              size={16}
+              color={muted ? "#ffffff" : "#14532d"}
+              style={{ marginRight: 6 }}
+            />
             <Text
               style={{
                 fontSize: 15,

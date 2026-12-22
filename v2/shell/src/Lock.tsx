@@ -63,6 +63,7 @@ import { LockNotifications, formatLockTime } from "./LockNotifications";
 import { Wallpaper } from "./Wallpaper";
 import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
 import { tokens } from "../../rn/renderer/tokens";
+import { VectorIcon } from "./vector-icon";
 
 // Plain dark fill behind the wallpaper (the shell's background) —
 // what shows if the wallpaper asset cannot load.
@@ -422,15 +423,19 @@ export function Lock(): React.ReactElement {
               margin: LOCK_BUTTON_GAP / 2,
             }}
           >
-            <Text
-              style={{
-                fontSize: isDelete ? 18 : 28,
-                color: LOCK_TEXT,
-                textAlign: "center",
-              }}
-            >
-              {label}
-            </Text>
+            {isDelete ? (
+              <VectorIcon name="backspace-outline" size={32} color={LOCK_TEXT} />
+            ) : (
+              <Text
+                style={{
+                  fontSize: 28,
+                  color: LOCK_TEXT,
+                  textAlign: "center",
+                }}
+              >
+                {label}
+              </Text>
+            )}
           </Pressable>
         );
       })}

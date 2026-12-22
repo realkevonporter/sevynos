@@ -56,7 +56,7 @@
 // overlay while open, and menus are closed then), or the icon.
 
 import * as React from "react";
-import { View, Text, Pressable, Image } from "./host";
+import { View, Text, Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, typeStyle } from "./theme";
 import {
@@ -71,7 +71,7 @@ import {
 } from "../../rn/renderer/sevyn-renderer";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { parseShortcutBindings, type ShortcutBinding } from "./genesis-shell";
-import { symbolPath } from "./icons";
+import { VectorIcon, batteryIconName } from "./vector-icon";
 import { parseWifiStatus } from "./wifi-menu";
 import {
   CC_ACCENTS,
@@ -536,10 +536,10 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
 
   // One 2x2 tile (mockup .cc-tile): 52 high, radius 12, the 32px
   // icon disc in the accent fill when on / muted when off (the
-  // white glyph reads on both), label + state line.
+  // white vector glyph reads on both), label + state line.
   function tile(
     testID: string,
-    symbol: string,
+    icon: string,
     label: string,
     state: string,
     on: boolean,
@@ -570,10 +570,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Image
-            source={symbolPath(symbol)}
-            style={{ width: 18, height: symbol === "wifi" ? 13 : 18 }}
-          />
+          <VectorIcon name={icon} size={18} color="#ffffff" />
         </View>
         <View style={{ flex: 1, marginLeft: 10 }}>
           <Text
@@ -597,11 +594,11 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
   }
 
   // One footer button (mockup .cc-foot): 40 high, glyph + label.
-  // The glyph is the white symbol on dark, the dark variant on
-  // light (the tray-symbol rule).
+  // The glyph takes the mode's primary text colour — white on
+  // dark, dark on light (the tray-glyph rule).
   function footerButton(
     testID: string,
-    symbol: string,
+    icon: string,
     label: string,
     onPress: () => void,
   ): React.ReactElement {
@@ -619,14 +616,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Image
-          source={
-            mode === "light"
-              ? symbolPath(symbol).replace("/symbols/", "/symbols-dark/")
-              : symbolPath(symbol)
-          }
-          style={{ width: 15, height: 15 }}
-        />
+        <VectorIcon name={icon} size={15} color={palette.textPrimary} />
         <Text
           style={{
             marginLeft: 6,
@@ -728,16 +718,11 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                     backgroundColor: active ? palette.elevated : "transparent",
                   }}
                 >
-                  <Image
-                    source={
-                      mode === "light"
-                        ? symbolPath(m === "light" ? "sun" : "moon").replace(
-                            "/symbols/",
-                            "/symbols-dark/",
-                          )
-                        : symbolPath(m === "light" ? "sun" : "moon")
-                    }
-                    style={{ width: 14, height: 14, marginRight: 6 }}
+                  <VectorIcon
+                    name={m === "light" ? "sunny" : "moon"}
+                    size={14}
+                    color={palette.textPrimary}
+                    style={{ marginRight: 6 }}
                   />
                   <Text
                     style={{
@@ -760,7 +745,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
           <View style={{ ...rowGap, flexDirection: "row" }}>
             {tile(
               "cc-wifi-toggle",
-              "wifi",
+              wifiRadio === "on" ? "wifi" : "wifi-outline",
               "Wi-Fi",
               wifiTileLabel(wifiRadio, wifiSsid),
               wifiRadio === "on",
@@ -779,7 +764,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
           <View style={{ ...rowGap, flexDirection: "row" }}>
             {tile(
               "cc-focus-toggle",
-              "moon",
+              status["notifications.focus"] === "on" ? "moon" : "moon-outline",
               "Focus",
               focusTileLabel(status["notifications.focus"] === "on"),
               status["notifications.focus"] === "on",
@@ -1004,6 +989,17 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               height: CC.toggleRowHeight,
             }}
           >
+            <VectorIcon
+              name={batteryIconName(
+                status.battery == null || status.battery === "unknown"
+                  ? null
+                  : parseFloat(status.battery),
+                status["battery.state"] === "charging",
+              )}
+              size={20}
+              color={palette.textPrimary}
+              style={{ marginRight: 8 }}
+            />
             <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
               Battery
             </Text>
@@ -1063,13 +1059,10 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                     }}
                   >
                     {selected ? (
-                      <View
-                        style={{
-                          width: 8,
-                          height: 8,
-                          borderRadius: 4,
-                          backgroundColor: resolveAccent(name, mode).onFill,
-                        }}
+                      <VectorIcon
+                        name="checkmark"
+                        size={14}
+                        color={resolveAccent(name, mode).onFill}
                       />
                     ) : null}
                   </Pressable>
@@ -1191,12 +1184,12 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             </View>
           ) : (
             <View style={{ ...rowGap, flexDirection: "row" }}>
-              {footerButton("cc-lock", "lock", "Lock", () => {
+              {footerButton("cc-lock", "lock-closed", "Lock", () => {
                 props.onClose();
                 props.onLock();
               })}
               <View style={{ width: CC.rowGap }} />
-              {footerButton("cc-settings", "gear", "Settings", () => {
+              {footerButton("cc-settings", "settings-outline", "Settings", () => {
                 props.onClose();
                 props.onSettings();
               })}

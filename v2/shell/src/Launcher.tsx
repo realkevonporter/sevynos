@@ -38,6 +38,7 @@ import {
 } from "./launcher-search";
 import type { ShellApp } from "./apps";
 import type { ShellMode } from "./ControlCenter";
+import { VectorIcon } from "./vector-icon";
 
 export const LAUNCHER_WIDTH = 600;
 
@@ -283,6 +284,12 @@ export function Launcher(props: LauncherProps): React.ReactElement {
         alignItems: "center",
       }}
     >
+      <VectorIcon
+        name="search"
+        size={18}
+        color={palette.textSecondary}
+        style={{ marginRight: 10 }}
+      />
       <TextInput
         testID="launcher-search-input"
         value={query}
@@ -325,12 +332,19 @@ export function Launcher(props: LauncherProps): React.ReactElement {
             onPress={() => setView(m)}
             style={{
               flex: 1,
+              flexDirection: "row",
               justifyContent: "center",
               alignItems: "center",
               borderRadius: tokens.radii.button,
               backgroundColor: active ? palette.elevated : "transparent",
             }}
           >
+            <VectorIcon
+              name={m === "spotlight" ? "search" : "grid-outline"}
+              size={15}
+              color={active ? palette.textPrimary : palette.textSecondary}
+              style={{ marginRight: 6 }}
+            />
             <Text
               style={{
                 ...typeStyle("body"),
@@ -351,10 +365,16 @@ export function Launcher(props: LauncherProps): React.ReactElement {
       const app = apps.find((a) => a.id === r.id);
       if (app) return tileFace(app, 32, mode);
     }
-    // Non-app rows: a single-letter chip in the sunken well (no
+    // Non-app rows: a vector glyph chip in the sunken well (no
     // staged icon exists for settings/actions; files carry no icon
-    // beyond the folder/file kind in the result).
-    const letter = r.kind === "file" ? "F" : r.kind === "setting" ? "S" : "A";
+    // beyond the folder/file kind in the result). App rows keep
+    // their staged tile/monogram above.
+    const icon =
+      r.kind === "file"
+        ? "document-outline"
+        : r.kind === "setting"
+          ? "settings-outline"
+          : "flash-outline";
     return (
       <View
         style={{
@@ -366,16 +386,7 @@ export function Launcher(props: LauncherProps): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: palette.textSecondary,
-            textAlign: "center",
-          }}
-        >
-          {letter}
-        </Text>
+        <VectorIcon name={icon} size={18} color={palette.textSecondary} />
       </View>
     );
   }

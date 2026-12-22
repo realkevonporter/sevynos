@@ -704,7 +704,7 @@ for (const [label, p] of [
   ["gesture-handler stub", join(toolchain, "stubs", "stub-gesture-handler.js")],
   ["safe-area stub", join(toolchain, "stubs", "stub-safe-area.js")],
   ["screens stub", join(toolchain, "stubs", "stub-screens.js")],
-  ["vector-icons stub", join(toolchain, "stubs", "stub-vector-icons.js")],
+  ["@expo/vector-icons package", join(nodeModules, "@expo", "vector-icons", "package.json")],
 ]) {
   if (!existsSync(p))
     fail(`toolchain incomplete: ${label} not found at ${p} (pass --toolchain <dir>)`);
@@ -825,7 +825,12 @@ if (bundler === "metro") {
       "react-native-gesture-handler": join(toolchain, "stubs", "stub-gesture-handler.js"),
       "react-native-safe-area-context": join(toolchain, "stubs", "stub-safe-area.js"),
       "react-native-screens": join(toolchain, "stubs", "stub-screens.js"),
-      "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
+      // Real @expo/vector-icons (pinned in toolchain node_modules);
+      // subpath imports (@expo/vector-icons/Ionicons) resolve into
+      // the package. Its .ttf asset imports are emptied by the
+      // loader below — the host resolves the family against the
+      // bundle's assets/fonts, packed after bundling.
+      "@expo/vector-icons": join(nodeModules, "@expo", "vector-icons"),
       "@legendapp/list": join(toolchain, "stubs", "legend-list.js"),
       "react-native-svg": join(toolchain, "stubs", "stub-svg.js"),
       "@shopify/react-native-skia": join(toolchain, "stubs", "stub-skia.js"),
@@ -853,7 +858,11 @@ if (bundler === "metro") {
     platform: "neutral",
     target: "es2019",
     jsx: "automatic",
-    define: { "process.env.NODE_ENV": '"production"' },
+    define: {
+      "process.env.NODE_ENV": '"production"',
+      __DEV__: "false",
+    },
+    loader: { ".ttf": "empty", ".otf": "empty", ".js": "jsx" },
     outfile: jsOut,
     logLevel: "warning",
   });
@@ -897,6 +906,38 @@ if (bundler === "metro") {
 }
 
 const hbc = readFileSync(hbcOut);
+// Real @expo/vector-icons: pack the icon fonts the bundle actually
+// references into assets/fonts/ (host registry loads them at app
+// start; without them the glyphs are tofu). Detection is by the
+// family names createIconSet embeds in the JS. A referenced family
+// whose font is missing from the toolchain fails loudly.
+const bundleJs = readFileSync(jsOut, "utf8");
+const ICON_FONTS = [
+  ["ionicons", "Ionicons.ttf"],
+  ["material-community", "MaterialCommunityIcons.ttf"],
+  [/["']material["']/, "MaterialIcons.ttf"],
+  ["fontawesome", "FontAwesome.ttf"],
+  ["feather", "Feather.ttf"],
+  ["entypo", "Entypo.ttf"],
+  ["antdesign", "AntDesign.ttf"],
+  ["octicons", "Octicons.ttf"],
+];
+const iconFontAssets = [];
+for (const [family, file] of ICON_FONTS) {
+  const referenced =
+    family instanceof RegExp ? family.test(bundleJs) : bundleJs.includes(family);
+  if (!referenced) continue;
+  const fontPath = join(
+    nodeModules, "@expo", "vector-icons", "build", "vendor",
+    "react-native-vector-icons", "Fonts", file,
+  );
+  if (!existsSync(fontPath))
+    fail(`bundle references icon font '${file}' but ${fontPath} is missing from the toolchain`);
+  iconFontAssets.push({
+    name: "assets/fonts/" + file,
+    data: readFileSync(fontPath),
+  });
+}
 rmSync(tmpDir, { recursive: true, force: true });
 const bundleHash = createHash("sha256").update(hbc).digest("hex");
 const outManifest = {
@@ -934,6 +975,9 @@ const entries = [
   { name: "app.hbc", data: hbc },
 ];
 const assets = collectAssets(join(srcAbs, "assets"));
+for (const font of iconFontAssets) {
+  if (!assets.some((a) => a.name === font.name)) assets.push(font);
+}
 if (assets.length === 0) {
   entries.push({
     name: "assets/icon.txt",

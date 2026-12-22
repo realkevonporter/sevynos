@@ -6,18 +6,22 @@
 // calls Sevyn.onStatus itself — the host exposes a single onStatus
 // handler, owned by the renderer.
 //
-// Icons: each item is a drawn symbol next to its text label (the
-// labels stay — they carry the state: "offline", the percentage, the
-// volume number). The battery used to be a 🔋 emoji; the painter's
-// font is DejaVu Sans, which has no color emoji, so it rendered
-// unreliably — it is now a drawn outline whose fill is a View sized
-// by the percentage.
+// Icons: each item is an @expo/vector-icons glyph next to its text
+// label (the labels stay — they carry the state: "offline", the
+// percentage, the volume number). The battery glyph follows the
+// level (full / half / dead, charging on charge — vector-icon.tsx);
+// the god mark is the MaterialCommunityIcons crown.
 
 import * as React from "react";
-import { View, Text, Image, Pressable } from "./host";
+import { View, Text, Pressable } from "./host";
 import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
 import { tokens } from "../../rn/renderer/tokens";
-import { symbolPath, traySymbolPath } from "./icons";
+import {
+  VectorIcon,
+  VectorIconMCI,
+  batteryIconName,
+  volumeIconName,
+} from "./vector-icon";
 import type { ShellMode } from "./ControlCenter";
 
 export interface StatusSnapshot {
@@ -128,16 +132,6 @@ function volumeLabel(v?: string): string {
   return "Vol " + v;
 }
 
-// Battery symbol geometry (v2/shell/icons/build_icons.py): the
-// battery.png outline is 28x14; the clear area inside is x 2..22,
-// y 2..11, so the fill is a 9px-high View starting at left 2.
-const BATTERY_W = 28;
-const BATTERY_H = 14;
-const BATTERY_FILL_LEFT = 2;
-const BATTERY_FILL_TOP = 2;
-const BATTERY_FILL_H = 9;
-const BATTERY_FILL_MAX_W = 20;
-
 export function batteryPercent(v?: string): number | null {
   if (v == null || v === "" || v === "unknown") return null;
   const n = parseFloat(v);
@@ -146,19 +140,10 @@ export function batteryPercent(v?: string): number | null {
 }
 
 // Low = at/under 20% and not on charge (charging/full never reads
-// as an emergency). The fill + label go red; the overlay posts the
+// as an emergency). The glyph + label go red; the overlay posts the
 // 20/10/5 notifications.
 export function batteryIsLow(pct: number | null, state?: string): boolean {
   return pct !== null && pct <= 20 && state !== "charging" && state !== "full";
-}
-
-function batteryFillWidth(v?: string): number {
-  const n = v == null ? NaN : parseFloat(v);
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(
-    0,
-    Math.min(BATTERY_FILL_MAX_W, Math.round((n / 100) * BATTERY_FILL_MAX_W)),
-  );
 }
 
 const itemStyle = {
@@ -167,10 +152,10 @@ const itemStyle = {
   marginLeft: tokens.topbar.itemGap,
 } as const;
 
-// The tray labels + symbols follow the mode (surface (i)): in light
-// mode the bar is light glass, so the labels go dark and the symbols
-// pick their dark variants (traySymbolPath). The GOD/RELAY/SCREEN
-// pills are fixed colours and do not change.
+// The tray labels + glyphs follow the mode (surface (i)): in light
+// mode the bar is light glass, so labels and glyphs go dark
+// (palette.textPrimary); on the dark bar they are white. The
+// GOD/RELAY/SCREEN pills are fixed colours and do not change.
 function labelStyleFor(mode: ShellMode) {
   return {
     fontSize: tokens.topbar.labelSize,
@@ -236,77 +221,35 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
   return (
     <React.Fragment>
       <Pressable testID="tray-wifi" onPress={props.onWifiPress} style={itemStyle}>
-        <Image source={traySymbolPath("wifi", mode)} style={{ width: 20, height: 14 }} />
+        <VectorIcon
+          name={status.wifi === "on" ? "wifi" : "wifi-outline"}
+          size={18}
+          color={palette.textPrimary}
+        />
         <Text style={labelStyle}>
           {props.wifiBusy ? "Scanning…" : wifiLabel(status.wifi)}
         </Text>
       </Pressable>
       <View style={itemStyle}>
-        <View style={{ width: BATTERY_W, height: BATTERY_H }}>
-          <Image
-            source={traySymbolPath("battery", mode)}
-            style={{ width: BATTERY_W, height: BATTERY_H }}
-          />
-          <View
-            style={{
-              position: "absolute",
-              left: BATTERY_FILL_LEFT,
-              top: BATTERY_FILL_TOP,
-              width: batteryFillWidth(status.battery),
-              height: BATTERY_FILL_H,
-              backgroundColor: battLow ? "#ff3b30" : palette.textPrimary,
-            }}
-          />
-          {/* Charging bolt: stepped Views (the host has no
-              transform, and no bolt symbol is staged) centred on
-              the outline. Amber reads on both the dark fill
-              (light bar) and the white fill (dark bar). */}
-          {battCharging ? (
-            <View
-              testID="tray-battery-bolt"
-              style={{ position: "absolute", left: 9, top: 1, width: 10, height: 12 }}
-            >
-              <View
-                style={{
-                  position: "absolute",
-                  left: 5,
-                  top: 0,
-                  width: 3,
-                  height: 5,
-                  backgroundColor: "#ffd60a",
-                }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  left: 2,
-                  top: 4,
-                  width: 6,
-                  height: 3,
-                  backgroundColor: "#ffd60a",
-                }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  left: 2,
-                  top: 7,
-                  width: 3,
-                  height: 5,
-                  backgroundColor: "#ffd60a",
-                }}
-              />
-            </View>
-          ) : null}
-        </View>
+        <VectorIcon
+          name={batteryIconName(battPct, battCharging)}
+          size={24}
+          color={battLow ? "#ff3b30" : palette.textPrimary}
+          testID={battCharging ? "tray-battery-bolt" : undefined}
+        />
         <Text style={battLow ? { ...labelStyle, color: "#ff3b30" } : labelStyle}>
           {batteryLabel(status.battery)}
         </Text>
       </View>
       <View style={itemStyle}>
-        <Image
-          source={traySymbolPath("volume", mode)}
-          style={{ width: 20, height: 16 }}
+        <VectorIcon
+          name={volumeIconName(
+            status.volume == null || status.volume === "unknown"
+              ? null
+              : parseFloat(status.volume),
+          )}
+          size={18}
+          color={palette.textPrimary}
         />
         <Text style={labelStyle}>{volumeLabel(status.volume)}</Text>
       </View>
@@ -326,12 +269,11 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
             alignItems: "center",
           }}
         >
-          {/* The god mark is a drawn crown (symbols/god.png), white
-              on the amber pill in both modes — the pill is a fixed
-              colour, so the white symbol (symbolPath) is correct in
-              both modes, not the dark tray variant (which exists for
-              symbols that sit directly on the light bar). */}
-          <Image source={symbolPath("god")} style={{ width: 16, height: 16 }} />
+          {/* The god mark is a crown (MaterialCommunityIcons),
+              white on the amber pill in both modes — the pill is a
+              fixed colour, so white is correct in both modes, not
+              the mode colour glyphs on the bar itself take. */}
+          <VectorIconMCI name="crown" size={16} color="#ffffff" />
         </View>
       ) : null}
       {/* RELAY pill (Phase 2): the status-bar mark while a remote
@@ -414,10 +356,7 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Image
-          source={traySymbolPath("search", mode)}
-          style={{ width: 20, height: 20 }}
-        />
+        <VectorIcon name="search" size={20} color={palette.textPrimary} />
       </Pressable>
       {/* Notifications bell (mockup note 3): opens the Center. The
           red dot shows while anything is unread. While Focus is on
@@ -436,10 +375,7 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Image
-            source={traySymbolPath("moon", mode)}
-            style={{ width: 20, height: 20 }}
-          />
+          <VectorIcon name="moon" size={20} color={palette.textPrimary} />
         </Pressable>
       ) : (
         <Pressable
@@ -454,9 +390,10 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Image
-            source={traySymbolPath("bell", mode)}
-            style={{ width: 20, height: 20 }}
+          <VectorIcon
+            name="notifications-outline"
+            size={20}
+            color={palette.textPrimary}
           />
           {props.unreadCount != null && props.unreadCount > 0 ? (
             <View
@@ -490,7 +427,7 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         <Text style={labelStyle}>{clockLabel}</Text>
       </Pressable>
       {/* Control Center button (surface (i)): the two-slider
-          symbol, at the bar's right end (M5 removed Power — the
+          glyph, at the bar's right end (M5 removed Power — the
           power actions live in the SevynOS-logo system menu now,
           manifest §5a). The 28x28 hit area matches
           tokens.controlCenter (iconHitArea 28, iconSize 20,
@@ -507,12 +444,10 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Image
-          source={traySymbolPath("control-center", mode)}
-          style={{
-            width: tokens.controlCenter.iconSize,
-            height: tokens.controlCenter.iconSize,
-          }}
+        <VectorIcon
+          name="options-outline"
+          size={tokens.controlCenter.iconSize}
+          color={palette.textPrimary}
         />
       </Pressable>
     </React.Fragment>
