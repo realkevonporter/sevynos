@@ -195,7 +195,7 @@ def sha256_file(p):
 
 
 def write_feed(server_dir, key_file, version, channel, artifacts,
-               sign=True, tamper_after_sign=False):
+               sign=True, tamper_after_sign=False, changes=None):
     """Write updates.json in server_dir (signed with sign-feed.mjs
     unless sign=False). artifacts: list of dicts. Returns the feed."""
     feed = {
@@ -205,6 +205,8 @@ def write_feed(server_dir, key_file, version, channel, artifacts,
         "releaseNotes": f"SevynOS nightly {version}.",
         "artifacts": artifacts,
     }
+    if changes is not None:
+        feed["changes"] = changes
     path = server_dir / "updates.json"
     path.write_text(json.dumps(feed, indent=2) + "\n")
     if sign:
@@ -2203,7 +2205,9 @@ def main():
     check("resume: daemon starts", d_res.start())
     write_feed(server_dir, key_file, "res-2", "nightly",
                artifacts_for(kern_r, init_r,
-                             base=f"http://127.0.0.1:{port}/drop"))
+                             base=f"http://127.0.0.1:{port}/drop"),
+               changes=["Browser: YouTube plays with sound",
+                        "Music: volume slider"])
     check("resume: CHECK finds res-2",
           d_res.sock("CHECK") == "OK available res-2")
     st_res = d_res.sock("STATUS")
@@ -2211,7 +2215,10 @@ def main():
     check("resume: STATUS carries feed metadata before failure=",
           f"download_bytes={want_bytes}" in st_res and
           "published_at=2026-11-07T05:00:00.000Z" in st_res and
-          "notes=SevynOS nightly res-2. failure=none" in st_res,
+          "notes=SevynOS nightly res-2. failure=none" in st_res and
+          "changes_version=res-2" in st_res and
+          "changes=Browser: YouTube plays with sound\x1f"
+          "Music: volume slider" in st_res,
           st_res)
     server.range_seen.clear()
     lines = apply_and_wait(d_res, tmp / "update-resume.sock",

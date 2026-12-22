@@ -64,6 +64,10 @@ export interface UpdateStatus {
   publishedAt: string;
   downloadBytes: number;
   notes: string;
+  /** Changelog items from the signed feed (empty on old feeds). */
+  changes: string[];
+  /** Version the changelog describes ("" when none). */
+  changesVersion: string;
 }
 
 export const EMPTY_UPDATE_STATUS: UpdateStatus = {
@@ -89,6 +93,8 @@ export const EMPTY_UPDATE_STATUS: UpdateStatus = {
   publishedAt: "",
   downloadBytes: 0,
   notes: "",
+  changes: [],
+  changesVersion: "",
 };
 
 const PHASES: readonly string[] = [
@@ -122,6 +128,7 @@ export function parseUpdateStatus(out: string): UpdateStatus {
   // reason containing "phase=" cannot spoof a field.
   let failure = "";
   let notes = "";
+  let changes: string[] = [];
   let head = out;
   const failAt = out.search(/(?:^|\s)failure=/);
   if (failAt >= 0) {
@@ -139,6 +146,21 @@ export function parseUpdateStatus(out: string): UpdateStatus {
       .replace(/^\s*notes=/, "")
       .trim();
     head = head.slice(0, notesAt);
+  }
+  // changes= rides before notes=; items are unit-separator joined
+  // and may contain spaces. changes_version= is a plain token.
+  const changesAt = head.search(/(?:^|\s)changes=/);
+  if (changesAt >= 0) {
+    const raw = head
+      .slice(changesAt)
+      .replace(/^\s*changes=/, "")
+      .trim();
+    changes = raw
+      .split("\u001f")
+      .map((s) => s.trim())
+      .filter((s) => s !== "")
+      .slice(0, 21);
+    head = head.slice(0, changesAt);
   }
   const phaseRaw = field(head, "phase") ?? "idle";
   const restartPending =
@@ -166,6 +188,8 @@ export function parseUpdateStatus(out: string): UpdateStatus {
     publishedAt: field(head, "published_at") ?? "",
     downloadBytes: numField(head, "download_bytes"),
     notes,
+    changes,
+    changesVersion: field(head, "changes_version") ?? "",
   };
 }
 
@@ -235,6 +259,13 @@ export function deriveUpdateView(
   if (s.active !== "" && s.good !== "" && s.active !== s.good) return "fallback";
   if (s.available !== "unknown" && s.available !== "none") return "available";
   return "up-to-date";
+}
+
+/** Changelog to show for a target version: only when the daemon's
+ *  list describes that exact version (never another nightly's). */
+export function changesFor(s: UpdateStatus, version: string): string[] {
+  if (version === "" || s.changesVersion !== version) return [];
+  return s.changes;
 }
 
 /** True while the pane should poll `sevyn update status` (1 s). */

@@ -111,6 +111,8 @@
  *                        restart_reason=<none|awaiting-restart|
  *                          booted-old-slot>
  *                        [download_bytes=<n> published_at=<iso>
+ *                         changes_version=<v>
+ *                         changes=<US-joined changelog>
  *                         notes=<release notes>]
  *                        failure=<reason|none>
  *                        (failure is last: its value may contain
@@ -402,6 +404,11 @@ static long long g_next_check_at = 0; /* epoch; 0 = not scheduled */
 static unsigned long long g_feed_download_bytes = 0;
 static char g_feed_published_at[64] = "";
 static char g_feed_notes[512] = "";
+/* Changelog from the signed feed: unit-separator-joined items +
+ * the version they describe. Persisted to /data/update-changes.txt
+ * so Settings still shows the list after apply + reboot. */
+static char g_feed_changes[3072] = "";
+static char g_feed_changes_version[128] = "";
 /* The ESP device the last discovery chose (or "none" /
  * "none-whole-disk" / "unknown" before any discovery ran), for
  * STATUS + Settings. Set by esp_resolve / the restart-pending
@@ -945,6 +952,7 @@ struct feed {
     /* Optional display metadata from the signed body ("" absent). */
     char published_at[64];
     char notes[512];
+    char changes[3072];
     struct feed_artifact artifacts[MAX_ARTIFACTS];
     size_t nartifacts;
 };
@@ -962,6 +970,10 @@ static void sanitize_display_text(const char *in, char *out, size_t cap)
         in = "";
     for (const char *p = in; *p && n + 1 < cap; p++) {
         unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == 0x7f) {
+            pending_space = n > 0;
+            continue;
+        }
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
             pending_space = n > 0;
             continue;
@@ -974,6 +986,10 @@ static void sanitize_display_text(const char *in, char *out, size_t cap)
     }
     out[n] = '\0';
     for (char *p = out; (p = strstr(p, "failure=")) != NULL; p++)
+        p[7] = ':';
+    for (char *p = out; (p = strstr(p, "notes=")) != NULL; p++)
+        p[5] = ':';
+    for (char *p = out; (p = strstr(p, "changes=")) != NULL; p++)
         p[7] = ':';
 }
 
@@ -1892,6 +1908,26 @@ static int fetch_feed(struct feed *feed, char *err, size_t errcap)
                           sizeof(feed->published_at));
     sanitize_display_text(json_str(json_obj_get(v, "releaseNotes")),
                           feed->notes, sizeof(feed->notes));
+    {
+        const jval_t *ch = json_obj_get(v, "changes");
+        size_t used = 0;
+        if (ch && ch->type == J_ARR) {
+            for (size_t i = 0; i < json_arr_len(ch) && i < 21; i++) {
+                char item[201];
+                sanitize_display_text(json_str(json_arr_get(ch, i)),
+                                      item, sizeof(item));
+                if (!item[0])
+                    continue;
+                size_t need = strlen(item) + (used ? 1 : 0);
+                if (used + need + 1 > sizeof(feed->changes))
+                    break;
+                if (used)
+                    feed->changes[used++] = '\x1f';
+                memcpy(feed->changes + used, item, strlen(item) + 1);
+                used += strlen(item);
+            }
+        }
+    }
     for (size_t i = 0; i < json_arr_len(arts); i++) {
         const jval_t *a = json_arr_get(arts, i);
         if (!a || a->type != J_OBJ)
@@ -3932,6 +3968,58 @@ static void reboot_now(void)
 /* Record a completed check (manual, periodic, or APPLY's pre-fetch):
  * available version, last-checked stamp, failure cleared, statusd
  * keys, EVENT for subscribers, next background check pushed out. */
+/* Persist the changelog (version line, then one item per line) so
+ * it survives apply + reboot; load it back at startup. */
+static void persist_changes(void)
+{
+    if (!g_data_dir || !*g_data_dir || !g_feed_changes[0])
+        return;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/update-changes.txt",
+                 g_data_dir) >= (int)sizeof(path))
+        return;
+    char text[3400];
+    size_t n = (size_t)snprintf(text, sizeof(text), "%s\n",
+                                g_feed_changes_version);
+    for (const char *p = g_feed_changes; *p && n + 2 < sizeof(text); p++)
+        text[n++] = (*p == '\x1f') ? '\n' : *p;
+    text[n++] = '\n';
+    text[n] = '\0';
+    (void)write_file_atomic(path, text);
+}
+
+static void load_changes(void)
+{
+    if (!g_data_dir || !*g_data_dir)
+        return;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/update-changes.txt",
+                 g_data_dir) >= (int)sizeof(path))
+        return;
+    char *text = read_file(path);
+    if (!text)
+        return;
+    char *nl = strchr(text, '\n');
+    if (nl && nl > text) {
+        *nl = '\0';
+        snprintf(g_feed_changes_version,
+                 sizeof(g_feed_changes_version), "%s", text);
+        size_t used = 0;
+        for (char *p = nl + 1; *p && used + 1 < sizeof(g_feed_changes);
+             p++) {
+            if (*p == '\r')
+                continue;
+            g_feed_changes[used++] = (*p == '\n') ? '\x1f' : *p;
+        }
+        while (used && g_feed_changes[used - 1] == '\x1f')
+            used--;
+        g_feed_changes[used] = '\0';
+        if (!g_feed_changes[0])
+            g_feed_changes_version[0] = '\0';
+    }
+    free(text);
+}
+
 static void note_check_result(const struct feed *feed)
 {
     g_last_checked = now_epoch();
@@ -3947,6 +4035,13 @@ static void note_check_result(const struct feed *feed)
     snprintf(g_feed_published_at, sizeof(g_feed_published_at), "%s",
              feed->published_at);
     snprintf(g_feed_notes, sizeof(g_feed_notes), "%s", feed->notes);
+    if (feed->changes[0]) {
+        snprintf(g_feed_changes, sizeof(g_feed_changes), "%s",
+                 feed->changes);
+        snprintf(g_feed_changes_version,
+                 sizeof(g_feed_changes_version), "%s", feed->version);
+        persist_changes();
+    }
     if (!g_applying) {
         g_bytes_done = 0;
         g_bytes_total = 0;
@@ -3965,7 +4060,7 @@ static void note_check_result(const struct feed *feed)
  * The child only fetched+verified the signed manifest (never
  * downloads artifacts); the parent records the outcome exactly
  * like a manual CHECK. */
-static char g_check_result[1408];
+static char g_check_result[8192];
 static size_t g_check_result_len = 0;
 
 static void drain_check_pipe(void)
@@ -4016,17 +4111,17 @@ static void start_periodic_check(void)
                 close(g_clients[i].fd);
         struct feed feed;
         char err[512];
-        char line[1200];
+        char line[8192];
         int n;
         if (fetch_feed(&feed, err, sizeof(err)) == 0) {
             unsigned long long total = 0;
             for (size_t i = 0; i < feed.nartifacts; i++)
                 total += feed.artifacts[i].size_bytes;
-            /* OK <version> <download_bytes> <published_at|-> <notes> */
-            n = snprintf(line, sizeof(line), "OK %s %llu %s %s\n",
+            /* OK <version> <bytes> <published_at|-> <notes> RS <changes> */
+            n = snprintf(line, sizeof(line), "OK %s %llu %s %s\x1e%s\n",
                          feed.version, total,
                          feed.published_at[0] ? feed.published_at : "-",
-                         feed.notes);
+                         feed.notes, feed.changes);
         } else
             n = snprintf(line, sizeof(line), "ERR %.500s\n", err);
         if (n > 0) {
@@ -4051,9 +4146,9 @@ static void status_line(char *out, size_t outcap)
      * spaces. */
     /* Feed metadata rides only once a check has seen a signed
      * feed; notes (spaces allowed) sits just before failure=. */
-    char meta[768] = "";
+    char meta[4096] = "";
     if (g_feed_download_bytes > 0 || g_feed_published_at[0] ||
-        g_feed_notes[0]) {
+        g_feed_notes[0] || g_feed_changes[0]) {
         char *m = meta;
         size_t left = sizeof(meta);
         int w;
@@ -4067,6 +4162,13 @@ static void status_line(char *out, size_t outcap)
         if (g_feed_published_at[0] &&
             (w = snprintf(m, left, "published_at=%s ",
                           g_feed_published_at)) > 0 &&
+            (size_t)w < left) {
+            m += w;
+            left -= (size_t)w;
+        }
+        if (g_feed_changes[0] &&
+            (w = snprintf(m, left, "changes_version=%s changes=%s ",
+                          g_feed_changes_version, g_feed_changes)) > 0 &&
             (size_t)w < left) {
             m += w;
             left -= (size_t)w;
@@ -4089,7 +4191,7 @@ static void status_line(char *out, size_t outcap)
              g_boot_slot != st.active)
                 ? "booted-old-slot"
                 : "awaiting-restart";
-    char tail[2048];
+    char tail[6144];
     snprintf(tail, sizeof(tail),
              "phase=%s bytes_done=%llu bytes_total=%llu percent=%d "
              "speed_bps=%lld last_movement=%lld last_checked=%lld "
@@ -4188,7 +4290,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "STATUS") == 0) {
-        char st[4096]; /* URL + failure reason ride in the line */
+        char st[8192]; /* URL + changes + failure ride in the line */
         status_line(st, sizeof(st));
         if (from_ctl)
             log_line("UPDATE STATUS %s", st);
@@ -4196,7 +4298,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             /* The reply buffer is LINE_CAP (2048); the status line
              * alone can fill it. Build the reply in its own buffer
              * so a long URL is never truncated mid-value. */
-            char full[8192];
+            char full[16384];
             snprintf(full, sizeof(full), "OK %s\n", st);
             reply(ctx, full);
         }
@@ -4593,6 +4695,8 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         g_feed_download_bytes = 0;
         g_feed_published_at[0] = '\0';
         g_feed_notes[0] = '\0';
+        g_feed_changes[0] = '\0';
+        g_feed_changes_version[0] = '\0';
         publish_update_keys();
         if (from_ctl)
             log_line("UPDATE CHANNEL OK %s", arg);
@@ -4649,6 +4753,8 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         g_feed_download_bytes = 0;
         g_feed_published_at[0] = '\0';
         g_feed_notes[0] = '\0';
+        g_feed_changes[0] = '\0';
+        g_feed_changes_version[0] = '\0';
         publish_update_keys();
         if (from_ctl)
             log_line("UPDATE URL OK %s", arg);
@@ -4973,6 +5079,7 @@ int main(int argc, char **argv)
                  g_data_dir);
     detect_restart_pending();
     load_last_failure();
+    load_changes();
     /* Restore verdict BEFORE counting this boot: attempts is the
      * number of earlier trial boots that never reached READY.
      * Counting first made the second boot restore at daemon
@@ -5256,10 +5363,18 @@ int main(int argc, char **argv)
                             snprintf(feed.published_at,
                                      sizeof(feed.published_at), "%s",
                                      pub);
-                        if (consumed > 0)
+                        if (consumed > 0) {
+                            char *rest = g_check_result + 3 + consumed;
+                            char *rs = strchr(rest, '\x1e');
+                            if (rs) {
+                                *rs = '\0';
+                                snprintf(feed.changes,
+                                         sizeof(feed.changes), "%s",
+                                         rs + 1);
+                            }
                             snprintf(feed.notes, sizeof(feed.notes),
-                                     "%s",
-                                     g_check_result + 3 + consumed);
+                                     "%s", rest);
+                        }
                     } else {
                         snprintf(feed.version, sizeof(feed.version),
                                  "%.120s", g_check_result + 3);

@@ -50,6 +50,9 @@ def main():
     ap.add_argument("--anchor", default=None)
     ap.add_argument("--channel", default="nightly")
     ap.add_argument("--arch", default="x86_64", choices=["x86_64", "aarch64"])
+    ap.add_argument("--changes-file", default=None,
+                    help="JSON list of human-readable change strings "
+                         "(Settings shows them as What's in this update)")
     args = ap.parse_args()
 
     build = Path(args.build_dir)
@@ -65,6 +68,15 @@ def main():
         print("empty os-version", file=sys.stderr)
         return 1
 
+    changes = []
+    if args.changes_file:
+        raw = json.loads(Path(args.changes_file).read_text())
+        if not isinstance(raw, list):
+            print("changes file is not a JSON list", file=sys.stderr)
+            return 1
+        for item in raw[:21]:
+            if isinstance(item, str) and item.strip():
+                changes.append(" ".join(item.split())[:200])
     feed = {
         "version": version,
         "channel": args.channel,
@@ -72,6 +84,7 @@ def main():
         "publishedAt": datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%S.000Z"),
         "releaseNotes": f"SevynOS nightly {version}.",
+        **({"changes": changes} if changes else {}),
         "artifacts": [
             {"kind": "vmlinuz",
              "url": f"{RELEASE_BASE}/vmlinuz",
