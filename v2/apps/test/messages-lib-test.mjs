@@ -267,7 +267,18 @@ check("pinDecision: open always pins; growth/size/layout only while pinned", () 
 });
 
 check("pinDecision: scroll unpins on scroll-up, re-pins at bottom, never scrolls", () => {
-  assert.deepEqual(pinDecision(true, "scroll", false), {
+  assert.deepEqual(pinDecision(true, "scroll", false, true), {
+    pinned: false,
+    scrollToEnd: false,
+  });
+  // Programmatic pin landing short / content growing under a
+  // pinned viewport: not near bottom, offset did not move up —
+  // must NOT unpin (the 1.3.0 pin race).
+  assert.deepEqual(pinDecision(true, "scroll", false, false), {
+    pinned: true,
+    scrollToEnd: false,
+  });
+  assert.deepEqual(pinDecision(false, "scroll", false, false), {
     pinned: false,
     scrollToEnd: false,
   });

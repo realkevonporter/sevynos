@@ -250,3 +250,43 @@ declare module "react-native" {
     fontScale: number;
   };
 }
+
+/** @legendapp/list — the SevynOS implementation is
+ * v2/app-build/stubs/legend-list.js over list-scroll.js (the
+ * Tokrah chat list: windowed virtualization, MVCP +
+ * alignItemsAtEnd pin-to-newest, imperative scrollToEnd through
+ * the real vendored ScrollView). Declared here with the used
+ * surface only, like react-native above. */
+declare module "@legendapp/list" {
+  import type * as React from "react";
+  import type {
+    FlatListHandle,
+    NativeScrollEvent,
+    StyleProp,
+    ViewStyle,
+  } from "react-native";
+
+  export interface LegendListProps<ItemT> {
+    data: ItemT[];
+    renderItem: (info: { item: ItemT; index: number }) => React.ReactElement | null;
+    keyExtractor: (item: ItemT, index: number) => string;
+    estimatedItemSize?: number;
+    alignItemsAtEnd?: boolean;
+    maintainVisibleContentPosition?:
+      boolean | { minIndexForVisible: number; autoscrollToTopThreshold?: number };
+    ListEmptyComponent?: React.ReactElement | null;
+    contentContainerStyle?: StyleProp<ViewStyle>;
+    onContentSizeChange?: (width: number, height: number) => void;
+    onLayout?: (event: {
+      nativeEvent: { layout: { x: number; y: number; width: number; height: number } };
+    }) => void;
+    onScroll?: (event: { nativeEvent: NativeScrollEvent }) => void;
+    scrollEventThrottle?: number;
+    style?: StyleProp<ViewStyle>;
+    testID?: string;
+  }
+
+  export const LegendList: <ItemT>(
+    props: LegendListProps<ItemT> & { ref?: React.Ref<FlatListHandle> },
+  ) => React.ReactElement;
+}

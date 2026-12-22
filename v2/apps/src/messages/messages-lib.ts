@@ -291,10 +291,11 @@ export function canSend(draft: string): boolean {
   return draft.trim().length > 0;
 }
 
-/** Explicit pin-to-newest decision (1.3.0). The thread no longer
- * relies on maintainVisibleContentPosition (whose
- * autoscrollToTopThreshold anchors to the TOP — the wrong end for
- * a chat thread); the list scrolls to the end explicitly:
+/** Pin-to-newest decision (1.3.1, like Tokrah chat): the thread
+ * list is LegendList declaring maintainVisibleContentPosition +
+ * alignItemsAtEnd (list-scroll initial pin + content-size follow,
+ * host MVCP near-bottom anchoring), and the app also scrolls to
+ * the end explicitly:
  *   - "open": a room was opened — always pin + scroll to newest.
  *   - "growth" / "contentSize" / "layout": new rows, taller
  *     content (an image preview landing), or a viewport resize —
@@ -302,16 +303,26 @@ export function canSend(draft: string): boolean {
  *     yanked away.
  *   - "scroll": the reader scrolled — pin state follows whether
  *     they are near the bottom (scrolling up unpins, scrolling
- *     back down re-pins); a scroll never triggers a scroll. */
+ *     back down re-pins); a scroll never triggers a scroll.
+ *     A not-near-bottom event whose offset did not move UP is not
+ *     a reader scroll-up — it is a programmatic pin landing short
+ *     while cells measure, or content growing under a pinned
+ *     viewport — so it must not unpin (that race killed the
+ *     1.3.0 explicit-only pin: the first scrollToEnd landed short,
+ *     its onScroll unpinned, and growth/content-size follow then
+ *     never fired again). */
 export type PinTrigger = "open" | "growth" | "contentSize" | "layout" | "scroll";
 export function pinDecision(
   pinned: boolean,
   trigger: PinTrigger,
   nearBottom?: boolean,
+  movedUp?: boolean,
 ): { pinned: boolean; scrollToEnd: boolean } {
   if (trigger === "open") return { pinned: true, scrollToEnd: true };
   if (trigger === "scroll") {
-    return { pinned: nearBottom === undefined ? pinned : nearBottom, scrollToEnd: false };
+    if (nearBottom === undefined) return { pinned, scrollToEnd: false };
+    if (nearBottom) return { pinned: true, scrollToEnd: false };
+    return { pinned: movedUp ? false : pinned, scrollToEnd: false };
   }
   return { pinned, scrollToEnd: pinned };
 }
