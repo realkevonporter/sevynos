@@ -863,6 +863,11 @@ if (bundler === "metro") {
     nodePaths: [nodeModules],
     format: "iife",
     platform: "neutral",
+    // platform:"neutral" makes esbuild ignore package.json "main",
+    // so the bare @expo/vector-icons alias (a package dir) fails to
+    // resolve (Public build 51166562200). mainFields restores it;
+    // subpath imports (@expo/vector-icons/Ionicons) still resolve.
+    mainFields: ["main", "module"],
     target: "es2019",
     jsx: "automatic",
     define: {

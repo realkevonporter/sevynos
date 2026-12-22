@@ -411,9 +411,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: v2/rn/host/fabric-build
-          key: sevyn-fabric-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          key: sevyn-fabric-x86_64-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
           restore-keys: |
-            sevyn-fabric-
+            sevyn-fabric-x86_64-
       - name: Build the Fabric static lib (cached after first run)
         run: sh v2/rn/host/build-fabric.sh
       - name: Build the C++ host (same script as the shipping image)
@@ -756,6 +756,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-multi-slider.js
       - name: Run the app-build list virtualization parity test (fake host, no Hermes)
         run: node v2/app-build/test-list-virtualization.js
+      - name: Run the build-config regression test (vector-icons mainFields + arch-namespaced fabric cache)
+        run: node v2/app-build/test-build-config-regression.js
       - name: Run the S1 fake-success purge shim test (toast/location/crypto/ads/unknown-module honest failure; fake host, no Hermes)
         run: node v2/tokrah/shim/test-s1-fake-success.js
       - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)
