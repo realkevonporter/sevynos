@@ -1,6 +1,7 @@
 {
   "dependencies": {
     "@babel/runtime": "^7.28.0",
+    "@expo/vector-icons": "15.1.1",
     "@react-native/asset-utils": "0.88.1",
     "@react-native/babel-preset": "0.88.1",
     "@react-native/metro-config": "0.88.1",

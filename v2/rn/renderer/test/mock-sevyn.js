@@ -463,6 +463,15 @@ function layoutNode(
 }
 
 const Sevyn = {
+  // Host font registry (expo-font backing): the mock reports every
+  // family loaded so @expo/vector-icons glyphs render in tests the
+  // way they do on device (bundle assets/fonts loaded at startup).
+  fontLoad() {
+    return true;
+  },
+  fontIsLoaded() {
+    return true;
+  },
   yogaCreateNode() {
     const id = nextId++;
     nodes.set(id, { style: {}, children: [], layout: null, measure: null });

@@ -144,9 +144,9 @@ OVERRIDES = {
     "music": {
         "permissions": ["cli.exec", "status.read"],
         "renderer": "fabric",
-        # At Store catalog after 2.2.0 build 11 republish (2026-12-22 icons + volume slider).
+        # Vector-icons republish: catalog 2.2.0 build 11 -> 12 (2026-12-22).
         "version": "2.2.0",
-        "build": 11,
+        "build": 12,
     },
     # Photos is a real app with its own hbc (redesign, REPORT.md §7):
     # Library / Albums / Memories + viewer over `sevyn files`, so it
@@ -184,7 +184,7 @@ OVERRIDES = {
     # catalog, or refresh-pristine cannot replace a stale Store
     # bundle. Republishing stamps catalog == these values.
     "store": {"permissions": ["cli.exec"], "sign": True,
-              "version": "1.2.0", "build": 8},
+              "version": "1.2.0", "build": 9},
 }
 
 
@@ -455,6 +455,39 @@ def write_bundle(out_path: Path, manifest: dict, hbc: bytes, assets=None):
             z.writestr(arcname, data)
 
 
+# Real @expo/vector-icons fonts (Kevon, 2026-12-22): a bundle whose
+# bytecode references an icon family must carry that family's font
+# in assets/fonts/ or the glyphs paint as tofu — the host font
+# registry loads bundle fonts at app start. Detection is by the
+# family names createIconSet embeds in the JS (they survive into
+# Hermes bytecode string tables). Fonts come from the pinned
+# package in the app-build toolchain; a referenced family with no
+# font file fails the build loudly, never ships tofu.
+ICON_FONT_FAMILIES = [
+    (b"ionicons", "Ionicons.ttf"),
+    (b"material-community", "MaterialCommunityIcons.ttf"),
+]
+DEFAULT_ICON_FONTS_DIR = (
+    REPO / "v2" / "app-build" / "node_modules" / "@expo"
+    / "vector-icons" / "build" / "vendor"
+    / "react-native-vector-icons" / "Fonts")
+
+
+def icon_font_assets(hbc: bytes, fonts_dir: Path) -> dict:
+    assets = {}
+    for marker, filename in ICON_FONT_FAMILIES:
+        if marker not in hbc:
+            continue
+        font_path = fonts_dir / filename
+        if not font_path.is_file():
+            raise SystemExit(
+                f"bundle references icon font {filename} but "
+                f"{font_path} is missing (run npm ci in "
+                f"v2/app-build, or pass --icon-fonts-dir)")
+        assets[f"assets/fonts/{filename}"] = font_path.read_bytes()
+    return assets
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hbc", required=True, help="template app.hbc")
@@ -503,10 +536,15 @@ def main():
                     help="messages app.hbc (defaults to the template)")
     ap.add_argument("--mini-player-hbc", default=None,
                     help="music mini player app.hbc (defaults to the template)")
+    ap.add_argument("--icon-fonts-dir", default=None,
+                    help="@expo/vector-icons Fonts dir (default: "
+                    "the pinned package in v2/app-build/node_modules)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
     ap.add_argument("--trusted-keys-dir", required=True)
     ap.add_argument("--test-bundles-dir", default=None)
     args = ap.parse_args()
+    icon_fonts_dir = (Path(args.icon_fonts_dir)
+                      if args.icon_fonts_dir else DEFAULT_ICON_FONTS_DIR)
 
     if args.settings_fabric:
         # Settings RN rebuild (2026-12-11): in-image Fabric app,
@@ -514,9 +552,9 @@ def main():
         OVERRIDES["settings"] = {
             **OVERRIDES["settings"],
             "renderer": "fabric",
-            # Above Store catalog (2.1.2 build 7, 2026-12-20).
+            # Vector-icons republish: catalog 2.2.0 build 8 -> 9 (2026-12-22).
             "version": "2.2.0",
-            "build": 8,
+            "build": 9,
             "singleInstance": True,
         }
 
@@ -543,7 +581,7 @@ def main():
             # the stale Store Browser (fixture) shadowed nightly
             # Browser fixes on the GF65 until this stamp passed it.
             "version": "2.1.0",
-            "build": 8,
+            "build": 9,
             "singleInstance": True,
         }
 
@@ -648,9 +686,12 @@ def main():
             # continuity only lets a trusted signature do that. An
             # unsigned pristine Browser could never refresh over the
             # Store bundle even with a newer stamp (2026-12-20).
+            font_assets = icon_font_assets(app_hbc, icon_fonts_dir)
             manifest["signature"] = sign_bundle(
-                sign_bin, priv, pub, manifest, app_hbc)
-            write_bundle(out_dir / f"{app['id']}.sevyn", manifest, app_hbc)
+                sign_bin, priv, pub, manifest, app_hbc,
+                assets=font_assets)
+            write_bundle(out_dir / f"{app['id']}.sevyn", manifest,
+                         app_hbc, assets=font_assets)
             signed = "signed"
             native = (f", native={manifest['binary']}"
                       if ov.get("native") else "")
@@ -668,13 +709,13 @@ def main():
             # calls.sevyn is baked into the image. Manifest fields
             # mirror the old stock fields (apps.ts colour/glyph,
             # OVERRIDES permissions); version/build stay at the old
-            # stock stamp until the Store catalog entry lands —
-            # bump both together then.
+            # catalog stamp: vector-icons republish 2.1.1 build 6 -> 7
+            # (2026-12-22); pristine/catalog bump together.
             manifest = {
                 "id": "calls",
                 "name": "Calls",
-                "version": "1.0.0",
-                "build": 0,
+                "version": "2.1.1",
+                "build": 7,
                 "entry": "app.hbc",
                 "color": "#7c3aed",
                 "glyph": "V",
@@ -684,7 +725,10 @@ def main():
                 "permissions": OVERRIDES["calls"]["permissions"],
                 "bundleHash": sha256_hex(hbc_for["calls"]),
             }
-            write_bundle(out_dir / "calls.sevyn", manifest, hbc_for["calls"])
+            write_bundle(out_dir / "calls.sevyn", manifest,
+                         hbc_for["calls"],
+                         assets=icon_font_assets(hbc_for["calls"],
+                                                 icon_fonts_dir))
             print("  calls.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['camera', 'cli.exec', 'browser'])")
 
@@ -702,8 +746,8 @@ def main():
                 # effects bundled under assets/sounds/ (played via
                 # Sevyn.audioPlay/audiod — no permission needed).
                 "version": "1.1.0",
-                # Match Store catalog build; bump together.
-                "build": 1,
+                # Vector-icons republish: catalog build 4 -> 5; bump together.
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#16a34a",
                 "glyph": "S",
@@ -721,7 +765,11 @@ def main():
             if not sound_assets:
                 raise SystemExit(f"no solitaire sounds in {sounds_dir}")
             write_bundle(out_dir / "solitaire.sevyn", manifest,
-                         hbc_for["solitaire"], assets=sound_assets)
+                         hbc_for["solitaire"],
+                         assets={**sound_assets,
+                                 **icon_font_assets(
+                                     hbc_for["solitaire"],
+                                     icon_fonts_dir)})
             print("  solitaire.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=[])")
 
@@ -732,8 +780,8 @@ def main():
             # image build never passes it, so no maps bundle is
             # baked into the image. Manifest fields mirror the stock
             # fields; colour/glyph must match the Store listing.
-            # renderer "fabric" + version 2.0.2 build 5 (match Store
-            # catalog; bump together): the S6 RN rebuild
+            # renderer "fabric" + version 2.0.2 build 9 (vector-icons
+            # republish, catalog 8 -> 9; bump together): S6 RN rebuild
             # (native MapLibre, no WebView) — permissions drop
             # "browser" (tiles fetch host-side; interim services
             # ride `sevyn net fetch` through cli.exec).
@@ -741,7 +789,7 @@ def main():
                 "id": "maps",
                 "name": "Maps",
                 "version": "2.0.2",
-                "build": 5,
+                "build": 9,
                 "entry": "app.hbc",
                 "color": "#15803d",
                 "glyph": "M",
@@ -753,7 +801,9 @@ def main():
                 "bundleHash": sha256_hex(hbc_for["maps"]),
             }
             write_bundle(out_dir / "maps.sevyn", manifest,
-                         hbc_for["maps"])
+                         hbc_for["maps"],
+                         assets=icon_font_assets(hbc_for["maps"],
+                                                 icon_fonts_dir))
             print("  maps.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'], renderer=fabric)")
 
@@ -770,8 +820,8 @@ def main():
                 "id": "messages",
                 "name": "Messages",
                 "version": "1.1.0",
-                # Match Store catalog build; bump together.
-                "build": 1,
+                # Vector-icons republish: catalog build 4 -> 5; bump together.
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
@@ -783,7 +833,9 @@ def main():
                 "bundleHash": sha256_hex(hbc_for["messages"]),
             }
             write_bundle(out_dir / "messages.sevyn", manifest,
-                         hbc_for["messages"])
+                         hbc_for["messages"],
+                         assets=icon_font_assets(hbc_for["messages"],
+                                                 icon_fonts_dir))
             print("  messages.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec', 'browser'], "
                   "renderer=fabric)")
@@ -810,7 +862,9 @@ def main():
                 "bundleHash": sha256_hex(hbc_for["emulator"]),
             }
             write_bundle(out_dir / "emulator.sevyn", manifest,
-                         hbc_for["emulator"])
+                         hbc_for["emulator"],
+                         assets=icon_font_assets(hbc_for["emulator"],
+                                                 icon_fonts_dir))
             print("  emulator.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
 

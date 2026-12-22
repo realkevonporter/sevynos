@@ -8,13 +8,16 @@
 // edge, so the pill anchors bottom-center OF THE STRIP — true
 // screen-center would need the overlay surface resized full-width
 // (input-region work), flagged in the unit-30 PR as a follow-up
-// rather than faked here. No emoji glyph: the painter font has
-// no colour emoji (the tray's lesson), so the label is text.
+// rather than faked here. The kind glyph is an
+// @expo/vector-icons icon (volume level / sun) next to the
+// text label — no emoji (the painter font has no colour
+// emoji, the tray's lesson).
 
 import * as React from "react";
 import { View, Text } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, typeStyle, type ThemeMode } from "./theme";
+import { VectorIcon, volumeIconName } from "./vector-icon";
 
 export type OsdKind = "volume" | "brightness";
 
@@ -57,15 +60,29 @@ export function Osd(props: OsdProps): React.ReactElement {
           justifyContent: "space-between",
         }}
       >
-        <Text
-          style={{
-            ...typeStyle("body"),
-            color: palette.textPrimary,
-            fontWeight: "bold",
-          }}
-        >
-          {label}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <VectorIcon
+            name={
+              props.kind === "volume"
+                ? volumeIconName(value)
+                : value < 50
+                  ? "sunny-outline"
+                  : "sunny"
+            }
+            size={20}
+            color={palette.textPrimary}
+            style={{ marginRight: 8 }}
+          />
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: palette.textPrimary,
+              fontWeight: "bold",
+            }}
+          >
+            {label}
+          </Text>
+        </View>
         <Text style={{ ...typeStyle("body"), color: palette.textSecondary }}>
           {valueLabel}
         </Text>

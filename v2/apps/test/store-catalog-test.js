@@ -22,6 +22,17 @@ esbuild.buildSync({
   outfile: bundle,
   logLevel: "silent",
   jsx: "automatic",
+  // Real @expo/vector-icons in Store.tsx: same resolution as
+  // build-app.mjs (host adapter + real expo-font, font files are
+  // bundle assets, package ships JSX in .js).
+  alias: {
+    "react-native": path.join(
+      __dirname, "..", "..", "app-build", "react-native-adapter.js"),
+    "expo-font": path.join(
+      __dirname, "..", "..", "app-build", "stubs", "expo-font.js"),
+  },
+  loader: { ".ttf": "empty", ".otf": "empty", ".js": "jsx" },
+  define: { __DEV__: "false" },
 });
 globalThis.Sevyn = {
   log() {},

@@ -6,6 +6,7 @@ import { View, Text, Pressable, Image, BlurView } from "./host";
 import { colorsFor, resolveAccent, type ThemeMode } from "./theme";
 import { Wallpaper } from "./Wallpaper";
 import { appIconPath } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import { TV_RAIL, TV_APPS, tvLayout, createTvFocus } from "./form-factor-shell-model";
 
 export interface TvShellProps { width: number; height: number; mode?: ThemeMode }
@@ -88,6 +89,19 @@ export function TvShell(props: TvShellProps): React.ReactElement {
         <View style={{ flexDirection: "row", marginTop: 8 }}>
           {(["left", "up", "down", "right"] as const).map((d) => (
             <Pressable key={d} onPress={() => move(d)} style={{ minWidth: 64, minHeight: 48, alignItems: "center", justifyContent: "center" }}>
+              <VectorIcon
+                name={
+                  d === "left"
+                    ? "chevron-back"
+                    : d === "right"
+                      ? "chevron-forward"
+                      : d === "up"
+                        ? "chevron-up"
+                        : "chevron-down"
+                }
+                size={18}
+                color={colors.textSecondary}
+              />
               <Text style={{ color: colors.textSecondary, fontSize: 16 }}>{d}</Text>
             </Pressable>
           ))}

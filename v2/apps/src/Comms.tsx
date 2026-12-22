@@ -43,7 +43,7 @@ import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync } from "./cli";
 import { resolveAccent, tokens, typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
 import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
 import {
@@ -983,9 +983,7 @@ type CallsTwoPaneProps = {
  * over the right pane, not an inline row in a scrolling column. */
 function CallsTwoPane(props: CallsTwoPaneProps): React.ReactElement {
   const S = useCommsStyles();
-  const { mode } = useTheme();
-  const glyph = (icon: string): string =>
-    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
+  const { mode, accent } = useTheme();
   const [dialerHighlighted, setDialerHighlighted] = React.useState<boolean>(false);
   const showConsent =
     props.preview.cameraPermitted &&
@@ -1012,11 +1010,13 @@ function CallsTwoPane(props: CallsTwoPaneProps): React.ReactElement {
           }}
         >
           <View style={S.buttonRow}>
-            <Image
-              source={glyph("plus")}
-              style={{ width: 16, height: 16, marginRight: 6 }}
+            <VectorIcon
+              name="add"
+              size={16}
+              color={resolveAccent(accent, mode).onFill}
+              style={{ marginRight: 6 }}
             />
-            <Text style={S.buttonText}>+ New Call</Text>
+            <Text style={S.buttonText}>New Call</Text>
           </View>
         </Pressable>
         <ScrollView style={S.listScroll}>
@@ -1100,7 +1100,10 @@ function CallsTwoPane(props: CallsTwoPaneProps): React.ReactElement {
           )}
           {props.preview.previewActive ? (
             <View style={S.previewLivePill}>
-              <Text style={S.previewLiveText}>● Live</Text>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <VectorIcon name="ellipse" size={8} color="#ffffff" style={{ marginRight: 5 }} />
+                <Text style={S.previewLiveText}>Live</Text>
+              </View>
             </View>
           ) : null}
         </View>

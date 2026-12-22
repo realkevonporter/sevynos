@@ -32,6 +32,7 @@ import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { appIconHeroPath, appIconLargePath, appIconSmallPath } from "./icons";
 import { resolveAccent, selectionTint, tokens, typeStyle, useTheme } from "./theme";
+import { VectorIcon } from "./vector-icon";
 
 function statusText(status: { [key: string]: string }): string {
   const battery = status.battery ?? "—";
@@ -373,15 +374,7 @@ function Calendar(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              color: colors.textPrimary,
-              textAlign: "center",
-            }}
-          >
-            {"<"}
-          </Text>
+<VectorIcon name="chevron-back" size={18} color={colors.textPrimary} />
         </Pressable>
         <Text
           style={{
@@ -405,15 +398,7 @@ function Calendar(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              color: colors.textPrimary,
-              textAlign: "center",
-            }}
-          >
-            {">"}
-          </Text>
+<VectorIcon name="chevron-forward" size={18} color={colors.textPrimary} />
         </Pressable>
       </View>
       <View style={{ flexDirection: "row", marginTop: 16 }}>
@@ -1145,10 +1130,11 @@ function Notes(): React.ReactElement {
   // file (no success token exists in the theme).
   const chipText =
     saveStatus === "saved"
-      ? "✓ Autosaved"
+      ? "Autosaved"
       : saveStatus === "unsaved"
-        ? "● Unsaved"
-        : "● Save failed";
+        ? "Unsaved"
+        : "Save failed";
+  const chipIcon = saveStatus === "saved" ? "checkmark" : "ellipse";
   const chipColor =
     saveStatus === "saved"
       ? "#059669"
@@ -1214,21 +1200,31 @@ function Notes(): React.ReactElement {
           paddingRight: 8,
         }}
       >
-        <Text
-          style={{
-            ...typeStyle("body"),
-            fontWeight: bold ? "bold" : "normal",
-            color: colors.textSecondary,
-            textAlign: "center",
-          }}
-        >
-          {label}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          {label === "Checklist" || label === "Bullets" ? (
+            <VectorIcon
+              name={label === "Checklist" ? "checkmark-circle-outline" : "list-outline"}
+              size={15}
+              color={colors.textSecondary}
+              style={{ marginRight: 5 }}
+            />
+          ) : null}
+          <Text
+            style={{
+              ...typeStyle("body"),
+              fontWeight: bold ? "bold" : "normal",
+              color: colors.textSecondary,
+              textAlign: "center",
+            }}
+          >
+            {label}
+          </Text>
+        </View>
       </Pressable>
     );
   }
 
-  function findButton(label: string, onPress: () => void): React.ReactElement {
+  function findButton(icon: string, onPress: () => void): React.ReactElement {
     return (
       <Pressable
         onPress={onPress}
@@ -1242,7 +1238,7 @@ function Notes(): React.ReactElement {
           marginLeft: 8,
         }}
       >
-        <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>{label}</Text>
+        <VectorIcon name={icon} size={16} color={colors.textPrimary} />
       </Pressable>
     );
   }
@@ -1300,25 +1296,13 @@ function Notes(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Text
-                style={{
-                  fontSize: 20,
-                  fontWeight: "bold",
-                  color: accentFill,
-                  textAlign: "center",
-                }}
-              >
-                +
-              </Text>
+<VectorIcon name="add" size={20} color={accentFill} />
             </Pressable>
           </View>
-          <TextInput
-            value={query}
-            onChangeText={setQuery}
-            onEscape={() => setQuery("")}
-            onSaveRequest={() => flushSave()}
-            placeholder="Search notes"
+          <View
             style={{
+              flexDirection: "row",
+              alignItems: "center",
               height: 32,
               backgroundColor: colors.elevated,
               borderRadius: 6,
@@ -1328,10 +1312,23 @@ function Notes(): React.ReactElement {
               marginRight: 12,
               marginTop: 8,
               marginBottom: 8,
-              ...typeStyle("subhead"),
-              color: colors.textPrimary,
             }}
-          />
+          >
+            <VectorIcon name="search" size={14} color={colors.textSecondary} style={{ marginRight: 6 }} />
+            <TextInput
+              value={query}
+              onChangeText={setQuery}
+              onEscape={() => setQuery("")}
+              onSaveRequest={() => flushSave()}
+              placeholder="Search notes"
+              style={{
+                flex: 1,
+                height: 32,
+                ...typeStyle("subhead"),
+                color: colors.textPrimary,
+              }}
+            />
+          </View>
           {names.length === 0 && query === "" && open === null ? (
             <View
               style={{
@@ -1484,14 +1481,17 @@ function Notes(): React.ReactElement {
                       marginRight: 12,
                     }}
                   >
-                    <Text
-                      style={{
-                        ...typeStyle("title3"),
-                        color: colors.textPrimary,
-                      }}
-                    >
-                      {"< Notes"}
-                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center" }}>
+                      <VectorIcon name="chevron-back" size={15} color={colors.textPrimary} style={{ marginRight: 2 }} />
+                      <Text
+                        style={{
+                          ...typeStyle("title3"),
+                          color: colors.textPrimary,
+                        }}
+                      >
+                        Notes
+                      </Text>
+                    </View>
                   </Pressable>
                 ) : null}
                 <TextInput
@@ -1525,8 +1525,16 @@ function Notes(): React.ReactElement {
                       paddingLeft: 9,
                       paddingRight: 9,
                       marginLeft: 8,
+                      flexDirection: "row",
+                      alignItems: "center",
                     }}
                   >
+                    <VectorIcon
+                      name={chipIcon}
+                      size={chipIcon === "checkmark" ? 12 : 7}
+                      color={chipColor}
+                      style={{ marginRight: 4 }}
+                    />
                     <Text
                       style={{
                         ...typeStyle("caption"),
@@ -1550,15 +1558,7 @@ function Notes(): React.ReactElement {
                     marginLeft: 8,
                   }}
                 >
-                  <Text
-                    style={{
-                      ...typeStyle("title2"),
-                      color: colors.textPrimary,
-                      textAlign: "center",
-                    }}
-                  >
-                    ⋯
-                  </Text>
+<VectorIcon name="ellipsis-horizontal" size={18} color={colors.textPrimary} />
                 </Pressable>
               </View>
               <View
@@ -1587,8 +1587,8 @@ function Notes(): React.ReactElement {
                     marginRight: 6,
                   }}
                 />
-                {toolButton("✓ Checklist", () => insertAtLineStart("- [ ] "))}
-                {toolButton("• Bullets", () => insertAtLineStart("- "))}
+                {toolButton("Checklist", () => insertAtLineStart("- [ ] "))}
+                {toolButton("Bullets", () => insertAtLineStart("- "))}
                 <View
                   style={{
                     width: 1,
@@ -1614,6 +1614,7 @@ function Notes(): React.ReactElement {
                     padding: 8,
                   }}
                 >
+                  <VectorIcon name="warning-outline" size={16} color={dangerText} style={{ marginRight: 6 }} />
                   <Text
                     style={{
                       ...typeStyle("callout"),
@@ -1621,7 +1622,7 @@ function Notes(): React.ReactElement {
                       flex: 1,
                     }}
                   >
-                    {"⚠ Could not read file stream. " + readError}
+                    {"Could not read file stream. " + readError}
                   </Text>
                 </View>
               ) : null}
@@ -1682,9 +1683,9 @@ function Notes(): React.ReactElement {
                       {findCountText}
                     </Text>
                   ) : null}
-                  {findButton("↑", () => jumpFind(-1))}
-                  {findButton("↓", () => jumpFind(1))}
-                  {findButton("✕", resetFind)}
+                  {findButton("chevron-up", () => jumpFind(-1))}
+                  {findButton("chevron-down", () => jumpFind(1))}
+                  {findButton("close", resetFind)}
                 </View>
               ) : null}
               {readError !== null ? (

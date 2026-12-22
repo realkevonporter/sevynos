@@ -16,6 +16,7 @@
 
 import * as React from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
+import { VectorIcon } from "./vector-icon";
 import { runCli } from "./cli";
 import {
   agentCommands,
@@ -245,19 +246,28 @@ export function AgentAccess(props: {
           </Text>
         ) : (
           receipts.map((r, i) => (
-            <Text
+            <View
               key={i}
               style={{
-                fontSize: 13.5,
-                lineHeight: 19,
-                color: p.text,
+                flexDirection: "row",
+                alignItems: "center",
                 paddingVertical: 6,
                 borderTopWidth: i === 0 ? 0 : 1,
                 borderTopColor: p.sep,
               }}
             >
-              {(r.ok === true ? "✓ " : r.ok === false ? "✕ " : "") + r.summary}
-            </Text>
+              {r.ok === true || r.ok === false ? (
+                <VectorIcon
+                  name={r.ok === true ? "checkmark" : "close"}
+                  size={14}
+                  color={p.text}
+                  style={{ marginRight: 5 }}
+                />
+              ) : null}
+              <Text style={{ flex: 1, fontSize: 13.5, lineHeight: 19, color: p.text }}>
+                {r.summary}
+              </Text>
+            </View>
           ))
         ),
       )}

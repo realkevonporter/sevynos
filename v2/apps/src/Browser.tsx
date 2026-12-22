@@ -136,8 +136,7 @@
 // this code — the ⌂ was already gone) and the mockup has none
 // either; Home stays reachable via Start Page / new tab. The
 // Reload button is the mockup's (the WebView already exposed
-// reload()); the lock in the address pill is drawn from Views
-// (the stack has no lock glyph and the painter has no stroke op).
+// reload()); the lock in the address pill is a vector glyph.
 
 import * as React from "react";
 import { View, Text, Pressable, TextInput } from "./host";
@@ -157,6 +156,7 @@ import {
 import { paletteFor } from "./browser-palette";
 import { typeStyle, useTheme } from "./theme";
 import { StartPage } from "./start-page";
+import { VectorIcon } from "./vector-icon";
 import { action, declareActions, param, ActionError } from "@sevynos/agent";
 
 type Tab = { id: string; title: string; url: string };
@@ -761,65 +761,26 @@ export function Browser(): React.ReactElement {
     return cb;
   }
 
-  // The address pill's lock: drawn from Views (the stack has no
-  // lock glyph and the painter has no stroke op) — a shackle
-  // outline faked by a field-coloured hole punched in a solid
-  // arch, over a solid body. `field` is the pill's fill, so the
-  // hole blends into it.
+  // The address pill's lock: the Ionicons lock-closed glyph.
   function lockIcon(): React.ReactElement {
-    const lockColor = palette.textSecondary;
     return (
-      <View
-        style={{
-          width: 14,
-          height: 14,
-          marginRight: 6,
-          justifyContent: "flex-end",
-          alignItems: "center",
-        }}
-      >
-        <View
-          style={{
-            position: "absolute",
-            left: 2,
-            top: 0,
-            width: 10,
-            height: 8,
-            borderRadius: 5,
-            backgroundColor: lockColor,
-          }}
-        />
-        <View
-          style={{
-            position: "absolute",
-            left: 4,
-            top: 2,
-            width: 6,
-            height: 6,
-            borderRadius: 3,
-            backgroundColor: palette.field,
-          }}
-        />
-        <View
-          style={{
-            width: 12,
-            height: 7,
-            borderRadius: 2,
-            backgroundColor: lockColor,
-          }}
-        />
-      </View>
+      <VectorIcon
+        name="lock-closed"
+        size={14}
+        color={palette.textSecondary}
+        style={{ marginRight: 6 }}
+      />
     );
   }
 
   // A 28x28 toolbar control (back / forward / reload / share /
-  // new-tab): a text glyph on the hover fill when hovered, muted
-  // when disabled. `glyphSize` is title1 (22pt) for the arrows and
-  // the plus, title2 (17pt) for the share arrow.
+  // new-tab): a vector glyph on the hover fill when hovered,
+  // muted when disabled. 20px for the arrows and the plus, 17px
+  // for the share arrow (the old title1/title2 glyph sizes).
   function toolbarControl(
     id: string,
-    glyph: string,
-    glyphSize: "title1" | "title2",
+    icon: string,
+    iconSize: number,
     enabled: boolean,
     onPress: () => void,
   ): React.ReactElement {
@@ -836,15 +797,11 @@ export function Browser(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Text
-          style={{
-            ...typeStyle(glyphSize),
-            color: enabled ? palette.textPrimary : palette.textMuted,
-            textAlign: "center",
-          }}
-        >
-          {glyph}
-        </Text>
+        <VectorIcon
+          name={icon}
+          size={iconSize}
+          color={enabled ? palette.textPrimary : palette.textMuted}
+        />
       </Pressable>
     );
   }
@@ -871,16 +828,15 @@ export function Browser(): React.ReactElement {
           // One continuous Safari toolbar with the tab strip below.
           // The address field is a centred pill (max 480 — see the
           // header comment for the m5/m13 click pin); back/forward
-          // and share/new-tab are text glyphs, not the PNG symbols
-          // (white glyphs — see the tab close below).
+          // and share/new-tab are vector glyphs.
           backgroundColor: palette.toolbar,
         }}
       >
-        {toolbarControl("back", "‹", "title1", backEnabled, goBack)}
+        {toolbarControl("back", "chevron-back", 20, backEnabled, goBack)}
         <View style={{ width: 8 }} />
-        {toolbarControl("forward", "›", "title1", forwardEnabled, goForward)}
+        {toolbarControl("forward", "chevron-forward", 20, forwardEnabled, goForward)}
         <View style={{ width: 8 }} />
-        {toolbarControl("reload", "↻", "title1", reloadEnabled, reload)}
+        {toolbarControl("reload", "refresh", 20, reloadEnabled, reload)}
         <View
           style={{
             flex: 1,
@@ -954,18 +910,14 @@ export function Browser(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              color: shareEnabled ? palette.textSecondary : palette.textMuted,
-              textAlign: "center",
-            }}
-          >
-            {copied ? "✓" : "↗"}
-          </Text>
+          <VectorIcon
+            name={copied ? "checkmark" : "share-outline"}
+            size={17}
+            color={shareEnabled ? palette.textSecondary : palette.textMuted}
+          />
         </Pressable>
         <View style={{ width: 8 }} />
-        {toolbarControl("newtab", "+", "title1", true, newTab)}
+        {toolbarControl("newtab", "add", 20, true, newTab)}
       </View>
       {/* Tab strip BELOW the toolbar (36px): pill tabs + "+" at the
           end. The active tab's 1px border is the outer View in the
@@ -1048,18 +1000,7 @@ export function Browser(): React.ReactElement {
                     marginLeft: 4,
                   }}
                 >
-                  {/* Text, not the close symbol: the PNG symbols are
-                      white glyphs (see icons/build_icons.py) and would
-                      vanish on this light chrome. */}
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: palette.textSecondary,
-                      textAlign: "center",
-                    }}
-                  >
-                    ×
-                  </Text>
+                  <VectorIcon name="close" size={14} color={palette.textSecondary} />
                 </Pressable>
               </Pressable>
             </View>
@@ -1077,15 +1018,7 @@ export function Browser(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text
-            style={{
-              ...typeStyle("title1"),
-              color: palette.textSecondary,
-              textAlign: "center",
-            }}
-          >
-            +
-          </Text>
+          <VectorIcon name="add" size={20} color={palette.textSecondary} />
         </Pressable>
       </View>
       <View style={{ flex: 1 }}>

@@ -34,6 +34,7 @@ import {
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { resolveAccent, selectionTint, tokens, typeStyle, useTheme } from "./theme";
+import { VectorIcon } from "./vector-icon";
 import {
   DATA_DIR,
   LIBRARY_FILE,
@@ -564,6 +565,7 @@ export function Photos(): React.ReactElement {
     label: string,
     onPress: () => void,
     color?: string,
+    icon?: string,
   ): React.ReactElement => (
     <Pressable
       onPress={onPress}
@@ -575,14 +577,24 @@ export function Photos(): React.ReactElement {
         borderRadius: 6,
       }}
     >
-      <Text
-        style={{
-          ...typeStyle("body"),
-          color: color ?? colors.textPrimary,
-        }}
-      >
-        {label}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center" }}>
+        {icon !== undefined ? (
+          <VectorIcon
+            name={icon}
+            size={15}
+            color={color ?? colors.textPrimary}
+            style={{ marginRight: 5 }}
+          />
+        ) : null}
+        <Text
+          style={{
+            ...typeStyle("body"),
+            color: color ?? colors.textPrimary,
+          }}
+        >
+          {label}
+        </Text>
+      </View>
     </Pressable>
   );
 
@@ -644,12 +656,17 @@ export function Photos(): React.ReactElement {
         {renderSegment("Memories", "memories")}
       </View>
       <View style={{ flex: 1 }} />
-      {renderTopButton("Search", () => {
-        setView("search");
-        setSearchNote(null);
-      })}
+      {renderTopButton(
+        "Search",
+        () => {
+          setView("search");
+          setSearchNote(null);
+        },
+        undefined,
+        "search",
+      )}
       {view === "albums"
-        ? renderTopButton("+ New Album", () => setShowNewAlbum(true))
+        ? renderTopButton("New Album", () => setShowNewAlbum(true), undefined, "add")
         : renderTopButton(density === "comfortable" ? "Compact" : "Comfortable", () =>
             setDensity((d) => (d === "comfortable" ? "compact" : "comfortable")),
           )}
@@ -752,9 +769,7 @@ export function Photos(): React.ReactElement {
             }}
           >
             {isSelected ? (
-              <Text style={{ fontSize: 12, fontWeight: "bold", color: "#ffffff" }}>
-                ✓
-              </Text>
+<VectorIcon name="checkmark" size={12} color="#ffffff" />
             ) : null}
           </View>
         ) : null}
@@ -1187,7 +1202,10 @@ export function Photos(): React.ReactElement {
             }}
             style={{ height: 28, justifyContent: "center" }}
           >
-            <Text style={{ ...typeStyle("body"), color: accentText }}>‹ Albums</Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <VectorIcon name="chevron-back" size={15} color={accentText} style={{ marginRight: 2 }} />
+              <Text style={{ ...typeStyle("body"), color: accentText }}>Albums</Text>
+            </View>
           </Pressable>
           <View style={{ flex: 1 }} />
           {currentAlbum.kind === "user" && !renaming
@@ -1489,19 +1507,25 @@ export function Photos(): React.ReactElement {
     return (
       <ScrollView style={{ flex: 1 }}>
         <View style={{ padding: 16 }}>
-          <TextInput
-            value={query}
-            onChangeText={(v: string) => setQuery(v)}
-            placeholder="Search photos"
+          <View
             style={{
+              flexDirection: "row",
+              alignItems: "center",
               height: 36,
               backgroundColor: colors.sunken,
               borderRadius: 8,
               paddingLeft: 12,
               paddingRight: 12,
-              color: colors.textPrimary,
             }}
-          />
+          >
+            <VectorIcon name="search" size={16} color={colors.textSecondary} style={{ marginRight: 8 }} />
+            <TextInput
+              value={query}
+              onChangeText={(v: string) => setQuery(v)}
+              placeholder="Search photos"
+              style={{ flex: 1, height: 36, color: colors.textPrimary }}
+            />
+          </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 12 }}>
             {pill("People", false, () => {
               setSearchNote(
@@ -1974,15 +1998,18 @@ export function Photos(): React.ReactElement {
               onPress={closeViewer}
               style={{ height: 36, justifyContent: "center" }}
             >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: "#ffffff",
-                }}
-              >
-                ‹ Library
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <VectorIcon name="chevron-back" size={15} color="#ffffff" style={{ marginRight: 2 }} />
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    fontWeight: "bold",
+                    color: "#ffffff",
+                  }}
+                >
+                  Library
+                </Text>
+              </View>
             </Pressable>
             <Text
               style={{
@@ -2022,7 +2049,7 @@ export function Photos(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Text style={{ fontSize: 24, color: "#ffffff" }}>‹</Text>
+              <VectorIcon name="chevron-back" size={24} color="#ffffff" />
             </Pressable>
             <Pressable
               onPress={() => stepViewer(1)}
@@ -2038,7 +2065,7 @@ export function Photos(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Text style={{ fontSize: 24, color: "#ffffff" }}>›</Text>
+              <VectorIcon name="chevron-forward" size={24} color="#ffffff" />
             </Pressable>
           </React.Fragment>
         ) : null}
@@ -2119,14 +2146,11 @@ export function Photos(): React.ReactElement {
                       justifyContent: "center",
                     }}
                   >
-                    <Text
-                      style={{
-                        fontSize: 20,
-                        color: fav ? tokens.color.danger.dark : "#ffffff",
-                      }}
-                    >
-                      ♥
-                    </Text>
+                    <VectorIcon
+                      name={fav ? "heart" : "heart-outline"}
+                      size={20}
+                      color={fav ? tokens.color.danger.dark : "#ffffff"}
+                    />
                   </Pressable>
                   <Pressable
                     onPress={() => {
@@ -2315,7 +2339,7 @@ export function Photos(): React.ReactElement {
                   alignItems: "center",
                 }}
               >
-                <Text style={{ fontSize: 18, color: colors.textSecondary }}>✕</Text>
+                <VectorIcon name="close" size={18} color={colors.textSecondary} />
               </Pressable>
             </View>
             <Text style={{ ...typeStyle("headline"), color: colors.textPrimary }}>
@@ -2370,15 +2394,19 @@ export function Photos(): React.ReactElement {
             >
               {photo.path}
             </Text>
-            <Text
-              style={{
-                ...typeStyle("body"),
-                color: colors.textSecondary,
-                marginTop: 16,
-              }}
+            <View
+              style={{ flexDirection: "row", alignItems: "center", marginTop: 16 }}
             >
-              {fav ? "♥ Favourite" : "Not a favourite"}
-            </Text>
+              <VectorIcon
+                name={fav ? "heart" : "heart-outline"}
+                size={15}
+                color={fav ? tokens.color.danger.dark : colors.textSecondary}
+                style={{ marginRight: 6 }}
+              />
+              <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
+                {fav ? "Favourite" : "Not a favourite"}
+              </Text>
+            </View>
             <Text
               style={{
                 ...typeStyle("caption"),

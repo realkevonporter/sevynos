@@ -33,6 +33,7 @@ import type { CastSession, CastTarget } from "./cast-lib";
 import { runCliAsync } from "./cli";
 import { typeStyle } from "./theme";
 import type { ModeColors } from "./theme";
+import { VectorIcon, VectorIconMCI } from "./vector-icon";
 
 export interface CastPickerProps {
   colors: ModeColors;
@@ -42,6 +43,17 @@ export interface CastPickerProps {
   currentTitle: string;
   onClose: () => void;
 }
+
+const SMALL_BUTTON_ICONS: Record<string, string> = {
+  Pause: "pause",
+  Resume: "play",
+  Stop: "stop",
+  "Stop all": "stop",
+  Refresh: "refresh",
+  Close: "close",
+  "Volume −": "volume-low",
+  "Volume +": "volume-high",
+};
 
 export function CastPicker(props: CastPickerProps): React.ReactElement {
   const { colors, accentFill, currentSource, currentTitle, onClose } = props;
@@ -158,15 +170,25 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
           justifyContent: "center",
         }}
       >
-        <Text
-          style={{
-            ...typeStyle("title3"),
-            fontWeight: "600",
-            color: primary ? colors.appBody : colors.textPrimary,
-          }}
-        >
-          {label}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          {SMALL_BUTTON_ICONS[label] !== undefined ? (
+            <VectorIcon
+              name={SMALL_BUTTON_ICONS[label]}
+              size={15}
+              color={primary ? colors.appBody : colors.textPrimary}
+              style={{ marginRight: 5 }}
+            />
+          ) : null}
+          <Text
+            style={{
+              ...typeStyle("title3"),
+              fontWeight: "600",
+              color: primary ? colors.appBody : colors.textPrimary,
+            }}
+          >
+            {label}
+          </Text>
+        </View>
       </Pressable>
     );
   }
@@ -208,16 +230,21 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
           style={{ flexDirection: "row", alignItems: "center" }}
         >
           <View style={{ flex: 1 }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                ...typeStyle("title3"),
-                fontWeight: "600",
-                color: colors.textPrimary,
-              }}
-            >
-              {(inGroup ? "✓ " : "") + target.name}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              {inGroup ? (
+                <VectorIcon name="checkmark" size={15} color={accentFill} style={{ marginRight: 5 }} />
+              ) : null}
+              <Text
+                numberOfLines={1}
+                style={{
+                  ...typeStyle("title3"),
+                  fontWeight: "600",
+                  color: colors.textPrimary,
+                }}
+              >
+                {target.name}
+              </Text>
+            </View>
             <Text
               numberOfLines={2}
               style={{
@@ -320,15 +347,18 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
       >
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           <View style={{ flex: 1 }}>
-            <Text
-              style={{
-                ...typeStyle("title2"),
-                fontWeight: "bold",
-                color: colors.textPrimary,
-              }}
-            >
-              Cast
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <VectorIconMCI name="cast" size={20} color={colors.textPrimary} style={{ marginRight: 7 }} />
+              <Text
+                style={{
+                  ...typeStyle("title2"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
+                Cast
+              </Text>
+            </View>
             <Text
               numberOfLines={1}
               style={{

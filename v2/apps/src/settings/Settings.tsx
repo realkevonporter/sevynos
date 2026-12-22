@@ -59,7 +59,6 @@
 
 import * as React from "react";
 import {
-  Image,
   Pressable,
   ScrollView,
   Text,
@@ -73,7 +72,7 @@ import {
   runCliStream,
   parseField,
 } from "./cli";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon, VectorIconMCI } from "./vector-icon";
 import { SecretField } from "./SecretField";
 import { AgentAccess } from "./AgentAccess";
 import { readThemeMode, resolveAccent, tokens } from "./theme";
@@ -1170,7 +1169,7 @@ type NavItem = {
   label: string;
   // The mockup tile gradient (145deg, first stop -> second stop).
   tile: [string, string];
-  // White glyph text, or a staged symbol PNG name (icons.ts).
+  // Legacy glyph/symbol names, mapped to vector icons below.
   glyph?: string;
   symbol?: string;
 };
@@ -1273,6 +1272,37 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     ],
   },
 ];
+
+// Sidebar tile icons (@expo/vector-icons): the staged symbol
+// names map to Ionicons; the old text glyphs / drawn tiles map
+// by pane id. White on the coloured tile, 16px (the old symbol
+// PNG size). MCI only where Ionicons has no glyph (robot,
+// keyboard).
+const SYMBOL_ICONS: Record<string, string> = {
+  clock: "time-outline",
+  wifi: "wifi",
+  bolt: "flash",
+  volume: "volume-high",
+  bell: "notifications",
+};
+const PANE_ICONS: Record<string, { name: string; mci?: boolean }> = {
+  about: { name: "information" },
+  channel: { name: "refresh" },
+  code: { name: "code-slash" },
+  language: { name: "language-outline" },
+  bluetooth: { name: "bluetooth" },
+  relay: { name: "locate-outline" },
+  ai: { name: "sparkles" },
+  agent: { name: "robot-outline", mci: true },
+  activity: { name: "list-outline" },
+  appearance: { name: "contrast-outline" },
+  displays: { name: "desktop-outline" },
+  privacy: { name: "lock-closed" },
+  accounts: { name: "at" },
+  storage: { name: "server-outline" },
+  accessibility: { name: "accessibility" },
+  keyboard: { name: "keyboard-outline", mci: true },
+};
 
 // The mockup palette (sevynos-settings-rn-mockup CSS variables),
 // both modes. The window fill is the mockup's solid fallback
@@ -3345,40 +3375,40 @@ export function Settings(): React.ReactElement {
           paddingHorizontal: 14,
         }}
       >
-        <Text
-          style={{
-            fontSize: 13.5,
-            lineHeight: 18,
-            fontWeight: "bold",
-            color: active ? onAccent : palette.text2,
-            textAlign: "center",
-          }}
-        >
-          {label}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <Text
+            style={{
+              fontSize: 13.5,
+              lineHeight: 18,
+              fontWeight: "bold",
+              color: active ? onAccent : palette.text2,
+              textAlign: "center",
+            }}
+          >
+            {label.replace(/ \u2605$/, "")}
+          </Text>
+          {label.endsWith(" \u2605") ? (
+            <VectorIcon
+              name="star"
+              size={12}
+              color={active ? onAccent : palette.text2}
+              style={{ marginLeft: 5 }}
+            />
+          ) : null}
+        </View>
       </Pressable>
     );
   }
 
-  // The 4-bar Wi-Fi signal indicator (mockup .signal): bars
-  // 5/8/12/16px, filled bars in text colour, the rest text3.
+  // Wi-Fi signal strength (MCI wifi-strength-1..4; the outline
+  // glyph at zero bars — no usable signal).
   function signalBars(bars: number): React.ReactElement {
-    const heights = [5, 8, 12, 16];
     return (
-      <View style={{ flexDirection: "row", alignItems: "flex-end", height: 16 }}>
-        {heights.map((h, i) => (
-          <View
-            key={i}
-            style={{
-              width: 3.5,
-              height: h,
-              borderRadius: 2,
-              marginLeft: i === 0 ? 0 : 2,
-              backgroundColor: i < bars ? palette.text : palette.text3,
-            }}
-          />
-        ))}
-      </View>
+      <VectorIconMCI
+        name={bars > 0 ? "wifi-strength-" + bars : "wifi-strength-outline"}
+        size={18}
+        color={palette.text}
+      />
     );
   }
 
@@ -3386,151 +3416,15 @@ export function Settings(): React.ReactElement {
   // with a white glyph, label 14px; active is the accent fill
   // with white text.
   function tileContent(item: NavItem): React.ReactElement {
-    if (item.symbol) {
-      return (
-        <Image
-          source={{ uri: "file://" + symbolPath(item.symbol) }}
-          style={{ width: 16, height: 16 }}
-        />
-      );
-    }
-    if (item.id === "privacy") {
-      // Lock, drawn: shackle over a body with a keyhole dot.
-      return (
-        <View style={{ alignItems: "center" }}>
-          <View
-            style={{
-              width: 10,
-              height: 7,
-              borderTopLeftRadius: 5,
-              borderTopRightRadius: 5,
-              borderWidth: 1.8,
-              borderBottomWidth: 0,
-              borderColor: "#ffffff",
-            }}
-          />
-          <View
-            style={{
-              width: 14,
-              height: 10,
-              borderRadius: 2.5,
-              backgroundColor: "#ffffff",
-              justifyContent: "center",
-              alignItems: "center",
-              marginTop: -1,
-            }}
-          >
-            <View
-              style={{
-                width: 3,
-                height: 3,
-                borderRadius: 2,
-                backgroundColor: item.tile[1],
-              }}
-            />
-          </View>
-        </View>
-      );
-    }
-    if (item.id === "accessibility") {
-      // Person, drawn: head dot, arms bar, body, legs.
-      return (
-        <View style={{ alignItems: "center" }}>
-          <View
-            style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: "#ffffff" }}
-          />
-          <View
-            style={{
-              width: 15,
-              height: 2,
-              borderRadius: 1,
-              backgroundColor: "#ffffff",
-              marginTop: 1.5,
-            }}
-          />
-          <View style={{ width: 2, height: 5, backgroundColor: "#ffffff" }} />
-          <View style={{ flexDirection: "row" }}>
-            <View
-              style={{ width: 2, height: 5, backgroundColor: "#ffffff", marginRight: 4 }}
-            />
-            <View style={{ width: 2, height: 5, backgroundColor: "#ffffff" }} />
-          </View>
-        </View>
-      );
-    }
-    if (item.id === "displays") {
-      return (
-        <View style={{ alignItems: "center" }}>
-          <View
-            style={{
-              width: 17,
-              height: 12,
-              borderRadius: 2,
-              borderWidth: 1.8,
-              borderColor: "#ffffff",
-            }}
-          />
-          <View style={{ width: 2, height: 3, backgroundColor: "#ffffff" }} />
-          <View
-            style={{ width: 9, height: 1.8, borderRadius: 1, backgroundColor: "#ffffff" }}
-          />
-        </View>
-      );
-    }
-    if (item.id === "agent") {
-      // Robot head, drawn: antenna over a rounded rect, two eyes.
-      return (
-        <View style={{ alignItems: "center" }}>
-          <View
-            style={{ width: 3, height: 3, borderRadius: 2, backgroundColor: "#ffffff" }}
-          />
-          <View style={{ width: 1.8, height: 3, backgroundColor: "#ffffff" }} />
-          <View
-            style={{
-              width: 16,
-              height: 11,
-              borderRadius: 3,
-              borderWidth: 1.8,
-              borderColor: "#ffffff",
-              flexDirection: "row",
-              justifyContent: "center",
-              alignItems: "center",
-            }}
-          >
-            <View
-              style={{
-                width: 2.5,
-                height: 2.5,
-                borderRadius: 2,
-                backgroundColor: "#ffffff",
-                marginRight: 4,
-              }}
-            />
-            <View
-              style={{
-                width: 2.5,
-                height: 2.5,
-                borderRadius: 2,
-                backgroundColor: "#ffffff",
-              }}
-            />
-          </View>
-        </View>
-      );
+    const icon =
+      item.symbol !== undefined
+        ? { name: SYMBOL_ICONS[item.symbol] ?? "ellipse" }
+        : PANE_ICONS[item.id];
+    if (icon !== undefined && "mci" in icon && icon.mci) {
+      return <VectorIconMCI name={icon.name} size={16} color="#ffffff" />;
     }
     return (
-      <Text
-        style={{
-          fontSize: item.glyph === "</>" ? 10.5 : 14,
-          lineHeight: 17,
-          fontWeight: "bold",
-          fontStyle: item.id === "about" ? "italic" : "normal",
-          color: "#ffffff",
-          textAlign: "center",
-        }}
-      >
-        {item.glyph ?? ""}
-      </Text>
+      <VectorIcon name={icon?.name ?? "ellipse"} size={16} color="#ffffff" />
     );
   }
 
@@ -3705,17 +3599,7 @@ export function Settings(): React.ReactElement {
           {isConnected ? " · Connected" : n.saved ? " · Known" : ""}
         </Text>
         {isConnected ? (
-          <Text
-            style={{
-              fontSize: 16,
-              lineHeight: 19,
-              fontWeight: "bold",
-              color: accentFill,
-              marginRight: 8,
-            }}
-          >
-            {"\u2713"}
-          </Text>
+<VectorIcon name="checkmark" size={16} color={accentFill} style={{ marginRight: 8 }} />
         ) : null}
         <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
           {n.secured ? "Secured" : "Open"}
@@ -3900,17 +3784,7 @@ export function Settings(): React.ReactElement {
           }}
         >
           {active ? (
-            <Text
-              style={{
-                fontSize: 15,
-                lineHeight: 18,
-                fontWeight: "bold",
-                color: "#ffffff",
-                textAlign: "center",
-              }}
-            >
-              {"\u2713"}
-            </Text>
+<VectorIcon name="checkmark" size={15} color="#ffffff" />
           ) : null}
         </View>
       </Pressable>
@@ -4058,17 +3932,7 @@ export function Settings(): React.ReactElement {
                 alignItems: "center",
               }}
             >
-              <Text
-                style={{
-                  fontSize: 11,
-                  lineHeight: 14,
-                  fontWeight: "bold",
-                  color: "#ffffff",
-                  textAlign: "center",
-                }}
-              >
-                {"\u2713"}
-              </Text>
+<VectorIcon name="checkmark" size={11} color="#ffffff" />
             </View>
           ) : null}
         </View>
@@ -5273,17 +5137,21 @@ export function Settings(): React.ReactElement {
                             marginRight: 11,
                           }}
                         >
-                          <Text
-                            style={{
-                              fontSize: 15,
-                              lineHeight: 19,
-                              fontWeight: "bold",
-                              color: "#ffffff",
-                              textAlign: "center",
-                            }}
-                          >
-                            {mark.glyph}
-                          </Text>
+                          {mark.glyph === "\u2726" ? (
+                            <VectorIcon name="sparkles" size={15} color="#ffffff" />
+                          ) : (
+                            <Text
+                              style={{
+                                fontSize: 15,
+                                lineHeight: 19,
+                                fontWeight: "bold",
+                                color: "#ffffff",
+                                textAlign: "center",
+                              }}
+                            >
+                              {mark.glyph}
+                            </Text>
+                          )}
                         </View>
                         <View style={{ flex: 1 }}>
                           <Text
@@ -7326,14 +7194,7 @@ export function Settings(): React.ReactElement {
           paddingRight: 10,
         }}
       >
-        <Image
-          source={{
-            uri:
-              "file://" +
-              (mode === "light" ? symbolDarkPath("search") : symbolPath("search")),
-          }}
-          style={{ width: 15, height: 15, marginRight: 6 }}
-        />
+<VectorIcon name="search" size={15} color={palette.text} style={{ marginRight: 6 }} />
         <TextInput
           value={navSearch}
           onChangeText={setNavSearch}
@@ -7420,17 +7281,7 @@ export function Settings(): React.ReactElement {
                 paddingRight: 8,
               }}
             >
-              <Text
-                style={{
-                  fontSize: 18,
-                  lineHeight: 22,
-                  fontWeight: "bold",
-                  color: accentFill,
-                  marginRight: 4,
-                }}
-              >
-                {"\u2039"}
-              </Text>
+<VectorIcon name="chevron-back" size={18} color={accentFill} style={{ marginRight: 4 }} />
               <Text
                 style={{
                   fontSize: 15,

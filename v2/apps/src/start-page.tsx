@@ -28,6 +28,7 @@ import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { appIconPath } from "./icons";
 import type { BrowserPalette } from "./browser-palette";
 import { typeStyle } from "./theme";
+import { VectorIcon } from "./vector-icon";
 
 type FavoriteTile =
   | { kind: "monogram"; label: string; bg: string }
@@ -414,16 +415,7 @@ export function StartPage(props: {
                         alignItems: "center",
                       }}
                     >
-                      <Text
-                        style={{
-                          ...typeStyle("body"),
-                          fontWeight: "bold",
-                          color: "#ffffff",
-                          textAlign: "center",
-                        }}
-                      >
-                        ×
-                      </Text>
+<VectorIcon name="close" size={13} color="#ffffff" />
                     </Pressable>
                   ) : null}
                 </View>
@@ -467,16 +459,7 @@ export function StartPage(props: {
                   alignItems: "center",
                 }}
               >
-                <Text
-                  style={{
-                    ...typeStyle("title2"),
-                    fontWeight: "bold",
-                    color: "#ffffff",
-                    textAlign: "center",
-                  }}
-                >
-                  ✓
-                </Text>
+<VectorIcon name="shield-checkmark" size={20} color="#ffffff" />
               </View>
               <Text
                 style={{
@@ -501,16 +484,7 @@ export function StartPage(props: {
                   marginRight: 8,
                 }}
               >
-                <Text
-                  style={{
-                    ...typeStyle("subhead"),
-                    fontWeight: "bold",
-                    color: "#ffffff",
-                    textAlign: "center",
-                  }}
-                >
-                  ✓
-                </Text>
+<VectorIcon name="checkmark" size={13} color="#ffffff" />
               </View>
               <View>
                 <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
@@ -528,40 +502,12 @@ export function StartPage(props: {
               </View>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "flex-end",
-                  marginRight: 8,
-                }}
-              >
-                <View
-                  style={{
-                    width: 4,
-                    height: 8,
-                    backgroundColor: colors.accentText,
-                    borderRadius: 2,
-                    marginRight: 2,
-                  }}
-                />
-                <View
-                  style={{
-                    width: 4,
-                    height: 14,
-                    backgroundColor: colors.accentText,
-                    borderRadius: 2,
-                    marginRight: 2,
-                  }}
-                />
-                <View
-                  style={{
-                    width: 4,
-                    height: 20,
-                    backgroundColor: colors.accentText,
-                    borderRadius: 2,
-                  }}
-                />
-              </View>
+              <VectorIcon
+                name="stats-chart"
+                size={20}
+                color={colors.accentText}
+                style={{ marginRight: 8 }}
+              />
               <View>
                 <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
                   Websites that contacted

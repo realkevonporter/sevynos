@@ -46,7 +46,6 @@
 
 import * as React from "react";
 import {
-  Image,
   Pressable,
   ScrollView,
   Text,
@@ -62,7 +61,7 @@ import {
   type MapViewHandle,
 } from "sevyn-map-view";
 import { runCli, runCliAsync } from "./cli";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon } from "./vector-icon";
 import {
   DEFAULT_CAMERA,
   MAP_STYLE_URL,
@@ -709,8 +708,6 @@ export function Maps(): React.ReactElement {
 
   // --- small building blocks --------------------------------------
 
-  const symbol = (name: string): string =>
-    theme.mode === "light" ? symbolDarkPath(name) : symbolPath(name);
 
   const sectionTitle = (text: string): React.ReactElement => (
     <Text
@@ -758,9 +755,13 @@ export function Maps(): React.ReactElement {
             marginRight: 10,
           }}
         >
-          <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "bold" }}>
-            {badge ?? place.name.slice(0, 1).toUpperCase()}
-          </Text>
+          {badge === "star" || badge === "locate" ? (
+            <VectorIcon name={badge} size={15} color="#ffffff" />
+          ) : (
+            <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "bold" }}>
+              {badge ?? place.name.slice(0, 1).toUpperCase()}
+            </Text>
+          )}
         </View>
         <View style={{ flex: 1 }}>
           <Text
@@ -834,15 +835,23 @@ export function Maps(): React.ReactElement {
         marginBottom: 8,
       }}
     >
-      <Text
-        style={{
-          fontSize: label.length > 2 ? 11 : 17,
-          fontWeight: "bold",
-          color: active ? accent.onFill : colors.textPrimary,
-        }}
-      >
-        {label}
-      </Text>
+      {label === "+" || label === "−" || label === "locate" ? (
+        <VectorIcon
+          name={label === "+" ? "add" : label === "−" ? "remove" : "locate"}
+          size={18}
+          color={active ? accent.onFill : colors.textPrimary}
+        />
+      ) : (
+        <Text
+          style={{
+            fontSize: label.length > 2 ? 11 : 17,
+            fontWeight: "bold",
+            color: active ? accent.onFill : colors.textPrimary,
+          }}
+        >
+          {label}
+        </Text>
+      )}
     </Pressable>
   );
 
@@ -902,11 +911,11 @@ export function Maps(): React.ReactElement {
                   ),
               )}
           {favorites.map((place) =>
-            placeRow(place, "★", FAVORITE_AMBER, () => selectPlace(place, false)),
+            placeRow(place, "star", FAVORITE_AMBER, () => selectPlace(place, false)),
           )}
           {sectionTitle("My Location")}
           {state.myLocation !== null ? (
-            placeRow(state.myLocation, "◎", LOCATION_BLUE, () => {
+            placeRow(state.myLocation, "locate", LOCATION_BLUE, () => {
               if (state.myLocation !== null) goToPlace(state.myLocation, 15);
             })
           ) : (
@@ -935,10 +944,7 @@ export function Maps(): React.ReactElement {
           onPress={() => setPanel("browse")}
           style={{ flexDirection: "row", alignItems: "center", marginBottom: 10 }}
         >
-          <Image
-            source={{ uri: "file://" + symbol("chevron-left") }}
-            style={{ width: 14, height: 14, marginRight: 4 }}
-          />
+<VectorIcon name="chevron-back" size={14} color={accent.fill} style={{ marginRight: 4 }} />
           <Text style={{ ...typeStyle("body"), color: accent.fill }}>Back</Text>
         </Pressable>
         <Text style={{ ...typeStyle("title1"), color: colors.textPrimary }}>
@@ -1009,10 +1015,7 @@ export function Maps(): React.ReactElement {
         }}
         style={{ flexDirection: "row", alignItems: "center", marginBottom: 10 }}
       >
-        <Image
-          source={{ uri: "file://" + symbol("chevron-left") }}
-          style={{ width: 14, height: 14, marginRight: 4 }}
-        />
+<VectorIcon name="chevron-back" size={14} color={accent.fill} style={{ marginRight: 4 }} />
         <Text style={{ ...typeStyle("body"), color: accent.fill }}>Back</Text>
       </Pressable>
       <Text style={{ ...typeStyle("title1"), color: colors.textPrimary }}>
@@ -1230,10 +1233,7 @@ export function Maps(): React.ReactElement {
                     marginTop: 12,
                   }}
                 >
-                  <Image
-                    source={{ uri: "file://" + symbol("search") }}
-                    style={{ width: 16, height: 16, marginRight: 8 }}
-                  />
+<VectorIcon name="search" size={16} color={colors.textPrimary} style={{ marginRight: 8 }} />
                   <TextInput
                     value={query}
                     onChangeText={setQuery}
@@ -1251,10 +1251,7 @@ export function Maps(): React.ReactElement {
                   />
                   {query !== "" ? (
                     <Pressable onPress={() => setQuery("")}>
-                      <Image
-                        source={{ uri: "file://" + symbol("close") }}
-                        style={{ width: 14, height: 14 }}
-                      />
+<VectorIcon name="close" size={14} color={colors.textPrimary} />
                     </Pressable>
                   ) : null}
                 </View>
@@ -1404,7 +1401,7 @@ export function Maps(): React.ReactElement {
               }),
             camera.pitch > 1,
           )}
-          {controlButton("◎", () => {
+          {controlButton("locate", () => {
             if (state.myLocation !== null) {
               goToPlace(state.myLocation, 15);
             } else {

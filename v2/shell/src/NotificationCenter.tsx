@@ -13,6 +13,7 @@ import { View, Text, Pressable, ScrollView } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, type ThemeMode } from "./theme";
 import { formatNotifTime, type NotificationItem } from "./notifications";
+import { VectorIcon } from "./vector-icon";
 
 export interface NotificationCenterProps {
   items: NotificationItem[];
@@ -103,7 +104,7 @@ export function NotificationCenter(props: NotificationCenterProps): React.ReactE
           alignItems: "center",
         }}
       >
-        <Text style={{ fontSize: 13, color: palette.textSecondary }}>×</Text>
+        <VectorIcon name="close" size={14} color={palette.textSecondary} />
       </Pressable>
     </Pressable>
   );
@@ -132,6 +133,12 @@ export function NotificationCenter(props: NotificationCenterProps): React.ReactE
           paddingBottom: 8,
         }}
       >
+        <VectorIcon
+          name="notifications-outline"
+          size={18}
+          color={palette.textPrimary}
+          style={{ marginRight: 8 }}
+        />
         <Text
           style={{
             flex: 1,
@@ -148,7 +155,7 @@ export function NotificationCenter(props: NotificationCenterProps): React.ReactE
           </Text>
         </Pressable>
         <Pressable testID="notification-center-close" onPress={props.onClose}>
-          <Text style={{ fontSize: 14, color: palette.textSecondary }}>×</Text>
+          <VectorIcon name="close" size={16} color={palette.textSecondary} />
         </Pressable>
       </View>
       {/* Focus row (mockup): the toggle lives here too, not only in
@@ -167,6 +174,12 @@ export function NotificationCenter(props: NotificationCenterProps): React.ReactE
           borderBottomWidth: 1,
         }}
       >
+        <VectorIcon
+          name={props.focusOn ? "moon" : "moon-outline"}
+          size={18}
+          color={props.focusOn ? accent.fill : palette.textSecondary}
+          style={{ marginRight: 10 }}
+        />
         <View style={{ flex: 1 }}>
           <Text style={{ fontSize: 13, fontWeight: "bold", color: palette.textPrimary }}>
             Focus
@@ -201,6 +214,12 @@ export function NotificationCenter(props: NotificationCenterProps): React.ReactE
       </View>
       {props.items.length === 0 ? (
         <View style={{ padding: 16, alignItems: "center" }}>
+          <VectorIcon
+            name="notifications-outline"
+            size={28}
+            color={palette.textMuted}
+            style={{ marginBottom: 8 }}
+          />
           <Text
             style={{ fontSize: 13, color: palette.textSecondary, textAlign: "center" }}
           >

@@ -41,6 +41,7 @@ import type { SliderPhase } from "./controls";
 import { runCli, runCliAsync } from "./cli";
 import { SevynAudio } from "./sevyn-audio";
 import { typeStyle } from "./theme";
+import { VectorIcon, VectorIconMCI } from "./vector-icon";
 import type { ModeColors } from "./theme";
 import {
   API_BASE,
@@ -116,17 +117,17 @@ import type {
 
 type ViewName = "console" | "library" | "mixer" | "player" | "station" | "schedule" | "security";
 
-const NAV: Array<{ section: string; items: Array<{ id: ViewName; label: string; badge?: string; glyph: string }> }> = [
+const NAV: Array<{ section: string; items: Array<{ id: ViewName; label: string; badge?: string; icon: string; mci?: boolean }> }> = [
   { section: "STATION CONSOLE", items: [
-    { id: "console", label: "Overview", glyph: "▦" },
-    { id: "mixer", label: "Live DJ Mixer", badge: "PRO", glyph: "🎚" },
-    { id: "schedule", label: "AutoDJ Schedule", glyph: "▤" },
-    { id: "library", label: "Library & Catalog", glyph: "◎" },
+    { id: "console", label: "Overview", icon: "grid-outline" },
+    { id: "mixer", label: "Live DJ Mixer", badge: "PRO", icon: "tune-vertical", mci: true },
+    { id: "schedule", label: "AutoDJ Schedule", icon: "calendar-outline" },
+    { id: "library", label: "Library & Catalog", icon: "library-outline" },
   ]},
   { section: "YOUR BUSINESS", items: [
-    { id: "station", label: "Domain & Website", glyph: "🌐" },
-    { id: "security", label: "Security", badge: "PROTECTED", glyph: "🛡" },
-    { id: "player", label: "Listener Player", glyph: "▯" },
+    { id: "station", label: "Domain & Website", icon: "globe-outline" },
+    { id: "security", label: "Security", badge: "PROTECTED", icon: "shield-checkmark-outline" },
+    { id: "player", label: "Listener Player", icon: "radio-outline" },
   ]},
 ];
 // Approved mockup palette (sevynmusic-radio-mockup) — always dark violet.
@@ -880,7 +881,11 @@ export function Radio(): React.ReactElement {
   const trackRow = (title: string, sub: string, right: string, i: number) => (
     <View key={title + i} style={{ flexDirection: "row", alignItems: "center", paddingTop: 7, paddingBottom: 7 }}>
       <View style={{ width: 38, height: 38, borderRadius: 10, backgroundColor: tileColors[i % tileColors.length], justifyContent: "center", alignItems: "center", marginRight: 12 }}>
-        <Text style={{ color: "#0D0A18", fontWeight: "bold", fontSize: 15 }}>{(title.trim()[0] || "♪").toUpperCase()}</Text>
+        {title.trim() ? (
+          <Text style={{ color: "#0D0A18", fontWeight: "bold", fontSize: 15 }}>{title.trim()[0].toUpperCase()}</Text>
+        ) : (
+          <VectorIcon name="musical-note" size={16} color="#0D0A18" />
+        )}
       </View>
       <View style={{ flex: 1 }}>
         <Text style={{ color: c.textPrimary, fontSize: 14, fontWeight: "bold" }}>{title}</Text>
@@ -953,13 +958,13 @@ export function Radio(): React.ReactElement {
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", marginTop: 18 }}>
             <Pressable accessibilityLabel="Previous" style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: c.elevated, justifyContent: "center", alignItems: "center", marginRight: 12 }}>
-              <Text style={{ color: c.textPrimary, fontSize: 16 }}>⏮</Text>
+              <VectorIcon name="play-skip-back" size={18} color={c.textPrimary} />
             </Pressable>
             <Pressable accessibilityLabel={playing ? "Stop" : "Listen"} onPress={() => station && void togglePlay(station.slug)} style={{ width: 58, height: 58, borderRadius: 29, backgroundColor: PINK, justifyContent: "center", alignItems: "center", marginRight: 12 }}>
-              <Text style={{ color: "#FFFFFF", fontSize: 20, fontWeight: "bold" }}>{playing ? "❚❚" : "▶"}</Text>
+              <VectorIcon name={playing ? "pause" : "play"} size={22} color="#FFFFFF" />
             </Pressable>
             <Pressable accessibilityLabel="Next" style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: c.elevated, justifyContent: "center", alignItems: "center", marginRight: 16 }}>
-              <Text style={{ color: c.textPrimary, fontSize: 16 }}>⏭</Text>
+              <VectorIcon name="play-skip-forward" size={18} color={c.textPrimary} />
             </Pressable>
             <Text style={{ color: c.textMuted, fontSize: 12, flex: 1 }}>Monitor your stream — listeners hear this, everywhere, in sync.</Text>
           </View>
@@ -1093,15 +1098,35 @@ export function Radio(): React.ReactElement {
         alignItems: "center",
       }}
     >
-      <Text
-        style={{
-          fontSize: 12,
-          fontWeight: "bold",
-          color: active ? "#FFFFFF" : c.textPrimary,
-        }}
-      >
-        {label}
-      </Text>
+      {label === "→A" || label === "→B" ? (
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <VectorIcon
+            name="arrow-forward"
+            size={13}
+            color={active ? "#FFFFFF" : c.textPrimary}
+            style={{ marginRight: 2 }}
+          />
+          <Text
+            style={{
+              fontSize: 12,
+              fontWeight: "bold",
+              color: active ? "#FFFFFF" : c.textPrimary,
+            }}
+          >
+            {label.slice(1)}
+          </Text>
+        </View>
+      ) : (
+        <Text
+          style={{
+            fontSize: 12,
+            fontWeight: "bold",
+            color: active ? "#FFFFFF" : c.textPrimary,
+          }}
+        >
+          {label}
+        </Text>
+      )}
     </Pressable>
   );
 
@@ -1551,9 +1576,17 @@ export function Radio(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Text style={{ color: "#FFFFFF", fontSize: 17, fontWeight: "bold", letterSpacing: 2 }}>
-          {onAirNow ? "● ON AIR — LIVE" : "○ GO ON AIR"}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <VectorIcon
+            name={onAirNow ? "ellipse" : "ellipse-outline"}
+            size={11}
+            color="#FFFFFF"
+            style={{ marginRight: 7 }}
+          />
+          <Text style={{ color: "#FFFFFF", fontSize: 17, fontWeight: "bold", letterSpacing: 2 }}>
+            {onAirNow ? "ON AIR — LIVE" : "GO ON AIR"}
+          </Text>
+        </View>
         <Text style={{ color: onAirNow ? "#FFE3E8" : "#FF8FA0", fontSize: 11, marginTop: 3 }}>
           {onAirNow
             ? "Listeners hear the decks — tap to hand back to AutoDJ"
@@ -1744,9 +1777,12 @@ export function Radio(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Text style={{ color: "#F4F1FF", fontSize: 12, fontWeight: "bold" }}>
-          {"\u2699 DJ SETTINGS \u00b7 tempo range, curve, FX tuning"}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <VectorIcon name="settings-outline" size={14} color="#F4F1FF" style={{ marginRight: 6 }} />
+          <Text style={{ color: "#F4F1FF", fontSize: 12, fontWeight: "bold" }}>
+            {"DJ SETTINGS \u00b7 tempo range, curve, FX tuning"}
+          </Text>
+        </View>
       </Pressable>
       <Pressable
         accessibilityLabel="Stop both decks"
@@ -1771,9 +1807,12 @@ export function Radio(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Text style={{ color: c.textSecondary, fontSize: 12, fontWeight: "bold" }}>
-          ■ STOP BOTH DECKS
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <VectorIcon name="stop" size={12} color={c.textSecondary} style={{ marginRight: 6 }} />
+          <Text style={{ color: c.textSecondary, fontSize: 12, fontWeight: "bold" }}>
+            STOP BOTH DECKS
+          </Text>
+        </View>
       </Pressable>
     </View>
   );
@@ -1924,7 +1963,7 @@ export function Radio(): React.ReactElement {
           <Row
             palette={palette}
             label="On air"
-            value={onAirNow ? "● LIVE now" : "AutoDJ"}
+            value={onAirNow ? "LIVE now" : "AutoDJ"}
             accentValue={onAirNow}
           />
         </Card>
@@ -1947,7 +1986,7 @@ export function Radio(): React.ReactElement {
         {waveform}
         <Pressable accessibilityLabel={playing ? "Stop" : "Play Stream"} onPress={() => listenSlug.trim() && void togglePlay(listenSlug.trim())}
           style={{ width: 62, height: 62, borderRadius: 31, backgroundColor: PINK, justifyContent: "center", alignItems: "center", marginTop: 16 }}>
-          <Text style={{ color: "#FFFFFF", fontSize: 22, fontWeight: "bold" }}>{playing ? "❚❚" : "▶"}</Text>
+          <VectorIcon name={playing ? "pause" : "play"} size={24} color="#FFFFFF" />
         </Pressable>
         {playError ? <Text style={{ ...typeStyle("caption1"), color: RED, marginTop: 10 }}>{playError}</Text> : null}
       </View>
@@ -2176,7 +2215,7 @@ export function Radio(): React.ReactElement {
       <View style={{ width: 216, backgroundColor: "#08060F", borderRightWidth: 1, borderRightColor: "#1C1533", padding: 16 }}>
         <View style={{ flexDirection: "row", alignItems: "center", marginBottom: 22 }}>
           <View style={{ width: 38, height: 38, borderRadius: 11, backgroundColor: PINK, justifyContent: "center", alignItems: "center", marginRight: 10 }}>
-            <Text style={{ color: "#FFFFFF", fontSize: 16, fontWeight: "bold" }}>📻</Text>
+            <VectorIcon name="radio-outline" size={20} color="#FFFFFF" />
           </View>
           <View>
             <Text style={{ color: c.textPrimary, fontSize: 16, fontWeight: "bold" }}>Sevyn</Text>
@@ -2189,7 +2228,11 @@ export function Radio(): React.ReactElement {
             {group.items.map((item) => (
               <Pressable key={item.id} accessibilityLabel={item.label} onPress={() => setView(item.id)}
                 style={{ flexDirection: "row", alignItems: "center", paddingTop: 9, paddingBottom: 9, paddingLeft: 12, paddingRight: 10, borderRadius: 11, marginBottom: 4, backgroundColor: view === item.id ? "#241647" : "transparent", borderWidth: 1, borderColor: view === item.id ? "#342A58" : "transparent" }}>
-                <Text style={{ color: view === item.id ? "#FFFFFF" : c.textSecondary, fontSize: 13, marginRight: 9 }}>{item.glyph}</Text>
+                {item.mci ? (
+                  <VectorIconMCI name={item.icon} size={15} color={view === item.id ? "#FFFFFF" : c.textSecondary} style={{ marginRight: 9 }} />
+                ) : (
+                  <VectorIcon name={item.icon} size={15} color={view === item.id ? "#FFFFFF" : c.textSecondary} style={{ marginRight: 9 }} />
+                )}
                 <Text style={{ flex: 1, color: view === item.id ? "#FFFFFF" : c.textSecondary, fontSize: 13, fontWeight: view === item.id ? "bold" : "normal" }}>{item.label}</Text>
                 {item.badge ? (
                   <View style={{ backgroundColor: item.badge === "PRO" ? "#123B2A" : "#123B2A", borderRadius: 999, paddingLeft: 7, paddingRight: 7, paddingTop: 2, paddingBottom: 2 }}>
@@ -2225,7 +2268,7 @@ export function Radio(): React.ReactElement {
             </View>
           ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: "#100B1F", borderWidth: 1, borderColor: "#2A2049", borderRadius: 13, paddingTop: 8, paddingBottom: 8, paddingLeft: 12, paddingRight: 14, marginRight: 10, marginBottom: 8 }}>
-            <Text style={{ color: c.textSecondary, fontSize: 15, marginRight: 8 }}>＋</Text>
+            <VectorIcon name="add" size={16} color={c.textSecondary} style={{ marginRight: 8 }} />
             <View>
               <Text style={{ color: c.textPrimary, fontSize: 13, fontWeight: "bold" }}>New station</Text>
               <Text style={{ color: c.textMuted, fontSize: 11 }}>Live in minutes</Text>
@@ -2237,7 +2280,10 @@ export function Radio(): React.ReactElement {
             <Text style={{ color: "#FF8FA0", fontSize: 12, fontWeight: "bold", letterSpacing: 1 }}>{(station && station.live) || dj.onAir ? "ON AIR · LIVE" : "ON AIR · AUTODJ"}</Text>
           </View>
           <Pressable accessibilityLabel="Go Live" onPress={() => setView("mixer")} style={{ backgroundColor: RED, borderRadius: 999, paddingTop: 10, paddingBottom: 10, paddingLeft: 18, paddingRight: 18, marginBottom: 8 }}>
-            <Text style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "bold" }}>● Go Live</Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <VectorIcon name="ellipse" size={8} color="#FFFFFF" style={{ marginRight: 6 }} />
+            <Text style={{ color: "#FFFFFF", fontSize: 13, fontWeight: "bold" }}>Go Live</Text>
+          </View>
           </Pressable>
         </View>
         <Text style={{ color: c.textPrimary, fontSize: 34, fontWeight: "bold" }}>{titles[view].title}</Text>

@@ -48,6 +48,7 @@ import { SevynWebView } from "sevyn-web-view";
 import { paletteFor } from "./theme";
 import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import type { Palette } from "./theme";
+import { VectorIcon, VectorIconMCI } from "./vector-icon";
 
 declare const Sevyn: {
   exec(cmdline: string): string;
@@ -139,6 +140,20 @@ function readMode(): "light" | "dark" {
   }
 }
 
+// Toolbar glyph labels -> vector icons (A−/A+ stay text: they
+// are the reader font-size labels). Sidebar toggle is MCI's
+// page-layout-sidebar-left; the rest are Ionicons.
+const CHROME_ICONS: Record<string, { name: string; mci?: boolean }> = {
+  "▤": { name: "page-layout-sidebar-left", mci: true },
+  "‹": { name: "chevron-back" },
+  "›": { name: "chevron-forward" },
+  "↻": { name: "refresh" },
+  "↗": { name: "share-outline" },
+  "＋": { name: "add" },
+  "◐": { name: "contrast-outline" },
+  "×": { name: "close" },
+};
+
 function ChromeButton(props: {
   label: string;
   onPress: () => void;
@@ -163,14 +178,30 @@ function ChromeButton(props: {
         opacity: pressed && !props.dim ? 0.85 : 1,
       }}
     >
-      <Text
-        style={{
-          fontSize: props.size ?? 17,
-          color: props.dim ? p.textMuted : p.textSecondary,
-        }}
-      >
-        {props.label}
-      </Text>
+      {CHROME_ICONS[props.label] !== undefined ? (
+        CHROME_ICONS[props.label].mci ? (
+          <VectorIconMCI
+            name={CHROME_ICONS[props.label].name}
+            size={props.size ?? 17}
+            color={props.dim ? p.textMuted : p.textSecondary}
+          />
+        ) : (
+          <VectorIcon
+            name={CHROME_ICONS[props.label].name}
+            size={props.size ?? 17}
+            color={props.dim ? p.textMuted : p.textSecondary}
+          />
+        )
+      ) : (
+        <Text
+          style={{
+            fontSize: props.size ?? 17,
+            color: props.dim ? p.textMuted : p.textSecondary,
+          }}
+        >
+          {props.label}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -519,6 +550,34 @@ export function Browser(): React.ReactElement {
       p={p}
     />
   );
+  // Icon + label row (sidebar / status-bar entries that used to
+  // carry a text glyph before the label).
+  const glyphLabel = (
+    icon: string,
+    text: string,
+    opts?: { color?: string; size?: number; mci?: boolean },
+  ) => (
+    <View style={{ flexDirection: "row", alignItems: "center" }}>
+      {opts?.mci ? (
+        <VectorIconMCI
+          name={icon}
+          size={(opts?.size ?? 14) + 1}
+          color={opts?.color ?? p.textSecondary}
+          style={{ marginRight: 6 }}
+        />
+      ) : (
+        <VectorIcon
+          name={icon}
+          size={(opts?.size ?? 14) + 1}
+          color={opts?.color ?? p.textSecondary}
+          style={{ marginRight: 6 }}
+        />
+      )}
+      <Text style={{ fontSize: opts?.size ?? 14, color: opts?.color ?? p.textSecondary }}>
+        {text}
+      </Text>
+    </View>
+  );
   const card = (children: React.ReactNode) => (
     <View
       style={{
@@ -570,9 +629,12 @@ export function Browser(): React.ReactElement {
             {report.thirdPartyCookiesBlocked} third-party cookies blocked. No cross-site
             tracking — by default, not by setting.
           </Text>
-          <Text style={{ fontSize: 13, color: p.success, marginTop: 8 }}>
-            ⛨ Tracking prevention is on
-          </Text>
+          <View style={{ marginTop: 8 }}>
+            {glyphLabel("shield-checkmark-outline", "Tracking prevention is on", {
+              color: p.success,
+              size: 13,
+            })}
+          </View>
           {report.perSite.slice(0, 5).map((s) => (
             <View
               key={s.host}
@@ -868,7 +930,7 @@ export function Browser(): React.ReactElement {
             marginBottom: 14,
           }}
         >
-          <Text style={{ fontSize: 13, color: p.success }}>⛨ {content.banner}</Text>
+          {glyphLabel("shield-checkmark-outline", content.banner, { color: p.success, size: 13 })}
         </View>
       ) : null}
       {content.paragraphs.map((para, i) => (
@@ -1204,9 +1266,7 @@ export function Browser(): React.ReactElement {
                 onPress={() => navigate(b.url)}
                 style={{ paddingVertical: 5 }}
               >
-                <Text style={{ fontSize: 14, color: p.textSecondary }}>
-                  ◉ {shortTitle(b.title, 24)}
-                </Text>
+{glyphLabel("bookmark-outline", shortTitle(b.title, 24))}
               </Pressable>
             ))}
             <View style={{ height: 16 }} />
@@ -1217,9 +1277,7 @@ export function Browser(): React.ReactElement {
                 onPress={() => navigate(r.url)}
                 style={{ paddingVertical: 5 }}
               >
-                <Text style={{ fontSize: 14, color: p.textSecondary }}>
-                  ▤ {shortTitle(r.title, 24)}
-                </Text>
+{glyphLabel("reader-outline", shortTitle(r.title, 24))}
               </Pressable>
             ))}
             <View style={{ height: 16 }} />
@@ -1228,12 +1286,10 @@ export function Browser(): React.ReactElement {
               onPress={() => togglePanel("privacy")}
               style={{ paddingVertical: 5 }}
             >
-              <Text style={{ fontSize: 14, color: p.textSecondary }}>
-                ⛨ Privacy Report
-              </Text>
+{glyphLabel("shield-checkmark-outline", "Privacy Report")}
             </Pressable>
             <Pressable onPress={() => newTab(true)} style={{ paddingVertical: 5 }}>
-              <Text style={{ fontSize: 14, color: p.textSecondary }}>◐ Private Tabs</Text>
+              {glyphLabel("contrast-outline", "Private Tabs")}
             </Pressable>
             <View style={{ height: 16 }} />
             {sectionLabel("Library")}
@@ -1241,19 +1297,19 @@ export function Browser(): React.ReactElement {
               onPress={() => togglePanel("history")}
               style={{ paddingVertical: 5 }}
             >
-              <Text style={{ fontSize: 14, color: p.textSecondary }}>◷ History</Text>
+              {glyphLabel("history", "History", { mci: true })}
             </Pressable>
             <Pressable
               onPress={() => togglePanel("downloads")}
               style={{ paddingVertical: 5 }}
             >
-              <Text style={{ fontSize: 14, color: p.textSecondary }}>↓ Downloads</Text>
+              {glyphLabel("download-outline", "Downloads")}
             </Pressable>
             <Pressable
               onPress={() => togglePanel("extensions")}
               style={{ paddingVertical: 5 }}
             >
-              <Text style={{ fontSize: 14, color: p.textSecondary }}>▦ Extensions</Text>
+              {glyphLabel("extension-puzzle-outline", "Extensions")}
             </Pressable>
           </ScrollView>
           <Text style={{ fontSize: 11, color: p.textMuted }}>
@@ -1298,15 +1354,18 @@ export function Browser(): React.ReactElement {
                 paddingHorizontal: 10,
               }}
             >
-              <Text
-                style={{
-                  fontSize: 12,
-                  color: isPrivate ? p.privateText : p.textMuted,
-                  marginRight: 6,
-                }}
-              >
-                {isPrivate ? "◐" : showStart ? "⌕" : "⛨"}
-              </Text>
+              <VectorIcon
+                name={
+                  isPrivate
+                    ? "contrast-outline"
+                    : showStart
+                      ? "search"
+                      : "shield-checkmark-outline"
+                }
+                size={13}
+                color={isPrivate ? p.privateText : p.textMuted}
+                style={{ marginRight: 6 }}
+              />
               <TextInput
                 value={editing ? address : ""}
                 placeholder={editing ? "Search or enter website name" : pillLabel(active)}
@@ -1330,15 +1389,11 @@ export function Browser(): React.ReactElement {
               />
               {active?.readerAvailable ? (
                 <Pressable onPress={toggleReader} style={{ paddingHorizontal: 6 }}>
-                  <Text
-                    style={{
-                      fontSize: 13,
-                      fontWeight: "700",
-                      color: reader ? p.accentText : p.textMuted,
-                    }}
-                  >
-                    ☰
-                  </Text>
+                  <VectorIcon
+                    name="reader-outline"
+                    size={16}
+                    color={reader ? p.accentText : p.textMuted}
+                  />
                 </Pressable>
               ) : null}
               {active && active.trackersBlocked > 0 ? (
@@ -1346,9 +1401,17 @@ export function Browser(): React.ReactElement {
                   onPress={() => togglePanel("privacy")}
                   style={{ paddingHorizontal: 4 }}
                 >
-                  <Text style={{ fontSize: 12, color: p.success }}>
-                    ⛨ {active.trackersBlocked}
-                  </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <VectorIcon
+                      name="shield-checkmark-outline"
+                      size={13}
+                      color={p.success}
+                      style={{ marginRight: 3 }}
+                    />
+                    <Text style={{ fontSize: 12, color: p.success }}>
+                      {active.trackersBlocked}
+                    </Text>
+                  </View>
                 </Pressable>
               ) : null}
             </View>
@@ -1410,7 +1473,7 @@ export function Browser(): React.ReactElement {
                     }}
                   >
                     {t.private ? (
-                      <Text style={{ fontSize: 9, color: "#ffffff" }}>◐</Text>
+                      <VectorIcon name="contrast-outline" size={9} color="#ffffff" />
                     ) : null}
                   </View>
                   <Text
@@ -1433,7 +1496,7 @@ export function Browser(): React.ReactElement {
                       marginLeft: 4,
                     }}
                   >
-                    <Text style={{ fontSize: 13, color: p.textMuted }}>×</Text>
+                    <VectorIcon name="close" size={13} color={p.textMuted} />
                   </Pressable>
                 </Pressable>
               );
@@ -1537,7 +1600,7 @@ export function Browser(): React.ReactElement {
             }}
             style={{ paddingHorizontal: 8 }}
           >
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>☆ Bookmark</Text>
+            {glyphLabel("bookmark-outline", "Bookmark", { size: 12 })}
           </Pressable>
           <Pressable
             onPress={async () => {
@@ -1547,10 +1610,10 @@ export function Browser(): React.ReactElement {
             }}
             style={{ paddingHorizontal: 8 }}
           >
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>▤ Read Later</Text>
+            {glyphLabel("reader-outline", "Read Later", { size: 12 })}
           </Pressable>
           <Pressable onPress={() => togglePanel("find")} style={{ paddingHorizontal: 8 }}>
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>⌕ Find</Text>
+            {glyphLabel("search", "Find", { size: 12 })}
           </Pressable>
           <Pressable
             onPress={async () => {
@@ -1560,7 +1623,7 @@ export function Browser(): React.ReactElement {
             }}
             style={{ paddingHorizontal: 6 }}
           >
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>−</Text>
+            <VectorIcon name="remove" size={14} color={p.textSecondary} />
           </Pressable>
           <Pressable
             onPress={async () => {
@@ -1570,21 +1633,24 @@ export function Browser(): React.ReactElement {
             }}
             style={{ paddingHorizontal: 6 }}
           >
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>+</Text>
+            <VectorIcon name="add" size={14} color={p.textSecondary} />
           </Pressable>
           <Pressable
             onPress={() => togglePanel("downloads")}
             style={{ paddingHorizontal: 8 }}
           >
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>
-              ↓ {downloads.filter((d) => d.state === "downloading").length || ""}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <VectorIcon name="download-outline" size={14} color={p.textSecondary} />
+              <Text style={{ fontSize: 12, color: p.textSecondary, marginLeft: 3 }}>
+                {downloads.filter((d) => d.state === "downloading").length || ""}
+              </Text>
+            </View>
           </Pressable>
           <Pressable
             onPress={() => togglePanel("extensions")}
             style={{ paddingHorizontal: 8 }}
           >
-            <Text style={{ fontSize: 12, color: p.textSecondary }}>▦</Text>
+            <VectorIcon name="extension-puzzle-outline" size={14} color={p.textSecondary} />
           </Pressable>
         </View>
       </View>
@@ -1647,9 +1713,12 @@ export function Browser(): React.ReactElement {
               "Storage — isolated from other sites",
               "Updates — straight from " + hostOf(pwa.startUrl),
             ].map((line) => (
-              <Text key={line} style={{ fontSize: 13, color: p.textMuted, marginTop: 7 }}>
-                ◉ {line}
-              </Text>
+              <View key={line} style={{ marginTop: 7 }}>
+                {glyphLabel("checkmark-circle-outline", line, {
+                  color: p.textMuted,
+                  size: 13,
+                })}
+              </View>
             ))}
             <View
               style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 20 }}

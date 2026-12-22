@@ -91,6 +91,7 @@
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { AgentAccess } from "./agent-access";
+import { VectorIcon, VectorIconMCI } from "./vector-icon";
 import {
   runCli,
   runCliAsync,
@@ -1003,6 +1004,25 @@ type PaneId =
   | "notifications"
   | "privacy"
   | "accessibility";
+
+const PANE_ICONS: Record<PaneId, string> = {
+  about: "information",
+  datetime: "time-outline",
+  channel: "refresh",
+  code: "code-slash",
+  wifi: "wifi",
+  relay: "locate-outline",
+  ai: "sparkles",
+  agent: "robot-outline",
+  activity: "list-outline",
+  appearance: "contrast-outline",
+  displays: "desktop-outline",
+  power: "flash",
+  sound: "volume-high",
+  notifications: "notifications",
+  privacy: "lock-closed",
+  accessibility: "accessibility",
+};
 
 const NAV_GROUPS: { title: string; items: { id: PaneId; label: string }[] }[] = [
   {
@@ -2576,40 +2596,40 @@ export function Settings(): React.ReactElement {
           paddingRight: 12,
         }}
       >
-        <Text
-          style={{
-            ...typeStyle("title3"),
-            fontWeight: active ? "bold" : "normal",
-            color: active ? resolvedAccent.onFill : colors.textPrimary,
-            textAlign: "center",
-          }}
-        >
-          {label}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <Text
+            style={{
+              ...typeStyle("title3"),
+              fontWeight: active ? "bold" : "normal",
+              color: active ? resolvedAccent.onFill : colors.textPrimary,
+              textAlign: "center",
+            }}
+          >
+            {label.replace(/ ★$/, "")}
+          </Text>
+          {label.endsWith(" ★") ? (
+            <VectorIcon
+              name="star"
+              size={13}
+              color={active ? resolvedAccent.onFill : colors.textPrimary}
+              style={{ marginLeft: 5 }}
+            />
+          ) : null}
+        </View>
       </Pressable>
     );
   }
 
-  // The 4-bar Wi-Fi signal indicator (replaces the raw dBm
-  // readout): four bars of increasing height, accent for the bars
-  // in range, border colour for the rest.
+  // The Wi-Fi signal indicator: MCI wifi-strength glyph for the
+  // bar count (0 = outline), accent coloured.
   function signalBars(bars: number): React.ReactElement {
-    const heights = [5, 8, 11, 14];
+    const clamped = Math.max(0, Math.min(4, bars));
     return (
-      <View style={{ flexDirection: "row", alignItems: "flex-end", height: 14 }}>
-        {heights.map((h, i) => (
-          <View
-            key={i}
-            style={{
-              width: 4,
-              height: h,
-              borderRadius: 1,
-              marginLeft: i === 0 ? 0 : 2,
-              backgroundColor: i < bars ? accentFill : colors.border,
-            }}
-          />
-        ))}
-      </View>
+      <VectorIconMCI
+        name={clamped === 0 ? "wifi-strength-outline" : "wifi-strength-" + clamped}
+        size={18}
+        color={accentFill}
+      />
     );
   }
 
@@ -2634,14 +2654,31 @@ export function Settings(): React.ReactElement {
             : "transparent",
         }}
       >
-        <Text
-          style={{
-            ...typeStyle("body"),
-            color: active ? resolvedAccent.text : colors.textPrimary,
-          }}
-        >
-          {label}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          {id === "agent" ? (
+            <VectorIconMCI
+              name={PANE_ICONS[id]}
+              size={16}
+              color={active ? resolvedAccent.text : colors.textPrimary}
+              style={{ marginRight: 8 }}
+            />
+          ) : (
+            <VectorIcon
+              name={PANE_ICONS[id]}
+              size={16}
+              color={active ? resolvedAccent.text : colors.textPrimary}
+              style={{ marginRight: 8 }}
+            />
+          )}
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: active ? resolvedAccent.text : colors.textPrimary,
+            }}
+          >
+            {label}
+          </Text>
+        </View>
       </Pressable>
     );
   }
@@ -2840,16 +2877,11 @@ export function Settings(): React.ReactElement {
         >
           {label}
         </Text>
-        <Text
-          style={{
-            ...typeStyle("body"),
-            fontWeight: "bold",
-            color: active ? resolvedAccent.text : colors.elevated,
-            textAlign: "center",
-          }}
-        >
-          {active ? "✓" : " "}
-        </Text>
+        <View style={{ height: 20, justifyContent: "center", alignItems: "center" }}>
+          {active ? (
+            <VectorIcon name="checkmark" size={16} color={resolvedAccent.text} />
+          ) : null}
+        </View>
       </Pressable>
     );
   }
@@ -2874,16 +2906,7 @@ export function Settings(): React.ReactElement {
         }}
       >
         {active ? (
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: "#ffffff",
-              textAlign: "center",
-            }}
-          >
-            ✓
-          </Text>
+<VectorIcon name="checkmark" size={17} color="#ffffff" />
         ) : null}
       </Pressable>
     );
@@ -2909,16 +2932,7 @@ export function Settings(): React.ReactElement {
         }}
       >
         {active ? (
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: "#ffffff",
-              textAlign: "center",
-            }}
-          >
-            ✓
-          </Text>
+<VectorIcon name="checkmark" size={17} color="#ffffff" />
         ) : null}
       </Pressable>
     );
@@ -5033,23 +5047,33 @@ export function Settings(): React.ReactElement {
           backgroundColor: mode === "light" ? "#F3F4F6" : "#1A2234",
         }}
       >
-        <TextInput
-          value={navSearch}
-          onChangeText={setNavSearch}
-          placeholder="Search"
-          autoCapitalize="none"
-          autoCorrect={false}
+        <View
           style={{
+            flexDirection: "row",
+            alignItems: "center",
             height: 32,
             backgroundColor: colors.surface,
             borderRadius: 6,
             paddingLeft: 12,
             paddingRight: 12,
             margin: 8,
-            ...typeStyle("body"),
-            color: colors.textPrimary,
           }}
-        />
+        >
+          <VectorIcon name="search" size={14} color={colors.textSecondary} style={{ marginRight: 6 }} />
+          <TextInput
+            value={navSearch}
+            onChangeText={setNavSearch}
+            placeholder="Search"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{
+              flex: 1,
+              height: 32,
+              ...typeStyle("body"),
+              color: colors.textPrimary,
+            }}
+          />
+        </View>
         <ScrollView style={{ flex: 1 }}>
           <View style={{ paddingBottom: 12 }}>
             {visibleGroups.map((g) => (

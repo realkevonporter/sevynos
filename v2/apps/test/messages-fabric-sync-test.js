@@ -42,6 +42,7 @@ const music = path.join(apps, "music");
 const maps = path.join(apps, "maps");
 const settings = path.join(apps, "settings");
 const radio = path.join(apps, "radio");
+const browser = path.join(apps, "browser");
 
 const byteIdentical = [
   [msg, "cli.ts", path.join(apps, "cli.ts")],
@@ -82,6 +83,21 @@ const byteIdentical = [
   [radio, "sevyn-audio.d.ts", path.join(repo, "rn", "renderer", "sevyn-audio.d.ts")],
   [radio, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
   [radio, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
+  // Expo vector icons (2026-12-22): the shared VectorIcon wrapper
+  // + ambient types, canonical in v2/apps/src (shell carries the
+  // same file; edit canonical, re-sync every copy).
+  [msg, "vector-icon.tsx", path.join(apps, "vector-icon.tsx")],
+  [msg, "vector-icons.d.ts", path.join(apps, "vector-icons.d.ts")],
+  [music, "vector-icon.tsx", path.join(apps, "vector-icon.tsx")],
+  [music, "vector-icons.d.ts", path.join(apps, "vector-icons.d.ts")],
+  [maps, "vector-icon.tsx", path.join(apps, "vector-icon.tsx")],
+  [maps, "vector-icons.d.ts", path.join(apps, "vector-icons.d.ts")],
+  [settings, "vector-icon.tsx", path.join(apps, "vector-icon.tsx")],
+  [settings, "vector-icons.d.ts", path.join(apps, "vector-icons.d.ts")],
+  [radio, "vector-icon.tsx", path.join(apps, "vector-icon.tsx")],
+  [radio, "vector-icons.d.ts", path.join(apps, "vector-icons.d.ts")],
+  [browser, "vector-icon.tsx", path.join(apps, "vector-icon.tsx")],
+  [browser, "vector-icons.d.ts", path.join(apps, "vector-icons.d.ts")],
 ];
 
 for (const [dir, copyName, canonical] of byteIdentical) {

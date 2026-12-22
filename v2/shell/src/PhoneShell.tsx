@@ -10,6 +10,7 @@ import { colorsFor, type ThemeMode } from "./theme";
 import { Wallpaper } from "./Wallpaper";
 import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
 import { appIconPath } from "./icons";
+import { VectorIcon, batteryIconName } from "./vector-icon";
 import { getStatusSnapshot, subscribeStatus } from "../../rn/renderer/sevyn-renderer";
 import {
   PHONE_APPS,
@@ -138,10 +139,31 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
       }}
     >
       <Text style={{ color: colors.textPrimary, fontSize: 15 }}>{formatPhoneClock(now)}</Text>
-      <Text style={{ color: colors.textSecondary, fontSize: 13 }}>
-        {(telephonyRef.current.hasModem ? "Cellular" : "No modem") +
-          (battery ? "  " + battery : "")}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <VectorIcon
+          name={telephonyRef.current.hasModem ? "cellular" : "cellular-outline"}
+          size={16}
+          color={colors.textSecondary}
+          style={{ marginRight: 4 }}
+        />
+        <Text style={{ color: colors.textSecondary, fontSize: 13 }}>
+          {telephonyRef.current.hasModem ? "Cellular" : "No modem"}
+        </Text>
+        {battery ? (
+          <React.Fragment>
+            <VectorIcon
+              name={batteryIconName(
+                status.battery == null ? null : parseFloat(status.battery),
+                status["battery.state"] === "charging",
+              )}
+              size={20}
+              color={colors.textSecondary}
+              style={{ marginLeft: 8, marginRight: 4 }}
+            />
+            <Text style={{ color: colors.textSecondary, fontSize: 13 }}>{battery}</Text>
+          </React.Fragment>
+        ) : null}
+      </View>
     </View>
   );
 
@@ -220,9 +242,15 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
                       backgroundColor: colors.surface,
                     }}
                   >
-                    <Text style={{ color: colors.textPrimary, fontSize: d === "DEL" ? 14 : 28 }}>
-                      {d}
-                    </Text>
+                    {d === "DEL" ? (
+                      <VectorIcon
+                        name="backspace-outline"
+                        size={26}
+                        color={colors.textPrimary}
+                      />
+                    ) : (
+                      <Text style={{ color: colors.textPrimary, fontSize: 28 }}>{d}</Text>
+                    )}
                   </Pressable>
                 ),
               )}
@@ -261,12 +289,19 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
           }}
           style={{
             height: layout.touchTarget,
+            flexDirection: "row",
             alignItems: "center",
             justifyContent: "center",
             backgroundColor: colors.surface,
             borderRadius: layout.radius,
           }}
         >
+          <VectorIcon
+            name="home-outline"
+            size={18}
+            color={colors.textPrimary}
+            style={{ marginRight: 6 }}
+          />
           <Text style={{ color: colors.textPrimary, fontSize: layout.bodySize }}>Home</Text>
         </Pressable>
       </View>

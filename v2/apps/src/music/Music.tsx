@@ -47,10 +47,9 @@ import {
   useWindowDimensions,
 } from "react-native";
 import MultiSlider from "@ptomasroos/react-native-multi-slider";
-import Svg, { Path, Rect } from "react-native-svg";
 import { CastPicker } from "./cast-picker";
 import { runCli } from "./cli";
-import { symbolDarkPath, symbolPath } from "./icons";
+import { VectorIcon, VectorIconMCI, volumeIconName } from "./vector-icon";
 import {
   MUSIC_DIR,
   STATE_FILE,
@@ -387,8 +386,6 @@ export function Music(): React.ReactElement {
   const accent = theme.accent;
   const accentFill = resolveAccent(accent, mode).fill;
   const { width: winWidth } = useWindowDimensions();
-  const glyph = (icon: string): string =>
-    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
   const accentResolved = resolveAccent(accent, mode);
 
   const [library, setLibrary] = React.useState<LibraryResult>(EMPTY_LIBRARY);
@@ -930,20 +927,34 @@ export function Music(): React.ReactElement {
           minWidth: Math.max(44, label.length * 8 + 24),
         }}
       >
-        <Text
-          numberOfLines={1}
-          style={{
-            color: primary
-              ? accentResolved.onFill
-              : active
-                ? accentResolved.text
-                : colors.textPrimary,
-            ...typeStyle("title3"),
-            fontWeight: "600",
-          }}
-        >
-          {label}
-        </Text>
+        {label === "+" || label === "↻" ? (
+          <VectorIcon
+            name={label === "+" ? "add" : "refresh"}
+            size={18}
+            color={
+              primary
+                ? accentResolved.onFill
+                : active
+                  ? accentResolved.text
+                  : colors.textPrimary
+            }
+          />
+        ) : (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: primary
+                ? accentResolved.onFill
+                : active
+                  ? accentResolved.text
+                  : colors.textPrimary,
+              ...typeStyle("title3"),
+              fontWeight: "600",
+            }}
+          >
+            {label}
+          </Text>
+        )}
       </Pressable>
     );
   }
@@ -966,60 +977,25 @@ export function Music(): React.ReactElement {
           flexShrink: 0,
         }}
       >
-        <Image
-          source={{ uri: "file://" + glyph(icon) }}
-          style={{ width: 20, height: 20 }}
-        />
+        <VectorIcon name={icon} size={20} color={colors.textPrimary} />
       </Pressable>
     );
   }
 
-  // Inline SVG action icons (Kevon 2026-12-22: Stop / Cast /
-  // MiniPlayer as icons, not text). Inline so they ship in the
-  // Store bundle — staged glyph PNGs only land with a nightly,
-  // and no stop/mini glyph is staged. Theme/accent aware.
+  // Vector action icons: Stop (Ionicons), Cast and MiniPlayer
+  // (MaterialCommunityIcons — Ionicons has no cast / PiP glyph).
   function actionIcon(
     kind: "stop" | "cast" | "mini",
     color: string,
   ): React.ReactElement {
     if (kind === "stop") {
-      return (
-        <Svg width={22} height={22} viewBox="0 0 24 24">
-          <Rect x={6} y={6} width={12} height={12} rx={2} fill={color} />
-        </Svg>
-      );
+      return <VectorIcon name="stop" size={22} color={color} />;
     }
     if (kind === "cast") {
-      return (
-        <Svg width={22} height={22} viewBox="0 0 24 24">
-          <Rect
-            x={3}
-            y={4.5}
-            width={18}
-            height={12}
-            rx={2}
-            fill="none"
-            stroke={color}
-            strokeWidth={1.8}
-          />
-          <Path d="M12 13.5 L16 19.5 H8 Z" fill={color} />
-        </Svg>
-      );
+      return <VectorIconMCI name="cast" size={22} color={color} />;
     }
     return (
-      <Svg width={22} height={22} viewBox="0 0 24 24">
-        <Rect
-          x={3}
-          y={5}
-          width={18}
-          height={14}
-          rx={2}
-          fill="none"
-          stroke={color}
-          strokeWidth={1.8}
-        />
-        <Rect x={12.5} y={12} width={6} height={4.5} rx={1} fill={color} />
-      </Svg>
+      <VectorIconMCI name="picture-in-picture-bottom-right" size={22} color={color} />
     );
   }
 
@@ -1066,9 +1042,10 @@ export function Music(): React.ReactElement {
           flexShrink: 0,
         }}
       >
-        <Image
-          source={{ uri: "file://" + symbolPath(playIcon) }}
-          style={{ width: Math.round(size / 2), height: Math.round(size / 2) }}
+        <VectorIcon
+          name={playIcon}
+          size={Math.round(size / 2)}
+          color={accentResolved.onFill}
         />
       </Pressable>
     );
@@ -1174,9 +1151,10 @@ export function Music(): React.ReactElement {
           minWidth: sliderWidth + 28,
         }}
       >
-        <Image
-          source={{ uri: "file://" + glyph("volume") }}
-          style={{ width: 20, height: 16, marginRight: 8 }}
+        <VectorIcon
+          name={volumeIconName(displayVolume)}
+          size={20}
+          color={colors.textPrimary} style={{ marginRight: 8 }}
         />
         <MultiSlider
           accessibilityLabel={"Volume " + String(displayVolume) + "%"}
@@ -1229,14 +1207,11 @@ export function Music(): React.ReactElement {
           backgroundColor: selected ? sidebarSelectedTint : colors.hover,
         }}
       >
-        <Image
-          source={{ uri: "file://" + glyph(icon) }}
-          style={{
-            width: 20,
-            height: 20,
-            marginRight: compactSidebar ? 0 : 8,
-            flexShrink: 0,
-          }}
+        <VectorIcon
+          name={icon}
+          size={20}
+          color={selected ? accentResolved.text : colors.textPrimary}
+          style={{ marginRight: compactSidebar ? 0 : 8 }}
         />
         {compactSidebar ? null : (
           <Text
@@ -1276,18 +1251,23 @@ export function Music(): React.ReactElement {
           paddingBottom: 12,
         }}
       >
-        <Text
-          style={{
-            ...typeStyle("title2"),
-            fontWeight: "bold",
-            color: colors.textPrimary,
-            paddingLeft: compactSidebar ? 0 : 12,
-            marginBottom: 12,
-            textAlign: compactSidebar ? "center" : "left",
-          }}
-        >
-          {compactSidebar ? "♪" : "Music"}
-        </Text>
+        {compactSidebar ? (
+          <View style={{ alignItems: "center", marginBottom: 12 }}>
+            <VectorIcon name="musical-notes" size={22} color={colors.textPrimary} />
+          </View>
+        ) : (
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              paddingLeft: 12,
+              marginBottom: 12,
+            }}
+          >
+            Music
+          </Text>
+        )}
         <ScrollView
           style={{ flex: 1, minHeight: 0 }}
           contentContainerStyle={{ paddingBottom: 12 }}
@@ -1303,14 +1283,14 @@ export function Music(): React.ReactElement {
               Library
             </Text>
           )}
-          {sidebarItem("Recently Added", "clock", view === "recent", () =>
+          {sidebarItem("Recently Added", "time-outline", view === "recent", () =>
             setView("recent"),
           )}
-          {sidebarItem("Artists", "mic", view === "artists", () => setView("artists"))}
-          {sidebarItem("Albums", "disc", view === "albums", () => setView("albums"))}
+          {sidebarItem("Artists", "mic-outline", view === "artists", () => setView("artists"))}
+          {sidebarItem("Albums", "disc-outline", view === "albums", () => setView("albums"))}
           {sidebarItem(
             "Songs",
-            "note",
+            "musical-note",
             view === "songs",
             () => setView("songs"),
             String(tracks.length),
@@ -1378,7 +1358,7 @@ export function Music(): React.ReactElement {
           {musicState.playlists.map((p) =>
             sidebarItem(
               p.name,
-              "note",
+              "musical-note",
               view === "playlist" && playlistId === p.id,
               () => {
                 setPlaylistId(p.id);
@@ -1548,9 +1528,10 @@ export function Music(): React.ReactElement {
             backgroundColor: favorite ? sidebarSelectedTint : colors.hover,
           }}
         >
-          <Image
-            source={{ uri: "file://" + glyph("heart") }}
-            style={{ width: 16, height: 16 }}
+          <VectorIcon
+            name={favorite ? "heart" : "heart-outline"}
+            size={16}
+            color={favorite ? accentResolved.text : colors.textPrimary}
           />
         </Pressable>
         {opts?.playlistId !== undefined ? (
@@ -1574,7 +1555,7 @@ export function Music(): React.ReactElement {
               marginLeft: 6,
             }}
           >
-            <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>+</Text>
+            <VectorIcon name="add" size={18} color={colors.textPrimary} />
           </Pressable>
         )}
       </View>
@@ -1822,10 +1803,7 @@ export function Music(): React.ReactElement {
           marginBottom: 12,
         }}
       >
-        <Image
-          source={{ uri: "file://" + glyph("search") }}
-          style={{ width: 16, height: 16, marginRight: 8 }}
-        />
+        <VectorIcon name="search" size={16} color={colors.textPrimary} style={{ marginRight: 8 }} />
         <TextInput
           value={query}
           onChangeText={setQuery}
@@ -1933,10 +1911,7 @@ export function Music(): React.ReactElement {
                   backgroundColor: colors.appBody,
                 }}
               >
-                <Image
-                  source={{ uri: "file://" + glyph("mic") }}
-                  style={{ width: 20, height: 20, marginRight: 8 }}
-                />
+                <VectorIcon name="mic-outline" size={20} color={colors.textPrimary} style={{ marginRight: 8 }} />
                 <Text
                   style={{ flex: 1, ...typeStyle("title3"), color: colors.textPrimary }}
                 >
@@ -2141,16 +2116,29 @@ export function Music(): React.ReactElement {
                           >
                             {station.name}
                           </Text>
-                          <Text
+                          <View
                             style={{
-                              ...typeStyle("caption1"),
-                              fontWeight: "bold",
-                              color: station.live ? "#f87171" : "#a78bfa",
+                              flexDirection: "row",
+                              alignItems: "center",
                               marginLeft: 8,
                             }}
                           >
-                            {station.live ? "● ON AIR · LIVE" : "● ON AIR · AUTODJ"}
-                          </Text>
+                            <VectorIcon
+                              name="ellipse"
+                              size={7}
+                              color={station.live ? "#f87171" : "#a78bfa"}
+                              style={{ marginRight: 4 }}
+                            />
+                            <Text
+                              style={{
+                                ...typeStyle("caption1"),
+                                fontWeight: "bold",
+                                color: station.live ? "#f87171" : "#a78bfa",
+                              }}
+                            >
+                              {station.live ? "ON AIR · LIVE" : "ON AIR · AUTODJ"}
+                            </Text>
+                          </View>
                         </View>
                         <Text
                           numberOfLines={1}
@@ -2198,11 +2186,7 @@ export function Music(): React.ReactElement {
                           alignItems: "center",
                         }}
                       >
-                        <Text
-                          style={{ color: "#FFFFFF", fontSize: 18, fontWeight: "bold" }}
-                        >
-                          {onAir ? "❚❚" : "▶"}
-                        </Text>
+<VectorIcon name={onAir ? "pause" : "play"} size={20} color="#FFFFFF" />
                       </Pressable>
                     </View>
                   );
@@ -2286,10 +2270,7 @@ export function Music(): React.ReactElement {
               alignItems: "center",
             }}
           >
-            <Image
-              source={{ uri: "file://" + glyph("note") }}
-              style={{ width: 24, height: 24 }}
-            />
+            <VectorIcon name="musical-note" size={24} color={colors.textPrimary} />
           </View>
         )}
         <View style={{ flex: 1, minWidth: 0, marginLeft: 12, justifyContent: "center" }}>
@@ -2341,13 +2322,13 @@ export function Music(): React.ReactElement {
           })}
         </View>
         <View style={{ marginRight: 4 }}>
-          {iconButton("previous", () => {
+          {iconButton("play-skip-back", () => {
             void playPrevious();
           })}
         </View>
         <View style={{ marginRight: 4 }}>{playPauseButton(44)}</View>
         <View style={{ marginRight: 6 }}>
-          {iconButton("next", () => {
+          {iconButton("play-skip-forward", () => {
             void playNext();
           })}
         </View>
@@ -2507,7 +2488,7 @@ export function Music(): React.ReactElement {
               </View>
               <View style={{ marginRight: 6 }}>
                 {iconButton(
-                  "previous",
+                  "play-skip-back",
                   () => {
                     void playPrevious();
                   },
@@ -2517,7 +2498,7 @@ export function Music(): React.ReactElement {
               <View style={{ marginRight: 6 }}>{playPauseButton(56)}</View>
               <View style={{ marginRight: 8 }}>
                 {iconButton(
-                  "next",
+                  "play-skip-forward",
                   () => {
                     void playNext();
                   },
@@ -2651,10 +2632,7 @@ export function Music(): React.ReactElement {
               marginBottom: 6,
             }}
           >
-            <Image
-              source={{ uri: "file://" + glyph("heart") }}
-              style={{ width: 18, height: 18, marginRight: 8 }}
-            />
+            <VectorIcon name="heart" size={18} color={colors.textPrimary} style={{ marginRight: 8 }} />
             <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>
               Favorites
             </Text>
@@ -2677,10 +2655,7 @@ export function Music(): React.ReactElement {
                 marginBottom: 6,
               }}
             >
-              <Image
-                source={{ uri: "file://" + glyph("note") }}
-                style={{ width: 18, height: 18, marginRight: 8 }}
-              />
+              <VectorIcon name="musical-note" size={18} color={colors.textPrimary} style={{ marginRight: 8 }} />
               <Text
                 numberOfLines={1}
                 style={{ flex: 1, ...typeStyle("title3"), color: colors.textPrimary }}

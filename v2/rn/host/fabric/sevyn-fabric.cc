@@ -52,11 +52,13 @@
 #include <react/renderer/components/text/ParagraphComponentDescriptor.h>
 #include <react/renderer/components/text/RawTextComponentDescriptor.h>
 #include <react/renderer/components/text/TextComponentDescriptor.h>
+#include <react/renderer/components/view/AccessibilityPrimitives.h>
 #include <react/renderer/components/view/PointerEvent.h>
 #include <react/renderer/components/view/Touch.h>
 #include <react/renderer/components/view/TouchEvent.h>
 #include <react/renderer/components/view/TouchEventEmitter.h>
 #include <react/renderer/components/view/ViewComponentDescriptor.h>
+#include <react/renderer/components/view/ViewProps.h>
 #include <react/renderer/core/EventDispatcher.h>
 #include <react/renderer/core/ReactEventPriority.h>
 #include <react/renderer/mounting/ShadowTree.h>
@@ -300,6 +302,21 @@ struct FabricRuntime::Impl {
   bool dragScrolling = false;
   double dragAnchorX = 0, dragAnchorY = 0;
   double dragLastX = 0, dragLastY = 0;
+  // Slider-drag fix — pointer capture + drag-scroll suppression.
+  // pointerCaptureTag is the left-down target: move/up dispatch to
+  // it (not to whatever is under the pointer now), so a drag that
+  // leaves the thumb/track keeps feeding the control that claimed
+  // the press, matching platform capture. Set on a left down that
+  // reaches the drag bookkeeping (web/map downs return earlier and
+  // own their stream instead); cleared after the left up dispatch.
+  // Hover moves (no button held) never use it — they hit-test
+  // fresh. dragScrollSuppressed is set at down (pointer or first
+  // touch finger) when the down target or an ancestor is
+  // adjustable/slider: Fix 1 drag-scroll must not steal that drag
+  // and scroll the enclosing ScrollView out from under the thumb.
+  // Cleared when the drag ends (left up / last finger up).
+  facebook::react::Tag pointerCaptureTag = 0;
+  bool dragScrollSuppressed = false;
   // Mouse buttons currently held (W3C bitmask: 1 left, 2 right,
   // 4 middle). Touch synthesis is left-button only: a right/middle
   // press is a pointer event, never a tap/pan for JS recognisers,
@@ -444,6 +461,67 @@ std::shared_ptr<const facebook::react::ShadowNode> findNodeByTag(
       return found;
   }
   return nullptr;
+}
+
+// Slider-drag fix — is this node a slider-like control? JS sets
+// accessibilityRole="adjustable" (MultiSlider's container) or
+// role="slider"; the vendored AccessibilityProps keeps both
+// spellings (accessibilityRole string, role enum) and derives
+// accessibilityTraits from only one of them (role wins, and
+// "slider" derives no Adjustable trait), so check all three.
+// ViewProps is BaseViewProps, which carries AccessibilityProps;
+// non-view props (Paragraph etc.) cast to nullptr and never match.
+bool nodeIsAdjustable(const facebook::react::ShadowNode& node) {
+  const auto* props =
+      dynamic_cast<const facebook::react::ViewProps*>(node.getProps().get());
+  if (props == nullptr)
+    return false;
+  return props->accessibilityRole == "adjustable" ||
+         props->accessibilityRole == "slider" ||
+         props->role == facebook::react::Role::Slider ||
+         (props->accessibilityTraits &
+          facebook::react::AccessibilityTraits::Adjustable) !=
+             facebook::react::AccessibilityTraits::None;
+}
+
+// True when the node with `tag`, or any ancestor of it, is
+// adjustable/slider (the hit may land on a child of the control).
+bool pathHasAdjustable(
+    const std::shared_ptr<const facebook::react::ShadowNode>& root,
+    facebook::react::Tag tag) {
+  std::vector<std::shared_ptr<const facebook::react::ShadowNode>> path;
+  if (!root || !findPathToTag(root, tag, path))
+    return false;
+  for (const auto& node : path) {
+    if (nodeIsAdjustable(*node))
+      return true;
+  }
+  return false;
+}
+
+// Slider-drag fix — the event offsetPoint for a target: (x, y)
+// relative to the target's painted frame origin (the mount's
+// frameRectFor, the same conversion the web/map gesture owners
+// use; scroll offsets of enclosing ScrollViews are already in
+// it). JS reads this as locationX/locationY, which RN defines as
+// target-relative — sending the absolute page point made every
+// slider compute its value from window coordinates and jump to
+// the end. Falls back to the page point when the target is not
+// mounted (frameRectFor false), the pre-fix behaviour. Note
+// frameRectFor does not apply ancestor transforms, so offsets
+// under a transformed ancestor are approximate, as they already
+// were for web/map.
+facebook::react::Point offsetPointFor(
+    SevynSchedulerDelegate* delegate, facebook::react::Tag tag, double x,
+    double y) {
+  float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+  if (delegate != nullptr &&
+      delegate->frameRectFor(tag, &rectX, &rectY, &rectW, &rectH)) {
+    return facebook::react::Point{(facebook::react::Float)(x - rectX),
+                                  (facebook::react::Float)(y - rectY)};
+  }
+  return facebook::react::Point{(facebook::react::Float)x,
+                                (facebook::react::Float)y};
 }
 
 std::shared_ptr<const facebook::react::TextInputEventEmitter> textInputEmitterOf(
@@ -1653,8 +1731,30 @@ void FabricRuntime::dispatchPointer(
         root,
         facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y});
   }
-  if (!target)
+  // Slider-drag fix — pointer capture: while the left button is
+  // held, move/up go to the down target, not to whatever is under
+  // the pointer now. Re-hit-testing every move meant a slider
+  // drag that slipped off the thumb/track (or over a sibling)
+  // stopped feeding the slider mid-drag. Hover moves (no button)
+  // and downs always resolve fresh above. If the captured node
+  // unmounted mid-drag, fall back to the fresh hit for this
+  // event; the up still clears the capture below.
+  bool capturedStream = false;
+  if (impl_->pointerCaptureTag != 0 && (leftUp || (move && leftHeld))) {
+    if (auto captured = findNodeByTag(root, impl_->pointerCaptureTag)) {
+      target = captured;
+      capturedStream = true;
+    }
+  }
+  if (!target) {
+    if (leftUp || leftDown) {
+      impl_->pointerCaptureTag = 0;
+      impl_->dragScrollSuppressed = false;
+      impl_->dragActive = false;
+      impl_->dragScrolling = false;
+    }
     return;
+  }
 
   // Resolve the hit to the nearest View: findNodeAtPoint returns the
   // deepest node, which for a tap on a button label is the Paragraph
@@ -1664,7 +1764,7 @@ void FabricRuntime::dispatchPointer(
   // commit followed). A real platform hit-tests to the View, not the
   // text leaf, so walk up to the nearest non-text ancestor (the
   // Pressable) before dispatching.
-  {
+  if (!capturedStream) {
     std::vector<std::shared_ptr<const facebook::react::ShadowNode>> path;
     if (findPathToTag(root, target->getTag(), path)) {
       for (auto it = path.rbegin(); it != path.rend(); ++it) {
@@ -1721,6 +1821,8 @@ void FabricRuntime::dispatchPointer(
       impl_->webGestureActive = false;
       impl_->dragActive = false;
       impl_->dragScrolling = false;
+      impl_->pointerCaptureTag = 0;
+      impl_->dragScrollSuppressed = false;
       return;
     }
     if (down)
@@ -1826,6 +1928,8 @@ void FabricRuntime::dispatchPointer(
       impl_->mapGestureActive = false;
       impl_->dragActive = false;
       impl_->dragScrolling = false;
+      impl_->pointerCaptureTag = 0;
+      impl_->dragScrollSuppressed = false;
       return;
     }
     if (down)
@@ -1863,23 +1967,33 @@ void FabricRuntime::dispatchPointer(
     impl_->dragScrolling = false;
     impl_->dragAnchorX = impl_->dragLastX = x;
     impl_->dragAnchorY = impl_->dragLastY = y;
+    // Capture this target for the move/up stream (web/map downs
+    // returned above and never reach here), and suppress
+    // drag-scroll when the press landed on a slider-like control.
+    impl_->pointerCaptureTag = target->getTag();
+    impl_->dragScrollSuppressed =
+        pathHasAdjustable(root, target->getTag());
   } else if (move && impl_->dragActive && leftHeld) {
     double stepX = x - impl_->dragLastX;
     double stepY = y - impl_->dragLastY;
     impl_->dragLastX = x;
     impl_->dragLastY = y;
-    if (!impl_->dragScrolling) {
+    if (!impl_->dragScrolling && !impl_->dragScrollSuppressed) {
       double movedX = x - impl_->dragAnchorX;
       double movedY = y - impl_->dragAnchorY;
       if (movedX * movedX + movedY * movedY > 100.0) // 10px
         impl_->dragScrolling = true;
     }
-    if (impl_->dragScrolling && impl_->delegate)
+    if (impl_->dragScrolling && !impl_->dragScrollSuppressed &&
+        impl_->delegate)
       impl_->delegate->scrollAt(
           (float)x, (float)y, (float)-stepX, (float)-stepY);
   } else if (leftUp) {
     impl_->dragActive = false;
     impl_->dragScrolling = false;
+    // pointerCaptureTag / dragScrollSuppressed clear after the
+    // dispatch below, so the up itself still goes to the
+    // captured target.
   }
 
   facebook::react::PointerEvent pointerEvent;
@@ -1889,7 +2003,10 @@ void FabricRuntime::dispatchPointer(
   pointerEvent.clientPoint =
       facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y};
   pointerEvent.screenPoint = pointerEvent.clientPoint;
-  pointerEvent.offsetPoint = facebook::react::Point{0, 0};
+  // Target-relative (JS locationX/locationY), not {0,0} and not
+  // the absolute page point.
+  pointerEvent.offsetPoint =
+      offsetPointFor(impl_->delegate.get(), target->getTag(), x, y);
   pointerEvent.width = 1;
   pointerEvent.height = 1;
   pointerEvent.tiltX = 0;
@@ -1964,7 +2081,7 @@ void FabricRuntime::dispatchPointer(
     facebook::react::Touch touch;
     touch.pagePoint =
         facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y};
-    touch.offsetPoint = touch.pagePoint;
+    touch.offsetPoint = pointerEvent.offsetPoint;
     touch.screenPoint = touch.pagePoint;
     touch.identifier = 1;
     touch.target = target->getTag();
@@ -1996,6 +2113,10 @@ void FabricRuntime::dispatchPointer(
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
             target->getTag());
+  if (leftUp) {
+    impl_->pointerCaptureTag = 0;
+    impl_->dragScrollSuppressed = false;
+  }
 }
 
 void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
@@ -2047,6 +2168,11 @@ void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
         }
       }
     }
+    // Slider-drag fix: a first finger on a slider-like control
+    // suppresses drag-scroll for the whole touch stream (the
+    // touch target is already captured in touchTargetTag below).
+    impl_->dragScrollSuppressed =
+        pathHasAdjustable(root, target->getTag());
     impl_->touchTargetTag = target->getTag();
     impl_->touchPrimaryId = id;
     impl_->touchRoutedToPointer = false;
@@ -2084,6 +2210,7 @@ void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
       impl_->touchTargetTag = 0;
       impl_->touchPrimaryId = -1;
       impl_->touchRoutedToPointer = false;
+      impl_->dragScrollSuppressed = false;
     }
     return;
   }
@@ -2107,13 +2234,14 @@ void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
     double stepY = y - impl_->dragLastY;
     impl_->dragLastX = x;
     impl_->dragLastY = y;
-    if (!impl_->dragScrolling) {
+    if (!impl_->dragScrolling && !impl_->dragScrollSuppressed) {
       double movedX = x - impl_->dragAnchorX;
       double movedY = y - impl_->dragAnchorY;
       if (movedX * movedX + movedY * movedY > 100.0)
         impl_->dragScrolling = true;
     }
-    if (impl_->dragScrolling && impl_->delegate)
+    if (impl_->dragScrolling && !impl_->dragScrollSuppressed &&
+        impl_->delegate)
       impl_->delegate->scrollAt((float)x, (float)y, (float)-stepX,
                                 (float)-stepY);
   }
@@ -2123,15 +2251,31 @@ void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
     if (impl_->touchPoints.empty()) {
       impl_->touchTargetTag = 0;
       impl_->touchPrimaryId = -1;
+      impl_->dragActive = false;
+      impl_->dragScrolling = false;
+      impl_->dragScrollSuppressed = false;
     }
     return;
   }
+  // Every point in the stream reports locationX/locationY
+  // relative to the captured touch target's frame (not the
+  // absolute page point — see offsetPointFor).
+  float touchRectX = 0, touchRectY = 0, touchRectW = 0, touchRectH = 0;
+  const bool touchRectKnown =
+      impl_->delegate != nullptr &&
+      impl_->delegate->frameRectFor(impl_->touchTargetTag, &touchRectX,
+                                    &touchRectY, &touchRectW, &touchRectH);
   auto makeTouch = [&](int touchId, double tx, double ty) {
     facebook::react::Touch touch;
     touch.pagePoint =
         facebook::react::Point{(facebook::react::Float)tx,
                                (facebook::react::Float)ty};
-    touch.offsetPoint = touch.pagePoint;
+    touch.offsetPoint =
+        touchRectKnown
+            ? facebook::react::Point{
+                  (facebook::react::Float)(tx - touchRectX),
+                  (facebook::react::Float)(ty - touchRectY)}
+            : touch.pagePoint;
     touch.screenPoint = touch.pagePoint;
     // Identifier space: mouse synthesis uses 1; fingers get id+2
     // so a simultaneous mouse press never collides with a finger.
@@ -2169,6 +2313,7 @@ void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
     impl_->touchPrimaryId = -1;
     impl_->dragActive = false;
     impl_->dragScrolling = false;
+    impl_->dragScrollSuppressed = false;
   }
 }
 

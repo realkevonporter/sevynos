@@ -54,7 +54,16 @@ async function buildEntry(entry, name) {
     alias: {
       react: join(root, "node_modules/react"),
       "react-reconciler": join(root, "node_modules/react-reconciler"),
+      // Real @expo/vector-icons (Kevon 2026-12-22: all SevynOS
+      // icons): pinned package in this package's node_modules; its
+      // react-native imports resolve to the host-component adapter
+      // and expo-font to the real host-registry module. The icon
+      // fonts are staged into the shell assets by the image build.
+      "@expo/vector-icons": join(root, "node_modules/@expo/vector-icons"),
+      "react-native": join(root, "../app-build/react-native-adapter.js"),
+      "expo-font": join(root, "../app-build/stubs/expo-font.js"),
     },
+    loader: { ".ttf": "empty", ".otf": "empty", ".js": "jsx" },
     nodePaths: [join(root, "node_modules")],
     format: "iife",
     platform: "neutral",
@@ -66,7 +75,7 @@ async function buildEntry(entry, name) {
     // `process` reference in the output and the host fails the bundle with
     // "Property 'process' doesn't exist" (verified in CI run 42334471009).
     // Inlining it also pins the production React build into the shell.
-    define: { "process.env.NODE_ENV": '"production"' },
+    define: { "process.env.NODE_ENV": '"production"', __DEV__: "false" },
     outfile: jsOut,
     logLevel: "info",
   });

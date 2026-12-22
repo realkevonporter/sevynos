@@ -25,6 +25,7 @@ import {
   readNotificationFile,
   type NotificationItem,
 } from "./notifications";
+import { VectorIcon } from "./vector-icon";
 
 // The mockup cap: at most 4 items on the lock screen. The visible count
 // shrinks on short surfaces so the passcode pad is never pushed off
@@ -130,6 +131,12 @@ export function LockNotifications(): React.ReactElement | null {
                 flexShrink: 1,
               }}
             >
+              <VectorIcon
+                name={item.kind === "call" ? "call" : "notifications-outline"}
+                size={15}
+                color={STACK_TIME}
+                style={{ marginRight: 6 }}
+              />
               {item.kind === "call" ? (
                 <View
                   style={{
