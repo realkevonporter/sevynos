@@ -23,6 +23,23 @@
  * capabilities, sets no_new_privs, applies any seccomp filter
  * passed by fd, and execs the helper.
  *
+ * Round 10 (GF65 2026-12-21): WebKit ro-binds /usr first, then
+ * ro-binds the timezone file onto the existing file inside that
+ * read-only bind. Creating the mountpoint with open(O_CREAT)
+ * there fails EROFS even though the file already exists, and
+ * the helper died (dbus-proxy code 1, tab signal 5). Mountpoint
+ * creation is therefore stat-first (existing target = nothing
+ * to create, nested bind mounts over it fine), all mountpoints
+ * are pre-created on the fresh tmpfs root before any bind hides
+ * them, and the sibling ops that can land inside an earlier
+ * read-only bind (symlink, file/bind-data, chmod, dir) each
+ * handle EROFS without weakening the sandbox: an already-
+ * correct symlink is kept, bind-data is written to a temp file
+ * on the sandbox tmpfs and bind-mounted over the existing
+ * target, and a chmod that already has the requested mode is
+ * a warning, not a death. Every failure names its op index,
+ * type, source and dest so the web log identifies the layer.
+ *
  * Honest limit vs upstream bwrap: the old root mount tree is not
  * detached (that is what pivot_root would do); it is unreachable
  * by path after chroot, and the pid namespace hides outside
@@ -48,6 +65,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -61,12 +79,36 @@
 #define PR_CAP_AMBIENT_CLEAR_ALL 4
 #endif
 
+/* Current op context for failure logging: which op (index in
+ * the order WebKit asked for them), its type, source and dest.
+ * Set by the pre-create and apply phases; NULL outside them. */
+static int g_op_index = -1;
+static const char *g_op_phase;
+static const char *g_op_name;
+static const char *g_op_src;
+static const char *g_op_dest;
+
 static void die(const char *what) {
-    fprintf(stderr, "sevyn-bwrap: %s: %s\n", what, strerror(errno));
+    int saved = errno;
+    if (g_op_name)
+        fprintf(stderr,
+                "sevyn-bwrap: op %d (%s, %s) src=%s dest=%s: %s: %s\n",
+                g_op_index, g_op_phase ? g_op_phase : "apply",
+                g_op_name, g_op_src ? g_op_src : "-",
+                g_op_dest ? g_op_dest : "-", what, strerror(saved));
+    else
+        fprintf(stderr, "sevyn-bwrap: %s: %s\n", what, strerror(saved));
     _exit(1);
 }
 static void die_msg(const char *msg) {
-    fprintf(stderr, "sevyn-bwrap: %s\n", msg);
+    if (g_op_name)
+        fprintf(stderr,
+                "sevyn-bwrap: op %d (%s, %s) src=%s dest=%s: %s\n",
+                g_op_index, g_op_phase ? g_op_phase : "apply",
+                g_op_name, g_op_src ? g_op_src : "-",
+                g_op_dest ? g_op_dest : "-", msg);
+    else
+        fprintf(stderr, "sevyn-bwrap: %s\n", msg);
     _exit(1);
 }
 
@@ -87,6 +129,34 @@ struct op {
 };
 
 struct env_op { char *name; char *value; struct env_op *next; };
+
+static const char *op_name(enum op_type t) {
+    switch (t) {
+    case OP_BIND: return "bind";
+    case OP_RO_BIND: return "ro-bind";
+    case OP_DEV_BIND: return "dev-bind";
+    case OP_PROC: return "proc";
+    case OP_DEV: return "dev";
+    case OP_TMPFS: return "tmpfs";
+    case OP_MQUEUE: return "mqueue";
+    case OP_DIR: return "dir";
+    case OP_SYMLINK: return "symlink";
+    case OP_FILE: return "file";
+    case OP_BIND_DATA: return "bind-data";
+    case OP_RO_BIND_DATA: return "ro-bind-data";
+    case OP_CHMOD: return "chmod";
+    case OP_REMOUNT_RO: return "remount-ro";
+    }
+    return "?";
+}
+static void set_op_context(int index, const char *phase,
+                           const struct op *o) {
+    g_op_index = index;
+    g_op_phase = phase;
+    g_op_name = o ? op_name(o->type) : NULL;
+    g_op_src = o ? o->src : NULL;
+    g_op_dest = o ? o->dest : NULL;
+}
 
 static struct op *ops_head, **ops_tail = &ops_head;
 static struct env_op *env_head, **env_tail = &env_head;
@@ -317,6 +387,30 @@ static void parse_args(int argc, char **argv) {
     }
 }
 
+/* Stat-first directory creation. A path component that already
+ * exists needs no creation — crucially when it sits inside an
+ * earlier read-only bind, where mkdir/open(O_CREAT) fail EROFS
+ * even for existing entries (round 10: the timezone file inside
+ * the ro /usr bind). Only a genuinely missing component is
+ * created; if that creation hits EROFS the mountpoint cannot
+ * exist in the sandbox and we die naming the op, rather than
+ * silently dropping part of the requested sandbox shape. */
+static void ensure_dir_component(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) return;
+        errno = ENOTDIR;
+        die(path);
+    }
+    if (errno != ENOENT && errno != ENOTDIR) die(path);
+    if (mkdir(path, 0755) == 0) return;
+    if (errno == EEXIST || errno == EROFS) {
+        /* Lost a race, or the entry exists in a read-only mount
+         * that stat raced with: existing directory is fine. */
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
+    }
+    die(path);
+}
 /* mkdir -p for the parent chain of path (absolute, under newroot). */
 static void mkdir_parents(const char *path) {
     char buf[PATH_MAX];
@@ -324,14 +418,38 @@ static void mkdir_parents(const char *path) {
     for (char *p = buf + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) die("mkdir parents");
+            ensure_dir_component(buf);
             *p = '/';
         }
     }
 }
 static void mkdir_p(const char *path) {
     mkdir_parents(path);
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) die("mkdir");
+    ensure_dir_component(path);
+}
+/* Mountpoint for a file bind: existing file (e.g. inside an
+ * earlier ro bind) is already a valid mountpoint — never open
+ * it for writing. Only create when missing. */
+static void ensure_mountpoint_file(const char *target) {
+    struct stat st;
+    mkdir_parents(target);
+    if (lstat(target, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            errno = EISDIR;
+            die(target);
+        }
+        return;
+    }
+    if (errno != ENOENT) die(target);
+    int fd = open(target, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd >= 0) {
+        close(fd);
+        return;
+    }
+    if ((errno == EEXIST || errno == EROFS) &&
+        lstat(target, &st) == 0 && !S_ISDIR(st.st_mode))
+        return;
+    die(target);
 }
 
 static void apply_seccomp_fd(int fd) {
@@ -383,10 +501,7 @@ static void bind_mount(const char *src, const char *dest, bool readonly,
     if (S_ISDIR(st.st_mode)) {
         mkdir_p(target);
     } else {
-        mkdir_parents(target);
-        int fd = open(target, O_CREAT | O_WRONLY, 0644);
-        if (fd < 0 && errno != EEXIST) die(target);
-        if (fd >= 0) close(fd);
+        ensure_mountpoint_file(target);
     }
     unsigned long flags = MS_BIND | MS_REC;
     if (mount(src, target, NULL, flags, NULL) != 0) die("bind mount");
@@ -407,10 +522,7 @@ static void bind_mount(const char *src, const char *dest, bool readonly,
     mount(NULL, target, NULL, MS_REC | MS_PRIVATE, NULL);
 }
 
-static void copy_fd_to_file(int fd, const char *target) {
-    mkdir_parents(target);
-    int out = open(target, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (out < 0) die(target);
+static void copy_fd_to_open_file(int fd, int out) {
     char buf[8192];
     ssize_t n;
     while ((n = read(fd, buf, sizeof buf)) > 0) {
@@ -422,11 +534,120 @@ static void copy_fd_to_file(int fd, const char *target) {
         }
     }
     if (n < 0) die("read bind-data fd");
-    close(out);
+}
+
+/* file/bind-data/ro-bind-data: write the fd contents to dest.
+ * If dest already exists inside an earlier read-only bind the
+ * direct write fails EROFS; write to a temp file on the sandbox
+ * tmpfs root instead and bind-mount it over the existing dest
+ * (nested mounts over ro mounts are allowed; creating entries
+ * in them is not). The sandbox shape WebKit asked for is kept
+ * exactly — same dest, same contents, ro when requested. */
+static void bind_data_file(int fd, const char *target, bool readonly) {
+    mkdir_parents(target);
+    struct stat st;
+    if (lstat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EISDIR;
+        die(target);
+    }
+    int out = open(target, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (out >= 0) {
+        copy_fd_to_open_file(fd, out);
+        close(out);
+        if (readonly &&
+            mount(NULL, target, NULL,
+                  MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0) {
+            /* target is a plain file on the sandbox tmpfs, not
+             * a mount; make it read-only by mode instead. */
+            chmod(target, 0444);
+        }
+        return;
+    }
+    if (errno != EROFS) die(target);
+    /* Existing dest in a read-only mount: it is the mountpoint
+     * for the temp file. Missing dest here cannot be created —
+     * die naming the op instead of dropping the file. */
+    if (lstat(target, &st) != 0) die(target);
+    char tmpl[PATH_MAX];
+    snprintf(tmpl, sizeof tmpl, "%s/.sevyn-bind-data-XXXXXX", newroot);
+    int tmp = mkstemp(tmpl);
+    if (tmp < 0) die("mkstemp bind-data temp");
+    copy_fd_to_open_file(fd, tmp);
+    close(tmp);
+    chmod(tmpl, readonly ? 0444 : 0644);
+    if (mount(tmpl, target, NULL, MS_BIND, NULL) != 0) die("bind-data mount");
+    unsigned long remount = MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV;
+    if (readonly) remount |= MS_RDONLY;
+    if (mount(NULL, target, NULL, remount, NULL) != 0 && readonly)
+        die("bind-data remount-ro");
+    unlink(tmpl);
+}
+
+/* True when dest sits under another op's symlink dest: creating
+ * mountpoints under it now would materialise the symlink path
+ * as a real directory and break the symlink op. The apply phase
+ * creates those paths through the symlink instead. */
+static bool dest_under_symlink(const char *dest) {
+    for (struct op *o = ops_head; o; o = o->next) {
+        if (o->type != OP_SYMLINK || !o->dest) continue;
+        size_t n = strlen(o->dest);
+        if (strncmp(dest, o->dest, n) == 0 && dest[n] == '/')
+            return true;
+    }
+    return false;
+}
+
+/* Pre-create phase: build every mountpoint (and parent chain)
+ * on the fresh tmpfs sandbox root BEFORE any bind is applied.
+ * A later bind may hide a pre-created mountpoint (ro /usr hides
+ * the pre-created timezone file) — that is fine, because the
+ * apply phase is stat-first and the file that shows through
+ * the bind is itself a valid mountpoint. Pre-creating first
+ * also means parent chains for ops whose dest lands inside an
+ * earlier ro bind already exist on the tmpfs side wherever the
+ * bind does not cover them. */
+static void precreate_ops(void) {
+    int index = 0;
+    for (struct op *o = ops_head; o; o = o->next, index++) {
+        if (!o->dest || dest_under_symlink(o->dest)) continue;
+        set_op_context(index, "pre-create", o);
+        char target[PATH_MAX];
+        dest_path(target, sizeof target, o->dest);
+        switch (o->type) {
+        case OP_BIND:
+        case OP_RO_BIND:
+        case OP_DEV_BIND: {
+            struct stat st;
+            if (stat(o->src, &st) != 0) break; /* apply phase reports */
+            if (S_ISDIR(st.st_mode)) mkdir_p(target);
+            else ensure_mountpoint_file(target);
+            break;
+        }
+        case OP_PROC:
+        case OP_DEV:
+        case OP_TMPFS:
+        case OP_MQUEUE:
+        case OP_DIR:
+            mkdir_p(target);
+            break;
+        case OP_SYMLINK:
+        case OP_FILE:
+        case OP_BIND_DATA:
+        case OP_RO_BIND_DATA:
+            mkdir_parents(target);
+            break;
+        case OP_CHMOD:
+        case OP_REMOUNT_RO:
+            break;
+        }
+    }
+    set_op_context(-1, NULL, NULL);
 }
 
 static void apply_ops(void) {
-    for (struct op *o = ops_head; o; o = o->next) {
+    int index = 0;
+    for (struct op *o = ops_head; o; o = o->next, index++) {
+        set_op_context(index, "apply", o);
         char target[PATH_MAX];
         switch (o->type) {
         case OP_BIND:
@@ -514,41 +735,90 @@ static void apply_ops(void) {
             dest_path(target, sizeof target, o->dest);
             mkdir_p(target);
             break;
-        case OP_SYMLINK:
+        case OP_SYMLINK: {
             dest_path(target, sizeof target, o->dest);
             mkdir_parents(target);
-            unlink(target);
-            if (symlink(o->src, target) != 0) die("symlink");
-            break;
-        case OP_FILE:
-            dest_path(target, sizeof target, o->dest);
-            copy_fd_to_file(o->fd, target);
-            break;
-        case OP_BIND_DATA:
-        case OP_RO_BIND_DATA: {
-            dest_path(target, sizeof target, o->dest);
-            copy_fd_to_file(o->fd, target);
-            if (o->type == OP_RO_BIND_DATA &&
-                mount(NULL, target, NULL,
-                      MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0) {
-                /* target is a plain file on the sandbox tmpfs, not
-                 * a mount; make it read-only by mode instead. */
-                chmod(target, 0444);
+            /* Already the requested symlink (possibly inside an
+             * earlier ro bind, where unlink/create would fail
+             * EROFS): keep it. A different existing entry is
+             * replaced when writable; in a ro mount that is
+             * impossible and dies naming the op. */
+            struct stat lst;
+            char existing[PATH_MAX];
+            ssize_t elen = readlink(target, existing, sizeof existing - 1);
+            if (elen >= 0) {
+                existing[elen] = '\0';
+                if (strcmp(existing, o->src) == 0) break;
+            }
+            if (lstat(target, &lst) == 0) {
+                if (unlink(target) != 0 && rmdir(target) != 0) {
+                    elen = readlink(target, existing, sizeof existing - 1);
+                    if (elen >= 0) {
+                        existing[elen] = '\0';
+                        if (strcmp(existing, o->src) == 0) break;
+                    }
+                    die(target);
+                }
+            }
+            if (symlink(o->src, target) != 0) {
+                if (errno == EEXIST) {
+                    elen = readlink(target, existing, sizeof existing - 1);
+                    if (elen >= 0) {
+                        existing[elen] = '\0';
+                        if (strcmp(existing, o->src) == 0) break;
+                    }
+                }
+                die(target);
             }
             break;
         }
-        case OP_CHMOD:
+        case OP_FILE:
             dest_path(target, sizeof target, o->dest);
-            if (chmod(target, o->mode) != 0) die("chmod");
+            bind_data_file(o->fd, target, false);
             break;
-        case OP_REMOUNT_RO:
+        case OP_BIND_DATA:
+        case OP_RO_BIND_DATA:
             dest_path(target, sizeof target, o->dest);
-            if (mount(NULL, target, NULL,
-                      MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0)
-                die("remount-ro");
+            bind_data_file(o->fd, target, o->type == OP_RO_BIND_DATA);
+            break;
+        case OP_CHMOD: {
+            dest_path(target, sizeof target, o->dest);
+            if (chmod(target, o->mode) != 0) {
+                if (errno == EROFS) {
+                    struct stat st;
+                    if (stat(target, &st) == 0 &&
+                        (st.st_mode & 07777) == o->mode) {
+                        fprintf(stderr,
+                                "sevyn-bwrap: op %d (apply, chmod) "
+                                "dest=%s: already mode %04o in "
+                                "read-only mount, keeping\n",
+                                index, o->dest, (unsigned)o->mode);
+                        break;
+                    }
+                }
+                die(target);
+            }
             break;
         }
+        case OP_REMOUNT_RO: {
+            dest_path(target, sizeof target, o->dest);
+            struct statvfs vfs;
+            if (statvfs(target, &vfs) == 0 && (vfs.f_flag & ST_RDONLY))
+                break; /* already read-only */
+            /* Keep nosuid/nodev: dropping locked mount flags on
+             * remount is EPERM inside a user namespace. */
+            if (mount(NULL, target, NULL,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID |
+                      MS_NODEV, NULL) != 0) {
+                if (statvfs(target, &vfs) == 0 && (vfs.f_flag & ST_RDONLY))
+                    break;
+                die(target);
+            }
+            break;
+        }
+        }
     }
+    set_op_context(-1, NULL, NULL);
 }
 
 int main(int argc, char **argv) {
@@ -687,6 +957,7 @@ int main(int argc, char **argv) {
         die("mount sandbox root tmpfs");
     mount(NULL, newroot, NULL, MS_REC | MS_PRIVATE, NULL);
 
+    precreate_ops();
     apply_ops();
 
     if (chroot(newroot) != 0) die("chroot sandbox root");
