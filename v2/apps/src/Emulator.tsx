@@ -35,6 +35,7 @@ interface EmuStatus {
   lockReady?: boolean;
   perfLabel?: string;
   error?: string;
+  lastError?: string;
 }
 
 interface PackStatus {
@@ -94,6 +95,7 @@ export function Emulator(): React.ReactElement {
   const [busy, setBusy] = React.useState(false);
   const [installing, setInstalling] = React.useState(false);
   const [installError, setInstallError] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<string | null>(null);
   const frameCounter = React.useRef(0);
 
   const refresh = React.useCallback(async () => {
@@ -137,9 +139,21 @@ export function Emulator(): React.ReactElement {
 
   const act = async (args: string) => {
     setBusy(true);
+    setActionError(null);
     try {
-      await emu(args);
+      // Surface engine errors (Start -> QEMU exited early: ...)
+      // instead of silently falling back to stopped (GF65
+      // 2026-12-22 pack 1.0.1 missing QEMU modules).
+      const r = await emu<{ error?: string }>(args);
+      if (r && r.error) {
+        const verb = args.split(" ")[0];
+        setActionError(
+          `${verb.charAt(0).toUpperCase()}${verb.slice(1)} failed: ${r.error}`,
+        );
+      }
       await refresh();
+    } catch (e) {
+      setActionError(String(e));
     } finally {
       setBusy(false);
     }
@@ -366,6 +380,12 @@ export function Emulator(): React.ReactElement {
             <Text style={{ color: "#f9fafb", fontSize: 14 }}>Enter</Text>
           </Pressable>
         </View>
+
+        {actionError || (!running && status?.lastError) ? (
+          <Text style={{ color: "#f87171", fontSize: 13, marginTop: 12 }}>
+            {actionError || `Last start error: ${status?.lastError}`}
+          </Text>
+        ) : null}
 
         <Text style={{ color: "#6b7280", fontSize: 12, marginTop: 16 }}>
           CLI: sevyn emulator create|start|stop|status|screenshot|tap|key

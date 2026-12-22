@@ -8585,10 +8585,22 @@ static void unmute_hardware_mixer(int card) {
 
 static bool probe_device(int *card_out) {
   *card_out = -1;
+  /* Probe identity/config logging (2026-12-22 no-audio regression:
+   * a global numeric ipc_gid made libasound reject the whole
+   * config, so this open failed EINVAL for every app). Name uid/
+   * gid and any ALSA_CONFIG_PATH leak into audiod — audiod must
+   * use the global config; the web sandbox config is sevyn-web's
+   * alone (sevyn-bwrap sets it inside the sandbox only). */
+  const char *alsa_config = getenv("ALSA_CONFIG_PATH");
+  log_line("audio probe: snd_pcm_open(%s) uid=%d gid=%d "
+           "ALSA_CONFIG_PATH=%s",
+           g_device, (int)getuid(), (int)getgid(),
+           alsa_config ? alsa_config : "(unset, global config)");
   snd_pcm_t *pcm = NULL;
   int rc = snd_pcm_open(&pcm, g_device, SND_PCM_STREAM_PLAYBACK, 0);
   if (rc < 0) {
-    log_line("no audio device (%s): %s", g_device, snd_strerror(rc));
+    log_line("no audio device (%s): rc=%d %s", g_device, rc,
+             snd_strerror(rc));
     return false;
   }
   /* Log which hardware device "default" resolves to, so a silent

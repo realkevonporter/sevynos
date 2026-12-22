@@ -718,6 +718,13 @@ if [ -n "$_AUDIOD_MISSING" ]; then
   echo "$_AUDIOD_MISSING" >&2
   exit 1
 fi
+# One-shot ALSA probe (2026-12-22 no-audio regression): init runs
+# it as root and as sevyn-web so a config/permission break names
+# itself in the boot logs instead of silencing every app.
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-alsa-probe" \
+  "$ROOT/audio/alsa-probe.c" -lasound \
+  || { echo "error: sevyn-alsa-probe build failed" >&2; exit 1; }
+[ -x "$BUILD_TMP/sevyn-alsa-probe" ] || { echo "error: sevyn-alsa-probe binary not built" >&2; exit 1; }
 
 # Update trust anchor (see the header): committed release anchor, or a
 # fresh per-image test keypair.
@@ -1263,6 +1270,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn:/usr/local/bin/sevyn" \
   "$BUILD_TMP/sevyn-camd:/usr/local/bin/sevyn-camd" \
   "$BUILD_TMP/sevyn-audiod:/usr/local/bin/sevyn-audiod" \
+  "$BUILD_TMP/sevyn-alsa-probe:/usr/local/bin/sevyn-alsa-probe" \
   "$BUILD_TMP/sevyn-videod:/usr/local/bin/sevyn-videod" \
   "$BUILD_TMP/sevyn-relay:/usr/local/bin/sevyn-relay" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
@@ -1673,16 +1681,32 @@ done
 grep -q '^render:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in render group" >&2; exit 1; }
 grep -q '^video:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in video group" >&2; exit 1; }
 grep -q '^audio:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in audio group" >&2; exit 1; }
-# Page audio (YouTube sound, GF65 2026-12-22): ALSA's default PCM
-# is dmix with ipc_gid=audio/ipc_perm=0660. The sandboxed web
-# process drops supplementary groups and only uid/gid 1000 is
-# mapped in its userns, so it cannot claim an audio-gid shm.
-# Point the dmix IPC at the browser uid with open perms (the
-# sandbox IPC namespace already isolates the shm; audiod as root
-# is unaffected). Verified parseable by libasound snd_config.
-mkdir -p "$STAGE/etc"
-printf 'defaults.pcm.ipc_gid 1000\ndefaults.pcm.ipc_perm 0666\n' >"$STAGE/etc/asound.conf"
+# Page audio (YouTube sound, GF65 2026-12-22) + no-audio-anywhere
+# regression fix (same day, nightly d444436): #733 wrote the dmix
+# IPC override GLOBALLY as 'defaults.pcm.ipc_gid 1000'. libasound
+# requires ipc_gid to be a group NAME, not a number — the integer
+# makes the whole config fail to load ("parse_value: ipc_gid is
+# not an integer", EINVAL), so snd_pcm_open("default") failed for
+# audiod too and every app went silent. Verified against host
+# libasound: integer ipc_gid -> config load EINVAL; group-name
+# ipc_gid -> config loads, open fails only for absent hardware.
+# Restore the known-good global config (audio/0660, audiod's
+# pre-#733 shape) and scope the browser override to the web
+# sandbox only: sevyn-bwrap sets ALSA_CONFIG_PATH to the web
+# config below (under /usr, which the sandbox ro-binds; /etc may
+# not be bound whole). The web process drops supplementary groups
+# and only uid/gid 1000 is mapped in its userns, so its dmix shm
+# must belong to the sevyn-web group (gid 1000) — by NAME.
+mkdir -p "$STAGE/etc" "$STAGE/usr/share/sevyn/alsa"
+printf 'defaults.pcm.ipc_gid audio\ndefaults.pcm.ipc_perm 0660\n' >"$STAGE/etc/asound.conf"
 chmod 0644 "$STAGE/etc/asound.conf"
+printf '</usr/share/alsa/alsa.conf>\ndefaults.pcm.ipc_gid sevyn-web\ndefaults.pcm.ipc_perm 0666\n' >"$STAGE/usr/share/sevyn/alsa/sevyn-web.conf"
+chmod 0644 "$STAGE/usr/share/sevyn/alsa/sevyn-web.conf"
+grep -q '^defaults.pcm.ipc_gid audio$' "$STAGE/etc/asound.conf" || { echo "error: global asound.conf not restored to ipc_gid audio" >&2; exit 1; }
+grep -q '^defaults.pcm.ipc_gid sevyn-web$' "$STAGE/usr/share/sevyn/alsa/sevyn-web.conf" || { echo "error: web ALSA config missing ipc_gid sevyn-web" >&2; exit 1; }
+if grep -Eq 'ipc_gid [0-9]' "$STAGE/etc/asound.conf" "$STAGE/usr/share/sevyn/alsa/sevyn-web.conf"; then
+  echo "error: numeric ipc_gid in ALSA config (libasound requires a group name; numeric breaks all audio)" >&2; exit 1
+fi
 if ! grep -q '^sevyn-web:' "$STAGE/etc/passwd"; then
   printf 'sevyn-web:x:1000:1000:Sevyn Browser:/data/browser:/usr/sbin/nologin\n' >>"$STAGE/etc/passwd"
 fi
@@ -3964,7 +3988,12 @@ fi
 # (a /tmp log would be destroyed with the guest); the console only
 # gets a one-line start marker. (/data/logs already exists — the
 # commsd block above creates it.)
-/usr/local/bin/sevyn-audiod >/data/logs/audiod.log 2>&1 &
+# Boot audio probe as root (audiod's identity + global config):
+# a config-load EINVAL here is the #733 class (numeric ipc_gid);
+# ENODEV is absent hardware. Non-fatal, names the layer in-log.
+ls -l /dev/snd >>/data/logs/audiod.log 2>&1 || echo "audiod init: no /dev/snd" >>/data/logs/audiod.log
+/usr/local/bin/sevyn-alsa-probe >>/data/logs/audiod.log 2>&1 || echo "audiod init: alsa-probe as root failed (see above)" >>/data/logs/audiod.log
+/usr/local/bin/sevyn-audiod >>/data/logs/audiod.log 2>&1 &
 echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 # videod (first-party video): owns /run/sevyn-video.sock (decodes
 # local + HLS video into the /sevyn-video-<id> SHM segments and the
@@ -4062,12 +4091,14 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     done
     # Page audio: sevyn-bwrap binds /dev/snd/* into the sandbox,
     # but inside the userns only uid/gid 1000 is mapped, so a
-    # root:audio 0660 node still refuses the web process. Own
-    # the nodes by sevyn-web (audiod runs as root, unaffected).
+    # root:audio 0660 node still refuses the web process.
+    # root:audio 0666 keeps audiod (root) and sevyn-web (other-rw
+    # inside its userns) both able to open every node; owning
+    # them by sevyn-web (#733) was needless and is reverted.
     for d in /dev/snd/*; do
       [ -e "$d" ] || continue
-      chown 1000:1000 "$d" 2>/dev/null || true
-      chmod 0660 "$d" 2>/dev/null || true
+      chown 0:29 "$d" 2>/dev/null || true
+      chmod 0666 "$d" 2>/dev/null || true
     done
     # Session bus is (re)started inside the supervisor loop below:
     # a bus that died with a previous webd generation must not
@@ -4100,10 +4131,15 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         chown 1000:1000 /run/user/1000 /run/sevyn-webd
         for d in /dev/snd/*; do
           [ -e "$d" ] || continue
-          chown 1000:1000 "$d" 2>/dev/null || true
-          chmod 0660 "$d" 2>/dev/null || true
+          chown 0:29 "$d" 2>/dev/null || true
+          chmod 0666 "$d" 2>/dev/null || true
         done
         ls -l /dev/snd >>/data/logs/sevyn-webd.log 2>&1 || echo "WEBD no /dev/snd (page audio unavailable)" >>/data/logs/sevyn-webd.log
+        # Page-audio probe as sevyn-web with the sandbox ALSA
+        # config (sevyn-bwrap sets the same ALSA_CONFIG_PATH
+        # inside the sandbox): proves node perms + web dmix
+        # config for the browser identity at every webd start.
+        ALSA_CONFIG_PATH=/usr/share/sevyn/alsa/sevyn-web.conf /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/local/bin/sevyn-alsa-probe >>/data/logs/sevyn-webd.log 2>&1 || echo "WEBD alsa-probe as sevyn-web failed (see above; page audio may be silent)" >>/data/logs/sevyn-webd.log
         chmod 0700 /run/user/1000
         chmod 0755 /run/sevyn-webd
         rm -f /run/user/1000/bus
