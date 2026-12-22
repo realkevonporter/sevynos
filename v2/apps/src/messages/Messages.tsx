@@ -60,10 +60,15 @@
 // `sevyn comms download` (image preview, file/video saved-path,
 // audio/voice playback via `sevyn music play/stop`); the mic
 // records via `sevyn music record` with preview before send.
-// Pin-to-newest is explicit scrollToEnd (open/growth/content-
-// size/layout while pinned; unpin only on scroll-up) — the old
-// maintainVisibleContentPosition autoscrollToTopThreshold
-// anchored to the wrong end and is gone.
+// Pin-to-newest was explicit scrollToEnd only in 1.3.0 and did
+// not hold on device (Kevon 2026-12-22): the first pin landed
+// short while cells measured, its onScroll unpinned, and the
+// growth/content-size follow never fired again. 1.3.1 pins like
+// Tokrah chat: the thread is LegendList declaring
+// maintainVisibleContentPosition + alignItemsAtEnd (list-scroll
+// initial pin + content-size follow + host MVCP near-bottom
+// anchoring), explicit scrollToEnd stays, and only a real
+// scroll-up (offset moving up) unpins.
 //
 // 1.2.0 modernization (2026-12-22): real RN modules only — the
 // conversation and thread lists are virtualized FlatLists (the
@@ -105,6 +110,7 @@ import {
   type TextStyle,
   type ViewStyle,
 } from "react-native";
+import { LegendList } from "@legendapp/list";
 import {
   EMOJI_CATEGORIES,
   VOICE_MAX_MS,
@@ -2025,14 +2031,14 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
     [onOpenRoom],
   );
 
-  // Thread pin-to-newest, explicit (1.3.0): scrollToEnd on room
-  // open (after the rows render — this effect runs on
-  // roomId+messages), on message growth while pinned, on
-  // content-size change while pinned (an image preview landing),
-  // and on layout while pinned (viewport resize). Unpin only
-  // when the reader scrolls up; the pill + "New messages" stay.
-  // No maintainVisibleContentPosition: its
-  // autoscrollToTopThreshold anchors to the top, the wrong end.
+  // Thread pin-to-newest, like Tokrah chat (1.3.1): LegendList
+  // declares maintainVisibleContentPosition + alignItemsAtEnd
+  // below, so list-scroll's initial pin / content-size follow
+  // and the host's MVCP near-bottom anchoring do the pinning;
+  // explicit scrollToEnd on room open, message growth, content
+  // size, and layout while pinned stays as the app-level belt.
+  // Unpin only on a real reader scroll-up (offset moving up) —
+  // a programmatic pin landing short must not unpin.
   const threadListRef = React.useRef<FlatListHandle | null>(null);
   const pinnedRef = React.useRef<boolean>(true);
   const [atBottom, setAtBottom] = React.useState<boolean>(true);
@@ -2085,6 +2091,7 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
     [props.messages.length],
   );
 
+  const prevThreadOffsetRef = React.useRef<number>(0);
   const onThreadScroll = React.useCallback(
     (e: { nativeEvent: NativeScrollEvent }) => {
       const n = e.nativeEvent;
@@ -2093,7 +2100,9 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
         n.contentSize.height,
         n.layoutMeasurement.height,
       );
-      const decision = pinDecision(pinnedRef.current, "scroll", near);
+      const movedUp = n.contentOffset.y < prevThreadOffsetRef.current - 2;
+      prevThreadOffsetRef.current = n.contentOffset.y;
+      const decision = pinDecision(pinnedRef.current, "scroll", near, movedUp);
       if (decision.pinned !== pinnedRef.current) {
         pinnedRef.current = decision.pinned;
         setAtBottom(decision.pinned);
@@ -2580,17 +2589,19 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
           </View>
           <View style={S.hairline} />
           <View style={S.threadWrap}>
-            <FlatList<ThreadRow>
+            <LegendList<ThreadRow>
               ref={threadListRef}
               style={S.threadScroll}
               data={threadRows}
               keyExtractor={(row) => row.key}
               renderItem={renderThreadRow}
-              initialNumToRender={20}
-              maxToRenderPerBatch={16}
-              windowSize={9}
+              estimatedItemSize={64}
+              maintainVisibleContentPosition={{
+                minIndexForVisible: 0,
+                autoscrollToTopThreshold: 120,
+              }}
+              alignItemsAtEnd
               contentContainerStyle={S.threadContent}
-              extraData={playingId}
               onScroll={onThreadScroll}
               scrollEventThrottle={64}
               onContentSizeChange={onThreadContentSize}

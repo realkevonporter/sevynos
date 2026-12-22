@@ -1,5 +1,14 @@
 # Messages on Fabric
 
+1.3.1 (build8, 2026-12-22): pin-to-newest like Tokrah chat —
+the thread list is LegendList declaring
+`maintainVisibleContentPosition` + `alignItemsAtEnd`
+(list-scroll initial pin + content-size follow + host MVCP
+near-bottom anchoring), explicit `scrollToEnd` stays, and only
+a real scroll-up (offset moving up) unpins. The 1.3.0
+explicit-only pin landed short while cells measured, its
+onScroll unpinned, and follow never fired again.
+
 1.3.0 (build7, 2026-12-22): attachments, voice notes, emoji
 picker, explicit pin-to-newest. Attach opens a file-browser
 sheet (`sevyn files list`, quick places under /data) and sends
@@ -11,9 +20,9 @@ mic records via `sevyn music record` to
 `/data/Messages/voice-<epoch>.wav` (5:00 cap, preview before
 send, Cancel/Delete trashes the recording). The emoji panel
 (~130 emoji, `EMOJI_CATEGORIES` in messages-lib) appends to the
-draft. Pin-to-newest is explicit `scrollToEnd` (open / growth /
-content-size / layout while pinned; unpin only on scroll-up) —
-`maintainVisibleContentPosition` is gone.
+draft. Pin-to-newest was explicit `scrollToEnd` only (open /
+growth / content-size / layout while pinned) — superseded by
+1.3.1 above.
 
 1.2.0 (build6, 2026-12-22): modernized with real RN modules only
 — virtualized FlatList conversation/thread lists pinned to

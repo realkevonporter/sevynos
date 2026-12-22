@@ -833,10 +833,10 @@ def main():
             manifest = {
                 "id": "messages",
                 "name": "Messages",
-                "version": "1.3.0",
-                # Attachments + voice + emoji: catalog build 6 -> 7;
-                # bump together.
-                "build": 7,
+                "version": "1.3.1",
+                # Pin-to-newest like Tokrah (LegendList MVCP):
+                # catalog build 7 -> 8; bump together.
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
