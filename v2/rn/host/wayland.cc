@@ -2175,6 +2175,10 @@ void Wayland::onKeyboardLeave(void* data, wl_keyboard* keyboard,
   (void)keyboard;
   (void)serial;
   (void)surface;
+  // Focus lost: the held key's release will never arrive here, so
+  // disarm repeat before anything else (the shell's fullscreen
+  // early-return below must not skip this).
+  self->keyRepeat_.cancel();
   // App windows only (see onKeyboardEnter). Clicking the desktop
   // gives the shell keyboard focus, so the window dims.
   if (self->fullscreen_ || !self->active_)
@@ -2198,6 +2202,8 @@ void Wayland::onKeyboardKey(void* data, wl_keyboard* keyboard, uint32_t serial,
   // modifier snapshot attached — JS sees the modifier's own
   // press/release as well as the state it lends to the next key.
   self->modifiers_.onKey(key, state == WL_KEYBOARD_KEY_STATE_PRESSED);
+  self->keyRepeat_.onKey(key, state == WL_KEYBOARD_KEY_STATE_PRESSED,
+                         nowMs());
   if (self->modifiers_.isShiftKey(key))
     return;
   if (self->keyHandler_)
@@ -2225,10 +2231,19 @@ void Wayland::onKeyboardModifiers(void* data, wl_keyboard* keyboard,
 
 void Wayland::onKeyboardRepeatInfo(void* data, wl_keyboard* keyboard,
                                    int32_t rate, int32_t delay) {
-  (void)data;
+  Wayland* self = static_cast<Wayland*>(data);
   (void)keyboard;
-  (void)rate;
-  (void)delay;
+  // The compositor's repeat cadence. This used to be discarded,
+  // which is why press-and-hold never repeated: Wayland clients
+  // synthesize repeats themselves (key-repeat.h). Logged so the
+  // GF65 log proves what Genesis actually sends — a rate of 0
+  // falls back to the host defaults (no SevynOS repeat setting
+  // exists yet for a 0 to mean "user disabled it").
+  self->keyRepeat_.setRepeatInfo(rate, delay);
+  logLine("WAYLAND keyboard repeat_info rate=%d delay=%d (effective "
+          "delay=%lldms interval=%lldms)",
+          rate, delay, (long long)self->keyRepeat_.delayMs(),
+          (long long)self->keyRepeat_.intervalMs());
 }
 
 // --- Text clipboard (gap unit 2, wl_data_device) -------------------------
@@ -3205,6 +3220,12 @@ bool Wayland::dispatch(int timeoutMs) {
     return false;
   wl_display_flush(display_);
   int fd = wl_display_get_fd(display_);
+  // A held key's next repeat bounds the wait: poll must wake for
+  // it even when no input arrives (the standalone Browser loop
+  // polls at 50 ms, coarser than the 33 ms repeat interval).
+  int64_t repeatInMs = keyRepeat_.msUntilDue(nowMs());
+  if (repeatInMs >= 0 && repeatInMs < timeoutMs)
+    timeoutMs = (int)repeatInMs;
   pollfd pfd{fd, POLLIN, 0};
   int r = poll(&pfd, 1, timeoutMs);
   if (r < 0) {
@@ -3229,6 +3250,15 @@ bool Wayland::dispatch(int timeoutMs) {
   // dispatch round, with the latest position — a motion is never
   // held past the dispatch that received it.
   flushPendingMotion();
+  // Fire a due key repeat through the same handler a physical
+  // press takes, with the modifier snapshot as it stands now
+  // (Shift pressed mid-hold capitalizes the repeats). After
+  // dispatch_pending, so a release that arrived in this round
+  // has already disarmed it — a repeat never fires past release.
+  if (uint32_t repeatKey = keyRepeat_.pollDue(nowMs())) {
+    if (keyHandler_)
+      keyHandler_(repeatKey, true, modifiers_);
+  }
   wl_display_flush(display_);
   return true;
 }

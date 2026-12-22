@@ -683,6 +683,11 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-key-modifiers v2/rn/host/test-key-modifiers.cc
           && /tmp/test-key-modifiers
+      - name: Compile + run the key-repeat unit test (no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-key-repeat v2/rn/host/test-key-repeat.cc
+          && /tmp/test-key-repeat
       - name: Compile + run the text-clipboard unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

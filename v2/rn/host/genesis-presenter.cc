@@ -728,6 +728,10 @@ void GenesisPresenter::shutdown() {
   if (liveTex_) {
     glDeleteTextures(1, &liveTex_);
     liveTex_ = 0;
+    liveTexW_ = 0;
+    liveTexH_ = 0;
+    liveTexSrc_ = nullptr;
+    liveTexSeq_ = 0;
   }
   if (blurTex_) {
     glDeleteTextures(1, &blurTex_);
@@ -1146,8 +1150,25 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
     glBindTexture(GL_TEXTURE_2D, liveTex_);
   }
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
-               GL_UNSIGNED_BYTE, img->rgba);
+  if (img->w != liveTexW_ || img->h != liveTexH_) {
+    // Size changed (or first frame): (re)allocate storage.
+    // glTexImage2D reallocates every call — doing it per present
+    // was a full-frame GPU realloc even for a still page.
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, img->rgba);
+    liveTexW_ = img->w;
+    liveTexH_ = img->h;
+    liveTexSrc_ = img->rgba;
+    liveTexSeq_ = img->seq;
+  } else if (img->rgba != liveTexSrc_ || img->seq != liveTexSeq_) {
+    // New frame, same size: upload into existing storage.
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, img->w, img->h, GL_RGBA,
+                    GL_UNSIGNED_BYTE, img->rgba);
+    liveTexSrc_ = img->rgba;
+    liveTexSeq_ = img->seq;
+  }
+  // Else: the identical cached frame is already in the texture
+  // (still page, chrome-only repaint) — no upload at all.
   glUseProgram(progTex_);
   glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
   setAffineUniforms(texAffine_, texAffineT_, op.transform);

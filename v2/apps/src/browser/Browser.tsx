@@ -136,6 +136,42 @@ function readMode(): "light" | "dark" {
   }
 }
 
+function ChromeButton(props: {
+  label: string;
+  onPress: () => void;
+  dim?: boolean;
+  size?: number;
+  p: Palette;
+}): React.ReactElement {
+  const [pressed, setPressed] = React.useState(false);
+  const { p } = props;
+  return (
+    <Pressable
+      onPress={props.onPress}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 8,
+        justifyContent: "center",
+        alignItems: "center",
+        backgroundColor: pressed && !props.dim ? p.hover : "transparent",
+        opacity: pressed && !props.dim ? 0.85 : 1,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: props.size ?? 17,
+          color: props.dim ? p.textMuted : p.textSecondary,
+        }}
+      >
+        {props.label}
+      </Text>
+    </Pressable>
+  );
+}
+
 export function Browser(): React.ReactElement {
   const [mode] = React.useState<"light" | "dark">(readMode);
   const p: Palette = paletteFor(mode);
@@ -164,6 +200,10 @@ export function Browser(): React.ReactElement {
     active: number;
   } | null>(null);
   const [sidebar, setSidebar] = React.useState(true);
+  const findSeqRef = React.useRef(0);
+  const findTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0] ?? null;
   const isPrivate = !!active?.private;
@@ -246,18 +286,39 @@ export function Browser(): React.ReactElement {
   // Live tab state: poll while a real page is showing so loading,
   // progress, title and load errors reach the chrome. Without this
   // the shell froze at navigate-time state (blank page, no error).
+  // Each poll is a CLI exec + a potential re-render, so: fast
+  // (300 ms) only while the page is actually loading, slow
+  // (2 s) when settled, never overlapping, and state is only set
+  // when the tab list actually changed — the old fixed 1 s poll
+  // re-rendered the whole chrome every second forever, which the
+  // page surface paid for in frame time.
+  const pollStateRef = React.useRef<{ inFlight: boolean; lastJson: string }>({
+    inFlight: false,
+    lastJson: "",
+  });
   React.useEffect(() => {
     if (engine !== "wpe" || !active || isBlankUrl(active.url)) return;
-    const id = setInterval(async () => {
+    const tick = async () => {
+      const st = pollStateRef.current;
+      if (st.inFlight) return;
+      st.inFlight = true;
       try {
         const { tabs: list, activeId: aid } = await client().tabs();
-        setTabs(list);
-        if (aid) setActiveId(aid);
-      } catch {}
-    }, 1000);
+        const json = JSON.stringify([list, aid]);
+        if (json !== st.lastJson) {
+          st.lastJson = json;
+          setTabs(list);
+          if (aid) setActiveId(aid);
+        }
+      } catch {
+      } finally {
+        st.inFlight = false;
+      }
+    };
+    const id = setInterval(tick, active.loading ? 300 : 2000);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine, active?.id, active?.url]);
+  }, [engine, active?.id, active?.url, active?.loading]);
 
   async function navigate(raw: string) {
     const url = resolveAddressInput(raw);
@@ -402,30 +463,21 @@ export function Browser(): React.ReactElement {
   }
 
   // --- small building blocks ---------------------------------------
+  // Toolbar button with a real pressed state (the palette's hover
+  // token): premium chrome answers the pointer. Dim buttons stay
+  // flat — a disabled-looking control must not light up.
   const btn = (
     label: string,
     onPress: () => void,
     opts?: { dim?: boolean; size?: number },
   ) => (
-    <Pressable
+    <ChromeButton
+      label={label}
       onPress={onPress}
-      style={{
-        width: 30,
-        height: 30,
-        borderRadius: 7,
-        justifyContent: "center",
-        alignItems: "center",
-      }}
-    >
-      <Text
-        style={{
-          fontSize: opts?.size ?? 17,
-          color: opts?.dim ? p.textMuted : p.textSecondary,
-        }}
-      >
-        {label}
-      </Text>
-    </Pressable>
+      dim={opts?.dim}
+      size={opts?.size}
+      p={p}
+    />
   );
   const card = (children: React.ReactNode) => (
     <View
@@ -1089,7 +1141,7 @@ export function Browser(): React.ReactElement {
       {sidebar ? (
         <View
           style={{
-            width: 208,
+            width: 216,
             backgroundColor: p.sidebar,
             borderRightColor: p.border,
             borderRightWidth: 1,
@@ -1170,7 +1222,7 @@ export function Browser(): React.ReactElement {
         {/* Toolbar FIRST (44px), tab strip below — 2026-12-07 revision. */}
         <View
           style={{
-            height: 46,
+            height: 52,
             flexDirection: "row",
             alignItems: "center",
             paddingHorizontal: 8,
@@ -1187,9 +1239,9 @@ export function Browser(): React.ReactElement {
             <View
               style={{
                 width: "100%",
-                maxWidth: 520,
-                height: 32,
-                borderRadius: 9,
+                maxWidth: 560,
+                height: 36,
+                borderRadius: 10,
                 backgroundColor: p.field,
                 borderColor: p.border,
                 borderWidth: 1,
@@ -1205,7 +1257,7 @@ export function Browser(): React.ReactElement {
                   marginRight: 6,
                 }}
               >
-                {isPrivate ? "◐" : showStart ? "⌕" : "🔒"}
+                {isPrivate ? "◐" : showStart ? "⌕" : "⛨"}
               </Text>
               <TextInput
                 value={editing ? address : ""}
@@ -1266,7 +1318,7 @@ export function Browser(): React.ReactElement {
         {/* Tab strip */}
         <View
           style={{
-            height: 38,
+            height: 40,
             flexDirection: "row",
             alignItems: "center",
             paddingHorizontal: 8,
@@ -1287,11 +1339,11 @@ export function Browser(): React.ReactElement {
                   key={t.id}
                   onPress={() => activate(t)}
                   style={{
-                    height: 28,
-                    maxWidth: 190,
-                    borderRadius: 8,
-                    marginRight: 6,
-                    paddingHorizontal: 9,
+                    height: 30,
+                    maxWidth: 200,
+                    borderRadius: 9,
+                    marginRight: 8,
+                    paddingHorizontal: 10,
                     flexDirection: "row",
                     alignItems: "center",
                     backgroundColor: isActive ? p.field : "transparent",
@@ -1358,9 +1410,23 @@ export function Browser(): React.ReactElement {
             <Text style={{ fontSize: 13, color: p.textMuted, marginRight: 8 }}>Find</Text>
             <TextInput
               value={findText}
-              onChangeText={async (v) => {
+              onChangeText={(v) => {
                 setFindText(v);
-                if (active) setFindResult(await client().find(active.id, v));
+                // Debounce: one daemon find per keystroke queued
+                // CLI execs behind each other and stale results
+                // could land after newer ones. 150 ms of quiet,
+                // and only the latest request may set state.
+                const seq = ++findSeqRef.current;
+                if (findTimerRef.current) clearTimeout(findTimerRef.current);
+                if (!active || v === "") {
+                  setFindResult(null);
+                  return;
+                }
+                const tabId = active.id;
+                findTimerRef.current = setTimeout(async () => {
+                  const result = await client().find(tabId, v);
+                  if (findSeqRef.current === seq) setFindResult(result);
+                }, 150);
               }}
               placeholder="Find in page"
               placeholderTextColor={p.textMuted}

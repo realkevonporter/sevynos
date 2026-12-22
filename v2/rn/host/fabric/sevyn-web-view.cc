@@ -316,6 +316,8 @@ struct SevynWebSession::Impl {
   std::thread worker;
   std::atomic<uint64_t> framesCopied{0};
   std::atomic<uint64_t> framesDropped{0};
+  // Superseded by a newer frame before copying (latest-wins).
+  std::atomic<uint64_t> framesSkipped_{0};
 
   // Connection-thread-only logging state.
   bool loggedFirstFrame = false;
@@ -607,9 +609,71 @@ struct SevynWebSession::Impl {
     }
   }
 
+  // Receive one packet. Returns bytes read, 0 on EOF, -1 on
+  // error/EAGAIN (errno preserved for the caller).
+  ssize_t recvPacket(
+      int fd, std::vector<char>& buf, int flags, std::string* text,
+      int* fds, int* nFds) {
+    *nFds = 0;
+    struct iovec iov{buf.data(), buf.size() - 1};
+    char control[CMSG_SPACE(sizeof(int) * 8)];
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    ssize_t n;
+    do {
+      n = recvmsg(fd, &msg, flags);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+      return n;
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level == SOL_SOCKET &&
+          cmsg->cmsg_type == SCM_RIGHTS) {
+        int count = (int)((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        count = std::min(count, 8);
+        std::memcpy(fds, CMSG_DATA(cmsg), sizeof(int) * (size_t)count);
+        *nFds = count;
+      }
+    }
+    *text = std::string(buf.data(), (size_t)n);
+    return n;
+  }
+
+  static bool isFramePacket(const std::string& text) {
+    std::string type;
+    return jsonStringField(text, "type", &type) && type == "frame";
+  }
+
+  // Release one frame back to the daemon (seq/tabId exactly as
+  // received). False when the send failed (dead connection).
+  bool sendRelease(const std::string& text) {
+    std::string frameTab;
+    double seqValue = -1;
+    jsonStringField(text, "tabId", &frameTab);
+    jsonNumberField(text, "seq", &seqValue);
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"type\":\"release\",\"tabId\":\"%s\",\"seq\":%lld}",
+        jsonEscape(frameTab).c_str(), (long long)seqValue);
+    return sendText(buf);
+  }
+
   // Receive packets until stop, a tab change, or a dead socket.
   // Returns false only when the socket died under us (the caller
   // logs the reconnect); true for stop/tab-change.
+  //
+  // Latest frame wins: copying a frame is the expensive step, and
+  // WPE produces frames faster than the CPU copy drains them
+  // during scroll/animation, so a naive one-packet-at-a-time loop
+  // paints an ever-staler backlog (the Browser lag Kevon felt on
+  // the GF65). After the first packet arrives, drain everything
+  // already queued without blocking, release superseded frames
+  // uncopied, and copy only the newest. The page on screen is
+  // then at most one copy behind the engine, never a queue deep.
   bool pump(int fd, const std::string& subscribedTab, std::vector<char>& buf) {
     while (!stop.load()) {
       if (currentTabId() != subscribedTab)
@@ -626,62 +690,74 @@ struct SevynWebSession::Impl {
       if ((pfd.revents & (POLLERR | POLLHUP)) != 0 &&
           (pfd.revents & POLLIN) == 0)
         return false;
-      int fds[8];
-      int nFds = 0;
-      struct iovec iov{buf.data(), buf.size() - 1};
-      char control[CMSG_SPACE(sizeof(int) * 8)];
-      struct msghdr msg{};
-      msg.msg_iov = &iov;
-      msg.msg_iovlen = 1;
-      msg.msg_control = control;
-      msg.msg_controllen = sizeof(control);
-      ssize_t n;
-      do {
-        n = recvmsg(fd, &msg, 0);
-      } while (n < 0 && errno == EINTR);
+      std::string pending;
+      int pendingFds[8];
+      int nPendingFds = 0;
+      bool havePending = false;
+      ssize_t n = recvPacket(fd, buf, 0, &pending, pendingFds, &nPendingFds);
       if (n <= 0)
         return false; // EOF / error: daemon gone or shutdown()
-      for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
-           cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET &&
-            cmsg->cmsg_type == SCM_RIGHTS) {
-          int count = (int)((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-          count = std::min(count, 8);
-          std::memcpy(fds, CMSG_DATA(cmsg), sizeof(int) * (size_t)count);
-          nFds = count;
-        }
+      havePending = isFramePacket(pending);
+      if (!havePending) {
+        for (int i = 0; i < nPendingFds; ++i)
+          close(pendingFds[i]);
+        nPendingFds = 0;
       }
-      std::string text(buf.data(), (size_t)n);
-      bool keepGoing = handlePacket(text, fds, nFds);
-      for (int i = 0; i < nFds; ++i)
-        close(fds[i]);
+      // Drain the queue: every newer frame supersedes the pending
+      // one, which is released without copying. Non-frame packets
+      // (tab-state / events — the shell reads those via the CLI)
+      // are acknowledged by ignoring them, as before.
+      // Cap the drain: a producer flooding faster than the
+      // release round-trip must not starve the copy forever —
+      // after 8 superseded frames, copy what we have; the next
+      // pump round drains again.
+      for (int drained = 0; drained < 8; ++drained) {
+        std::string text;
+        int fds[8];
+        int nFds = 0;
+        ssize_t m = recvPacket(fd, buf, MSG_DONTWAIT, &text, fds, &nFds);
+        if (m <= 0)
+          break; // queue empty (EAGAIN) or socket died mid-drain
+        if (!isFramePacket(text)) {
+          for (int i = 0; i < nFds; ++i)
+            close(fds[i]);
+          continue;
+        }
+        if (havePending) {
+          framesSkipped_.fetch_add(1);
+          bool released = sendRelease(pending);
+          for (int i = 0; i < nPendingFds; ++i)
+            close(pendingFds[i]);
+          if (!released) {
+            for (int i = 0; i < nFds; ++i)
+              close(fds[i]);
+            return false;
+          }
+        }
+        pending = std::move(text);
+        std::memcpy(pendingFds, fds, sizeof(int) * (size_t)nFds);
+        nPendingFds = nFds;
+        havePending = true;
+      }
+      if (!havePending)
+        continue;
+      bool keepGoing = handlePacket(pending, pendingFds, nPendingFds);
+      for (int i = 0; i < nPendingFds; ++i)
+        close(pendingFds[i]);
       if (!keepGoing)
         return false;
     }
     return true;
   }
 
-  // One daemon packet. Only frames need work; tab-state / event /
-  // the subscribe reply are the shell's surface (it reads them
-  // through the CLI), so they are acknowledged by ignoring them.
-  // Returns false when the release send failed (dead connection).
+  // Copy the newest frame, then release it — copied or dropped,
+  // the release always goes back (see the file header). Returns
+  // false when the release send failed (dead connection).
   bool handlePacket(const std::string& text, int* fds, int nFds) {
-    std::string type;
-    if (!jsonStringField(text, "type", &type) || type != "frame")
-      return true;
     std::string frameTab;
-    double seqValue = -1;
     jsonStringField(text, "tabId", &frameTab);
-    jsonNumberField(text, "seq", &seqValue);
     copyFrame(text, frameTab, fds, nFds);
-    // Release EVERY frame, copied or dropped — see the file
-    // header. The seq/tabId go back exactly as received.
-    char buf[256];
-    std::snprintf(
-        buf, sizeof(buf),
-        "{\"type\":\"release\",\"tabId\":\"%s\",\"seq\":%lld}",
-        jsonEscape(frameTab).c_str(), (long long)seqValue);
-    return sendText(buf);
+    return sendRelease(text);
   }
 
   void dropFrame(const std::string& reason) {
@@ -837,41 +913,104 @@ struct SevynWebSession::Impl {
     header->height = (uint32_t)dh;
     header->timestamp_ms = (uint64_t)nowMs();
     header->frame_no = frameNo + 1;
-    for (int y = 0; y < dh; ++y) {
-      int sy = (int)((int64_t)y * h / dh);
-      const uint8_t* srcRow = src + offset + (size_t)sy * (size_t)stride;
-      uint8_t* dstRow = dst + (size_t)y * (size_t)dw * 4;
-      for (int x = 0; x < dw; ++x) {
-        int sx = (int)((int64_t)x * w / dw);
-        const uint8_t* s = srcRow + (size_t)sx * 4;
-        uint8_t* d = dstRow + (size_t)x * 4;
-        uint8_t r, g, b, a;
-        switch (format) {
-          case SrcFormat::BgraPremul:
-            b = s[0]; g = s[1]; r = s[2]; a = s[3];
-            break;
-          case SrcFormat::RgbaPremul:
-            r = s[0]; g = s[1]; b = s[2]; a = s[3];
-            break;
-          case SrcFormat::Bgrx:
-            b = s[0]; g = s[1]; r = s[2]; a = 255;
-            break;
-          case SrcFormat::Rgbx:
-            r = s[0]; g = s[1]; b = s[2]; a = 255;
-            break;
+    // Pixel copy. The old loop divided per pixel (sx = x*w/dw in
+    // int64) and branched per channel — ~2M divisions a frame at
+    // 1080p. Now identity-size frames (the normal case) copy
+    // packed 32-bit pixels with an optional R/B swap, or memcpy
+    // rows when the format already matches; scaled frames
+    // precompute the source-column table once. Partial alpha is
+    // detected with OR/AND accumulators over the alpha byte (no
+    // false negatives; a transparent+opaque mix may false-positive
+    // into the un-premultiply pass, which then finds nothing) so
+    // opaque pages — the common case — never pay for it.
+    const bool premul = format == SrcFormat::BgraPremul ||
+        format == SrcFormat::RgbaPremul;
+    const bool swapRB = format == SrcFormat::BgraPremul ||
+        format == SrcFormat::Bgrx;
+    const bool forceAlpha = format == SrcFormat::Bgrx ||
+        format == SrcFormat::Rgbx;
+    // Packed loads need 4-byte-aligned source rows (true for
+    // every real DMA-BUF/SHM plane; the guard keeps a pathological
+    // stride/offset correct instead of faulting on strict-align
+    // hardware).
+    const bool packedOk = ((offset | (size_t)stride) & 3) == 0;
+    uint32_t anyAlpha = 0;
+    uint32_t allAlpha = 0xffffffffu;
+    auto convertPixel = [&](uint32_t px) -> uint32_t {
+      anyAlpha |= px;
+      allAlpha &= px;
+      if (swapRB)
+        px = (px & 0xff00ff00u) | ((px & 0x000000ffu) << 16) |
+            ((px >> 16) & 0x000000ffu);
+      if (forceAlpha)
+        px |= 0xff000000u;
+      return px;
+    };
+    if (dw == w && dh == h) {
+      for (int y = 0; y < dh; ++y) {
+        const uint8_t* srcRow = src + offset + (size_t)y * (size_t)stride;
+        uint8_t* dstRow = dst + (size_t)y * (size_t)dw * 4;
+        if (!swapRB && !forceAlpha) {
+          std::memcpy(dstRow, srcRow, (size_t)dw * 4);
+          if (premul) {
+            const uint32_t* sp =
+                reinterpret_cast<const uint32_t*>(dstRow);
+            for (int x = 0; x < dw; ++x) {
+              anyAlpha |= sp[x];
+              allAlpha &= sp[x];
+            }
+          }
+        } else if (packedOk) {
+          const uint32_t* sp =
+              reinterpret_cast<const uint32_t*>(srcRow);
+          uint32_t* dp = reinterpret_cast<uint32_t*>(dstRow);
+          for (int x = 0; x < dw; ++x)
+            dp[x] = convertPixel(sp[x]);
+        } else {
+          uint32_t* dp = reinterpret_cast<uint32_t*>(dstRow);
+          for (int x = 0; x < dw; ++x) {
+            uint32_t px;
+            std::memcpy(&px, srcRow + (size_t)x * 4, 4);
+            dp[x] = convertPixel(px);
+          }
         }
-        if (a != 255 && a != 0 &&
-            (format == SrcFormat::BgraPremul ||
-             format == SrcFormat::RgbaPremul)) {
-          // Un-premultiply into the segment's straight alpha.
-          r = (uint8_t)std::min(255u, (unsigned)r * 255u / a);
-          g = (uint8_t)std::min(255u, (unsigned)g * 255u / a);
-          b = (uint8_t)std::min(255u, (unsigned)b * 255u / a);
+      }
+    } else {
+      std::vector<int> srcX((size_t)dw);
+      for (int x = 0; x < dw; ++x)
+        srcX[(size_t)x] = (int)((int64_t)x * w / dw);
+      for (int y = 0; y < dh; ++y) {
+        int sy = (int)((int64_t)y * h / dh);
+        const uint8_t* srcRow = src + offset + (size_t)sy * (size_t)stride;
+        uint32_t* dp = reinterpret_cast<uint32_t*>(
+            dst + (size_t)y * (size_t)dw * 4);
+        if (packedOk) {
+          const uint32_t* sp =
+              reinterpret_cast<const uint32_t*>(srcRow);
+          for (int x = 0; x < dw; ++x)
+            dp[x] = convertPixel(sp[srcX[(size_t)x]]);
+        } else {
+          for (int x = 0; x < dw; ++x) {
+            uint32_t px;
+            std::memcpy(
+                &px, srcRow + (size_t)srcX[(size_t)x] * 4, 4);
+            dp[x] = convertPixel(px);
+          }
         }
-        d[0] = r;
-        d[1] = g;
-        d[2] = b;
-        d[3] = a;
+      }
+    }
+    if (premul && (anyAlpha >> 24) != 0 && (allAlpha >> 24) != 255) {
+      // Straight-alpha segment: un-premultiply partial-alpha
+      // pixels (rare — translucent page regions only).
+      size_t count = (size_t)dw * (size_t)dh;
+      for (size_t i = 0; i < count; ++i) {
+        uint8_t* d = dst + i * 4;
+        unsigned a = d[3];
+        if (a == 0 || a == 255)
+          continue;
+        d[0] = (uint8_t)std::min(255u, (unsigned)d[0] * 255u / a);
+        d[1] = (uint8_t)std::min(255u, (unsigned)d[1] * 255u / a);
+        d[2] = (uint8_t)std::min(255u, (unsigned)d[2] * 255u / a);
       }
     }
     cam_frame_end_write(header, seq);
@@ -890,11 +1029,12 @@ struct SevynWebSession::Impl {
         frameNo % 300 == 0) {
       logLine(
           "SEVYN_WEB frame tag=%d id=%d tab=%s kind=%s %dx%d "
-          "frame_no=%llu copied=%llu dropped=%llu",
+          "frame_no=%llu copied=%llu dropped=%llu skipped=%llu",
           (int)tag, frameId, frameTab.c_str(), kind.c_str(), dw, dh,
           (unsigned long long)frameNo,
           (unsigned long long)framesCopied.load(),
-          (unsigned long long)framesDropped.load());
+          (unsigned long long)framesDropped.load(),
+          (unsigned long long)framesSkipped_.load());
       loggedFirstFrame = true;
       lastFrameW = dw;
       lastFrameH = dh;
