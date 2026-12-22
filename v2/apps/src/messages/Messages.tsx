@@ -54,18 +54,30 @@
 //     driver, same begin/exchange, same PKCE; the app never
 //     sees the password. The Matrix fallback is unchanged.
 //
-// Gaps the mockup wants but the device cannot render yet (see
-// README.md for the full list — each is a missing asset, not a
-// redesign choice):
+// 1.2.0 modernization (2026-12-22): real RN modules only — the
+// conversation and thread lists are virtualized FlatLists (the
+// vendored RN VirtualizedList under Fabric, MVCP pin-to-newest),
+// rows/bubbles are memoized, every control is an @expo/vector-icons
+// glyph (refresh/call/videocam/attach/send/search/back) with a
+// pressed state, bubbles group with date separators, the composer
+// is multiline with a send enable state, new-message is an overlay
+// sheet with an isolated entrance clock, narrow windows navigate
+// list -> thread with a back button, and a scroll-to-bottom pill
+// appears when the reader scrolls up. Pure derivations live in
+// messages-lib.ts (unit-tested). No shims: nothing here imports
+// reanimated/gesture-handler/bottom-sheet/safe-area/screens/svg/
+// skia/expo-blur stubs or core Animated.
+//
+// Remaining honest gaps (missing backends, not redesign choices):
 //   - Avatar gradients: the host painter has no gradient fill,
 //     so the port uses the mockup gradient's first stop as a
 //     solid fill (same hue, deterministic per room).
-//   - Refresh / Voice / Video are text buttons: no refresh,
-//     phone, or video symbol PNG is staged (build_icons.py).
 //   - Attach shows an honest "not available yet" note: no
 //     file-send verb exists.
 //   - The unread badge renders only when the room carries an
 //     unread count; commsd does not report one yet.
+//   - No typing indicator / reactions / read receipts: the
+//     backend has no verbs for them, so none are fabricated.
 
 import * as React from "react";
 import {
@@ -73,11 +85,29 @@ import {
   Text,
   Pressable,
   ScrollView,
+  FlatList,
   TextInput,
   useWindowDimensions,
+  type FlatListHandle,
+  type NativeScrollEvent,
   type TextStyle,
   type ViewStyle,
 } from "react-native";
+import {
+  avatarColorFor,
+  buildThreadRows,
+  canSend,
+  composerHeight,
+  decryptionBody,
+  filterRooms,
+  formatMessageTime,
+  isNearBottom,
+  totalUnread,
+  unreadLabel,
+  type Msg,
+  type Room,
+  type ThreadRow,
+} from "./messages-lib";
 import { runCli, runCliAsync } from "./cli";
 import { resolveAccent, stateStyle, tokens, typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
@@ -91,32 +121,6 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
-type Room = {
-  roomId: string;
-  name: string;
-  encrypted: boolean;
-  members: string[];
-  lastMessage: { sender: string; body: string; ts: number } | null;
-  // Unread count when the backend reports one (commsd does not
-  // yet — the badge renders only when the field is present).
-  unreadCount?: number;
-};
-type Msg = {
-  eventId: string;
-  sender: string;
-  type: string;
-  encrypted: boolean;
-  decrypted: boolean;
-  body: string | null;
-  ts: number;
-  // Phase 2 Step 1 fields (commsd PR #477): present on a current
-  // daemon, absent on an older one — the bubble treats absence as
-  // "unknown", i.e. the old behaviour, never as a failure.
-  decryptionFailureReason?: string | null;
-  isBeingDecrypted?: boolean;
-  session_id?: string | null;
-  sender_key?: string | null;
-};
 type Status = {
   loggedIn: boolean;
   userId: string | null;
@@ -206,88 +210,6 @@ type CommsHost = {
   subscribeComms?: (onEvent: (ev: CommsTimelineEvent) => void) => () => void;
 };
 
-/** A message time as HH:MM today, M/D HH:MM before that — manual
- * padding, no locale calls (the host is Hermes). */
-function formatMessageTime(ts: number): string {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number): string => (n < 10 ? "0" + n : "" + n);
-  const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return hm;
-  return d.getMonth() + 1 + "/" + d.getDate() + " " + hm;
-}
-
-/** A day separator label: "Today", "Yesterday", else M/D. */
-function dayLabel(ts: number): string {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  const now = new Date();
-  const startOf = (x: Date): Date => new Date(x.getFullYear(), x.getMonth(), x.getDate());
-  const dayMs = 24 * 60 * 60 * 1000;
-  const diff = Math.round((startOf(now).getTime() - startOf(d).getTime()) / dayMs);
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Yesterday";
-  return d.getMonth() + 1 + "/" + d.getDate();
-}
-
-/** A sender id as the short handle shown on a bubble — the local
- * part of a Sevyn ID ("@bob:sevynid.com" → "bob"). The full id
- * stays the identity; this is display only. */
-function shortSender(sender: string): string {
-  if (sender.startsWith("@")) {
-    const bare = sender.slice(1);
-    const colon = bare.indexOf(":");
-    return colon >= 0 ? bare.slice(0, colon) : bare;
-  }
-  return sender;
-}
-
-// Avatar fills: the mockup's avatars are 140° gradients
-// (c1 #7a7ae0→#4a4ac4, c2 #f08a6b→#d95d43, c3 #3db8a6→#1d7f73,
-// c4 #e06ba8→#b23a7d, c5 #5aa9e6→#2f6fb3). The host painter has no
-// gradient fill, so the port uses each gradient's FIRST stop as a
-// solid fill — same hue family, deterministic per room (a simple
-// hash of the room id, so a room keeps its colour across mounts).
-const AVATAR_GRADIENT_STARTS = ["#7a7ae0", "#f08a6b", "#3db8a6", "#e06ba8", "#5aa9e6"];
-function avatarColorFor(roomId: string): string {
-  let h = 0;
-  for (let i = 0; i < roomId.length; i++) h = (h * 31 + roomId.charCodeAt(i)) >>> 0;
-  return AVATAR_GRADIENT_STARTS[h % AVATAR_GRADIENT_STARTS.length];
-}
-
-/** The honest bubble body (D2). A decrypted message shows its
- * body. An encrypted message with no body yet is either still
- * decrypting (the daemon says so — keep the old string) or
- * permanently failed (the daemon names a failure reason — say
- * so plainly, never perpetual "still decrypting…"). When the
- * daemon predates the failure fields, both are absent: fall
- * back to the old string, exactly as the reconciler version did.
- * The last case — not pending, no named reason, no body — is a
- * decrypted event with no displayable text (a reaction, a
- * membership event, …): the SDK sets a reason on every real
- * decryption failure, so there is no failure to name here, and
- * the bubble renders empty (the meta line still shows), the
- * same as the reconciler renders a bodiless clear event. */
-function decryptionBody(m: Msg): string {
-  if (m.body !== null) return m.body;
-  if (!m.encrypted) return "";
-  if (m.isBeingDecrypted === true) return "Encrypted — still decrypting…";
-  if (typeof m.decryptionFailureReason === "string" && m.decryptionFailureReason) {
-    return "Couldn't decrypt — key unavailable";
-  }
-  if (m.isBeingDecrypted === false) {
-    // Not pending, no named failure, no body: a decrypted event
-    // with no text (see above) — nothing to claim.
-    return "";
-  }
-  return "Encrypted — still decrypting…";
-}
-
 /** The style table's shape, key by key: Text keys are
  * TextStyle, everything else ViewStyle. The annotation matters —
  * without it the object literal's string values widen to `string`
@@ -309,20 +231,15 @@ type MessagesStyles = {
   note: TextStyle;
   notice: TextStyle;
   messagesRoot: ViewStyle;
-  messagesRootNarrow: ViewStyle;
   listPane: ViewStyle;
   listPaneNarrow: ViewStyle;
   listHeader: ViewStyle;
   listHeaderRow: ViewStyle;
-  headerRefreshButton: ViewStyle;
-  headerRefreshText: TextStyle;
   loginLine: TextStyle;
   searchWrap: ViewStyle;
   searchRow: ViewStyle;
   searchInput: TextStyle;
   plusButton: ViewStyle;
-  newMsgPopoverWrap: ViewStyle;
-  newMsgPopover: ViewStyle;
   newMsgInput: TextStyle;
   newMsgButtons: ViewStyle;
   newMsgPrimary: ViewStyle;
@@ -330,20 +247,15 @@ type MessagesStyles = {
   newMsgCancel: ViewStyle;
   newMsgCancelText: TextStyle;
   listScroll: ViewStyle;
-  listScrollNarrow: ViewStyle;
   listEmpty: ViewStyle;
   listFooter: ViewStyle;
   threadPane: ViewStyle;
   threadHeader: ViewStyle;
   threadHeaderTitle: ViewStyle;
   threadHeaderSub: TextStyle;
-  callButton: ViewStyle;
-  callButtonText: TextStyle;
   threadScroll: ViewStyle;
   threadContent: ViewStyle;
   threadEmpty: ViewStyle;
-  daySeparator: TextStyle;
-  cluster: ViewStyle;
   sender: TextStyle;
   hairline: ViewStyle;
   roomSelected: ViewStyle;
@@ -367,7 +279,29 @@ type MessagesStyles = {
   attachButton: ViewStyle;
   composerInput: TextStyle;
   sendButton: ViewStyle;
-  sendText: TextStyle;
+  pressedFill: ViewStyle;
+  pressedDim: ViewStyle;
+  iconButton: ViewStyle;
+  backButton: ViewStyle;
+  threadAvatar: ViewStyle;
+  threadWrap: ViewStyle;
+  searchClear: ViewStyle;
+  roomNameUnread: TextStyle;
+  roomPreviewUnread: TextStyle;
+  roomTimeUnread: TextStyle;
+  dayPillWrap: ViewStyle;
+  dayPill: ViewStyle;
+  dayPillText: TextStyle;
+  emptyIconWrap: ViewStyle;
+  emptyTitle: TextStyle;
+  emptyBody: TextStyle;
+  scrollBottomPill: ViewStyle;
+  scrollBottomText: TextStyle;
+  sheetBackdrop: ViewStyle;
+  sheetBackdropTap: ViewStyle;
+  sheetCard: ViewStyle;
+  sheetTitle: TextStyle;
+  sheetHint: TextStyle;
   authCard: ViewStyle;
   authPrimaryButton: ViewStyle;
   authPrimaryText: TextStyle;
@@ -443,9 +377,6 @@ function messagesStyles(
       flexDirection: "row",
       backgroundColor: colors.appBody,
     },
-    messagesRootNarrow: {
-      flexDirection: "column",
-    },
     listPane: {
       width: 300,
       backgroundColor: colors.sunken,
@@ -463,21 +394,6 @@ function messagesStyles(
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "space-between",
-    },
-    headerRefreshButton: {
-      backgroundColor: colors.hover,
-      borderRadius: 6,
-      paddingTop: 4,
-      paddingBottom: 4,
-      paddingLeft: 10,
-      paddingRight: 10,
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    headerRefreshText: {
-      color: colors.textPrimary,
-      ...typeStyle("title3"),
-      fontWeight: "600",
     },
     loginLine: {
       fontSize: 12.5,
@@ -498,7 +414,7 @@ function messagesStyles(
       flexDirection: "row",
       alignItems: "center",
       backgroundColor: colors.elevated,
-      borderRadius: 6,
+      borderRadius: 10,
       paddingLeft: 10,
       paddingRight: 10,
       height: 32,
@@ -519,20 +435,10 @@ function messagesStyles(
       justifyContent: "center",
       marginLeft: 8,
     },
-    newMsgPopoverWrap: {
-      paddingLeft: 14,
-      paddingRight: 14,
-    },
-    newMsgPopover: {
-      backgroundColor: colors.elevated,
-      borderRadius: 12,
-      padding: 12,
-      marginTop: 8,
-    },
     newMsgInput: {
       backgroundColor: colors.sunken,
-      borderRadius: 6,
-      height: 32,
+      borderRadius: 10,
+      height: 40,
       paddingLeft: 10,
       paddingRight: 10,
       ...typeStyle("body"),
@@ -567,18 +473,6 @@ function messagesStyles(
       color: colors.textPrimary,
     },
     listScroll: { flex: 1 },
-    // Narrow (≤680px): the list pane is a column child with no
-    // definite height, so a flex:1 ScrollView inside it collapses
-    // (the pane sizes to ~210px and the footer + thread pane
-    // overlap rows 2–3 — found by the headless narrow run). The
-    // pane must size to its content, so in narrow mode the row
-    // ScrollView takes NO flex at all — flex:1 sets flexBasis 0,
-    // and Yoga lets flexBasis override height, so {flex:1,
-    // height:195} still collapses — and instead the exact height
-    // of the 3 shown rows (3 × 65px: 64px row + 1px hairline),
-    // letting the pane grow around it (measured pane total 397px
-    // at 600px wide: header + search + 195 + footer).
-    listScrollNarrow: { height: 195 },
     listEmpty: { padding: 16 },
     listFooter: {
       paddingLeft: 16,
@@ -591,7 +485,7 @@ function messagesStyles(
       backgroundColor: colors.appBody,
     },
     threadHeader: {
-      height: 52,
+      height: 56,
       flexDirection: "row",
       alignItems: "center",
       paddingLeft: 16,
@@ -603,21 +497,6 @@ function messagesStyles(
     threadHeaderSub: {
       ...typeStyle("callout"),
       color: colors.textMuted,
-    },
-    callButton: {
-      backgroundColor: colors.hover,
-      borderRadius: 6,
-      height: 32,
-      paddingLeft: 12,
-      paddingRight: 12,
-      alignItems: "center",
-      justifyContent: "center",
-      marginLeft: 8,
-    },
-    callButtonText: {
-      ...typeStyle("callout"),
-      fontWeight: "600",
-      color: colors.textPrimary,
     },
     threadScroll: { flex: 1 },
     threadContent: {
@@ -632,15 +511,6 @@ function messagesStyles(
       justifyContent: "center",
       padding: 24,
     },
-    daySeparator: {
-      fontSize: 11,
-      fontWeight: "600",
-      color: colors.textMuted,
-      textAlign: "center",
-      marginTop: 2,
-      marginBottom: 12,
-    },
-    cluster: { marginBottom: 12 },
     sender: {
       fontSize: 11.5,
       fontWeight: "600",
@@ -674,13 +544,15 @@ function messagesStyles(
       marginLeft: 8,
     },
     unreadBadge: {
-      width: 18,
-      height: 18,
-      borderRadius: 9,
+      minWidth: 20,
+      height: 20,
+      borderRadius: 10,
       backgroundColor: accentFill,
       alignItems: "center",
       justifyContent: "center",
       marginLeft: 8,
+      paddingLeft: 6,
+      paddingRight: 6,
     },
     unreadBadgeText: {
       fontSize: 10.5,
@@ -701,12 +573,12 @@ function messagesStyles(
     },
     bubbleMe: {
       backgroundColor: accentFill,
-      borderRadius: 12,
+      borderRadius: 18,
       paddingTop: 8,
       paddingBottom: 8,
-      paddingLeft: 12,
-      paddingRight: 12,
-      marginBottom: 4,
+      paddingLeft: 13,
+      paddingRight: 13,
+      marginBottom: 3,
       alignSelf: "flex-end",
       maxWidth: "72%",
     },
@@ -714,12 +586,12 @@ function messagesStyles(
       backgroundColor: colors.sunken,
       borderColor: colors.border,
       borderWidth: 1,
-      borderRadius: 12,
+      borderRadius: 18,
       paddingTop: 8,
       paddingBottom: 8,
-      paddingLeft: 12,
-      paddingRight: 12,
-      marginBottom: 4,
+      paddingLeft: 13,
+      paddingRight: 13,
+      marginBottom: 3,
       alignSelf: "flex-start",
       maxWidth: "72%",
     },
@@ -739,7 +611,7 @@ function messagesStyles(
     composerBar: {
       minHeight: 60,
       flexDirection: "row",
-      alignItems: "center",
+      alignItems: "flex-end",
       backgroundColor: colors.surface,
       paddingTop: 10,
       paddingBottom: 10,
@@ -747,35 +619,154 @@ function messagesStyles(
       paddingRight: 14,
     },
     attachButton: {
-      width: 32,
-      height: 32,
+      width: 36,
+      height: 36,
+      borderRadius: 18,
       alignItems: "center",
       justifyContent: "center",
-      marginRight: 10,
+      marginRight: 6,
     },
     composerInput: {
       flex: 1,
-      height: 36,
+      minHeight: 36,
       backgroundColor: colors.sunken,
-      borderRadius: 6,
-      paddingLeft: 12,
-      paddingRight: 12,
+      borderRadius: 18,
+      paddingLeft: 14,
+      paddingRight: 14,
+      paddingTop: 8,
+      paddingBottom: 8,
       ...typeStyle("body"),
       color: colors.textPrimary,
-      marginRight: 10,
+      marginRight: 8,
     },
     sendButton: {
       backgroundColor: accentFill,
-      borderRadius: 6,
+      borderRadius: 18,
+      width: 36,
       height: 36,
-      paddingLeft: 14,
-      paddingRight: 14,
       alignItems: "center",
       justifyContent: "center",
     },
-    sendText: {
+    pressedFill: { backgroundColor: colors.hover },
+    pressedDim: { opacity: 0.8 },
+    iconButton: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      backgroundColor: colors.hover,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    backButton: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: 2,
+    },
+    threadAvatar: { marginRight: 10 },
+    threadWrap: { flex: 1, position: "relative" },
+    searchClear: {
+      width: 26,
+      height: 26,
+      borderRadius: 13,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    roomNameUnread: { fontWeight: "700" },
+    roomPreviewUnread: { color: colors.textPrimary, fontWeight: "600" },
+    roomTimeUnread: { color: accentFill, fontWeight: "700" },
+    dayPillWrap: { alignItems: "center", marginTop: 6, marginBottom: 12 },
+    dayPill: {
+      backgroundColor: colors.sunken,
+      borderRadius: 10,
+      paddingLeft: 10,
+      paddingRight: 10,
+      paddingTop: 3,
+      paddingBottom: 3,
+    },
+    dayPillText: { fontSize: 11, fontWeight: "600", color: colors.textMuted },
+    emptyIconWrap: {
+      width: 56,
+      height: 56,
+      borderRadius: 28,
+      backgroundColor: colors.sunken,
+      alignItems: "center",
+      justifyContent: "center",
+      alignSelf: "center",
+      marginBottom: 12,
+    },
+    emptyTitle: {
       ...typeStyle("headline"),
-      color: accentOnFill,
+      color: colors.textPrimary,
+      textAlign: "center",
+      marginBottom: 4,
+    },
+    emptyBody: {
+      ...typeStyle("body"),
+      color: colors.textSecondary,
+      textAlign: "center",
+    },
+    scrollBottomPill: {
+      position: "absolute",
+      right: 16,
+      bottom: 14,
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: colors.elevated,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 17,
+      minWidth: 34,
+      height: 34,
+      paddingLeft: 10,
+      paddingRight: 10,
+      justifyContent: "center",
+      zIndex: 2,
+    },
+    scrollBottomText: {
+      ...typeStyle("callout"),
+      fontWeight: "600",
+      color: colors.textPrimary,
+      marginLeft: 5,
+    },
+    sheetBackdrop: {
+      position: "absolute",
+      left: 0,
+      right: 0,
+      top: 0,
+      bottom: 0,
+      backgroundColor: "rgba(0,0,0,0.45)",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 20,
+      zIndex: 10,
+    },
+    sheetBackdropTap: {
+      position: "absolute",
+      left: 0,
+      right: 0,
+      top: 0,
+      bottom: 0,
+    },
+    sheetCard: {
+      width: "100%",
+      maxWidth: 420,
+      backgroundColor: colors.elevated,
+      borderRadius: 16,
+      padding: 18,
+    },
+    sheetTitle: {
+      ...typeStyle("title2"),
+      fontWeight: "700",
+      color: colors.textPrimary,
+      marginBottom: 4,
+    },
+    sheetHint: {
+      ...typeStyle("body"),
+      color: colors.textSecondary,
+      marginBottom: 12,
     },
     // Sign-in (redesign, REPORT §3): the Sevyn ID card is a
     // centered card capped at 420px; the Matrix fallback keeps its
@@ -813,15 +804,24 @@ function messagesStyles(
   };
 }
 
-/** The style table for one component, from its theme. */
-function useMessagesStyles() {
+/** The style table for one component, from its theme. Memoized on
+ * mode + accent so its identity is stable across renders — the
+ * memoized conversation rows and bubbles compare it by reference,
+ * and a fresh table per render would defeat them. */
+function useMessagesStyles(): MessagesStyles {
   const { mode, colors, accent, accentFill } = useTheme();
-  return messagesStyles(
-    colors,
-    accentFill,
-    resolveAccent(accent, mode).onFill,
-    tokens.color.danger[mode],
-    stateStyle(mode, "active", accent).backgroundColor || colors.hover,
+  return React.useMemo(
+    () =>
+      messagesStyles(
+        colors,
+        accentFill,
+        resolveAccent(accent, mode).onFill,
+        tokens.color.danger[mode],
+        stateStyle(mode, "active", accent).backgroundColor || colors.hover,
+      ),
+    // colors/accentFill derive from mode + accent.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mode, accent],
   );
 }
 
@@ -1078,52 +1078,236 @@ type MessagesTwoPaneProps = {
   setQuery: (s: string) => void;
 };
 
-/** Messages in the redesign (REPORT §3 + rendered mockup): the
- * room list on the left, the open thread on the right — both
- * visible at once, so opening a room never leaves the list. The
- * sidebar is dense edge-to-edge 64px rows (avatar, name, preview,
- * timestamp) with hairline separators instead of padded cards;
- * "New message" lives behind the plus button as a popover; the
- * thread groups bubbles into clusters (sender name + meta once
- * per cluster) under day separators and pins the composer to the
- * thread bottom. The header keeps the one Refresh (the mount +
- * Refresh reads stay the fallback when the host push feed is
- * absent). No Matrix branding here: the signed-in line shows the
- * Sevyn ID handle only, never the homeserver URL.
+/** A Pressable with a real pressed state. The host delivers
+ * onTouchStart/onTouchEnd, so Pressability press-in/out are real
+ * on SevynOS (same pattern as the Browser toolbar). The pressed
+ * fill is the palette's hover fill — no separate pressed token
+ * exists (stateStyle: pressed IS the hover fill). */
+function Pressed(props: {
+  style: ViewStyle | ViewStyle[];
+  pressedStyle: ViewStyle;
+  onPress: () => void;
+  disabled?: boolean;
+  accessibilityLabel?: string;
+  testID?: string;
+  children: React.ReactNode;
+}): React.ReactElement {
+  const [pressed, setPressed] = React.useState<boolean>(false);
+  const base = Array.isArray(props.style) ? props.style : [props.style];
+  const style: ViewStyle[] = [...base];
+  if (pressed && !props.disabled) style.push(props.pressedStyle);
+  if (props.disabled) style.push({ opacity: 0.45 });
+  return (
+    <Pressable
+      style={style}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel}
+      testID={props.testID}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
+      onPress={props.onPress}
+    >
+      {props.children}
+    </Pressable>
+  );
+}
+
+/** One conversation row (memoized: typing in search/composer must
+ * not re-render every row). 64px edge-to-edge, avatar, name +
+ * preview, time, unread pill when the backend reports a count. */
+const RoomRow = React.memo(function RoomRow(props: {
+  room: Room;
+  selected: boolean;
+  S: MessagesStyles;
+  iconColor: string;
+  onOpen: (id: string) => void;
+}): React.ReactElement {
+  const { room: r, S } = props;
+  const initial = (r.name || "?").charAt(0).toUpperCase();
+  const unread = typeof r.unreadCount === "number" && r.unreadCount > 0;
+  return (
+    <Pressed
+      style={props.selected ? [S.roomRow, S.roomSelected] : S.roomRow}
+      pressedStyle={S.pressedFill}
+      accessibilityLabel={"Open conversation " + r.name}
+      onPress={() => props.onOpen(r.roomId)}
+    >
+      <View style={[S.avatar, { backgroundColor: avatarColorFor(r.roomId) }]}>
+        <Text style={S.avatarText}>{initial}</Text>
+      </View>
+      <View style={S.roomTextCol}>
+        <View style={S.roomNameRow}>
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center" }}>
+            <Text
+              style={unread ? [S.roomName, S.roomNameUnread] : S.roomName}
+              numberOfLines={1}
+            >
+              {r.name}
+            </Text>
+            {r.encrypted ? (
+              <VectorIcon
+                name="lock-closed"
+                size={11}
+                color={props.iconColor}
+                style={{ marginLeft: 5 }}
+              />
+            ) : null}
+          </View>
+          {r.lastMessage ? (
+            <Text style={unread ? [S.roomTime, S.roomTimeUnread] : S.roomTime}>
+              {formatMessageTime(r.lastMessage.ts)}
+            </Text>
+          ) : null}
+        </View>
+        <View style={S.roomNameRow}>
+          <View style={{ flex: 1 }}>
+            <Text
+              style={unread ? [S.roomPreview, S.roomPreviewUnread] : S.roomPreview}
+              numberOfLines={1}
+            >
+              {r.lastMessage ? r.lastMessage.body : "No messages yet"}
+            </Text>
+          </View>
+          {unread ? (
+            <View style={S.unreadBadge}>
+              <Text style={S.unreadBadgeText}>{unreadLabel(r.unreadCount || 0)}</Text>
+            </View>
+          ) : null}
+        </View>
+      </View>
+    </Pressed>
+  );
+});
+
+/** One grouped bubble (memoized). Grouped corners: the tail
+ * corner (bottom-right own / bottom-left theirs) tightens only on
+ * the cluster's last bubble; the meta line rides that bubble. */
+const BubbleRow = React.memo(function BubbleRow(props: {
+  row: Extract<ThreadRow, { kind: "bubble" }>;
+  S: MessagesStyles;
+}): React.ReactElement {
+  const { row, S } = props;
+  const tail = row.lastInCluster ? 6 : 18;
+  const shape: ViewStyle = row.mine
+    ? { borderBottomRightRadius: tail, marginBottom: row.lastInCluster ? 10 : 3 }
+    : { borderBottomLeftRadius: tail, marginBottom: row.lastInCluster ? 10 : 3 };
+  return (
+    <View style={[row.mine ? S.bubbleMe : S.bubbleThem, shape]}>
+      <Text selectable style={row.mine ? S.bubbleTextMe : S.bubbleTextThem}>
+        {decryptionBody(row.msg)}
+      </Text>
+      {row.lastInCluster && row.meta ? (
+        <Text style={row.mine ? S.bubbleMetaMe : S.bubbleMetaThem}>{row.meta}</Text>
+      ) : null}
+    </View>
+  );
+});
+
+/** The new-message overlay sheet. Its entrance clock is isolated
+ * in this component (setTimeout steps, no setInterval, no core
+ * Animated): only the sheet re-renders while it slides/fades in,
+ * never the lists behind it. */
+function NewMessageSheet(props: {
+  S: MessagesStyles;
+  dmTarget: string;
+  error: string;
+  onChangeTarget: (s: string) => void;
+  onStart: () => void;
+  onCancel: () => void;
+}): React.ReactElement {
+  const { S } = props;
+  const [progress, setProgress] = React.useState<number>(0);
+  React.useEffect(() => {
+    let step = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = (): void => {
+      step += 1;
+      setProgress(Math.min(1, step / 10));
+      if (step < 10) timer = setTimeout(tick, 16);
+    };
+    timer = setTimeout(tick, 16);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, []);
+  return (
+    <View style={S.sheetBackdrop}>
+      <Pressable style={S.sheetBackdropTap} onPress={props.onCancel} />
+      <View
+        style={[
+          S.sheetCard,
+          { opacity: progress, transform: [{ translateY: (1 - progress) * 24 }] },
+        ]}
+      >
+        <Text style={S.sheetTitle}>New message</Text>
+        <Text style={S.sheetHint}>
+          Enter a Sevyn ID or Matrix ID to start an encrypted conversation.
+        </Text>
+        <TextInput
+          style={S.newMsgInput}
+          placeholder="@friend:sevynid.com"
+          value={props.dmTarget}
+          onChangeText={props.onChangeTarget}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="go"
+          onSubmitEditing={props.onStart}
+        />
+        {props.error ? <Text style={S.error}>{props.error}</Text> : null}
+        <View style={S.newMsgButtons}>
+          <Pressed
+            style={S.newMsgPrimary}
+            pressedStyle={S.pressedDim}
+            disabled={!props.dmTarget.trim()}
+            onPress={props.onStart}
+          >
+            <Text style={S.newMsgPrimaryText}>New message</Text>
+          </Pressed>
+          <Pressed
+            style={S.newMsgCancel}
+            pressedStyle={S.pressedFill}
+            onPress={props.onCancel}
+          >
+            <Text style={S.newMsgCancelText}>Cancel</Text>
+          </Pressed>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** Messages 1.2.0: virtualized conversation + thread lists (real
+ * RN FlatList under Fabric), memoized rows/bubbles, vector icons,
+ * pressed states, grouped bubbles with date separators, multiline
+ * composer, new-message overlay sheet, and narrow list→thread
+ * navigation with a back button. The thread pins to the newest
+ * message (MVCP + content-size pin while at the bottom) and shows
+ * a scroll-to-bottom pill when the reader has scrolled up.
  *
  * Read state, honestly: `sevyn comms messages` carries no read
- * receipts, so an own message shows "Sent" (it is on the server
- * timeline — confirmed, not guessed) rather than a fabricated
- * "Read". True read receipts need a receipt verb — follow-up.
- *
- * Hover tint is not implemented: the host delivers no
- * pointer-hover events to Pressable, so a row cannot tint on
- * hover; the accent-tint selection is the live state. */
+ * receipts, so an own message shows "Sent" rather than a
+ * fabricated "Read". No typing indicator or reactions either —
+ * the backend has no verbs for them. */
 function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
   const S = useMessagesStyles();
   const { mode, colors, accent } = useTheme();
-  // Search glyph follows the surface theme; the plus is the
-  // accent's on-fill colour on the violet circle in both modes.
+  const accentOnFill = resolveAccent(accent, mode).onFill;
   const selectedRoom = props.roomId
     ? props.rooms.find((r) => r.roomId === props.roomId) || null
     : null;
-  const needle = props.query.trim().toLowerCase();
-  const visibleRooms = needle
-    ? props.rooms.filter(
-        (r) =>
-          r.name.toLowerCase().includes(needle) ||
-          (r.lastMessage ? r.lastMessage.body.toLowerCase().includes(needle) : false),
-      )
-    : props.rooms;
-  // Mobile (≤680px, the mockup's stacked panes): the sidebar is
-  // full-width and shows the first 3 rows only; the thread stacks
-  // below it.
-  const shownRooms = props.narrow ? visibleRooms.slice(0, 3) : visibleRooms;
-  // New message lives behind the plus button: the popover opens
-  // on plus, and closes when the DM succeeds — the pending ref
-  // watches the DM target clear (startDm clears it only on
-  // success), so a failed start leaves the popover open with the
-  // error in the sidebar footer. Cancel closes without sending.
+  const visibleRooms = React.useMemo(
+    () => filterRooms(props.rooms, props.query),
+    [props.rooms, props.query],
+  );
+  const unreadTotal = React.useMemo(() => totalUnread(props.rooms), [props.rooms]);
+  const threadRows = React.useMemo(
+    () => buildThreadRows(props.messages, props.status.userId),
+    [props.messages, props.status.userId],
+  );
+
+  // New-message sheet: opens on plus; closes when the DM succeeds
+  // (startDm clears the target only on success, so a failed start
+  // leaves the sheet open with the error inside it).
   const [newMsgOpen, setNewMsgOpen] = React.useState<boolean>(false);
   const dmPendingRef = React.useRef<boolean>(false);
   React.useEffect(() => {
@@ -1132,168 +1316,266 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
       setNewMsgOpen(false);
     }
   }, [props.dmTarget]);
-  // Group the open thread by day, then by consecutive sender
-  // into a cluster: the day separator + sender name + meta render
-  // once per group, not per bubble.
-  type Cluster = { sender: string; mine: boolean; items: Msg[] };
-  type DayGroup = { label: string; clusters: Cluster[] };
-  const dayGroups: DayGroup[] = [];
-  for (const m of props.messages) {
-    const label = dayLabel(m.ts);
-    let day = dayGroups[dayGroups.length - 1];
-    if (!day || day.label !== label) {
-      day = { label, clusters: [] };
-      dayGroups.push(day);
-    }
-    const mine = m.sender === props.status.userId;
-    const last = day.clusters[day.clusters.length - 1];
-    if (last && last.sender === m.sender && last.mine === mine) {
-      last.items.push(m);
-    } else {
-      day.clusters.push({ sender: m.sender, mine, items: [m] });
-    }
-  }
 
-  return (
-    <View style={props.narrow ? [S.messagesRoot, S.messagesRootNarrow] : S.messagesRoot}>
-      <View style={props.narrow ? [S.listPane, S.listPaneNarrow] : S.listPane}>
-        <View style={S.listHeader}>
-          <View style={S.listHeaderRow}>
-            <Text style={S.title}>Messages</Text>
-            <Pressable style={S.headerRefreshButton} onPress={props.onRefresh}>
-              <Text style={S.headerRefreshText}>Refresh</Text>
-            </Pressable>
-          </View>
-          <Text style={S.loginLine} numberOfLines={1}>
-            Logged in as {props.status.sevynIdHandle || props.status.userId}
-          </Text>
-        </View>
-        <View style={S.searchWrap}>
-          <View style={S.searchRow}>
-<VectorIcon name="search" size={16} color={colors.textPrimary} />
-            <TextInput
-              style={S.searchInput}
-              placeholder="Search conversations"
-              value={props.query}
-              onChangeText={props.setQuery}
-            />
-          </View>
-          <Pressable style={S.plusButton} onPress={() => setNewMsgOpen((o) => !o)}>
-<VectorIcon name="add" size={16} color={resolveAccent(accent, mode).onFill} />
-          </Pressable>
-        </View>
-        {newMsgOpen ? (
-          <View style={S.newMsgPopoverWrap}>
-            <View style={S.newMsgPopover}>
-              <TextInput
-                style={S.newMsgInput}
-                placeholder="@friend:sevynid.com"
-                value={props.dmTarget}
-                onChangeText={props.setDmTarget}
-              />
-              <View style={S.newMsgButtons}>
-                <Pressable
-                  style={S.newMsgPrimary}
-                  onPress={() => {
-                    if (!props.dmTarget.trim()) {
-                      props.onStartDm();
-                      return;
-                    }
-                    dmPendingRef.current = true;
-                    props.onStartDm();
-                  }}
-                >
-                  <Text style={S.newMsgPrimaryText}>New message</Text>
-                </Pressable>
-                <Pressable
-                  style={S.newMsgCancel}
-                  onPress={() => {
-                    dmPendingRef.current = false;
-                    props.setDmTarget("");
-                    setNewMsgOpen(false);
-                  }}
-                >
-                  <Text style={S.newMsgCancelText}>Cancel</Text>
-                </Pressable>
-              </View>
+  // Narrow navigation: list first, tap opens the thread full-pane
+  // with a back button. A room opened from outside (notification
+  // open-room) also lands on the thread; Back keeps the room
+  // loaded so returning is instant.
+  const [narrowThreadOpen, setNarrowThreadOpen] = React.useState<boolean>(false);
+  const prevRoomRef = React.useRef<string | null>(props.roomId);
+  React.useEffect(() => {
+    if (props.roomId !== prevRoomRef.current) {
+      prevRoomRef.current = props.roomId;
+      if (props.roomId) setNarrowThreadOpen(true);
+    }
+  }, [props.roomId]);
+  const showList = !props.narrow || !narrowThreadOpen || !selectedRoom;
+  const showThread = !props.narrow || (narrowThreadOpen && !!selectedRoom);
+
+  const onOpenRoom = props.onOpenRoom;
+  const handleOpen = React.useCallback(
+    (id: string) => {
+      setNarrowThreadOpen(true);
+      onOpenRoom(id);
+    },
+    [onOpenRoom],
+  );
+
+  // Thread pin-to-newest: pinned while the reader sits at the
+  // bottom; scrolling up unpins and reveals the pill. The host's
+  // MVCP anchoring keeps the viewport glued on growth near the
+  // bottom; the content-size pin covers the initial load.
+  const threadListRef = React.useRef<FlatListHandle | null>(null);
+  const pinnedRef = React.useRef<boolean>(true);
+  const [atBottom, setAtBottom] = React.useState<boolean>(true);
+  const seenCountRef = React.useRef<number>(0);
+  const [hasNewBelow, setHasNewBelow] = React.useState<boolean>(false);
+  React.useEffect(() => {
+    pinnedRef.current = true;
+    setAtBottom(true);
+    setHasNewBelow(false);
+    seenCountRef.current = props.messages.length;
+    // Room switch only — message growth is handled by the pin.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.roomId]);
+  React.useEffect(() => {
+    if (pinnedRef.current) {
+      seenCountRef.current = props.messages.length;
+    } else if (props.messages.length > seenCountRef.current) {
+      setHasNewBelow(true);
+    }
+  }, [props.messages.length]);
+
+  const scrollThreadToBottom = React.useCallback(
+    (animated: boolean) => {
+      pinnedRef.current = true;
+      setAtBottom(true);
+      setHasNewBelow(false);
+      seenCountRef.current = props.messages.length;
+      if (threadListRef.current) {
+        threadListRef.current.scrollToEnd({ animated });
+      }
+      // messages.length is read for the seen marker only.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    },
+    [props.messages.length],
+  );
+
+  const onThreadScroll = React.useCallback(
+    (e: { nativeEvent: NativeScrollEvent }) => {
+      const n = e.nativeEvent;
+      const near = isNearBottom(
+        n.contentOffset.y,
+        n.contentSize.height,
+        n.layoutMeasurement.height,
+      );
+      if (near !== pinnedRef.current) {
+        pinnedRef.current = near;
+        setAtBottom(near);
+        if (near) {
+          setHasNewBelow(false);
+          seenCountRef.current = props.messages.length;
+        }
+      }
+    },
+    [props.messages.length],
+  );
+
+  const onThreadContentSize = React.useCallback(() => {
+    if (pinnedRef.current && threadListRef.current) {
+      threadListRef.current.scrollToEnd({ animated: false });
+    }
+  }, []);
+
+  const renderRoom = React.useCallback(
+    ({ item }: { item: Room }) => (
+      <RoomRow
+        room={item}
+        selected={item.roomId === props.roomId}
+        S={S}
+        iconColor={colors.textMuted}
+        onOpen={handleOpen}
+      />
+    ),
+    [S, colors.textMuted, handleOpen, props.roomId],
+  );
+
+  const renderThreadRow = React.useCallback(
+    ({ item }: { item: ThreadRow }) => {
+      if (item.kind === "day") {
+        return (
+          <View style={S.dayPillWrap}>
+            <View style={S.dayPill}>
+              <Text style={S.dayPillText}>{item.label}</Text>
             </View>
           </View>
-        ) : null}
-        <ScrollView style={props.narrow ? S.listScrollNarrow : S.listScroll}>
-          {shownRooms.length === 0 ? (
-            <View style={S.listEmpty}>
-              <Text style={S.note}>
-                {needle
-                  ? "No conversations match that search."
-                  : "No conversations yet — they appear here after your first sync. Tap Refresh if you just logged in."}
+        );
+      }
+      if (item.kind === "sender") {
+        return <Text style={S.sender}>{item.label}</Text>;
+      }
+      return <BubbleRow row={item} S={S} />;
+    },
+    [S],
+  );
+
+  const sendEnabled = canSend(props.draft);
+
+  const listPane = (
+    <View style={props.narrow ? [S.listPane, S.listPaneNarrow] : S.listPane}>
+      <View style={S.listHeader}>
+        <View style={S.listHeaderRow}>
+          <Text style={S.title}>Messages</Text>
+          <Pressed
+            style={S.iconButton}
+            pressedStyle={S.pressedFill}
+            accessibilityLabel="Refresh conversations"
+            onPress={props.onRefresh}
+          >
+            <VectorIcon name="refresh" size={18} color={colors.textPrimary} />
+          </Pressed>
+        </View>
+        <Text style={S.loginLine} numberOfLines={1}>
+          Logged in as {props.status.sevynIdHandle || props.status.userId}
+          {unreadTotal > 0 ? " · " + unreadLabel(unreadTotal) + " unread" : ""}
+        </Text>
+      </View>
+      <View style={S.searchWrap}>
+        <View style={S.searchRow}>
+          <VectorIcon name="search" size={16} color={colors.textMuted} />
+          <TextInput
+            style={S.searchInput}
+            placeholder="Search conversations"
+            value={props.query}
+            onChangeText={props.setQuery}
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+          />
+          {props.query ? (
+            <Pressed
+              style={S.searchClear}
+              pressedStyle={S.pressedFill}
+              accessibilityLabel="Clear search"
+              onPress={() => props.setQuery("")}
+            >
+              <VectorIcon name="close-circle" size={17} color={colors.textMuted} />
+            </Pressed>
+          ) : null}
+        </View>
+        <Pressed
+          style={S.plusButton}
+          pressedStyle={S.pressedDim}
+          accessibilityLabel="New message"
+          onPress={() => setNewMsgOpen(true)}
+        >
+          <VectorIcon name="create-outline" size={17} color={accentOnFill} />
+        </Pressed>
+      </View>
+      <FlatList<Room>
+        style={S.listScroll}
+        data={visibleRooms}
+        keyExtractor={(r) => r.roomId}
+        renderItem={renderRoom}
+        extraData={props.roomId}
+        getItemLayout={(_data, index) => ({
+          length: 65,
+          offset: 65 * index,
+          index,
+        })}
+        initialNumToRender={12}
+        maxToRenderPerBatch={12}
+        windowSize={7}
+        ItemSeparatorComponent={() => <View style={S.hairline} />}
+        ListEmptyComponent={
+          <View style={S.listEmpty}>
+            <View style={S.emptyIconWrap}>
+              <VectorIcon
+                name={props.query.trim() ? "search" : "chatbubbles-outline"}
+                size={26}
+                color={colors.textMuted}
+              />
+            </View>
+            <Text style={S.emptyTitle}>
+              {props.query.trim() ? "No matches" : "No conversations yet"}
+            </Text>
+            <Text style={S.emptyBody}>
+              {props.query.trim()
+                ? "No conversations match that search."
+                : "They appear here after your first sync. Tap Refresh if you just logged in, or start a new message."}
+            </Text>
+          </View>
+        }
+      />
+      <View style={S.listFooter}>
+        {props.error && !newMsgOpen ? <Text style={S.error}>{props.error}</Text> : null}
+        {props.notice ? <Text style={S.notice}>{props.notice}</Text> : null}
+        <Pressed style={S.ghost} pressedStyle={S.pressedFill} onPress={props.onLogout}>
+          <Text style={S.ghostText}>Log out</Text>
+        </Pressed>
+      </View>
+    </View>
+  );
+
+  const threadPane = (
+    <View style={S.threadPane}>
+      {selectedRoom ? (
+        <React.Fragment>
+          <View style={S.threadHeader}>
+            {props.narrow ? (
+              <Pressed
+                style={S.backButton}
+                pressedStyle={S.pressedFill}
+                accessibilityLabel="Back to conversations"
+                onPress={() => setNarrowThreadOpen(false)}
+              >
+                <VectorIcon name="chevron-back" size={22} color={colors.textPrimary} />
+              </Pressed>
+            ) : null}
+            <View
+              style={[
+                S.avatar,
+                S.threadAvatar,
+                { backgroundColor: avatarColorFor(selectedRoom.roomId) },
+              ]}
+            >
+              <Text style={S.avatarText}>
+                {(selectedRoom.name || "?").charAt(0).toUpperCase()}
               </Text>
             </View>
-          ) : (
-            shownRooms.map((r) => {
-              const selected = r.roomId === props.roomId;
-              const initial = (r.name || "?").charAt(0).toUpperCase();
-              const unread = typeof r.unreadCount === "number" && r.unreadCount > 0;
-              return (
-                <View key={r.roomId}>
-                  <Pressable
-                    style={selected ? [S.roomRow, S.roomSelected] : S.roomRow}
-                    onPress={() => props.onOpenRoom(r.roomId)}
-                  >
-                    <View
-                      style={[S.avatar, { backgroundColor: avatarColorFor(r.roomId) }]}
-                    >
-                      <Text style={S.avatarText}>{initial}</Text>
-                    </View>
-                    <View style={S.roomTextCol}>
-                      <View style={S.roomNameRow}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={S.roomName} numberOfLines={1}>
-                            {r.name}
-                            {r.encrypted ? " · encrypted" : ""}
-                          </Text>
-                        </View>
-                        {unread ? (
-                          <View style={S.unreadBadge}>
-                            <Text style={S.unreadBadgeText}>{r.unreadCount}</Text>
-                          </View>
-                        ) : null}
-                        {r.lastMessage ? (
-                          <Text style={S.roomTime}>
-                            {formatMessageTime(r.lastMessage.ts)}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {r.lastMessage ? (
-                        <Text style={S.roomPreview} numberOfLines={1}>
-                          {r.lastMessage.body}
-                        </Text>
-                      ) : (
-                        <Text style={S.roomPreview}>No messages yet</Text>
-                      )}
-                    </View>
-                  </Pressable>
-                  <View style={S.hairline} />
-                </View>
-              );
-            })
-          )}
-        </ScrollView>
-        <View style={S.listFooter}>
-          {props.error ? <Text style={S.error}>{props.error}</Text> : null}
-          {props.notice ? <Text style={S.notice}>{props.notice}</Text> : null}
-          <Pressable style={S.ghost} onPress={props.onLogout}>
-            <Text style={S.ghostText}>Log out</Text>
-          </Pressable>
-        </View>
-      </View>
-      <View style={S.threadPane}>
-        {selectedRoom ? (
-          <React.Fragment>
-            <View style={S.threadHeader}>
-              <View style={S.threadHeaderTitle}>
-                <Text style={S.name} numberOfLines={1}>
-                  {selectedRoom.name}
-                </Text>
+            <View style={S.threadHeaderTitle}>
+              <Text style={S.name} numberOfLines={1}>
+                {selectedRoom.name}
+              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                {selectedRoom.encrypted ? (
+                  <VectorIcon
+                    name="lock-closed"
+                    size={11}
+                    color={colors.textMuted}
+                    style={{ marginRight: 4 }}
+                  />
+                ) : null}
                 <Text style={S.threadHeaderSub}>
                   {selectedRoom.encrypted ? "End-to-end encrypted" : "Not encrypted"}
                   {" · "}
@@ -1301,95 +1583,140 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
                   {selectedRoom.members.length === 1 ? "member" : "members"}
                 </Text>
               </View>
-              <Pressable
-                style={S.callButton}
-                onPress={() => props.onStartCall(selectedRoom.roomId, false)}
-              >
-                <Text style={S.callButtonText}>Voice</Text>
-              </Pressable>
-              <Pressable
-                style={S.callButton}
-                onPress={() => props.onStartCall(selectedRoom.roomId, true)}
-              >
-                <Text style={S.callButtonText}>Video</Text>
-              </Pressable>
             </View>
-            <View style={S.hairline} />
-            <ScrollView style={S.threadScroll}>
-              <View style={S.threadContent}>
-                {dayGroups.length === 0 ? (
-                  <Text style={S.note}>No messages yet.</Text>
-                ) : (
-                  dayGroups.map((d, di) => (
-                    <View key={d.label + "-" + di}>
-                      <Text style={S.daySeparator}>{d.label}</Text>
-                      {d.clusters.map((c) => {
-                        const first = c.items[0];
-                        return (
-                          <View key={first.eventId} style={S.cluster}>
-                            {!c.mine ? (
-                              <Text style={S.sender}>{shortSender(c.sender)}</Text>
-                            ) : null}
-                            {c.items.map((m, i) => {
-                              const lastInCluster = i === c.items.length - 1;
-                              const meta =
-                                formatMessageTime(m.ts) +
-                                (c.mine ? " · Sent" : "") +
-                                (m.encrypted ? " · Encrypted" : "");
-                              return (
-                                <View
-                                  key={m.eventId}
-                                  style={c.mine ? S.bubbleMe : S.bubbleThem}
-                                >
-                                  <Text
-                                    selectable
-                                    style={c.mine ? S.bubbleTextMe : S.bubbleTextThem}
-                                  >
-                                    {decryptionBody(m)}
-                                  </Text>
-                                  {lastInCluster ? (
-                                    <Text
-                                      style={c.mine ? S.bubbleMetaMe : S.bubbleMetaThem}
-                                    >
-                                      {meta}
-                                    </Text>
-                                  ) : null}
-                                </View>
-                              );
-                            })}
-                          </View>
-                        );
-                      })}
-                    </View>
-                  ))
-                )}
-              </View>
-            </ScrollView>
-            <View style={S.hairline} />
-            <View style={S.composerBar}>
-              <Pressable style={S.attachButton} onPress={props.onAttach}>
-                <VectorIcon name="add" size={20} color={colors.textSecondary} />
-              </Pressable>
-              <TextInput
-                style={S.composerInput}
-                placeholder={"Message " + selectedRoom.name + "…"}
-                value={props.draft}
-                onChangeText={props.setDraft}
-              />
-              <Pressable style={S.sendButton} onPress={props.onSend}>
-                <Text style={S.sendText}>Send</Text>
-              </Pressable>
-            </View>
-          </React.Fragment>
-        ) : (
-          <View style={S.threadEmpty}>
-            <Text style={[S.name, { textAlign: "center" }]}>Select a conversation</Text>
-            <Text style={[S.note, { textAlign: "center" }]}>
-              Choose a conversation on the left to read it — or start a new message.
-            </Text>
+            <Pressed
+              style={S.iconButton}
+              pressedStyle={S.pressedFill}
+              accessibilityLabel="Voice call"
+              onPress={() => props.onStartCall(selectedRoom.roomId, false)}
+            >
+              <VectorIcon name="call" size={18} color={colors.textPrimary} />
+            </Pressed>
+            <Pressed
+              style={[S.iconButton, { marginLeft: 6 }]}
+              pressedStyle={S.pressedFill}
+              accessibilityLabel="Video call"
+              onPress={() => props.onStartCall(selectedRoom.roomId, true)}
+            >
+              <VectorIcon name="videocam" size={20} color={colors.textPrimary} />
+            </Pressed>
           </View>
-        )}
-      </View>
+          <View style={S.hairline} />
+          <View style={S.threadWrap}>
+            <FlatList<ThreadRow>
+              ref={threadListRef}
+              style={S.threadScroll}
+              data={threadRows}
+              keyExtractor={(row) => row.key}
+              renderItem={renderThreadRow}
+              initialNumToRender={20}
+              maxToRenderPerBatch={16}
+              windowSize={9}
+              contentContainerStyle={S.threadContent}
+              maintainVisibleContentPosition={{
+                minIndexForVisible: 0,
+                autoscrollToTopThreshold: 120,
+              }}
+              onScroll={onThreadScroll}
+              scrollEventThrottle={64}
+              onContentSizeChange={onThreadContentSize}
+              ListEmptyComponent={
+                <View style={S.threadEmpty}>
+                  <View style={S.emptyIconWrap}>
+                    <VectorIcon
+                      name="chatbubbles-outline"
+                      size={26}
+                      color={colors.textMuted}
+                    />
+                  </View>
+                  <Text style={S.emptyTitle}>No messages yet</Text>
+                  <Text style={S.emptyBody}>
+                    Say hello — messages in this conversation are{" "}
+                    {selectedRoom.encrypted ? "end-to-end encrypted" : "not encrypted"}.
+                  </Text>
+                </View>
+              }
+            />
+            {!atBottom && threadRows.length > 0 ? (
+              <Pressed
+                style={S.scrollBottomPill}
+                pressedStyle={S.pressedFill}
+                accessibilityLabel="Scroll to newest message"
+                onPress={() => scrollThreadToBottom(true)}
+              >
+                <VectorIcon name="arrow-down" size={15} color={colors.textPrimary} />
+                {hasNewBelow ? (
+                  <Text style={S.scrollBottomText}>New messages</Text>
+                ) : null}
+              </Pressed>
+            ) : null}
+          </View>
+          <View style={S.hairline} />
+          <View style={S.composerBar}>
+            <Pressed
+              style={S.attachButton}
+              pressedStyle={S.pressedFill}
+              accessibilityLabel="Attach"
+              onPress={props.onAttach}
+            >
+              <VectorIcon name="attach" size={20} color={colors.textSecondary} />
+            </Pressed>
+            <TextInput
+              style={[S.composerInput, { height: composerHeight(props.draft) }]}
+              placeholder={"Message " + selectedRoom.name + "…"}
+              value={props.draft}
+              onChangeText={props.setDraft}
+              multiline={true}
+            />
+            <Pressed
+              style={S.sendButton}
+              pressedStyle={S.pressedDim}
+              disabled={!sendEnabled}
+              accessibilityLabel="Send message"
+              onPress={() => {
+                props.onSend();
+                scrollThreadToBottom(true);
+              }}
+            >
+              <VectorIcon name="send" size={17} color={accentOnFill} />
+            </Pressed>
+          </View>
+        </React.Fragment>
+      ) : (
+        <View style={S.threadEmpty}>
+          <View style={S.emptyIconWrap}>
+            <VectorIcon name="chatbubbles-outline" size={28} color={colors.textMuted} />
+          </View>
+          <Text style={[S.name, { textAlign: "center" }]}>Select a conversation</Text>
+          <Text style={[S.note, { textAlign: "center" }]}>
+            Choose a conversation on the left to read it — or start a new message.
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+
+  return (
+    <View style={S.messagesRoot}>
+      {showList ? listPane : null}
+      {showThread ? threadPane : null}
+      {newMsgOpen ? (
+        <NewMessageSheet
+          S={S}
+          dmTarget={props.dmTarget}
+          error={props.error}
+          onChangeTarget={props.setDmTarget}
+          onStart={() => {
+            dmPendingRef.current = true;
+            props.onStartDm();
+          }}
+          onCancel={() => {
+            dmPendingRef.current = false;
+            props.setDmTarget("");
+            setNewMsgOpen(false);
+          }}
+        />
+      ) : null}
     </View>
   );
 }
@@ -1426,7 +1753,8 @@ function useOpenRoomId(): string | null {
 
 export function Messages(): React.ReactElement {
   const S = useMessagesStyles();
-  // Mobile (≤680px, the mockup's stacked panes): the window size
+  // Narrow (≤680px): list -> thread navigation with a back
+  // button (MessagesTwoPane owns the pane state). The window size
   // comes from the vendored Dimensions module, which the host
   // updates on resize — the root re-lays out when it changes.
   const { width } = useWindowDimensions();
@@ -1439,7 +1767,17 @@ export function Messages(): React.ReactElement {
   const [rooms, setRooms] = React.useState<Room[]>(() => readRooms());
   const [roomId, setRoomId] = React.useState<string | null>(null);
   const [messages, setMessages] = React.useState<Msg[]>([]);
-  const [draft, setDraft] = React.useState<string>("");
+  // Per-room composer drafts: switching conversations keeps each
+  // room's unsent text instead of carrying it into the next room.
+  const [drafts, setDrafts] = React.useState<{ [roomId: string]: string }>({});
+  const draft = roomId ? drafts[roomId] || "" : "";
+  const setDraft = React.useCallback(
+    (text: string) => {
+      if (!roomId) return;
+      setDrafts((prev) => (prev[roomId] === text ? prev : { ...prev, [roomId]: text }));
+    },
+    [roomId],
+  );
   const [dmTarget, setDmTarget] = React.useState<string>("");
   const [query, setQuery] = React.useState<string>("");
   const [error, setError] = React.useState<string>("");
@@ -1525,6 +1863,7 @@ export function Messages(): React.ReactElement {
     setRooms([]);
     setRoomId(null);
     setMessages([]);
+    setDrafts({});
     Sevyn.log("COMMS logout");
   }
 
@@ -1535,18 +1874,22 @@ export function Messages(): React.ReactElement {
 
   async function send(): Promise<void> {
     if (!roomId || !draft.trim()) return;
+    const sendRoomId = roomId;
     const text = draft;
-    setDraft("");
+    setDrafts((prev) => ({ ...prev, [sendRoomId]: "" }));
     const data = await cliJsonAsync<{ eventId: string }>(
-      "sevyn comms send " + q(roomId) + " " + q(text),
+      "sevyn comms send " + q(sendRoomId) + " " + q(text),
     );
     if (!data || !data.eventId) {
       setError("Could not send — try Refresh, then send again.");
-      setDraft(text);
+      setDrafts((prev) => ({ ...prev, [sendRoomId]: text }));
       return;
     }
-    Sevyn.log("COMMS sent room=" + roomId);
-    setMessages(readMessages(roomId));
+    Sevyn.log("COMMS sent room=" + sendRoomId);
+    if (roomIdRef.current === sendRoomId) {
+      setMessages(readMessages(sendRoomId));
+    }
+    setRooms(readRooms());
   }
 
   // New message: resolve (or create) the DM room for a Matrix ID
@@ -1629,11 +1972,11 @@ export function Messages(): React.ReactElement {
         narrow={narrow}
         onOpenRoom={openRoom}
         onRefresh={refresh}
-        onSend={send}
-        onStartDm={startDm}
+        onSend={() => void send()}
+        onStartDm={() => void startDm()}
         onStartCall={(id, v) => void startCall(id, v)}
         onAttach={attach}
-        onLogout={logout}
+        onLogout={() => void logout()}
         setDraft={setDraft}
         setDmTarget={setDmTarget}
         setQuery={setQuery}
