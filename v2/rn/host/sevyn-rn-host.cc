@@ -4589,6 +4589,14 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // (see dispatchKey and the title bar's revealed controls). The new
   // state is confirmed through the configure states array (see
   // setWindowState / emitWindowStateEvent).
+  hostFn("fullscreenApp", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (appId_.empty() || !wayland_)
+             return jsi::Value(false);
+           wayland_->setFullscreen();
+           return jsi::Value(true);
+         });
   hostFn("unfullscreenApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {

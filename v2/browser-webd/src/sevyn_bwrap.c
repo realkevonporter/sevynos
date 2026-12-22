@@ -52,6 +52,7 @@
  * the sandbox.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -690,6 +691,47 @@ static void apply_ops(void) {
                 if (mount(src, dst, NULL, MS_BIND, NULL) != 0)
                     fprintf(stderr, "sevyn-bwrap: bind %s failed: %s\n",
                             src, strerror(errno));
+            }
+            /* ALSA nodes (YouTube sound, GF65 2026-12-22): the
+             * alsasink staged in #731 had no device to open —
+             * this tmpfs /dev carried only the basic nodes.
+             * Bind the /dev/snd nodes (snd only, sandbox stays on);
+             * absent hardware logs, never dies. Node access is
+             * init's job (chown sevyn-web, 0660): inside the
+             * userns only uid/gid 1000 is mapped, so a
+             * root:audio 0660 node would still refuse. */
+            {
+                char snddst[PATH_MAX];
+                snprintf(snddst, sizeof snddst, "%s/snd", target);
+                mkdir_p(snddst);
+                DIR *snd = opendir("/dev/snd");
+                if (!snd) {
+                    fprintf(stderr, "sevyn-bwrap: no /dev/snd (%s); "
+                                    "page audio unavailable\n",
+                            strerror(errno));
+                } else {
+                    struct dirent *ent;
+                    int bound = 0;
+                    while ((ent = readdir(snd)) != NULL) {
+                        if (ent->d_name[0] == '.') continue;
+                        char src[PATH_MAX], dst[PATH_MAX];
+                        snprintf(src, sizeof src, "/dev/snd/%s",
+                                 ent->d_name);
+                        snprintf(dst, sizeof dst, "%s/%s", snddst,
+                                 ent->d_name);
+                        int fd = open(dst, O_CREAT | O_WRONLY, 0666);
+                        if (fd >= 0) close(fd);
+                        if (mount(src, dst, NULL, MS_BIND, NULL) != 0)
+                            fprintf(stderr,
+                                    "sevyn-bwrap: bind %s failed: %s\n",
+                                    src, strerror(errno));
+                        else
+                            bound++;
+                    }
+                    closedir(snd);
+                    fprintf(stderr, "sevyn-bwrap: bound %d /dev/snd "
+                                    "nodes for page audio\n", bound);
+                }
             }
             char linkpath[PATH_MAX];
             snprintf(linkpath, sizeof linkpath, "%s/fd", target);

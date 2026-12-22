@@ -66,6 +66,7 @@ static void send_state(void)
     json_obj_set(s, "pwaInstallable",
                  json_new_bool(strstr(url, "pwa") != NULL));
     json_obj_set(s, "trackersBlocked", json_new_num(g_trackers));
+    json_obj_set(s, "fullscreen", json_new_bool(false));
     Json *msg = json_new_obj();
     json_obj_set(msg, "type", json_new_str("state"));
     json_obj_set(msg, "state", s);

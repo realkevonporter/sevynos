@@ -804,6 +804,17 @@ void Wayland::remap() {
 // is the same one a maximize request used: a commit at the
 // fullscreen size after this request but before the restore
 // configure would poison the compositor's reposition the same way.
+// Fullscreen ENTRY for app-requested HTML fullscreen (Browser
+// video, GF65 2026-12-22): the page asked, the shell hides its
+// chrome and calls here. Same size-change gate as the exit.
+void Wayland::setFullscreen() {
+  if (!xdgToplevel_ || fullscreen_ || appFullscreen_)
+    return;
+  logLine("WAYLAND setFullscreen");
+  xdg_toplevel_set_fullscreen(xdgToplevel_, nullptr);
+  sizeChangePending_ = true;
+}
+
 void Wayland::unsetFullscreen() {
   if (!xdgToplevel_ || fullscreen_ || !appFullscreen_)
     return;

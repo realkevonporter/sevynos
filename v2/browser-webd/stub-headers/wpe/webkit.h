@@ -124,6 +124,7 @@ void webkit_settings_set_enable_webrtc(WebKitSettings *settings, gboolean enable
 void webkit_settings_set_user_agent(WebKitSettings *settings, const char *user_agent);
 void webkit_settings_set_enable_smooth_scrolling(WebKitSettings *settings, gboolean enabled);
 void webkit_settings_set_enable_site_specific_quirks(WebKitSettings *settings, gboolean enabled);
+void webkit_settings_set_enable_fullscreen(WebKitSettings *settings, gboolean enabled);
 
 /* WebKitNetworkSession / cookies / proxy */
 WebKitNetworkSession *webkit_network_session_new(const char *data_directory,

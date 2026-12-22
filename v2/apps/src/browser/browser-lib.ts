@@ -14,6 +14,7 @@ export interface TabState {
   readerAvailable: boolean;
   pwaInstallable: boolean;
   trackersBlocked: number;
+  fullscreen?: boolean;
   crashed?: string;
   error?: string | null;
 }

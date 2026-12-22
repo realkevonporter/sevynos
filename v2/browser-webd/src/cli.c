@@ -31,7 +31,7 @@ static const char *const VERBS[] = {
     "clear-history", "bookmarks", "bookmark", "reading-list", "reading",
     "reader", "privacy-report", "downloads", "download", "extensions",
     "extension", "pwa-manifest", "pwa-install", "permission", "share",
-    "resize", "input", NULL
+    "resize", "input", "exit-fullscreen", NULL
 };
 
 
