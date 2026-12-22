@@ -473,4 +473,67 @@ check("sounds: bundled asset paths for every effect", () => {
   }
 });
 
+check("foundationTargetFor: eligible top cards only", () => {
+  const game = fixedState(); // waste 3S, spade foundation A,2 ; tableau KH top, QD top
+  assert.equal(sol.foundationTargetFor(game, { kind: "waste" }), 0);
+  assert.equal(
+    sol.foundationTargetFor(game, { kind: "tableau", column: 0, index: 1 }),
+    null,
+  ); // KH needs QH first
+  assert.equal(
+    sol.foundationTargetFor(game, { kind: "tableau", column: 0, index: 0 }),
+    null,
+  ); // not top
+  assert.equal(sol.foundationTargetFor(game, { kind: "foundation", index: 0 }), null);
+  const ace = {
+    stock: [],
+    waste: [card("H", 1)],
+    foundations: [[], [], [], []],
+    tableau: [[], [], [], [], [], [], []],
+  };
+  assert.equal(sol.foundationTargetFor(ace, { kind: "waste" }), 1);
+});
+
+check("hasAnyMove/isLost: dead game detected, live game not", () => {
+  const dead = {
+    stock: [],
+    waste: [card("S", 5)],
+    foundations: [[], [], [], []],
+    tableau: [[card("H", 5)], [card("D", 5)], [], [], [], [], []],
+  };
+  // 5S waste cannot move (needs 6 red / 4S foundation); 5H/5D need 6 black; empty cols need Kings.
+  assert.equal(sol.hasAnyMove(dead), false);
+  assert.equal(sol.isLost(dead), true);
+  assert.equal(sol.isLost(fixedState()), false);
+  const stockSaves = { ...dead, stock: [card("S", 1, false)] };
+  assert.equal(sol.hasAnyMove(stockSaves), true); // AS surfaces and goes to its foundation
+  const won = {
+    stock: [],
+    waste: [],
+    foundations: [1, 2, 3, 4].map(() =>
+      Array.from({ length: 13 }, (_, i) => card("S", i + 1)),
+    ),
+    tableau: [[], [], [], [], [], [], []],
+  };
+  assert.equal(sol.isLost(won), false);
+});
+
+check("pipLayout: traditional counts and flipped bottom pips", () => {
+  for (let r = 2; r <= 10; r++) assert.equal(sol.pipLayout(r).length, r);
+  assert.equal(sol.pipLayout(1).length, 0);
+  assert.ok(sol.pipLayout(10).some((p) => p.flipped));
+  assert.ok(sol.pipLayout(7).every((p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1));
+});
+
+check("fly/shake/celebration animation helpers", () => {
+  const from = { x: 0, y: 0, width: 96, height: 112 };
+  const to = { x: 300, y: 0, width: 96, height: 112 };
+  assert.deepEqual(sol.flyPosition(from, to, 1), { x: 300, y: 0 });
+  assert.equal(sol.shakeOffset(0), 0);
+  assert.equal(sol.shakeOffset(1), 0);
+  assert.ok(Math.abs(sol.shakeOffset(0.25)) > 0);
+  const c = sol.celebrationPosition(3, 0.5, 800, 500);
+  assert.ok(c.x >= 0 && c.x <= 800 && c.y > -112 && c.y < 500);
+});
+
 console.log(`\nsolitaire units: ${passed} checks passed`);

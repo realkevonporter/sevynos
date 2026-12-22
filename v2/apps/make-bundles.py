@@ -746,12 +746,11 @@ def main():
             manifest = {
                 "id": "solitaire",
                 "name": "Solitaire",
-                # 1.1.0: drag-and-drop, visible stack counts, sound
-                # effects bundled under assets/sounds/ (played via
-                # Sevyn.audioPlay/audiod — no permission needed).
-                "version": "1.1.0",
-                # Vector-icons republish: catalog build 4 -> 5; bump together.
-                "build": 5,
+                # 1.2.0: realistic SVG card faces/backs/courts,
+                # double-click fly-to-foundation, deal/draw/move
+                # animation, win cascade + lose detection.
+                "version": "1.2.0",
+                "build": 6,
                 "entry": "app.hbc",
                 "color": "#16a34a",
                 "glyph": "S",

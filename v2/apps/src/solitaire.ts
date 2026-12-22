@@ -645,3 +645,199 @@ export const SOUND_FILES: Record<SolitaireSound, string> = {
 export function soundAssetPath(sound: SolitaireSound): string {
   return "/var/lib/sevyn/apps/solitaire/assets/sounds/" + SOUND_FILES[sound];
 }
+
+// --- Animation, double-click, win/lose (2026-12-22 upgrade) ------
+
+/**
+ * Foundation index a single top card may fly to on double-click,
+ * or null. Only the waste top and a tableau column's top card are
+ * eligible (a run buried under other cards never is).
+ */
+export function foundationTargetFor(state: GameState, from: MoveFrom): number | null {
+  let card: Card | undefined;
+  if (from.kind === "waste") {
+    card = topCard(state.waste);
+  } else if (from.kind === "tableau") {
+    const pile = state.tableau[from.column];
+    if (!pile || from.index !== pile.length - 1) return null;
+    card = topCard(pile);
+    if (!card || !card.faceUp) return null;
+  } else {
+    return null;
+  }
+  if (!card) return null;
+  const index = SUITS.indexOf(card.suit);
+  return canMoveToFoundation(card, state.foundations[index]) ? index : null;
+}
+
+/**
+ * True when any useful move remains. Waste cards are all counted
+ * (draw-1 recycling surfaces every one), tableau runs and
+ * foundation tops may move, and a King run that is already a whole
+ * column does not count as progress onto an empty column.
+ */
+export function hasAnyMove(state: GameState): boolean {
+  if (isWon(state)) return false;
+  const foundations = state.foundations;
+  const tableau = state.tableau;
+  const toFoundation = (card: Card): boolean =>
+    canMoveToFoundation(card, foundations[SUITS.indexOf(card.suit)]);
+  const toTableau = (cards: Card[], fromColumn: number): boolean =>
+    tableau.some((pile, col) => {
+      if (col === fromColumn) return false;
+      if (pile.length === 0 && cards[0].rank === 13 && fromColumn >= 0) {
+        // King already heading its own column: sliding it sideways
+        // changes nothing unless it uncovers a face-down card.
+        const src = tableau[fromColumn];
+        const runStart = src.length - cards.length;
+        if (runStart === 0) return false;
+      }
+      return canMoveToTableau(cards, pile);
+    });
+
+  for (const card of [...state.waste, ...state.stock]) {
+    if (toFoundation(card) || toTableau([card], -1)) return true;
+  }
+  for (let col = 0; col < tableau.length; col++) {
+    const pile = tableau[col];
+    for (let i = 0; i < pile.length; i++) {
+      if (!pile[i].faceUp) continue;
+      const run = pile.slice(i);
+      if (i === pile.length - 1 && toFoundation(pile[i])) return true;
+      if (toTableau(run, col)) return true;
+    }
+  }
+  for (const pile of foundations) {
+    const top = topCard(pile);
+    if (top && toTableau([top], -1)) return true;
+  }
+  return false;
+}
+
+/** Lost when the game is not won and no useful move remains. */
+export function isLost(state: GameState): boolean {
+  return !isWon(state) && !hasAnyMove(state);
+}
+
+/** Fly-to-foundation / move animation position (ease-out cubic,
+ *  same curve as the snap-back so every card motion feels alike). */
+export function flyPosition(from: Rect, to: Rect, t: number): { x: number; y: number } {
+  return snapBackPosition(from, to, t);
+}
+
+/** Horizontal shake offset for an ineligible double-click. */
+export function shakeOffset(t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  return Math.sin(clamped * Math.PI * 4) * 6 * (1 - clamped) + 0;
+}
+
+/**
+ * Pip centres (normalised 0..1 across the card's pip field) for
+ * number cards, in the traditional playing-card arrangement.
+ * Bottom-half pips are flagged flipped (drawn upside down).
+ */
+export interface PipSpot {
+  x: number;
+  y: number;
+  flipped: boolean;
+}
+
+export function pipLayout(rank: number): PipSpot[] {
+  const L = 0.28;
+  const C = 0.5;
+  const R = 0.72;
+  const rows: Record<number, Array<[number, number]>> = {
+    2: [
+      [C, 0.14],
+      [C, 0.86],
+    ],
+    3: [
+      [C, 0.14],
+      [C, 0.5],
+      [C, 0.86],
+    ],
+    4: [
+      [L, 0.14],
+      [R, 0.14],
+      [L, 0.86],
+      [R, 0.86],
+    ],
+    5: [
+      [L, 0.14],
+      [R, 0.14],
+      [C, 0.5],
+      [L, 0.86],
+      [R, 0.86],
+    ],
+    6: [
+      [L, 0.14],
+      [R, 0.14],
+      [L, 0.5],
+      [R, 0.5],
+      [L, 0.86],
+      [R, 0.86],
+    ],
+    7: [
+      [L, 0.14],
+      [R, 0.14],
+      [C, 0.32],
+      [L, 0.5],
+      [R, 0.5],
+      [L, 0.86],
+      [R, 0.86],
+    ],
+    8: [
+      [L, 0.14],
+      [R, 0.14],
+      [C, 0.32],
+      [L, 0.5],
+      [R, 0.5],
+      [C, 0.68],
+      [L, 0.86],
+      [R, 0.86],
+    ],
+    9: [
+      [L, 0.12],
+      [R, 0.12],
+      [L, 0.38],
+      [R, 0.38],
+      [C, 0.5],
+      [L, 0.62],
+      [R, 0.62],
+      [L, 0.88],
+      [R, 0.88],
+    ],
+    10: [
+      [L, 0.12],
+      [R, 0.12],
+      [C, 0.25],
+      [L, 0.38],
+      [R, 0.38],
+      [L, 0.62],
+      [R, 0.62],
+      [C, 0.75],
+      [L, 0.88],
+      [R, 0.88],
+    ],
+  };
+  return (rows[rank] ?? []).map(([x, y]) => ({ x, y, flipped: y > 0.55 }));
+}
+
+/** Win-cascade card position: foundations rain down and bounce. */
+export function celebrationPosition(
+  index: number,
+  t: number,
+  width: number,
+  height: number,
+): { x: number; y: number; rotate: number } {
+  const lane = (index % 8) / 7;
+  const startX = 24 + lane * Math.max(0, width - CARD_W - 48);
+  const drift = Math.sin(t * Math.PI * 2 + index * 1.7) * 26;
+  const fall = Math.min(1, Math.max(0, t * 1.15 - (index % 4) * 0.06));
+  const bounce = Math.abs(Math.sin(fall * Math.PI * 3)) * 18 * (1 - fall);
+  return {
+    x: startX + drift * fall,
+    y: -CARD_H + fall * (height - CARD_H * 0.4) - bounce,
+    rotate: Math.sin(t * Math.PI * 2 + index) * 14,
+  };
+}

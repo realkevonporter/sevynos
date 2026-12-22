@@ -91,6 +91,9 @@ await build({
     "@expo/vector-icons": join(root, "node_modules/@expo/vector-icons"),
     "react-native": join(root, "../app-build/react-native-adapter.js"),
     "expo-font": join(root, "../app-build/stubs/expo-font.js"),
+    // Real SVG renderer (S3): Solitaire card art imports
+    // react-native-svg; Metro maps it to the same implementation.
+    "react-native-svg": join(root, "../app-build/stubs/stub-svg.js"),
   },
   loader: { ".ttf": "empty", ".otf": "empty", ".js": "jsx" },
   nodePaths: [join(root, "node_modules")],
