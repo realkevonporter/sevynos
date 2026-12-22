@@ -26,6 +26,14 @@
 //   !call:test.local      — call room (Alice + Bob)
 // The server name is test.local; nothing here reaches the internet.
 //
+// Media: POST /_matrix/media/v3/upload stores raw bytes and
+// returns mxc://test.local/<id>; the authenticated
+// /_matrix/client/v1/media/download/:server/:id and the legacy
+// /_matrix/media/v3/download/:server/:id serve them back (the
+// daemon tries authenticated first). Bytes are opaque here —
+// encrypted attachments arrive as ciphertext, exactly as against
+// a real homeserver.
+//
 // MatrixRTC (P5): the mock also serves the MSC4143 transports
 // endpoint (advertising the mock lk-jwt-service), the OpenID
 // request_token endpoint (the token getLiveKitJwt presents to the
@@ -113,6 +121,10 @@ const deviceChanges = []; // { seq, userId }
 const stateEvents = [];
 let transportsHits = 0;
 let openidHits = 0;
+// Uploaded media: id -> { bytes, contentType, filename }.
+const media = new Map();
+let mediaUploads = 0;
+let mediaDownloads = 0;
 
 function newRoom(id, name, encrypted) {
   const members = ["@alice:test.local", "@bob:test.local"];
@@ -208,6 +220,18 @@ function readBody(req) {
   });
 }
 
+// Raw-body reader for the media upload route: the payload is
+// arbitrary bytes (possibly ciphertext), never JSON, so it must
+// not go through readBody's JSON parse.
+function readRawBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
 function send(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { "Content-Type": "application/json" });
@@ -285,6 +309,25 @@ async function handleSync(req, res, me, url) {
   });
 }
 
+// Serve one uploaded media blob. The server segment must be
+// ours (test.local); anything else is a 404, like a homeserver
+// that does not hold that media.
+function handleMediaDownload(res, serverName, mediaId) {
+  const entry =
+    decodeURIComponent(serverName) === SERVER
+      ? media.get(decodeURIComponent(mediaId))
+      : null;
+  if (!entry) {
+    return send(res, 404, { errcode: "M_NOT_FOUND", error: "no such media" });
+  }
+  mediaDownloads++;
+  res.writeHead(200, {
+    "Content-Type": entry.contentType || "application/octet-stream",
+    "Content-Length": entry.bytes.length,
+  });
+  return res.end(entry.bytes);
+}
+
 // --- server ------------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
@@ -326,7 +369,13 @@ const server = http.createServer(async (req, res) => {
     // like the mock MAS /__state — the test asserts the RTC wire
     // format against this, never against a daemon's word for it.
     if (req.method === "GET" && path === "/__state") {
-      return send(res, 200, { stateEvents, transportsHits, openidHits });
+      return send(res, 200, {
+        stateEvents,
+        transportsHits,
+        openidHits,
+        mediaUploads,
+        mediaDownloads,
+      });
     }
     if (req.method === "POST" && path === "/_matrix/client/v3/login") {
       const body = await readBody(req);
@@ -347,6 +396,16 @@ const server = http.createServer(async (req, res) => {
         home_server: SERVER,
         well_known: { "m.homeserver": { base_url: `http://127.0.0.1:${PORT}` } },
       });
+    }
+    // Legacy media download: unauthenticated, like the real
+    // pre-MSC3916 route. The daemon sends its token anyway and
+    // only falls back here when the authenticated route fails.
+    if (
+      req.method === "GET" &&
+      path.match(/^\/_matrix\/media\/v3\/download\/[^/]+\/[^/]+$/)
+    ) {
+      const parts = path.split("/");
+      return handleMediaDownload(res, parts[5], parts[6]);
     }
     if (req.method === "POST" && path === "/_matrix/client/v3/logout") {
       const h = req.headers.authorization || "";
@@ -373,6 +432,31 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
+    // Media upload: raw bytes in, mxc uri out. The filename query
+    // param and Content-Type are recorded for the download side;
+    // the bytes themselves are opaque (ciphertext for encrypted
+    // rooms).
+    if (req.method === "POST" && path === "/_matrix/media/v3/upload") {
+      const bytes = await readRawBody(req);
+      const id = b64(12);
+      media.set(id, {
+        bytes,
+        contentType: req.headers["content-type"] || "application/octet-stream",
+        filename: url.searchParams.get("filename") || null,
+      });
+      mediaUploads++;
+      log("media-upload", req.method, path, `${bytes.length} bytes`);
+      return send(res, 200, { content_uri: `mxc://${SERVER}/${id}` });
+    }
+    // Authenticated media download (MSC3916): token required —
+    // this route sits below the auth gate, unlike the legacy one.
+    if (
+      req.method === "GET" &&
+      path.match(/^\/_matrix\/client\/v1\/media\/download\/[^/]+\/[^/]+$/)
+    ) {
+      const parts = path.split("/");
+      return handleMediaDownload(res, parts[6], parts[7]);
+    }
     if (req.method === "GET" && path === "/_matrix/client/v3/capabilities") {
       return send(res, 200, {
         capabilities: {

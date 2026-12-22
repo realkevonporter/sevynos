@@ -1,5 +1,20 @@
 # Messages on Fabric
 
+1.3.0 (build7, 2026-12-22): attachments, voice notes, emoji
+picker, explicit pin-to-newest. Attach opens a file-browser
+sheet (`sevyn files list`, quick places under /data) and sends
+via `sevyn comms send-file`; media bubbles download via
+`sevyn comms download` — image preview (`file://` URI), audio /
+voice playback via `sevyn music play/stop`, video/file taps
+report the saved path (no in-thread player verb exists). The
+mic records via `sevyn music record` to
+`/data/Messages/voice-<epoch>.wav` (5:00 cap, preview before
+send, Cancel/Delete trashes the recording). The emoji panel
+(~130 emoji, `EMOJI_CATEGORIES` in messages-lib) appends to the
+draft. Pin-to-newest is explicit `scrollToEnd` (open / growth /
+content-size / layout while pinned; unpin only on scroll-up) —
+`maintainVisibleContentPosition` is gone.
+
 1.2.0 (build6, 2026-12-22): modernized with real RN modules only
 — virtualized FlatList conversation/thread lists pinned to
 newest, memoized rows/bubbles, @expo/vector-icons controls with
@@ -60,8 +75,10 @@ logic here — edit the canonical file and re-sync.
 - Avatar gradients: the host painter has no gradient fill, so the
   port uses each mockup gradient's first stop as a solid fill
   (deterministic per room).
-- Attach shows an honest "not available yet" note: no file-send
-  verb exists.
+- Video/file bubbles download and report the saved path; there
+  is no in-thread video player verb, so none is faked. Voice
+  waveform bars are decorative (deterministic per event id) —
+  the daemon reports no audio peaks.
 - The unread badge renders only when a room carries `unreadCount`;
   commsd does not report one yet.
 - No typing indicator, reactions, or read receipts: the backend

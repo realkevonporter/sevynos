@@ -473,6 +473,12 @@ static void print_usage(FILE *f)
             "                              list messages (JSON)\n"
             "  sevyn comms send <room> <text...>\n"
             "                              send a message\n"
+            "  sevyn comms send-file <room> <path...> [--voice]\n"
+            "                              [--duration-ms N]\n"
+            "                              send a file attachment\n"
+            "                              (--voice = voice note)\n"
+            "  sevyn comms download <room> <eventId>\n"
+            "                              download a message attachment\n"
             "  sevyn comms dm <userId>     open (or create) a DM room\n"
             "  sevyn comms call <room|user> [--video|--audio] [--legacy]\n"
             "                              start a 1:1 call (MatrixRTC first,\n"
@@ -10654,6 +10660,84 @@ static int cmd_comms(int argc, char **argv)
             fprintf(stderr, "error: message too long\n");
             return 1;
         }
+        return comms_roundtrip(cmd);
+    }
+    if (strcmp(verb, "send-file") == 0 && argc >= 5) {
+        /* Attachments / voice notes: `send-file <room> <path...>
+         * [--voice] [--duration-ms N]`. The flags may ride anywhere
+         * after the room (the RN caller appends them after the
+         * path), so parse them out wherever they appear; every
+         * remaining argv token joins with spaces as the path — a
+         * path with spaces survives the same way `send` text does,
+         * and the daemon takes the rest of the line as the path.
+         * The daemon line puts the flags before the path:
+         * `SENDFILE <room> [--voice] [--duration-ms N] <path>`. */
+        int voice = 0;
+        const char *duration_ms = NULL;
+        /* First pass: pull the flags out, note whether any path
+         * token remains. --duration-ms consumes the next token,
+         * which must be a plain non-negative integer (anything
+         * else would smear extra tokens into the daemon line). */
+        int path_tokens = 0;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--voice") == 0) {
+                voice = 1;
+            } else if (strcmp(argv[i], "--duration-ms") == 0) {
+                if (i + 1 >= argc)
+                    return usage();
+                const char *value = argv[++i];
+                if (!*value)
+                    return usage();
+                for (const char *p = value; *p; p++)
+                    if (*p < '0' || *p > '9')
+                        return usage();
+                duration_ms = value;
+            } else {
+                path_tokens++;
+            }
+        }
+        if (path_tokens == 0)
+            return usage();
+        /* Room + flags + a path of up to ~4k, with headroom (the
+         * same 8192 as `send`; comms_send caps at 16384). */
+        char cmd[8192];
+        int w = snprintf(cmd, sizeof(cmd), "SENDFILE %s%s", argv[3],
+                         voice ? " --voice" : "");
+        if (w < 0 || (size_t)w >= sizeof(cmd)) {
+            fprintf(stderr, "error: path too long\n");
+            return 1;
+        }
+        size_t n = (size_t)w;
+        if (duration_ms) {
+            w = snprintf(cmd + n, sizeof(cmd) - n,
+                         " --duration-ms %s", duration_ms);
+            if (w < 0 || (size_t)w >= sizeof(cmd) - n) {
+                fprintf(stderr, "error: path too long\n");
+                return 1;
+            }
+            n += (size_t)w;
+        }
+        /* Second pass: append the path tokens, skipping the flags
+         * (and the --duration-ms value) exactly as pass one did. */
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--voice") == 0)
+                continue;
+            if (strcmp(argv[i], "--duration-ms") == 0) {
+                i++; /* skip its value too */
+                continue;
+            }
+            w = snprintf(cmd + n, sizeof(cmd) - n, " %s", argv[i]);
+            if (w < 0 || (size_t)w >= sizeof(cmd) - n) {
+                fprintf(stderr, "error: path too long\n");
+                return 1;
+            }
+            n += (size_t)w;
+        }
+        return comms_roundtrip(cmd);
+    }
+    if (strcmp(verb, "download") == 0 && argc == 5) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "DOWNLOAD %s %s", argv[3], argv[4]);
         return comms_roundtrip(cmd);
     }
     if (strcmp(verb, "call") == 0 && (argc >= 4 && argc <= 6)) {

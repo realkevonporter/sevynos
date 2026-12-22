@@ -7,6 +7,9 @@
 
 import assert from "node:assert/strict";
 import {
+  EMOJI_CATEGORIES,
+  VOICE_MAX_MS,
+  attachmentKind,
   avatarColorFor,
   buildThreadRows,
   canSend,
@@ -15,12 +18,22 @@ import {
   dayLabel,
   decryptionBody,
   filterRooms,
+  formatBytes,
+  formatDuration,
   formatMessageTime,
+  isAttachment,
   isNearBottom,
+  isVoice,
+  joinPath,
+  messageDurationMs,
+  parentPath,
+  parseFilesList,
+  pinDecision,
   shortSender,
   sortRooms,
   totalUnread,
   unreadLabel,
+  waveformBars,
 } from "../src/messages/messages-lib.ts";
 
 let passed = 0;
@@ -239,6 +252,146 @@ check("composer: lines/height cap, canSend trims", () => {
   assert.equal(canSend(" hi "), true);
   assert.equal(canSend("   \n "), false);
   assert.equal(canSend(""), false);
+});
+
+check("pinDecision: open always pins; growth/size/layout only while pinned", () => {
+  assert.deepEqual(pinDecision(false, "open"), { pinned: true, scrollToEnd: true });
+  assert.deepEqual(pinDecision(true, "open"), { pinned: true, scrollToEnd: true });
+  for (const trigger of ["growth", "contentSize", "layout"]) {
+    assert.deepEqual(pinDecision(true, trigger), { pinned: true, scrollToEnd: true });
+    assert.deepEqual(pinDecision(false, trigger), {
+      pinned: false,
+      scrollToEnd: false,
+    });
+  }
+});
+
+check("pinDecision: scroll unpins on scroll-up, re-pins at bottom, never scrolls", () => {
+  assert.deepEqual(pinDecision(true, "scroll", false), {
+    pinned: false,
+    scrollToEnd: false,
+  });
+  assert.deepEqual(pinDecision(false, "scroll", true), {
+    pinned: true,
+    scrollToEnd: false,
+  });
+  assert.deepEqual(pinDecision(true, "scroll", true), {
+    pinned: true,
+    scrollToEnd: false,
+  });
+  assert.deepEqual(pinDecision(false, "scroll"), {
+    pinned: false,
+    scrollToEnd: false,
+  });
+});
+
+check("attachmentKind/isAttachment/isVoice: msgtypes, voice flag, text/null", () => {
+  const at = (extra) => msg("a", "@them:x", today(9, 0), extra);
+  assert.equal(attachmentKind(at({ msgtype: "m.image" })), "image");
+  assert.equal(attachmentKind(at({ msgtype: "m.video" })), "video");
+  assert.equal(attachmentKind(at({ msgtype: "m.file" })), "file");
+  assert.equal(attachmentKind(at({ msgtype: "m.audio" })), "audio");
+  assert.equal(attachmentKind(at({ msgtype: "m.audio", voice: true })), "voice");
+  assert.equal(attachmentKind(at({ msgtype: "m.text" })), null);
+  assert.equal(attachmentKind(at({})), null); // pre-1.3.0 daemon
+  assert.equal(attachmentKind(at({ msgtype: null })), null);
+  assert.equal(isAttachment(at({ msgtype: "m.image" })), true);
+  assert.equal(isAttachment(at({ msgtype: "m.text" })), false);
+  assert.equal(isVoice(at({ msgtype: "m.audio", voice: true })), true);
+  assert.equal(isVoice(at({ msgtype: "m.audio" })), false);
+  assert.equal(isVoice(at({ msgtype: "m.text", voice: true })), false);
+});
+
+check("messageDurationMs: durationMs first, info.duration fallback, else null", () => {
+  const at = (extra) => msg("a", "@them:x", today(9, 0), extra);
+  assert.equal(messageDurationMs(at({ durationMs: 4200 })), 4200);
+  assert.equal(messageDurationMs(at({ info: { duration: 3000 } })), 3000);
+  assert.equal(
+    messageDurationMs(at({ durationMs: 4200, info: { duration: 3000 } })),
+    4200,
+  );
+  assert.equal(messageDurationMs(at({ durationMs: null, info: null })), null);
+  assert.equal(messageDurationMs(at({})), null);
+});
+
+check("formatBytes: B/KB/MB, trimmed decimals, unknown is empty", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1024), "1 KB");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(5 * 1024 * 1024), "5 MB");
+  assert.equal(formatBytes(2.25 * 1024 * 1024 * 1024), "2.3 GB");
+  assert.equal(formatBytes(null), "");
+  assert.equal(formatBytes(undefined), "");
+  assert.equal(formatBytes(-1), "");
+  assert.equal(formatBytes(Number.NaN), "");
+});
+
+check("formatDuration: m:ss, hours, rounding, invalid is 0:00", () => {
+  assert.equal(formatDuration(0), "0:00");
+  assert.equal(formatDuration(4200), "0:04");
+  assert.equal(formatDuration(65000), "1:05");
+  assert.equal(formatDuration(VOICE_MAX_MS), "5:00");
+  assert.equal(formatDuration(3661000), "1:01:01");
+  assert.equal(formatDuration(null), "0:00");
+  assert.equal(formatDuration(-5), "0:00");
+});
+
+check("waveformBars: deterministic per event, bounded heights", () => {
+  const a = waveformBars("$event1:x");
+  assert.deepEqual(a, waveformBars("$event1:x"));
+  assert.equal(a.length, 24);
+  assert.ok(a.every((h) => h >= 4 && h <= 20));
+  assert.notDeepEqual(a, waveformBars("$event2:x"));
+  assert.equal(waveformBars("$e:x", 8).length, 8);
+});
+
+check("parseFilesList: types, dotfiles/malformed skipped, dirs first sorted", () => {
+  const out = [
+    "f zebra.txt",
+    "d Pictures",
+    "f apple pie.png",
+    "d Documents",
+    "l link-to-thing",
+    "f .hidden",
+    "garbage line",
+    "x unknown-type",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseFilesList(out), [
+    { type: "d", name: "Documents" },
+    { type: "d", name: "Pictures" },
+    { type: "f", name: "apple pie.png" },
+    { type: "l", name: "link-to-thing" },
+    { type: "f", name: "zebra.txt" },
+  ]);
+  assert.deepEqual(parseFilesList(""), []);
+});
+
+check("joinPath/parentPath: root and trailing-slash edges", () => {
+  assert.equal(joinPath("/data", "Pictures"), "/data/Pictures");
+  assert.equal(joinPath("/data/", "Pictures"), "/data/Pictures");
+  assert.equal(joinPath("/", "data"), "/data");
+  assert.equal(parentPath("/data/Pictures"), "/data");
+  assert.equal(parentPath("/data"), "/");
+  assert.equal(parentPath("/"), "/");
+  assert.equal(parentPath("/data/Pictures/"), "/data");
+});
+
+check("EMOJI_CATEGORIES: named, non-empty, unique, ~120 total", () => {
+  const names = EMOJI_CATEGORIES.map((c) => c.name);
+  assert.deepEqual(names, [
+    "Smileys",
+    "Gestures",
+    "Hearts",
+    "Animals",
+    "Food",
+    "Objects",
+  ]);
+  const all = EMOJI_CATEGORIES.flatMap((c) => c.emojis);
+  for (const cat of EMOJI_CATEGORIES) assert.ok(cat.emojis.length >= 10, cat.name);
+  assert.equal(new Set(all).size, all.length);
+  assert.ok(all.length >= 110 && all.length <= 150, "total " + all.length);
 });
 
 console.log("messages-lib: " + passed + " checks passed");

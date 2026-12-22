@@ -1,4 +1,4 @@
-// SevynOS Messages — pure logic (1.2.0 modernization).
+// SevynOS Messages — pure logic (1.3.0 attachments + voice).
 //
 // Everything here is deterministic and side-effect free so it can
 // be unit-tested without the Fabric host
@@ -39,6 +39,19 @@ export type Msg = {
   isBeingDecrypted?: boolean;
   session_id?: string | null;
   sender_key?: string | null;
+  // 1.3.0 media fields (commsd attachments): msgtype is the
+  // Matrix msgtype ("m.text", "m.image", "m.video", "m.audio",
+  // "m.file"); for media the body is the filename. url/file are
+  // the Matrix media reference (mxc url / encrypted file object)
+  // — the UI never fetches them directly, it asks the daemon via
+  // `sevyn comms download`. Absent on a pre-1.3.0 daemon, which
+  // the bubble treats as plain text (the old behaviour).
+  msgtype?: string | null;
+  url?: string | null;
+  file?: object | null;
+  info?: { mimetype?: string; size?: number; duration?: number } | null;
+  voice?: boolean;
+  durationMs?: number | null;
 };
 
 /** A message time as HH:MM today, M/D HH:MM before that — manual
@@ -277,3 +290,337 @@ export function composerHeight(draft: string): number {
 export function canSend(draft: string): boolean {
   return draft.trim().length > 0;
 }
+
+/** Explicit pin-to-newest decision (1.3.0). The thread no longer
+ * relies on maintainVisibleContentPosition (whose
+ * autoscrollToTopThreshold anchors to the TOP — the wrong end for
+ * a chat thread); the list scrolls to the end explicitly:
+ *   - "open": a room was opened — always pin + scroll to newest.
+ *   - "growth" / "contentSize" / "layout": new rows, taller
+ *     content (an image preview landing), or a viewport resize —
+ *     scroll only while pinned, so reading history is never
+ *     yanked away.
+ *   - "scroll": the reader scrolled — pin state follows whether
+ *     they are near the bottom (scrolling up unpins, scrolling
+ *     back down re-pins); a scroll never triggers a scroll. */
+export type PinTrigger = "open" | "growth" | "contentSize" | "layout" | "scroll";
+export function pinDecision(
+  pinned: boolean,
+  trigger: PinTrigger,
+  nearBottom?: boolean,
+): { pinned: boolean; scrollToEnd: boolean } {
+  if (trigger === "open") return { pinned: true, scrollToEnd: true };
+  if (trigger === "scroll") {
+    return { pinned: nearBottom === undefined ? pinned : nearBottom, scrollToEnd: false };
+  }
+  return { pinned, scrollToEnd: pinned };
+}
+
+/** The media kind of a message, or null for plain text (and for
+ * a pre-1.3.0 daemon that reports no msgtype). Voice notes are
+ * m.audio with the voice flag — their own kind, because the
+ * bubble is a player, not a file row. */
+export type AttachmentKind = "image" | "video" | "audio" | "file" | "voice";
+export function attachmentKind(m: Msg): AttachmentKind | null {
+  switch (m.msgtype) {
+    case "m.image":
+      return "image";
+    case "m.video":
+      return "video";
+    case "m.audio":
+      return m.voice === true ? "voice" : "audio";
+    case "m.file":
+      return "file";
+    default:
+      return null;
+  }
+}
+
+export function isAttachment(m: Msg): boolean {
+  return attachmentKind(m) !== null;
+}
+
+export function isVoice(m: Msg): boolean {
+  return attachmentKind(m) === "voice";
+}
+
+/** A media message's duration in ms: the daemon's durationMs
+ * first, then Matrix info.duration (also ms). Null when neither
+ * is reported — the bubble then shows no invented length. */
+export function messageDurationMs(m: Msg): number | null {
+  if (typeof m.durationMs === "number" && m.durationMs >= 0) return m.durationMs;
+  if (m.info && typeof m.info.duration === "number" && m.info.duration >= 0) {
+    return m.info.duration;
+  }
+  return null;
+}
+
+/** A byte count as B / KB / MB / GB (1024-based, one decimal,
+ * trailing ".0" trimmed). Unknown/invalid sizes render empty —
+ * never a fabricated "0 B" for a file whose size is unreported. */
+export function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return Math.round(bytes) + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const text =
+    value >= 100 ? "" + Math.round(value) : value.toFixed(1).replace(/\.0$/, "");
+  return text + " " + units[unit];
+}
+
+/** A duration in ms as m:ss (h:mm:ss past an hour) — voice-note
+ * labels and the recording timer. Rounds to the nearest second;
+ * invalid input reads 0:00 rather than NaN. */
+export function formatDuration(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "0:00";
+  const totalSec = Math.round(ms / 1000);
+  const sec = totalSec % 60;
+  const min = Math.floor(totalSec / 60) % 60;
+  const hr = Math.floor(totalSec / 3600);
+  const pad = (n: number): string => (n < 10 ? "0" + n : "" + n);
+  if (hr > 0) return hr + ":" + pad(min) + ":" + pad(sec);
+  return min + ":" + pad(sec);
+}
+
+/** Voice notes cap at five minutes; recording auto-stops there. */
+export const VOICE_MAX_MS = 5 * 60 * 1000;
+
+/** Decorative waveform bar heights for a voice bubble, derived
+ * deterministically from the event id so a note keeps its shape
+ * across mounts. These are decoration, not an analysis of the
+ * audio — the daemon reports no peaks, and none are invented as
+ * if measured. Heights are px in [4, 20]. */
+export function waveformBars(eventId: string, count: number = 24): number[] {
+  let h = 2166136261;
+  for (let i = 0; i < eventId.length; i++) {
+    h ^= eventId.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const bars: number[] = [];
+  for (let i = 0; i < count; i++) {
+    // xorshift32 step per bar.
+    h ^= h << 13;
+    h ^= h >>> 17;
+    h ^= h << 5;
+    h = h >>> 0;
+    bars.push(4 + (h % 17));
+  }
+  return bars;
+}
+
+/** One entry from `sevyn files list <path>`, which prints lines
+ * "<type> <name>" with type d (dir) / f (file) / l (link). */
+export type FileEntry = { type: "d" | "f" | "l"; name: string };
+
+/** Parse `sevyn files list` output for the attach browser:
+ * malformed lines and dotfiles are skipped (the Files app hides
+ * dotfiles too, incl. its clipboard state file), directories
+ * sort first, then names alphabetically — a stable order for a
+ * picker regardless of directory order on disk. */
+export function parseFilesList(out: string): FileEntry[] {
+  const entries: FileEntry[] = [];
+  for (const line of out.split("\n")) {
+    if (line.length < 3 || line[1] !== " ") continue;
+    const type = line[0];
+    if (type !== "d" && type !== "f" && type !== "l") continue;
+    const name = line.slice(2);
+    if (!name || name.startsWith(".")) continue;
+    entries.push({ type, name });
+  }
+  entries.sort((a, b) => {
+    const ad = a.type === "d" ? 0 : 1;
+    const bd = b.type === "d" ? 0 : 1;
+    if (ad !== bd) return ad - bd;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+  return entries;
+}
+
+/** Join a directory path and an entry name (no double slash at
+ * the root, no trailing slash kept). */
+export function joinPath(dir: string, name: string): string {
+  if (dir === "/" || dir === "") return "/" + name;
+  return (dir.endsWith("/") ? dir.slice(0, -1) : dir) + "/" + name;
+}
+
+/** The parent of a path, for the attach browser's ".." row.
+ * "/data" -> "/", "/" stays "/". */
+export function parentPath(path: string): string {
+  const trimmed = path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+  const slash = trimmed.lastIndexOf("/");
+  if (slash <= 0) return "/";
+  return trimmed.slice(0, slash);
+}
+
+/** The emoji picker's categories (~120 common emoji). Hardcoded
+ * strings — the picker inserts by appending to the draft (the
+ * host TextInput exposes no cursor position, so append is the
+ * honest insertion point). */
+export type EmojiCategory = { name: string; emojis: string[] };
+export const EMOJI_CATEGORIES: EmojiCategory[] = [
+  {
+    name: "Smileys",
+    emojis: [
+      "😀",
+      "😁",
+      "😂",
+      "🤣",
+      "😊",
+      "😍",
+      "😘",
+      "😎",
+      "🤩",
+      "😜",
+      "🤔",
+      "😐",
+      "😴",
+      "🥱",
+      "😢",
+      "😭",
+      "😱",
+      "😡",
+      "🥳",
+      "🤯",
+      "😇",
+      "🙃",
+      "😉",
+      "😋",
+      "🤗",
+      "🫡",
+      "🤨",
+      "😬",
+      "🥺",
+      "😤",
+    ],
+  },
+  {
+    name: "Gestures",
+    emojis: [
+      "👍",
+      "👎",
+      "👏",
+      "🙏",
+      "💪",
+      "✌️",
+      "🤞",
+      "👌",
+      "🤙",
+      "👋",
+      "🖐️",
+      "✋",
+      "🤚",
+      "🫶",
+      "🤝",
+      "👊",
+      "✊",
+      "☝️",
+      "👆",
+      "👇",
+    ],
+  },
+  {
+    name: "Hearts",
+    emojis: [
+      "❤️",
+      "🧡",
+      "💛",
+      "💚",
+      "💙",
+      "💜",
+      "🖤",
+      "🤍",
+      "💔",
+      "💕",
+      "💖",
+      "💗",
+      "💓",
+      "💞",
+      "💯",
+      "🔥",
+      "✨",
+      "⭐",
+      "🎉",
+      "🎊",
+    ],
+  },
+  {
+    name: "Animals",
+    emojis: [
+      "🐶",
+      "🐱",
+      "🐭",
+      "🐹",
+      "🐰",
+      "🦊",
+      "🐻",
+      "🐼",
+      "🐨",
+      "🐯",
+      "🦁",
+      "🐮",
+      "🐷",
+      "🐸",
+      "🐵",
+      "🐔",
+      "🐧",
+      "🦉",
+      "🦋",
+      "🐢",
+    ],
+  },
+  {
+    name: "Food",
+    emojis: [
+      "🍎",
+      "🍐",
+      "🍊",
+      "🍋",
+      "🍉",
+      "🍇",
+      "🍓",
+      "🍒",
+      "🍑",
+      "🥭",
+      "🍍",
+      "🥥",
+      "🍕",
+      "🍔",
+      "🍟",
+      "🌮",
+      "🍣",
+      "🍦",
+      "🍩",
+      "☕",
+    ],
+  },
+  {
+    name: "Objects",
+    emojis: [
+      "⚽",
+      "🏀",
+      "🏈",
+      "🎾",
+      "🎸",
+      "🎮",
+      "📱",
+      "💻",
+      "📷",
+      "🚗",
+      "✈️",
+      "🏠",
+      "💡",
+      "💰",
+      "🎁",
+      "📚",
+      "✏️",
+      "🔑",
+      "⏰",
+      "🌈",
+    ],
+  },
+];
