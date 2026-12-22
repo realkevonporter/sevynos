@@ -399,13 +399,33 @@ std::string runSevynStreaming(
   // 180 s deadline (the wifi-connect precedent).
   const bool isDjLoad = tokens.size() >= 5 && tokens[1] == "music" &&
                         tokens[2] == "dj" && tokens[3] == "load";
+  // `sevyn emulator install-pack` downloads the ~310 MB ARM
+  // Emulator pack and extracts it — far past the 10 s deadline
+  // (Kevon one-tap install, 2026-12-22). 900 s covers slow
+  // Wi-Fi; the verb verifies sha256 before extracting, and a
+  // hung download still dies at the deadline. `start` waits up
+  // to 30 s for QEMU's VNC socket, so it gets 60 s.
+  const bool isEmulatorInstall =
+      tokens.size() >= 3 && tokens[1] == "emulator" &&
+      tokens[2] == "install-pack";
+  const bool isEmulatorStart =
+      tokens.size() >= 3 && tokens[1] == "emulator" &&
+      tokens[2] == "start";
   const int execTimeoutSec =
-      isInstall ? 300
-                : (isAi ? 300
-                        : (isDjLoad ? 180
-                                    : (isWifiConnect
-                                           ? 150
-                                           : (isNetDownload ? 90 : 10))));
+      isEmulatorInstall
+          ? 900
+          : (isInstall
+                 ? 300
+                 : (isAi ? 300
+                         : (isDjLoad
+                                ? 180
+                                : (isWifiConnect
+                                       ? 150
+                                       : (isNetDownload
+                                              ? 90
+                                              : (isEmulatorStart
+                                                     ? 60
+                                                     : 10))))));
   std::vector<char*> argv;
   for (auto& t : tokens)
     argv.push_back(t.data());

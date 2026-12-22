@@ -11,7 +11,9 @@
 // slow, for boot verification. The label comes from the engine
 // (`pack-status`/`status` perfLabel), never hardcoded here.
 // The QEMU + guest pack is an on-demand download, not in the
-// base image; without it this app says so and offers nothing fake.
+// base image; without it this app offers one tap — Install pack
+// (Kevon, 2026-12-22: never make the user type a URL/hash; the
+// default pack + sha256 are baked into the engine/CLI).
 
 import * as React from "react";
 import { View, Text, Image, Pressable } from "./host";
@@ -42,6 +44,7 @@ interface PackStatus {
   perfLabel?: string;
   hint?: string;
   error?: string;
+  defaultPack?: { version?: string; sizeBytes?: number };
 }
 
 async function emu<T>(args: string): Promise<T | null> {
@@ -89,6 +92,8 @@ export function Emulator(): React.ReactElement {
   const [status, setStatus] = React.useState<EmuStatus | null>(null);
   const [framePath, setFramePath] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [installing, setInstalling] = React.useState(false);
+  const [installError, setInstallError] = React.useState<string | null>(null);
   const frameCounter = React.useRef(0);
 
   const refresh = React.useCallback(async () => {
@@ -113,6 +118,22 @@ export function Emulator(): React.ReactElement {
     const timer = setInterval(() => void refresh(), 2000);
     return () => clearInterval(timer);
   }, [refresh]);
+
+  const installPack = async () => {
+    setInstalling(true);
+    setInstallError(null);
+    try {
+      const r = await emu<PackStatus>("install-pack");
+      if (r && r.error && !r.ready) {
+        setInstallError(r.hint || r.error);
+      }
+      await refresh();
+    } catch (e) {
+      setInstallError(String(e));
+    } finally {
+      setInstalling(false);
+    }
+  };
 
   const act = async (args: string) => {
     setBusy(true);
@@ -246,11 +267,43 @@ export function Emulator(): React.ReactElement {
           {(status && status.perfLabel) || (pack && pack.perfLabel) || "Checking pack…"}
         </Text>
         {!packReady ? (
-          <Text style={{ color: "#f87171", fontSize: 14, marginTop: 12 }}>
-            {(pack && (pack.hint || pack.error)) ||
-              "The QEMU + guest pack is an on-demand download (Store), " +
-                "not part of the base image."}
-          </Text>
+          <View style={{ marginTop: 12 }}>
+            <Text style={{ color: "#f87171", fontSize: 14 }}>
+              {installing
+                ? "Installing pack… downloading + verifying (this takes a while on Wi-Fi)."
+                : (pack && (pack.hint || pack.error)) ||
+                  "The QEMU + guest pack is an on-demand download, " +
+                    "not part of the base image."}
+            </Text>
+            {installError ? (
+              <Text style={{ color: "#f87171", fontSize: 13, marginTop: 8 }}>
+                {`Install failed: ${installError}`}
+              </Text>
+            ) : null}
+            <Pressable
+              onPress={() => !installing && void installPack()}
+              style={{
+                backgroundColor: installing ? "#374151" : "#0ea5e9",
+                borderRadius: 10,
+                paddingLeft: 16,
+                paddingRight: 16,
+                paddingTop: 11,
+                paddingBottom: 11,
+                marginTop: 12,
+                alignSelf: "flex-start",
+              }}
+            >
+              <Text style={{ color: "#f9fafb", fontSize: 15, fontWeight: "600" }}>
+                {installing
+                  ? "Installing…"
+                  : `Install pack${
+                      pack?.defaultPack?.sizeBytes
+                        ? ` (~${Math.round(pack.defaultPack.sizeBytes / 1000000)} MB)`
+                        : ""
+                    }`}
+              </Text>
+            </Pressable>
+          </View>
         ) : (
           <Text style={{ color: "#6ee7b7", fontSize: 13, marginTop: 12 }}>
             {`Pack ${pack?.version ?? ""} ready · ${

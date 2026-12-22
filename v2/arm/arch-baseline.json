@@ -22,5 +22,5 @@
   "v2/image/make-mock-windows-disk.py": 3,
   "v2/image/make-v2-feed.py": 2,
   "v2/image/stage-wpe-closure.py": 15,
-  "v2/update/sevyn.c": 21
+  "v2/update/sevyn.c": 23
 }

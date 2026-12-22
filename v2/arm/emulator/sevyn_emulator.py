@@ -17,8 +17,15 @@ The label is computed from the actual host, never assumed.
 Packaging: QEMU + guest image are an on-demand pack (never in the
 base image — initramfs budget), installed under
 /var/lib/sevyn/packs/arm-emulator by `install-pack` with sha256
-verification. Profiles (per-device disk + state) live under
-/var/lib/sevyn/emulators/<id>/.
+verification. `install-pack` with no arguments downloads the
+default pack for this host arch (DEFAULT_PACKS below — the user
+never types a URL or hash; Kevon, 2026-12-22). The pack also
+carries its own python3 + stdlib (bin/python3, lib/python3.*):
+the base image has no python3, so the native `sevyn emulator`
+bootstrap in sevyn.c performs the first install and then execs
+this engine with the pack's python. Profiles (per-device disk +
+state) live under /var/lib/sevyn/emulators/<id>/ (bound to
+/data/sevyn/emulators by init, so they survive reboot).
 
 All verbs print one JSON object on stdout (the Emulator app and
 `sevyn emulator` parse it); errors print {"error": ...} and exit
@@ -48,6 +55,48 @@ from rfb import RfbClient, RfbError  # noqa: E402
 # virtio-gpu dumb buffers (pitch alignment vs width*4) in guest
 # CI screenshots; 384*4 is 256-byte aligned.
 PHONE_W, PHONE_H = 384, 832
+
+# Default pack per host arch: `sevyn emulator install-pack` with
+# no arguments downloads + sha256-verifies exactly this. Keep in
+# sync with the native bootstrap constants in v2/update/sevyn.c
+# (cmd_emulator) — test-emulator.py asserts they match. On
+# device install-pack is always native (sevyn.c), because the
+# engine copy inside a pack cannot contain that pack's own
+# sha256; this table is the dev/CI fallback from a checkout.
+DEFAULT_PACKS = {
+    "x86_64": {
+        "version": "1.0.1",
+        "url": "https://api.sevynos.org/packs/"
+               "arm-emulator-pack-1.0.1-x86_64.tar.gz",
+        "sha256": "ed6104bf7df5b9ef58b6281e8a90b95fe89c7dac1370860374bdb1ab43e0244f",
+        "sizeBytes": 311938022,
+    },
+}
+
+
+def default_pack(machine=None):
+    return DEFAULT_PACKS.get(machine or platform.machine())
+
+
+def resolve_install(source, sha256, machine=None):
+    """(source, sha256) for install-pack. No source = the baked
+    default pack for this host arch. A custom source without a
+    sha256 is refused — packs are verified, never trusted."""
+    if not source:
+        pack = default_pack(machine)
+        if not pack:
+            raise ValueError(
+                "no default ARM Emulator pack for host arch "
+                f"{machine or platform.machine()!r} (supported: "
+                f"{', '.join(sorted(DEFAULT_PACKS))}); pass a pack "
+                "file-or-url plus --sha256")
+        return pack["url"], pack["sha256"]
+    if not sha256 or len(sha256) != 64:
+        raise ValueError("install-pack with a custom source requires "
+                         "--sha256 <64-hex> (packs are verified, "
+                         "never trusted blindly); run it with no "
+                         "arguments for the default pack")
+    return source, sha256
 LOCK_READY_MARKER = "SEVYN_EMULATOR_LOCK_READY"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
@@ -94,11 +143,14 @@ def sha256_file(path):
 def pack_status(pack):
     manifest_path = os.path.join(pack, "pack.json")
     status = {"packDir": pack, "installed": False}
+    pack_info = default_pack()
+    if pack_info:
+        status["defaultPack"] = pack_info
     if not os.path.isfile(manifest_path):
         status["error"] = "pack-not-installed"
-        status["hint"] = ("Install the ARM Emulator pack (Store / "
-                          "`sevyn emulator install-pack <file-or-url> --sha256 <hash>`). "
-                          "It is an on-demand download, not in the base image.")
+        status["hint"] = ("Tap Install pack in the Emulator app, or run: "
+                          "sevyn emulator install-pack (downloads the "
+                          "default pack; on-demand, not in the base image).")
         return status
     with open(manifest_path) as f:
         manifest = json.load(f)
@@ -467,10 +519,9 @@ def key(pid_, name):
 
 
 def install_pack(source, sha256, pack):
-    """Download/copy a pack tarball, verify sha256, install atomically."""
-    if not sha256 or len(sha256) != 64:
-        raise ValueError("install-pack requires --sha256 <64-hex> "
-                         "(packs are verified, never trusted blindly)")
+    """Download/copy a pack tarball, verify sha256, install atomically.
+    source=None installs the baked default pack for this host arch."""
+    source, sha256 = resolve_install(source, sha256)
     os.makedirs(os.path.dirname(pack) or ".", exist_ok=True)
     tmp_tar = pack + ".download.tar.gz"
     if source.startswith(("https://", "http://")):
@@ -516,8 +567,11 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="verb", required=True)
     sub.add_parser("pack-status")
     p = sub.add_parser("install-pack")
-    p.add_argument("source")
-    p.add_argument("--sha256", required=True)
+    p.add_argument("source", nargs="?", default=None,
+                   help="pack file-or-url (default: the baked default "
+                        "pack for this host arch)")
+    p.add_argument("--sha256", default=None,
+                   help="required with a custom source")
     p = sub.add_parser("create")
     p.add_argument("id")
     p.add_argument("--disk-gib", type=int, default=4)

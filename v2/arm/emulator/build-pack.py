@@ -16,6 +16,13 @@ are never in the base SevynOS image (initramfs budget). Layout:
     guest/initramfs.cpio.gz   arm64 SevynOS guest rootfs
     engine/sevyn_emulator.py  the `sevyn emulator` backend
     engine/rfb.py
+    bin/python3               the engine's interpreter (the base
+                              SevynOS image has no python3; the
+                              native sevyn.c bootstrap installs
+                              the pack, then execs the engine
+                              with this python)
+    lib/libpython3.*.so.*     + lib/python3.*/ stdlib (trimmed:
+                              no test/idle/tkinter/turtledemo)
 
 QEMU comes from --qemu (a system qemu-system-aarch64; its ldd
 closure and /usr/share/qemu are staged) so CI builds the pack
@@ -61,6 +68,72 @@ def ldd_closure(binary):
     return libs
 
 
+# Stdlib subtrees the engine never imports; trimming them keeps
+# the pack download honest-sized. Everything else ships so an
+# engine import can never die on a missing stdlib module on a
+# device with no system python to fall back on.
+PYTHON_STDLIB_TRIM = {"test", "idlelib", "tkinter", "turtledemo",
+                      "ensurepip", "lib2to3", "__pycache__"}
+
+
+def stage_python(python, root):
+    """Stage bin/python3 + libpython + stdlib into the pack.
+
+    Layout mirrors a PYTHONHOME prefix: bin/python3 with
+    lib/python3.<minor>/ beside it, which is exactly how the
+    interpreter resolves its stdlib when sevyn.c sets
+    PYTHONHOME=<pack>. libpython + the binary's other ldd libs
+    land in lib/ (sevyn.c prepends <pack>/lib to
+    LD_LIBRARY_PATH). The staged interpreter is smoke-run with
+    PYTHONHOME=<stage> importing the engine's module set, so a
+    pack whose python cannot run the engine fails the build,
+    never the user's Install tap."""
+    import sysconfig
+    real = os.path.realpath(python)
+    if not os.path.isfile(real):
+        raise SystemExit(f"python not found: {python}")
+    shutil.copy2(real, os.path.join(root, "bin/python3"))
+    os.chmod(os.path.join(root, "bin/python3"), 0o755)
+    for lib in ldd_closure(real):
+        dst = os.path.join(root, "lib", os.path.basename(lib))
+        if not os.path.exists(dst):
+            shutil.copy2(os.path.realpath(lib), dst)
+    stdlib = sysconfig.get_path("stdlib")
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if os.path.basename(stdlib) != version:
+        raise SystemExit(f"stdlib {stdlib} is not {version}")
+    # lib-dynload .so files link libssl/libcrypto/libz etc.; stage
+    # their closure too or _ssl/_hashlib die at import on device.
+    dynload = os.path.join(stdlib, "lib-dynload")
+    if os.path.isdir(dynload):
+        for name in sorted(os.listdir(dynload)):
+            if name.endswith(".so"):
+                for lib in ldd_closure(os.path.join(dynload, name)):
+                    dst = os.path.join(root, "lib",
+                                       os.path.basename(lib))
+                    if not os.path.exists(dst):
+                        shutil.copy2(os.path.realpath(lib), dst)
+
+    def ignore(_dir, names):
+        return [n for n in names if n in PYTHON_STDLIB_TRIM]
+
+    shutil.copytree(stdlib, os.path.join(root, "lib", version),
+                    symlinks=True, ignore=ignore)
+    env = dict(os.environ, PYTHONHOME=root,
+               LD_LIBRARY_PATH=os.path.join(root, "lib"))
+    smoke = subprocess.run(
+        [os.path.join(root, "bin/python3"), "-c",
+         "import argparse, hashlib, json, platform, re, shutil, "
+         "signal, socket, ssl, struct, subprocess, tarfile, "
+         "urllib.request, zlib; print('pack python ok')"],
+        capture_output=True, text=True, env=env)
+    if smoke.returncode != 0 or "pack python ok" not in smoke.stdout:
+        raise SystemExit("staged pack python cannot import the "
+                         f"engine module set: {smoke.stderr[-500:]}")
+    print(f"pack python staged: {real} + {version} stdlib "
+          f"(trimmed {sorted(PYTHON_STDLIB_TRIM)})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qemu", required=True,
@@ -72,6 +145,9 @@ def main():
     ap.add_argument("--host-arch", required=True,
                     help="x86_64 or aarch64 (the arch QEMU runs on)")
     ap.add_argument("--out", required=True, help="output .tar.gz")
+    ap.add_argument("--python", default=sys.executable,
+                    help="python3 binary to stage as bin/python3 "
+                         "(default: the interpreter running this)")
     args = ap.parse_args()
 
     for label, path in [("qemu", args.qemu),
@@ -117,6 +193,7 @@ def main():
     for name in ("sevyn_emulator.py", "rfb.py"):
         shutil.copy2(os.path.join(here, name),
                      os.path.join(root, "engine", name))
+    stage_python(args.python, root)
 
     files = {}
     for dirpath, _dirnames, filenames in os.walk(root):
