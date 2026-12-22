@@ -1,0 +1,323 @@
+// SevynOS ARM Emulator app (2026-12-21, Kevon: true QEMU ARM,
+// not simulator-first). Hosts the real aarch64 SevynOS guest
+// (qemu-system-aarch64, virt machine, virtio-gpu) in a phone
+// frame. The guest display arrives over RFB: `sevyn emulator
+// frame` pulls one framebuffer PNG from QEMU's VNC unix socket
+// and this app polls it (rotating filenames defeat the host
+// image cache). Controls go through `sevyn emulator` verbs
+// (QMP power/reset, RFB tap/key).
+//
+// Honest perf: on x86_64 the guest is TCG software emulation —
+// slow, for boot verification. The label comes from the engine
+// (`pack-status`/`status` perfLabel), never hardcoded here.
+// The QEMU + guest pack is an on-demand download, not in the
+// base image; without it this app says so and offers nothing fake.
+
+import * as React from "react";
+import { View, Text, Image, Pressable } from "./host";
+import { runCliAsync } from "./cli";
+import { action, declareActions } from "@sevynos/agent";
+
+const PROFILE = "phone-1";
+const GUEST_W = 384;
+const GUEST_H = 832;
+// Pressable carries no locationX in this host, so touch is a
+// grid of tap targets over the frame (the Music scrub-bar
+// pattern). 13x28 cells => ~30px guest resolution per tap.
+const TAP_COLS = 13;
+const TAP_ROWS = 28;
+
+interface EmuStatus {
+  exists?: boolean;
+  running?: boolean;
+  lockReady?: boolean;
+  perfLabel?: string;
+  error?: string;
+}
+
+interface PackStatus {
+  installed?: boolean;
+  ready?: boolean;
+  version?: string;
+  perfLabel?: string;
+  hint?: string;
+  error?: string;
+}
+
+async function emu<T>(args: string): Promise<T | null> {
+  const { code, out } = await runCliAsync(`sevyn emulator ${args}`);
+  try {
+    return JSON.parse(out) as T;
+  } catch {
+    return { error: out || `sevyn emulator exited ${code}` } as T;
+  }
+}
+
+// Typed actions (same catalog as the signed manifest in
+// make-bundles.py AGENT_BLOCKS["emulator"] — keep in sync).
+declareActions({
+  description: "ARM Emulator — boot and control the real aarch64 SevynOS guest in QEMU.",
+  actions: [
+    action("emulator_status", {
+      description: "Read the ARM emulator pack and guest status",
+      risk: "routine",
+      run: async () => ({
+        pack: await emu("pack-status"),
+        guest: await emu(`status ${PROFILE}`),
+      }),
+    }),
+    action("start_emulator", {
+      description: "Start the ARM emulator guest (TCG on x86: slow boot)",
+      risk: "sensitive",
+      run: async () => emu(`start ${PROFILE}`),
+    }),
+    action("stop_emulator", {
+      description: "Stop the ARM emulator guest",
+      risk: "sensitive",
+      run: async () => emu(`stop ${PROFILE}`),
+    }),
+    action("emulator_screenshot", {
+      description: "Capture the guest framebuffer as a PNG",
+      risk: "routine",
+      run: async () => emu(`screenshot ${PROFILE}`),
+    }),
+  ],
+});
+
+export function Emulator(): React.ReactElement {
+  const [pack, setPack] = React.useState<PackStatus | null>(null);
+  const [status, setStatus] = React.useState<EmuStatus | null>(null);
+  const [framePath, setFramePath] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const frameCounter = React.useRef(0);
+
+  const refresh = React.useCallback(async () => {
+    const [p, s] = await Promise.all([
+      emu<PackStatus>("pack-status"),
+      emu<EmuStatus>(`status ${PROFILE}`),
+    ]);
+    setPack(p);
+    setStatus(s);
+    if (s && s.running) {
+      // Rotate frame filenames: the host image cache is keyed by
+      // path, so a fresh path is a fresh frame.
+      const n = frameCounter.current++ % 4;
+      const out = `/var/lib/sevyn/emulators/${PROFILE}/frame-${n}.png`;
+      const f = await emu<{ path?: string }>(`frame ${PROFILE} --out ${out}`);
+      if (f && f.path) setFramePath(f.path);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => void refresh(), 2000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  const act = async (args: string) => {
+    setBusy(true);
+    try {
+      await emu(args);
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const tapCell = (col: number, row: number) => {
+    const x = Math.round(((col + 0.5) / TAP_COLS) * GUEST_W);
+    const y = Math.round(((row + 0.5) / TAP_ROWS) * GUEST_H);
+    void emu(`tap ${PROFILE} ${x} ${y}`);
+  };
+
+  const running = !!(status && status.running);
+  const packReady = !!(pack && pack.ready);
+  const frameW = 300;
+  const frameH = Math.round((frameW * GUEST_H) / GUEST_W);
+
+  const button = (label: string, args: string, enabled: boolean) => (
+    <Pressable
+      onPress={() => enabled && !busy && void act(args)}
+      style={{
+        backgroundColor: enabled ? "#1f2937" : "#374151",
+        borderRadius: 10,
+        paddingLeft: 14,
+        paddingRight: 14,
+        paddingTop: 9,
+        paddingBottom: 9,
+        marginRight: 8,
+        marginBottom: 8,
+      }}
+    >
+      <Text style={{ color: "#f9fafb", fontSize: 14 }}>{label}</Text>
+    </Pressable>
+  );
+
+  return (
+    <View
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        backgroundColor: "#0b0f14",
+        padding: 20,
+      }}
+    >
+      {/* Phone frame */}
+      <View
+        style={{
+          width: frameW + 16,
+          height: frameH + 16,
+          borderRadius: 44,
+          backgroundColor: "#111827",
+          padding: 8,
+        }}
+      >
+        <View
+          style={{
+            width: frameW,
+            height: frameH,
+            borderRadius: 36,
+            backgroundColor: "#000000",
+          }}
+        >
+          {framePath && running ? (
+            <Image
+              source={framePath}
+              resizeMode="cover"
+              style={{ width: frameW, height: frameH, borderRadius: 36 }}
+            />
+          ) : (
+            <View
+              style={{
+                width: frameW,
+                height: frameH,
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 24,
+              }}
+            >
+              <Text style={{ color: "#9ca3af", fontSize: 15, textAlign: "center" }}>
+                {!packReady
+                  ? "ARM Emulator pack not installed"
+                  : running
+                    ? "Booting ARM SevynOS…"
+                    : "Emulator stopped"}
+              </Text>
+            </View>
+          )}
+          {/* Tap grid over the frame */}
+          {running ? (
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                width: frameW,
+                height: frameH,
+              }}
+            >
+              {Array.from({ length: TAP_ROWS }, (_, row) => (
+                <View key={row} style={{ flexDirection: "row", flex: 1 }}>
+                  {Array.from({ length: TAP_COLS }, (_, col) => (
+                    <Pressable
+                      key={col}
+                      onPress={() => tapCell(col, row)}
+                      style={{ flex: 1 }}
+                    >
+                      <View style={{ flex: 1 }} />
+                    </Pressable>
+                  ))}
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Control rail */}
+      <View style={{ flex: 1, paddingLeft: 24 }}>
+        <Text style={{ color: "#f9fafb", fontSize: 24, fontWeight: "700" }}>
+          ARM Emulator
+        </Text>
+        <Text style={{ color: "#9ca3af", fontSize: 14, marginTop: 6 }}>
+          Real aarch64 SevynOS in QEMU (virtio-gpu, phone shell 384×832).
+        </Text>
+        <Text style={{ color: "#fbbf24", fontSize: 13, marginTop: 10 }}>
+          {(status && status.perfLabel) || (pack && pack.perfLabel) || "Checking pack…"}
+        </Text>
+        {!packReady ? (
+          <Text style={{ color: "#f87171", fontSize: 14, marginTop: 12 }}>
+            {(pack && (pack.hint || pack.error)) ||
+              "The QEMU + guest pack is an on-demand download (Store), " +
+                "not part of the base image."}
+          </Text>
+        ) : (
+          <Text style={{ color: "#6ee7b7", fontSize: 13, marginTop: 12 }}>
+            {`Pack ${pack?.version ?? ""} ready · ${
+              running
+                ? status?.lockReady
+                  ? "phone lock screen up"
+                  : "booting (TCG takes minutes)"
+                : "stopped"
+            }`}
+          </Text>
+        )}
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 20 }}>
+          {button("Start", `start ${PROFILE}`, packReady && !running)}
+          {button("Stop", `stop ${PROFILE}`, running)}
+          {button("Power", `power ${PROFILE}`, running)}
+          {button("Reset", `reset ${PROFILE}`, running)}
+          {button(
+            "Wipe profile",
+            `reset-profile ${PROFILE}`,
+            !running && !!(status && status.exists),
+          )}
+        </View>
+
+        <Text style={{ color: "#9ca3af", fontSize: 13, marginTop: 12 }}>
+          Tap the frame to touch the guest. Passcode keys:
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
+          {"1234567890".split("").map((d) => (
+            <Pressable
+              key={d}
+              onPress={() => running && void emu(`key ${PROFILE} ${d}`)}
+              style={{
+                backgroundColor: "#1f2937",
+                borderRadius: 10,
+                width: 44,
+                height: 44,
+                alignItems: "center",
+                justifyContent: "center",
+                marginRight: 8,
+                marginBottom: 8,
+              }}
+            >
+              <Text style={{ color: "#f9fafb", fontSize: 16 }}>{d}</Text>
+            </Pressable>
+          ))}
+          <Pressable
+            onPress={() => running && void emu(`key ${PROFILE} return`)}
+            style={{
+              backgroundColor: "#1f2937",
+              borderRadius: 10,
+              height: 44,
+              alignItems: "center",
+              justifyContent: "center",
+              paddingLeft: 16,
+              paddingRight: 16,
+              marginBottom: 8,
+            }}
+          >
+            <Text style={{ color: "#f9fafb", fontSize: 14 }}>Enter</Text>
+          </Pressable>
+        </View>
+
+        <Text style={{ color: "#6b7280", fontSize: 12, marginTop: 16 }}>
+          CLI: sevyn emulator create|start|stop|status|screenshot|tap|key
+        </Text>
+      </View>
+    </View>
+  );
+}

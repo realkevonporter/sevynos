@@ -163,6 +163,17 @@ if ! pkg-config --exists egl glesv2 wayland-egl; then
   echo "error: EGL dev packages missing (install libegl-dev libgles-dev)" >&2
   exit 1
 fi
+# aarch64 link: libfabric.a and Hermes libjsi.a both carry
+# jsi.cpp.o (same facebook::jsi source, RN-vendored vs Hermes);
+# the aarch64 linker extracts both and reports multiple
+# definitions where x86_64 extracts one (ARM emulator guest CI,
+# 2026-12-22). --allow-multiple-definition picks the first
+# (Hermes) definition — one JSI at runtime either way. Scoped to
+# aarch64 so the x86_64 link keeps its strict duplicate check.
+EXTRA_LDFLAGS=""
+if [ "$(uname -m)" = "aarch64" ]; then
+  EXTRA_LDFLAGS="-Wl,--allow-multiple-definition"
+fi
 # shellcheck disable=SC2086
 # SEVYN_HAVE_FABRIC=1: the host references the strong fabricLinkAnchor,
 # forcing ld to extract sevyn-fabric.cc.o from libfabric.a (a weak
@@ -193,7 +204,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRI
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
-  -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
+  $EXTRA_LDFLAGS -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
   $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) $(pkg-config --libs libcurl libuv sqlite3 libwebp zlib libjpeg) -lpthread -ldl -latomic -lssl -lcrypto
 
 echo "host built: $OUT"

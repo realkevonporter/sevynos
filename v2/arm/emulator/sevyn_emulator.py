@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""SevynOS ARM Emulator engine + `sevyn emulator` backend.
+
+True QEMU ARM (Kevon, 2026-12-21 — not simulator-first):
+qemu-system-aarch64 boots the real aarch64 SevynOS guest (kernel +
+initramfs with Genesis + RN host + phone shell) on the `virt`
+machine with virtio-gpu/net/blk/tablet/keyboard. QEMU runs headless;
+the display is a VNC unix socket the Emulator app reads over RFB
+(rfb.py), control is QMP on a second unix socket.
+
+Honest performance label: on an x86_64 host (GF65) KVM cannot
+accelerate a foreign architecture, so the guest runs under TCG
+software emulation — slow, for boot verification. On an aarch64
+host with /dev/kvm the same profile runs at near-native speed.
+The label is computed from the actual host, never assumed.
+
+Packaging: QEMU + guest image are an on-demand pack (never in the
+base image — initramfs budget), installed under
+/var/lib/sevyn/packs/arm-emulator by `install-pack` with sha256
+verification. Profiles (per-device disk + state) live under
+/var/lib/sevyn/emulators/<id>/.
+
+All verbs print one JSON object on stdout (the Emulator app and
+`sevyn emulator` parse it); errors print {"error": ...} and exit
+non-zero. Stdlib only.
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rfb import RfbClient, RfbError  # noqa: E402
+
+# 384x832: stride-aligned phone geometry. 390x844 shears on
+# virtio-gpu dumb buffers (pitch alignment vs width*4) in guest
+# CI screenshots; 384*4 is 256-byte aligned.
+PHONE_W, PHONE_H = 384, 832
+LOCK_READY_MARKER = "SEVYN_EMULATOR_LOCK_READY"
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def emulator_home():
+    env = os.environ.get("SEVYN_EMULATOR_HOME")
+    if env:
+        return env
+    base = "/var/lib/sevyn/emulators"
+    if os.access("/var/lib/sevyn", os.W_OK) or os.access("/var/lib", os.W_OK):
+        return base
+    return os.path.expanduser("~/.local/share/sevyn/emulators")
+
+
+def pack_dir(explicit=None):
+    if explicit:
+        return explicit
+    env = os.environ.get("SEVYN_EMULATOR_PACK")
+    if env:
+        return env
+    return "/var/lib/sevyn/packs/arm-emulator"
+
+
+def accel():
+    """(accel, honest label) for this host."""
+    machine = platform.machine()
+    if machine in ("aarch64", "arm64") and os.path.exists("/dev/kvm"):
+        return "kvm", "ARM emulation — KVM accelerated (near-native)"
+    if machine in ("aarch64", "arm64"):
+        return "tcg", "ARM emulation — TCG software emulation (no /dev/kvm); slow, for boot verification"
+    return "tcg", (f"ARM emulation on {machine} — TCG software emulation, "
+                   "slow, for boot verification (KVM cannot accelerate a "
+                   "foreign architecture)")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pack_status(pack):
+    manifest_path = os.path.join(pack, "pack.json")
+    status = {"packDir": pack, "installed": False}
+    if not os.path.isfile(manifest_path):
+        status["error"] = "pack-not-installed"
+        status["hint"] = ("Install the ARM Emulator pack (Store / "
+                          "`sevyn emulator install-pack <file-or-url> --sha256 <hash>`). "
+                          "It is an on-demand download, not in the base image.")
+        return status
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    status.update({"installed": True, "name": manifest.get("name"),
+                   "version": manifest.get("version"),
+                   "guestArch": manifest.get("guestArch"),
+                   "hostArch": manifest.get("hostArch")})
+    missing = []
+    for rel in ("bin/qemu-system-aarch64", "guest/Image",
+                "guest/initramfs.cpio.gz"):
+        if not os.path.isfile(os.path.join(pack, rel)):
+            missing.append(rel)
+    status["missing"] = missing
+    status["ready"] = not missing
+    acc, label = accel()
+    status["accel"] = acc
+    status["perfLabel"] = label
+    return status
+
+
+def profile_dir(pid_):
+    if not ID_RE.match(pid_):
+        raise ValueError(f"invalid emulator id {pid_!r} "
+                         "(lowercase letters, digits, dashes; max 32)")
+    return os.path.join(emulator_home(), pid_)
+
+
+def load_profile(pid_):
+    path = os.path.join(profile_dir(pid_), "profile.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def save_profile(pid_, profile):
+    d = profile_dir(pid_)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "profile.json"), "w") as f:
+        json.dump(profile, f, indent=2)
+
+
+def create_profile(pid_, disk_gib=4, memory_mib=2048, cpus=2):
+    if load_profile(pid_):
+        raise ValueError(f"emulator {pid_!r} already exists")
+    d = profile_dir(pid_)
+    os.makedirs(d, exist_ok=True)
+    disk = os.path.join(d, "disk.img")
+    if not os.path.exists(disk):
+        # Sparse raw disk; the guest formats it ext4 on first boot
+        # and mounts it as /data (passcode, apps, settings persist
+        # across emulator restarts; the rootfs is the initramfs).
+        with open(disk, "wb") as f:
+            f.truncate(disk_gib * 1024 ** 3)
+    profile = {"id": pid_, "width": PHONE_W, "height": PHONE_H,
+               "diskGiB": disk_gib, "memoryMiB": memory_mib, "cpus": cpus,
+               "created": int(time.time())}
+    save_profile(pid_, profile)
+    return profile
+
+
+def qemu_argv(pack, pid_, profile):
+    """The exact QEMU command line for a profile (unit-tested)."""
+    d = profile_dir(pid_)
+    acc, _ = accel()
+    qemu = os.path.join(pack, "bin/qemu-system-aarch64")
+    argv = [
+        qemu,
+        "-machine", "virt,gic-version=3,graphics=off",  # no ramfb: VNC must show virtio-gpu, not the 640x480 placeholder console
+        "-cpu", "host" if acc == "kvm" else "cortex-a72",
+        "-accel", "kvm" if acc == "kvm" else "tcg,thread=multi",
+        "-m", str(profile.get("memoryMiB", 2048)),
+        "-smp", str(profile.get("cpus", 2)),
+        # Direct kernel boot: no UEFI/edk2 needed on `virt`.
+        "-kernel", os.path.join(pack, "guest/Image"),
+        "-initrd", os.path.join(pack, "guest/initramfs.cpio.gz"),
+        "-append", ("console=ttyAMA0 earlycon root=/dev/ram0 rw "
+                    "sevyn.shell=phone sevyn.emulator=1"),
+        "-device", f"virtio-gpu-pci,xres={profile['width']},yres={profile['height']}",
+        "-device", "virtio-tablet-pci",
+        "-device", "virtio-keyboard-pci",
+        "-netdev", "user,id=net0",
+        "-device", "virtio-net-pci,netdev=net0",
+        "-drive", f"file={os.path.join(d, 'disk.img')},format=raw,if=none,id=data",
+        "-device", "virtio-blk-pci,drive=data",
+        "-display", f"vnc=unix:{os.path.join(d, 'vnc.sock')}",
+        "-qmp", f"unix:{os.path.join(d, 'qmp.sock')},server=on,wait=off",
+        "-serial", f"file:{os.path.join(d, 'serial.log')}",
+        "-rtc", "base=utc",
+        "-no-reboot",
+    ]
+    share = os.path.join(pack, "share/qemu")
+    if os.path.isdir(share):
+        argv += ["-L", share]
+    return argv
+
+
+def running_pid(pid_):
+    state_path = os.path.join(profile_dir(pid_), "state.json")
+    if not os.path.isfile(state_path):
+        return None
+    try:
+        with open(state_path) as f:
+            pid = json.load(f).get("pid")
+    except (OSError, ValueError):
+        return None
+    if not pid:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    # Guard against pid reuse: the cmdline must be our QEMU.
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if b"qemu-system-aarch64" not in f.read():
+                return None
+    except OSError:
+        pass
+    return pid
+
+
+def start(pid_, pack):
+    profile = load_profile(pid_) or create_profile(pid_)
+    if running_pid(pid_):
+        raise ValueError(f"emulator {pid_!r} is already running")
+    status = pack_status(pack)
+    if not status.get("ready"):
+        raise ValueError(json.dumps(status))
+    d = profile_dir(pid_)
+    for sock in ("vnc.sock", "qmp.sock"):
+        try:
+            os.unlink(os.path.join(d, sock))
+        except OSError:
+            pass
+    argv = qemu_argv(pack, pid_, profile)
+    env = dict(os.environ)
+    lib = os.path.join(pack, "lib")
+    if os.path.isdir(lib):
+        env["LD_LIBRARY_PATH"] = lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    log = open(os.path.join(d, "qemu.log"), "ab")
+    proc = subprocess.Popen(argv, stdout=log, stderr=log, env=env,
+                            start_new_session=True)
+    acc, label = accel()
+    state = {"pid": proc.pid, "started": int(time.time()), "accel": acc,
+             "perfLabel": label, "argv": argv}
+    with open(os.path.join(d, "state.json"), "w") as f:
+        json.dump(state, f, indent=2)
+    # Wait for the VNC socket so the app can attach immediately;
+    # the guest itself takes much longer under TCG (honest label).
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise ValueError(f"QEMU exited early (code {proc.returncode}); "
+                             f"see {os.path.join(d, 'qemu.log')}")
+        if os.path.exists(os.path.join(d, "vnc.sock")):
+            break
+        time.sleep(0.1)
+    return {"id": pid_, "running": True, "pid": proc.pid, "accel": acc,
+            "perfLabel": label,
+            "vncSocket": os.path.join(d, "vnc.sock")}
+
+
+class Qmp:
+    def __init__(self, pid_, timeout=15.0):
+        path = os.path.join(profile_dir(pid_), "qmp.sock")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        self.buf = b""
+        self._read()  # greeting
+        self.execute("qmp_capabilities")
+
+    def _read(self):
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ValueError("QMP connection closed")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def execute(self, command, arguments=None):
+        msg = {"execute": command}
+        if arguments:
+            msg["arguments"] = arguments
+        self.sock.sendall((json.dumps(msg) + "\n").encode())
+        while True:
+            reply = self._read()
+            if "return" in reply:
+                return reply["return"]
+            if "error" in reply:
+                raise ValueError(f"QMP {command}: {reply['error']}")
+            # async events: keep reading
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def stop(pid_, force=False):
+    pid = running_pid(pid_)
+    if not pid:
+        return {"id": pid_, "running": False, "note": "not running"}
+    if not force:
+        try:
+            qmp = Qmp(pid_)
+            qmp.execute("system_powerdown")
+            qmp.close()
+        except (OSError, ValueError):
+            pass
+        deadline = time.time() + 20
+        while time.time() < deadline and running_pid(pid_):
+            time.sleep(0.25)
+    if running_pid(pid_):
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.time() + 5
+        while time.time() < deadline and running_pid(pid_):
+            time.sleep(0.25)
+    if running_pid(pid_):
+        os.kill(pid, signal.SIGKILL)
+    return {"id": pid_, "running": False}
+
+
+def status(pid_):
+    profile = load_profile(pid_)
+    if not profile:
+        return {"id": pid_, "exists": False}
+    pid = running_pid(pid_)
+    serial = os.path.join(profile_dir(pid_), "serial.log")
+    lock_ready = False
+    if os.path.isfile(serial):
+        with open(serial, "rb") as f:
+            lock_ready = LOCK_READY_MARKER.encode() in f.read()
+    acc, label = accel()
+    return {"id": pid_, "exists": True, "running": bool(pid), "pid": pid,
+            "width": profile["width"], "height": profile["height"],
+            "lockReady": lock_ready, "accel": acc, "perfLabel": label}
+
+
+def png_encode(width, height, bgra):
+    """BGRA framebuffer -> PNG bytes (stdlib zlib, filter 0 rows)."""
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)
+        row = bgra[y * stride:(y + 1) * stride]
+        rgba = bytearray(stride)
+        rgba[0::4] = row[2::4]
+        rgba[1::4] = row[1::4]
+        rgba[2::4] = row[0::4]
+        rgba[3::4] = b"\xff" * width
+        raw += rgba
+
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
+def _ppm_to_bgra(data):
+    """Parse a binary PPM (QMP screendump) into (w, h, BGRA)."""
+    parts = data.split(None, 4)
+    if len(parts) < 5 or parts[0] != b"P6":
+        raise ValueError("screendump is not a P6 PPM")
+    w, h, maxval = int(parts[1]), int(parts[2]), int(parts[3])
+    if maxval != 255:
+        raise ValueError(f"unsupported PPM maxval {maxval}")
+    rgb = parts[4]
+    # split(None,4) eats exactly one whitespace after maxval in
+    # well-formed PPM; guard against a short/long raster.
+    rgb = rgb[: w * h * 3]
+    if len(rgb) < w * h * 3:
+        raise ValueError("truncated PPM raster")
+    bgra = bytearray(w * h * 4)
+    bgra[0::4] = rgb[2::3]
+    bgra[1::4] = rgb[1::3]
+    bgra[2::4] = rgb[0::3]
+    bgra[3::4] = b"\xff" * (w * h)
+    return w, h, bytes(bgra)
+
+
+def frame(pid_, out_path):
+    """Pull one frame and write it as PNG.
+
+    Primary path is RFB over QEMU's VNC socket. When the VNC
+    console is not the active scanout (QEMU's 640x480 placeholder
+    while Genesis pixman flips on virtio-gpu — boot CI 2026-12-22),
+    fall back to QMP screendump, the capture path the x86 Genesis
+    checks prove. The source is reported honestly in the result.
+    """
+    if not running_pid(pid_):
+        raise ValueError(f"emulator {pid_!r} is not running")
+    profile = load_profile(pid_) or {}
+    client = RfbClient(os.path.join(profile_dir(pid_), "vnc.sock"))
+    try:
+        w, h, bgra = client.request_frame()
+    finally:
+        client.close()
+    source = "rfb"
+    if (w, h) != (profile.get("width", PHONE_W),
+                  profile.get("height", PHONE_H)):
+        ppm_path = os.path.join(profile_dir(pid_), "screendump.ppm")
+        qmp = Qmp(pid_)
+        try:
+            qmp.execute("screendump", {"filename": ppm_path,
+                                       "format": "ppm"})
+        finally:
+            qmp.close()
+        # QEMU resolves screendump before the file is fully written.
+        for _ in range(50):
+            if os.path.isfile(ppm_path) and os.path.getsize(ppm_path) > 0:
+                break
+            time.sleep(0.1)
+        with open(ppm_path, "rb") as f:
+            w, h, bgra = _ppm_to_bgra(f.read())
+        source = "qmp-screendump"
+    with open(out_path, "wb") as f:
+        f.write(png_encode(w, h, bgra))
+    nonzero = sum(1 for i in range(0, len(bgra), 4 * 997)
+                  if bgra[i:i + 3] != b"\x00\x00\x00")
+    bright = sum(1 for i in range(0, len(bgra), 4 * 97)
+                 if max(bgra[i:i + 3]) > 80)
+    return {"id": pid_, "path": out_path, "width": w, "height": h,
+            "nonBlankSamples": nonzero, "brightSamples": bright,
+            "source": source}
+
+
+def tap(pid_, x, y):
+    if not running_pid(pid_):
+        raise ValueError(f"emulator {pid_!r} is not running")
+    client = RfbClient(os.path.join(profile_dir(pid_), "vnc.sock"))
+    try:
+        client.tap(int(x), int(y))
+    finally:
+        client.close()
+    return {"id": pid_, "tapped": [int(x), int(y)]}
+
+
+KEYSYMS = {"return": 0xFF0D, "escape": 0xFF1B, "backspace": 0xFF08,
+           "tab": 0xFF09, "space": 0x20, "up": 0xFF52, "down": 0xFF54,
+           "left": 0xFF51, "right": 0xFF53}
+
+
+def key(pid_, name):
+    if not running_pid(pid_):
+        raise ValueError(f"emulator {pid_!r} is not running")
+    keysym = KEYSYMS.get(name.lower())
+    if keysym is None and len(name) == 1:
+        keysym = ord(name)
+    if keysym is None:
+        raise ValueError(f"unknown key {name!r} (known: {sorted(KEYSYMS)} or one character)")
+    client = RfbClient(os.path.join(profile_dir(pid_), "vnc.sock"))
+    try:
+        client.key(keysym, down=True)
+        client.key(keysym, down=False)
+    finally:
+        client.close()
+    return {"id": pid_, "key": name}
+
+
+def install_pack(source, sha256, pack):
+    """Download/copy a pack tarball, verify sha256, install atomically."""
+    if not sha256 or len(sha256) != 64:
+        raise ValueError("install-pack requires --sha256 <64-hex> "
+                         "(packs are verified, never trusted blindly)")
+    os.makedirs(os.path.dirname(pack) or ".", exist_ok=True)
+    tmp_tar = pack + ".download.tar.gz"
+    if source.startswith(("https://", "http://")):
+        urllib.request.urlretrieve(source, tmp_tar)
+    else:
+        shutil.copyfile(source, tmp_tar)
+    actual = sha256_file(tmp_tar)
+    if actual != sha256.lower():
+        os.unlink(tmp_tar)
+        raise ValueError(f"pack sha256 mismatch: expected {sha256}, got {actual}")
+    staging = pack + ".staging"
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    with tarfile.open(tmp_tar, "r:gz") as tar:
+        for member in tar.getmembers():
+            name = member.name
+            if name.startswith("/") or ".." in name.split("/"):
+                raise ValueError(f"unsafe path in pack tarball: {name}")
+        tar.extractall(staging)
+    os.unlink(tmp_tar)
+    # Tarball may wrap everything in one top-level dir.
+    entries = os.listdir(staging)
+    root = staging
+    if len(entries) == 1 and os.path.isdir(os.path.join(staging, entries[0])):
+        root = os.path.join(staging, entries[0])
+    if not os.path.isfile(os.path.join(root, "pack.json")):
+        shutil.rmtree(staging, ignore_errors=True)
+        raise ValueError("pack tarball has no pack.json — not an ARM Emulator pack")
+    old = pack + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    if os.path.isdir(pack):
+        os.rename(pack, old)
+    os.rename(root, pack)
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    return pack_status(pack)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="sevyn emulator")
+    ap.add_argument("--pack", default=None, help="pack dir (default: "
+                    "$SEVYN_EMULATOR_PACK or /var/lib/sevyn/packs/arm-emulator)")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    sub.add_parser("pack-status")
+    p = sub.add_parser("install-pack")
+    p.add_argument("source")
+    p.add_argument("--sha256", required=True)
+    p = sub.add_parser("create")
+    p.add_argument("id")
+    p.add_argument("--disk-gib", type=int, default=4)
+    p.add_argument("--memory-mib", type=int, default=2048)
+    sub.add_parser("list")
+    for verb in ("start", "stop", "status", "reset-profile", "delete",
+                 "power", "reset"):
+        p = sub.add_parser(verb)
+        p.add_argument("id")
+        if verb == "stop":
+            p.add_argument("--force", action="store_true")
+    for verb in ("screenshot", "frame"):
+        p = sub.add_parser(verb)
+        p.add_argument("id")
+        p.add_argument("--out", default=None)
+    p = sub.add_parser("tap")
+    p.add_argument("id")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+    p = sub.add_parser("key")
+    p.add_argument("id")
+    p.add_argument("name")
+    p = sub.add_parser("log")
+    p.add_argument("id")
+    p.add_argument("--lines", type=int, default=80)
+    args = ap.parse_args(argv)
+    pack = pack_dir(args.pack)
+    try:
+        if args.verb == "pack-status":
+            result = pack_status(pack)
+        elif args.verb == "install-pack":
+            result = install_pack(args.source, args.sha256, pack)
+        elif args.verb == "create":
+            result = create_profile(args.id, args.disk_gib, args.memory_mib)
+        elif args.verb == "list":
+            home = emulator_home()
+            ids = sorted(os.listdir(home)) if os.path.isdir(home) else []
+            result = {"emulators": [status(i) for i in ids
+                                    if load_profile(i)]}
+        elif args.verb == "start":
+            result = start(args.id, pack)
+        elif args.verb == "stop":
+            result = stop(args.id, force=args.force)
+        elif args.verb == "status":
+            result = status(args.id)
+        elif args.verb in ("screenshot", "frame"):
+            out = args.out or os.path.join(profile_dir(args.id), "frame.png")
+            result = frame(args.id, out)
+        elif args.verb == "tap":
+            result = tap(args.id, args.x, args.y)
+        elif args.verb == "key":
+            result = key(args.id, args.name)
+        elif args.verb in ("power", "reset"):
+            qmp = Qmp(args.id)
+            try:
+                qmp.execute("system_powerdown" if args.verb == "power"
+                            else "system_reset")
+            finally:
+                qmp.close()
+            result = {"id": args.id, "sent": args.verb}
+        elif args.verb == "reset-profile":
+            if running_pid(args.id):
+                raise ValueError("stop the emulator before resetting its profile")
+            profile = load_profile(args.id)
+            if not profile:
+                raise ValueError(f"no emulator {args.id!r}")
+            disk = os.path.join(profile_dir(args.id), "disk.img")
+            with open(disk, "wb") as f:
+                f.truncate(profile.get("diskGiB", 4) * 1024 ** 3)
+            result = {"id": args.id, "reset": True}
+        elif args.verb == "delete":
+            if running_pid(args.id):
+                raise ValueError("stop the emulator before deleting it")
+            shutil.rmtree(profile_dir(args.id), ignore_errors=True)
+            result = {"id": args.id, "deleted": True}
+        elif args.verb == "log":
+            path = os.path.join(profile_dir(args.id), "serial.log")
+            lines = []
+            if os.path.isfile(path):
+                with open(path, errors="replace") as f:
+                    lines = f.read().splitlines()[-args.lines:]
+            result = {"id": args.id, "lines": lines}
+        else:  # pragma: no cover
+            raise ValueError(f"unknown verb {args.verb}")
+    except (ValueError, OSError, RfbError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
