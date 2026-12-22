@@ -59,6 +59,7 @@ declare module "react-native" {
     paddingVertical?: number;
     position?: Position;
     right?: number | string;
+    transform?: { scale?: number }[];
     top?: number | string;
     width?: number | string;
   }
@@ -118,6 +119,7 @@ declare module "react-native" {
   }
 
   export interface PressableProps {
+    accessibilityLabel?: string;
     children?: React.ReactNode;
     disabled?: boolean;
     onPress?: () => void;
