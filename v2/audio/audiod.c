@@ -137,9 +137,11 @@
  *   DJHOTCUE <A|B> <1..8> [set|jump|clear]
  *                     hot cues; no action = set when empty, jump
  *                     when set (jump keeps the transport state)
- *   DJLOOP <A|B> <off|0.5|1|2|4|8|16>
+ *   DJLOOP <A|B> <off|0.5|1|2|4|8|16|in|out|reloop|move <beats>>
  *                     beat loop from the beat grid at/before the
- *                     playhead; needs a detected BPM (below)
+ *                     playhead; needs a detected BPM (below).
+ *                     in/out = manual loop points, reloop re-engages
+ *                     the last loop, move shifts it by N beats.
  *   DJSYNC <A|B>      tempo-sync this deck to the other deck
  *                     (pitch match; phase-aligns when both play)
  *   DJWAVE <A|B>      waveform peaks for the loaded track:
@@ -149,21 +151,79 @@
  *                     autocorrelation, 60..180 BPM) reports bpm,
  *                     bpmConfidence and beatOffsetSec per deck in
  *                     DJSTATUS; bpm 0 = no confident tempo found
- *                     (sync/loop then refuse honestly, never guess)
+ *                     (sync/loop then refuse honestly, never guess).
+ *                     Key analysis (chroma + Krumhansl profiles)
+ *                     reports key/keyRoot/keyMode/camelot/
+ *                     keyConfidence; key "" = no confident key.
+ *   DJKEYLOCK <A|B> on|off|toggle
+ *                     granular (WSOLA-style) time-stretch: tempo
+ *                     changes hold pitch.
+ *   DJKEYSHIFT <A|B> <-12..12>|up|down|reset
+ *                     pitch-only shift in semitones (persisted).
+ *   DJKEY <A|B> <root> <major|minor>   manual key override
+ *   DJJOG <A|B> <sec -2..2>   jog throw (playing: rate bend that
+ *                     lands ~sec ahead/behind; paused: scrub)
+ *   DJNUDGE <A|B> <pct -25..25> [ms]   momentary tempo bend
+ *   DJSLIP <A|B> on|off|toggle|return
+ *                     slip mode: jumps/loops/reverse/scratch return
+ *                     to where playback would have been.
+ *   DJREVERSE <A|B> on|off|toggle   play backwards at tempo rate
+ *   DJQUANTIZE <A|B> on|off|toggle  cue/hot-cue/loop-in snap to grid
+ *   DJBEATJUMP <A|B> <beats>   jump by beats (needs BPM)
+ *   DJBEATGRID <A|B> set <bpm> <offsetSec>|shift <sec>|halve|double
+ *                     manual beat-grid edit (persisted)
+ *   DJTRACK <A|B> save|forget  per-track state persistence control;
+ *                     cues/hot cues/loop/grid/key/key-shift restore
+ *                     automatically on load (SEVYN_DJ_STATE_DIR,
+ *                     default /data/.sevyn/dj-tracks).
  *   DJCHANNEL <A|B> <0..100>  channel volume
  *   DJEQ <A|B> <lowDb> <midDb> <highDb>   each -24..12
  *   DJFILTER <A|B> <-100..100>  <0 lowpass sweep, >0 highpass, 0 off
  *   DJXFADER <-100..100> [smooth|sharp]   -100 = A, 100 = B;
  *                     smooth = equal-power, sharp = cut curve
- *   DJFX <off|echo|reverb|flanger> [A|B|BOTH] [wet 0..100] [param]
- *                     param: echo delay ms 50..2000 (375),
- *                     reverb decay 0..100 (50), flanger rate Hz
- *                     0.05..5 (0.25). Wet return is post-crossfader.
+ *   DJFX|DJFX2 <off|echo|reverb|flanger|phaser|gate|crush>
+ *                     [A|B|BOTH] [wet 0..100] [param] [beat <div>]
+ *                     Two independent units. Echo/reverb/flanger are
+ *                     sends (wet post-crossfader); phaser/gate/crush
+ *                     are inserts on the assigned decks. Param: echo
+ *                     delay ms, reverb decay, flanger/phaser rate
+ *                     Hz, gate chops/sec, crush bits. beat <div>
+ *                     (0.125..4, or 1/4 form) locks echo/flanger/
+ *                     phaser/gate timing to the assigned deck BPM.
  *   DJPAD <airhorn|siren|rewind|echo-out|scratch|shot> [A|B]
  *                     synth dubplate pads (no samples); rewind and
  *                     scratch act on the deck (default: playing
  *                     deck, else A); echo-out echoes both decks
  *                     while they fade out over 1.5 s and pause.
+ *   DJMIC on|off|toggle | level <0..150> | duck <0..100> |
+ *         talkover on|off|toggle
+ *                     mic talkover channel into master/broadcast/
+ *                     record; envelope follower ducks the music bus
+ *                     by up to duck%. Shares the one capture device
+ *                     with calls/RECORD (busy while either holds it).
+ *   DJSAMPLER load <1..8> <path> | play <1..8> | stop <1..8>|all |
+ *             clear <1..8> | gain <1..8> <0..150> |
+ *             mode <1..8> oneshot|loop
+ *                     user-sample cart pads (max 2 min each).
+ *   DJAUTOQUEUE add <path|URL [token]>|clear|remove <index>
+ *                     (URL token = Bearer auth on preload,
+ *                     stored per item, never reported)
+ *   DJAUTOMIX on|off|toggle|next | mode crossfade|fade|cut |
+ *             crossfade <sec> | fade <sec> | jingle <path>|off |
+ *             jingle-every <n>
+ *                     automix: preloads the queue head on the idle
+ *                     deck, transitions at track end (or next),
+ *                     splices the jingle in every N tracks.
+ *   DJRECORD <abs .wav>|off   stereo mix-bus WAV (never overwrites)
+ *   DJHISTORY [clear] set history (status carries the last 20)
+ *   DJLIMITER on|off|toggle [ceilingDb]   master limiter (default
+ *                     on, -0.3 dB; off = legacy tanh soft clip)
+ *   DJCOMP on|off|toggle [thresholdDb] [ratio]
+ *   DJAGC on|off|toggle [targetDb]
+ *   DJPFL <A|B|off>   pre-fade listen: monitor (ALSA) solos that
+ *                     deck pre-crossfader; broadcast/record keep
+ *                     the full mix (one output device, honest state
+ *                     in dj.pfl).
  *   DJMASTER <0..100> master volume (ALSA + broadcast)
  *   DJBROADCAST <http(s) URL> <session> <token>
  *                     POST 250 ms s16le 48 kHz stereo PCM chunks to
@@ -176,7 +236,8 @@
  *                     with the reason in dj.broadcast.error. The
  *                     token is never logged or reported.
  *   DJBROADCAST OFF   stop broadcasting
- *   DJSTOP            stop decks, pads and broadcast (decks stay
+ *   DJSTOP            stop decks, pads, sampler, mic, automix and
+ *                     broadcast; finalize mix record (decks stay
  *                     loaded)
  *
  * Error codes are stable strings the RN layer switches on:
@@ -430,6 +491,7 @@ typedef struct live_state {
    * written by the mic thread and finalized by RECORDSTOP, both
    * under mu, so the header rewrite never races a chunk write. */
   bool recording;
+  bool dj_mic_running;     /* DJ talkover mic consumer (DJMIC) */
   FILE *record_fp;         /* open WAV, NULL when not recording */
   char record_path[1024];  /* current/last take, "" before the first */
   uint64_t record_frames;  /* sample frames written (not chunks) */
@@ -466,6 +528,7 @@ static live_state_t g_live;
 /* DJ engine (implemented below, after cmd_route). */
 static void dj_init(void);
 static void dj_stop_all(void);
+static void dj_mic_push(const int16_t *mono, int frames, int rate);
 static int dj_status_json(char *out, size_t cap);
 static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap);
 
@@ -1063,7 +1126,13 @@ static void *mic_thread_fn(void *arg) {
      * finalizes the header under the same lock after joining this
      * thread, so a chunk write can never race the header rewrite. */
     pthread_mutex_lock(&g_live.mu);
-    if (g_live.mic_running && shm != NULL) {
+    if (g_live.dj_mic_running) {
+      /* DJ talkover consumer: hand the chunk to the DJ mix ring
+       * (dj_mic_push takes g_dj.mu briefly; lock order is always
+       * g_live.mu -> g_dj.mu, and DJMIC start/stop never holds
+       * g_dj.mu while taking g_live.mu). */
+      dj_mic_push(buf, AUD_SHM_FRAME_SAMPLES, g_live.mic_rate);
+    } else if (g_live.mic_running && shm != NULL) {
       uint8_t *chunk = aud_shm_chunk(shm, n);
       uint32_t seq = aud_shm_chunk_seq(n);
       aud_shm_begin_write(chunk, seq);
@@ -1328,11 +1397,11 @@ static void cmd_record(const char *path, char *out, size_t cap) {
               "already recording; RECORDSTOP before starting another take");
     return;
   }
-  if (g_live.mic_running) {
+  if (g_live.mic_running || g_live.dj_mic_running) {
     pthread_mutex_unlock(&g_live.mu);
     fail_json(out, cap, "busy",
-              "microphone is in use by a call (MICSTART); "
-              "recording cannot share it");
+              "microphone is in use by a call (MICSTART) or the DJ "
+              "talkover channel (DJMIC); recording cannot share it");
     return;
   }
   char err[256];
@@ -1468,11 +1537,11 @@ static void cmd_recordstop(char *out, size_t cap) {
 
 static void cmd_micstart(char *out, size_t cap) {
   pthread_mutex_lock(&g_live.mu);
-  if (g_live.recording) {
+  if (g_live.recording || g_live.dj_mic_running) {
     pthread_mutex_unlock(&g_live.mu);
     fail_json(out, cap, "busy",
-              "microphone is recording to a file (RECORD); "
-              "a call cannot share it");
+              "microphone is recording to a file (RECORD) or feeding "
+              "the DJ talkover channel (DJMIC); a call cannot share it");
     return;
   }
   if (g_live.mic_running) {
@@ -1758,12 +1827,14 @@ static void cmd_videostop(char *out, size_t cap) {
 static void stop_live_all(void) {
   pthread_mutex_lock(&g_live.mu);
   pthread_t mic_th = 0, live_th = 0, video_th = 0;
-  bool mic_run = g_live.mic_running || g_live.recording;
+  bool mic_run = g_live.mic_running || g_live.recording ||
+                 g_live.dj_mic_running;
   bool rec_run = g_live.recording;
   bool live_run = g_live.live_running;
   bool video_run = g_live.video_running;
   if (mic_run) {
     g_live.mic_running = false;
+    g_live.dj_mic_running = false;
     g_live.recording = false;
     g_live.mic_stop = 1;
     mic_th = g_live.mic_thread;
@@ -2361,7 +2432,7 @@ static void status_json_locked(char *out, size_t cap) {
   snprintf(route_addr, sizeof(route_addr), "%s", g_route_bluetooth_addr);
   pthread_mutex_unlock(&g_route_mu);
   const char *route_name = route_addr[0] != '\0' ? "bluetooth" : "default";
-  char dj_json[16384];
+  char dj_json[49152];
   dj_status_json(dj_json, sizeof(dj_json));
   bool mixer_muted = false;
   int mixer_volume = mixer_readback_locked(&mixer_muted);
@@ -3085,6 +3156,12 @@ static void dj_biquad_lp_hp(dj_biquad_t *q, double freq, bool highpass) {
   q->a2 = (1 - alpha) / a0;
 }
 
+#define DJ_SAMPLER_SLOTS 8
+#define DJ_AUTO_QUEUE_MAX 64
+#define DJ_HISTORY_MAX 100
+#define DJ_OLA_FRAMES 16384 /* granular (key-lock) output ring/deck */
+#define DJ_MIC_RING_FRAMES (2 * DJ_RATE)
+
 typedef struct {
   bool loaded;
   bool playing;
@@ -3105,17 +3182,49 @@ typedef struct {
   double scratch_t;
   bool was_playing; /* transport state to restore after rewind/scratch */
   /* Load-time analysis (dj_analyze_track): tempo estimate + beat
-   * grid + waveform peaks. bpm 0 = no confident tempo (sync/loop
-   * refuse); peaks are 0..100 per bucket across the whole track. */
+   * grid + waveform peaks + musical key. bpm 0 = no confident tempo
+   * (sync/loop refuse); peaks are 0..100 per bucket across the whole
+   * track. key_root -1 = no confident key. */
   double bpm;
   double bpm_confidence; /* 0..1 */
   double beat_offset_sec;
+  bool grid_manual; /* user-edited grid (DJBEATGRID), persisted */
   uint8_t peaks[DJ_PEAKS];
+  int key_root;      /* 0=C .. 11=B, -1 unknown */
+  int key_mode;      /* 0 major, 1 minor */
+  double key_confidence; /* 0..1 */
+  bool key_manual;   /* user-set key (DJKEY), persisted */
   double hot_cues[DJ_HOT_CUES]; /* frames, -1 = unset */
   bool loop_active;
   double loop_beats;
   double loop_start; /* frames */
   double loop_end;   /* frames */
+  double loop_in;    /* manual loop-in point, -1 = unset */
+  /* Performance state */
+  bool keylock;       /* tempo changes hold pitch (granular) */
+  int key_shift;      /* semitones -12..12, pitch-only shift */
+  bool reverse;       /* playing backwards at tempo rate */
+  bool quantize;      /* cue/hot-cue/loop snap to the beat grid */
+  bool slip;          /* slip mode armed */
+  bool slip_active;   /* diverted; slip_pos is where we'd have been */
+  double slip_pos;    /* frames, advances while diverted */
+  double nudge_pct;   /* temporary tempo bend, percent */
+  double nudge_t;     /* seconds remaining */
+  double jog_rate;    /* temporary extra rate from a jog throw */
+  double jog_t;       /* seconds remaining */
+  double auto_gain;   /* automix crossfade gain, 1 = full */
+  double peak;        /* decaying per-deck meter, 0..1+ */
+  double rms;         /* decaying per-deck RMS */
+  bool persisted;     /* a saved per-track entry was restored */
+  /* Granular time/pitch (WSOLA-ish) state: windowed grains read at
+   * the pitch factor, grain starts advance at the tempo rate, each
+   * start correlation-searched against the natural continuation. */
+  float *ola;         /* stereo ring, DJ_OLA_FRAMES */
+  uint64_t ola_r;     /* absolute read counter */
+  uint64_t ola_w;     /* absolute write counter */
+  double grain_pos;   /* next grain start, source frames */
+  double grain_prev;  /* previous grain start (correlation target) */
+  bool grain_primed;
 } dj_deck_t;
 
 typedef struct {
@@ -3130,6 +3239,69 @@ typedef struct dj_bc_chunk {
   int16_t pcm[DJ_BC_CHUNK_FRAMES * 2];
 } dj_bc_chunk_t;
 
+/* One FX unit. Two of these run (fx + fx2), each with its own
+ * type/assign/wet/param/beat-division. Send types (echo/reverb/
+ * flanger) add wet to the dry mix; insert types (phaser/gate/crush)
+ * replace the assigned decks' contribution with a wet/dry blend. */
+typedef struct {
+  int type; /* 0 off 1 echo 2 reverb 3 flanger 4 phaser 5 gate 6 crush */
+  int assign; /* bit0 A, bit1 B */
+  int wet;    /* 0..100 */
+  double param;
+  double feedback;
+  double beat_div; /* 0 = free param; else beats (0.125..4) */
+  int tail_blocks;
+  float *echo_buf; /* stereo ring, DJ_ECHO_MAX_FRAMES */
+  size_t echo_idx;
+  float *flange_buf; /* stereo ring, 1024 frames */
+  size_t flange_idx;
+  double flange_phase;
+  float *comb_buf[2][4];
+  size_t comb_len[2][4];
+  size_t comb_idx[2][4];
+  double comb_lp[2][4];
+  float *ap_buf[2][2];
+  size_t ap_len[2][2];
+  size_t ap_idx[2][2];
+  /* Phaser: 4 first-order allpass stages per channel + LFO. */
+  double ph_x[2][4], ph_y[2][4];
+  double ph_phase;
+  /* Gate: smoothed chop envelope + free-run phase. */
+  double gate_env;
+  double gate_phase;
+  /* Crush: sample-and-hold decimation state. */
+  double crush_hold[2];
+  int crush_count;
+} dj_fx_unit_t;
+
+typedef struct {
+  bool loaded;
+  bool playing;
+  bool loop;
+  char *path; /* owned */
+  int16_t *pcm; /* owned, stereo s16 at DJ_RATE */
+  uint64_t frames;
+  double pos;
+  int gain; /* 0..150 */
+} dj_sampler_slot_t;
+
+typedef struct {
+  char *path; /* owned */
+  /* Owned auth token for URL items (station tracks); sent as
+   * Authorization: Bearer on preload, never logged or reported. */
+  char *token;
+  bool jingle;
+} dj_auto_item_t;
+
+typedef struct {
+  char *path; /* owned */
+  int deck;
+  int64_t started_at; /* epoch seconds */
+  double bpm;
+  int key_root;
+  int key_mode;
+} dj_history_entry_t;
+
 typedef struct {
   pthread_mutex_t mu;
   pthread_cond_t cond;    /* wakes the mix thread on any DJ change */
@@ -3140,33 +3312,83 @@ typedef struct {
   bool xfader_sharp;
   int master;       /* 0..100 */
   double peak;      /* 0..1 decaying master peak */
+  double rms;       /* decaying master RMS */
+  double monitor_peak;
   char error[256];  /* last engine error (e.g. ALSA open), "" clean */
   bool master_available;
-  /* FX unit */
-  int fx_type; /* 0 off, 1 echo, 2 reverb, 3 flanger */
-  int fx_assign; /* bit0 A, bit1 B */
-  int fx_wet;    /* 0..100 */
-  double fx_param;
-  double fx_feedback;
-  float *echo_buf; /* stereo ring, DJ_ECHO_MAX_FRAMES */
-  size_t echo_idx;
-  float *flange_buf; /* stereo ring, 1024 frames */
-  size_t flange_idx;
-  double flange_phase;
-  /* Schroeder reverb: 4 combs + 2 allpass per channel */
-  float *comb_buf[2][4];
-  size_t comb_len[2][4];
-  size_t comb_idx[2][4];
-  double comb_lp[2][4];
-  float *ap_buf[2][2];
-  size_t ap_len[2][2];
-  size_t ap_idx[2][2];
-  int fx_tail_blocks; /* keep rendering while tails ring */
+  dj_fx_unit_t fx[2];
   /* Pads */
   dj_pad_voice_t pads[8];
   uint32_t noise_state;
   double bus_fade;     /* 1 normal; echo-out ramps to 0 */
   double bus_fade_t;   /* seconds remaining of echo-out fade */
+  /* Mic talkover channel */
+  bool mic_on;
+  int mic_level;       /* 0..150 */
+  int mic_duck;        /* 0..100, percent the music ducks */
+  bool mic_talkover;   /* ducking armed */
+  double mic_env;      /* envelope follower */
+  double duck_gain;    /* current music gain under ducking, 0..1 */
+  double mic_peak;
+  float *mic_ring;     /* mono ring, DJ_MIC_RING_FRAMES */
+  uint64_t mic_ring_r, mic_ring_w;
+  bool mic_primed;
+  uint64_t mic_frames;   /* frames consumed by the mix */
+  uint64_t mic_underruns;
+  dj_biquad_t mic_hp;    /* 80 Hz rumble cut */
+  char mic_error[256];
+  /* Master dynamics */
+  bool limiter_on;
+  double limiter_ceiling_db; /* -12..0 */
+  double limiter_gain;       /* current gain, linear */
+  bool comp_on;
+  double comp_threshold_db;
+  double comp_ratio;
+  double comp_env;
+  double comp_gain_db; /* current gain reduction (<=0) */
+  bool agc_on;
+  double agc_target_db;
+  double agc_gain_db;
+  double agc_rms;
+  /* PFL: monitor (ALSA) bus solos a deck pre-crossfader while the
+   * mix bus (broadcast/record) keeps the full mix. -1 = off. */
+  int pfl_deck;
+  /* Sampler / cart pads */
+  dj_sampler_slot_t sampler[DJ_SAMPLER_SLOTS];
+  /* Mix recording (stereo WAV of the mix bus) */
+  bool rec_active;
+  FILE *rec_fp;
+  char rec_path[1024];
+  uint64_t rec_frames;
+  char rec_error[256];
+  /* Set history */
+  dj_history_entry_t history[DJ_HISTORY_MAX];
+  int history_len;
+  /* Automix */
+  bool auto_on;
+  int auto_mode; /* 0 crossfade, 1 fade, 2 cut */
+  double auto_crossfade_sec;
+  double auto_fade_sec;
+  char auto_state[16]; /* off|idle|loading|playing|transition|error */
+  char auto_error[256];
+  int auto_current;    /* deck index or -1 */
+  int auto_next;       /* deck holding the preloaded next, or -1 */
+  dj_auto_item_t auto_queue[DJ_AUTO_QUEUE_MAX];
+  int auto_queue_len;
+  char *auto_jingle_path; /* owned, NULL = none */
+  int auto_jingle_every;  /* insert after every N tracks, 0 = never */
+  int auto_tracks_played;
+  int auto_since_jingle;
+  bool auto_current_is_jingle;
+  bool auto_next_is_jingle;
+  double auto_trans_t;    /* seconds remaining in a transition */
+  double auto_trans_total;
+  bool auto_worker_running;
+  bool auto_worker_joinable;
+  bool auto_worker_stop;
+  bool auto_skip;         /* DJAUTOMIX next requested */
+  pthread_t auto_thread;
+  char persist_error[256];
   /* Mix thread */
   bool thread_running;
   bool thread_joinable;
@@ -3200,24 +3422,43 @@ static void dj_deck_defaults(dj_deck_t *d) {
   d->channel = 100;
   d->eq_db[0] = d->eq_db[1] = d->eq_db[2] = 0;
   d->filter = 0;
+  d->key_root = -1;
+  d->loop_in = -1;
+  d->auto_gain = 1.0;
   for (int i = 0; i < DJ_HOT_CUES; i++)
     d->hot_cues[i] = -1;
 }
 
 /* Clear everything that belongs to the loaded track (analysis, hot
  * cues, loop) — on load and unload. Mixer settings (pitch/channel/
- * EQ/filter) survive a load, like a real deck. */
+ * EQ/filter/keylock/quantize/slip) survive a load, like a real deck. */
 static void dj_deck_clear_track_locked(dj_deck_t *d) {
   d->bpm = 0;
   d->bpm_confidence = 0;
   d->beat_offset_sec = 0;
+  d->grid_manual = false;
   memset(d->peaks, 0, sizeof(d->peaks));
+  d->key_root = -1;
+  d->key_mode = 0;
+  d->key_confidence = 0;
+  d->key_manual = false;
+  d->key_shift = 0;
   for (int i = 0; i < DJ_HOT_CUES; i++)
     d->hot_cues[i] = -1;
   d->loop_active = false;
   d->loop_beats = 0;
   d->loop_start = 0;
   d->loop_end = 0;
+  d->loop_in = -1;
+  d->reverse = false;
+  d->slip_active = false;
+  d->nudge_t = 0;
+  d->jog_t = 0;
+  d->persisted = false;
+  d->grain_primed = false;
+  d->ola_r = d->ola_w = 0;
+  if (d->ola)
+    memset(d->ola, 0, DJ_OLA_FRAMES * 2 * sizeof(float));
 }
 
 /* A seek/jump landing outside an active loop exits the loop (the
@@ -3227,6 +3468,30 @@ static void dj_loop_exit_if_outside_locked(dj_deck_t *d, double pos) {
   if (d->loop_active && (pos < d->loop_start || pos >= d->loop_end)) {
     d->loop_active = false;
     d->loop_beats = 0;
+  }
+}
+
+/* Snap a position to the nearest beat when quantize is on and a grid
+ * exists; identity otherwise. Must hold g_dj.mu. */
+static double dj_quantize_pos_locked(dj_deck_t *d, double pos) {
+  if (!d->quantize || d->bpm <= 0)
+    return pos;
+  double beat = 60.0 / d->bpm * DJ_RATE;
+  double origin = d->beat_offset_sec * DJ_RATE;
+  double snapped = origin + round((pos - origin) / beat) * beat;
+  if (snapped < 0)
+    snapped = 0;
+  if (d->frames && snapped > (double)d->frames)
+    snapped = (double)d->frames;
+  return snapped;
+}
+
+/* Slip: a jump while slip is armed remembers where playback would
+ * have been; slip_pos then advances in the background until return. */
+static void dj_slip_capture_locked(dj_deck_t *d) {
+  if (d->slip && !d->slip_active) {
+    d->slip_active = true;
+    d->slip_pos = d->pos;
   }
 }
 
@@ -3245,6 +3510,31 @@ static void dj_deck_coeffs(dj_deck_t *d) {
   }
 }
 
+static void dj_fx_unit_init(dj_fx_unit_t *u, int seed) {
+  u->assign = 3;
+  u->wet = 50;
+  u->param = 375;
+  u->feedback = 0.45;
+  u->echo_buf = calloc((size_t)DJ_ECHO_MAX_FRAMES * 2, sizeof(float));
+  u->flange_buf = calloc(1024 * 2, sizeof(float));
+  static const size_t comb_base[4] = {1557, 1617, 1491, 1422};
+  static const size_t ap_base[2] = {225, 556};
+  for (int ch = 0; ch < 2; ch++) {
+    for (int i = 0; i < 4; i++) {
+      size_t len = (comb_base[i] + (ch ? 23 : 0) + (size_t)seed * 31) *
+                   DJ_RATE / 44100;
+      u->comb_len[ch][i] = len;
+      u->comb_buf[ch][i] = calloc(len, sizeof(float));
+    }
+    for (int i = 0; i < 2; i++) {
+      size_t len = (ap_base[i] + (ch ? 17 : 0) + (size_t)seed * 13) *
+                   DJ_RATE / 44100;
+      u->ap_len[ch][i] = len;
+      u->ap_buf[ch][i] = calloc(len, sizeof(float));
+    }
+  }
+}
+
 static void dj_init(void) {
   memset(&g_dj, 0, sizeof(g_dj));
   pthread_mutex_init(&g_dj.mu, NULL);
@@ -3256,50 +3546,57 @@ static void dj_init(void) {
   pthread_condattr_destroy(&attr);
   g_dj.master = 100;
   g_dj.xfader = 0;
-  g_dj.fx_assign = 3;
-  g_dj.fx_wet = 50;
-  g_dj.fx_param = 375;
-  g_dj.fx_feedback = 0.45;
   g_dj.bus_fade = 1.0;
   g_dj.noise_state = 0x9e3779b9u;
+  g_dj.mic_level = 100;
+  g_dj.mic_duck = 70;
+  g_dj.mic_talkover = true;
+  g_dj.duck_gain = 1.0;
+  g_dj.mic_ring = calloc(DJ_MIC_RING_FRAMES, sizeof(float));
+  dj_biquad_lp_hp(&g_dj.mic_hp, 80.0, true);
+  g_dj.limiter_on = true;
+  g_dj.limiter_ceiling_db = -0.3;
+  g_dj.limiter_gain = 1.0;
+  g_dj.comp_threshold_db = -18;
+  g_dj.comp_ratio = 3;
+  g_dj.agc_target_db = -14;
+  g_dj.pfl_deck = -1;
+  g_dj.auto_current = -1;
+  g_dj.auto_next = -1;
+  g_dj.auto_crossfade_sec = 8;
+  g_dj.auto_fade_sec = 4;
+  snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "off");
+  for (int i = 0; i < DJ_SAMPLER_SLOTS; i++)
+    g_dj.sampler[i].gain = 100;
   snprintf(g_dj.bc_state, sizeof(g_dj.bc_state), "off");
   for (int i = 0; i < 2; i++) {
     dj_deck_defaults(&g_dj.deck[i]);
     dj_deck_coeffs(&g_dj.deck[i]);
-  }
-  g_dj.echo_buf = calloc((size_t)DJ_ECHO_MAX_FRAMES * 2, sizeof(float));
-  g_dj.flange_buf = calloc(1024 * 2, sizeof(float));
-  static const size_t comb_base[4] = {1557, 1617, 1491, 1422};
-  static const size_t ap_base[2] = {225, 556};
-  for (int ch = 0; ch < 2; ch++) {
-    for (int i = 0; i < 4; i++) {
-      size_t len = (comb_base[i] + (ch ? 23 : 0)) * DJ_RATE / 44100;
-      g_dj.comb_len[ch][i] = len;
-      g_dj.comb_buf[ch][i] = calloc(len, sizeof(float));
-    }
-    for (int i = 0; i < 2; i++) {
-      size_t len = (ap_base[i] + (ch ? 17 : 0)) * DJ_RATE / 44100;
-      g_dj.ap_len[ch][i] = len;
-      g_dj.ap_buf[ch][i] = calloc(len, sizeof(float));
-    }
+    g_dj.deck[i].ola = calloc(DJ_OLA_FRAMES * 2, sizeof(float));
+    dj_fx_unit_init(&g_dj.fx[i], i);
   }
   g_dj.inited = true;
 }
 
-static void dj_fx_clear_locked(void) {
-  if (g_dj.echo_buf)
-    memset(g_dj.echo_buf, 0, (size_t)DJ_ECHO_MAX_FRAMES * 2 * sizeof(float));
-  if (g_dj.flange_buf)
-    memset(g_dj.flange_buf, 0, 1024 * 2 * sizeof(float));
+static void dj_fx_unit_clear_locked(dj_fx_unit_t *u) {
+  if (u->echo_buf)
+    memset(u->echo_buf, 0, (size_t)DJ_ECHO_MAX_FRAMES * 2 * sizeof(float));
+  if (u->flange_buf)
+    memset(u->flange_buf, 0, 1024 * 2 * sizeof(float));
   for (int ch = 0; ch < 2; ch++) {
     for (int i = 0; i < 4; i++)
-      if (g_dj.comb_buf[ch][i])
-        memset(g_dj.comb_buf[ch][i], 0, g_dj.comb_len[ch][i] * sizeof(float));
+      if (u->comb_buf[ch][i])
+        memset(u->comb_buf[ch][i], 0, u->comb_len[ch][i] * sizeof(float));
     for (int i = 0; i < 2; i++)
-      if (g_dj.ap_buf[ch][i])
-        memset(g_dj.ap_buf[ch][i], 0, g_dj.ap_len[ch][i] * sizeof(float));
+      if (u->ap_buf[ch][i])
+        memset(u->ap_buf[ch][i], 0, u->ap_len[ch][i] * sizeof(float));
+    for (int i = 0; i < 4; i++)
+      u->ph_x[ch][i] = u->ph_y[ch][i] = 0;
+    u->crush_hold[ch] = 0;
   }
-  g_dj.fx_tail_blocks = 0;
+  u->gate_env = 0;
+  u->crush_count = 0;
+  u->tail_blocks = 0;
 }
 
 /* Must hold g_dj.mu. */
@@ -3312,7 +3609,13 @@ static bool dj_any_active_locked(void) {
   for (int i = 0; i < 8; i++)
     if (g_dj.pads[i].t > 0)
       return true;
-  if (g_dj.bc_active || g_dj.bus_fade_t > 0 || g_dj.fx_tail_blocks > 0)
+  for (int i = 0; i < DJ_SAMPLER_SLOTS; i++)
+    if (g_dj.sampler[i].playing)
+      return true;
+  if (g_dj.bc_active || g_dj.bus_fade_t > 0 || g_dj.mic_on ||
+      g_dj.rec_active || g_dj.auto_on)
+    return true;
+  if (g_dj.fx[0].tail_blocks > 0 || g_dj.fx[1].tail_blocks > 0)
     return true;
   return false;
 }
@@ -3353,152 +3656,423 @@ static double dj_noise_locked(void) {
   return ((double)(x >> 8) / 8388608.0) - 1.0;
 }
 
+/* DJ mic capture feed: called by the mic thread (holding g_live.mu)
+ * with 10 ms mono chunks at the negotiated capture rate. Resamples
+ * to DJ_RATE into the mix ring; drops oldest on overrun so talkover
+ * latency stays bounded. */
+static void dj_mic_push(const int16_t *mono, int frames, int rate) {
+  if (!g_dj.inited || g_dj.mic_ring == NULL || rate <= 0)
+    return;
+  pthread_mutex_lock(&g_dj.mu);
+  if (g_dj.mic_on) {
+    double step = (double)rate / DJ_RATE;
+    for (double p = 0; p + 1 < frames; p += step) {
+      size_t idx = (size_t)p;
+      double frac = p - (double)idx;
+      double s = (mono[idx] + (mono[idx + 1] - mono[idx]) * frac) / 32768.0;
+      g_dj.mic_ring[g_dj.mic_ring_w % DJ_MIC_RING_FRAMES] = (float)s;
+      g_dj.mic_ring_w++;
+      if (g_dj.mic_ring_w - g_dj.mic_ring_r > DJ_MIC_RING_FRAMES)
+        g_dj.mic_ring_r = g_dj.mic_ring_w - DJ_MIC_RING_FRAMES;
+    }
+  }
+  pthread_mutex_unlock(&g_dj.mu);
+}
+
+static double dj_deck_tempo_locked(dj_deck_t *d) {
+  double tempo = 1.0 + d->pitch_pct / 100.0;
+  if (d->nudge_t > 0)
+    tempo *= 1.0 + d->nudge_pct / 100.0;
+  if (d->jog_t > 0)
+    tempo += d->jog_rate;
+  if (tempo < 0.05)
+    tempo = 0.05;
+  return tempo;
+}
+
+static double dj_deck_sample_locked(dj_deck_t *d, double pos, int ch) {
+  if (d->loop_active && d->loop_end > d->loop_start) {
+    double len = d->loop_end - d->loop_start;
+    if (pos >= d->loop_end || pos < d->loop_start)
+      pos = d->loop_start + fmod(pos - d->loop_start, len);
+    if (pos < d->loop_start)
+      pos += len;
+  }
+  if (pos < 0 || pos >= (double)d->frames - 1)
+    return 0;
+  uint64_t idx = (uint64_t)pos;
+  double frac = pos - (double)idx;
+  double s0 = d->pcm[idx * 2 + ch] / 32768.0;
+  double s1 = d->pcm[(idx + 1) * 2 + ch] / 32768.0;
+  return s0 + (s1 - s0) * frac;
+}
+
+/* Granular time/pitch: 2048-frame Hann grains, 512 synthesis hop.
+ * Grain starts advance at the tempo rate (duration), samples inside
+ * a grain are read at the pitch factor (pitch) — the two are
+ * independent, which is what key-lock and key-shift need. Each new
+ * grain start is correlation-searched (WSOLA-style) around the
+ * nominal start against the previous grain's natural continuation,
+ * which keeps periodic material phase-coherent instead of phasery.
+ * Must hold g_dj.mu. */
+#define DJ_GRAIN_FRAMES 2048
+#define DJ_GRAIN_HOP 512
+static void dj_granular_fill_locked(dj_deck_t *d, double tempo,
+                                    double pitch_factor) {
+  if (!d->grain_primed) {
+    memset(d->ola, 0, DJ_OLA_FRAMES * 2 * sizeof(float));
+    d->ola_r = d->ola_w = 0;
+    d->grain_pos = d->pos;
+    d->grain_prev = d->pos;
+    d->grain_primed = true;
+  }
+  while (d->ola_w - d->ola_r < DJ_BLOCK_FRAMES + DJ_GRAIN_HOP) {
+    if (d->loop_active && d->loop_end > d->loop_start &&
+        d->grain_pos >= d->loop_end) {
+      double len = d->loop_end - d->loop_start;
+      d->grain_pos = d->loop_start + fmod(d->grain_pos - d->loop_start, len);
+    }
+    double start = d->grain_pos;
+    if (d->ola_w > 0 && d->pcm != NULL) {
+      /* WSOLA search: best-correlating start within +-192 frames. */
+      double target = d->grain_prev + DJ_GRAIN_HOP * pitch_factor;
+      double best = -1e30;
+      for (int off = -192; off <= 192; off += 4) {
+        double cand = d->grain_pos + off;
+        if (cand < 0 || cand + 256 >= (double)d->frames)
+          continue;
+        double corr = 0, e1 = 0, e2 = 0;
+        for (int i = 0; i < 256; i += 2) {
+          double a = dj_deck_sample_locked(d, cand + i * pitch_factor, 0) +
+                     dj_deck_sample_locked(d, cand + i * pitch_factor, 1);
+          double b = dj_deck_sample_locked(d, target + i * pitch_factor, 0) +
+                     dj_deck_sample_locked(d, target + i * pitch_factor, 1);
+          corr += a * b;
+          e1 += a * a;
+          e2 += b * b;
+        }
+        double score = corr / sqrt(e1 * e2 + 1e-12);
+        if (score > best) {
+          best = score;
+          start = cand;
+        }
+      }
+    }
+    for (int i = 0; i < DJ_GRAIN_FRAMES; i++) {
+      double win = 0.5 - 0.5 * cos(2.0 * M_PI * i / (DJ_GRAIN_FRAMES - 1));
+      double src = start + i * pitch_factor;
+      size_t slot = (size_t)((d->ola_w + (uint64_t)i) % DJ_OLA_FRAMES);
+      for (int ch = 0; ch < 2; ch++)
+        d->ola[slot * 2 + ch] +=
+            (float)(dj_deck_sample_locked(d, src, ch) * win);
+    }
+    d->grain_prev = start;
+    d->grain_pos = start + DJ_GRAIN_HOP * tempo;
+    d->ola_w += DJ_GRAIN_HOP;
+  }
+}
+
 /* Render one deck into out (stereo float, DJ_BLOCK_FRAMES), advancing
  * its position. Must hold g_dj.mu. */
 static void dj_render_deck_locked(dj_deck_t *d, float *out) {
   memset(out, 0, DJ_BLOCK_FRAMES * 2 * sizeof(float));
   bool scratching = d->scratch_t > 0;
   bool rewinding = d->rewind_t > 0;
-  if (!d->loaded || (!d->playing && !scratching && !rewinding))
+  if (!d->loaded || (!d->playing && !scratching && !rewinding)) {
+    d->peak *= 0.95;
+    d->rms *= 0.95;
     return;
-  double base_rate = 1.0 + d->pitch_pct / 100.0;
+  }
+  double tempo = dj_deck_tempo_locked(d);
   double gain = d->channel / 100.0;
-  for (int i = 0; i < DJ_BLOCK_FRAMES; i++) {
-    double rate = base_rate;
-    if (rewinding) {
-      double elapsed = 0.7 - d->rewind_t;
-      rate = -(1.0 + 4.0 * elapsed); /* spin back faster and faster */
-    } else if (scratching) {
-      double elapsed = 1.0 - d->scratch_t;
-      rate = cos(2.0 * M_PI * 5.5 * elapsed) * 2.4;
-    }
-    /* Beat loop: wrap at the loop end, preserving the overshoot so
-     * the grid stays sample-true across wraps. Rewind/scratch own
-     * the playhead while they run, so they skip the wrap. */
-    if (d->loop_active && !rewinding && !scratching && rate > 0 &&
-        d->pos >= d->loop_end && d->loop_end > d->loop_start) {
-      double len = d->loop_end - d->loop_start;
-      d->pos = d->loop_start + fmod(d->pos - d->loop_start, len);
-    }
-    if (d->pos < 0)
-      d->pos = 0;
-    if (d->pos >= (double)d->frames - 1) {
-      if (rate > 0) {
+  bool granular = (d->keylock || d->key_shift != 0) && d->playing &&
+                  !scratching && !rewinding && !d->reverse && d->ola;
+  double block_peak = 0, block_sq = 0;
+  if (granular) {
+    double pitch_factor = pow(2.0, d->key_shift / 12.0) *
+                          (d->keylock ? 1.0 : tempo);
+    dj_granular_fill_locked(d, tempo, pitch_factor);
+    for (int i = 0; i < DJ_BLOCK_FRAMES; i++) {
+      if (d->pos >= (double)d->frames && !d->loop_active) {
         d->pos = (double)d->frames;
         d->playing = false;
         d->ended = true;
-        d->rewind_t = 0;
-        d->scratch_t = 0;
+        d->grain_primed = false;
         break;
       }
-      d->pos = (double)d->frames - 2;
-    }
-    uint64_t idx = (uint64_t)d->pos;
-    double frac = d->pos - (double)idx;
-    for (int ch = 0; ch < 2; ch++) {
-      double s0 = d->pcm[idx * 2 + ch] / 32768.0;
-      double s1 = d->pcm[(idx + 1) * 2 + ch] / 32768.0;
-      double s = (s0 + (s1 - s0) * frac) * gain;
-      for (int band = 0; band < 3; band++)
-        s = dj_biquad_run(&d->eq[band][ch], s);
-      if (d->filter != 0)
-        s = dj_biquad_run(&d->filt[ch], s);
-      out[i * 2 + ch] = (float)s;
-    }
-    d->pos += rate;
-    if (rewinding) {
-      d->rewind_t -= 1.0 / DJ_RATE;
-      if (d->rewind_t <= 0 || d->pos <= 0) {
-        if (d->pos < 0)
-          d->pos = 0;
-        d->rewind_t = 0;
-        d->playing = d->was_playing;
-        d->ended = false;
+      size_t slot = (size_t)(d->ola_r % DJ_OLA_FRAMES);
+      for (int ch = 0; ch < 2; ch++) {
+        double s = d->ola[slot * 2 + ch] * gain;
+        d->ola[slot * 2 + ch] = 0;
+        for (int band = 0; band < 3; band++)
+          s = dj_biquad_run(&d->eq[band][ch], s);
+        if (d->filter != 0)
+          s = dj_biquad_run(&d->filt[ch], s);
+        out[i * 2 + ch] = (float)s;
+        if (fabs(s) > block_peak) block_peak = fabs(s);
+        block_sq += s * s;
       }
-    } else if (scratching) {
-      d->scratch_t -= 1.0 / DJ_RATE;
-      if (d->scratch_t <= 0) {
-        d->scratch_t = 0;
-        d->playing = d->was_playing;
+      d->ola_r++;
+      d->pos += tempo;
+      if (d->loop_active && d->pos >= d->loop_end &&
+          d->loop_end > d->loop_start) {
+        double len = d->loop_end - d->loop_start;
+        d->pos = d->loop_start + fmod(d->pos - d->loop_start, len);
       }
+      if (d->slip_active)
+        d->slip_pos += tempo;
     }
-    if (!d->playing && d->rewind_t <= 0 && d->scratch_t <= 0)
-      break;
+  } else {
+    d->grain_primed = false;
+    double base_rate = d->reverse ? -tempo : tempo;
+    for (int i = 0; i < DJ_BLOCK_FRAMES; i++) {
+      double rate = base_rate;
+      if (rewinding) {
+        double elapsed = 0.7 - d->rewind_t;
+        rate = -(1.0 + 4.0 * elapsed); /* spin back faster and faster */
+      } else if (scratching) {
+        double elapsed = 1.0 - d->scratch_t;
+        rate = cos(2.0 * M_PI * 5.5 * elapsed) * 2.4;
+      }
+      /* Beat loop: wrap at the loop end, preserving the overshoot so
+       * the grid stays sample-true across wraps. Rewind/scratch/
+       * reverse own the playhead while they run, so they skip it. */
+      if (d->loop_active && !rewinding && !scratching && rate > 0 &&
+          d->pos >= d->loop_end && d->loop_end > d->loop_start) {
+        double len = d->loop_end - d->loop_start;
+        d->pos = d->loop_start + fmod(d->pos - d->loop_start, len);
+      }
+      if (d->pos < 0)
+        d->pos = 0;
+      if (d->pos >= (double)d->frames - 1) {
+        if (rate > 0) {
+          d->pos = (double)d->frames;
+          d->playing = false;
+          d->ended = true;
+          d->rewind_t = 0;
+          d->scratch_t = 0;
+          break;
+        }
+        d->pos = (double)d->frames - 2;
+      }
+      if (d->reverse && d->pos <= 0 && rate < 0 && !rewinding &&
+          !scratching) {
+        d->pos = 0;
+        d->playing = false;
+        d->reverse = false;
+        break;
+      }
+      uint64_t idx = (uint64_t)d->pos;
+      double frac = d->pos - (double)idx;
+      for (int ch = 0; ch < 2; ch++) {
+        double s0 = d->pcm[idx * 2 + ch] / 32768.0;
+        double s1 = d->pcm[(idx + 1) * 2 + ch] / 32768.0;
+        double s = (s0 + (s1 - s0) * frac) * gain;
+        for (int band = 0; band < 3; band++)
+          s = dj_biquad_run(&d->eq[band][ch], s);
+        if (d->filter != 0)
+          s = dj_biquad_run(&d->filt[ch], s);
+        out[i * 2 + ch] = (float)s;
+        if (fabs(s) > block_peak) block_peak = fabs(s);
+        block_sq += s * s;
+      }
+      d->pos += rate;
+      if (d->slip_active && d->playing)
+        d->slip_pos += tempo; /* where we'd have been, always forward */
+      if (rewinding) {
+        d->rewind_t -= 1.0 / DJ_RATE;
+        if (d->rewind_t <= 0 || d->pos <= 0) {
+          if (d->pos < 0)
+            d->pos = 0;
+          d->rewind_t = 0;
+          d->playing = d->was_playing;
+          d->ended = false;
+          if (d->slip_active) { /* slip: land back on the timeline */
+            d->pos = d->slip_pos;
+            d->slip_active = false;
+          }
+        }
+      } else if (scratching) {
+        d->scratch_t -= 1.0 / DJ_RATE;
+        if (d->scratch_t <= 0) {
+          d->scratch_t = 0;
+          d->playing = d->was_playing;
+          if (d->slip_active) {
+            d->pos = d->slip_pos;
+            d->slip_active = false;
+          }
+        }
+      }
+      if (!d->playing && d->rewind_t <= 0 && d->scratch_t <= 0)
+        break;
+    }
   }
+  if (d->nudge_t > 0)
+    d->nudge_t -= DJ_BLOCK_FRAMES / (double)DJ_RATE;
+  if (d->jog_t > 0)
+    d->jog_t -= DJ_BLOCK_FRAMES / (double)DJ_RATE;
+  if (d->slip_active && d->slip_pos >= (double)d->frames)
+    d->slip_active = false;
+  double block_rms = sqrt(block_sq / (DJ_BLOCK_FRAMES * 2));
+  d->peak = block_peak > d->peak * 0.95 ? block_peak : d->peak * 0.95;
+  d->rms = block_rms > d->rms * 0.95 ? block_rms : d->rms * 0.95;
 }
 
-/* One FX sample pair. Input is the assigned decks summed. Must hold
- * g_dj.mu. Returns wet-only output. */
-static void dj_fx_run_locked(double in_l, double in_r, double *out_l,
-                             double *out_r) {
+static bool dj_fx_is_insert(int type) {
+  return type == 4 || type == 5 || type == 6; /* phaser/gate/crush */
+}
+
+/* BPM of the first assigned deck that has one (beat-synced FX). */
+static double dj_fx_bpm_locked(dj_fx_unit_t *u, dj_deck_t **deck_out) {
+  for (int i = 0; i < 2; i++) {
+    if ((u->assign & (1 << i)) && g_dj.deck[i].bpm > 0) {
+      if (deck_out)
+        *deck_out = &g_dj.deck[i];
+      return g_dj.deck[i].bpm *
+             (1.0 + g_dj.deck[i].pitch_pct / 100.0);
+    }
+  }
+  if (deck_out)
+    *deck_out = NULL;
+  return 0;
+}
+
+/* One FX sample pair for a unit. Send types return wet-only; insert
+ * types return the fully processed signal. Must hold g_dj.mu. */
+static void dj_fx_run_locked(dj_fx_unit_t *u, double in_l, double in_r,
+                             double *out_l, double *out_r) {
   *out_l = 0;
   *out_r = 0;
-  if (g_dj.fx_type == 1 && g_dj.echo_buf) { /* echo */
-    size_t delay = (size_t)(g_dj.fx_param * DJ_RATE / 1000.0);
+  dj_deck_t *sync_deck = NULL;
+  double bpm = u->beat_div > 0 ? dj_fx_bpm_locked(u, &sync_deck) : 0;
+  if (u->type == 1 && u->echo_buf) { /* echo */
+    double delay_ms = u->param;
+    if (bpm > 0)
+      delay_ms = u->beat_div * 60.0 / bpm * 1000.0;
+    size_t delay = (size_t)(delay_ms * DJ_RATE / 1000.0);
     if (delay < 1) delay = 1;
     if (delay >= DJ_ECHO_MAX_FRAMES) delay = DJ_ECHO_MAX_FRAMES - 1;
-    size_t read = (g_dj.echo_idx + DJ_ECHO_MAX_FRAMES - delay) %
+    size_t read = (u->echo_idx + DJ_ECHO_MAX_FRAMES - delay) %
                   DJ_ECHO_MAX_FRAMES;
-    double dl = g_dj.echo_buf[read * 2];
-    double dr = g_dj.echo_buf[read * 2 + 1];
-    g_dj.echo_buf[g_dj.echo_idx * 2] =
-        (float)(in_l + dl * g_dj.fx_feedback);
-    g_dj.echo_buf[g_dj.echo_idx * 2 + 1] =
-        (float)(in_r + dr * g_dj.fx_feedback);
-    g_dj.echo_idx = (g_dj.echo_idx + 1) % DJ_ECHO_MAX_FRAMES;
+    double dl = u->echo_buf[read * 2];
+    double dr = u->echo_buf[read * 2 + 1];
+    u->echo_buf[u->echo_idx * 2] = (float)(in_l + dl * u->feedback);
+    u->echo_buf[u->echo_idx * 2 + 1] = (float)(in_r + dr * u->feedback);
+    u->echo_idx = (u->echo_idx + 1) % DJ_ECHO_MAX_FRAMES;
     *out_l = dl;
     *out_r = dr;
-  } else if (g_dj.fx_type == 2) { /* reverb */
+  } else if (u->type == 2) { /* reverb */
     double in[2] = {in_l, in_r};
     double out[2] = {0, 0};
-    double fb = 0.70 + 0.22 * (g_dj.fx_param / 100.0);
+    double fb = 0.70 + 0.22 * (u->param / 100.0);
     if (fb > 0.92) fb = 0.92;
     for (int ch = 0; ch < 2; ch++) {
       double sum = 0;
       for (int i = 0; i < 4; i++) {
-        float *buf = g_dj.comb_buf[ch][i];
+        float *buf = u->comb_buf[ch][i];
         if (!buf)
           continue;
-        size_t idx = g_dj.comb_idx[ch][i];
+        size_t idx = u->comb_idx[ch][i];
         double y = buf[idx];
-        g_dj.comb_lp[ch][i] = y * 0.7 + g_dj.comb_lp[ch][i] * 0.3;
-        buf[idx] = (float)(in[ch] * 0.25 + g_dj.comb_lp[ch][i] * fb);
-        g_dj.comb_idx[ch][i] = (idx + 1) % g_dj.comb_len[ch][i];
+        u->comb_lp[ch][i] = y * 0.7 + u->comb_lp[ch][i] * 0.3;
+        buf[idx] = (float)(in[ch] * 0.25 + u->comb_lp[ch][i] * fb);
+        u->comb_idx[ch][i] = (idx + 1) % u->comb_len[ch][i];
         sum += y;
       }
       double s = sum * 0.25;
       for (int i = 0; i < 2; i++) {
-        float *buf = g_dj.ap_buf[ch][i];
+        float *buf = u->ap_buf[ch][i];
         if (!buf)
           continue;
-        size_t idx = g_dj.ap_idx[ch][i];
+        size_t idx = u->ap_idx[ch][i];
         double y = buf[idx];
         buf[idx] = (float)(s + y * 0.5);
-        g_dj.ap_idx[ch][i] = (idx + 1) % g_dj.ap_len[ch][i];
+        u->ap_idx[ch][i] = (idx + 1) % u->ap_len[ch][i];
         s = y - s * 0.5;
       }
       out[ch] = s;
     }
     *out_l = out[0];
     *out_r = out[1];
-  } else if (g_dj.fx_type == 3 && g_dj.flange_buf) { /* flanger */
-    double rate_hz = g_dj.fx_param;
-    g_dj.flange_phase += 2.0 * M_PI * rate_hz / DJ_RATE;
-    double delay_ms = 2.5 + 2.3 * sin(g_dj.flange_phase);
+  } else if (u->type == 3 && u->flange_buf) { /* flanger */
+    double rate_hz = u->param;
+    if (bpm > 0)
+      rate_hz = bpm / (60.0 * u->beat_div);
+    if (rate_hz > 20) rate_hz = 20;
+    u->flange_phase += 2.0 * M_PI * rate_hz / DJ_RATE;
+    double delay_ms = 2.5 + 2.3 * sin(u->flange_phase);
     double delay = delay_ms * DJ_RATE / 1000.0;
     size_t d0 = (size_t)delay;
     double frac = delay - (double)d0;
-    size_t r0 = (g_dj.flange_idx + 1024 - d0) % 1024;
+    size_t r0 = (u->flange_idx + 1024 - d0) % 1024;
     size_t r1 = (r0 + 1023) % 1024;
-    double dl = g_dj.flange_buf[r0 * 2] * (1 - frac) +
-                g_dj.flange_buf[r1 * 2] * frac;
-    double dr = g_dj.flange_buf[r0 * 2 + 1] * (1 - frac) +
-                g_dj.flange_buf[r1 * 2 + 1] * frac;
-    g_dj.flange_buf[g_dj.flange_idx * 2] = (float)(in_l + dl * 0.35);
-    g_dj.flange_buf[g_dj.flange_idx * 2 + 1] = (float)(in_r + dr * 0.35);
-    g_dj.flange_idx = (g_dj.flange_idx + 1) % 1024;
+    double dl = u->flange_buf[r0 * 2] * (1 - frac) +
+                u->flange_buf[r1 * 2] * frac;
+    double dr = u->flange_buf[r0 * 2 + 1] * (1 - frac) +
+                u->flange_buf[r1 * 2 + 1] * frac;
+    u->flange_buf[u->flange_idx * 2] = (float)(in_l + dl * 0.35);
+    u->flange_buf[u->flange_idx * 2 + 1] = (float)(in_r + dr * 0.35);
+    u->flange_idx = (u->flange_idx + 1) % 1024;
     *out_l = dl;
     *out_r = dr;
+  } else if (u->type == 4) { /* phaser: 4 allpass stages, LFO sweep */
+    double rate_hz = u->param;
+    if (bpm > 0)
+      rate_hz = bpm / (60.0 * u->beat_div);
+    if (rate_hz > 20) rate_hz = 20;
+    u->ph_phase += 2.0 * M_PI * rate_hz / DJ_RATE;
+    double in[2] = {in_l, in_r};
+    double out[2];
+    for (int ch = 0; ch < 2; ch++) {
+      /* Sweep the allpass coefficient; slight per-channel offset
+       * gives stereo movement. */
+      double lfo = sin(u->ph_phase + (ch ? 0.7 : 0.0));
+      double coeff = 0.85 * lfo; /* -0.85..0.85, stable */
+      double s = in[ch];
+      for (int i = 0; i < 4; i++) {
+        double y = -coeff * s + u->ph_x[ch][i] + coeff * u->ph_y[ch][i];
+        u->ph_x[ch][i] = s;
+        u->ph_y[ch][i] = y;
+        s = y;
+      }
+      out[ch] = 0.5 * in[ch] + 0.5 * s;
+    }
+    *out_l = out[0];
+    *out_r = out[1];
+  } else if (u->type == 5) { /* gate: beat-synced or free chop */
+    double phase;
+    if (bpm > 0 && sync_deck != NULL) {
+      double period_sec = u->beat_div * 60.0 / bpm;
+      double t = sync_deck->pos / DJ_RATE - sync_deck->beat_offset_sec;
+      phase = fmod(t / period_sec, 1.0);
+      if (phase < 0)
+        phase += 1;
+    } else {
+      double rate_hz = u->param; /* chops per second */
+      if (rate_hz < 0.1) rate_hz = 0.1;
+      if (rate_hz > 30) rate_hz = 30;
+      u->gate_phase = fmod(u->gate_phase + rate_hz / DJ_RATE, 1.0);
+      phase = u->gate_phase;
+    }
+    double target = phase < 0.5 ? 1.0 : 0.0;
+    /* ~2 ms smoothing so the chop clicks like a gate, not a fault. */
+    u->gate_env += (target - u->gate_env) * 0.01;
+    *out_l = in_l * u->gate_env;
+    *out_r = in_r * u->gate_env;
+  } else if (u->type == 6) { /* crush: bit + sample-rate reduction */
+    double bits = u->param;
+    if (bits < 1) bits = 1;
+    if (bits > 16) bits = 16;
+    int hold = 1 + (int)((16.0 - bits) / 2.0); /* 1..8 frame hold */
+    if (u->crush_count <= 0) {
+      double levels = pow(2.0, bits - 1);
+      u->crush_hold[0] = floor(in_l * levels) / levels;
+      u->crush_hold[1] = floor(in_r * levels) / levels;
+      u->crush_count = hold;
+    }
+    u->crush_count--;
+    *out_l = u->crush_hold[0];
+    *out_r = u->crush_hold[1];
   }
 }
 
@@ -3533,7 +4107,10 @@ static double dj_pad_sample_locked(dj_pad_voice_t *v, double dt) {
   return s;
 }
 
-/* Render one 10 ms master block to s16. Must hold g_dj.mu. */
+/* Render one 10 ms block. `out` is the monitor bus (ALSA): the full
+ * mix, or the PFL deck soloed pre-crossfader. The mix bus (what
+ * broadcast + mix-record capture) is rendered alongside and always
+ * carries the full mix + mic. Must hold g_dj.mu. */
 static void dj_render_block_locked(int16_t *out) {
   float deck_buf[2][DJ_BLOCK_FRAMES * 2];
   dj_render_deck_locked(&g_dj.deck[0], deck_buf[0]);
@@ -3547,6 +4124,32 @@ static void dj_render_block_locked(int16_t *out) {
     double angle = (g_dj.xfader + 100) / 200.0 * (M_PI / 2.0);
     ga = cos(angle);
     gb = sin(angle);
+  }
+  double xf_gain[2] = {ga * g_dj.deck[0].auto_gain,
+                       gb * g_dj.deck[1].auto_gain};
+
+  /* Automix transition ramp (worker starts/finalizes; render ramps). */
+  if (g_dj.auto_on && g_dj.auto_trans_t > 0 &&
+      g_dj.auto_trans_total > 0 && g_dj.auto_current >= 0 &&
+      g_dj.auto_next >= 0) {
+    double p = 1.0 - g_dj.auto_trans_t / g_dj.auto_trans_total;
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
+    double cur_gain, next_gain;
+    if (g_dj.auto_mode == 1) { /* fade: out, then in */
+      cur_gain = p < 0.5 ? 1.0 - p * 2 : 0.0;
+      next_gain = p < 0.5 ? 0.0 : (p - 0.5) * 2;
+    } else { /* crossfade: equal power */
+      cur_gain = cos(p * M_PI / 2.0);
+      next_gain = sin(p * M_PI / 2.0);
+    }
+    g_dj.deck[g_dj.auto_current].auto_gain = cur_gain;
+    g_dj.deck[g_dj.auto_next].auto_gain = next_gain;
+    xf_gain[0] = ga * g_dj.deck[0].auto_gain;
+    xf_gain[1] = gb * g_dj.deck[1].auto_gain;
+    g_dj.auto_trans_t -= DJ_BLOCK_FRAMES / (double)DJ_RATE;
+    if (g_dj.auto_trans_t < 0)
+      g_dj.auto_trans_t = 0;
   }
 
   /* Echo-out bus fade: decks fade, FX tail keeps ringing. */
@@ -3562,51 +4165,233 @@ static void dj_render_block_locked(int16_t *out) {
   }
 
   double master_gain = g_dj.master / 100.0;
-  double wet_gain = g_dj.fx_wet / 100.0;
-  double block_peak = 0;
-  bool fx_input_hot = false;
+  double block_peak = 0, block_sq = 0, mon_peak = 0;
+  bool fx_hot[2] = {false, false};
+  int16_t mix_block[DJ_BLOCK_FRAMES * 2];
+  double mic_block_peak = 0;
+  if (!g_dj.mic_primed &&
+      g_dj.mic_ring_w - g_dj.mic_ring_r >= 2 * DJ_BLOCK_FRAMES)
+    g_dj.mic_primed = true;
   for (int i = 0; i < DJ_BLOCK_FRAMES; i++) {
-    double al = deck_buf[0][i * 2], ar = deck_buf[0][i * 2 + 1];
-    double bl = deck_buf[1][i * 2], br = deck_buf[1][i * 2 + 1];
-    double fx_in_l = 0, fx_in_r = 0;
-    if (g_dj.fx_assign & 1) { fx_in_l += al; fx_in_r += ar; }
-    if (g_dj.fx_assign & 2) { fx_in_l += bl; fx_in_r += br; }
-    if (fabs(fx_in_l) > 0.001 || fabs(fx_in_r) > 0.001)
-      fx_input_hot = true;
-    double wet_l = 0, wet_r = 0;
-    if (g_dj.fx_type != 0)
-      dj_fx_run_locked(fx_in_l, fx_in_r, &wet_l, &wet_r);
+    double deck_s[2][2] = {{deck_buf[0][i * 2], deck_buf[0][i * 2 + 1]},
+                           {deck_buf[1][i * 2], deck_buf[1][i * 2 + 1]}};
+    double l = (deck_s[0][0] * xf_gain[0] + deck_s[1][0] * xf_gain[1]) *
+               g_dj.bus_fade;
+    double r = (deck_s[0][1] * xf_gain[0] + deck_s[1][1] * xf_gain[1]) *
+               g_dj.bus_fade;
+    for (int unit = 0; unit < 2; unit++) {
+      dj_fx_unit_t *u = &g_dj.fx[unit];
+      if (u->type == 0)
+        continue;
+      double wet_gain = u->wet / 100.0;
+      if (dj_fx_is_insert(u->type)) {
+        double in_l = 0, in_r = 0;
+        for (int dk = 0; dk < 2; dk++) {
+          if (u->assign & (1 << dk)) {
+            in_l += deck_s[dk][0] * xf_gain[dk];
+            in_r += deck_s[dk][1] * xf_gain[dk];
+          }
+        }
+        in_l *= g_dj.bus_fade;
+        in_r *= g_dj.bus_fade;
+        double wet_l = 0, wet_r = 0;
+        dj_fx_run_locked(u, in_l, in_r, &wet_l, &wet_r);
+        l += wet_gain * (wet_l - in_l);
+        r += wet_gain * (wet_r - in_r);
+      } else {
+        double in_l = 0, in_r = 0;
+        for (int dk = 0; dk < 2; dk++) {
+          if (u->assign & (1 << dk)) {
+            in_l += deck_s[dk][0];
+            in_r += deck_s[dk][1];
+          }
+        }
+        if (fabs(in_l) > 0.001 || fabs(in_r) > 0.001)
+          fx_hot[unit] = true;
+        double wet_l = 0, wet_r = 0;
+        dj_fx_run_locked(u, in_l, in_r, &wet_l, &wet_r);
+        l += wet_l * wet_gain;
+        r += wet_r * wet_gain;
+      }
+    }
     double pad = 0;
     for (int p = 0; p < 8; p++)
       if (g_dj.pads[p].t > 0)
         pad += dj_pad_sample_locked(&g_dj.pads[p], 1.0 / DJ_RATE);
-    double l = (al * ga + bl * gb) * g_dj.bus_fade + wet_l * wet_gain + pad;
-    double r = (ar * ga + br * gb) * g_dj.bus_fade + wet_r * wet_gain + pad;
+    l += pad;
+    r += pad;
+    /* Sampler/cart voices ride the music bus (ducked with it). */
+    for (int s = 0; s < DJ_SAMPLER_SLOTS; s++) {
+      dj_sampler_slot_t *slot = &g_dj.sampler[s];
+      if (!slot->playing || !slot->loaded)
+        continue;
+      if (slot->pos >= (double)slot->frames) {
+        if (slot->loop)
+          slot->pos = 0;
+        else {
+          slot->playing = false;
+          continue;
+        }
+      }
+      uint64_t idx = (uint64_t)slot->pos;
+      double g = slot->gain / 100.0;
+      l += slot->pcm[idx * 2] / 32768.0 * g;
+      r += slot->pcm[idx * 2 + 1] / 32768.0 * g;
+      slot->pos += 1.0;
+    }
+    /* Mic talkover: envelope follower ducks the music bus, then the
+     * mic itself is added unducked. */
+    double mic = 0;
+    if (g_dj.mic_on) {
+      if (g_dj.mic_primed &&
+          g_dj.mic_ring_r < g_dj.mic_ring_w) {
+        mic = g_dj.mic_ring[g_dj.mic_ring_r % DJ_MIC_RING_FRAMES];
+        g_dj.mic_ring_r++;
+        g_dj.mic_frames++;
+      } else if (g_dj.mic_primed) {
+        g_dj.mic_underruns++;
+      }
+      mic = dj_biquad_run(&g_dj.mic_hp, mic) * (g_dj.mic_level / 100.0);
+      double a = fabs(mic);
+      double release = exp(-1.0 / (0.15 * DJ_RATE));
+      g_dj.mic_env = a > g_dj.mic_env ? a : g_dj.mic_env * release;
+      if (a > mic_block_peak)
+        mic_block_peak = a;
+    } else {
+      g_dj.mic_env *= exp(-1.0 / (0.15 * DJ_RATE));
+    }
+    double duck_target = 1.0;
+    if (g_dj.mic_on && g_dj.mic_talkover && g_dj.mic_env > 0.02) {
+      double depth = (g_dj.mic_duck / 100.0) *
+                     ((g_dj.mic_env - 0.02) / 0.2 > 1
+                          ? 1
+                          : (g_dj.mic_env - 0.02) / 0.2);
+      duck_target = 1.0 - depth;
+    }
+    double duck_coeff = duck_target < g_dj.duck_gain
+                            ? 1.0 - exp(-1.0 / (0.01 * DJ_RATE))
+                            : 1.0 - exp(-1.0 / (0.25 * DJ_RATE));
+    g_dj.duck_gain += (duck_target - g_dj.duck_gain) * duck_coeff;
+    l = l * g_dj.duck_gain + mic;
+    r = r * g_dj.duck_gain + mic;
     l *= master_gain;
     r *= master_gain;
-    /* Soft clip: tanh keeps summed decks+pads from hard clipping. */
-    l = tanh(l);
-    r = tanh(r);
+    /* Master dynamics: compressor -> AGC -> limiter (or the legacy
+     * tanh soft clip when the limiter is off). */
+    double peak_in = fmax(fabs(l), fabs(r));
+    if (g_dj.comp_on) {
+      double coeff = peak_in > g_dj.comp_env
+                         ? 1.0 - exp(-1.0 / (0.005 * DJ_RATE))
+                         : 1.0 - exp(-1.0 / (0.12 * DJ_RATE));
+      g_dj.comp_env += (peak_in - g_dj.comp_env) * coeff;
+      double env_db = 20.0 * log10(g_dj.comp_env + 1e-9);
+      double over = env_db - g_dj.comp_threshold_db;
+      double gr = over > 0 ? -over * (1.0 - 1.0 / g_dj.comp_ratio) : 0;
+      g_dj.comp_gain_db += (gr - g_dj.comp_gain_db) * 0.01;
+      double g = pow(10.0, g_dj.comp_gain_db / 20.0);
+      l *= g;
+      r *= g;
+      peak_in *= g;
+    } else {
+      g_dj.comp_gain_db *= 0.999;
+    }
+    if (g_dj.agc_on) {
+      double sq = (l * l + r * r) / 2.0;
+      g_dj.agc_rms += (sq - g_dj.agc_rms) * (1.0 / (2.0 * DJ_RATE));
+      double rms_db = 10.0 * log10(g_dj.agc_rms + 1e-12);
+      if (rms_db > -50.0) {
+        double want = g_dj.agc_target_db - rms_db + g_dj.agc_gain_db;
+        if (want > 12) want = 12;
+        if (want < -12) want = -12;
+        g_dj.agc_gain_db += (want - g_dj.agc_gain_db) / (3.0 * DJ_RATE);
+      }
+      double g = pow(10.0, g_dj.agc_gain_db / 20.0);
+      l *= g;
+      r *= g;
+      peak_in *= g;
+    }
+    if (g_dj.limiter_on) {
+      double ceiling = pow(10.0, g_dj.limiter_ceiling_db / 20.0);
+      double want = peak_in > ceiling ? ceiling / peak_in : 1.0;
+      if (want < g_dj.limiter_gain)
+        g_dj.limiter_gain = want; /* instant attack: no overshoot */
+      else
+        g_dj.limiter_gain += (want - g_dj.limiter_gain) *
+                             (1.0 - exp(-1.0 / (0.08 * DJ_RATE)));
+      l *= g_dj.limiter_gain;
+      r *= g_dj.limiter_gain;
+    } else {
+      g_dj.limiter_gain = 1.0;
+      l = tanh(l);
+      r = tanh(r);
+    }
     if (fabs(l) > block_peak) block_peak = fabs(l);
     if (fabs(r) > block_peak) block_peak = fabs(r);
-    out[i * 2] = (int16_t)(l * 32767.0);
-    out[i * 2 + 1] = (int16_t)(r * 32767.0);
+    block_sq += (l * l + r * r) / 2.0;
+    double cl = l > 1 ? 1 : l < -1 ? -1 : l;
+    double cr = r > 1 ? 1 : r < -1 ? -1 : r;
+    mix_block[i * 2] = (int16_t)(cl * 32767.0);
+    mix_block[i * 2 + 1] = (int16_t)(cr * 32767.0);
+    /* Monitor bus: PFL solos a deck pre-crossfader (broadcast and
+     * record keep the mix above); otherwise monitor = mix. */
+    if (g_dj.pfl_deck >= 0) {
+      double ml = tanh(deck_s[g_dj.pfl_deck][0] * master_gain);
+      double mr = tanh(deck_s[g_dj.pfl_deck][1] * master_gain);
+      if (fabs(ml) > mon_peak) mon_peak = fabs(ml);
+      if (fabs(mr) > mon_peak) mon_peak = fabs(mr);
+      out[i * 2] = (int16_t)(ml * 32767.0);
+      out[i * 2 + 1] = (int16_t)(mr * 32767.0);
+    } else {
+      out[i * 2] = mix_block[i * 2];
+      out[i * 2 + 1] = mix_block[i * 2 + 1];
+    }
   }
+  if (g_dj.pfl_deck < 0)
+    mon_peak = block_peak;
   g_dj.peak = block_peak > g_dj.peak * 0.95 ? block_peak : g_dj.peak * 0.95;
-  if (g_dj.fx_type != 0 && fx_input_hot)
-    g_dj.fx_tail_blocks = 300; /* 3 s of tail after last input */
-  else if (g_dj.fx_tail_blocks > 0)
-    g_dj.fx_tail_blocks--;
+  double block_rms = sqrt(block_sq / DJ_BLOCK_FRAMES);
+  g_dj.rms = block_rms > g_dj.rms * 0.95 ? block_rms : g_dj.rms * 0.95;
+  g_dj.monitor_peak =
+      mon_peak > g_dj.monitor_peak * 0.95 ? mon_peak
+                                          : g_dj.monitor_peak * 0.95;
+  g_dj.mic_peak =
+      mic_block_peak > g_dj.mic_peak * 0.95 ? mic_block_peak
+                                            : g_dj.mic_peak * 0.95;
+  for (int unit = 0; unit < 2; unit++) {
+    dj_fx_unit_t *u = &g_dj.fx[unit];
+    if (u->type != 0 && !dj_fx_is_insert(u->type) && fx_hot[unit])
+      u->tail_blocks = 300; /* 3 s of tail after last input */
+    else if (u->tail_blocks > 0)
+      u->tail_blocks--;
+  }
 
-  /* Broadcast accumulator: enqueue full 250 ms chunks, drop oldest
-   * when the sender cannot keep up (counted, never blocking). */
+  /* Mix recording: the mix bus to a stereo WAV (header finalized on
+   * stop; a write failure stops the take and is reported, never
+   * silently dropped). */
+  if (g_dj.rec_active && g_dj.rec_fp != NULL) {
+    if (fwrite(mix_block, sizeof(int16_t), DJ_BLOCK_FRAMES * 2,
+               g_dj.rec_fp) != DJ_BLOCK_FRAMES * 2) {
+      snprintf(g_dj.rec_error, sizeof(g_dj.rec_error),
+               "cannot write mix recording: %s", strerror(errno));
+      log_line("dj: %s", g_dj.rec_error);
+      fclose(g_dj.rec_fp);
+      g_dj.rec_fp = NULL;
+      g_dj.rec_active = false;
+    } else {
+      g_dj.rec_frames += DJ_BLOCK_FRAMES;
+    }
+  }
+
+  /* Broadcast accumulator: enqueue full 250 ms chunks of the MIX bus,
+   * drop oldest when the sender cannot keep up (counted, never
+   * blocking). */
   if (g_dj.bc_active) {
     size_t done = 0;
     while (done < DJ_BLOCK_FRAMES) {
       size_t room = DJ_BC_CHUNK_FRAMES - g_dj.bc_acc_frames;
       size_t take = room < DJ_BLOCK_FRAMES - done ? room
                                                   : DJ_BLOCK_FRAMES - done;
-      memcpy(g_dj.bc_acc + g_dj.bc_acc_frames * 2, out + done * 2,
+      memcpy(g_dj.bc_acc + g_dj.bc_acc_frames * 2, mix_block + done * 2,
              take * 2 * sizeof(int16_t));
       g_dj.bc_acc_frames += take;
       done += take;
@@ -4259,23 +5044,181 @@ static void dj_bc_stop(void) {
     pthread_join(th, NULL);
 }
 
-/* Stop all DJ sound + broadcast. Decks stay loaded. Called by PLAY
- * (takeover), DJSTOP and shutdown. */
+/* --- DJ mic channel start/stop (capture consumer plumbing) -------- */
+/* The DJ mic shares the one capture thread with calls (MICSTART) and
+ * file recording (RECORD): exactly one consumer at a time, the
+ * others answer "busy". Never hold g_dj.mu while taking g_live.mu. */
+static int dj_mic_start(char *err, size_t err_cap, const char **code) {
+  pthread_mutex_lock(&g_live.mu);
+  if (g_live.dj_mic_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    return 0; /* idempotent */
+  }
+  if (g_live.mic_running || g_live.recording) {
+    pthread_mutex_unlock(&g_live.mu);
+    *code = "busy";
+    snprintf(err, err_cap,
+             "microphone is in use by a call or a recording; the DJ "
+             "talkover channel cannot share it");
+    return -1;
+  }
+  snd_pcm_t *pcm = NULL;
+  int rate = 0;
+  if (mic_open_capture(&pcm, &rate, err, err_cap) != 0) {
+    pthread_mutex_unlock(&g_live.mu);
+    *code = "no-audio-device";
+    return -1;
+  }
+  g_live.mic_pcm = pcm;
+  g_live.mic_rate = rate;
+  g_live.mic_stop = 0;
+  g_live.dj_mic_running = true;
+  g_live.mic_thread_running = true;
+  if (pthread_create(&g_live.mic_thread, NULL, mic_thread_fn, NULL) != 0) {
+    snd_pcm_close(pcm);
+    g_live.mic_pcm = NULL;
+    g_live.dj_mic_running = false;
+    g_live.mic_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    *code = "no-audio-device";
+    snprintf(err, err_cap, "cannot start mic thread");
+    return -1;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_mutex_lock(&g_dj.mu);
+  g_dj.mic_on = true;
+  g_dj.mic_primed = false;
+  g_dj.mic_ring_r = g_dj.mic_ring_w = 0;
+  g_dj.mic_error[0] = '\0';
+  dj_biquad_clear_state(&g_dj.mic_hp);
+  dj_ensure_thread_locked();
+  pthread_mutex_unlock(&g_dj.mu);
+  log_line("dj: mic talkover channel on (%d Hz capture)", rate);
+  return 0;
+}
+
+static void dj_mic_stop(void) {
+  pthread_mutex_lock(&g_dj.mu);
+  bool was_on = g_dj.mic_on;
+  g_dj.mic_on = false;
+  g_dj.mic_primed = false;
+  g_dj.duck_gain = 1.0;
+  pthread_cond_broadcast(&g_dj.cond);
+  pthread_mutex_unlock(&g_dj.mu);
+  pthread_mutex_lock(&g_live.mu);
+  if (!g_live.dj_mic_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    return;
+  }
+  g_live.dj_mic_running = false;
+  g_live.mic_stop = 1;
+  pthread_t th = g_live.mic_thread;
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_join(th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.mic_pcm = NULL;
+  g_live.mic_thread_running = false;
+  pthread_mutex_unlock(&g_live.mu);
+  if (was_on)
+    log_line("dj: mic talkover channel off");
+}
+
+/* --- Mix recording (DJRECORD): stereo WAV of the mix bus ---------- */
+static int dj_wav_write_header_stereo(FILE *fp, uint64_t frames) {
+  uint32_t data_bytes = (uint32_t)(frames * 4);
+  uint8_t h[44];
+  memcpy(h + 0, "RIFF", 4);
+  wav_put_le32(h + 4, 36 + data_bytes);
+  memcpy(h + 8, "WAVE", 4);
+  memcpy(h + 12, "fmt ", 4);
+  wav_put_le32(h + 16, 16);
+  wav_put_le16(h + 20, 1); /* PCM */
+  wav_put_le16(h + 22, 2); /* stereo */
+  wav_put_le32(h + 24, DJ_RATE);
+  wav_put_le32(h + 28, DJ_RATE * 4);
+  wav_put_le16(h + 32, 4);
+  wav_put_le16(h + 34, 16);
+  memcpy(h + 36, "data", 4);
+  wav_put_le32(h + 40, data_bytes);
+  if (fseek(fp, 0, SEEK_SET) != 0)
+    return -1;
+  if (fwrite(h, 1, sizeof(h), fp) != sizeof(h))
+    return -1;
+  if (fflush(fp) != 0)
+    return -1;
+  if (fseek(fp, 0, SEEK_END) != 0)
+    return -1;
+  return 0;
+}
+
+/* Finalize + close the mix recording. Must hold g_dj.mu. */
+static void dj_record_finalize_locked(void) {
+  if (g_dj.rec_fp != NULL) {
+    if (dj_wav_write_header_stereo(g_dj.rec_fp, g_dj.rec_frames) != 0 &&
+        g_dj.rec_error[0] == '\0')
+      snprintf(g_dj.rec_error, sizeof(g_dj.rec_error),
+               "cannot finalize mix recording header");
+    fsync(fileno(g_dj.rec_fp));
+    fclose(g_dj.rec_fp);
+    g_dj.rec_fp = NULL;
+    log_line("dj: mix recording stopped -> %s (%llu frames)",
+             g_dj.rec_path, (unsigned long long)g_dj.rec_frames);
+  }
+  g_dj.rec_active = false;
+}
+
+static void *dj_automix_worker(void *arg);
+
+/* Stop the automix worker (join outside the lock; the worker may be
+ * mid-decode, which finishes then sees the stop flag). */
+static void dj_automix_stop(void) {
+  pthread_t th;
+  bool join = false;
+  pthread_mutex_lock(&g_dj.mu);
+  g_dj.auto_on = false;
+  g_dj.auto_worker_stop = true;
+  g_dj.auto_trans_t = 0;
+  snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "off");
+  for (int i = 0; i < 2; i++)
+    g_dj.deck[i].auto_gain = 1.0;
+  if (g_dj.auto_worker_joinable) {
+    th = g_dj.auto_thread;
+    join = true;
+    g_dj.auto_worker_joinable = false;
+    g_dj.auto_worker_running = false;
+  }
+  pthread_cond_broadcast(&g_dj.cond);
+  pthread_mutex_unlock(&g_dj.mu);
+  if (join)
+    pthread_join(th, NULL);
+}
+
+/* Stop all DJ sound + broadcast + mic + automix; finalize any mix
+ * recording. Decks stay loaded. Called by PLAY (takeover), DJSTOP
+ * and shutdown. */
 static void dj_stop_all(void) {
   if (!g_dj.inited)
     return;
   dj_bc_stop();
+  dj_automix_stop();
+  dj_mic_stop();
   pthread_mutex_lock(&g_dj.mu);
   for (int i = 0; i < 2; i++) {
     g_dj.deck[i].playing = false;
     g_dj.deck[i].rewind_t = 0;
     g_dj.deck[i].scratch_t = 0;
+    g_dj.deck[i].reverse = false;
+    g_dj.deck[i].auto_gain = 1.0;
   }
   for (int i = 0; i < 8; i++)
     g_dj.pads[i].t = 0;
+  for (int i = 0; i < DJ_SAMPLER_SLOTS; i++)
+    g_dj.sampler[i].playing = false;
   g_dj.bus_fade_t = 0;
   g_dj.bus_fade = 1.0;
-  g_dj.fx_tail_blocks = 0;
+  g_dj.fx[0].tail_blocks = 0;
+  g_dj.fx[1].tail_blocks = 0;
+  dj_record_finalize_locked();
   pthread_cond_broadcast(&g_dj.cond);
   pthread_mutex_unlock(&g_dj.mu);
 }
@@ -4296,13 +5239,153 @@ static void dj_stop_all(void) {
  * collect the most onset energy. This is a real estimate, not a
  * guarantee: rubato/ambient/broken-beat tracks can land on half or
  * double time, which is why confidence rides along in status. */
+/* Musical key estimate: chroma via Goertzel filters at every
+ * semitone from C2..C7 over up to 60 Hann windows spread across the
+ * track, folded to 12 pitch classes, correlated against the
+ * Krumhansl-Schmuckler major/minor profiles for all 24 keys.
+ * Confidence is the winning correlation scaled by its margin over
+ * the runner-up; silence / atonal material reports root -1 rather
+ * than inventing a key. */
+static void dj_detect_key(const int16_t *pcm, uint64_t frames,
+                          int *root_out, int *mode_out, double *conf_out) {
+  *root_out = -1;
+  *mode_out = 0;
+  *conf_out = 0;
+  const int win = 8192;
+  if (pcm == NULL || frames < (uint64_t)win * 2)
+    return;
+  double chroma[12] = {0};
+  double hann[8192];
+  for (int i = 0; i < win; i++)
+    hann[i] = 0.5 - 0.5 * cos(2.0 * M_PI * i / (win - 1));
+  int windows = 60;
+  uint64_t span = frames - win;
+  double total_energy = 0;
+  for (int w = 0; w < windows; w++) {
+    uint64_t start = span * (uint64_t)w / (uint64_t)windows;
+    /* Skip near-silent windows (intros/breakdowns). */
+    double e = 0;
+    for (int i = 0; i < win; i += 16) {
+      double m = (pcm[(start + i) * 2] + pcm[(start + i) * 2 + 1]) / 65536.0;
+      e += m * m;
+    }
+    if (e < 0.02)
+      continue;
+    total_energy += e;
+    for (int midi = 36; midi <= 84; midi++) {
+      double freq = 440.0 * pow(2.0, (midi - 69) / 12.0);
+      double omega = 2.0 * M_PI * freq / DJ_RATE;
+      double coeff = 2.0 * cos(omega);
+      double s1 = 0, s2 = 0;
+      for (int i = 0; i < win; i++) {
+        double x = (pcm[(start + i) * 2] + pcm[(start + i) * 2 + 1]) /
+                   65536.0 * hann[i];
+        double s = x + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s;
+      }
+      double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+      if (power < 0)
+        power = 0;
+      /* Weight down the extremes: bass fundamentals and high
+       * harmonics both skew chroma if taken at face value. */
+      double weight = midi < 48 ? 0.5 : midi > 72 ? 0.6 : 1.0;
+      chroma[midi % 12] += sqrt(power) * weight;
+    }
+  }
+  if (total_energy <= 0)
+    return;
+  double sum = 0;
+  for (int i = 0; i < 12; i++)
+    sum += chroma[i];
+  if (sum <= 0)
+    return;
+  for (int i = 0; i < 12; i++)
+    chroma[i] /= sum;
+  static const double major_profile[12] = {6.35, 2.23, 3.48, 2.33,
+                                           4.38, 4.09, 2.52, 5.19,
+                                           2.39, 3.66, 2.29, 2.88};
+  static const double minor_profile[12] = {6.33, 2.68, 3.52, 5.38,
+                                           2.60, 3.53, 2.54, 4.75,
+                                           3.98, 2.69, 3.34, 3.17};
+  double best = -1, second = -1;
+  int best_root = -1, best_mode = 0;
+  for (int mode = 0; mode < 2; mode++) {
+    const double *profile = mode ? minor_profile : major_profile;
+    double pmean = 0;
+    for (int i = 0; i < 12; i++)
+      pmean += profile[i];
+    pmean /= 12;
+    double pvar = 0;
+    for (int i = 0; i < 12; i++)
+      pvar += (profile[i] - pmean) * (profile[i] - pmean);
+    for (int root = 0; root < 12; root++) {
+      double cmean = 1.0 / 12;
+      double num = 0, cvar = 0;
+      for (int i = 0; i < 12; i++) {
+        double c = chroma[(root + i) % 12];
+        num += (c - cmean) * (profile[i] - pmean);
+        cvar += (c - cmean) * (c - cmean);
+      }
+      double corr = num / sqrt(cvar * pvar + 1e-18);
+      if (corr > best) {
+        second = best;
+        best = corr;
+        best_root = root;
+        best_mode = mode;
+      } else if (corr > second) {
+        second = corr;
+      }
+    }
+  }
+  if (best_root < 0 || best < 0.35)
+    return;
+  double margin = second > 0 ? (best - second) / best : 1.0;
+  *root_out = best_root;
+  *mode_out = best_mode;
+  *conf_out = best * (0.5 + 0.5 * margin);
+  if (*conf_out > 1)
+    *conf_out = 1;
+}
+
+static const char *dj_key_name(int root, int mode, char *buf, size_t cap) {
+  static const char *names[12] = {"C",  "C#", "D",  "D#", "E",  "F",
+                                  "F#", "G",  "G#", "A",  "A#", "B"};
+  if (root < 0 || root > 11) {
+    snprintf(buf, cap, "%s", "");
+    return buf;
+  }
+  snprintf(buf, cap, "%s %s", names[root], mode ? "minor" : "major");
+  return buf;
+}
+
+/* Camelot wheel code (harmonic mixing): 8B = C major, 8A = A minor,
+ * fifths around the wheel. */
+static const char *dj_camelot(int root, int mode, char *buf, size_t cap) {
+  static const char *major[12] = {"8B", "3B", "10B", "5B", "12B", "7B",
+                                  "2B", "9B", "4B",  "11B", "6B", "1B"};
+  static const char *minor[12] = {"5A", "12A", "7A", "2A", "9A",  "4A",
+                                  "11A", "6A", "1A", "8A", "3A",  "10A"};
+  if (root < 0 || root > 11) {
+    snprintf(buf, cap, "%s", "");
+    return buf;
+  }
+  snprintf(buf, cap, "%s", mode ? minor[root] : major[root]);
+  return buf;
+}
+
 static void dj_analyze_track(const int16_t *pcm, uint64_t frames,
                              double *bpm_out, double *conf_out,
                              double *beat_offset_out,
-                             uint8_t peaks_out[DJ_PEAKS]) {
+                             uint8_t peaks_out[DJ_PEAKS],
+                             int *key_root_out, int *key_mode_out,
+                             double *key_conf_out) {
   *bpm_out = 0;
   *conf_out = 0;
   *beat_offset_out = 0;
+  *key_root_out = -1;
+  *key_mode_out = 0;
+  *key_conf_out = 0;
   memset(peaks_out, 0, DJ_PEAKS);
   if (pcm == NULL || frames == 0)
     return;
@@ -4323,6 +5406,7 @@ static void dj_analyze_track(const int16_t *pcm, uint64_t frames,
     int v = peak * 100 / 65536;
     peaks_out[b] = (uint8_t)(v > 100 ? 100 : v);
   }
+  dj_detect_key(pcm, frames, key_root_out, key_mode_out, key_conf_out);
   const int hop = 512;
   size_t hops = (size_t)(frames / (uint64_t)hop);
   if (hops < 400) /* under ~4.3 s: not enough beats to judge */
@@ -4418,19 +5502,297 @@ static void dj_analyze_track(const int16_t *pcm, uint64_t frames,
 /* DJ status JSON + command handlers                                   */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Per-track persistence: cues / hot cues / loop / grid / BPM / key    */
+/* survive reloads and restarts. One small key=value file per track   */
+/* under SEVYN_DJ_STATE_DIR (default /data/.sevyn/dj-tracks), named   */
+/* by an FNV-1a hash of the path; the path itself is stored inside    */
+/* and verified on load, so a hash collision can never restore the    */
+/* wrong track's cues. Writes are tmp+rename (never a torn file).     */
+/* ------------------------------------------------------------------ */
+
+static uint64_t dj_path_hash(const char *path) {
+  uint64_t h = 1469598103934665603ULL;
+  for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+    h ^= *p;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static bool dj_state_dir(char *buf, size_t cap) {
+  const char *env = getenv("SEVYN_DJ_STATE_DIR");
+  if (env != NULL && env[0] != '\0') {
+    if (snprintf(buf, cap, "%s", env) >= (int)cap)
+      return false;
+    return true;
+  }
+  if (snprintf(buf, cap, "/data/.sevyn/dj-tracks") >= (int)cap)
+    return false;
+  return true;
+}
+
+static bool dj_state_path(const char *track_path, char *buf, size_t cap) {
+  char dir[512];
+  if (!dj_state_dir(dir, sizeof(dir)))
+    return false;
+  return snprintf(buf, cap, "%s/%016llx.track", dir,
+                  (unsigned long long)dj_path_hash(track_path)) < (int)cap;
+}
+
+static void dj_state_mkdir(void) {
+  char dir[512];
+  if (!dj_state_dir(dir, sizeof(dir)))
+    return;
+  /* mkdir -p for the (short, known) chain. */
+  char tmp[512];
+  snprintf(tmp, sizeof(tmp), "%s", dir);
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      mkdir(tmp, 0755);
+      *p = '/';
+    }
+  }
+  mkdir(tmp, 0755);
+}
+
+/* Save a deck's per-track state. Must hold g_dj.mu. Failure is
+ * recorded in persist_error and reported in status, never fatal. */
+static void dj_track_save_locked(dj_deck_t *d) {
+  if (!d->loaded || d->path == NULL)
+    return;
+  char file[640], tmp[672];
+  if (!dj_state_path(d->path, file, sizeof(file)))
+    return;
+  dj_state_mkdir();
+  snprintf(tmp, sizeof(tmp), "%s.tmp", file);
+  FILE *fp = fopen(tmp, "w");
+  if (fp == NULL) {
+    snprintf(g_dj.persist_error, sizeof(g_dj.persist_error),
+             "cannot save track state: %s", strerror(errno));
+    return;
+  }
+  fprintf(fp, "path=%s\n", d->path);
+  fprintf(fp, "bpm=%.3f\nbpm_confidence=%.3f\nbeat_offset=%.4f\n",
+          d->bpm, d->bpm_confidence, d->beat_offset_sec);
+  fprintf(fp, "grid_manual=%d\n", d->grid_manual ? 1 : 0);
+  fprintf(fp, "key_root=%d\nkey_mode=%d\nkey_confidence=%.3f\n",
+          d->key_root, d->key_mode, d->key_confidence);
+  fprintf(fp, "key_manual=%d\nkey_shift=%d\n", d->key_manual ? 1 : 0,
+          d->key_shift);
+  fprintf(fp, "cue=%.4f\n", d->cue / DJ_RATE);
+  fprintf(fp, "hot_cues=");
+  for (int i = 0; i < DJ_HOT_CUES; i++)
+    fprintf(fp, "%s%.4f", i ? "," : "",
+            d->hot_cues[i] >= 0 ? d->hot_cues[i] / DJ_RATE : -1.0);
+  fprintf(fp, "\nloop_active=%d\nloop_beats=%.2f\nloop_start=%.4f\n"
+              "loop_end=%.4f\n",
+          d->loop_active ? 1 : 0, d->loop_beats,
+          d->loop_start / DJ_RATE, d->loop_end / DJ_RATE);
+  bool ok = fclose(fp) == 0 && rename(tmp, file) == 0;
+  if (!ok) {
+    unlink(tmp);
+    snprintf(g_dj.persist_error, sizeof(g_dj.persist_error),
+             "cannot save track state: %s", strerror(errno));
+  } else {
+    g_dj.persist_error[0] = '\0';
+    d->persisted = true;
+  }
+}
+
+/* Restore saved state onto a freshly loaded deck. Manual grid/key
+ * override the fresh analysis; cues/hot cues/loop/key-shift always
+ * restore. Returns true when an entry matched. Must hold g_dj.mu. */
+static bool dj_track_restore_locked(dj_deck_t *d) {
+  if (d->path == NULL)
+    return false;
+  char file[640];
+  if (!dj_state_path(d->path, file, sizeof(file)))
+    return false;
+  FILE *fp = fopen(file, "r");
+  if (fp == NULL)
+    return false;
+  char line[4096];
+  bool matched = false;
+  double bpm = -1, bpm_conf = 0, offset = 0;
+  int grid_manual = 0, key_root = -2, key_mode = 0, key_manual = 0;
+  double key_conf = 0;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    char *eq = strchr(line, '=');
+    if (eq == NULL)
+      continue;
+    *eq = '\0';
+    char *val = eq + 1;
+    val[strcspn(val, "\r\n")] = '\0';
+    if (strcmp(line, "path") == 0) {
+      matched = strcmp(val, d->path) == 0;
+      if (!matched)
+        break; /* hash collision: not this track's entry */
+    } else if (strcmp(line, "bpm") == 0) {
+      bpm = strtod(val, NULL);
+    } else if (strcmp(line, "bpm_confidence") == 0) {
+      bpm_conf = strtod(val, NULL);
+    } else if (strcmp(line, "beat_offset") == 0) {
+      offset = strtod(val, NULL);
+    } else if (strcmp(line, "grid_manual") == 0) {
+      grid_manual = atoi(val);
+    } else if (strcmp(line, "key_root") == 0) {
+      key_root = atoi(val);
+    } else if (strcmp(line, "key_mode") == 0) {
+      key_mode = atoi(val);
+    } else if (strcmp(line, "key_confidence") == 0) {
+      key_conf = strtod(val, NULL);
+    } else if (strcmp(line, "key_manual") == 0) {
+      key_manual = atoi(val);
+    } else if (strcmp(line, "key_shift") == 0) {
+      int ks = atoi(val);
+      d->key_shift = ks < -12 ? -12 : ks > 12 ? 12 : ks;
+    } else if (strcmp(line, "cue") == 0) {
+      double cue = strtod(val, NULL);
+      if (cue >= 0 && cue <= d->frames / (double)DJ_RATE)
+        d->cue = cue * DJ_RATE;
+    } else if (strcmp(line, "hot_cues") == 0) {
+      char *save = NULL;
+      int i = 0;
+      for (char *t = strtok_r(val, ",", &save); t && i < DJ_HOT_CUES;
+           t = strtok_r(NULL, ",", &save), i++) {
+        double hc = strtod(t, NULL);
+        d->hot_cues[i] =
+            hc >= 0 && hc <= d->frames / (double)DJ_RATE ? hc * DJ_RATE
+                                                          : -1;
+      }
+    } else if (strcmp(line, "loop_active") == 0) {
+      d->loop_active = atoi(val) != 0;
+    } else if (strcmp(line, "loop_beats") == 0) {
+      d->loop_beats = strtod(val, NULL);
+    } else if (strcmp(line, "loop_start") == 0) {
+      d->loop_start = strtod(val, NULL) * DJ_RATE;
+    } else if (strcmp(line, "loop_end") == 0) {
+      d->loop_end = strtod(val, NULL) * DJ_RATE;
+    }
+  }
+  fclose(fp);
+  if (!matched)
+    return false;
+  if (grid_manual && bpm > 0) {
+    d->bpm = bpm;
+    d->bpm_confidence = bpm_conf;
+    d->beat_offset_sec = offset;
+    d->grid_manual = true;
+  }
+  if (key_manual && key_root >= 0 && key_root <= 11) {
+    d->key_root = key_root;
+    d->key_mode = key_mode ? 1 : 0;
+    d->key_confidence = key_conf;
+    d->key_manual = true;
+  }
+  if (d->loop_active &&
+      (d->loop_end <= d->loop_start ||
+       d->loop_end > (double)d->frames)) {
+    d->loop_active = false;
+    d->loop_beats = 0;
+  }
+  d->persisted = true;
+  return true;
+}
+
+static void dj_track_forget_locked(dj_deck_t *d) {
+  if (d->path == NULL)
+    return;
+  char file[640];
+  if (dj_state_path(d->path, file, sizeof(file)))
+    unlink(file);
+  d->persisted = false;
+}
+
+/* Set history: every track that actually starts playing (manual play
+ * from cue/top or an automix transition into it), newest last,
+ * capped. Must hold g_dj.mu. */
+static void dj_history_add_locked(int deck_idx) {
+  dj_deck_t *d = &g_dj.deck[deck_idx];
+  if (!d->loaded || d->path == NULL)
+    return;
+  if (g_dj.history_len > 0) {
+    dj_history_entry_t *last = &g_dj.history[g_dj.history_len - 1];
+    if (last->deck == deck_idx && last->path &&
+        strcmp(last->path, d->path) == 0 &&
+        time(NULL) - last->started_at < 5)
+      return; /* same start reported twice */
+  }
+  if (g_dj.history_len == DJ_HISTORY_MAX) {
+    free(g_dj.history[0].path);
+    memmove(&g_dj.history[0], &g_dj.history[1],
+            (DJ_HISTORY_MAX - 1) * sizeof(dj_history_entry_t));
+    g_dj.history_len--;
+  }
+  dj_history_entry_t *e = &g_dj.history[g_dj.history_len++];
+  e->path = strdup(d->path);
+  e->deck = deck_idx;
+  e->started_at = (int64_t)time(NULL);
+  e->bpm = d->bpm;
+  e->key_root = d->key_root;
+  e->key_mode = d->key_mode;
+}
+
 static const char *dj_fx_name(int type) {
   switch (type) {
   case 1: return "echo";
   case 2: return "reverb";
   case 3: return "flanger";
+  case 4: return "phaser";
+  case 5: return "gate";
+  case 6: return "crush";
   default: return "off";
   }
 }
 
-/* Writes the dj object (no trailing newline). Returns length. */
+static int dj_fx_type_from_name(const char *name) {
+  if (strcmp(name, "off") == 0) return 0;
+  if (strcmp(name, "echo") == 0) return 1;
+  if (strcmp(name, "reverb") == 0) return 2;
+  if (strcmp(name, "flanger") == 0) return 3;
+  if (strcmp(name, "phaser") == 0) return 4;
+  if (strcmp(name, "gate") == 0) return 5;
+  if (strcmp(name, "crush") == 0) return 6;
+  return -1;
+}
+
+/* Append formatted text; returns new length (clamped to cap-1). */
+static int dj_json_cat(char *out, size_t cap, int n, const char *fmt, ...) {
+  if (n < 0)
+    n = 0;
+  if ((size_t)n >= cap)
+    return (int)cap - 1;
+  va_list ap;
+  va_start(ap, fmt);
+  int wrote = vsnprintf(out + n, cap - (size_t)n, fmt, ap);
+  va_end(ap);
+  if (wrote < 0)
+    return n;
+  n += wrote;
+  if ((size_t)n >= cap)
+    n = (int)cap - 1;
+  return n;
+}
+
+static int dj_fx_json(char *out, size_t cap, dj_fx_unit_t *u) {
+  const char *assign = u->assign == 1   ? "A"
+                       : u->assign == 2 ? "B"
+                                        : "BOTH";
+  return snprintf(out, cap,
+                  "{\"type\":\"%s\",\"assign\":\"%s\",\"wet\":%d,"
+                  "\"param\":%.2f,\"beatDiv\":%.3f,\"insert\":%s}",
+                  dj_fx_name(u->type), assign, u->wet, u->param,
+                  u->beat_div, dj_fx_is_insert(u->type) ? "true" : "false");
+}
+
+/* Writes the dj object (no trailing newline). Returns length.
+ * Additive over the original shape: every pre-existing field keeps
+ * its name and meaning; new subsystems ride along as new fields. */
 static int dj_status_json(char *out, size_t cap) {
   pthread_mutex_lock(&g_dj.mu);
-  char deck_json[2][2400];
+  char deck_json[2][3600];
   for (int i = 0; i < 2; i++) {
     dj_deck_t *d = &g_dj.deck[i];
     dj_deck_t *other = &g_dj.deck[1 - i];
@@ -4448,24 +5810,67 @@ static int dj_status_json(char *out, size_t cap) {
                   other->bpm > 0 &&
                   fabs(d->bpm * (1 + d->pitch_pct / 100.0) -
                        other->bpm * (1 + other->pitch_pct / 100.0)) < 0.6;
+    char key_buf[24], camelot_buf[8], eff_key_buf[24], eff_cam_buf[8];
+    dj_key_name(d->key_root, d->key_mode, key_buf, sizeof(key_buf));
+    dj_camelot(d->key_root, d->key_mode, camelot_buf, sizeof(camelot_buf));
+    /* Effective key: key-shift always applies; varispeed pitch only
+     * when key-lock is off. */
+    int eff_root = -1;
+    if (d->key_root >= 0) {
+      double semis = d->key_shift +
+                     (d->keylock
+                          ? 0
+                          : 12.0 * log2(1.0 + d->pitch_pct / 100.0));
+      eff_root = ((d->key_root + (int)lround(semis)) % 12 + 12) % 12;
+    }
+    dj_key_name(eff_root, d->key_mode, eff_key_buf, sizeof(eff_key_buf));
+    dj_camelot(eff_root, d->key_mode, eff_cam_buf, sizeof(eff_cam_buf));
+    double beat_phase = 0;
+    if (d->bpm > 0) {
+      double beat = 60.0 / d->bpm;
+      beat_phase = fmod(d->pos / DJ_RATE - d->beat_offset_sec, beat) / beat;
+      if (beat_phase < 0)
+        beat_phase += 1;
+    }
     snprintf(deck_json[i], sizeof(deck_json[i]),
              "{\"loaded\":%s,\"playing\":%s,\"ended\":%s,\"path\":\"%s\","
              "\"format\":\"%s\",\"positionSec\":%.3f,\"durationSec\":%.3f,"
              "\"cueSec\":%.3f,\"pitchPct\":%.2f,\"channel\":%d,"
              "\"eqDb\":[%.1f,%.1f,%.1f],\"filter\":%d,"
              "\"bpm\":%.2f,\"bpmConfidence\":%.3f,\"beatOffsetSec\":%.3f,"
+             "\"beatPhase\":%.3f,\"gridManual\":%s,"
              "\"synced\":%s,\"hotCues\":%s,"
-             "\"loop\":{\"active\":%s,\"beats\":%.1f,\"startSec\":%.3f,"
-             "\"endSec\":%.3f}}",
+             "\"loop\":{\"active\":%s,\"beats\":%.2f,\"startSec\":%.3f,"
+             "\"endSec\":%.3f,\"inSec\":%.3f},"
+             "\"key\":\"%s\",\"keyRoot\":%d,\"keyMode\":\"%s\","
+             "\"camelot\":\"%s\",\"keyConfidence\":%.3f,\"keyManual\":%s,"
+             "\"keyShift\":%d,\"keyLock\":%s,\"effectiveKey\":\"%s\","
+             "\"effectiveCamelot\":\"%s\","
+             "\"reverse\":%s,\"quantize\":%s,\"slip\":%s,"
+             "\"slipActive\":%s,\"slipPositionSec\":%.3f,"
+             "\"nudgePct\":%.2f,\"peak\":%.3f,\"rms\":%.3f,"
+             "\"autoGain\":%.3f,\"persisted\":%s}",
              d->loaded ? "true" : "false", d->playing ? "true" : "false",
              d->ended ? "true" : "false", path_esc, d->format,
              d->frames ? d->pos / DJ_RATE : 0.0,
              d->frames / (double)DJ_RATE, d->cue / DJ_RATE, d->pitch_pct,
              d->channel, d->eq_db[0], d->eq_db[1], d->eq_db[2], d->filter,
-             d->bpm, d->bpm_confidence, d->beat_offset_sec,
+             d->bpm, d->bpm_confidence, d->beat_offset_sec, beat_phase,
+             d->grid_manual ? "true" : "false",
              synced ? "true" : "false", hot,
              d->loop_active ? "true" : "false", d->loop_beats,
-             d->loop_start / DJ_RATE, d->loop_end / DJ_RATE);
+             d->loop_start / DJ_RATE, d->loop_end / DJ_RATE,
+             d->loop_in >= 0 ? d->loop_in / DJ_RATE : -1.0,
+             key_buf, d->key_root, d->key_mode ? "minor" : "major",
+             camelot_buf, d->key_confidence,
+             d->key_manual ? "true" : "false", d->key_shift,
+             d->keylock ? "true" : "false", eff_key_buf, eff_cam_buf,
+             d->reverse ? "true" : "false",
+             d->quantize ? "true" : "false", d->slip ? "true" : "false",
+             d->slip_active ? "true" : "false",
+             d->slip_active ? d->slip_pos / DJ_RATE : -1.0,
+             d->nudge_t > 0 ? d->nudge_pct : 0.0, d->peak, d->rms,
+             d->auto_gain, d->persisted ? "true" : "false");
   }
   int pads_active = 0;
   for (int i = 0; i < 8; i++)
@@ -4476,24 +5881,136 @@ static int dj_status_json(char *out, size_t cap) {
   json_escape_into(bc_err_esc, sizeof(bc_err_esc), g_dj.bc_error);
   json_escape_into(bc_url_esc, sizeof(bc_url_esc), g_dj.bc_url);
   json_escape_into(bc_sess_esc, sizeof(bc_sess_esc), g_dj.bc_session);
-  const char *assign = g_dj.fx_assign == 1   ? "A"
-                       : g_dj.fx_assign == 2 ? "B"
-                                             : "BOTH";
+  char fx_json[2][256];
+  dj_fx_json(fx_json[0], sizeof(fx_json[0]), &g_dj.fx[0]);
+  dj_fx_json(fx_json[1], sizeof(fx_json[1]), &g_dj.fx[1]);
+  char mic_err_esc[512], rec_path_esc[2048], rec_err_esc[512];
+  char auto_err_esc[512], persist_err_esc[512], jingle_esc[2048];
+  json_escape_into(mic_err_esc, sizeof(mic_err_esc), g_dj.mic_error);
+  json_escape_into(rec_path_esc, sizeof(rec_path_esc), g_dj.rec_path);
+  json_escape_into(rec_err_esc, sizeof(rec_err_esc), g_dj.rec_error);
+  json_escape_into(auto_err_esc, sizeof(auto_err_esc), g_dj.auto_error);
+  json_escape_into(persist_err_esc, sizeof(persist_err_esc),
+                   g_dj.persist_error);
+  json_escape_into(jingle_esc, sizeof(jingle_esc),
+                   g_dj.auto_jingle_path ? g_dj.auto_jingle_path : "");
+  double limiter_gr_db = 20.0 * log10(g_dj.limiter_gain + 1e-9);
   int n = snprintf(
       out, cap,
       "{\"active\":%s,\"masterAvailable\":%s,\"master\":%d,\"peak\":%.3f,"
-      "\"error\":\"%s\",\"decks\":[%s,%s],"
+      "\"rms\":%.3f,\"error\":\"%s\",\"decks\":[%s,%s],"
       "\"xfader\":%d,\"xfaderCurve\":\"%s\","
-      "\"fx\":{\"type\":\"%s\",\"assign\":\"%s\",\"wet\":%d,\"param\":%.2f},"
+      "\"fx\":%s,\"fx2\":%s,"
       "\"padsActive\":%d,"
+      "\"mic\":{\"on\":%s,\"level\":%d,\"duck\":%d,\"talkover\":%s,"
+      "\"ducking\":%.3f,\"peak\":%.3f,\"frames\":%llu,\"underruns\":%llu,"
+      "\"error\":\"%s\"},"
+      "\"meters\":{\"masterPeak\":%.3f,\"masterRms\":%.3f,"
+      "\"monitorPeak\":%.3f,\"deckPeak\":[%.3f,%.3f],"
+      "\"deckRms\":[%.3f,%.3f],\"micPeak\":%.3f,"
+      "\"gainReductionDb\":%.2f},"
+      "\"dynamics\":{\"limiter\":{\"on\":%s,\"ceilingDb\":%.2f,"
+      "\"gainReductionDb\":%.2f},\"compressor\":{\"on\":%s,"
+      "\"thresholdDb\":%.1f,\"ratio\":%.2f,\"gainReductionDb\":%.2f},"
+      "\"agc\":{\"on\":%s,\"targetDb\":%.1f,\"gainDb\":%.2f}},"
+      "\"pfl\":{\"deck\":%s,\"active\":%s,\"monitorOnly\":true,"
+      "\"broadcastUnaffected\":true},"
+      "\"record\":{\"active\":%s,\"path\":\"%s\",\"frames\":%llu,"
+      "\"durationSec\":%.3f,\"error\":\"%s\"},"
+      "\"persistError\":\"%s\",",
+      dj_any_active_locked() ? "true" : "false",
+      g_dj.master_available ? "true" : "false", g_dj.master, g_dj.peak,
+      g_dj.rms, err_esc, deck_json[0], deck_json[1], g_dj.xfader,
+      g_dj.xfader_sharp ? "sharp" : "smooth", fx_json[0], fx_json[1],
+      pads_active, g_dj.mic_on ? "true" : "false", g_dj.mic_level,
+      g_dj.mic_duck, g_dj.mic_talkover ? "true" : "false",
+      1.0 - g_dj.duck_gain, g_dj.mic_peak,
+      (unsigned long long)g_dj.mic_frames,
+      (unsigned long long)g_dj.mic_underruns, mic_err_esc, g_dj.peak,
+      g_dj.rms, g_dj.monitor_peak, g_dj.deck[0].peak, g_dj.deck[1].peak,
+      g_dj.deck[0].rms, g_dj.deck[1].rms, g_dj.mic_peak,
+      g_dj.comp_gain_db + limiter_gr_db,
+      g_dj.limiter_on ? "true" : "false", g_dj.limiter_ceiling_db,
+      limiter_gr_db, g_dj.comp_on ? "true" : "false",
+      g_dj.comp_threshold_db, g_dj.comp_ratio, g_dj.comp_gain_db,
+      g_dj.agc_on ? "true" : "false", g_dj.agc_target_db,
+      g_dj.agc_gain_db,
+      g_dj.pfl_deck == 0 ? "\"A\"" : g_dj.pfl_deck == 1 ? "\"B\"" : "null",
+      g_dj.pfl_deck >= 0 ? "true" : "false",
+      g_dj.rec_active ? "true" : "false", rec_path_esc,
+      (unsigned long long)g_dj.rec_frames,
+      g_dj.rec_frames / (double)DJ_RATE, rec_err_esc, persist_err_esc);
+  /* Sampler slots */
+  n = dj_json_cat(out, cap, n, "\"sampler\":{\"slots\":[");
+  for (int i = 0; i < DJ_SAMPLER_SLOTS; i++) {
+    dj_sampler_slot_t *s = &g_dj.sampler[i];
+    char p_esc[1024] = "";
+    if (s->path)
+      json_escape_into(p_esc, sizeof(p_esc), s->path);
+    n = dj_json_cat(out, cap, n,
+                    "%s{\"loaded\":%s,\"playing\":%s,\"loop\":%s,"
+                    "\"path\":\"%s\",\"gain\":%d,\"durationSec\":%.3f,"
+                    "\"positionSec\":%.3f}",
+                    i ? "," : "", s->loaded ? "true" : "false",
+                    s->playing ? "true" : "false",
+                    s->loop ? "true" : "false", p_esc, s->gain,
+                    s->frames / (double)DJ_RATE,
+                    s->loaded ? s->pos / DJ_RATE : 0.0);
+  }
+  n = dj_json_cat(out, cap, n, "]},");
+  /* Automix + queue */
+  double trans_progress = 0;
+  if (g_dj.auto_trans_total > 0 && g_dj.auto_trans_t > 0)
+    trans_progress = 1.0 - g_dj.auto_trans_t / g_dj.auto_trans_total;
+  n = dj_json_cat(
+      out, cap, n,
+      "\"automix\":{\"on\":%s,\"mode\":\"%s\",\"state\":\"%s\","
+      "\"crossfadeSec\":%.2f,\"fadeSec\":%.2f,\"currentDeck\":%s,"
+      "\"nextDeck\":%s,\"queueLength\":%d,\"jinglePath\":\"%s\","
+      "\"jingleEvery\":%d,\"tracksPlayed\":%d,"
+      "\"transitionProgress\":%.3f,\"error\":\"%s\",\"queue\":[",
+      g_dj.auto_on ? "true" : "false",
+      g_dj.auto_mode == 1 ? "fade" : g_dj.auto_mode == 2 ? "cut"
+                                                         : "crossfade",
+      g_dj.auto_state, g_dj.auto_crossfade_sec, g_dj.auto_fade_sec,
+      g_dj.auto_current == 0 ? "\"A\""
+      : g_dj.auto_current == 1 ? "\"B\""
+                               : "null",
+      g_dj.auto_next == 0 ? "\"A\"" : g_dj.auto_next == 1 ? "\"B\"" : "null",
+      g_dj.auto_queue_len, jingle_esc, g_dj.auto_jingle_every,
+      g_dj.auto_tracks_played, trans_progress, auto_err_esc);
+  for (int i = 0; i < g_dj.auto_queue_len; i++) {
+    char p_esc[2048] = "";
+    json_escape_into(p_esc, sizeof(p_esc), g_dj.auto_queue[i].path);
+    n = dj_json_cat(out, cap, n, "%s{\"path\":\"%s\",\"jingle\":%s}",
+                    i ? "," : "", p_esc,
+                    g_dj.auto_queue[i].jingle ? "true" : "false");
+  }
+  n = dj_json_cat(out, cap, n, "]},");
+  /* Set history (last 20 in status; DJHISTORY returns all) */
+  n = dj_json_cat(out, cap, n, "\"history\":[");
+  int hist_start = g_dj.history_len > 20 ? g_dj.history_len - 20 : 0;
+  for (int i = hist_start; i < g_dj.history_len; i++) {
+    dj_history_entry_t *e = &g_dj.history[i];
+    char p_esc[2048] = "";
+    if (e->path)
+      json_escape_into(p_esc, sizeof(p_esc), e->path);
+    char k_buf[24], c_buf[8];
+    dj_key_name(e->key_root, e->key_mode, k_buf, sizeof(k_buf));
+    dj_camelot(e->key_root, e->key_mode, c_buf, sizeof(c_buf));
+    n = dj_json_cat(out, cap, n,
+                    "%s{\"path\":\"%s\",\"deck\":\"%c\","
+                    "\"startedAt\":%lld,\"bpm\":%.2f,\"key\":\"%s\","
+                    "\"camelot\":\"%s\"}",
+                    i > hist_start ? "," : "", p_esc, e->deck ? 'B' : 'A',
+                    (long long)e->started_at, e->bpm, k_buf, c_buf);
+  }
+  n = dj_json_cat(out, cap, n, "],");
+  n = dj_json_cat(
+      out, cap, n,
       "\"broadcast\":{\"active\":%s,\"state\":\"%s\",\"url\":\"%s\","
       "\"session\":\"%s\",\"seq\":%llu,\"chunksSent\":%llu,\"drops\":%llu,"
       "\"errors\":%llu,\"error\":\"%s\"}}",
-      dj_any_active_locked() ? "true" : "false",
-      g_dj.master_available ? "true" : "false", g_dj.master, g_dj.peak,
-      err_esc, deck_json[0], deck_json[1], g_dj.xfader,
-      g_dj.xfader_sharp ? "sharp" : "smooth", dj_fx_name(g_dj.fx_type),
-      assign, g_dj.fx_wet, g_dj.fx_param, pads_active,
       g_dj.bc_active ? "true" : "false", g_dj.bc_state, bc_url_esc,
       bc_sess_esc, (unsigned long long)g_dj.bc_seq,
       (unsigned long long)g_dj.bc_chunks_sent,
@@ -4504,7 +6021,7 @@ static int dj_status_json(char *out, size_t cap) {
 }
 
 static void dj_reply_ok(char *out, size_t cap) {
-  char dj[16384];
+  char dj[49152];
   dj_status_json(dj, sizeof(dj));
   snprintf(out, cap, "{\"ok\":true,\"dj\":%s}\n", dj);
 }
@@ -4673,6 +6190,301 @@ static int16_t *dj_decode_track(const char *path, const char *auth_token,
   return out;
 }
 
+/* Decode + analyse + install a track on a deck (shared by DJLOAD
+ * and the automix worker). Decode/analysis run off the mix lock.
+ * Returns 0 or -1 with code/err filled. */
+static int dj_load_deck(int deck, const char *path, const char *auth_token,
+                        const char **code_out, char *err, size_t err_cap) {
+  char format[8] = "";
+  uint64_t frames = 0;
+  int16_t *pcm =
+      dj_decode_track(path, auth_token, &frames, format, code_out, err,
+                      err_cap);
+  if (pcm == NULL)
+    return -1;
+  double bpm = 0, bpm_conf = 0, beat_offset = 0, key_conf = 0;
+  int key_root = -1, key_mode = 0;
+  uint8_t peaks[DJ_PEAKS];
+  dj_analyze_track(pcm, frames, &bpm, &bpm_conf, &beat_offset, peaks,
+                   &key_root, &key_mode, &key_conf);
+  pthread_mutex_lock(&g_st.mu);
+  stop_playback_locked();
+  pthread_mutex_unlock(&g_st.mu);
+  ensure_playback_switches_unmuted();
+  pthread_mutex_lock(&g_dj.mu);
+  dj_deck_t *d = &g_dj.deck[deck];
+  free(d->pcm);
+  free(d->path);
+  d->pcm = pcm;
+  d->path = strdup(path);
+  snprintf(d->format, sizeof(d->format), "%s", format);
+  d->frames = frames;
+  d->pos = 0;
+  d->cue = 0;
+  d->loaded = true;
+  d->playing = false;
+  d->ended = false;
+  d->rewind_t = 0;
+  d->scratch_t = 0;
+  d->auto_gain = 1.0;
+  dj_deck_clear_track_locked(d);
+  d->bpm = bpm;
+  d->bpm_confidence = bpm_conf;
+  d->beat_offset_sec = beat_offset;
+  d->key_root = key_root;
+  d->key_mode = key_mode;
+  d->key_confidence = key_conf;
+  memcpy(d->peaks, peaks, sizeof(d->peaks));
+  dj_track_restore_locked(d);
+  for (int band = 0; band < 3; band++)
+    for (int ch = 0; ch < 2; ch++)
+      dj_biquad_clear_state(&d->eq[band][ch]);
+  for (int ch = 0; ch < 2; ch++)
+    dj_biquad_clear_state(&d->filt[ch]);
+  dj_ensure_thread_locked();
+  pthread_mutex_unlock(&g_dj.mu);
+  char key_buf[24];
+  log_line("dj: deck %c loaded %s (%s, %.1fs, bpm %.1f conf %.2f, key %s)",
+           deck ? 'B' : 'A', path, format, frames / (double)DJ_RATE, bpm,
+           bpm_conf, dj_key_name(key_root, key_mode, key_buf,
+                                 sizeof(key_buf)));
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Automix worker: owns deck loading + transitions while automix is   */
+/* on. Polls state every 50 ms; decode happens off the mix lock.      */
+/* Flow: load queue head onto the idle deck (next), start it when the */
+/* current deck nears its end (or on skip), ramp auto_gain in the     */
+/* render path, then pause the old deck and preload the next item.    */
+/* Jingles are queue items too: every N tracks the jingle is spliced  */
+/* in as the next item, so it crossfades in and out like a track.     */
+/* ------------------------------------------------------------------ */
+
+static void dj_auto_queue_pop_locked(void) {
+  if (g_dj.auto_queue_len <= 0)
+    return;
+  free(g_dj.auto_queue[0].path);
+  free(g_dj.auto_queue[0].token);
+  memmove(&g_dj.auto_queue[0], &g_dj.auto_queue[1],
+          (size_t)(g_dj.auto_queue_len - 1) * sizeof(dj_auto_item_t));
+  g_dj.auto_queue_len--;
+}
+
+static bool dj_auto_queue_push_locked(const char *path,
+                                      const char *token, bool jingle,
+                                      bool front) {
+  if (g_dj.auto_queue_len >= DJ_AUTO_QUEUE_MAX)
+    return false;
+  dj_auto_item_t *item;
+  if (front) {
+    memmove(&g_dj.auto_queue[1], &g_dj.auto_queue[0],
+            (size_t)g_dj.auto_queue_len * sizeof(dj_auto_item_t));
+    item = &g_dj.auto_queue[0];
+  } else {
+    item = &g_dj.auto_queue[g_dj.auto_queue_len];
+  }
+  item->path = strdup(path);
+  item->token = token ? strdup(token) : NULL;
+  item->jingle = jingle;
+  g_dj.auto_queue_len++;
+  return true;
+}
+
+static void *dj_automix_worker(void *arg) {
+  (void)arg;
+  for (;;) {
+    pthread_mutex_lock(&g_dj.mu);
+    if (g_dj.auto_worker_stop || !g_dj.auto_on) {
+      pthread_mutex_unlock(&g_dj.mu);
+      break;
+    }
+    /* Adopt a manually playing deck as current. */
+    if (g_dj.auto_current < 0) {
+      for (int i = 0; i < 2; i++)
+        if (g_dj.deck[i].playing) {
+          g_dj.auto_current = i;
+          snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "playing");
+          break;
+        }
+    }
+    int current = g_dj.auto_current;
+    int next = g_dj.auto_next;
+    bool transitioning = g_dj.auto_trans_t > 0;
+    bool cur_playing = current >= 0 && g_dj.deck[current].playing;
+    double cur_remaining =
+        current >= 0 && g_dj.deck[current].loaded
+            ? (g_dj.deck[current].frames - g_dj.deck[current].pos) /
+                  (double)DJ_RATE
+            : 0;
+    bool cur_ended = current >= 0 &&
+                     (!g_dj.deck[current].loaded ||
+                      g_dj.deck[current].ended ||
+                      (!cur_playing && cur_remaining <= 0.05));
+    double trans_len = g_dj.auto_mode == 1   ? g_dj.auto_fade_sec
+                       : g_dj.auto_mode == 2 ? 0
+                                             : g_dj.auto_crossfade_sec;
+    bool finalize_transition =
+        !transitioning && g_dj.auto_trans_total > 0 &&
+        strcmp(g_dj.auto_state, "transition") == 0 && current >= 0 &&
+        next >= 0;
+    bool want_transition =
+        !transitioning && !finalize_transition && next >= 0 &&
+        g_dj.deck[next].loaded &&
+        (g_dj.auto_skip || cur_ended ||
+         (cur_playing && cur_remaining <= trans_len + 0.1));
+    bool want_preload = !transitioning && !finalize_transition && next < 0 &&
+                        g_dj.auto_queue_len > 0;
+    bool want_first = current < 0 && next < 0 &&
+                      g_dj.auto_queue_len > 0 &&
+                      !g_dj.deck[0].playing && !g_dj.deck[1].playing;
+    char *load_path = NULL;
+    char *load_token = NULL;
+    int load_deck = -1;
+    bool load_is_jingle = false;
+    if (want_first || want_preload) {
+      /* Jingle insertion: after every N tracks, splice the jingle in
+       * front of the queue (once — it is consumed as an item). */
+      if (want_preload && g_dj.auto_jingle_path != NULL &&
+          g_dj.auto_jingle_every > 0 &&
+          g_dj.auto_since_jingle >= g_dj.auto_jingle_every &&
+          !g_dj.auto_queue[0].jingle) {
+        dj_auto_queue_push_locked(g_dj.auto_jingle_path, NULL, true, true);
+        g_dj.auto_since_jingle = 0;
+      }
+      load_deck = want_first ? 0 : (current == 0 ? 1 : 0);
+      load_path = strdup(g_dj.auto_queue[0].path);
+      load_token = g_dj.auto_queue[0].token
+                       ? strdup(g_dj.auto_queue[0].token)
+                       : NULL;
+      load_is_jingle = g_dj.auto_queue[0].jingle;
+      dj_auto_queue_pop_locked();
+      if (current < 0)
+        snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "loading");
+    }
+    if (want_transition) {
+      g_dj.auto_skip = false;
+      dj_deck_t *nd = &g_dj.deck[next];
+      nd->pos = nd->cue;
+      nd->ended = false;
+      nd->playing = true;
+      dj_history_add_locked(next);
+      if (trans_len <= 0.05 || current < 0 || cur_ended) {
+        if (current >= 0) {
+          g_dj.deck[current].playing = false;
+          g_dj.deck[current].auto_gain = 1.0;
+        }
+        nd->auto_gain = 1.0;
+        g_dj.auto_current = next;
+        g_dj.auto_next = -1;
+        g_dj.auto_tracks_played++;
+        g_dj.auto_current_is_jingle = g_dj.auto_next_is_jingle;
+        g_dj.auto_next_is_jingle = false;
+        if (!g_dj.auto_current_is_jingle)
+          g_dj.auto_since_jingle++;
+        snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "playing");
+      } else {
+        g_dj.auto_trans_total = trans_len;
+        g_dj.auto_trans_t = trans_len;
+        snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "transition");
+      }
+      dj_ensure_thread_locked();
+    } else if (transitioning) {
+      /* Render ramps the gains; completion is finalized below when
+       * the ramp timer reaches zero. */
+    } else if (finalize_transition) {
+      g_dj.deck[current].playing = false;
+      g_dj.deck[current].auto_gain = 1.0;
+      g_dj.deck[next].auto_gain = 1.0;
+      g_dj.auto_current = next;
+      g_dj.auto_next = -1;
+      g_dj.auto_trans_total = 0;
+      g_dj.auto_tracks_played++;
+      g_dj.auto_current_is_jingle = g_dj.auto_next_is_jingle;
+      g_dj.auto_next_is_jingle = false;
+      if (!g_dj.auto_current_is_jingle)
+        g_dj.auto_since_jingle++;
+      snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "playing");
+    } else if (current >= 0 && cur_ended && next < 0 &&
+               g_dj.auto_queue_len == 0 && !want_preload) {
+      snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "idle");
+      g_dj.auto_current = -1;
+    } else if (current < 0 && g_dj.auto_queue_len == 0 && next < 0) {
+      snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "idle");
+    }
+    pthread_mutex_unlock(&g_dj.mu);
+
+    if (load_path != NULL) {
+      char err[256] = "";
+      const char *code = NULL;
+      int rc = dj_load_deck(load_deck, load_path, load_token, &code,
+                            err, sizeof(err));
+      pthread_mutex_lock(&g_dj.mu);
+      if (!g_dj.auto_worker_stop && g_dj.auto_on) {
+        if (rc != 0) {
+          snprintf(g_dj.auto_error, sizeof(g_dj.auto_error),
+                   "automix could not load %s: %s", load_path, err);
+          snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "error");
+          log_line("dj: %s", g_dj.auto_error);
+        } else {
+          g_dj.auto_error[0] = '\0';
+          if (g_dj.auto_current < 0 &&
+              !g_dj.deck[0].playing && !g_dj.deck[1].playing) {
+            /* First track: start it now. */
+            g_dj.deck[load_deck].playing = true;
+            g_dj.auto_current = load_deck;
+            g_dj.auto_tracks_played++;
+            g_dj.auto_current_is_jingle = load_is_jingle;
+            if (!load_is_jingle)
+              g_dj.auto_since_jingle++;
+            dj_history_add_locked(load_deck);
+            snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "playing");
+          } else {
+            g_dj.auto_next = load_deck;
+            g_dj.auto_next_is_jingle = load_is_jingle;
+            if (strcmp(g_dj.auto_state, "loading") == 0)
+              snprintf(g_dj.auto_state, sizeof(g_dj.auto_state),
+                       g_dj.auto_current >= 0 ? "playing" : "idle");
+          }
+          dj_ensure_thread_locked();
+        }
+      }
+      pthread_mutex_unlock(&g_dj.mu);
+      free(load_path);
+      free(load_token);
+    }
+    struct timespec ts = {0, 50 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+  }
+  return NULL;
+}
+
+static int dj_automix_start(char *err, size_t err_cap) {
+  pthread_mutex_lock(&g_dj.mu);
+  if (g_dj.auto_on) {
+    pthread_mutex_unlock(&g_dj.mu);
+    return 0;
+  }
+  g_dj.auto_on = true;
+  g_dj.auto_worker_stop = false;
+  g_dj.auto_error[0] = '\0';
+  snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "idle");
+  if (pthread_create(&g_dj.auto_thread, NULL, dj_automix_worker,
+                     NULL) != 0) {
+    g_dj.auto_on = false;
+    snprintf(g_dj.auto_state, sizeof(g_dj.auto_state), "error");
+    pthread_mutex_unlock(&g_dj.mu);
+    snprintf(err, err_cap, "cannot start automix worker thread");
+    return -1;
+  }
+  g_dj.auto_worker_running = true;
+  g_dj.auto_worker_joinable = true;
+  dj_ensure_thread_locked();
+  pthread_mutex_unlock(&g_dj.mu);
+  log_line("dj: automix on");
+  return 0;
+}
+
 static void cmd_dj_load(const char *arg, char *out, size_t cap) {
   /* DJLOAD <A|B> <abs path|http(s) url> [token] — a local path may
    * contain spaces (the whole remainder is the path); a URL may
@@ -4744,56 +6556,578 @@ static void cmd_dj_load(const char *arg, char *out, size_t cap) {
     path = url_buf;
   }
   char err[256] = "";
-  char format[8] = "";
   const char *code = NULL;
-  uint64_t frames = 0;
-  int16_t *pcm =
-      dj_decode_track(path, auth_token, &frames, format, &code, err, sizeof(err));
+  /* Takeover: DJ owns the output from the first successful load
+   * (dj_load_deck stops plain playback on success). */
+  int rc = dj_load_deck(deck, path, auth_token, &code, err, sizeof(err));
   memset(token_buf, 0, sizeof(token_buf));
-  if (pcm == NULL) {
+  if (rc != 0) {
     fail_json(out, cap, code ? code : "decode-error", err);
     return;
   }
-  /* Waveform peaks + tempo/beat grid, analysed off the mix lock so
-   * the other deck keeps playing through the scan. */
-  double bpm = 0, bpm_conf = 0, beat_offset = 0;
-  uint8_t peaks[DJ_PEAKS];
-  dj_analyze_track(pcm, frames, &bpm, &bpm_conf, &beat_offset, peaks);
-  /* Takeover: DJ owns the output from the first successful load. */
-  pthread_mutex_lock(&g_st.mu);
-  stop_playback_locked();
-  pthread_mutex_unlock(&g_st.mu);
-  ensure_playback_switches_unmuted();
+  dj_reply_ok(out, cap);
+}
+
+/* --- New DJ verb handlers (mic / automix / sampler / record / …) -- */
+
+static bool dj_parse_onoff(const char *tok, bool current, bool *out) {
+  if (strcmp(tok, "on") == 0) { *out = true; return true; }
+  if (strcmp(tok, "off") == 0) { *out = false; return true; }
+  if (strcmp(tok, "toggle") == 0) { *out = !current; return true; }
+  return false;
+}
+
+/* DJMIC on|off|toggle | level <0..150> | duck <0..100> |
+ * talkover on|off|toggle */
+static void cmd_dj_mic(const char *arg, char *out, size_t cap) {
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", arg ? arg : "");
+  char *save = NULL;
+  char *tok[4];
+  int ntok = 0;
+  for (char *t = strtok_r(buf, " ", &save); t && ntok < 4;
+       t = strtok_r(NULL, " ", &save))
+    tok[ntok++] = t;
+  if (ntok >= 1 && (strcmp(tok[0], "on") == 0 ||
+                    strcmp(tok[0], "off") == 0 ||
+                    strcmp(tok[0], "toggle") == 0) && ntok == 1) {
+    bool want;
+    pthread_mutex_lock(&g_dj.mu);
+    bool cur = g_dj.mic_on;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_parse_onoff(tok[0], cur, &want);
+    if (want) {
+      char err[256] = "";
+      const char *code = NULL;
+      if (dj_mic_start(err, sizeof(err), &code) != 0) {
+        pthread_mutex_lock(&g_dj.mu);
+        snprintf(g_dj.mic_error, sizeof(g_dj.mic_error), "%s", err);
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, code ? code : "no-audio-device", err);
+        return;
+      }
+    } else {
+      dj_mic_stop();
+    }
+    dj_reply_ok(out, cap);
+    return;
+  }
+  double v;
+  if (ntok == 2 && strcmp(tok[0], "level") == 0 &&
+      dj_parse_double(tok[1], &v)) {
+    pthread_mutex_lock(&g_dj.mu);
+    g_dj.mic_level = (int)lround(dj_clamp(v, 0, 150));
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "duck") == 0 &&
+      dj_parse_double(tok[1], &v)) {
+    pthread_mutex_lock(&g_dj.mu);
+    g_dj.mic_duck = (int)lround(dj_clamp(v, 0, 100));
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "talkover") == 0) {
+    pthread_mutex_lock(&g_dj.mu);
+    bool want;
+    if (!dj_parse_onoff(tok[1], g_dj.mic_talkover, &want)) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJMIC talkover requires on|off|toggle");
+      return;
+    }
+    g_dj.mic_talkover = want;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  fail_json(out, cap, "bad-argument",
+            "DJMIC requires: DJMIC on|off|toggle | level <0..150> | "
+            "duck <0..100> | talkover on|off|toggle");
+}
+
+/* DJAUTOMIX on|off|toggle|next | mode crossfade|fade|cut |
+ * crossfade <sec> | fade <sec> | jingle <path...>|off |
+ * jingle-every <n>
+ * DJAUTOQUEUE add <path...> | clear | remove <index> */
+static void cmd_dj_automix(const char *cmd, const char *arg, char *out,
+                           size_t cap) {
+  const char *a = arg ? arg : "";
+  if (strcmp(cmd, "DJAUTOQUEUE") == 0) {
+    if (strncmp(a, "add ", 4) == 0 && a[4] != '\0') {
+      const char *path = a + 4;
+      while (*path == ' ')
+        path++;
+      if (path[0] != '/' && !audio_decoder_is_stream_url(path)) {
+        fail_json(out, cap, "bad-argument",
+                  "DJAUTOQUEUE add requires an absolute path or URL");
+        return;
+      }
+      /* URL items may carry a trailing auth token (station
+       * tracks, like DJLOAD): split the last space. Local paths
+       * keep the whole rest so spaces in filenames work. */
+      char *path_copy = strdup(path);
+      char *token = NULL;
+      if (audio_decoder_is_stream_url(path_copy)) {
+        char *sp = strrchr(path_copy, ' ');
+        if (sp && sp[1] != '\0') {
+          *sp = '\0';
+          token = sp + 1;
+        }
+      }
+      pthread_mutex_lock(&g_dj.mu);
+      bool ok = dj_auto_queue_push_locked(path_copy, token, false,
+                                          false);
+      free(path_copy);
+      pthread_cond_broadcast(&g_dj.cond);
+      pthread_mutex_unlock(&g_dj.mu);
+      if (!ok) {
+        fail_json(out, cap, "busy", "automix queue is full (64 tracks)");
+        return;
+      }
+      dj_reply_ok(out, cap);
+      return;
+    }
+    if (strcmp(a, "clear") == 0) {
+      pthread_mutex_lock(&g_dj.mu);
+      for (int i = 0; i < g_dj.auto_queue_len; i++) {
+        free(g_dj.auto_queue[i].path);
+        free(g_dj.auto_queue[i].token);
+      }
+      g_dj.auto_queue_len = 0;
+      pthread_mutex_unlock(&g_dj.mu);
+      dj_reply_ok(out, cap);
+      return;
+    }
+    double idx;
+    if (strncmp(a, "remove ", 7) == 0 &&
+        dj_parse_double(a + 7, &idx) && idx == (double)(int)idx) {
+      pthread_mutex_lock(&g_dj.mu);
+      int i = (int)idx;
+      if (i < 0 || i >= g_dj.auto_queue_len) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "out-of-range",
+                  "no automix queue entry at that index");
+        return;
+      }
+      free(g_dj.auto_queue[i].path);
+      free(g_dj.auto_queue[i].token);
+      memmove(&g_dj.auto_queue[i], &g_dj.auto_queue[i + 1],
+              (size_t)(g_dj.auto_queue_len - i - 1) *
+                  sizeof(dj_auto_item_t));
+      g_dj.auto_queue_len--;
+      pthread_mutex_unlock(&g_dj.mu);
+      dj_reply_ok(out, cap);
+      return;
+    }
+    fail_json(out, cap, "bad-argument",
+              "DJAUTOQUEUE requires: add <path> | clear | remove <index>");
+    return;
+  }
+  /* DJAUTOMIX */
+  if (strncmp(a, "jingle ", 7) == 0 && a[7] != '\0' &&
+      strcmp(a + 7, "off") != 0) {
+    const char *path = a + 7;
+    while (*path == ' ')
+      path++;
+    if (path[0] != '/' && !audio_decoder_is_stream_url(path)) {
+      fail_json(out, cap, "bad-argument",
+                "DJAUTOMIX jingle requires an absolute path or URL");
+      return;
+    }
+    pthread_mutex_lock(&g_dj.mu);
+    free(g_dj.auto_jingle_path);
+    g_dj.auto_jingle_path = strdup(path);
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  char buf[512];
+  snprintf(buf, sizeof(buf), "%s", a);
+  char *save = NULL;
+  char *tok[4];
+  int ntok = 0;
+  for (char *t = strtok_r(buf, " ", &save); t && ntok < 4;
+       t = strtok_r(NULL, " ", &save))
+    tok[ntok++] = t;
+  double v;
+  if (ntok == 1 && (strcmp(tok[0], "on") == 0 ||
+                    strcmp(tok[0], "off") == 0 ||
+                    strcmp(tok[0], "toggle") == 0)) {
+    pthread_mutex_lock(&g_dj.mu);
+    bool cur = g_dj.auto_on;
+    pthread_mutex_unlock(&g_dj.mu);
+    bool want;
+    dj_parse_onoff(tok[0], cur, &want);
+    if (want) {
+      char err[256] = "";
+      if (dj_automix_start(err, sizeof(err)) != 0) {
+        fail_json(out, cap, "io-error", err);
+        return;
+      }
+    } else {
+      dj_automix_stop();
+    }
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 1 && strcmp(tok[0], "next") == 0) {
+    pthread_mutex_lock(&g_dj.mu);
+    if (!g_dj.auto_on) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "automix is off");
+      return;
+    }
+    g_dj.auto_skip = true;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "mode") == 0) {
+    int mode = strcmp(tok[1], "crossfade") == 0 ? 0
+               : strcmp(tok[1], "fade") == 0    ? 1
+               : strcmp(tok[1], "cut") == 0     ? 2
+                                                : -1;
+    if (mode < 0) {
+      fail_json(out, cap, "bad-argument",
+                "DJAUTOMIX mode requires crossfade|fade|cut");
+      return;
+    }
+    pthread_mutex_lock(&g_dj.mu);
+    g_dj.auto_mode = mode;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "crossfade") == 0 &&
+      dj_parse_double(tok[1], &v)) {
+    pthread_mutex_lock(&g_dj.mu);
+    g_dj.auto_crossfade_sec = dj_clamp(v, 0, 30);
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "fade") == 0 &&
+      dj_parse_double(tok[1], &v)) {
+    pthread_mutex_lock(&g_dj.mu);
+    g_dj.auto_fade_sec = dj_clamp(v, 0, 30);
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "jingle") == 0 &&
+      strcmp(tok[1], "off") == 0) {
+    pthread_mutex_lock(&g_dj.mu);
+    free(g_dj.auto_jingle_path);
+    g_dj.auto_jingle_path = NULL;
+    g_dj.auto_jingle_every = 0;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok == 2 && strcmp(tok[0], "jingle-every") == 0 &&
+      dj_parse_double(tok[1], &v) && v == (double)(int)v) {
+    pthread_mutex_lock(&g_dj.mu);
+    g_dj.auto_jingle_every = (int)dj_clamp(v, 0, 100);
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  fail_json(out, cap, "bad-argument",
+            "DJAUTOMIX requires: on|off|toggle|next | mode "
+            "crossfade|fade|cut | crossfade <sec> | fade <sec> | "
+            "jingle <path>|off | jingle-every <n>");
+}
+
+/* DJSAMPLER load <1..8> <path...> | play <1..8> | stop <1..8>|all |
+ * clear <1..8> | gain <1..8> <0..150> | mode <1..8> oneshot|loop */
+static void cmd_dj_sampler(const char *arg, char *out, size_t cap) {
+  const char *a = arg ? arg : "";
+  if (strncmp(a, "load ", 5) == 0) {
+    const char *p = a + 5;
+    char *end = NULL;
+    long slot = strtol(p, &end, 10);
+    if (end == p || slot < 1 || slot > DJ_SAMPLER_SLOTS || *end != ' ') {
+      fail_json(out, cap, "bad-argument",
+                "DJSAMPLER load requires: load <1..8> <absolute path>");
+      return;
+    }
+    const char *path = end + 1;
+    while (*path == ' ')
+      path++;
+    if (path[0] != '/' && !audio_decoder_is_stream_url(path)) {
+      fail_json(out, cap, "bad-argument",
+                "DJSAMPLER load requires an absolute path or URL");
+      return;
+    }
+    char err[256] = "", format[8] = "";
+    const char *code = NULL;
+    uint64_t frames = 0;
+    int16_t *pcm = dj_decode_track(path, NULL, &frames, format, &code,
+                                   err, sizeof(err));
+    if (pcm == NULL) {
+      fail_json(out, cap, code ? code : "decode-error", err);
+      return;
+    }
+    if (frames > 2u * 60u * DJ_RATE) {
+      free(pcm);
+      fail_json(out, cap, "out-of-range",
+                "sampler slots hold at most 2 minutes");
+      return;
+    }
+    pthread_mutex_lock(&g_dj.mu);
+    dj_sampler_slot_t *s = &g_dj.sampler[slot - 1];
+    free(s->pcm);
+    free(s->path);
+    s->pcm = pcm;
+    s->path = strdup(path);
+    s->frames = frames;
+    s->pos = 0;
+    s->loaded = true;
+    s->playing = false;
+    dj_ensure_thread_locked();
+    pthread_mutex_unlock(&g_dj.mu);
+    log_line("dj: sampler slot %ld loaded %s (%.1fs)", slot, path,
+             frames / (double)DJ_RATE);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", a);
+  char *save = NULL;
+  char *tok[4];
+  int ntok = 0;
+  for (char *t = strtok_r(buf, " ", &save); t && ntok < 4;
+       t = strtok_r(NULL, " ", &save))
+    tok[ntok++] = t;
+  double slot_d, v;
+  if (ntok == 2 && strcmp(tok[0], "stop") == 0 &&
+      strcmp(tok[1], "all") == 0) {
+    pthread_mutex_lock(&g_dj.mu);
+    for (int i = 0; i < DJ_SAMPLER_SLOTS; i++)
+      g_dj.sampler[i].playing = false;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (ntok >= 2 && dj_parse_double(tok[1], &slot_d) &&
+      slot_d >= 1 && slot_d <= DJ_SAMPLER_SLOTS &&
+      slot_d == (double)(int)slot_d) {
+    int idx = (int)slot_d - 1;
+    pthread_mutex_lock(&g_dj.mu);
+    dj_sampler_slot_t *s = &g_dj.sampler[idx];
+    if (strcmp(tok[0], "play") == 0 && ntok == 2) {
+      if (!s->loaded) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "idle", "that sampler slot is empty");
+        return;
+      }
+      s->pos = 0;
+      s->playing = true;
+      dj_ensure_thread_locked();
+    } else if (strcmp(tok[0], "stop") == 0 && ntok == 2) {
+      s->playing = false;
+    } else if (strcmp(tok[0], "clear") == 0 && ntok == 2) {
+      free(s->pcm);
+      free(s->path);
+      s->pcm = NULL;
+      s->path = NULL;
+      s->loaded = false;
+      s->playing = false;
+      s->frames = 0;
+      s->pos = 0;
+    } else if (strcmp(tok[0], "gain") == 0 && ntok == 3 &&
+               dj_parse_double(tok[2], &v)) {
+      s->gain = (int)lround(dj_clamp(v, 0, 150));
+    } else if (strcmp(tok[0], "mode") == 0 && ntok == 3 &&
+               (strcmp(tok[2], "oneshot") == 0 ||
+                strcmp(tok[2], "loop") == 0)) {
+      s->loop = strcmp(tok[2], "loop") == 0;
+    } else {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJSAMPLER requires: load <1..8> <path> | play <1..8> | "
+                "stop <1..8>|all | clear <1..8> | gain <1..8> "
+                "<0..150> | mode <1..8> oneshot|loop");
+      return;
+    }
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  fail_json(out, cap, "bad-argument",
+            "DJSAMPLER requires: load <1..8> <path> | play <1..8> | "
+            "stop <1..8>|all | clear <1..8> | gain <1..8> <0..150> | "
+            "mode <1..8> oneshot|loop");
+}
+
+/* DJRECORD <abs .wav> | off | stop — stereo mix-bus WAV, never
+ * overwrites (same rule as RECORD). */
+static void cmd_dj_record(const char *arg, char *out, size_t cap) {
+  const char *a = arg ? arg : "";
+  if (strcmp(a, "off") == 0 || strcmp(a, "stop") == 0) {
+    pthread_mutex_lock(&g_dj.mu);
+    if (!g_dj.rec_active) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "mix recording is not running");
+      return;
+    }
+    dj_record_finalize_locked();
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  const char *problem = record_path_problem(a);
+  if (problem != NULL) {
+    fail_json(out, cap, "bad-argument", problem);
+    return;
+  }
   pthread_mutex_lock(&g_dj.mu);
-  dj_deck_t *d = &g_dj.deck[deck];
-  free(d->pcm);
-  free(d->path);
-  d->pcm = pcm;
-  d->path = strdup(path);
-  snprintf(d->format, sizeof(d->format), "%s", format);
-  d->frames = frames;
-  d->pos = 0;
-  d->cue = 0;
-  d->loaded = true;
-  d->playing = false;
-  d->ended = false;
-  d->rewind_t = 0;
-  d->scratch_t = 0;
-  dj_deck_clear_track_locked(d);
-  d->bpm = bpm;
-  d->bpm_confidence = bpm_conf;
-  d->beat_offset_sec = beat_offset;
-  memcpy(d->peaks, peaks, sizeof(d->peaks));
-  for (int band = 0; band < 3; band++)
-    for (int ch = 0; ch < 2; ch++)
-      dj_biquad_clear_state(&d->eq[band][ch]);
-  for (int ch = 0; ch < 2; ch++)
-    dj_biquad_clear_state(&d->filt[ch]);
+  if (g_dj.rec_active) {
+    pthread_mutex_unlock(&g_dj.mu);
+    fail_json(out, cap, "busy",
+              "mix recording already running; DJRECORD off first");
+    return;
+  }
+  int fd = open(a, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) {
+    int e = errno;
+    pthread_mutex_unlock(&g_dj.mu);
+    if (e == EEXIST)
+      fail_json(out, cap, "already-exists",
+                "DJRECORD refuses to overwrite an existing file");
+    else if (e == ENOENT || e == ENOTDIR)
+      fail_json(out, cap, "not-found", "DJRECORD directory does not exist");
+    else {
+      char msg[256];
+      snprintf(msg, sizeof(msg), "cannot create mix recording: %s",
+               strerror(e));
+      fail_json(out, cap, "io-error", msg);
+    }
+    return;
+  }
+  FILE *fp = fdopen(fd, "wb");
+  if (fp == NULL || dj_wav_write_header_stereo(fp, 0) != 0) {
+    if (fp != NULL)
+      fclose(fp);
+    else
+      close(fd);
+    unlink(a);
+    pthread_mutex_unlock(&g_dj.mu);
+    fail_json(out, cap, "io-error", "cannot write mix recording header");
+    return;
+  }
+  snprintf(g_dj.rec_path, sizeof(g_dj.rec_path), "%s", a);
+  g_dj.rec_fp = fp;
+  g_dj.rec_frames = 0;
+  g_dj.rec_error[0] = '\0';
+  g_dj.rec_active = true;
   dj_ensure_thread_locked();
   pthread_mutex_unlock(&g_dj.mu);
-  log_line("dj: deck %c loaded %s (%s, %.1fs, bpm %.1f conf %.2f)",
-           deck ? 'B' : 'A', path, format, frames / (double)DJ_RATE, bpm,
-           bpm_conf);
+  log_line("dj: mix recording started -> %s", a);
+  dj_reply_ok(out, cap);
+}
+
+/* DJHISTORY [clear] — full set history (status carries the last 20). */
+static void cmd_dj_history(const char *arg, char *out, size_t cap) {
+  if (arg != NULL && strcmp(arg, "clear") == 0) {
+    pthread_mutex_lock(&g_dj.mu);
+    for (int i = 0; i < g_dj.history_len; i++)
+      free(g_dj.history[i].path);
+    g_dj.history_len = 0;
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  if (arg != NULL && arg[0] != '\0') {
+    fail_json(out, cap, "bad-argument", "DJHISTORY takes no argument, or clear");
+    return;
+  }
+  pthread_mutex_lock(&g_dj.mu);
+  int n = snprintf(out, cap, "{\"ok\":true,\"history\":[");
+  for (int i = 0; i < g_dj.history_len; i++) {
+    dj_history_entry_t *e = &g_dj.history[i];
+    char p_esc[2048] = "";
+    if (e->path)
+      json_escape_into(p_esc, sizeof(p_esc), e->path);
+    char k_buf[24], c_buf[8];
+    dj_key_name(e->key_root, e->key_mode, k_buf, sizeof(k_buf));
+    dj_camelot(e->key_root, e->key_mode, c_buf, sizeof(c_buf));
+    n = dj_json_cat(out, cap, n,
+                    "%s{\"path\":\"%s\",\"deck\":\"%c\","
+                    "\"startedAt\":%lld,\"bpm\":%.2f,\"key\":\"%s\","
+                    "\"camelot\":\"%s\"}",
+                    i ? "," : "", p_esc, e->deck ? 'B' : 'A',
+                    (long long)e->started_at, e->bpm, k_buf, c_buf);
+  }
+  dj_json_cat(out, cap, n, "]}\n");
+  pthread_mutex_unlock(&g_dj.mu);
+}
+
+/* DJLIMITER on|off|toggle [ceilingDb] · DJCOMP on|off|toggle
+ * [thresholdDb] [ratio] · DJAGC on|off|toggle [targetDb] ·
+ * DJPFL A|B|off */
+static void cmd_dj_dynamics(const char *cmd, const char *arg, char *out,
+                            size_t cap) {
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", arg ? arg : "");
+  char *save = NULL;
+  char *tok[4];
+  int ntok = 0;
+  for (char *t = strtok_r(buf, " ", &save); t && ntok < 4;
+       t = strtok_r(NULL, " ", &save))
+    tok[ntok++] = t;
+  if (strcmp(cmd, "DJPFL") == 0) {
+    if (ntok != 1) {
+      fail_json(out, cap, "bad-argument", "DJPFL requires: DJPFL <A|B|off>");
+      return;
+    }
+    pthread_mutex_lock(&g_dj.mu);
+    if (strcmp(tok[0], "off") == 0)
+      g_dj.pfl_deck = -1;
+    else if (dj_parse_deck(tok[0]) >= 0)
+      g_dj.pfl_deck = dj_parse_deck(tok[0]);
+    else {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument", "DJPFL requires: DJPFL <A|B|off>");
+      return;
+    }
+    dj_ensure_thread_locked();
+    pthread_mutex_unlock(&g_dj.mu);
+    dj_reply_ok(out, cap);
+    return;
+  }
+  bool want;
+  double v, v2;
+  pthread_mutex_lock(&g_dj.mu);
+  bool cur = strcmp(cmd, "DJLIMITER") == 0 ? g_dj.limiter_on
+             : strcmp(cmd, "DJCOMP") == 0  ? g_dj.comp_on
+                                           : g_dj.agc_on;
+  if (ntok < 1 || !dj_parse_onoff(tok[0], cur, &want)) {
+    pthread_mutex_unlock(&g_dj.mu);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s requires on|off|toggle [value]", cmd);
+    fail_json(out, cap, "bad-argument", msg);
+    return;
+  }
+  if (strcmp(cmd, "DJLIMITER") == 0) {
+    g_dj.limiter_on = want;
+    if (ntok >= 2 && dj_parse_double(tok[1], &v))
+      g_dj.limiter_ceiling_db = dj_clamp(v, -12, 0);
+  } else if (strcmp(cmd, "DJCOMP") == 0) {
+    g_dj.comp_on = want;
+    if (ntok >= 2 && dj_parse_double(tok[1], &v))
+      g_dj.comp_threshold_db = dj_clamp(v, -48, 0);
+    if (ntok >= 3 && dj_parse_double(tok[2], &v2))
+      g_dj.comp_ratio = dj_clamp(v2, 1, 20);
+  } else { /* DJAGC */
+    g_dj.agc_on = want;
+    if (ntok >= 2 && dj_parse_double(tok[1], &v))
+      g_dj.agc_target_db = dj_clamp(v, -30, -3);
+  }
+  pthread_mutex_unlock(&g_dj.mu);
   dj_reply_ok(out, cap);
 }
 
@@ -4804,6 +7138,31 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
   }
   if (strcmp(cmd, "DJLOAD") == 0) {
     cmd_dj_load(arg, out, cap);
+    return;
+  }
+  if (strcmp(cmd, "DJMIC") == 0) {
+    cmd_dj_mic(arg, out, cap);
+    return;
+  }
+  if (strcmp(cmd, "DJAUTOMIX") == 0 || strcmp(cmd, "DJAUTOQUEUE") == 0) {
+    cmd_dj_automix(cmd, arg, out, cap);
+    return;
+  }
+  if (strcmp(cmd, "DJSAMPLER") == 0) {
+    cmd_dj_sampler(arg, out, cap);
+    return;
+  }
+  if (strcmp(cmd, "DJRECORD") == 0) {
+    cmd_dj_record(arg, out, cap);
+    return;
+  }
+  if (strcmp(cmd, "DJHISTORY") == 0) {
+    cmd_dj_history(arg, out, cap);
+    return;
+  }
+  if (strcmp(cmd, "DJLIMITER") == 0 || strcmp(cmd, "DJCOMP") == 0 ||
+      strcmp(cmd, "DJAGC") == 0 || strcmp(cmd, "DJPFL") == 0) {
+    cmd_dj_dynamics(cmd, arg, out, cap);
     return;
   }
   if (strcmp(cmd, "DJSTOP") == 0) {
@@ -4903,59 +7262,127 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
     return;
   }
 
-  if (strcmp(cmd, "DJFX") == 0) {
-    int type;
-    if (ntok >= 1 && strcmp(tok[0], "off") == 0) type = 0;
-    else if (ntok >= 1 && strcmp(tok[0], "echo") == 0) type = 1;
-    else if (ntok >= 1 && strcmp(tok[0], "reverb") == 0) type = 2;
-    else if (ntok >= 1 && strcmp(tok[0], "flanger") == 0) type = 3;
-    else {
-      fail_json(out, cap, "bad-argument",
-                "DJFX requires: DJFX <off|echo|reverb|flanger> "
-                "[A|B|BOTH] [wet 0..100] [param]");
+  if (strcmp(cmd, "DJFX") == 0 || strcmp(cmd, "DJFX2") == 0) {
+    /* DJFX|DJFX2 <off|echo|reverb|flanger|phaser|gate|crush>
+     * [A|B|BOTH] [wet 0..100] [param] [beat <div>|beat off]
+     * Param by type: echo delay ms, reverb decay, flanger/phaser
+     * rate Hz, gate chops/sec, crush bits. With a beat division the
+     * timing locks to the assigned deck's BPM instead. */
+    int unit = strcmp(cmd, "DJFX2") == 0 ? 1 : 0;
+    int type = ntok >= 1 ? dj_fx_type_from_name(tok[0]) : -1;
+    if (type < 0) {
+      char msg[192];
+      snprintf(msg, sizeof(msg),
+               "%s requires: %s <off|echo|reverb|flanger|phaser|gate|"
+               "crush> [A|B|BOTH] [wet 0..100] [param] [beat <div>]",
+               cmd, cmd);
+      fail_json(out, cap, "bad-argument", msg);
       return;
     }
     int assign = 3;
-    double wet = 50, param = -1;
-    if (ntok >= 2) {
-      if (strcmp(tok[1], "A") == 0) assign = 1;
-      else if (strcmp(tok[1], "B") == 0) assign = 2;
-      else if (strcmp(tok[1], "BOTH") == 0) assign = 3;
-      else {
-        fail_json(out, cap, "bad-argument", "DJFX assign must be A, B or BOTH");
+    double wet = 50, param = -1, beat_div = -1; /* -1 keep, 0 clear */
+    int i = 1;
+    if (i < ntok && (strcmp(tok[i], "A") == 0 || strcmp(tok[i], "B") == 0 ||
+                     strcmp(tok[i], "BOTH") == 0)) {
+      assign = strcmp(tok[i], "A") == 0 ? 1 : strcmp(tok[i], "B") == 0 ? 2 : 3;
+      i++;
+    }
+    if (i < ntok && strcmp(tok[i], "beat") != 0) {
+      if (!dj_parse_double(tok[i], &wet)) {
+        fail_json(out, cap, "bad-argument", "FX wet must be 0..100");
         return;
       }
+      i++;
     }
-    if (ntok >= 3 && !dj_parse_double(tok[2], &wet)) {
-      fail_json(out, cap, "bad-argument", "DJFX wet must be 0..100");
-      return;
+    if (i < ntok && strcmp(tok[i], "beat") != 0) {
+      if (!dj_parse_double(tok[i], &param)) {
+        fail_json(out, cap, "bad-argument", "FX param must be a number");
+        return;
+      }
+      i++;
     }
-    if (ntok >= 4 && !dj_parse_double(tok[3], &param)) {
-      fail_json(out, cap, "bad-argument", "DJFX param must be a number");
-      return;
+    if (i < ntok && strcmp(tok[i], "beat") == 0) {
+      i++;
+      if (i >= ntok) {
+        fail_json(out, cap, "bad-argument",
+                  "FX beat requires a division (0.125|0.25|0.5|0.75|1|"
+                  "1.5|2|4 or a fraction like 1/4) or off");
+        return;
+      }
+      if (strcmp(tok[i], "off") == 0) {
+        beat_div = 0;
+      } else {
+        const char *slash = strchr(tok[i], '/');
+        if (slash != NULL) {
+          char num[16], den[16];
+          size_t nl = (size_t)(slash - tok[i]);
+          if (nl >= sizeof(num) || strlen(slash + 1) >= sizeof(den)) {
+            fail_json(out, cap, "bad-argument", "bad beat division");
+            return;
+          }
+          memcpy(num, tok[i], nl);
+          num[nl] = '\0';
+          snprintf(den, sizeof(den), "%s", slash + 1);
+          double nv, dv;
+          if (!dj_parse_double(num, &nv) || !dj_parse_double(den, &dv) ||
+              dv == 0) {
+            fail_json(out, cap, "bad-argument", "bad beat division");
+            return;
+          }
+          beat_div = nv / dv;
+        } else if (!dj_parse_double(tok[i], &beat_div)) {
+          fail_json(out, cap, "bad-argument", "bad beat division");
+          return;
+        }
+        static const double allowed[] = {0.125, 0.25, 0.5, 0.75,
+                                         1,     1.5,  2,   4};
+        bool ok_div = false;
+        for (size_t k = 0; k < sizeof(allowed) / sizeof(allowed[0]); k++)
+          if (fabs(beat_div - allowed[k]) < 0.001)
+            ok_div = true;
+        if (!ok_div) {
+          fail_json(out, cap, "bad-argument",
+                    "beat division must be 0.125|0.25|0.5|0.75|1|1.5|2|4");
+          return;
+        }
+      }
+      i++;
     }
-    if (ntok > 4) {
-      fail_json(out, cap, "bad-argument",
-                "DJFX requires: DJFX <off|echo|reverb|flanger> "
-                "[A|B|BOTH] [wet 0..100] [param]");
+    if (i < ntok) {
+      fail_json(out, cap, "bad-argument", "too many FX arguments");
       return;
     }
     pthread_mutex_lock(&g_dj.mu);
-    if (type != g_dj.fx_type)
-      dj_fx_clear_locked();
-    g_dj.fx_type = type;
-    g_dj.fx_assign = assign;
-    g_dj.fx_wet = (int)lround(dj_clamp(wet, 0, 100));
-    /* Param meaning by type: echo delay ms 50..2000 (default 375),
-     * reverb decay 0..100 (default 50), flanger rate Hz 0.05..5
-     * (default 0.25). */
-    if (type == 1) {
-      g_dj.fx_param = dj_clamp(param < 0 ? 375 : param, 50, 2000);
-      g_dj.fx_feedback = 0.45;
-    } else if (type == 2) {
-      g_dj.fx_param = dj_clamp(param < 0 ? 50 : param, 0, 100);
-    } else if (type == 3) {
-      g_dj.fx_param = dj_clamp(param < 0 ? 0.25 : param, 0.05, 5);
+    dj_fx_unit_t *u = &g_dj.fx[unit];
+    if (type != u->type)
+      dj_fx_unit_clear_locked(u);
+    u->type = type;
+    u->assign = assign;
+    u->wet = (int)lround(dj_clamp(wet, 0, 100));
+    if (beat_div >= 0)
+      u->beat_div = beat_div;
+    switch (type) {
+    case 1: /* echo delay ms */
+      u->param = dj_clamp(param < 0 ? 375 : param, 50, 2000);
+      u->feedback = 0.45;
+      break;
+    case 2: /* reverb decay */
+      u->param = dj_clamp(param < 0 ? 50 : param, 0, 100);
+      break;
+    case 3: /* flanger rate Hz */
+      u->param = dj_clamp(param < 0 ? 0.25 : param, 0.05, 5);
+      break;
+    case 4: /* phaser rate Hz */
+      u->param = dj_clamp(param < 0 ? 0.5 : param, 0.05, 5);
+      break;
+    case 5: /* gate chops/sec (free-run; beat div locks to grid) */
+      u->param = dj_clamp(param < 0 ? 4 : param, 0.5, 20);
+      break;
+    case 6: /* crush bits */
+      u->param = dj_clamp(param < 0 ? 6 : param, 1, 16);
+      break;
+    default:
+      break;
     }
     if (type != 0)
       dj_ensure_thread_locked();
@@ -5010,6 +7437,7 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
       }
       d->was_playing = d->playing;
       d->ended = false;
+      dj_slip_capture_locked(d);
       if (strcmp(pad, "rewind") == 0)
         d->rewind_t = 0.7;
       else
@@ -5020,13 +7448,14 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
         fail_json(out, cap, "idle", "echo-out needs a playing deck");
         return;
       }
-      if (g_dj.fx_type != 1)
-        dj_fx_clear_locked();
-      g_dj.fx_type = 1;
-      g_dj.fx_assign = 3;
-      g_dj.fx_wet = 90;
-      g_dj.fx_param = 375;
-      g_dj.fx_feedback = 0.72;
+      if (g_dj.fx[0].type != 1)
+        dj_fx_unit_clear_locked(&g_dj.fx[0]);
+      g_dj.fx[0].type = 1;
+      g_dj.fx[0].assign = 3;
+      g_dj.fx[0].wet = 90;
+      g_dj.fx[0].param = 375;
+      g_dj.fx[0].feedback = 0.72;
+      g_dj.fx[0].beat_div = 0;
       g_dj.bus_fade_t = 1.5;
       g_dj.bus_fade = 1.0;
     } else {
@@ -5055,6 +7484,17 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
                    strcmp(cmd, "DJLOOP") == 0 ||
                    strcmp(cmd, "DJSYNC") == 0 ||
                    strcmp(cmd, "DJWAVE") == 0 ||
+                   strcmp(cmd, "DJKEYLOCK") == 0 ||
+                   strcmp(cmd, "DJKEYSHIFT") == 0 ||
+                   strcmp(cmd, "DJKEY") == 0 ||
+                   strcmp(cmd, "DJJOG") == 0 ||
+                   strcmp(cmd, "DJNUDGE") == 0 ||
+                   strcmp(cmd, "DJSLIP") == 0 ||
+                   strcmp(cmd, "DJREVERSE") == 0 ||
+                   strcmp(cmd, "DJQUANTIZE") == 0 ||
+                   strcmp(cmd, "DJBEATGRID") == 0 ||
+                   strcmp(cmd, "DJBEATJUMP") == 0 ||
+                   strcmp(cmd, "DJTRACK") == 0 ||
                    strcmp(cmd, "DJUNLOAD") == 0;
   if (!deck_verb) {
     fail_json(out, cap, "bad-argument", "unknown command");
@@ -5108,12 +7548,16 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
       fail_json(out, cap, "idle", "no track loaded on that deck");
       return;
     }
-    if (strcmp(cmd, "DJCUEPLAY") == 0)
+    if (strcmp(cmd, "DJCUEPLAY") == 0) {
+      dj_slip_capture_locked(d);
       d->pos = d->cue;
-    else if (d->ended || d->pos >= (double)d->frames)
+    } else if (d->ended || d->pos >= (double)d->frames)
       d->pos = 0; /* replay from the top */
     dj_loop_exit_if_outside_locked(d, d->pos);
     d->ended = false;
+    d->grain_primed = false;
+    if (!d->playing)
+      dj_history_add_locked(deck);
     d->playing = true;
     dj_ensure_thread_locked();
   } else if (strcmp(cmd, "DJPAUSE") == 0) {
@@ -5141,10 +7585,11 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
         fail_json(out, cap, "out-of-range", "cue point outside the track");
         return;
       }
-      d->cue = v * DJ_RATE;
+      d->cue = dj_quantize_pos_locked(d, v * DJ_RATE);
     } else {
-      d->cue = d->pos;
+      d->cue = dj_quantize_pos_locked(d, d->pos);
     }
+    dj_track_save_locked(d);
   } else if (strcmp(cmd, "DJSEEK") == 0) {
     if (!d->loaded) {
       pthread_mutex_unlock(&g_dj.mu);
@@ -5164,6 +7609,7 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
     }
     d->pos = v * DJ_RATE;
     d->ended = false;
+    d->grain_primed = false;
     dj_loop_exit_if_outside_locked(d, d->pos);
   } else if (strcmp(cmd, "DJHOTCUE") == 0) {
     if (!d->loaded) {
@@ -5190,17 +7636,21 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
     }
     if (action != NULL && strcmp(action, "clear") == 0) {
       d->hot_cues[idx] = -1;
+      dj_track_save_locked(d);
     } else if ((action != NULL && strcmp(action, "set") == 0) ||
                (action == NULL && d->hot_cues[idx] < 0)) {
-      d->hot_cues[idx] = d->pos;
+      d->hot_cues[idx] = dj_quantize_pos_locked(d, d->pos);
+      dj_track_save_locked(d);
     } else {
       if (d->hot_cues[idx] < 0) {
         pthread_mutex_unlock(&g_dj.mu);
         fail_json(out, cap, "idle", "that hot cue is not set");
         return;
       }
+      dj_slip_capture_locked(d);
       d->pos = d->hot_cues[idx];
       d->ended = false;
+      d->grain_primed = false;
       dj_loop_exit_if_outside_locked(d, d->pos);
     }
   } else if (strcmp(cmd, "DJLOOP") == 0) {
@@ -5212,6 +7662,67 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
     if (ntok >= 2 && strcmp(tok[1], "off") == 0) {
       d->loop_active = false;
       d->loop_beats = 0;
+      dj_track_save_locked(d);
+    } else if (ntok >= 2 && strcmp(tok[1], "in") == 0) {
+      /* Manual loop-in (quantized when quantize is on). */
+      d->loop_in = dj_quantize_pos_locked(d, d->pos);
+    } else if (ntok >= 2 && strcmp(tok[1], "out") == 0) {
+      double end = dj_quantize_pos_locked(d, d->pos);
+      if (d->loop_in < 0 || end <= d->loop_in) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "idle",
+                  "loop-out needs a loop-in point before the playhead "
+                  "(DJLOOP <deck> in first)");
+        return;
+      }
+      dj_slip_capture_locked(d);
+      d->loop_active = true;
+      d->loop_start = d->loop_in;
+      d->loop_end = end;
+      d->loop_beats = d->bpm > 0
+                          ? (end - d->loop_in) / (60.0 / d->bpm * DJ_RATE)
+                          : 0;
+      d->pos = d->loop_in;
+      d->grain_primed = false;
+      dj_track_save_locked(d);
+    } else if (ntok >= 2 && strcmp(tok[1], "reloop") == 0) {
+      if (d->loop_end <= d->loop_start) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "idle", "no loop set on that deck");
+        return;
+      }
+      dj_slip_capture_locked(d);
+      d->loop_active = true;
+      d->pos = d->loop_start;
+      d->ended = false;
+      d->grain_primed = false;
+      dj_track_save_locked(d);
+    } else if (ntok >= 3 && strcmp(tok[1], "move") == 0) {
+      /* Shift the loop window by N beats (playhead follows). */
+      double beats_move;
+      if (!dj_parse_double(tok[2], &beats_move) || d->bpm <= 0 ||
+          d->loop_end <= d->loop_start) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "bad-argument",
+                  "DJLOOP move requires an active/set loop, a BPM, "
+                  "and a beat count");
+        return;
+      }
+      double shift = beats_move * 60.0 / d->bpm * DJ_RATE;
+      double len = d->loop_end - d->loop_start;
+      double start = d->loop_start + shift;
+      if (start < 0 || start + len > (double)d->frames) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "out-of-range",
+                  "that loop move would run off the track");
+        return;
+      }
+      d->loop_start = start;
+      d->loop_end = start + len;
+      if (d->loop_active)
+        d->pos = dj_clamp(d->pos + shift, start, start + len - 1);
+      d->grain_primed = false;
+      dj_track_save_locked(d);
     } else {
       double beats;
       if (ntok < 2 || !dj_parse_double(tok[1], &beats) ||
@@ -5219,7 +7730,8 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
             beats == 8 || beats == 16)) {
         pthread_mutex_unlock(&g_dj.mu);
         fail_json(out, cap, "bad-argument",
-                  "DJLOOP requires: DJLOOP <A|B> <off|0.5|1|2|4|8|16>");
+                  "DJLOOP requires: DJLOOP <A|B> "
+                  "<off|0.5|1|2|4|8|16|in|out|reloop|move <beats>>");
         return;
       }
       if (d->bpm <= 0) {
@@ -5242,10 +7754,12 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
                   "that loop would run past the end of the track");
         return;
       }
+      dj_slip_capture_locked(d);
       d->loop_active = true;
       d->loop_beats = beats;
       d->loop_start = start;
       d->loop_end = end;
+      dj_track_save_locked(d);
     }
   } else if (strcmp(cmd, "DJSYNC") == 0) {
     dj_deck_t *other = &g_dj.deck[1 - deck];
@@ -5299,6 +7813,266 @@ static void cmd_dj(const char *cmd, const char *arg, char *out, size_t cap) {
       }
     }
     dj_ensure_thread_locked();
+  } else if (strcmp(cmd, "DJKEYLOCK") == 0 ||
+             strcmp(cmd, "DJQUANTIZE") == 0 ||
+             strcmp(cmd, "DJSLIP") == 0 ||
+             strcmp(cmd, "DJREVERSE") == 0) {
+    /* <verb> <A|B> on|off|toggle (DJSLIP also: return) */
+    bool *field = strcmp(cmd, "DJKEYLOCK") == 0    ? &d->keylock
+                  : strcmp(cmd, "DJQUANTIZE") == 0 ? &d->quantize
+                  : strcmp(cmd, "DJSLIP") == 0     ? &d->slip
+                                                   : &d->reverse;
+    if (strcmp(cmd, "DJSLIP") == 0 && ntok >= 2 &&
+        strcmp(tok[1], "return") == 0) {
+      if (d->slip_active) {
+        d->pos = d->slip_pos;
+        d->slip_active = false;
+        d->grain_primed = false;
+        dj_loop_exit_if_outside_locked(d, d->pos);
+      }
+    } else {
+      bool want;
+      if (ntok < 2 || !dj_parse_onoff(tok[1], *field, &want)) {
+        pthread_mutex_unlock(&g_dj.mu);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s requires: %s <A|B> on|off|toggle%s",
+                 cmd, cmd,
+                 strcmp(cmd, "DJSLIP") == 0 ? "|return" : "");
+        fail_json(out, cap, "bad-argument", msg);
+        return;
+      }
+      if (strcmp(cmd, "DJREVERSE") == 0 && want && !d->loaded) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "idle", "no track loaded on that deck");
+        return;
+      }
+      if (strcmp(cmd, "DJREVERSE") == 0 && want && !*field)
+        dj_slip_capture_locked(d);
+      if (strcmp(cmd, "DJREVERSE") == 0 && !want && *field &&
+          d->slip_active) {
+        d->pos = d->slip_pos;
+        d->slip_active = false;
+        d->grain_primed = false;
+      }
+      if (strcmp(cmd, "DJSLIP") == 0 && !want && d->slip_active) {
+        d->pos = d->slip_pos;
+        d->slip_active = false;
+        d->grain_primed = false;
+      }
+      *field = want;
+      if (want)
+        dj_ensure_thread_locked();
+    }
+  } else if (strcmp(cmd, "DJKEYSHIFT") == 0) {
+    /* DJKEYSHIFT <A|B> <semitones -12..12>|up|down|reset */
+    if (!d->loaded) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "no track loaded on that deck");
+      return;
+    }
+    if (ntok >= 2 && strcmp(tok[1], "up") == 0)
+      d->key_shift = d->key_shift >= 12 ? 12 : d->key_shift + 1;
+    else if (ntok >= 2 && strcmp(tok[1], "down") == 0)
+      d->key_shift = d->key_shift <= -12 ? -12 : d->key_shift - 1;
+    else if (ntok >= 2 && strcmp(tok[1], "reset") == 0)
+      d->key_shift = 0;
+    else if (ntok >= 2 && dj_parse_double(tok[1], &v) &&
+             v == (double)(int)v) {
+      d->key_shift = (int)dj_clamp(v, -12, 12);
+    } else {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJKEYSHIFT requires: DJKEYSHIFT <A|B> "
+                "<semitones -12..12>|up|down|reset");
+      return;
+    }
+    dj_track_save_locked(d);
+    dj_ensure_thread_locked();
+  } else if (strcmp(cmd, "DJKEY") == 0) {
+    /* DJKEY <A|B> <root> <major|minor> — manual key override,
+     * persisted. Root: C C# Db D … B. */
+    if (!d->loaded) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "no track loaded on that deck");
+      return;
+    }
+    static const char *roots[12] = {"C", "C#", "D", "D#", "E", "F",
+                                    "F#", "G", "G#", "A", "A#", "B"};
+    static const char *flats[12] = {"", "Db", "", "Eb", "", "",
+                                    "Gb", "", "Ab", "", "Bb", ""};
+    int root = -1;
+    if (ntok >= 3) {
+      for (int i = 0; i < 12; i++)
+        if (strcmp(tok[1], roots[i]) == 0 ||
+            (flats[i][0] && strcmp(tok[1], flats[i]) == 0))
+          root = i;
+    }
+    int mode = ntok >= 3 && strcmp(tok[2], "minor") == 0   ? 1
+               : ntok >= 3 && strcmp(tok[2], "major") == 0 ? 0
+                                                           : -1;
+    if (root < 0 || mode < 0) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJKEY requires: DJKEY <A|B> <C|C#|Db|…|B> "
+                "<major|minor>");
+      return;
+    }
+    d->key_root = root;
+    d->key_mode = mode;
+    d->key_confidence = 1.0;
+    d->key_manual = true;
+    dj_track_save_locked(d);
+  } else if (strcmp(cmd, "DJJOG") == 0) {
+    /* DJJOG <A|B> <seconds -2..2>: a jog throw. Playing: temporary
+     * rate bend that lands ~delta seconds ahead/behind over 0.25 s.
+     * Paused: scrubs the playhead by delta. */
+    if (!d->loaded) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "no track loaded on that deck");
+      return;
+    }
+    if (ntok < 2 || !dj_parse_double(tok[1], &v)) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJJOG requires: DJJOG <A|B> <seconds -2..2>");
+      return;
+    }
+    v = dj_clamp(v, -2, 2);
+    if (d->playing) {
+      d->jog_rate = v / 0.25;
+      d->jog_t = 0.25;
+    } else {
+      d->pos = dj_clamp(d->pos + v * DJ_RATE, 0, (double)d->frames);
+      d->ended = false;
+      d->grain_primed = false;
+      dj_loop_exit_if_outside_locked(d, d->pos);
+    }
+    dj_ensure_thread_locked();
+  } else if (strcmp(cmd, "DJNUDGE") == 0) {
+    /* DJNUDGE <A|B> <pct -25..25> [ms]: momentary tempo bend. */
+    if (ntok < 2 || !dj_parse_double(tok[1], &v)) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJNUDGE requires: DJNUDGE <A|B> <pct -25..25> [ms]");
+      return;
+    }
+    double ms = 500;
+    if (ntok >= 3 && !dj_parse_double(tok[2], &ms)) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument", "DJNUDGE ms must be a number");
+      return;
+    }
+    d->nudge_pct = dj_clamp(v, -25, 25);
+    d->nudge_t = dj_clamp(ms, 10, 5000) / 1000.0;
+    dj_ensure_thread_locked();
+  } else if (strcmp(cmd, "DJBEATJUMP") == 0) {
+    /* DJBEATJUMP <A|B> <beats -64..64> (fractional ok) */
+    if (!d->loaded) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "no track loaded on that deck");
+      return;
+    }
+    if (ntok < 2 || !dj_parse_double(tok[1], &v)) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJBEATJUMP requires: DJBEATJUMP <A|B> <beats>");
+      return;
+    }
+    if (d->bpm <= 0) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "unsupported",
+                "no confident BPM detected for this track, so a beat "
+                "jump cannot be placed honestly");
+      return;
+    }
+    dj_slip_capture_locked(d);
+    double beat_frames = 60.0 / d->bpm * DJ_RATE;
+    double next = d->pos + dj_clamp(v, -64, 64) * beat_frames;
+    d->pos = dj_clamp(next, 0, (double)d->frames);
+    d->ended = false;
+    d->grain_primed = false;
+    dj_loop_exit_if_outside_locked(d, d->pos);
+  } else if (strcmp(cmd, "DJBEATGRID") == 0) {
+    /* DJBEATGRID <A|B> set <bpm> <offsetSec> | shift <sec> |
+     * halve | double — manual grid edit, persisted. */
+    if (!d->loaded) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "no track loaded on that deck");
+      return;
+    }
+    double v2;
+    if (ntok >= 4 && strcmp(tok[1], "set") == 0 &&
+        dj_parse_double(tok[2], &v) && dj_parse_double(tok[3], &v2)) {
+      if (v < 40 || v > 240) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "out-of-range", "BPM must be 40..240");
+        return;
+      }
+      d->bpm = v;
+      double beat = 60.0 / v;
+      double off = fmod(v2, beat);
+      if (off < 0)
+        off += beat;
+      d->beat_offset_sec = off;
+      d->bpm_confidence = 1.0;
+      d->grid_manual = true;
+    } else if (ntok >= 3 && strcmp(tok[1], "shift") == 0 &&
+               dj_parse_double(tok[2], &v)) {
+      if (d->bpm <= 0) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "unsupported",
+                  "no beat grid to shift; set one with DJBEATGRID "
+                  "<deck> set <bpm> <offsetSec>");
+        return;
+      }
+      double beat = 60.0 / d->bpm;
+      double off = fmod(d->beat_offset_sec + v, beat);
+      if (off < 0)
+        off += beat;
+      d->beat_offset_sec = off;
+      d->grid_manual = true;
+    } else if (ntok >= 2 && (strcmp(tok[1], "halve") == 0 ||
+                             strcmp(tok[1], "double") == 0)) {
+      if (d->bpm <= 0) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "unsupported",
+                  "no detected BPM to halve/double");
+        return;
+      }
+      double nb = strcmp(tok[1], "halve") == 0 ? d->bpm / 2 : d->bpm * 2;
+      if (nb < 40 || nb > 240) {
+        pthread_mutex_unlock(&g_dj.mu);
+        fail_json(out, cap, "out-of-range",
+                  "that would put BPM outside 40..240");
+        return;
+      }
+      d->bpm = nb;
+      d->grid_manual = true;
+    } else {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJBEATGRID requires: DJBEATGRID <A|B> set <bpm> "
+                "<offsetSec> | shift <sec> | halve | double");
+      return;
+    }
+    dj_track_save_locked(d);
+  } else if (strcmp(cmd, "DJTRACK") == 0) {
+    /* DJTRACK <A|B> save|forget — per-track persistence control. */
+    if (!d->loaded) {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "idle", "no track loaded on that deck");
+      return;
+    }
+    if (ntok >= 2 && strcmp(tok[1], "save") == 0) {
+      dj_track_save_locked(d);
+    } else if (ntok >= 2 && strcmp(tok[1], "forget") == 0) {
+      dj_track_forget_locked(d);
+    } else {
+      pthread_mutex_unlock(&g_dj.mu);
+      fail_json(out, cap, "bad-argument",
+                "DJTRACK requires: DJTRACK <A|B> save|forget");
+      return;
+    }
   } else if (strcmp(cmd, "DJPITCH") == 0) {
     if (ntok < 2 || !dj_parse_double(tok[1], &v)) {
       pthread_mutex_unlock(&g_dj.mu);

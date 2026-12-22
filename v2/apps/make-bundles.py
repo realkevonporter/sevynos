@@ -530,6 +530,8 @@ def main():
                     help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--emulator-hbc", default=None,
                     help="emulator app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--radio-hbc", default=None,
+                    help="radio app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
     ap.add_argument("--messages-hbc", default=None,
@@ -624,6 +626,8 @@ def main():
                       if args.solitaire_hbc else hbc),
         "emulator": (Path(args.emulator_hbc).read_bytes()
                      if args.emulator_hbc else hbc),
+        "radio": (Path(args.radio_hbc).read_bytes()
+                  if args.radio_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
                  if args.maps_hbc else hbc),
     }
@@ -867,6 +871,36 @@ def main():
                                                  icon_fonts_dir))
             print("  emulator.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
+
+        if args.radio_hbc:
+            # Standalone Store app: Sevyn Radio is not in apps.ts
+            # and no radio bundle is baked into the image; built
+            # only when --radio-hbc is passed (the Store build).
+            # Manifest fields mirror v2/apps/src/radio/manifest.json.
+            manifest = {
+                "id": "radio",
+                "name": "Sevyn Radio",
+                # Premium radio-DJ booth: catalog 1.3.1 build 12
+                # -> 1.4.0 build 13 (2026-12-22); bump together.
+                "version": "1.4.0",
+                "build": 13,
+                "entry": "app.hbc",
+                "color": "#7c3aed",
+                "glyph": "R",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec", "status.read"],
+                "renderer": "fabric",
+                "bundleHash": sha256_hex(hbc_for["radio"]),
+            }
+            write_bundle(out_dir / "radio.sevyn", manifest,
+                         hbc_for["radio"],
+                         assets=icon_font_assets(hbc_for["radio"],
+                                                 icon_fonts_dir))
+            print("  radio.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec', 'status.read'], "
+                  "renderer=fabric)")
 
         if test_dir:
             # Crash fixture: the crash bytecode under its own manifest.

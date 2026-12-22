@@ -9,8 +9,12 @@ contract the Radio app relies on: subverbs -> audiod DJ* verbs,
 crossfader 0..100 -> DJXFADER -100..100, pad numbers -> names,
 EQ band form keeping the other bands, FX wet/type preservation,
 station:<id> resolving to the authenticated track-file URL, and
-sync/loop/hotcue/wave/cue-set/cue-play translation, and honest
-unsupported errors for phaser/gate/crush.
+sync/loop/hotcue/wave/cue-set/cue-play translation, all six FX
+(phaser/gate/crush are real insert effects), the second FX unit,
+fx-assign/fx-division, and the 1.4.0 premium verbs (mic level/
+duck/talkover, automix/autoqueue, sampler, limiter/comp/agc,
+record-mix/history, pfl, keylock/keyshift/jog/nudge/slip/reverse/
+quantize/beatgrid/beatjump/track) plus older-form aliases.
 
 Run: python3 v2/update/test-music-dj.py
 Exit 0 = all checks pass.
@@ -60,7 +64,15 @@ STATUS = {
         ],
         "xfader": 0,
         "xfaderCurve": "smooth",
-        "fx": {"type": "echo", "assign": "BOTH", "wet": 40, "param": 375},
+        "fx": {"type": "echo", "assign": "BOTH", "wet": 40, "param": 375,
+               "beatDiv": 0, "insert": False},
+        "fx2": {"type": "off", "assign": "BOTH", "wet": 50, "param": 375,
+                "beatDiv": 0, "insert": False},
+        "dynamics": {
+            "limiter": {"on": True, "ceilingDb": -0.3},
+            "compressor": {"on": False, "thresholdDb": -18, "ratio": 3},
+            "agc": {"on": False, "targetDb": -14},
+        },
         "padsActive": 0,
         "broadcast": {"active": False, "state": "off", "url": "",
                       "session": "", "seq": 0, "chunksSent": 0,
@@ -188,14 +200,30 @@ def main():
            ["fx", "echo", "off"], ["DJSTATUS", "DJFX off BOTH 40"])
     expect("fx reverb off (inactive) is a no-op",
            ["fx", "reverb", "off"], ["DJSTATUS"])
-    expect("fx-amount keeps current type",
-           ["fx-amount", "70"], ["DJSTATUS", "DJFX echo BOTH 70"])
+    expect("fx-amount keeps type/assign/param",
+           ["fx-amount", "70"], ["DJSTATUS", "DJFX echo BOTH 70 375.000"])
     for name in ("phaser", "gate", "crush"):
-        rc, reply, lines = run("fx", name, "on", "50")
-        check(f"fx {name} honest unsupported",
-              rc == 1 and lines == [] and reply.get("code") == "unsupported"
-              and name in reply.get("error", ""),
-              f"rc={rc} lines={lines} reply={reply}")
+        expect(f"fx {name} on (insert effect)",
+               ["fx", name, "on", "50", "a"],
+               ["DJSTATUS", f"DJFX {name} A 50"])
+    expect("fx beat division form",
+           ["fx", "echo", "on", "40", "both", "beat", "1/2"],
+           ["DJSTATUS", "DJFX echo BOTH 40 beat 1/2"])
+    expect("fx bare division means beat div",
+           ["fx", "echo", "on", "40", "both", "1/4"],
+           ["DJSTATUS", "DJFX echo BOTH 40 beat 1/4"])
+    expect("fx2 second unit",
+           ["fx2", "crush", "on", "60", "both"],
+           ["DJFX2 crush BOTH 60"])
+    expect("fx2 off", ["fx2", "crush", "off"], ["DJFX2 off"])
+    expect("fx-assign re-assigns active unit",
+           ["fx-assign", "a"], ["DJSTATUS", "DJFX echo A 40 375.000"])
+    expect("fx-division beat-syncs active unit",
+           ["fx-division", "1/2"],
+           ["DJSTATUS", "DJFX echo BOTH 40 375.000 beat 1/2"])
+    expect("fx-division off clears beat sync",
+           ["fx-division", "off"],
+           ["DJSTATUS", "DJFX echo BOTH 40 375.000 beat off"])
 
     for i, name in enumerate(
             ["airhorn", "siren", "rewind", "scratch", "shot", "echo-out"], 1):
@@ -237,6 +265,133 @@ def main():
            ["crossfader", "25", "smooth"], ["DJXFADER -50 smooth"])
     expect("fx-param keeps type + wet",
            ["fx-param", "500"], ["DJSTATUS", "DJFX echo BOTH 40 500.000"])
+
+    # 1.4.0 premium verbs (engine forms).
+    expect("mic on", ["mic", "on"], ["DJMIC on"])
+    expect("mic level", ["mic", "level", "110"], ["DJMIC level 110"])
+    expect("mic duck percent", ["mic", "duck", "70"], ["DJMIC duck 70"])
+    expect("mic talkover", ["mic", "talkover", "on"],
+           ["DJMIC talkover on"])
+    expect("automix on", ["automix", "on"], ["DJAUTOMIX on"])
+    expect("automix next", ["automix", "next"], ["DJAUTOMIX next"])
+    expect("automix mode fade", ["automix", "mode", "fade"],
+           ["DJAUTOMIX mode fade"])
+    expect("automix crossfade", ["automix", "crossfade", "8"],
+           ["DJAUTOMIX crossfade 8"])
+    expect("automix fade", ["automix", "fade", "4"], ["DJAUTOMIX fade 4"])
+    expect("automix jingle path",
+           ["automix", "jingle", "/data/Music/sting.wav"],
+           ["DJAUTOMIX jingle /data/Music/sting.wav"])
+    expect("automix jingle-every", ["automix", "jingle-every", "4"],
+           ["DJAUTOMIX jingle-every 4"])
+    expect("autoqueue add local",
+           ["autoqueue", "add", "/data/Music/a.mp3"],
+           ["DJAUTOQUEUE add /data/Music/a.mp3"])
+    expect("autoqueue add station url + token",
+           ["autoqueue", "add",
+            "https://music.sevynos.org/api/tracks/9/file", "tok"],
+           ["DJAUTOQUEUE add "
+            "https://music.sevynos.org/api/tracks/9/file tok"])
+    expect("autoqueue remove", ["autoqueue", "remove", "1"],
+           ["DJAUTOQUEUE remove 1"])
+    expect("autoqueue clear", ["autoqueue", "clear"], ["DJAUTOQUEUE clear"])
+    expect("sampler load", ["sampler", "load", "2", "/data/Music/liner.wav"],
+           ["DJSAMPLER load 2 /data/Music/liner.wav"])
+    expect("sampler play", ["sampler", "play", "2"], ["DJSAMPLER play 2"])
+    expect("sampler stop", ["sampler", "stop", "2"], ["DJSAMPLER stop 2"])
+    expect("sampler clear", ["sampler", "clear", "2"],
+           ["DJSAMPLER clear 2"])
+    expect("sampler mode loop", ["sampler", "mode", "2", "loop"],
+           ["DJSAMPLER mode 2 loop"])
+    expect("sampler gain", ["sampler", "gain", "2", "120"],
+           ["DJSAMPLER gain 2 120"])
+    expect("limiter on ceiling", ["limiter", "on", "-1"],
+           ["DJLIMITER on -1"])
+    expect("comp on threshold ratio", ["comp", "on", "-18", "3"],
+           ["DJCOMP on -18 3"])
+    expect("agc on target", ["agc", "on", "-14"], ["DJAGC on -14"])
+    expect("record-mix path",
+           ["record-mix", "/data/Music/SevynMix-x.wav"],
+           ["DJRECORD /data/Music/SevynMix-x.wav"])
+    expect("record-mix off", ["record-mix", "off"], ["DJRECORD off"])
+    expect("history full", ["history"], ["DJHISTORY"])
+    expect("history clear", ["history", "clear"], ["DJHISTORY clear"])
+    expect("pfl deck", ["pfl", "a"], ["DJPFL A"])
+    expect("pfl off", ["pfl", "off"], ["DJPFL off"])
+    expect("keylock", ["keylock", "a", "on"], ["DJKEYLOCK A on"])
+    expect("keyshift", ["keyshift", "b", "2"], ["DJKEYSHIFT B 2"])
+    expect("jog", ["jog", "a", "0.25"], ["DJJOG A 0.25"])
+    expect("nudge pct ms", ["nudge", "a", "-6", "5000"],
+           ["DJNUDGE A -6 5000"])
+    expect("slip", ["slip", "a", "on"], ["DJSLIP A on"])
+    expect("reverse", ["reverse", "b", "on"], ["DJREVERSE B on"])
+    expect("quantize", ["quantize", "a", "on"], ["DJQUANTIZE A on"])
+    expect("beatgrid set", ["beatgrid", "a", "set", "124", "1.5"],
+           ["DJBEATGRID A set 124 1.5"])
+    expect("beatgrid halve", ["beatgrid", "a", "halve"],
+           ["DJBEATGRID A halve"])
+    expect("beatgrid shift", ["beatgrid", "b", "shift", "-0.01"],
+           ["DJBEATGRID B shift -0.01"])
+    expect("beatjump", ["beatjump", "a", "-4"], ["DJBEATJUMP A -4"])
+    expect("track save", ["track", "a", "save"], ["DJTRACK A save"])
+    expect("key manual", ["key", "a", "A", "minor"], ["DJKEY A A minor"])
+
+    # Older-form aliases land on the same engine verbs.
+    expect("alias key-lock", ["key-lock", "a", "on"], ["DJKEYLOCK A on"])
+    expect("alias key-shift", ["key-shift", "b", "-2"],
+           ["DJKEYSHIFT B -2"])
+    expect("alias grid-half", ["grid-half", "a"], ["DJBEATGRID A halve"])
+    expect("alias grid-double", ["grid-double", "b"],
+           ["DJBEATGRID B double"])
+    expect("alias grid-nudge ms", ["grid-nudge", "b", "-10"],
+           ["DJBEATGRID B shift -0.010"])
+    expect("alias mic gain = level", ["mic", "gain", "110"],
+           ["DJMIC level 110"])
+    expect("alias mic mute on = mic off", ["mic", "mute", "on"],
+           ["DJMIC off"])
+    expect("alias mic mute off = mic on", ["mic", "mute", "off"],
+           ["DJMIC on"])
+    expect("alias automix-mode timed", ["automix-mode", "timed"],
+           ["DJAUTOMIX mode crossfade"])
+    expect("alias automix-crossfade", ["automix-crossfade", "8"],
+           ["DJAUTOMIX crossfade 8"])
+    expect("alias automix-jingle-every off",
+           ["automix-jingle-every", "off"], ["DJAUTOMIX jingle-every 0"])
+    expect("alias automix-queue add",
+           ["automix-queue", "add", "/data/Music/a.mp3"],
+           ["DJAUTOQUEUE add /data/Music/a.mp3"])
+    expect("alias cart assign = sampler load",
+           ["cart", "assign", "3", "/data/Music/liner.wav"],
+           ["DJSAMPLER load 3 /data/Music/liner.wav"])
+    expect("alias cart volume = sampler gain",
+           ["cart", "volume", "3", "120"], ["DJSAMPLER gain 3 120"])
+    expect("alias cart play", ["cart", "play", "3"], ["DJSAMPLER play 3"])
+    expect("alias limiter-ceiling keeps on state",
+           ["limiter-ceiling", "-2"],
+           ["DJSTATUS", "DJLIMITER on -2.0"])
+    expect("alias agc-target keeps off state",
+           ["agc-target", "-12"], ["DJSTATUS", "DJAGC off -12.0"])
+    expect("alias record stop", ["record", "stop"], ["DJRECORD off"])
+    rc, reply, lines = run("record", "start")
+    check("alias record start = timestamped record-mix",
+          rc == 0 and len(lines) == 1
+          and lines[0].startswith("DJRECORD /data/Music/SevynMix-")
+          and lines[0].endswith(".wav"),
+          f"rc={rc} lines={lines} reply={reply}")
+    expect("alias history export = history", ["history", "export"],
+           ["DJHISTORY"])
+    expect("alias pfl a on", ["pfl", "a", "on"], ["DJPFL A"])
+    expect("alias pfl a off", ["pfl", "a", "off"], ["DJPFL off"])
+    for args, word in ((["brake", "a"], "brake"),
+                       (["mic", "eq", "0", "0", "0"], "mic EQ"),
+                       (["mic", "fx", "on"], "mic EQ"),
+                       (["automix-queue", "move", "1", "0"], "reorder")):
+        rc, reply, lines = run(*args)
+        check(f"honest unsupported: {' '.join(args)}",
+              rc == 1 and lines == []
+              and reply.get("code") == "unsupported"
+              and word in reply.get("error", ""),
+              f"rc={rc} lines={lines} reply={reply}")
 
     rc, reply, lines = run("frobnicate")
     check("unknown subverb is JSON bad-argument",

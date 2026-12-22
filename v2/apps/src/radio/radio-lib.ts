@@ -45,10 +45,60 @@
 //        maps this to audiod DJXFADER -100..+100; smooth is the
 //        equal-power curve, sharp the cut curve)
 //   sevyn music dj master <0..100>
-//   sevyn music dj fx <echo|reverb|flanger> <on|off> [wet 0..100]
-//        One FX unit in audiod (assign BOTH). phaser/gate/crush
-//        have no engine equivalent: the CLI refuses them with an
-//        honest unsupported error instead of faking a toggle.
+//   sevyn music dj fx|fx2 <echo|reverb|flanger|phaser|gate|crush>
+//        <on|off> [wet 0..100] [a|b|both] [beat <division>]
+//        Two independent FX units, assignable per deck, beat
+//        divisions off|1/4|1/2|3/4|1|2|4 (assigned deck's BPM).
+//   sevyn music dj fx-assign <a|b|both>  (re-assigns unit 1)
+//   sevyn music dj fx-division <off|1/4|1/2|3/4|1|2|4>
+//   sevyn music dj mic on|off / mic level <0..150> /
+//        mic talkover on|off / mic duck <0..100 %>
+//        (mic into master+broadcast+record; talkover ducks the
+//        music bus by up to duck% while the mic is hot. There is
+//        no mic EQ/FX/mute in the engine — cough is mic off/on.)
+//   sevyn music dj keylock <a|b> on|off
+//   sevyn music dj keyshift <a|b> <-12..+12 semitones>
+//   sevyn music dj jog <a|b> <delta-sec>   (scratch/platter drag)
+//   sevyn music dj nudge <a|b> <pct -25..25> [ms]  (momentary
+//        tempo bend; 0 pct cancels)
+//   sevyn music dj slip|reverse|quantize <a|b> on|off
+//   sevyn music dj pfl <a|b|off>  (monitor solos that deck
+//        pre-crossfader; broadcast/record keep the full mix —
+//        one output device, no separate headphone bus)
+//   sevyn music dj beatgrid <a|b> set <bpm> <offsetSec>|
+//        shift <sec>|halve|double   (TAP is app-side tap-tempo
+//        feeding beatgrid set)
+//   sevyn music dj beatjump <a|b> <beats>
+//   sevyn music dj automix on|off|next /
+//        automix mode crossfade|fade|cut /
+//        automix crossfade <sec> / automix fade <sec> /
+//        automix jingle <path>|off / automix jingle-every <n>
+//   sevyn music dj autoqueue add <source> [token] /
+//        autoqueue remove <index> / autoqueue clear
+//        (station URLs ride with the login token; the engine
+//        stores it per queue item and never reports it)
+//   sevyn music dj sampler load <1..8> <path> / sampler play <n> /
+//        sampler stop <n> / sampler clear <n> /
+//        sampler mode <n> oneshot|loop / sampler gain <n> <0..150>
+//        (the cart wall is the sampler)
+//   sevyn music dj limiter on|off [ceilingDb] /
+//        comp on|off [thresholdDb] [ratio] /
+//        agc on|off [targetDb]
+//   sevyn music dj record-mix <abs .wav>|off /
+//        history [clear]   (history alone returns the full set)
+//
+// DJSTATUS sections (audiod): mic{on,level,duck,talkover,ducking,
+// peak,error}, meters{masterPeak,masterRms,deckPeak[2],deckRms[2],
+// micPeak,gainReductionDb}, dynamics{limiter,compressor,agc},
+// automix{on,mode,state,crossfadeSec,fadeSec,queue,jinglePath,
+// jingleEvery,…}, sampler{slots[8]}, record{active,path,
+// durationSec}, history[{path,deck,startedAt,bpm,key,camelot}],
+// pfl{deck,active,monitorOnly}, fx/fx2{type,assign,wet,param,
+// beatDiv}, per-deck key/camelot/effectiveKey/keyLock/keyShift/
+// slip/reverse/quantize/peak/rms. parseDjStatus tolerates their
+// absence (older engine); mergeDjState keeps the previous section
+// when a reply doesn't report it, so an optimistic toggle never
+// flickers back on a partial status.
 //   sevyn music dj fx-amount <0..100>        (shared wet amount)
 //   sevyn music dj fx-param <value>  (echo delay ms / reverb decay
 //        / flanger rate Hz, by the active FX)
@@ -381,9 +431,12 @@ export const FX_NAMES: FxName[] = [
 ];
 export const LOOP_BEATS: number[] = [0.5, 1, 2, 4, 8, 16];
 export const HOT_CUE_COUNT = 8;
-/** FX the engine actually has; phaser/gate/crush are refused by
- * the CLI with an honest unsupported error. */
-export const SUPPORTED_FX: FxName[] = ["echo", "reverb", "flanger"];
+/** All six FX are real engine DSP in 1.4.0. */
+export const SUPPORTED_FX: FxName[] = FX_NAMES.slice();
+export type FxAssign = "a" | "b" | "both";
+export const FX_DIVISIONS = ["off", "1/4", "1/2", "3/4", "1", "2", "4"] as const;
+export type FxDivision = (typeof FX_DIVISIONS)[number];
+export const CART_COUNT = 8;
 /** audiod DJPAD names, in pad-number order (pad 1 = airhorn). */
 export const DJ_PAD_SLUGS: string[] = [
   "airhorn",
@@ -413,6 +466,91 @@ export interface CrateTrack {
   artist: string;
   /** Station tracks only; 0 for local files. */
   bytes: number;
+  /** Analysis remembered from a deck load, when known. */
+  bpm?: number;
+  musicalKey?: string;
+  camelot?: string;
+}
+
+/** Per-track analysis the app remembers from deck loads (audiod
+ * analyses BPM/key at load; cues/grid/key-shift persist in the
+ * engine per track and restore on the next load). */
+export interface TrackPrep {
+  bpm: number;
+  musicalKey: string;
+  camelot: string;
+  prepared: boolean;
+}
+
+export interface MeterLevel {
+  /** dBFS, null = engine didn't report a level (never faked). */
+  peakDb: number | null;
+  rmsDb: number | null;
+}
+export const emptyMeter = (): MeterLevel => ({ peakDb: null, rmsDb: null });
+
+export interface MicState {
+  on: boolean;
+  /** Mic channel level, 0..150 (audiod DJMIC level). */
+  level: number;
+  talkover: boolean;
+  /** Music-bus duck while talking, percent 0..100. */
+  duck: number;
+  /** Live duck amount 0..1 from the envelope follower. */
+  ducking: number;
+  error: string;
+}
+export interface MasterChainState {
+  limiter: boolean;
+  ceilingDb: number;
+  comp: boolean;
+  compThresholdDb: number;
+  compRatio: number;
+  agc: boolean;
+  targetDb: number;
+  gainReductionDb: number | null;
+}
+export interface QueueItem {
+  source: string;
+  title: string;
+  artist: string;
+  jingle: boolean;
+}
+export type AutomixMode = "crossfade" | "fade" | "cut";
+export interface AutomixState {
+  enabled: boolean;
+  mode: AutomixMode;
+  crossfadeSec: number;
+  fadeSec: number;
+  /** Jingle file spliced in every N songs ("" = none set). */
+  jinglePath: string;
+  jingleEvery: number;
+  queue: QueueItem[];
+  state: string;
+  error: string;
+}
+export interface CartPad {
+  slot: number;
+  name: string;
+  source: string;
+  mode: "oneshot" | "loop";
+  /** Sampler slot gain, 0..150. */
+  gain: number;
+  playing: boolean;
+}
+export interface RecordState {
+  active: boolean;
+  path: string;
+  elapsedSec: number;
+}
+export interface HistoryEntry {
+  title: string;
+  artist: string;
+  deck: string;
+  at: string;
+  bpm: number;
+  musicalKey: string;
+  camelot: string;
 }
 
 export interface DeckState {
@@ -448,6 +586,18 @@ export interface DeckState {
   hotCues: number[];
   /** Waveform peaks 0..100 from `dj wave` ([] until fetched). */
   peaks: number[];
+  keyLock: boolean;
+  keyShift: number;
+  camelot: string;
+  /** Key after key-shift (and varispeed when key-lock is off). */
+  effectiveKey: string;
+  effectiveCamelot: string;
+  keyConfidence: number;
+  slip: boolean;
+  reverse: boolean;
+  quantize: boolean;
+  pfl: boolean;
+  meter: MeterLevel;
 }
 
 export interface DjState {
@@ -472,6 +622,24 @@ export interface DjState {
   fxParam: number;
   padNames: string[];
   decks: Record<DeckId, DeckState>;
+  fxAssign: FxAssign;
+  fxDivision: FxDivision;
+  /** Second FX unit (DJFX2), same six effects. */
+  fx2: Record<FxName, boolean>;
+  fx2Amount: number;
+  mic: MicState;
+  meters: Record<"a" | "b" | "master" | "mic" | "broadcast", MeterLevel>;
+  masterChain: MasterChainState;
+  automix: AutomixState;
+  carts: CartPad[];
+  record: RecordState;
+  history: HistoryEntry[];
+  /** Deck soloed on the monitor output by PFL (null = full mix).
+   * Broadcast/record are unaffected — one output device. */
+  pflDeck: DeckId | null;
+  libraryPrep: Record<string, TrackPrep>;
+  /** Additive sections this status actually reported. */
+  reported: string[];
 }
 
 export function emptyDeckState(): DeckState {
@@ -498,6 +666,17 @@ export function emptyDeckState(): DeckState {
     synced: false,
     hotCues: Array.from({ length: HOT_CUE_COUNT }, () => -1),
     peaks: [],
+    keyLock: false,
+    keyShift: 0,
+    camelot: "",
+    effectiveKey: "",
+    effectiveCamelot: "",
+    keyConfidence: 0,
+    slip: false,
+    reverse: false,
+    quantize: false,
+    pfl: false,
+    meter: emptyMeter(),
   };
 }
 
@@ -522,6 +701,59 @@ export function emptyDjState(): DjState {
     fxParam: 375,
     padNames: DEFAULT_PAD_NAMES.slice(),
     decks: { a: emptyDeckState(), b: emptyDeckState() },
+    fxAssign: "both",
+    fxDivision: "off",
+    fx2: {
+      echo: false,
+      reverb: false,
+      flanger: false,
+      phaser: false,
+      gate: false,
+      crush: false,
+    },
+    fx2Amount: 50,
+    mic: { on: false, level: 100, talkover: false, duck: 60, ducking: 0, error: "" },
+    meters: {
+      a: emptyMeter(),
+      b: emptyMeter(),
+      master: emptyMeter(),
+      mic: emptyMeter(),
+      broadcast: emptyMeter(),
+    },
+    masterChain: {
+      limiter: true,
+      ceilingDb: -0.3,
+      comp: false,
+      compThresholdDb: -18,
+      compRatio: 3,
+      agc: false,
+      targetDb: -14,
+      gainReductionDb: null,
+    },
+    automix: {
+      enabled: false,
+      mode: "crossfade",
+      crossfadeSec: 8,
+      fadeSec: 4,
+      jinglePath: "",
+      jingleEvery: 0,
+      queue: [],
+      state: "",
+      error: "",
+    },
+    carts: Array.from({ length: CART_COUNT }, (_, i) => ({
+      slot: i + 1,
+      name: "",
+      source: "",
+      mode: "oneshot" as const,
+      gain: 100,
+      playing: false,
+    })),
+    record: { active: false, path: "", elapsedSec: 0 },
+    history: [],
+    pflDeck: null,
+    libraryPrep: {},
+    reported: [],
   };
 }
 
@@ -577,8 +809,7 @@ export function snapSliderValue(
   let v = clamp(value, min, max);
   if (step && step > 0) v = clamp(Math.round(v / step) * step, min, max);
   if (detent !== undefined) {
-    const window =
-      detentWindow !== undefined ? detentWindow : (max - min) * 0.03;
+    const window = detentWindow !== undefined ? detentWindow : (max - min) * 0.03;
     if (Math.abs(v - detent) <= window) v = detent;
   }
   // Kill float dust from step math (0.30000000004 readouts).
@@ -671,17 +902,159 @@ export function crateTracks(stationTracks: Track[], localFiles: string[]): Crate
 
 export type CrateFilter = "all" | "station" | "local";
 
+export interface CrateFilterOptions {
+  /** Camelot code ("8A") or key name; "" = any. */
+  key?: string;
+  /** Only tracks with a remembered BPM/key analysis. */
+  prepOnly?: boolean;
+  bpmMin?: number;
+  bpmMax?: number;
+}
+
 export function filterCrate(
   tracks: CrateTrack[],
   filter: CrateFilter,
   query: string,
+  options?: CrateFilterOptions,
 ): CrateTrack[] {
   const q = query.trim().toLowerCase();
+  const key = (options?.key || "").trim().toLowerCase();
   return tracks.filter((t) => {
     if (filter !== "all" && t.kind !== filter) return false;
+    if (options?.prepOnly && !(t.bpm && t.bpm > 0)) return false;
+    if (key) {
+      const have = ((t.camelot || "") + " " + (t.musicalKey || "")).toLowerCase();
+      if (!have.includes(key)) return false;
+    }
+    if (options?.bpmMin !== undefined && !(t.bpm && t.bpm >= options.bpmMin))
+      return false;
+    if (options?.bpmMax !== undefined && !(t.bpm && t.bpm <= options.bpmMax))
+      return false;
     if (!q) return true;
     return (t.title + " " + t.artist).toLowerCase().includes(q);
   });
+}
+
+export type CrateSort = "title" | "bpm" | "key" | "artist";
+
+/** Sort a copy; unknown BPM/key always sorts last (never 0 BPM
+ * pretending to be the slowest track in the crate). */
+export function sortCrate(tracks: CrateTrack[], sort: CrateSort): CrateTrack[] {
+  const out = tracks.slice();
+  const byTitle = (x: CrateTrack, y: CrateTrack): number =>
+    x.title.localeCompare(y.title);
+  if (sort === "bpm")
+    out.sort((x, y) => (x.bpm || Infinity) - (y.bpm || Infinity) || byTitle(x, y));
+  else if (sort === "key")
+    out.sort(
+      (x, y) =>
+        camelotSortKey(x.camelot || "") - camelotSortKey(y.camelot || "") ||
+        byTitle(x, y),
+    );
+  else if (sort === "artist")
+    out.sort((x, y) => x.artist.localeCompare(y.artist) || byTitle(x, y));
+  else out.sort(byTitle);
+  return out;
+}
+
+export function camelotSortKey(code: string): number {
+  const m = /^(1[0-2]|[1-9])([AB])$/i.exec(code.trim());
+  if (!m) return 999;
+  return parseInt(m[1], 10) * 2 + (m[2].toUpperCase() === "B" ? 1 : 0);
+}
+
+/** Harmonic-mix compatibility: same code, ±1 same letter, or the
+ * relative major/minor (same number, other letter). */
+export function camelotCompatible(a: string, b: string): boolean {
+  const pa = /^(1[0-2]|[1-9])([AB])$/i.exec(a.trim());
+  const pb = /^(1[0-2]|[1-9])([AB])$/i.exec(b.trim());
+  if (!pa || !pb) return false;
+  const na = parseInt(pa[1], 10);
+  const nb = parseInt(pb[1], 10);
+  const la = pa[2].toUpperCase();
+  const lb = pb[2].toUpperCase();
+  if (na === nb) return true;
+  const diff = Math.min((na - nb + 12) % 12, (nb - na + 12) % 12);
+  return diff === 1 && la === lb;
+}
+
+const CAMELOT_BY_KEY: Record<string, string> = {
+  "a minor": "8A",
+  "e minor": "9A",
+  "b minor": "10A",
+  "f# minor": "11A",
+  "c# minor": "12A",
+  "g# minor": "1A",
+  "d# minor": "2A",
+  "a# minor": "3A",
+  "f minor": "4A",
+  "c minor": "5A",
+  "g minor": "6A",
+  "d minor": "7A",
+  "c major": "8B",
+  "g major": "9B",
+  "d major": "10B",
+  "a major": "11B",
+  "e major": "12B",
+  "b major": "1B",
+  "f# major": "2B",
+  "c# major": "3B",
+  "g# major": "4B",
+  "d# major": "5B",
+  "a# major": "6B",
+  "f major": "7B",
+  // Enharmonic spellings engines commonly emit.
+  "ab minor": "1A",
+  "eb minor": "2A",
+  "bb minor": "3A",
+  "db minor": "12A",
+  "gb major": "2B",
+  "db major": "3B",
+  "ab major": "4B",
+  "eb major": "5B",
+  "bb major": "6B",
+};
+
+/** Camelot code for a key name ("F# minor", "Am", "8A" passes
+ * through); "" when unknown — never invented. */
+export function camelotForKey(key: string): string {
+  const raw = key.trim();
+  if (/^(1[0-2]|[1-9])[AB]$/i.test(raw)) return raw.toUpperCase();
+  let norm = raw
+    .toLowerCase()
+    .replace(/\u266f/g, "#")
+    .replace(/\u266d/g, "b");
+  norm = norm.replace(/^([a-g][#b]?)m(in)?$/, "$1 minor");
+  norm = norm.replace(/^([a-g][#b]?)maj$/, "$1 major");
+  if (/^[a-g][#b]?$/.test(norm)) norm += " major";
+  return CAMELOT_BY_KEY[norm] || "";
+}
+
+/** Merge remembered deck-load analysis into crate rows. */
+export function applyLibraryPrep(
+  tracks: CrateTrack[],
+  prep: Record<string, TrackPrep>,
+): CrateTrack[] {
+  return tracks.map((t) => {
+    const p = prep[t.source];
+    if (!p) return t;
+    return {
+      ...t,
+      bpm: p.bpm || t.bpm,
+      musicalKey: p.musicalKey || t.musicalKey,
+      camelot: p.camelot || camelotForKey(p.musicalKey) || t.camelot,
+    };
+  });
+}
+
+/** One-line prep summary for a crate row. */
+export function prepLabel(t: CrateTrack): string {
+  const bits: string[] = [];
+  if (t.bpm) bits.push(t.bpm.toFixed(1) + " BPM");
+  const code = t.camelot || camelotForKey(t.musicalKey || "");
+  if (code) bits.push(code + (t.musicalKey ? " " + t.musicalKey : ""));
+  else if (t.musicalKey) bits.push(t.musicalKey);
+  return bits.length > 0 ? bits.join(" \u00b7 ") : "BPM/key analysed on deck load";
 }
 
 // --- `sevyn music dj …` command builders --------------------------
@@ -694,7 +1067,8 @@ export function djStatusCommand(): string {
 }
 /** Station track id from "station:<id>" or a track-file URL. */
 export function stationTrackId(source: string): string {
-  const m = /^station:(\d+)$/.exec(source) || /\/api\/tracks\/(\d+)\/file(?:\?|$)/.exec(source);
+  const m =
+    /^station:(\d+)$/.exec(source) || /\/api\/tracks\/(\d+)\/file(?:\?|$)/.exec(source);
   return m ? m[1] : "";
 }
 
@@ -740,8 +1114,15 @@ export function djChannelCommand(deck: DeckId, percent: number): string {
 /** All three bands every time (audiod DJEQ takes low/mid/high). */
 export function djEqCommand(deck: DeckId, eq: Record<EqBand, number>): string {
   return (
-    DJ + " eq " + deck + " " + num1(clampDb(eq.low)) + " " +
-    num1(clampDb(eq.mid)) + " " + num1(clampDb(eq.high))
+    DJ +
+    " eq " +
+    deck +
+    " " +
+    num1(clampDb(eq.low)) +
+    " " +
+    num1(clampDb(eq.mid)) +
+    " " +
+    num1(clampDb(eq.high))
   );
 }
 export function djFilterCommand(deck: DeckId, value: number): string {
@@ -753,13 +1134,14 @@ export function djCrossfaderCommand(
   position: number,
   curve?: "smooth" | "sharp",
 ): string {
-  const base =
-    DJ + " crossfader " + String(Math.round(clamp(position, 0, 1) * 100));
+  const base = DJ + " crossfader " + String(Math.round(clamp(position, 0, 1) * 100));
   return curve ? base + " " + curve : base;
 }
 export function djCueSetCommand(deck: DeckId, seconds?: number): string {
   return (
-    DJ + " cue-set " + deck +
+    DJ +
+    " cue-set " +
+    deck +
     (seconds === undefined ? "" : " " + num1(Math.max(0, seconds)))
   );
 }
@@ -780,11 +1162,52 @@ export function djWaveCommand(deck: DeckId): string {
 export function djMasterCommand(percent: number): string {
   return DJ + " master " + String(Math.round(clampPercent(percent)));
 }
-export function djFxCommand(name: FxName, on: boolean, amount: number): string {
-  return (
-    DJ + " fx " + name + " " + (on ? "on" : "off") + " " +
-    String(Math.round(clampPercent(amount)))
-  );
+function fxUnitCommand(
+  unit: "fx" | "fx2",
+  name: FxName,
+  on: boolean,
+  amount: number,
+  assign?: FxAssign,
+  division?: FxDivision,
+): string {
+  let cmd =
+    DJ +
+    " " +
+    unit +
+    " " +
+    name +
+    " " +
+    (on ? "on" : "off") +
+    " " +
+    String(Math.round(clampPercent(amount)));
+  if (assign) cmd += " " + assign;
+  if (division) cmd += " beat " + division;
+  return cmd;
+}
+export function djFxCommand(
+  name: FxName,
+  on: boolean,
+  amount: number,
+  assign?: FxAssign,
+  division?: FxDivision,
+): string {
+  return fxUnitCommand("fx", name, on, amount, assign, division);
+}
+/** Second independent FX unit (DJFX2). */
+export function djFx2Command(
+  name: FxName,
+  on: boolean,
+  amount: number,
+  assign?: FxAssign,
+  division?: FxDivision,
+): string {
+  return fxUnitCommand("fx2", name, on, amount, assign, division);
+}
+export function djFxAssignCommand(assign: FxAssign): string {
+  return DJ + " fx-assign " + assign;
+}
+export function djFxDivisionCommand(division: FxDivision): string {
+  return DJ + " fx-division " + division;
 }
 export function djFxAmountCommand(percent: number): string {
   return DJ + " fx-amount " + String(Math.round(clampPercent(percent)));
@@ -803,8 +1226,13 @@ export function liveChunkUrl(session: string): string {
 }
 export function djBroadcastCommand(session: string, token: string): string {
   return (
-    DJ + " broadcast " + quoteArg(liveChunkUrl(session)) + " " +
-    quoteArg(session) + " " + quoteArg(token)
+    DJ +
+    " broadcast " +
+    quoteArg(liveChunkUrl(session)) +
+    " " +
+    quoteArg(session) +
+    " " +
+    quoteArg(token)
   );
 }
 export function djBroadcastOffCommand(): string {
@@ -812,6 +1240,197 @@ export function djBroadcastOffCommand(): string {
 }
 export function djStopCommand(): string {
   return DJ + " stop";
+}
+
+// --- 1.4.0 premium radio-DJ verbs (engine forms) -------------------
+const onOff = (on: boolean): string => (on ? "on" : "off");
+
+export function djMicCommand(on: boolean): string {
+  return DJ + " mic " + onOff(on);
+}
+/** Mic channel level, 0..150. */
+export function djMicLevelCommand(level: number): string {
+  return DJ + " mic level " + String(Math.round(clamp(level, 0, 150)));
+}
+export function djMicTalkoverCommand(on: boolean): string {
+  return DJ + " mic talkover " + onOff(on);
+}
+/** Talkover duck depth, percent of the music bus (0..100). */
+export function djMicDuckCommand(percent: number): string {
+  return DJ + " mic duck " + String(Math.round(clampPercent(percent)));
+}
+export function djKeyLockCommand(deck: DeckId, on: boolean): string {
+  return DJ + " keylock " + deck + " " + onOff(on);
+}
+export function djKeyShiftCommand(deck: DeckId, semitones: number): string {
+  return DJ + " keyshift " + deck + " " + String(Math.round(clamp(semitones, -12, 12)));
+}
+/** Platter drag: signed seconds of track to scrub by. */
+export function djJogCommand(deck: DeckId, deltaSec: number): string {
+  return (
+    DJ + " jog " + deck + " " + String(Math.round(clamp(deltaSec, -30, 30) * 1000) / 1000)
+  );
+}
+/** Momentary tempo bend: pct for ms (0 pct cancels a held bend). */
+export function djNudgeCommand(deck: DeckId, pct: number, ms = 500): string {
+  return (
+    DJ +
+    " nudge " +
+    deck +
+    " " +
+    num1(clamp(pct, -25, 25)) +
+    " " +
+    String(Math.round(clamp(ms, 10, 5000)))
+  );
+}
+export function djSlipCommand(deck: DeckId, on: boolean): string {
+  return DJ + " slip " + deck + " " + onOff(on);
+}
+export function djReverseCommand(deck: DeckId, on: boolean): string {
+  return DJ + " reverse " + deck + " " + onOff(on);
+}
+export function djQuantizeCommand(deck: DeckId, on: boolean): string {
+  return DJ + " quantize " + deck + " " + onOff(on);
+}
+/** PFL monitor solo: a deck, or null for the full mix. */
+export function djPflCommand(deck: DeckId | null): string {
+  return DJ + " pfl " + (deck === null ? "off" : deck);
+}
+export function djBeatJumpCommand(deck: DeckId, beats: number): string {
+  return DJ + " beatjump " + deck + " " + num1(clamp(beats, -64, 64));
+}
+export function djBeatgridSetCommand(
+  deck: DeckId,
+  bpm: number,
+  offsetSec: number,
+): string {
+  return (
+    DJ +
+    " beatgrid " +
+    deck +
+    " set " +
+    num1(clamp(bpm, 40, 240)) +
+    " " +
+    String(Math.round(Math.max(0, offsetSec) * 1000) / 1000)
+  );
+}
+export function djBeatgridHalveCommand(deck: DeckId): string {
+  return DJ + " beatgrid " + deck + " halve";
+}
+export function djBeatgridDoubleCommand(deck: DeckId): string {
+  return DJ + " beatgrid " + deck + " double";
+}
+export function djBeatgridShiftCommand(deck: DeckId, deltaSec: number): string {
+  return (
+    DJ +
+    " beatgrid " +
+    deck +
+    " shift " +
+    String(Math.round(clamp(deltaSec, -1, 1) * 1000) / 1000)
+  );
+}
+export function djAutomixCommand(on: boolean): string {
+  return DJ + " automix " + onOff(on);
+}
+export function djAutomixNextCommand(): string {
+  return DJ + " automix next";
+}
+export function djAutomixModeCommand(mode: AutomixMode): string {
+  return DJ + " automix mode " + mode;
+}
+export function djAutomixCrossfadeCommand(seconds: number): string {
+  return DJ + " automix crossfade " + num1(clamp(seconds, 0, 60));
+}
+export function djAutomixFadeCommand(seconds: number): string {
+  return DJ + " automix fade " + num1(clamp(seconds, 0, 60));
+}
+/** Jingle spliced into automix every N songs; "" clears it. */
+export function djAutomixJinglePathCommand(path: string): string {
+  return path ? DJ + " automix jingle " + quoteArg(path) : DJ + " automix jingle off";
+}
+export function djAutomixJingleCommand(every: number): string {
+  const n = Math.round(clamp(every, 0, 50));
+  return DJ + " automix jingle-every " + String(n);
+}
+/** Queue a crate track; station tracks ride the track-file URL +
+ * login token exactly like a deck load (the engine stores the
+ * token per queue item for the preload and never reports it). */
+export function djAutomixQueueAddCommand(track: CrateTrack, token?: string): string {
+  const id = track.kind === "station" ? stationTrackId(track.source) : "";
+  if (id) {
+    let cmd = DJ + " autoqueue add " + quoteArg(trackFileUrl(id));
+    if (token) cmd += " " + quoteArg(token);
+    return cmd;
+  }
+  return DJ + " autoqueue add " + quoteArg(track.source);
+}
+export function djAutomixQueueRemoveCommand(index: number): string {
+  return DJ + " autoqueue remove " + String(Math.max(0, Math.floor(index)));
+}
+export function djAutomixQueueClearCommand(): string {
+  return DJ + " autoqueue clear";
+}
+const cartSlot = (slot: number): string => String(clamp(Math.floor(slot), 1, CART_COUNT));
+/** The cart wall is the engine sampler (DJSAMPLER). */
+export function djCartAssignCommand(slot: number, path: string): string {
+  return DJ + " sampler load " + cartSlot(slot) + " " + quoteArg(path);
+}
+export function djCartPlayCommand(slot: number): string {
+  return DJ + " sampler play " + cartSlot(slot);
+}
+export function djCartStopCommand(slot: number): string {
+  return DJ + " sampler stop " + cartSlot(slot);
+}
+export function djCartClearCommand(slot: number): string {
+  return DJ + " sampler clear " + cartSlot(slot);
+}
+export function djCartModeCommand(slot: number, mode: "oneshot" | "loop"): string {
+  return DJ + " sampler mode " + cartSlot(slot) + " " + mode;
+}
+export function djCartGainCommand(slot: number, gain: number): string {
+  return (
+    DJ + " sampler gain " + cartSlot(slot) + " " + String(Math.round(clamp(gain, 0, 150)))
+  );
+}
+export function djLimiterCommand(on: boolean, ceilingDb?: number): string {
+  return (
+    DJ +
+    " limiter " +
+    onOff(on) +
+    (ceilingDb === undefined ? "" : " " + num1(clamp(ceilingDb, -12, 0)))
+  );
+}
+export function djLimiterCeilingCommand(on: boolean, db: number): string {
+  return djLimiterCommand(on, db);
+}
+export function djCompCommand(on: boolean, thresholdDb?: number, ratio?: number): string {
+  let cmd = DJ + " comp " + onOff(on);
+  if (thresholdDb !== undefined) cmd += " " + num1(clamp(thresholdDb, -60, 0));
+  if (thresholdDb !== undefined && ratio !== undefined)
+    cmd += " " + num1(clamp(ratio, 1, 20));
+  return cmd;
+}
+export function djAgcCommand(on: boolean, targetDb?: number): string {
+  return (
+    DJ +
+    " agc " +
+    onOff(on) +
+    (targetDb === undefined ? "" : " " + num1(clamp(targetDb, -24, -6)))
+  );
+}
+export function djAgcTargetCommand(on: boolean, db: number): string {
+  return djAgcCommand(on, db);
+}
+/** Record the stereo mix bus to a WAV (never overwrites). */
+export function djRecordCommand(path: string | null): string {
+  return path ? DJ + " record-mix " + quoteArg(path) : DJ + " record-mix off";
+}
+export function djHistoryClearCommand(): string {
+  return DJ + " history clear";
+}
+/** Full set history (status carries only the last 20). */
+export function djHistoryCommand(): string {
+  return DJ + " history";
 }
 
 // --- ON AIR live-session API (the app half of broadcast) ----------
@@ -838,6 +1457,59 @@ export function parseLiveSession(json: Record<string, unknown> | null): string {
 }
 
 // --- reply parsing --------------------------------------------------
+
+// --- additive DJSTATUS parsing helpers (all fields optional) -------
+function obj(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null;
+}
+function optNum(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+function firstNum(r: Record<string, unknown>, keys: string[]): number | null {
+  for (const k of keys) {
+    const v = optNum(r[k]);
+    if (v !== null) return v;
+  }
+  return null;
+}
+function firstBool(r: Record<string, unknown>, keys: string[]): boolean {
+  for (const k of keys) if (typeof r[k] === "boolean") return r[k] as boolean;
+  return false;
+}
+function firstStr(r: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) if (typeof r[k] === "string" && r[k]) return r[k] as string;
+  return "";
+}
+/** Meter from {peakDb,rmsDb}, {peak,rms} (linear 0..1 converted),
+ * or a bare number (dB when <= 0, else linear). Nulls when absent. */
+export function parseMeter(raw: unknown): MeterLevel {
+  const toDb = (v: number, isDb: boolean): number =>
+    isDb ? clamp(v, -90, 12) : v <= 0 ? -90 : clamp(20 * Math.log10(v), -90, 12);
+  if (typeof raw === "number" && Number.isFinite(raw))
+    return { peakDb: toDb(raw, raw <= 0), rmsDb: null };
+  const r = obj(raw);
+  if (!r) return emptyMeter();
+  const peakDb = optNum(r.peakDb) ?? optNum(r.peakDB);
+  const rmsDb = optNum(r.rmsDb) ?? optNum(r.rmsDB);
+  const peak = optNum(r.peak);
+  const rms = optNum(r.rms);
+  return {
+    peakDb:
+      peakDb !== null
+        ? clamp(peakDb, -90, 12)
+        : peak !== null
+          ? toDb(peak, peak <= 0)
+          : null,
+    rmsDb:
+      rmsDb !== null ? clamp(rmsDb, -90, 12) : rms !== null ? toDb(rms, rms <= 0) : null,
+  };
+}
+function prepSourceKey(raw: string): string {
+  const id = stationTrackId(raw);
+  return id ? "station:" + id : raw;
+}
 
 function parseDeck(raw: unknown): DeckState {
   const deck = emptyDeckState();
@@ -881,8 +1553,7 @@ function parseDeck(raw: unknown): DeckState {
     deck.loopEndSec = Math.max(0, num(loop.endSec));
   }
   deck.pitch = clamp(num(r.pitchPct), -50, 50);
-  deck.channel =
-    typeof r.channel === "number" ? clampPercent(r.channel) : 100;
+  deck.channel = typeof r.channel === "number" ? clampPercent(r.channel) : 100;
   if (Array.isArray(r.eqDb)) {
     deck.eq = {
       low: clampDb(num(r.eqDb[0])),
@@ -891,6 +1562,19 @@ function parseDeck(raw: unknown): DeckState {
     };
   }
   deck.filter = clampFilter(num(r.filter));
+  // 1.4.0 additive deck fields (absent on older engines).
+  deck.musicalKey = firstStr(r, ["key", "musicalKey"]);
+  deck.camelot = firstStr(r, ["camelot"]).toUpperCase() || camelotForKey(deck.musicalKey);
+  deck.keyConfidence = clamp(num(r.keyConfidence), 0, 1);
+  deck.effectiveKey = firstStr(r, ["effectiveKey"]) || deck.musicalKey;
+  deck.effectiveCamelot = firstStr(r, ["effectiveCamelot"]).toUpperCase() || deck.camelot;
+  deck.keyLock = r.keyLock === true;
+  deck.keyShift = Math.round(clamp(num(r.keyShift), -12, 12));
+  deck.slip = r.slip === true;
+  deck.reverse = r.reverse === true;
+  deck.quantize = r.quantize === true;
+  // Deck peak/rms are linear 0..1 on the deck object itself.
+  deck.meter = parseMeter({ peak: r.peak, rms: r.rms });
   return deck;
 }
 
@@ -900,9 +1584,7 @@ function parseDeck(raw: unknown): DeckState {
 export function parseDjStatus(json: Record<string, unknown> | null): DjState | null {
   if (!json || typeof json !== "object") return null;
   const root =
-    json.dj && typeof json.dj === "object"
-      ? (json.dj as Record<string, unknown>)
-      : json;
+    json.dj && typeof json.dj === "object" ? (json.dj as Record<string, unknown>) : json;
   if (!Array.isArray(root.decks)) return null;
   const state = emptyDjState();
   const broadcast =
@@ -915,9 +1597,7 @@ export function parseDjStatus(json: Record<string, unknown> | null): DjState | n
   state.broadcastError = broadcast ? str(broadcast.error) : "";
   // audiod xfader -100 (A) .. +100 (B) → UI 0..1.
   state.crossfader =
-    typeof root.xfader === "number"
-      ? clamp((root.xfader + 100) / 200, 0, 1)
-      : 0.5;
+    typeof root.xfader === "number" ? clamp((root.xfader + 100) / 200, 0, 1) : 0.5;
   state.crossfaderCurve = root.xfaderCurve === "sharp" ? "sharp" : "smooth";
   if (typeof root.master === "number") state.master = clampPercent(root.master);
   if (root.fx && typeof root.fx === "object") {
@@ -929,7 +1609,234 @@ export function parseDjStatus(json: Record<string, unknown> | null): DjState | n
   }
   state.padNames = DEFAULT_PAD_NAMES.slice();
   state.decks = { a: parseDeck(root.decks[0]), b: parseDeck(root.decks[1]) };
+
+  // --- 1.4.0 additive sections; each optional, each recorded in
+  // `reported` so mergeDjState can keep prior state for sections
+  // an older/partial status doesn't mention.
+  const parseFxUnit = (
+    raw: unknown,
+  ): { type: string; assign: FxAssign; wet: number; division: FxDivision } | null => {
+    const fx = obj(raw);
+    if (!fx) return null;
+    const assignRaw = firstStr(fx, ["assign"]).toLowerCase();
+    const assign: FxAssign = assignRaw === "a" || assignRaw === "b" ? assignRaw : "both";
+    const beatDiv = optNum(fx.beatDiv);
+    const division: FxDivision =
+      beatDiv === null || beatDiv <= 0
+        ? "off"
+        : beatDiv === 0.25
+          ? "1/4"
+          : beatDiv === 0.5
+            ? "1/2"
+            : beatDiv === 0.75
+              ? "3/4"
+              : beatDiv === 1
+                ? "1"
+                : beatDiv === 2
+                  ? "2"
+                  : beatDiv === 4
+                    ? "4"
+                    : "off";
+    return {
+      type: str(fx.type),
+      assign,
+      wet: typeof fx.wet === "number" ? clampPercent(fx.wet) : 50,
+      division,
+    };
+  };
+  const fxUnit = parseFxUnit(root.fx);
+  if (fxUnit) {
+    state.fxAssign = fxUnit.assign;
+    state.fxDivision = fxUnit.division;
+    state.reported.push("fx");
+  }
+  const fx2Unit = parseFxUnit(root.fx2);
+  if (fx2Unit) {
+    for (const name of FX_NAMES) state.fx2[name] = fx2Unit.type === name;
+    state.fx2Amount = fx2Unit.wet;
+    state.reported.push("fx2");
+  }
+  const mic = obj(root.mic);
+  if (mic) {
+    state.mic = {
+      on: mic.on === true,
+      level: typeof mic.level === "number" ? clamp(mic.level, 0, 150) : 100,
+      talkover: mic.talkover === true,
+      duck: typeof mic.duck === "number" ? clampPercent(mic.duck) : 60,
+      ducking: clamp(num(mic.ducking), 0, 1),
+      error: str(mic.error),
+    };
+    state.reported.push("mic");
+  }
+  const meters = obj(root.meters);
+  if (meters) {
+    const deckPeak = Array.isArray(meters.deckPeak) ? meters.deckPeak : [];
+    const deckRms = Array.isArray(meters.deckRms) ? meters.deckRms : [];
+    const master = parseMeter({
+      peak: meters.masterPeak,
+      rms: meters.masterRms,
+    });
+    state.meters = {
+      a: parseMeter({ peak: deckPeak[0], rms: deckRms[0] }),
+      b: parseMeter({ peak: deckPeak[1], rms: deckRms[1] }),
+      master,
+      mic: parseMeter({ peak: meters.micPeak }),
+      // Broadcast posts this same post-dynamics mix bus.
+      broadcast: master,
+    };
+    state.reported.push("meters");
+  }
+  if (state.meters.a.peakDb === null) state.meters.a = state.decks.a.meter;
+  if (state.meters.b.peakDb === null) state.meters.b = state.decks.b.meter;
+  if (state.meters.master.peakDb === null && typeof root.peak === "number") {
+    state.meters.master = parseMeter({ peak: root.peak, rms: root.rms });
+    state.meters.broadcast = state.meters.master;
+  }
+  if (state.meters.mic.peakDb === null && mic && typeof mic.peak === "number")
+    state.meters.mic = parseMeter({ peak: mic.peak });
+
+  const dynamics = obj(root.dynamics);
+  if (dynamics) {
+    const limiter = obj(dynamics.limiter);
+    const comp = obj(dynamics.compressor);
+    const agc = obj(dynamics.agc);
+    state.masterChain = {
+      limiter: limiter ? limiter.on === true : true,
+      ceilingDb: clamp((limiter ? optNum(limiter.ceilingDb) : null) ?? -0.3, -12, 0),
+      comp: comp ? comp.on === true : false,
+      compThresholdDb: clamp((comp ? optNum(comp.thresholdDb) : null) ?? -18, -60, 0),
+      compRatio: clamp((comp ? optNum(comp.ratio) : null) ?? 3, 1, 20),
+      agc: agc ? agc.on === true : false,
+      targetDb: clamp((agc ? optNum(agc.targetDb) : null) ?? -14, -24, -6),
+      gainReductionDb: meters ? optNum(meters.gainReductionDb) : null,
+    };
+    state.reported.push("masterChain");
+  }
+  const automix = obj(root.automix);
+  if (automix) {
+    const queue: QueueItem[] = [];
+    if (Array.isArray(automix.queue)) {
+      for (const item of automix.queue) {
+        const r = obj(item);
+        if (!r) continue;
+        const source = prepSourceKey(firstStr(r, ["path", "source", "url"]));
+        if (!source) continue;
+        const stationId = stationTrackId(source);
+        queue.push({
+          source,
+          title: stationId
+            ? "Station track " + stationId
+            : (source.split("/").pop() || source).replace(/\.[a-z0-9]+$/i, ""),
+          artist: "",
+          jingle: r.jingle === true,
+        });
+      }
+    }
+    const modeRaw = firstStr(automix, ["mode"]);
+    state.automix = {
+      enabled: automix.on === true,
+      mode: modeRaw === "fade" || modeRaw === "cut" ? modeRaw : "crossfade",
+      crossfadeSec: clamp(optNum(automix.crossfadeSec) ?? 8, 0, 60),
+      fadeSec: clamp(optNum(automix.fadeSec) ?? 4, 0, 60),
+      jinglePath: str(automix.jinglePath),
+      jingleEvery: Math.max(0, Math.round(num(automix.jingleEvery))),
+      queue,
+      state: str(automix.state),
+      error: str(automix.error),
+    };
+    state.reported.push("automix");
+  }
+  const sampler = obj(root.sampler);
+  if (sampler && Array.isArray(sampler.slots)) {
+    sampler.slots.slice(0, CART_COUNT).forEach((item, i) => {
+      const r = obj(item);
+      if (!r) return;
+      const source = r.loaded === true ? str(r.path) : "";
+      state.carts[i] = {
+        slot: i + 1,
+        name: source ? (source.split("/").pop() || "").replace(/\.[a-z0-9]+$/i, "") : "",
+        source,
+        mode: r.loop === true ? "loop" : "oneshot",
+        gain: typeof r.gain === "number" ? clamp(r.gain, 0, 150) : 100,
+        playing: r.playing === true,
+      };
+    });
+    state.reported.push("carts");
+  }
+  const record = obj(root.record);
+  if (record) {
+    state.record = {
+      active: record.active === true,
+      path: str(record.path),
+      elapsedSec: Math.max(0, num(record.durationSec)),
+    };
+    state.reported.push("record");
+  }
+  if (Array.isArray(root.history)) {
+    state.history = parseHistoryEntries(root.history);
+    state.reported.push("history");
+  }
+  const pfl = obj(root.pfl);
+  if (pfl) {
+    const deckRaw = str(pfl.deck).toLowerCase();
+    state.pflDeck = deckRaw === "a" || deckRaw === "b" ? deckRaw : null;
+    state.decks.a.pfl = state.pflDeck === "a";
+    state.decks.b.pfl = state.pflDeck === "b";
+    state.reported.push("pfl");
+  }
   return state;
+}
+
+/** History entries from DJSTATUS/DJHISTORY ({path,deck,startedAt,
+ * bpm,key,camelot}); station URLs read back as "station:<id>". */
+export function parseHistoryEntries(raw: unknown): HistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HistoryEntry[] = [];
+  for (const item of raw) {
+    const r = obj(item);
+    if (!r) continue;
+    const path = str(r.path);
+    if (!path) continue;
+    const stationId = stationTrackId(path);
+    const startedAt = optNum(r.startedAt);
+    out.push({
+      title: stationId
+        ? "Station track " + stationId
+        : (path.split("/").pop() || path).replace(/\.[a-z0-9]+$/i, ""),
+      artist: "",
+      deck: str(r.deck),
+      at:
+        startedAt && startedAt > 0
+          ? new Date(startedAt * 1000).toLocaleTimeString([], {
+              hour: "numeric",
+              minute: "2-digit",
+            })
+          : "",
+      bpm: Math.max(0, num(r.bpm)),
+      musicalKey: str(r.key),
+      camelot: str(r.camelot).toUpperCase(),
+    });
+  }
+  return out;
+}
+
+/** Parse a `dj history` reply ({ok:true,history:[…]} — no decks,
+ * so parseDjStatus rightly rejects it). Null on refusal. */
+export function parseHistoryReply(code: number, out: string): HistoryEntry[] | null {
+  let json: Record<string, unknown> | null = null;
+  for (const line of out.trim().split("\n").reverse()) {
+    try {
+      const parsed: unknown = JSON.parse(line.trim());
+      if (parsed && typeof parsed === "object") {
+        json = parsed as Record<string, unknown>;
+        break;
+      }
+    } catch {
+      // keep looking
+    }
+  }
+  if (!json || code !== 0 || json.ok !== true) return null;
+  return parseHistoryEntries(json.history);
 }
 
 /** Adopt engine truth without losing crate metadata audiod can't
@@ -938,8 +1845,7 @@ export function parseDjStatus(json: Record<string, unknown> | null): DjState | n
  * knew). A different track takes the engine's fields as-is. */
 export function mergeDjState(prev: DjState, next: DjState): DjState {
   const mergeDeck = (before: DeckState, after: DeckState): DeckState => {
-    if (!after.loaded || !before.loaded || before.source !== after.source)
-      return after;
+    if (!after.loaded || !before.loaded || before.source !== after.source) return after;
     return {
       ...after,
       title: after.title || before.title,
@@ -947,15 +1853,63 @@ export function mergeDjState(prev: DjState, next: DjState): DjState {
       bpm: after.bpm || before.bpm,
       bpmConfidence: after.bpm ? after.bpmConfidence : before.bpmConfidence,
       musicalKey: after.musicalKey || before.musicalKey,
+      camelot: after.camelot || before.camelot,
+      effectiveKey: after.effectiveKey || before.effectiveKey,
+      effectiveCamelot: after.effectiveCamelot || before.effectiveCamelot,
       peaks: after.peaks.length > 0 ? after.peaks : before.peaks,
     };
   };
+  const has = (section: string): boolean => next.reported.includes(section);
+  const decks = {
+    a: mergeDeck(prev.decks.a, next.decks.a),
+    b: mergeDeck(prev.decks.b, next.decks.b),
+  };
+  if (next.reported.length === 0) {
+    // Older engine status: don't let its silence undo 1.4.0
+    // optimistic toggles the engine never reported on.
+    for (const id of ["a", "b"] as DeckId[]) {
+      decks[id] = {
+        ...decks[id],
+        keyLock: prev.decks[id].keyLock,
+        keyShift: prev.decks[id].keyShift,
+        slip: prev.decks[id].slip,
+        reverse: prev.decks[id].reverse,
+        quantize: prev.decks[id].quantize,
+        pfl: prev.decks[id].pfl,
+        camelot: decks[id].camelot || prev.decks[id].camelot,
+      };
+    }
+  }
+  // Remember deck-load analysis per source so the crate can show
+  // BPM/key and sort/filter by it after a track has loaded once.
+  const libraryPrep = { ...prev.libraryPrep };
+  for (const id of ["a", "b"] as DeckId[]) {
+    const deck = decks[id];
+    if (deck.loaded && deck.source && (deck.bpm > 0 || deck.camelot)) {
+      libraryPrep[deck.source] = {
+        bpm: deck.bpm,
+        musicalKey: deck.musicalKey,
+        camelot: deck.camelot,
+        prepared: true,
+      };
+    }
+  }
   return {
     ...next,
-    decks: {
-      a: mergeDeck(prev.decks.a, next.decks.a),
-      b: mergeDeck(prev.decks.b, next.decks.b),
-    },
+    decks,
+    fxAssign: has("fx") ? next.fxAssign : prev.fxAssign,
+    fxDivision: has("fx") ? next.fxDivision : prev.fxDivision,
+    fx2: has("fx2") ? next.fx2 : prev.fx2,
+    fx2Amount: has("fx2") ? next.fx2Amount : prev.fx2Amount,
+    mic: has("mic") ? next.mic : prev.mic,
+    meters: has("meters") ? next.meters : prev.meters,
+    masterChain: has("masterChain") ? next.masterChain : prev.masterChain,
+    automix: has("automix") ? next.automix : prev.automix,
+    carts: has("carts") ? next.carts : prev.carts,
+    record: has("record") ? next.record : prev.record,
+    history: has("history") ? next.history : prev.history,
+    pflDeck: has("pfl") ? next.pflDeck : prev.pflDeck,
+    libraryPrep,
   };
 }
 
