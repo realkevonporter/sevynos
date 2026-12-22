@@ -1,4 +1,4 @@
-// Sevyn Radio — DJ controls (1.3.1): real draggable sliders,
+// Sevyn Radio — DJ controls (1.4.0): real draggable sliders,
 // Skia waveform, SVG platter.
 //
 // The 1.1/1.2 mixer used tap-segment sliders because a Fabric
@@ -447,5 +447,121 @@ export function EqCurveSvg(props: {
       <Circle cx={130} cy={y(props.mid)} r={4} fill={props.color} />
       <Circle cx={230} cy={y(props.high)} r={4} fill={props.color} />
     </Svg>
+  );
+}
+
+/** Real level meter over engine-reported dBFS (peak bar + RMS
+ * body). Null levels render an empty scale with an honest
+ * readout — never an invented bouncing bar. */
+export function LevelMeter(props: {
+  label: string;
+  peakDb: number | null;
+  rmsDb: number | null;
+  color: string;
+}): React.ReactElement {
+  const frac = (db: number | null): number =>
+    db === null ? 0 : clamp((db + 60) / 60, 0, 1);
+  const peak = frac(props.peakDb);
+  const rms = frac(props.rmsDb);
+  const clipping = props.peakDb !== null && props.peakDb > -1;
+  const segments = 24;
+  return (
+    <View style={{ marginTop: 8 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 11,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            color: clipping ? "#FF5D73" : "#A79FC0",
+          }}
+        >
+          {props.label}
+          {clipping ? "  CLIP" : ""}
+        </Text>
+        <Text style={{ fontSize: 11, color: "#F4F1FF", fontWeight: "bold" }}>
+          {props.peakDb === null
+            ? "— dB"
+            : props.peakDb.toFixed(1) +
+              " dB" +
+              (props.rmsDb !== null ? " · RMS " + props.rmsDb.toFixed(1) : "")}
+        </Text>
+      </View>
+      <View
+        accessibilityLabel={
+          props.label +
+          " level " +
+          (props.peakDb === null ? "not reported" : props.peakDb.toFixed(1) + " dB")
+        }
+        style={{ flexDirection: "row", marginTop: 4 }}
+      >
+        {Array.from({ length: segments }, (_, i) => {
+          const at = (i + 1) / segments;
+          const lit = at <= peak;
+          const body = at <= rms;
+          const segColor = at > 0.98 ? "#FF5D73" : at > 0.85 ? "#FFB648" : props.color;
+          return (
+            <View
+              key={i}
+              style={{
+                flex: 1,
+                height: 10,
+                borderRadius: 2,
+                marginRight: i === segments - 1 ? 0 : 2,
+                backgroundColor: lit ? segColor : "#241647",
+                opacity: lit ? (body ? 1 : 0.55) : 0.5,
+              }}
+            />
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+/** Jog/scratch surface: horizontal platter drag scrubs the deck
+ * (180 px = 1 second of track). Claims the responder so the page
+ * ScrollView can't steal the scratch. Deltas stream to the
+ * engine as `dj jog` commands via onJog. */
+export function JogWheel(props: {
+  label: string;
+  onJog: (deltaSec: number, phase: SliderPhase) => void;
+  children: React.ReactNode;
+}): React.ReactElement {
+  const propsRef = React.useRef(props);
+  propsRef.current = props;
+  const lastXRef = React.useRef(0);
+  const gesture = React.useMemo(() => {
+    const pan = Gesture.Pan()
+      .minDistance(2)
+      .onBegin((e) => {
+        lastXRef.current = e.x;
+      })
+      .onUpdate((e) => {
+        const dx = e.x - lastXRef.current;
+        lastXRef.current = e.x;
+        if (dx !== 0) propsRef.current.onJog(dx / 180, "drag");
+      })
+      .onEnd(() => propsRef.current.onJog(0, "end"));
+    return pan;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <GestureDetector gesture={gesture}>
+      <View
+        accessibilityLabel={props.label + " jog wheel — drag to scratch"}
+        onStartShouldSetResponder={() => true}
+        onMoveShouldSetResponder={() => true}
+        onResponderTerminationRequest={() => false}
+      >
+        {props.children}
+      </View>
+    </GestureDetector>
   );
 }

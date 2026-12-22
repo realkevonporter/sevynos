@@ -566,8 +566,15 @@ static void print_usage(FILE *f)
             "                              eject a|b, seek/pitch/channel/\n"
             "                              eq/filter a|b, crossfader\n"
             "                              0..100 [smooth|sharp], master,\n"
-            "                              fx, fx-amount, fx-param, pad\n"
-            "                              1..6, broadcast, stop (JSON)\n"
+            "                              fx/fx2, fx-amount, fx-param,\n"
+            "                              pad 1..6, mic, automix,\n"
+            "                              autoqueue, sampler,\n"
+            "                              record-mix, history, limiter,\n"
+            "                              comp, agc, pfl, keylock,\n"
+            "                              keyshift, jog, nudge, slip,\n"
+            "                              reverse, quantize, beatgrid,\n"
+            "                              beatjump, broadcast, stop\n"
+            "                              (JSON)\n"
             "  sevyn cast [--socket <path>] <verb>\n"
             "                              talk to a castd other than the\n"
             "                              system one (harness socket)\n"
@@ -10994,14 +11001,40 @@ static int audio_roundtrip(const char *cmd)
  *                                   DJFX off BOTH <wet> (off only
  *                                   when that FX is the active one;
  *                                   otherwise a no-op status reply)
- *   fx <phaser|gate|crush> …     -> honest unsupported error (the
- *                                   engine has no such effect)
- *   fx-amount <0..100>           -> DJFX <current type> BOTH <wet>
- *                                   (type read via DJSTATUS; wet is
- *                                   stored even while FX is off)
- *   fx-param <value>             -> DJFX <current type> BOTH <wet>
- *                                   <param> (echo delay ms / reverb
- *                                   decay / flanger rate Hz)
+ *   fx <phaser|gate|crush> …     -> DJFX (insert effects; same
+ *                                   on|off [wet] [a|b|both] [param]
+ *                                   [beat <div>] form)
+ *   fx2 <name> on|off …          -> DJFX2 (second FX unit)
+ *   mic on|off|level|duck|talkover -> DJMIC (talkover channel)
+ *   automix … / autoqueue …      -> DJAUTOMIX / DJAUTOQUEUE
+ *   sampler …                    -> DJSAMPLER (cart pads)
+ *   record-mix <path>|off        -> DJRECORD (stereo mix WAV)
+ *   history [clear]              -> DJHISTORY (set history)
+ *   limiter|comp|agc …           -> DJLIMITER|DJCOMP|DJAGC
+ *   pfl a|b|off                  -> DJPFL (monitor solo)
+ *   keylock|quantize|slip|reverse a|b on|off
+ *   keyshift|key|jog|nudge|beatjump|beatgrid|track a|b …
+ *   fx-amount <0..100>           -> DJFX <current type> <assign>
+ *                                   <wet> (type/assign/param/beat
+ *                                   read via DJSTATUS and kept;
+ *                                   wet stored even while FX off)
+ *   fx-param <value>             -> DJFX <current type> <assign>
+ *                                   <wet> <param> (echo delay ms /
+ *                                   reverb decay / flanger rate Hz)
+ *   fx-assign a|b|both           -> re-assign unit 1 (no-op status
+ *                                   reply while no FX is on; the
+ *                                   app remembers the choice)
+ *   fx-division <off|1/4|…|4>    -> beat-sync unit 1 likewise
+ * Aliases (older app/Terminal forms, same engine verbs):
+ *   key-lock/key-shift, grid-half/grid-double/grid-nudge <ms>,
+ *   mic gain <0..150> (= level), mic mute on|off (= mic off|on),
+ *   automix-mode/-crossfade/-jingle-every, automix-queue
+ *   (= autoqueue; move refused — engine has no reorder),
+ *   cart assign|volume (= sampler load|gain) + cart play/stop/
+ *   clear/mode, limiter-ceiling/agc-target (keep on/off state),
+ *   record start|stop (start = record-mix to a timestamped WAV
+ *   in /data/Music), history export (= history), pfl a|b on|off.
+ * Refused honestly (no engine backing): brake, mic eq, mic fx.
  *   pad <1..6|name>              -> DJPAD airhorn|siren|rewind|
  *                                   scratch|shot|echo-out
  *   broadcast <url> <sess> <tok> -> DJBROADCAST <url> <sess> <tok>
@@ -11093,6 +11126,56 @@ static int dj_status_fx(const char *reply, char *type, size_t cap, int *wet,
         *param = p ? strtod(p + strlen("\"param\":"), NULL) : -1;
     }
     return 1;
+}
+
+/* Full FX unit state from a DJSTATUS reply: type, assign
+ * ("A"/"B"/"BOTH"), wet, param, beatDiv (0 = beat sync off).
+ * unit_key is "\"fx\":" or "\"fx2\":". */
+static int dj_status_fx_full(const char *reply, const char *unit_key,
+                             char *type, size_t cap, char *assign,
+                             size_t assign_cap, int *wet, double *param,
+                             double *beat_div)
+{
+    const char *fx = strstr(reply, unit_key);
+    const char *p = fx ? strstr(fx, "\"type\":") : NULL;
+    if (!p)
+        return 0;
+    p = strchr(p + strlen("\"type\":"), '"');
+    if (!p)
+        return 0;
+    p++;
+    const char *q = strchr(p, '"');
+    if (!q || (size_t)(q - p) >= cap)
+        return 0;
+    memcpy(type, p, (size_t)(q - p));
+    type[q - p] = '\0';
+    snprintf(assign, assign_cap, "BOTH");
+    const char *a = strstr(q, "\"assign\":");
+    if (a && (a = strchr(a + strlen("\"assign\":"), '"')) != NULL) {
+        a++;
+        const char *aq = strchr(a, '"');
+        if (aq && (size_t)(aq - a) < assign_cap) {
+            memcpy(assign, a, (size_t)(aq - a));
+            assign[aq - a] = '\0';
+        }
+    }
+    const char *w = strstr(q, "\"wet\":");
+    *wet = w ? atoi(w + strlen("\"wet\":")) : 50;
+    const char *pp = strstr(q, "\"param\":");
+    *param = pp ? strtod(pp + strlen("\"param\":"), NULL) : -1;
+    const char *bd = strstr(q, "\"beatDiv\":");
+    *beat_div = bd ? strtod(bd + strlen("\"beatDiv\":"), NULL) : 0;
+    return 1;
+}
+
+/* Append " beat <div>" when a beat division is active. */
+static size_t dj_fx_beat_suffix(char *cmd, size_t cap, size_t off,
+                                double beat_div)
+{
+    if (beat_div > 0 && off < cap)
+        off += (size_t)snprintf(cmd + off, cap - off, " beat %.3f",
+                                beat_div);
+    return off;
 }
 
 static int cmd_music_dj(int argc, char **argv)
@@ -11311,22 +11394,16 @@ static int cmd_music_dj(int argc, char **argv)
         return audio_roundtrip(cmd);
     }
 
-    if (strcmp(sub, "fx") == 0 && (argc == 6 || argc == 7)) {
+    if (strcmp(sub, "fx") == 0 && argc >= 6 && argc <= 11) {
         const char *name = argv[4];
-        if (strcmp(name, "phaser") == 0 || strcmp(name, "gate") == 0 ||
-            strcmp(name, "crush") == 0) {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "The DJ engine has no %s effect yet - echo, "
-                     "reverb and flanger are the real ones",
-                     name);
-            return dj_fail("unsupported", msg);
-        }
         if (strcmp(name, "echo") != 0 && strcmp(name, "reverb") != 0 &&
-            strcmp(name, "flanger") != 0)
+            strcmp(name, "flanger") != 0 && strcmp(name, "phaser") != 0 &&
+            strcmp(name, "gate") != 0 && strcmp(name, "crush") != 0)
             return dj_fail("bad-argument",
                            "usage: sevyn music dj fx "
-                           "<echo|reverb|flanger> <on|off> [wet 0..100]");
+                           "<echo|reverb|flanger|phaser|gate|crush> "
+                           "<on|off> [wet 0..100] [a|b|both] [param] "
+                           "[beat <div>]");
         int on = strcmp(argv[5], "on") == 0;
         if (!on && strcmp(argv[5], "off") != 0)
             return dj_fail("bad-argument",
@@ -11337,14 +11414,46 @@ static int cmd_music_dj(int argc, char **argv)
         int wet = 50;
         int have_status = dj_status(reply, sizeof(reply)) == 0 &&
                           dj_status_fx(reply, type, sizeof(type), &wet, NULL);
-        if (argc == 7) {
+        if (argc >= 7) {
             double w;
             if (!dj_parse_num(argv[6], &w))
                 return dj_fail("bad-argument", "fx wet must be 0..100");
             wet = dj_round(w < 0 ? 0 : w > 100 ? 100 : w);
         }
         if (on) {
-            snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d", name, wet);
+            /* Extended form: fx <name> on [wet] [a|b|both] [param]
+             * [beat <div>] — assign/param/beat forwarded to DJFX. */
+            const char *assign = "BOTH";
+            if (argc >= 8) {
+                if (strcmp(argv[7], "a") == 0 || strcmp(argv[7], "A") == 0)
+                    assign = "A";
+                else if (strcmp(argv[7], "b") == 0 ||
+                         strcmp(argv[7], "B") == 0)
+                    assign = "B";
+                else if (strcmp(argv[7], "both") != 0 &&
+                         strcmp(argv[7], "BOTH") != 0)
+                    return dj_fail("bad-argument",
+                                   "fx assign must be a, b or both");
+            }
+            size_t off = (size_t)snprintf(cmd, sizeof(cmd),
+                                          "DJFX %s %s %d", name, assign,
+                                          wet);
+            for (int i = 8; i < argc; i++) {
+                /* A bare division ("1/4") means beat <div>. */
+                int bare_div =
+                    (strcmp(argv[i], "1/4") == 0 ||
+                     strcmp(argv[i], "1/2") == 0 ||
+                     strcmp(argv[i], "3/4") == 0 ||
+                     strcmp(argv[i], "1") == 0 ||
+                     strcmp(argv[i], "2") == 0 ||
+                     strcmp(argv[i], "4") == 0) &&
+                    (i == 8 || strcmp(argv[i - 1], "beat") != 0);
+                if (off + strlen(argv[i]) + 8 >= sizeof(cmd))
+                    return dj_fail("bad-argument", "argument too long");
+                off += (size_t)snprintf(cmd + off, sizeof(cmd) - off,
+                                        bare_div ? " beat %s" : " %s",
+                                        argv[i]);
+            }
             return audio_roundtrip(cmd);
         }
         /* Off: only kill the unit when this FX is the active one;
@@ -11362,12 +11471,20 @@ static int cmd_music_dj(int argc, char **argv)
                            "usage: sevyn music dj fx-amount <0..100>");
         int wet = dj_round(w < 0 ? 0 : w > 100 ? 100 : w);
         static char reply[65536];
-        char type[16] = "off";
+        char type[16] = "off", assign[8] = "BOTH";
         int cur_wet = 50;
+        double param = -1, beat_div = 0;
         if (dj_status(reply, sizeof(reply)) != 0 ||
-            !dj_status_fx(reply, type, sizeof(type), &cur_wet, NULL))
+            !dj_status_fx_full(reply, "\"fx\":", type, sizeof(type),
+                               assign, sizeof(assign), &cur_wet, &param,
+                               &beat_div))
             return dj_fail("unavailable", "cannot reach the audio daemon");
-        snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d", type, wet);
+        size_t off = (size_t)snprintf(cmd, sizeof(cmd), "DJFX %s %s %d",
+                                      type, assign, wet);
+        if (param >= 0)
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off,
+                                    " %.3f", param);
+        dj_fx_beat_suffix(cmd, sizeof(cmd), off, beat_div);
         return audio_roundtrip(cmd);
     }
 
@@ -11379,17 +11496,21 @@ static int cmd_music_dj(int argc, char **argv)
                            "(echo delay ms, reverb decay, flanger "
                            "rate Hz - by current FX)");
         static char reply[65536];
-        char type[16] = "off";
+        char type[16] = "off", assign[8] = "BOTH";
         int cur_wet = 50;
+        double cur_param = -1, beat_div = 0;
         if (dj_status(reply, sizeof(reply)) != 0 ||
-            !dj_status_fx(reply, type, sizeof(type), &cur_wet, NULL))
+            !dj_status_fx_full(reply, "\"fx\":", type, sizeof(type),
+                               assign, sizeof(assign), &cur_wet,
+                               &cur_param, &beat_div))
             return dj_fail("unavailable", "cannot reach the audio daemon");
         if (strcmp(type, "off") == 0)
             return dj_fail("unsupported",
-                           "no FX is on - turn echo, reverb or "
-                           "flanger on before tuning its parameter");
-        snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d %.3f", type, cur_wet,
-                 param);
+                           "no FX is on - turn an effect on before "
+                           "tuning its parameter");
+        size_t off = (size_t)snprintf(cmd, sizeof(cmd), "DJFX %s %s %d %.3f",
+                                      type, assign, cur_wet, param);
+        dj_fx_beat_suffix(cmd, sizeof(cmd), off, beat_div);
         return audio_roundtrip(cmd);
     }
 
@@ -11434,14 +11555,341 @@ static int cmd_music_dj(int argc, char **argv)
                        "the mixer's ON AIR button");
     }
 
+    if ((strcmp(sub, "fx-assign") == 0 ||
+         strcmp(sub, "fx-division") == 0) &&
+        argc == 5) {
+        const char *assign = NULL;
+        const char *division = NULL;
+        if (strcmp(sub, "fx-assign") == 0) {
+            if (strcmp(argv[4], "a") == 0 || strcmp(argv[4], "A") == 0)
+                assign = "A";
+            else if (strcmp(argv[4], "b") == 0 ||
+                     strcmp(argv[4], "B") == 0)
+                assign = "B";
+            else if (strcmp(argv[4], "both") == 0 ||
+                     strcmp(argv[4], "BOTH") == 0)
+                assign = "BOTH";
+            else
+                return dj_fail("bad-argument",
+                               "usage: sevyn music dj fx-assign a|b|both");
+        } else {
+            static const char *divs[] = {"off", "1/4", "1/2", "3/4",
+                                         "1",   "2",   "4",   NULL};
+            for (int i = 0; divs[i]; i++)
+                if (strcmp(argv[4], divs[i]) == 0)
+                    division = divs[i];
+            if (!division)
+                return dj_fail("bad-argument",
+                               "usage: sevyn music dj fx-division "
+                               "off|1/4|1/2|3/4|1|2|4");
+        }
+        static char reply[65536];
+        char type[16] = "off", cur_assign[8] = "BOTH";
+        int wet = 50;
+        double param = -1, beat_div = 0;
+        if (dj_status(reply, sizeof(reply)) != 0 ||
+            !dj_status_fx_full(reply, "\"fx\":", type, sizeof(type),
+                               cur_assign, sizeof(cur_assign), &wet,
+                               &param, &beat_div))
+            return dj_fail("unavailable", "cannot reach the audio daemon");
+        if (strcmp(type, "off") == 0)
+            /* Nothing to re-assign yet: the app remembers the
+             * choice and sends it with the next fx on. */
+            return audio_print_reply(reply);
+        size_t off = (size_t)snprintf(
+            cmd, sizeof(cmd), "DJFX %s %s %d", type,
+            assign ? assign : cur_assign, wet);
+        if (param >= 0)
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off,
+                                    " %.3f", param);
+        if (division) {
+            if (strcmp(division, "off") != 0)
+                off += (size_t)snprintf(cmd + off, sizeof(cmd) - off,
+                                        " beat %s", division);
+            else
+                off += (size_t)snprintf(cmd + off, sizeof(cmd) - off,
+                                        " beat off");
+        } else {
+            dj_fx_beat_suffix(cmd, sizeof(cmd), off, beat_div);
+        }
+        return audio_roundtrip(cmd);
+    }
+
+    /* --- aliases for older app/Terminal forms ----------------------- */
+    if (strcmp(sub, "brake") == 0)
+        return dj_fail("unsupported",
+                       "no brake in the DJ engine - use pause, "
+                       "reverse, or the jog wheel");
+    if (strcmp(sub, "mic") == 0 && argc >= 5 &&
+        (strcmp(argv[4], "eq") == 0 || strcmp(argv[4], "fx") == 0))
+        return dj_fail("unsupported",
+                       "no mic EQ/FX in the DJ engine - the mic "
+                       "channel is level + talkover duck (80 Hz "
+                       "highpass)");
+    if (strcmp(sub, "mic") == 0 && argc == 6 &&
+        strcmp(argv[4], "gain") == 0) {
+        snprintf(cmd, sizeof(cmd), "DJMIC level %s", argv[5]);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "mic") == 0 && argc == 6 &&
+        strcmp(argv[4], "mute") == 0) {
+        if (strcmp(argv[5], "on") == 0)
+            return audio_roundtrip("DJMIC off");
+        if (strcmp(argv[5], "off") == 0)
+            return audio_roundtrip("DJMIC on");
+        return dj_fail("bad-argument",
+                       "usage: sevyn music dj mic mute on|off");
+    }
+    if (strcmp(sub, "automix-mode") == 0 && argc == 5) {
+        const char *mode = strcmp(argv[4], "timed") == 0  ? "crossfade"
+                           : strcmp(argv[4], "beat") == 0 ? "crossfade"
+                                                          : argv[4];
+        snprintf(cmd, sizeof(cmd), "DJAUTOMIX mode %s", mode);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "automix-crossfade") == 0 && argc == 5) {
+        snprintf(cmd, sizeof(cmd), "DJAUTOMIX crossfade %s", argv[4]);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "automix-jingle-every") == 0 && argc == 5) {
+        snprintf(cmd, sizeof(cmd), "DJAUTOMIX jingle-every %s",
+                 strcmp(argv[4], "off") == 0 ? "0" : argv[4]);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "automix-queue") == 0 && argc >= 5) {
+        if (strcmp(argv[4], "move") == 0)
+            return dj_fail("unsupported",
+                           "the automix queue cannot be reordered - "
+                           "remove and re-add to change the order");
+        size_t off = (size_t)snprintf(cmd, sizeof(cmd), "DJAUTOQUEUE");
+        for (int i = 4; i < argc; i++) {
+            if (off + strlen(argv[i]) + 2 >= sizeof(cmd))
+                return dj_fail("bad-argument", "argument too long");
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s",
+                                    argv[i]);
+        }
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "cart") == 0 && argc >= 6) {
+        const char *verb = strcmp(argv[4], "assign") == 0   ? "load"
+                           : strcmp(argv[4], "volume") == 0 ? "gain"
+                                                            : argv[4];
+        size_t off =
+            (size_t)snprintf(cmd, sizeof(cmd), "DJSAMPLER %s", verb);
+        for (int i = 5; i < argc; i++) {
+            if (off + strlen(argv[i]) + 2 >= sizeof(cmd))
+                return dj_fail("bad-argument", "argument too long");
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s",
+                                    argv[i]);
+        }
+        return audio_roundtrip(cmd);
+    }
+    if ((strcmp(sub, "limiter-ceiling") == 0 ||
+         strcmp(sub, "agc-target") == 0) &&
+        argc == 5) {
+        double v;
+        if (!dj_parse_num(argv[4], &v))
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj limiter-ceiling "
+                           "<dB> | agc-target <dB>");
+        static char reply[65536];
+        if (dj_status(reply, sizeof(reply)) != 0)
+            return dj_fail("unavailable", "cannot reach the audio daemon");
+        const char *key = strcmp(sub, "limiter-ceiling") == 0
+                              ? "\"limiter\":"
+                              : "\"agc\":";
+        const char *p = strstr(reply, key);
+        if (p)
+            p = strstr(p + strlen(key), "\"on\":");
+        if (p) {
+            p += strlen("\"on\":");
+            while (*p == ' ')
+                p++;
+        }
+        int on = p && strncmp(p, "true", 4) == 0;
+        snprintf(cmd, sizeof(cmd), "%s %s %.1f",
+                 strcmp(sub, "limiter-ceiling") == 0 ? "DJLIMITER"
+                                                     : "DJAGC",
+                 on ? "on" : "off", v);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "record") == 0 && argc == 5) {
+        if (strcmp(argv[4], "stop") == 0)
+            return audio_roundtrip("DJRECORD off");
+        if (strcmp(argv[4], "start") == 0) {
+            time_t now = time(NULL);
+            struct tm tmv;
+            char stamp[32] = "mix";
+            if (localtime_r(&now, &tmv))
+                strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
+            snprintf(cmd, sizeof(cmd),
+                     "DJRECORD /data/Music/SevynMix-%s.wav", stamp);
+            return audio_roundtrip(cmd);
+        }
+        return dj_fail("bad-argument",
+                       "usage: sevyn music dj record start|stop "
+                       "(or record-mix <path>|off)");
+    }
+    if (strcmp(sub, "history") == 0 && argc == 5 &&
+        strcmp(argv[4], "export") == 0)
+        return audio_roundtrip("DJHISTORY");
+    if (strcmp(sub, "pfl") == 0 && argc == 6 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        if (strcmp(argv[5], "on") == 0) {
+            snprintf(cmd, sizeof(cmd), "DJPFL %c", deck);
+            return audio_roundtrip(cmd);
+        }
+        if (strcmp(argv[5], "off") == 0)
+            return audio_roundtrip("DJPFL off");
+        return dj_fail("bad-argument",
+                       "usage: sevyn music dj pfl a|b|off");
+    }
+
+    /* --- DJ engine completion subverbs ------------------------------ */
+    if (strcmp(sub, "mic") == 0 || strcmp(sub, "automix") == 0 ||
+        strcmp(sub, "autoqueue") == 0 || strcmp(sub, "queue") == 0 ||
+        strcmp(sub, "sampler") == 0 || strcmp(sub, "history") == 0 ||
+        strcmp(sub, "limiter") == 0 || strcmp(sub, "comp") == 0 ||
+        strcmp(sub, "agc") == 0 || strcmp(sub, "pfl") == 0 ||
+        strcmp(sub, "record-mix") == 0) {
+        const char *verb = strcmp(sub, "mic") == 0        ? "DJMIC"
+                           : strcmp(sub, "automix") == 0  ? "DJAUTOMIX"
+                           : strcmp(sub, "sampler") == 0  ? "DJSAMPLER"
+                           : strcmp(sub, "history") == 0  ? "DJHISTORY"
+                           : strcmp(sub, "limiter") == 0  ? "DJLIMITER"
+                           : strcmp(sub, "comp") == 0     ? "DJCOMP"
+                           : strcmp(sub, "agc") == 0      ? "DJAGC"
+                           : strcmp(sub, "pfl") == 0      ? "DJPFL"
+                           : strcmp(sub, "record-mix") == 0
+                               ? "DJRECORD"
+                               : "DJAUTOQUEUE";
+        if (argc < 5 && strcmp(sub, "history") != 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "usage: sevyn music dj %s <args> (see DJSTATUS / "
+                     "audiod README for the %s forms)",
+                     sub, verb);
+            return dj_fail("bad-argument", msg);
+        }
+        size_t off = (size_t)snprintf(cmd, sizeof(cmd), "%s", verb);
+        for (int i = 4; i < argc; i++) {
+            /* pfl deck letter is upper-cased for audiod. */
+            const char *a = argv[i];
+            char up[2] = {0, 0};
+            if (strcmp(sub, "pfl") == 0 && i == 4 &&
+                (strcmp(a, "a") == 0 || strcmp(a, "b") == 0)) {
+                up[0] = (char)(a[0] - 'a' + 'A');
+                a = up;
+            }
+            if (off + strlen(a) + 2 >= sizeof(cmd))
+                return dj_fail("bad-argument", "argument too long");
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s", a);
+        }
+        return audio_roundtrip(cmd);
+    }
+
+    if ((strcmp(sub, "grid-half") == 0 ||
+         strcmp(sub, "grid-double") == 0) &&
+        argc == 5 && (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        snprintf(cmd, sizeof(cmd), "DJBEATGRID %c %s", deck,
+                 strcmp(sub, "grid-half") == 0 ? "halve" : "double");
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(sub, "grid-nudge") == 0 && argc == 6 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        double ms;
+        if (!dj_parse_num(argv[5], &ms))
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj grid-nudge a|b <ms>");
+        snprintf(cmd, sizeof(cmd), "DJBEATGRID %c shift %.3f", deck,
+                 ms / 1000.0);
+        return audio_roundtrip(cmd);
+    }
+    if ((strcmp(sub, "keylock") == 0 || strcmp(sub, "key-lock") == 0 ||
+         strcmp(sub, "quantize") == 0 || strcmp(sub, "slip") == 0 ||
+         strcmp(sub, "reverse") == 0 || strcmp(sub, "keyshift") == 0 ||
+         strcmp(sub, "key-shift") == 0 || strcmp(sub, "key") == 0 ||
+         strcmp(sub, "jog") == 0 || strcmp(sub, "nudge") == 0 ||
+         strcmp(sub, "beatjump") == 0 || strcmp(sub, "beatgrid") == 0 ||
+         strcmp(sub, "track") == 0) &&
+        argc >= 6 && (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        const char *verb =
+            (strcmp(sub, "keylock") == 0 ||
+             strcmp(sub, "key-lock") == 0)    ? "DJKEYLOCK"
+            : strcmp(sub, "quantize") == 0    ? "DJQUANTIZE"
+            : strcmp(sub, "slip") == 0        ? "DJSLIP"
+            : strcmp(sub, "reverse") == 0     ? "DJREVERSE"
+            : (strcmp(sub, "keyshift") == 0 ||
+               strcmp(sub, "key-shift") == 0) ? "DJKEYSHIFT"
+            : strcmp(sub, "key") == 0         ? "DJKEY"
+            : strcmp(sub, "jog") == 0         ? "DJJOG"
+            : strcmp(sub, "nudge") == 0       ? "DJNUDGE"
+            : strcmp(sub, "beatjump") == 0    ? "DJBEATJUMP"
+            : strcmp(sub, "beatgrid") == 0    ? "DJBEATGRID"
+                                              : "DJTRACK";
+        size_t off =
+            (size_t)snprintf(cmd, sizeof(cmd), "%s %c", verb, deck);
+        for (int i = 5; i < argc; i++) {
+            if (off + strlen(argv[i]) + 2 >= sizeof(cmd))
+                return dj_fail("bad-argument", "argument too long");
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s",
+                                    argv[i]);
+        }
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "fx2") == 0 && argc >= 6) {
+        /* fx2 <name> on|off [wet] [assign] [param] [beat <div>] —
+         * same form as fx, second unit. */
+        const char *name = argv[4];
+        if (strcmp(name, "echo") != 0 && strcmp(name, "reverb") != 0 &&
+            strcmp(name, "flanger") != 0 && strcmp(name, "phaser") != 0 &&
+            strcmp(name, "gate") != 0 && strcmp(name, "crush") != 0)
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj fx2 "
+                           "<echo|reverb|flanger|phaser|gate|crush> "
+                           "<on|off> [wet] [a|b|both] [param] [beat <div>]");
+        int on = strcmp(argv[5], "on") == 0;
+        if (!on && strcmp(argv[5], "off") != 0)
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj fx2 <name> <on|off> …");
+        if (!on)
+            return audio_roundtrip("DJFX2 off");
+        size_t off = (size_t)snprintf(cmd, sizeof(cmd), "DJFX2 %s", name);
+        /* argv[6]=wet, argv[7]=assign, argv[8]=param, argv[9..]=beat */
+        const char *assign = "BOTH";
+        if (argc >= 8) {
+            if (strcmp(argv[7], "a") == 0 || strcmp(argv[7], "A") == 0)
+                assign = "A";
+            else if (strcmp(argv[7], "b") == 0 || strcmp(argv[7], "B") == 0)
+                assign = "B";
+            else if (strcmp(argv[7], "both") != 0 &&
+                     strcmp(argv[7], "BOTH") != 0)
+                return dj_fail("bad-argument",
+                               "fx assign must be a, b or both");
+        }
+        off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s %s",
+                                assign, argc >= 7 ? argv[6] : "50");
+        for (int i = 8; i < argc; i++) {
+            if (off + strlen(argv[i]) + 2 >= sizeof(cmd))
+                return dj_fail("bad-argument", "argument too long");
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s",
+                                    argv[i]);
+        }
+        return audio_roundtrip(cmd);
+    }
+
     {
-        char msg[160];
+        char msg[512];
         snprintf(msg, sizeof(msg),
                  "unknown dj subverb - status, load, play, pause, "
                  "cue, cue-set, cue-play, hotcue, loop, sync, wave, "
                  "eject, seek, pitch, channel, eq, filter, "
-                 "crossfader, master, fx, fx-amount, fx-param, pad, "
-                 "broadcast, stop");
+                 "crossfader, master, fx, fx2, fx-amount, fx-param, "
+                 "pad, mic, automix, autoqueue, sampler, record-mix, "
+                 "history, limiter, comp, agc, pfl, keylock, keyshift, "
+                 "key, jog, nudge, slip, reverse, quantize, beatgrid, "
+                 "beatjump, track, fx-assign, fx-division, broadcast, stop");
         return dj_fail("bad-argument", msg);
     }
 }

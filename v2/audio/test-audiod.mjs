@@ -112,6 +112,7 @@ async function main() {
       SEVYN_ART_CACHE_DIR:
         process.env.SEVYN_ART_CACHE_DIR ||
         path.join(path.dirname(SOCK), "sevyn-art-cache"),
+      SEVYN_DJ_STATE_DIR: path.join(path.dirname(SOCK), "sevyn-dj-state"),
     },
   });
   let stderr = "";
@@ -983,10 +984,7 @@ async function main() {
   // the GF65 proves the samples themselves.
   const recDir = path.dirname(SOCK);
   const recPath = path.join(recDir, `sevyn-record-test-${process.pid}.wav`);
-  const recExisting = path.join(
-    recDir,
-    `sevyn-record-existing-${process.pid}.wav`,
-  );
+  const recExisting = path.join(recDir, `sevyn-record-existing-${process.pid}.wav`);
   await fs.rm(recPath, { force: true });
   await fs.writeFile(recExisting, "sentinel-do-not-overwrite");
   const sRec0 = await cmd("STATUS");
@@ -1011,9 +1009,7 @@ async function main() {
     "record relative path: clean bad-argument",
     !recRelative.ok && recRelative.code === "bad-argument",
   );
-  const recBadExt = await cmd(
-    `RECORD ${path.join(recDir, `take-${process.pid}.mp3`)}`,
-  );
+  const recBadExt = await cmd(`RECORD ${path.join(recDir, `take-${process.pid}.mp3`)}`);
   check(
     "record non-.wav path: clean bad-argument",
     !recBadExt.ok && recBadExt.code === "bad-argument",
@@ -1034,8 +1030,7 @@ async function main() {
   );
   check(
     "record refused overwrite: sentinel untouched",
-    (await fs.readFile(recExisting, "utf8")) ===
-      "sentinel-do-not-overwrite",
+    (await fs.readFile(recExisting, "utf8")) === "sentinel-do-not-overwrite",
   );
   const recStart = await cmd(`RECORD ${recPath}`);
   check(
@@ -1048,9 +1043,7 @@ async function main() {
       recStart.frames === 0,
     JSON.stringify(recStart).slice(0, 200),
   );
-  const recAgain = await cmd(
-    `RECORD ${path.join(recDir, `other-${process.pid}.wav`)}`,
-  );
+  const recAgain = await cmd(`RECORD ${path.join(recDir, `other-${process.pid}.wav`)}`);
   check(
     "record while recording: clean busy",
     !recAgain.ok && recAgain.code === "busy",
@@ -1434,8 +1427,11 @@ async function main() {
     let dj = await cmd("DJSTATUS");
     check(
       "dj: idle status, decks empty, broadcast off",
-      dj.ok && dj.dj.decks.length === 2 && !dj.dj.decks[0].loaded &&
-        !dj.dj.decks[1].loaded && dj.dj.broadcast.state === "off",
+      dj.ok &&
+        dj.dj.decks.length === 2 &&
+        !dj.dj.decks[0].loaded &&
+        !dj.dj.decks[1].loaded &&
+        dj.dj.broadcast.state === "off",
       JSON.stringify(dj).slice(0, 160),
     );
     const djIdlePlay = await cmd("DJPLAY A");
@@ -1463,8 +1459,7 @@ async function main() {
     dj = await cmd(`DJLOAD A ${djWav}`);
     check(
       "dj: deck A loads local file with real duration",
-      dj.ok && dj.dj.decks[0].loaded &&
-        Math.abs(dj.dj.decks[0].durationSec - 8) < 0.1,
+      dj.ok && dj.dj.decks[0].loaded && Math.abs(dj.dj.decks[0].durationSec - 8) < 0.1,
       JSON.stringify(dj.dj?.decks?.[0]),
     );
 
@@ -1492,19 +1487,19 @@ async function main() {
       res.end(body);
     });
     await new Promise((r) => fileServer.listen(0, "127.0.0.1", r));
-    const trackUrl =
-      `http://127.0.0.1:${fileServer.address().port}/api/tracks/42/file`;
+    const trackUrl = `http://127.0.0.1:${fileServer.address().port}/api/tracks/42/file`;
     const djNoAuth = await cmd(`DJLOAD B ${trackUrl}`);
     check(
       "dj: station track without token is a clean stream-error",
-      !djNoAuth.ok && djNoAuth.code === "stream-error" &&
-        /401/.test(djNoAuth.error),
+      !djNoAuth.ok && djNoAuth.code === "stream-error" && /401/.test(djNoAuth.error),
       JSON.stringify(djNoAuth),
     );
     dj = await cmd(`DJLOAD B ${trackUrl} load-token-xyz`);
     check(
       "dj: deck B loads authenticated track-file URL, token not in status",
-      dj.ok && dj.dj.decks[1].loaded && dj.dj.decks[1].durationSec > 7.9 &&
+      dj.ok &&
+        dj.dj.decks[1].loaded &&
+        dj.dj.decks[1].durationSec > 7.9 &&
         dj.dj.decks[1].path === trackUrl &&
         !JSON.stringify(dj).includes("load-token-xyz") &&
         seenAuth.includes("Bearer load-token-xyz"),
@@ -1516,8 +1511,7 @@ async function main() {
     );
     check(
       "dj: same-host redirect load keeps auth",
-      dj.ok && dj.dj.decks[1].loaded &&
-        !JSON.stringify(dj).includes("load-token-xyz"),
+      dj.ok && dj.dj.decks[1].loaded && !JSON.stringify(dj).includes("load-token-xyz"),
       JSON.stringify(dj).slice(0, 160),
     );
     fileServer.close();
@@ -1528,8 +1522,10 @@ async function main() {
     dj = await cmd("DJSTATUS");
     check(
       "dj: position advances in real time, master open on null device",
-      dj.dj.decks[0].positionSec > 0.6 && dj.dj.decks[0].positionSec < 2 &&
-        dj.dj.masterAvailable && dj.dj.peak > 0,
+      dj.dj.decks[0].positionSec > 0.6 &&
+        dj.dj.decks[0].positionSec < 2 &&
+        dj.dj.masterAvailable &&
+        dj.dj.peak > 0,
       `pos ${dj.dj.decks[0].positionSec} peak ${dj.dj.peak}`,
     );
     dj = await cmd("DJPAUSE A");
@@ -1538,20 +1534,15 @@ async function main() {
     dj = await cmd("DJSTATUS");
     check(
       "dj: pause freezes position",
-      !dj.dj.decks[0].playing &&
-        Math.abs(dj.dj.decks[0].positionSec - djPosA) < 0.05,
+      !dj.dj.decks[0].playing && Math.abs(dj.dj.decks[0].positionSec - djPosA) < 0.05,
       `was ${djPosA}, now ${dj.dj.decks[0].positionSec}`,
     );
     dj = await cmd("DJCUE A 2.5");
-    check(
-      "dj: cue set",
-      dj.ok && Math.abs(dj.dj.decks[0].cueSec - 2.5) < 0.01,
-    );
+    check("dj: cue set", dj.ok && Math.abs(dj.dj.decks[0].cueSec - 2.5) < 0.01);
     dj = await cmd("DJCUEPLAY A");
     check(
       "dj: cue-play jumps to cue and plays",
-      dj.ok && dj.dj.decks[0].playing &&
-        Math.abs(dj.dj.decks[0].positionSec - 2.5) < 0.2,
+      dj.ok && dj.dj.decks[0].playing && Math.abs(dj.dj.decks[0].positionSec - 2.5) < 0.2,
       `pos ${dj.dj.decks[0].positionSec}`,
     );
     const djCueOor = await cmd("DJCUE A 99");
@@ -1658,15 +1649,15 @@ async function main() {
     dj = await cmd(`DJBROADCAST ${bcUrl} sess-123 secret-token-xyz`);
     check(
       "dj: broadcast starts, token never in status",
-      dj.ok && dj.dj.broadcast.active &&
-        !JSON.stringify(dj).includes("secret-token-xyz"),
+      dj.ok && dj.dj.broadcast.active && !JSON.stringify(dj).includes("secret-token-xyz"),
       JSON.stringify(dj.dj?.broadcast),
     );
     await sleep(1600);
     dj = await cmd("DJSTATUS");
     check(
       "dj: broadcast chunks POSTed, state live",
-      chunks.length >= 3 && dj.dj.broadcast.state === "live" &&
+      chunks.length >= 3 &&
+        dj.dj.broadcast.state === "live" &&
         dj.dj.broadcast.chunksSent >= 3,
       `server ${chunks.length}, sent ${dj.dj.broadcast.chunksSent}, ` +
         `state ${dj.dj.broadcast.state}, err ${dj.dj.broadcast.error}`,
@@ -1720,7 +1711,8 @@ async function main() {
     dj = await cmd("DJSTATUS");
     check(
       "dj: 401 stops broadcast with honest error",
-      !dj.dj.broadcast.active && dj.dj.broadcast.state === "error" &&
+      !dj.dj.broadcast.active &&
+        dj.dj.broadcast.state === "error" &&
         /401/.test(dj.dj.broadcast.error),
       JSON.stringify(dj.dj.broadcast),
     );
@@ -1731,7 +1723,9 @@ async function main() {
       const wave = await cmd("DJWAVE A");
       check(
         "dj: DJWAVE returns 240 real peaks for the sine deck",
-        wave.ok && wave.wave && wave.wave.peaks.length === 240 &&
+        wave.ok &&
+          wave.wave &&
+          wave.wave.peaks.length === 240 &&
           Math.max(...wave.wave.peaks) >= 30,
         JSON.stringify(wave).slice(0, 160),
       );
@@ -1774,8 +1768,7 @@ async function main() {
         const phase = t % 0.5;
         let v = 1500 * Math.sin(2 * Math.PI * 220 * t);
         if (phase < 0.14)
-          v += 20000 * Math.exp(-phase * 28) *
-            Math.sin(2 * Math.PI * 55 * phase);
+          v += 20000 * Math.exp(-phase * 28) * Math.sin(2 * Math.PI * 55 * phase);
         if (phase < 0.005) v += 12000 * (1 - phase / 0.005);
         return v;
       });
@@ -1802,7 +1795,8 @@ async function main() {
       dj = await cmd(`DJLOAD A ${beatWav}`);
       check(
         "dj: 120 BPM kick track analyses near 120 with confidence",
-        dj.ok && Math.abs(dj.dj.decks[0].bpm - 120) < 3 &&
+        dj.ok &&
+          Math.abs(dj.dj.decks[0].bpm - 120) < 3 &&
           dj.dj.decks[0].bpmConfidence >= 0.18,
         `bpm ${dj.dj?.decks?.[0]?.bpm} conf ${dj.dj?.decks?.[0]?.bpmConfidence}`,
       );
@@ -1815,7 +1809,8 @@ async function main() {
       const waveBeat = await cmd("DJWAVE A");
       check(
         "dj: DJWAVE beat peaks + bpm",
-        waveBeat.ok && waveBeat.wave.peaks.length === 240 &&
+        waveBeat.ok &&
+          waveBeat.wave.peaks.length === 240 &&
           Math.max(...waveBeat.wave.peaks) > 50 &&
           Math.abs(waveBeat.wave.bpm - 120) < 3,
       );
@@ -1838,10 +1833,7 @@ async function main() {
         `pos ${dj.dj?.decks?.[0]?.positionSec}`,
       );
       dj = await cmd("DJHOTCUE A 1 clear");
-      check(
-        "dj: hot cue clear",
-        dj.ok && dj.dj.decks[0].hotCues[0] === -1,
-      );
+      check("dj: hot cue clear", dj.ok && dj.dj.decks[0].hotCues[0] === -1);
       const hotIdle = await cmd("DJHOTCUE A 1 jump");
       check(
         "dj: hot cue jump on empty pad is clean idle",
@@ -1856,7 +1848,8 @@ async function main() {
       const loopEnd = dj.dj.decks[0].loop.endSec;
       check(
         "dj: 2-beat loop engages on the grid",
-        dj.ok && dj.dj.decks[0].loop.active &&
+        dj.ok &&
+          dj.dj.decks[0].loop.active &&
           dj.dj.decks[0].loop.beats === 2 &&
           Math.abs(loopEnd - loopStart - 1) < 0.05,
         JSON.stringify(dj.dj?.decks?.[0]?.loop),
@@ -1872,10 +1865,7 @@ async function main() {
         `pos ${dj.dj.decks[0].positionSec} loop ${loopStart}-${loopEnd}`,
       );
       dj = await cmd("DJSEEK A 10");
-      check(
-        "dj: seek outside the loop exits it",
-        dj.ok && !dj.dj.decks[0].loop.active,
-      );
+      check("dj: seek outside the loop exits it", dj.ok && !dj.dj.decks[0].loop.active);
       const loopOor = await cmd("DJLOOP A 16");
       check(
         "dj: loop past track end refuses out-of-range",
@@ -1889,14 +1879,457 @@ async function main() {
       dj = await cmd("DJSYNC A");
       check(
         "dj: sync tempo-matches A to B (+5%)",
-        dj.ok && Math.abs(dj.dj.decks[0].pitchPct - 5) < 0.6 &&
-          dj.dj.decks[0].synced,
+        dj.ok && Math.abs(dj.dj.decks[0].pitchPct - 5) < 0.6 && dj.dj.decks[0].synced,
         `pitch ${dj.dj?.decks?.[0]?.pitchPct} synced ${dj.dj?.decks?.[0]?.synced}`,
       );
       await cmd("DJPITCH A 0");
       await cmd("DJPITCH B 0");
       await fs.rm(silenceWav, { force: true });
       await fs.rm(beatWav, { force: true });
+    }
+
+    // --- DJ completion: FX2/insert FX, key, mic, sampler, automix --
+    {
+      const dir2 = path.dirname(SOCK);
+      const writeWav2 = async (file, seconds, gen) => {
+        const rate = 48000;
+        const frames = Math.floor(rate * seconds);
+        const data = Buffer.alloc(frames * 4);
+        for (let i = 0; i < frames; i++) {
+          const v = Math.max(-32767, Math.min(32767, Math.round(gen(i / rate))));
+          data.writeInt16LE(v, i * 4);
+          data.writeInt16LE(v, i * 4 + 2);
+        }
+        const hdr = Buffer.alloc(44);
+        hdr.write("RIFF", 0);
+        hdr.writeUInt32LE(36 + data.length, 4);
+        hdr.write("WAVEfmt ", 8);
+        hdr.writeUInt32LE(16, 16);
+        hdr.writeUInt16LE(1, 20);
+        hdr.writeUInt16LE(2, 22);
+        hdr.writeUInt32LE(rate, 24);
+        hdr.writeUInt32LE(rate * 4, 28);
+        hdr.writeUInt16LE(4, 32);
+        hdr.writeUInt16LE(16, 34);
+        hdr.write("data", 36);
+        hdr.writeUInt32LE(data.length, 40);
+        await fs.writeFile(file, Buffer.concat([hdr, data]));
+      };
+      // A-minor chord + kick: key detection must find A minor / 8A.
+      const aminWav = path.join(dir2, "sevyn-dj-amin.wav");
+      await writeWav2(aminWav, 8, (t) => {
+        let v =
+          6000 * Math.sin(2 * Math.PI * 110 * t) +
+          5000 * Math.sin(2 * Math.PI * 130.81 * t) +
+          4500 * Math.sin(2 * Math.PI * 164.81 * t) +
+          4000 * Math.sin(2 * Math.PI * 220 * t);
+        const ph = t % 0.5;
+        if (ph < 0.14) v += 16000 * Math.exp(-ph * 28) * Math.sin(2 * Math.PI * 55 * ph);
+        return v;
+      });
+      dj = await cmd(`DJLOAD B ${aminWav}`);
+      check(
+        "dj: key detection finds A minor / Camelot 8A",
+        dj.ok &&
+          dj.dj.decks[1].key === "A minor" &&
+          dj.dj.decks[1].camelot === "8A" &&
+          dj.dj.decks[1].keyConfidence > 0.2,
+        JSON.stringify({
+          key: dj.dj?.decks?.[1]?.key,
+          camelot: dj.dj?.decks?.[1]?.camelot,
+          conf: dj.dj?.decks?.[1]?.keyConfidence,
+        }),
+      );
+      await cmd("DJPLAY B");
+      await sleep(400);
+
+      for (const fx of [
+        "DJFX phaser A 80 0.5",
+        "DJFX gate B 100 4 beat 0.25",
+        "DJFX crush BOTH 70 4",
+        "DJFX echo A 60 375 beat 3/4",
+      ]) {
+        dj = await cmd(fx);
+        check(
+          `dj: insert/beat FX ${fx.split(" ")[1]}`,
+          dj.ok && dj.dj.fx.type === fx.split(" ")[1],
+          JSON.stringify(dj.dj?.fx),
+        );
+        await sleep(200);
+      }
+      check(
+        "dj: beat division stored (3/4)",
+        Math.abs(dj.dj.fx.beatDiv - 0.75) < 0.01,
+        JSON.stringify(dj.dj.fx),
+      );
+      const badDiv = await cmd("DJFX echo A 60 375 beat 0.3");
+      check(
+        "dj: bad beat division is clean bad-argument",
+        !badDiv.ok && badDiv.code === "bad-argument",
+      );
+      dj = await cmd("DJFX2 reverb B 40 60");
+      check(
+        "dj: second FX unit independent",
+        dj.ok && dj.dj.fx2.type === "reverb" && dj.dj.fx.type === "echo",
+        JSON.stringify({ fx: dj.dj?.fx, fx2: dj.dj?.fx2 }),
+      );
+      await cmd("DJFX off");
+      await cmd("DJFX2 off");
+
+      // Key-lock + key shift: effective key moves, tempo independent.
+      dj = await cmd("DJKEYLOCK B on");
+      check("dj: key-lock on", dj.ok && dj.dj.decks[1].keyLock);
+      dj = await cmd("DJKEYSHIFT B 2");
+      check(
+        "dj: key shift +2 -> B minor / 10A effective",
+        dj.ok &&
+          dj.dj.decks[1].keyShift === 2 &&
+          dj.dj.decks[1].effectiveKey === "B minor" &&
+          dj.dj.decks[1].effectiveCamelot === "10A",
+        JSON.stringify(dj.dj?.decks?.[1]?.effectiveKey),
+      );
+      await cmd("DJPITCH B 20");
+      await sleep(600);
+      dj = await cmd("DJSTATUS");
+      check(
+        "dj: key-locked deck still plays at pitched tempo",
+        dj.dj.decks[1].playing && dj.dj.peak > 0,
+        `pos ${dj.dj.decks[1].positionSec} peak ${dj.dj.peak}`,
+      );
+      await cmd("DJPITCH B 0");
+      await cmd("DJKEYSHIFT B reset");
+      await cmd("DJKEYLOCK B off");
+      dj = await cmd("DJKEY B C major");
+      check(
+        "dj: manual key override",
+        dj.ok &&
+          dj.dj.decks[1].key === "C major" &&
+          dj.dj.decks[1].camelot === "8B" &&
+          dj.dj.decks[1].keyManual,
+      );
+
+      // Jog / nudge / slip / reverse / quantize / beatgrid / beatjump
+      const posBeforeJog = (await cmd("DJSTATUS")).dj.decks[1].positionSec;
+      dj = await cmd("DJJOG B 0.5");
+      check("dj: jog throw accepted", dj.ok);
+      await sleep(500);
+      dj = await cmd("DJSTATUS");
+      check(
+        "dj: jog lands ahead of plain playback",
+        dj.dj.decks[1].positionSec > posBeforeJog + 0.7,
+        `was ${posBeforeJog}, now ${dj.dj.decks[1].positionSec}`,
+      );
+      dj = await cmd("DJNUDGE B 10 300");
+      check(
+        "dj: nudge bends tempo",
+        dj.ok && Math.abs(dj.dj.decks[1].nudgePct - 10) < 0.01,
+      );
+      dj = await cmd("DJSLIP B on");
+      check("dj: slip armed", dj.ok && dj.dj.decks[1].slip);
+      dj = await cmd("DJREVERSE B on");
+      const revPos = dj.dj.decks[1].positionSec;
+      check(
+        "dj: reverse engages with slip active",
+        dj.ok && dj.dj.decks[1].reverse && dj.dj.decks[1].slipActive,
+      );
+      await sleep(600);
+      dj = await cmd("DJSTATUS");
+      check(
+        "dj: reverse moves playhead backwards",
+        dj.dj.decks[1].positionSec < revPos - 0.2,
+        `was ${revPos}, now ${dj.dj.decks[1].positionSec}`,
+      );
+      dj = await cmd("DJREVERSE B off");
+      check(
+        "dj: reverse off returns to slip timeline",
+        dj.ok && !dj.dj.decks[1].slipActive && dj.dj.decks[1].positionSec > revPos,
+        `pos ${dj.dj.decks[1].positionSec} slip was ${revPos}`,
+      );
+      await cmd("DJSLIP B off");
+      dj = await cmd("DJQUANTIZE B on");
+      check("dj: quantize on", dj.ok && dj.dj.decks[1].quantize);
+      await cmd("DJQUANTIZE B off");
+      dj = await cmd("DJBEATGRID B set 120 0.1");
+      check(
+        "dj: beatgrid manual set",
+        dj.ok &&
+          dj.dj.decks[1].bpm === 120 &&
+          Math.abs(dj.dj.decks[1].beatOffsetSec - 0.1) < 0.01 &&
+          dj.dj.decks[1].gridManual,
+      );
+      dj = await cmd("DJBEATGRID B halve");
+      check("dj: beatgrid halve", dj.ok && dj.dj.decks[1].bpm === 60);
+      await cmd("DJBEATGRID B double");
+      const jumpFrom = (await cmd("DJSTATUS")).dj.decks[1].positionSec;
+      dj = await cmd("DJBEATJUMP B 4");
+      check(
+        "dj: beat jump +4 beats at 120 BPM = +2s",
+        dj.ok && Math.abs(dj.dj.decks[1].positionSec - (jumpFrom + 2)) < 0.3,
+        `from ${jumpFrom} to ${dj.dj.decks[1].positionSec}`,
+      );
+      // Manual loop in/out/move
+      await cmd("DJSEEK B 2");
+      dj = await cmd("DJLOOP B in");
+      check("dj: loop-in set", dj.ok && Math.abs(dj.dj.decks[1].loop.inSec - 2) < 0.1);
+      await cmd("DJSEEK B 4");
+      dj = await cmd("DJLOOP B out");
+      check(
+        "dj: manual loop engages",
+        dj.ok &&
+          dj.dj.decks[1].loop.active &&
+          Math.abs(dj.dj.decks[1].loop.endSec - 4) < 0.1,
+        JSON.stringify(dj.dj.decks[1].loop),
+      );
+      dj = await cmd("DJLOOP B move 2");
+      check(
+        "dj: loop move +2 beats",
+        dj.ok && Math.abs(dj.dj.decks[1].loop.startSec - 3) < 0.1,
+        JSON.stringify(dj.dj.decks[1].loop),
+      );
+      await cmd("DJLOOP B off");
+      await cmd("DJPAUSE B");
+
+      // Mic talkover channel (null capture = silence, real frames)
+      dj = await cmd("DJMIC on");
+      check(
+        "dj: mic channel on",
+        dj.ok && dj.dj.mic.on && dj.dj.mic.talkover,
+        JSON.stringify(dj.dj?.mic),
+      );
+      await cmd("DJMIC level 120");
+      dj = await cmd("DJMIC duck 80");
+      check(
+        "dj: mic level/duck set",
+        dj.ok && dj.dj.mic.level === 120 && dj.dj.mic.duck === 80,
+      );
+      await sleep(700);
+      dj = await cmd("DJSTATUS");
+      check(
+        "dj: mic frames flow from capture, ducking tracks envelope",
+        dj.dj.mic.frames > 10000 &&
+          dj.dj.mic.ducking >= 0 &&
+          dj.dj.mic.ducking <= 0.8 &&
+          (dj.dj.mic.peak <= 0.02 || dj.dj.mic.ducking > 0),
+        JSON.stringify(dj.dj.mic),
+      );
+      const recBusy = await cmd(`RECORD ${path.join(dir2, "sevyn-dj-busy.wav")}`);
+      check(
+        "dj: RECORD busy while DJ mic holds capture",
+        !recBusy.ok && recBusy.code === "busy",
+        JSON.stringify(recBusy),
+      );
+      dj = await cmd("DJMIC off");
+      check("dj: mic channel off", dj.ok && !dj.dj.mic.on);
+
+      // Sampler / cart pads
+      const sampleWav = path.join(dir2, "sevyn-dj-sample.wav");
+      await writeWav2(
+        sampleWav,
+        1,
+        (t) => 12000 * Math.sin(2 * Math.PI * 440 * t) * Math.exp(-t * 4),
+      );
+      const emptyPlay = await cmd("DJSAMPLER play 3");
+      check(
+        "dj: sampler empty slot play is clean idle",
+        !emptyPlay.ok && emptyPlay.code === "idle",
+      );
+      dj = await cmd(`DJSAMPLER load 1 ${sampleWav}`);
+      check(
+        "dj: sampler slot loads user sample",
+        dj.ok &&
+          dj.dj.sampler.slots[0].loaded &&
+          Math.abs(dj.dj.sampler.slots[0].durationSec - 1) < 0.1,
+        JSON.stringify(dj.dj.sampler.slots[0]),
+      );
+      await cmd("DJSAMPLER mode 1 loop");
+      dj = await cmd("DJSAMPLER play 1");
+      check(
+        "dj: sampler plays (loop mode)",
+        dj.ok && dj.dj.sampler.slots[0].playing && dj.dj.sampler.slots[0].loop,
+      );
+      await sleep(400);
+      dj = await cmd("DJSAMPLER stop all");
+      check("dj: sampler stop all", dj.ok && !dj.dj.sampler.slots[0].playing);
+      dj = await cmd("DJSAMPLER clear 1");
+      check("dj: sampler clear", dj.ok && !dj.dj.sampler.slots[0].loaded);
+
+      // Dynamics + meters + PFL
+      dj = await cmd("DJLIMITER on -1");
+      check(
+        "dj: limiter on with ceiling",
+        dj.ok && dj.dj.dynamics.limiter.on && dj.dj.dynamics.limiter.ceilingDb === -1,
+      );
+      dj = await cmd("DJCOMP on -18 3");
+      check(
+        "dj: compressor on",
+        dj.ok && dj.dj.dynamics.compressor.on && dj.dj.dynamics.compressor.ratio === 3,
+      );
+      dj = await cmd("DJAGC on -14");
+      check("dj: AGC on", dj.ok && dj.dj.dynamics.agc.on);
+      await cmd("DJPLAY B");
+      await sleep(500);
+      dj = await cmd("DJSTATUS");
+      check(
+        "dj: meters report master/deck levels",
+        dj.dj.meters.masterPeak > 0 &&
+          dj.dj.meters.deckPeak[1] > 0 &&
+          dj.dj.meters.masterRms > 0,
+        JSON.stringify(dj.dj.meters),
+      );
+      dj = await cmd("DJPFL A");
+      check(
+        "dj: PFL solos deck A on monitor only",
+        dj.ok &&
+          dj.dj.pfl.deck === "A" &&
+          dj.dj.pfl.active &&
+          dj.dj.pfl.broadcastUnaffected,
+        JSON.stringify(dj.dj.pfl),
+      );
+      await cmd("DJPFL off");
+      await cmd("DJCOMP off");
+      await cmd("DJAGC off");
+
+      // Mix recording: stereo WAV of the mix bus
+      const mixWav = path.join(dir2, "sevyn-dj-mix.wav");
+      await fs.rm(mixWav, { force: true });
+      dj = await cmd(`DJRECORD ${mixWav}`);
+      check("dj: mix record starts", dj.ok && dj.dj.record.active);
+      const recAgain = await cmd(`DJRECORD ${mixWav}`);
+      check("dj: second mix record is busy", !recAgain.ok && recAgain.code === "busy");
+      await sleep(800);
+      dj = await cmd("DJRECORD off");
+      check(
+        "dj: mix record stops with frames",
+        dj.ok && !dj.dj.record.active && dj.dj.record.frames > 20000,
+        JSON.stringify(dj.dj.record),
+      );
+      const mixBytes = await fs.readFile(mixWav);
+      check(
+        "dj: mix WAV is stereo 48k with finalized header",
+        mixBytes.readUInt16LE(22) === 2 &&
+          mixBytes.readUInt32LE(24) === 48000 &&
+          mixBytes.readUInt32LE(40) === dj.dj.record.frames * 4 &&
+          mixBytes.length === 44 + dj.dj.record.frames * 4,
+        `bytes ${mixBytes.length} frames ${dj.dj.record.frames}`,
+      );
+      const recExists = await cmd(`DJRECORD ${mixWav}`);
+      check(
+        "dj: mix record refuses overwrite",
+        !recExists.ok && recExists.code === "already-exists",
+      );
+      await fs.rm(mixWav, { force: true });
+      await cmd("DJPAUSE B");
+
+      // History
+      const hist = await cmd("DJHISTORY");
+      check(
+        "dj: set history records played tracks with key",
+        hist.ok && hist.history.some((h) => h.path === aminWav && h.deck === "B"),
+        JSON.stringify(hist.history?.slice(-2)),
+      );
+
+      // Per-track persistence: cue/hotcue/grid/key survive reload
+      await cmd("DJSEEK B 3");
+      await cmd("DJCUE B 3");
+      await cmd("DJHOTCUE B 2 set");
+      await cmd("DJKEYSHIFT B 1");
+      dj = await cmd("DJUNLOAD B");
+      check("dj: unload before persistence reload", dj.ok);
+      dj = await cmd(`DJLOAD B ${aminWav}`);
+      check(
+        "dj: cues/grid/key/key-shift restored on reload",
+        dj.ok &&
+          dj.dj.decks[1].persisted &&
+          Math.abs(dj.dj.decks[1].cueSec - 3) < 0.05 &&
+          Math.abs(dj.dj.decks[1].hotCues[1] - 3) < 0.05 &&
+          dj.dj.decks[1].bpm === 120 &&
+          dj.dj.decks[1].key === "C major" &&
+          dj.dj.decks[1].keyShift === 1,
+        JSON.stringify({
+          cue: dj.dj.decks[1].cueSec,
+          hot: dj.dj.decks[1].hotCues,
+          bpm: dj.dj.decks[1].bpm,
+          key: dj.dj.decks[1].key,
+          shift: dj.dj.decks[1].keyShift,
+        }),
+      );
+      await cmd("DJKEYSHIFT B reset");
+      dj = await cmd("DJTRACK B forget");
+      check("dj: track forget", dj.ok && !dj.dj.decks[1].persisted);
+      await cmd("DJUNLOAD B");
+      dj = await cmd(`DJLOAD B ${aminWav}`);
+      check(
+        "dj: forgotten track reloads with fresh analysis",
+        dj.ok &&
+          !dj.dj.decks[1].persisted &&
+          dj.dj.decks[1].key === "A minor" &&
+          dj.dj.decks[1].hotCues.every((h) => h === -1),
+        JSON.stringify({
+          key: dj.dj.decks[1].key,
+          hot: dj.dj.decks[1].hotCues,
+        }),
+      );
+
+      // Automix: queue auto-load/crossfade + jingle insertion
+      const t1 = path.join(dir2, "sevyn-dj-auto1.wav");
+      const t2 = path.join(dir2, "sevyn-dj-auto2.wav");
+      const jingle = path.join(dir2, "sevyn-dj-jingle.wav");
+      await writeWav2(t1, 3, (t) => 9000 * Math.sin(2 * Math.PI * 220 * t));
+      await writeWav2(t2, 3, (t) => 9000 * Math.sin(2 * Math.PI * 330 * t));
+      await writeWav2(
+        jingle,
+        1,
+        (t) => 9000 * Math.sin(2 * Math.PI * 880 * t) * Math.exp(-t * 1.5),
+      );
+      await cmd("DJHISTORY clear");
+      await cmd("DJAUTOMIX crossfade 0.5");
+      await cmd(`DJAUTOMIX jingle ${jingle}`);
+      await cmd("DJAUTOMIX jingle-every 1");
+      await cmd(`DJAUTOQUEUE add ${t1}`);
+      dj = await cmd(`DJAUTOQUEUE add ${t2}`);
+      check(
+        "dj: automix queue holds tracks",
+        dj.ok && dj.dj.automix.queueLength === 2,
+        JSON.stringify(dj.dj.automix.queue),
+      );
+      dj = await cmd("DJAUTOMIX on");
+      check("dj: automix on", dj.ok && dj.dj.automix.on);
+      let autoDone = false;
+      for (let i = 0; i < 160 && !autoDone; i++) {
+        await sleep(100);
+        dj = await cmd("DJSTATUS");
+        if (dj.dj.automix.state === "idle" && i > 20) autoDone = true;
+      }
+      const autoHist = (await cmd("DJHISTORY")).history.map((h) => path.basename(h.path));
+      check(
+        "dj: automix plays queue with jingle between tracks",
+        autoDone &&
+          JSON.stringify(autoHist) ===
+            JSON.stringify([path.basename(t1), path.basename(jingle), path.basename(t2)]),
+        `done ${autoDone} hist ${autoHist.join(",")} state ${dj.dj.automix.state}`,
+      );
+      dj = await cmd("DJAUTOMIX off");
+      check("dj: automix off", dj.ok && !dj.dj.automix.on);
+      // Station URL queue items carry a token for preload auth;
+      // the token is stored per item and never reported.
+      dj = await cmd(
+        "DJAUTOQUEUE add https://music.sevynos.org/api/tracks/9/file secrettok",
+      );
+      check(
+        "dj: autoqueue URL token stored, never in status",
+        dj.ok &&
+          dj.dj.automix.queueLength === 1 &&
+          dj.dj.automix.queue[0].path === "https://music.sevynos.org/api/tracks/9/file" &&
+          !JSON.stringify(dj).includes("secrettok"),
+        JSON.stringify(dj.dj.automix.queue),
+      );
+      dj = await cmd("DJAUTOQUEUE clear");
+      check("dj: autoqueue clear", dj.ok && dj.dj.automix.queueLength === 0);
+      await fs.rm(aminWav, { force: true });
+      await fs.rm(sampleWav, { force: true });
+      await fs.rm(t1, { force: true });
+      await fs.rm(t2, { force: true });
+      await fs.rm(jingle, { force: true });
     }
 
     // Echo-out: decks fade and pause, echo tail rings.
@@ -1935,7 +2368,8 @@ async function main() {
     check("dj: unload B", dj.ok && !dj.dj.decks[1].loaded);
     check(
       "dj: unload clears bpm/hot cues/loop",
-      dj.dj.decks[1].bpm === 0 && !dj.dj.decks[1].loop.active &&
+      dj.dj.decks[1].bpm === 0 &&
+        !dj.dj.decks[1].loop.active &&
         dj.dj.decks[1].hotCues.every((h) => h === -1),
     );
     const waveEmpty = await cmd("DJWAVE B");

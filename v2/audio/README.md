@@ -170,24 +170,142 @@ decoder libraries, no sound server.
 ## DJ engine (Sevyn Radio decks)
 
 Two decks decoded to RAM at 48 kHz stereo (15-minute cap), mixed in
-the render path: `DJLOAD/DJPLAY/DJPAUSE/DJCUE/DJCUEPLAY/DJSEEK/
-DJPITCH` (varispeed ±50%), `DJCHANNEL/DJEQ` (3-band, kill at
-−24 dB)`/DJFILTER/DJXFADER` (smooth equal-power or sharp cut)`/
-DJFX` (echo/reverb/flanger + parameter)`/DJPAD/DJMASTER/
-DJBROADCAST` (250 ms s16le PCM chunk POSTs)`/DJSTOP/DJUNLOAD`.
-`DJLOAD` also analyses the decoded PCM: 240 waveform peaks
-(`DJWAVE`) and a BPM/beat-grid estimate (onset-envelope
-autocorrelation, 60–180 BPM, confidence reported in `DJSTATUS`;
-0 = no confident grid). On that grid: `DJLOOP` (½–16 beats,
-grid-quantized, wraps preserving overshoot; seek/cue/hot-cue jumps
-outside exit the loop), `DJHOTCUE` (8 pads/deck, set/jump/clear),
-`DJSYNC` (tempo-match to the other deck, beat-phase align when both
-play; refuses without BPM on either deck or beyond ±50% pitch).
+the render path. `DJSTATUS` returns the whole state as
+`{ok:true,dj:{…}}`; every verb below replies with that same object
+(except `DJWAVE`/`DJHISTORY`, noted). The `sevyn music dj …` CLI is
+the app-facing translator (`v2/update/sevyn.c`).
+
+### Decks and transport
+
+`DJLOAD <A|B> <abs path|URL> [token]`, `DJUNLOAD`, `DJPLAY`,
+`DJPAUSE`, `DJCUE <A|B> [sec]` (set), `DJCUEPLAY`, `DJSEEK`,
+`DJPITCH` (varispeed ±50%), `DJCHANNEL`, `DJEQ` (3-band, kill at
+−24 dB), `DJFILTER`, `DJXFADER` (smooth equal-power or sharp cut),
+`DJMASTER`, `DJSTOP`.
+
+`DJLOAD` analyses the decoded PCM: 240 waveform peaks (`DJWAVE`), a
+BPM/beat-grid estimate (onset-envelope autocorrelation, 60–180 BPM,
+confidence in `DJSTATUS`; 0 = no confident grid), and a musical-key
+estimate (chroma via Goertzel filters + Krumhansl major/minor
+profiles; per deck `key`, `keyRoot` 0=C…11=B (−1 unknown),
+`keyMode`, `camelot`, `keyConfidence`; silence/atonal material
+reports no key rather than inventing one). On that grid: `DJLOOP`
+(½–16 beats grid-quantized, plus manual `in`/`out`, `reloop`,
+`move <beats>`; seek/cue/hot-cue jumps outside exit the loop),
+`DJHOTCUE` (8 pads/deck, set/jump/clear), `DJSYNC` (tempo-match to
+the other deck, beat-phase align when both play; refuses without
+BPM on either deck or beyond ±50% pitch), `DJBEATJUMP <A|B> <beats>`,
+`DJBEATGRID <A|B> set <bpm> <offsetSec>|shift <sec>|halve|double`
+(manual grid edit), `DJQUANTIZE <A|B> on|off` (cue/hot-cue/loop-in
+snap to the nearest beat).
+
+Performance: `DJKEYLOCK <A|B> on|off` — granular WSOLA-style
+time-stretch (2048-frame Hann grains, correlation-searched starts)
+so tempo changes hold pitch; `DJKEYSHIFT <A|B> <-12..12>|up|down|
+reset` — pitch-only semitone shift (status `effectiveKey`/
+`effectiveCamelot` include the shift, plus varispeed pitch when
+key-lock is off); `DJKEY <A|B> <root> <major|minor>` manual key
+override; `DJJOG <A|B> <sec>` jog throw (rate bend while playing,
+scrub while paused); `DJNUDGE <A|B> <pct> [ms]` momentary tempo
+bend; `DJREVERSE <A|B> on|off`; `DJSLIP <A|B> on|off|return` — slip
+mode: hot-cue/loop/reverse/scratch/rewind excursions return to
+where playback would have been (`slipActive`, `slipPositionSec`).
+
+Per-track persistence: cue, hot cues, loop, beat grid/BPM (when
+manually edited), key (when manually set) and key-shift are saved
+per track (one `key=value` file per path hash under
+`SEVYN_DJ_STATE_DIR`, default `/data/.sevyn/dj-tracks`; the path is
+stored inside and verified, writes are tmp+rename) and restored
+automatically on `DJLOAD` (`persisted:true` in status).
+`DJTRACK <A|B> save|forget` controls it explicitly; save failures
+surface in `dj.persistError`, never fail the verb.
+
+### FX (two units)
+
+`DJFX` and `DJFX2` are independent units:
+`DJFX|DJFX2 <off|echo|reverb|flanger|phaser|gate|crush>
+[A|B|BOTH] [wet 0..100] [param] [beat <div>]`.
+Echo/reverb/flanger are sends (wet return post-crossfader);
+phaser (4-stage allpass sweep), gate (beat-synced chop) and crush
+(bit + sample-rate reduction) are inserts replacing the assigned
+decks' contribution with a wet/dry blend. Param by type: echo delay
+ms 50–2000 (375), reverb decay 0–100 (50), flanger/phaser rate Hz
+(0.25/0.5), gate chops/sec (4), crush bits (6). `beat <div>`
+(0.125/0.25/0.5/0.75/1/1.5/2/4, fractions like `1/4` accepted,
+`beat off` clears) locks echo delay / flanger / phaser / gate
+timing to the assigned deck's effective BPM. Status: `fx` and
+`fx2`, each `{type,assign,wet,param,beatDiv,insert}`.
+`DJPAD <airhorn|siren|rewind|echo-out|scratch|shot> [A|B]` synth
+dubplate pads (echo-out uses FX unit 1).
+
+### Mic talkover, sampler, automix
+
+`DJMIC on|off|toggle`, `DJMIC level <0..150>`, `DJMIC duck
+<0..100>`, `DJMIC talkover on|off` — a mic channel (80 Hz highpass,
+level) summed into the master/broadcast/record bus; an envelope
+follower ducks the music bus by up to `duck`% while the mic is hot
+(status `mic:{on,level,duck,talkover,ducking,peak,frames,
+underruns,error}`). The mic shares the one capture device with
+calls (`MICSTART`) and file recording (`RECORD`): exactly one
+consumer at a time, the others answer `busy`.
+
+`DJSAMPLER load <1..8> <path>` (user samples, ≤2 min), `play`,
+`stop <1..8>|all`, `clear`, `gain <1..8> <0..150>`,
+`mode <1..8> oneshot|loop` — cart pads riding the music bus
+(ducked with it). Status `sampler.slots[8]`.
+
+`DJAUTOQUEUE add <path|URL [token]>|clear|remove <index>` (URL token = Bearer auth for station tracks on preload, stored per item, never reported) and `DJAUTOMIX
+on|off|toggle|next`, `mode crossfade|fade|cut`, `crossfade <sec>`,
+`fade <sec>`, `jingle <path>|off`, `jingle-every <n>` — automix
+preloads the queue head on the idle deck, starts the first track,
+transitions at track end (equal-power crossfade, fade-out/in, or
+cut; `next` skips now), and splices the jingle in as a queue item
+every N tracks so it crossfades in and out like a track. Status
+`automix:{on,mode,state,crossfadeSec,fadeSec,currentDeck,nextDeck,
+queueLength,queue:[{path,jingle}],jinglePath,jingleEvery,
+tracksPlayed,transitionProgress,error}`. While automix is on it
+owns deck loading/transitions; turning it off leaves decks as they
+are. Load failures land in `automix.error`/`state:"error"` and the
+queue moves on at the next preload.
+
+### Master chain, PFL, record, history, broadcast
+
+Master dynamics, in order: compressor → AGC → limiter.
+`DJCOMP on|off [thresholdDb] [ratio]`, `DJAGC on|off [targetDb]`
+(slow RMS gain toward target, ±12 dB), `DJLIMITER on|off
+[ceilingDb]` (default on at −0.3 dB, instant attack; off restores
+the legacy tanh soft clip). Status `dynamics:{limiter,compressor,
+agc}` with live gain-reduction, and `meters:{masterPeak,masterRms,
+monitorPeak,deckPeak[2],deckRms[2],micPeak,gainReductionDb}` (per
+deck `peak`/`rms` ride on each deck too).
+
+`DJPFL <A|B|off>` — pre-fade listen. There is one output device,
+so PFL is honest about what it is: the monitor (ALSA) bus solos
+that deck pre-crossfader while broadcast and mix-record keep the
+full mix. Status `pfl:{deck,active,monitorOnly:true,
+broadcastUnaffected:true}`.
+
+`DJRECORD <abs .wav>` / `DJRECORD off` records the stereo mix bus
+(decks + FX + pads + sampler + mic, post-dynamics) to a 48 kHz
+stereo WAV; never overwrites (`already-exists`), placeholder header
+finalized on stop/`DJSTOP`/shutdown. Status `record:{active,path,
+frames,durationSec,error}`.
+
+Set history: every track that starts playing (manual or automix)
+is recorded with deck, start time, BPM and key/Camelot. Status
+carries the last 20 as `history:[…]`; `DJHISTORY` returns all
+(≤100), `DJHISTORY clear` empties it.
+
+`DJBROADCAST <url> <session> <token>` / `DJBROADCAST OFF` — 250 ms
+s16le PCM chunk POSTs of the mix bus (mic included, PFL excluded).
+
 Honest limits: the BPM estimate can land half/double-time on
-rubato/ambient material; tempo is varispeed — no key-lock/
-time-stretch. The `sevyn music dj …` CLI is the app-facing
-translator (`v2/update/sevyn.c`, pinned by
-`v2/update/test-music-dj.py`).
+rubato/ambient material (halve/double and manual grid exist for
+exactly that); key detection is a chroma estimate — confidence
+rides along and `DJKEY` overrides; granular key-lock is WSOLA-ish,
+not a phase vocoder, so extreme tempo+pitch combinations will
+artifact before they fail; PFL shares the single output device
+(see above).
 
 ## Tests
 
@@ -201,7 +319,15 @@ track switching, mp3/flac/ogg clips to clean end-of-track, SCAN
 file on the null capture device (silent samples, real frame flow:
 busy/already-exists/bad-path guards, finalized header checked
 byte-for-byte against the reported frame count), clean SHUTDOWN +
-exit 0.
+exit 0. The DJ section also proves: insert FX
+(phaser/gate/crush) + second FX unit + beat divisions, key
+detection (A minor/8A fixture) + key-lock/key-shift/manual key,
+jog/nudge/slip/reverse/quantize/beatgrid/beatjump/manual loop,
+mic talkover channel frame flow + capture-busy rules, sampler
+cart pads, limiter/comp/AGC + meters, PFL monitor solo, stereo
+mix-record WAV (header byte-checked), set history, per-track
+persistence restore/forget across reload, and automix queue
+auto-load/crossfade with jingle insertion between tracks.
 Runs in CI as the `audiod` job in `.github/workflows/quality.yml`.
 
 What the harness **cannot** prove: audible output on real hardware
