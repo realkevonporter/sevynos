@@ -67,6 +67,10 @@ async function buildEntry(entry, name) {
     nodePaths: [join(root, "node_modules")],
     format: "iife",
     platform: "neutral",
+    // platform:"neutral" ignores package.json "main", so bare
+    // @expo/vector-icons (package-dir alias) fails to resolve
+    // (Public build 51166562200). mainFields restores it.
+    mainFields: ["main", "module"],
     target: "es2019",
     jsx: "automatic",
     // The host runs the bundle in Hermes, where there is NO Node `process`

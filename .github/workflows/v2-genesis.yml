@@ -240,9 +240,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: v2/rn/host/fabric-build
-          key: sevyn-fabric-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          key: sevyn-fabric-x86_64-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
           restore-keys: |
-            sevyn-fabric-
+            sevyn-fabric-x86_64-
 
       - name: Build the Fabric static lib (cached after first run)
         run: sh v2/rn/host/build-fabric.sh

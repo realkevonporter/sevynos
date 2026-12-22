@@ -110,12 +110,25 @@ SEVYN_FABRIC_HASH="$(sha256sum "$HOST_DIR"/fabric/sevyn-*.cc "$HOST_DIR"/fabric/
 # from 6 to 8 archives and the marker still matched).
 SCRIPT_HASH="$(sha256sum "$0" | awk '{print $1}')"
 
-MARKER_CONTENT="rn=${RN_VERSION} folly=${FOLLY_VERSION} glog=${GLOG_VERSION} dc=${DC_VERSION} fmt=${FMT_VERSION} boost=${BOOST_VERSION} ff=${FF_VERSION} sevyn=${SEVYN_FABRIC_HASH} maplibre=${MAPLIBRE_VERSION} script=${SCRIPT_HASH}"
+# Host arch is part of the marker: a cache restored from another
+# arch (arm64 emulator cache matching the old shared restore-key
+# prefix, Public build 51170621818) must never be linked into this
+# arch's image. Wrong-arch build dirs are dropped below.
+HOST_ARCH="$(uname -m)"
+MARKER_CONTENT="arch=${HOST_ARCH} rn=${RN_VERSION} folly=${FOLLY_VERSION} glog=${GLOG_VERSION} dc=${DC_VERSION} fmt=${FMT_VERSION} boost=${BOOST_VERSION} ff=${FF_VERSION} sevyn=${SEVYN_FABRIC_HASH} maplibre=${MAPLIBRE_VERSION} script=${SCRIPT_HASH}"
 
 [ -d "$VENDOR_DIR/ReactCommon" ] || {
   echo "error: vendored react-native not found at $VENDOR_DIR" >&2
   exit 1
 }
+
+# Wrong-arch (or pre-arch-stamp) cached tree: drop the compiled
+# build dirs so no foreign-arch object can be reused; fetched
+# sources/third-party/codegen are arch-neutral and kept.
+if [ -f "$MARKER" ] && ! grep -q "arch=${HOST_ARCH} " "$MARKER"; then
+  echo "dropping wrong-arch fabric build dirs (marker: $(cat "$MARKER"))"
+  rm -rf "$BUILD_DIR" "$MAPLIBRE_BUILD_DIR" "$LIB_DIR"
+fi
 
 if [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$MARKER_CONTENT" ] \
    && [ -f "$LIB_DIR/libfabric.a" ]; then
