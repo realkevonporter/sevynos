@@ -24,16 +24,7 @@
 // volume/mute are respected; the header toggle mutes in-app.
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
-import Svg, {
-  Circle,
-  Defs,
-  Line,
-  LinearGradient,
-  Path,
-  Rect as SvgRect,
-  Stop,
-} from "react-native-svg";
+import { View, Text, Pressable, Image } from "./host";
 import { VectorIcon } from "./vector-icon";
 import {
   subscribePointerMove,
@@ -47,13 +38,12 @@ import {
   foundationTargetFor,
   isLost,
   originRect,
-  pipLayout,
-  rankLabel,
   shakeOffset,
   tableLayout,
   CARD_H,
   CARD_W,
-  cardColor,
+  cardBackImagePath,
+  cardImagePath,
   cardLabel,
   dragRect,
   drawFromStock,
@@ -122,7 +112,8 @@ interface Fly {
 }
 
 interface Shake {
-  cardId: string;
+  card: Card;
+  rect: Rect;
   startedAt: number;
 }
 
@@ -155,380 +146,340 @@ function sameTarget(a: MoveTo | null, b: MoveTo): boolean {
     : a.column === (b as { column: number }).column;
 }
 
-// --- Realistic card art (SVG, ships in the bundle) -----------------
-// Ivory gradient faces with linen texture, traditional pip layouts,
-// illustrated court cards (mirrored top/bottom), patterned backs
-// with a medallion, and soft shadows — no image assets needed.
+// --- Card rendering (pre-rendered PNG art, 1.2.1) ------------------
+// One host Image per card. The 1.2.0 live-SVG art cost 250-400
+// Fabric Views per card through the SevynOS-side SVG renderer and
+// froze the board on every animation frame; the same art is now
+// PNG assets (generate-card-assets.py, assets/cards/ in the bundle).
+// Card components are memoized so animation/drag re-renders of the
+// root never re-render the board's cards.
 
-const SUIT_PATHS: Record<Suit, string> = {
-  S: "M50 4 C64 28 90 44 90 64 C90 81 76 90 62 84 C64 92 68 97 75 100 L25 100 C32 97 36 92 38 84 C24 90 10 81 10 64 C10 44 36 28 50 4 Z",
-  H: "M50 94 C20 67 5 49 5 30 C5 14 18 5 32 5 C42 5 48 11 50 18 C52 11 58 5 68 5 C82 5 95 14 95 30 C95 49 80 67 50 94 Z",
-  D: "M50 2 L88 50 L50 98 L12 50 Z",
-  C: "M50 4 C62 4 70 14 70 25 C70 32 66 38 60 41 C72 38 84 46 84 59 C84 72 73 80 61 77 C63 86 68 94 75 100 L25 100 C32 94 37 86 39 77 C27 80 16 72 16 59 C16 46 28 38 40 41 C34 38 30 32 30 25 C30 14 38 4 50 4 Z",
-};
+const Badge = React.memo(function Badge(props: { count: number }): React.ReactElement {
+  return (
+    <View
+      style={{
+        position: "absolute",
+        left: CARD_W - 36,
+        top: 4,
+        width: 32,
+        height: 20,
+        borderRadius: 10,
+        backgroundColor: BADGE_BG,
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <Text style={{ fontSize: 12, fontWeight: "bold", color: "#ffffff" }}>
+        {String(props.count)}
+      </Text>
+    </View>
+  );
+});
 
-/** Map a path's coordinate pairs through fn (M/L/C/Z pairs only). */
-function mapPath(d: string, fn: (x: number, y: number) => [number, number]): string {
-  let pair: number[] = [];
-  return d
-    .replace(/-?\d+(?:\.\d+)?/g, (tok) => {
-      pair.push(parseFloat(tok));
-      if (pair.length < 2) return "\u0001";
-      const [x, y] = fn(pair[0], pair[1]);
-      pair = [];
-      return x.toFixed(1) + " " + y.toFixed(1);
-    })
-    .replace(/ ?\u0001 ?/g, " ");
-}
-
-function pipPath(
-  suit: Suit,
-  cx: number,
-  cy: number,
-  size: number,
-  flipped: boolean,
-): string {
-  const k = size / 100;
-  return mapPath(SUIT_PATHS[suit], (x, y) => [
-    cx + (flipped ? 50 - x : x - 50) * k,
-    cy + (flipped ? 50 - y : y - 50) * k,
-  ]);
-}
-
-function Pip(props: {
-  suit: Suit;
-  cx: number;
-  cy: number;
-  size: number;
-  color: string;
-  flipped?: boolean;
+const CardBackView = React.memo(function CardBackView(props: {
+  badgeCount?: number;
+  label?: string;
+  glow?: boolean;
 }): React.ReactElement {
   return (
-    <Path
-      d={pipPath(props.suit, props.cx, props.cy, props.size, !!props.flipped)}
-      fill={props.color}
-    />
+    <View
+      style={{
+        width: CARD_W,
+        height: CARD_H,
+        borderRadius: 8,
+        borderWidth: props.glow ? 3 : 1,
+        borderColor: props.glow ? GLOW_BORDER : "#e5e7eb",
+        overflow: "hidden",
+        ...CARD_SHADOW,
+      }}
+    >
+      <Image
+        source={cardBackImagePath()}
+        resizeMode="cover"
+        style={{ width: CARD_W, height: CARD_H }}
+      />
+      {props.label ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 8,
+            alignItems: "center",
+          }}
+        >
+          <Text style={{ fontSize: 13, fontWeight: "bold", color: "#ffffff" }}>
+            {props.label}
+          </Text>
+        </View>
+      ) : null}
+      {props.badgeCount !== undefined ? <Badge count={props.badgeCount} /> : null}
+    </View>
   );
-}
+});
 
-/** Illustrated court figure (J/Q/K), drawn once and mirrored. */
-function courtFigure(card: Card, mirrored: boolean): React.ReactElement[] {
-  const red = card.suit === "H" || card.suit === "D";
-  const robe = red ? "#b91c1c" : "#1e3a8a";
-  const robe2 = red ? "#7f1d1d" : "#172554";
-  const gold = "#d4a017";
-  const skin = "#f2c79b";
-  const hair = card.rank === 12 ? "#5b3413" : card.rank === 13 ? "#e5e7eb" : "#2f2118";
-  const flip = (d: string) => (mirrored ? mapPath(d, (x, y) => [96 - x, 112 - y]) : d);
-  const cy = (y: number) => (mirrored ? 112 - y : y);
-  const els: React.ReactElement[] = [
-    // Robe / gown
-    <Path
-      key="robe"
-      d={flip("M48 44 C34 48 26 62 24 84 L72 84 C70 62 62 48 48 44 Z")}
-      fill={robe}
-    />,
-    <Path
-      key="robe2"
-      d={flip("M48 44 C42 58 40 70 40 84 L56 84 C56 70 54 58 48 44 Z")}
-      fill={robe2}
-      opacity={0.55}
-    />,
-    // Sash + collar
-    <Path
-      key="sash"
-      d={flip("M30 82 L66 52 L70 58 L36 86 Z")}
-      fill={gold}
-      opacity={0.9}
-    />,
-    <Path
-      key="collar"
-      d={flip("M38 46 L48 56 L58 46 L54 42 L48 48 L42 42 Z")}
-      fill="#fff7e0"
-    />,
-    // Head + hair
-    <Circle
-      key="head"
-      cx={48}
-      cy={cy(34)}
-      r={11}
-      fill={skin}
-      stroke="#c98d5e"
-      strokeWidth={0.8}
-    />,
-    <Path
-      key="hair"
-      d={flip(
-        "M37 34 C36 22 42 16 48 16 C54 16 60 22 59 34 C56 27 52 24 48 24 C44 24 40 27 37 34 Z",
-      )}
-      fill={hair}
-    />,
-  ];
-  if (card.rank === 13) {
-    // King: crown + beard
-    els.push(
-      <Path
-        key="crown"
-        d={flip("M36 20 L38 8 L44 15 L48 6 L52 15 L58 8 L60 20 Z")}
-        fill={gold}
-        stroke="#92680a"
-        strokeWidth={0.8}
-      />,
-      <Path
-        key="beard"
-        d={flip("M40 38 C42 48 45 52 48 52 C51 52 54 48 56 38 C52 43 44 43 40 38 Z")}
-        fill={hair}
-      />,
-    );
-  } else if (card.rank === 12) {
-    // Queen: coronet + long hair + jewel
-    els.push(
-      <Path
-        key="coronet"
-        d={flip("M38 18 L42 9 L48 15 L54 9 L58 18 C52 21 44 21 38 18 Z")}
-        fill={gold}
-        stroke="#92680a"
-        strokeWidth={0.8}
-      />,
-      <Path
-        key="locks"
-        d={flip(
-          "M37 30 C34 42 34 52 37 60 L42 60 C40 48 40 38 41 30 Z M59 30 C62 42 62 52 59 60 L54 60 C56 48 56 38 55 30 Z",
-        )}
-        fill={hair}
-      />,
-      <Circle
-        key="jewel"
-        cx={48}
-        cy={cy(58)}
-        r={3.4}
-        fill="#38bdf8"
-        stroke={gold}
-        strokeWidth={1}
-      />,
-    );
-  } else {
-    // Jack: feather cap
-    els.push(
-      <Path
-        key="cap"
-        d={flip("M36 22 C40 12 56 12 60 22 C52 18 44 18 36 22 Z")}
-        fill={robe2}
-      />,
-      <Path
-        key="feather"
-        d={flip("M57 16 C64 6 70 4 74 5 C70 12 64 16 58 18 Z")}
-        fill="#16a34a"
-      />,
-    );
-  }
-  // Scepter / sword at the side + suit emblem on the robe
-  els.push(
-    <Line
-      key="scepter"
-      x1={mirrored ? 96 - 68 : 68}
-      y1={cy(30)}
-      x2={mirrored ? 96 - 64 : 64}
-      y2={cy(78)}
-      stroke={gold}
-      strokeWidth={2.4}
-    />,
-    <Circle
-      key="orb"
-      cx={mirrored ? 96 - 68 : 68}
-      cy={cy(27)}
-      r={4}
-      fill={gold}
-      stroke="#92680a"
-      strokeWidth={0.8}
-    />,
-    <Pip
-      key="emblem"
-      suit={card.suit}
-      cx={48}
-      cy={cy(72)}
-      size={17}
-      color="#fff7e0"
-      flipped={mirrored}
-    />,
-  );
-  return els;
-}
-
-function CardFaceArt(props: { card: Card; dimmed?: boolean }): React.ReactElement {
-  const { card } = props;
-  const color = cardColor(card);
-  const gid = "face-" + card.id;
-  const pips = pipLayout(card.rank);
-  const dots: React.ReactElement[] = [];
-  for (let i = 0; i < 7; i++)
-    for (let j = 0; j < 9; j++)
-      dots.push(
-        <Circle
-          key={i + "-" + j}
-          cx={10 + i * 13}
-          cy={9 + j * 12}
-          r={0.7}
-          fill="#000000"
-          opacity={0.05}
-        />,
-      );
+const CardFaceView = React.memo(function CardFaceView(props: {
+  card: Card;
+  selected?: boolean;
+  glow?: boolean;
+  hover?: boolean;
+  dimmed?: boolean;
+  badgeCount?: number;
+}): React.ReactElement {
+  const borderColor =
+    props.hover || props.glow ? GLOW_BORDER : props.selected ? SELECT_BORDER : "#cbbf9d";
   return (
-    <Svg width={CARD_W} height={CARD_H} viewBox={"0 0 " + CARD_W + " " + CARD_H}>
-      <Defs>
-        <LinearGradient id={gid} x1="0" y1="0" x2="1" y2="1">
-          <Stop offset="0" stopColor={props.dimmed ? "#d6d3cb" : "#fffdf4"} />
-          <Stop offset="0.55" stopColor={props.dimmed ? "#c9c6bd" : "#f7f1de"} />
-          <Stop offset="1" stopColor={props.dimmed ? "#b8b4aa" : "#ece2c8"} />
-        </LinearGradient>
-      </Defs>
-      <SvgRect
-        x={0}
-        y={0}
-        width={CARD_W}
-        height={CARD_H}
-        rx={8}
-        fill={"url(#" + gid + ")"}
+    <View
+      style={{
+        width: CARD_W,
+        height: CARD_H,
+        borderRadius: 8,
+        borderWidth: props.selected || props.glow || props.hover ? 3 : 1,
+        borderColor,
+        overflow: "hidden",
+        backgroundColor: "#fffdf4",
+        opacity: props.dimmed ? 0.45 : 1,
+        ...CARD_SHADOW,
+      }}
+    >
+      <Image
+        source={cardImagePath(props.card)}
+        resizeMode="cover"
+        style={{ width: CARD_W, height: CARD_H }}
       />
-      {dots}
-      <SvgRect
-        x={3}
-        y={3}
-        width={CARD_W - 6}
-        height={CARD_H - 6}
-        rx={6}
-        fill="none"
-        stroke="#d8cfae"
-        strokeWidth={1}
-      />
-      {card.rank === 1 ? (
-        <>
-          <Pip suit={card.suit} cx={48} cy={56} size={62} color={color} />
-          <Circle
-            cx={48}
-            cy={56}
-            r={40}
-            fill="none"
-            stroke={color}
-            strokeWidth={1}
-            opacity={0.35}
-          />
-          <Circle
-            cx={48}
-            cy={56}
-            r={35}
-            fill="none"
-            stroke="#d4a017"
-            strokeWidth={1}
-            opacity={0.6}
-          />
-        </>
-      ) : card.rank >= 11 ? (
-        <>
-          <SvgRect
-            x={17}
-            y={7}
-            width={62}
-            height={98}
-            rx={5}
-            fill={card.suit === "H" || card.suit === "D" ? "#fdf0e3" : "#e8edf7"}
-            stroke="#d4a017"
-            strokeWidth={1.4}
-          />
-          {courtFigure(card, false)}
-          {courtFigure(card, true)}
-          <Line
-            x1={17}
-            y1={56}
-            x2={79}
-            y2={56}
-            stroke="#d4a017"
-            strokeWidth={1}
-            opacity={0.7}
-          />
-        </>
-      ) : (
-        pips.map((pip, i) => (
-          <Pip
+      {props.hover ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            backgroundColor: HOVER_FILL,
+            opacity: 0.35,
+          }}
+        />
+      ) : null}
+      {props.badgeCount !== undefined ? <Badge count={props.badgeCount} /> : null}
+    </View>
+  );
+});
+
+const EmptySlotView = React.memo(function EmptySlotView(props: {
+  label: string;
+  glow?: boolean;
+  hover?: boolean;
+}): React.ReactElement {
+  return (
+    <View
+      style={{
+        width: CARD_W,
+        height: CARD_H,
+        borderRadius: 8,
+        borderWidth: props.glow || props.hover ? 3 : 1,
+        borderColor: props.glow || props.hover ? GLOW_BORDER : SLOT_BORDER,
+        backgroundColor: props.hover ? HOVER_FILL : "#0f4023",
+        justifyContent: "center",
+        alignItems: "center",
+        opacity: 0.92,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 30,
+          color: props.hover ? "#14532d" : "#ffffff",
+          opacity: 0.55,
+        }}
+      >
+        {props.label}
+      </Text>
+    </View>
+  );
+});
+
+/** A run of cards stacked with the tableau overlap, for overlays. */
+function CardRun(props: { cards: Card[]; selected?: boolean }): React.ReactElement {
+  return (
+    <>
+      {props.cards.map((card, i) => (
+        <View key={card.id} style={{ marginTop: i === 0 ? 0 : -(CARD_H - 30) }}>
+          <CardFaceView card={card} selected={props.selected} />
+        </View>
+      ))}
+    </>
+  );
+}
+
+// Animation overlays own their frame clocks: a 16ms tick re-renders
+// only the overlay subtree, never the board (1.2.0 ticked root
+// state, re-rendering 5,000+ SVG Views per frame).
+
+function useFrameClock(duration: number, onDone: () => void): number {
+  const [now, setNow] = React.useState(() => Date.now());
+  const startedAt = React.useRef(Date.now());
+  const doneRef = React.useRef(false);
+  const onDoneRef = React.useRef(onDone);
+  onDoneRef.current = onDone;
+  React.useEffect(() => {
+    let t: ReturnType<typeof setTimeout>;
+    const step = () => {
+      if (Date.now() - startedAt.current >= duration) {
+        if (!doneRef.current) {
+          doneRef.current = true;
+          onDoneRef.current();
+        }
+        return;
+      }
+      setNow(Date.now());
+      t = setTimeout(step, 16);
+    };
+    t = setTimeout(step, 16);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [duration]);
+  return (now - startedAt.current) / duration;
+}
+
+function FlyOverlay(props: { fly: Fly; onDone: () => void }): React.ReactElement {
+  const t = useFrameClock(props.fly.duration, props.onDone);
+  const pos = flyPosition(props.fly.from, props.fly.to, t);
+  const lift = Math.sin(Math.max(0, Math.min(1, t)) * Math.PI) * 10;
+  return (
+    <View
+      style={{
+        position: "absolute",
+        left: pos.x,
+        top: pos.y - lift,
+        width: CARD_W,
+        shadowColor: "#000000",
+        shadowOffset: { width: 4, height: 8 },
+        shadowOpacity: 0.45,
+        shadowRadius: 8,
+        elevation: 8,
+      }}
+    >
+      <CardRun cards={props.fly.cards} selected />
+    </View>
+  );
+}
+
+function SnapOverlay(props: { snap: SnapBack; onDone: () => void }): React.ReactElement {
+  const t = useFrameClock(180, props.onDone);
+  const pos = snapBackPosition(props.snap.from, props.snap.to, t);
+  return (
+    <View style={{ position: "absolute", left: pos.x, top: pos.y, width: CARD_W }}>
+      <CardRun cards={props.snap.cards} />
+    </View>
+  );
+}
+
+function ShakeOverlay(props: { shake: Shake; onDone: () => void }): React.ReactElement {
+  const t = useFrameClock(320, props.onDone);
+  return (
+    <View
+      style={{
+        position: "absolute",
+        left: props.shake.rect.x + shakeOffset(t),
+        top: props.shake.rect.y,
+        width: CARD_W,
+      }}
+    >
+      <CardFaceView card={props.shake.card} />
+    </View>
+  );
+}
+
+function Celebration(props: {
+  width: number;
+  height: number;
+  moves: number;
+  onNewGame: () => void;
+}): React.ReactElement {
+  const [celebT, setCelebT] = React.useState(0);
+  React.useEffect(() => {
+    // Self-rescheduling setTimeout: no setInterval in this runtime.
+    let t: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      setCelebT((v) => (v + 0.02) % 1.4);
+      t = setTimeout(tick, 50);
+    };
+    t = setTimeout(tick, 50);
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
+      {Array.from({ length: 16 }, (_, i) => {
+        const pos = celebrationPosition(i, celebT, props.width, props.height);
+        const card: Card = {
+          id: "celeb-" + i,
+          suit: SUITS[i % 4],
+          rank: 13 - (i % 4),
+          faceUp: true,
+        };
+        // Celebration cards need real ids for their PNG art.
+        card.id =
+          (card.rank === 13
+            ? "K"
+            : card.rank === 12
+              ? "Q"
+              : card.rank === 11
+                ? "J"
+                : "10") + card.suit;
+        return (
+          <View
             key={i}
-            suit={card.suit}
-            cx={17 + pip.x * 62}
-            cy={9 + pip.y * 94}
-            size={19}
-            color={color}
-            flipped={pip.flipped}
-          />
-        ))
-      )}
-      <Path d="M0 26 L58 0 L96 0 L96 14 L30 62 L0 78 Z" fill="#ffffff" opacity={0.16} />
-    </Svg>
-  );
-}
-
-function CardBackArt(): React.ReactElement {
-  const lines: React.ReactElement[] = [];
-  for (let i = -6; i < 14; i++) {
-    lines.push(
-      <Line
-        key={"a" + i}
-        x1={i * 12}
-        y1={0}
-        x2={i * 12 + 56}
-        y2={112}
-        stroke="#93c5fd"
-        strokeWidth={1}
-        opacity={0.35}
-      />,
-    );
-    lines.push(
-      <Line
-        key={"b" + i}
-        x1={i * 12 + 56}
-        y1={0}
-        x2={i * 12}
-        y2={112}
-        stroke="#93c5fd"
-        strokeWidth={1}
-        opacity={0.35}
-      />,
-    );
-  }
-  return (
-    <Svg width={CARD_W} height={CARD_H} viewBox={"0 0 " + CARD_W + " " + CARD_H}>
-      <Defs>
-        <LinearGradient id="card-back" x1="0" y1="0" x2="1" y2="1">
-          <Stop offset="0" stopColor="#2563eb" />
-          <Stop offset="0.5" stopColor="#1e40af" />
-          <Stop offset="1" stopColor="#172554" />
-        </LinearGradient>
-      </Defs>
-      <SvgRect x={0} y={0} width={CARD_W} height={CARD_H} rx={8} fill="url(#card-back)" />
-      {lines}
-      <SvgRect
-        x={5}
-        y={5}
-        width={CARD_W - 10}
-        height={CARD_H - 10}
-        rx={6}
-        fill="none"
-        stroke="#f8fafc"
-        strokeWidth={2}
-      />
-      <SvgRect
-        x={10}
-        y={10}
-        width={CARD_W - 20}
-        height={CARD_H - 20}
-        rx={5}
-        fill="none"
-        stroke="#d4a017"
-        strokeWidth={1.2}
-      />
-      <Circle cx={48} cy={56} r={25} fill="#172554" stroke="#d4a017" strokeWidth={2} />
-      <Circle cx={48} cy={56} r={20} fill="none" stroke="#93c5fd" strokeWidth={1} />
-      <Pip suit="S" cx={48} cy={56} size={30} color="#f8fafc" />
-      <Path d="M0 26 L58 0 L96 0 L96 14 L30 62 L0 78 Z" fill="#ffffff" opacity={0.14} />
-    </Svg>
+            style={{
+              position: "absolute",
+              left: pos.x,
+              top: pos.y,
+              width: CARD_W,
+              transform: [{ rotate: pos.rotate + "deg" }],
+            }}
+          >
+            <CardFaceView card={card} />
+          </View>
+        );
+      })}
+      <View
+        style={{
+          position: "absolute",
+          left: props.width / 2 - 170,
+          top: props.height / 2 - 84,
+          width: 340,
+          borderRadius: 16,
+          backgroundColor: "#052e16",
+          borderWidth: 2,
+          borderColor: "#d4a017",
+          padding: 20,
+          alignItems: "center",
+          ...CARD_SHADOW,
+        }}
+      >
+        <Text style={{ fontSize: 34, fontWeight: "bold", color: "#facc15" }}>
+          You win!
+        </Text>
+        <Text style={{ fontSize: 16, color: "#ffffff", marginTop: 6 }}>
+          Finished in {props.moves} moves
+        </Text>
+        <Pressable onPress={props.onNewGame}>
+          <View
+            style={{
+              marginTop: 14,
+              borderRadius: 10,
+              backgroundColor: "#ffffff",
+              paddingLeft: 18,
+              paddingRight: 18,
+              paddingTop: 9,
+              paddingBottom: 9,
+            }}
+          >
+            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#14532d" }}>
+              New game
+            </Text>
+          </View>
+        </Pressable>
+      </View>
+    </View>
   );
 }
 
@@ -554,18 +505,14 @@ export function Solitaire(): React.ReactElement {
   const [fly, setFly] = React.useState<Fly | null>(null);
   const [shake, setShake] = React.useState<Shake | null>(null);
   const [dealStep, setDealStep] = React.useState(0);
-  const [celebT, setCelebT] = React.useState(0);
   const [loseDismissedFor, setLoseDismissedFor] = React.useState(-1);
   const [muted, setMuted] = React.useState(false);
   const lastClickRef = React.useRef<{ key: string; at: number }>({ key: "", at: 0 });
-  const flyTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const shakeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // The pointer listeners subscribe once and read the latest state
   // through refs (the drag.ts optionsRef pattern).
   const stateRef = React.useRef({ game, moves, selection, drag, muted, width, height });
   stateRef.current = { game, moves, selection, drag, muted, width, height };
-  const snapTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const tableauAvail = tableauAvailableHeight(height);
   const won = isWon(game);
@@ -589,49 +536,24 @@ export function Solitaire(): React.ReactElement {
     return () => clearTimeout(t);
   }, [dealStep]);
 
-  // Win cascade clock.
-  React.useEffect(() => {
-    if (!won) return;
-    // Self-rescheduling setTimeout: no setInterval in this runtime.
-    let t: ReturnType<typeof setTimeout>;
-    const tick = () => {
-      setCelebT((v) => (v + 0.02) % 1.4);
-      t = setTimeout(tick, 50);
-    };
-    t = setTimeout(tick, 50);
-    return () => clearTimeout(t);
-  }, [won]);
-
+  // Overlays own their frame clocks; root state changes once at
+  // animation start and once at commit — never per frame.
   function startFly(f: Fly): void {
-    if (flyTimer.current) clearTimeout(flyTimer.current);
     setFly(f);
-    const step = () => {
-      if (Date.now() - f.startedAt >= f.duration) {
-        flyTimer.current = null;
-        setFly(null);
-        f.commit();
-        return;
-      }
-      setFly({ ...f });
-      flyTimer.current = setTimeout(step, 16);
-    };
-    flyTimer.current = setTimeout(step, 16);
   }
 
-  function startShake(cardId: string): void {
-    if (shakeTimer.current) clearTimeout(shakeTimer.current);
-    const startedAt = Date.now();
-    setShake({ cardId, startedAt });
-    const step = () => {
-      if (Date.now() - startedAt >= 320) {
-        shakeTimer.current = null;
-        setShake(null);
-        return;
-      }
-      setShake({ cardId, startedAt });
-      shakeTimer.current = setTimeout(step, 16);
-    };
-    shakeTimer.current = setTimeout(step, 16);
+  function flyDone(): void {
+    const f = fly;
+    setFly(null);
+    if (f) f.commit();
+  }
+
+  function startShake(card: Card, from: MoveFrom): void {
+    setShake({
+      card,
+      rect: originRect(game, from, width, height),
+      startedAt: Date.now(),
+    });
   }
 
   function play(sound: SolitaireSound): void {
@@ -654,11 +576,9 @@ export function Solitaire(): React.ReactElement {
   }
 
   function newGamePressed(): void {
-    if (flyTimer.current) clearTimeout(flyTimer.current);
     setFly(null);
     setShake(null);
     setDealStep(0);
-    setCelebT(0);
     setLoseDismissedFor(-1);
     lastClickRef.current = { key: "", at: 0 };
     setGame(newGame());
@@ -708,7 +628,7 @@ export function Solitaire(): React.ReactElement {
     if (!next) {
       setMessage("Can't move there");
       play("snapback");
-      if (run.length === 1) startShake(run[0].id);
+      if (run.length === 1) startShake(run[0], from);
       return false;
     }
     const layout = tableLayout(game, width, height);
@@ -756,7 +676,7 @@ export function Solitaire(): React.ReactElement {
     if (target === null) {
       setMessage(cardLabel(run[0]) + " can't go to a foundation yet");
       play("snapback");
-      startShake(run[0].id);
+      startShake(run[0], from);
       return true;
     }
     const next = moveCards(game, from, { kind: "foundation", index: target }, 1);
@@ -932,204 +852,15 @@ export function Solitaire(): React.ReactElement {
     return () => {
       unsubMove();
       unsubUp();
-      if (snapTimer.current) clearTimeout(snapTimer.current);
-      if (flyTimer.current) clearTimeout(flyTimer.current);
-      if (shakeTimer.current) clearTimeout(shakeTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function startSnapBack(snap: SnapBack): void {
-    if (snapTimer.current) clearTimeout(snapTimer.current);
     setSnapBack(snap);
-    const step = () => {
-      const t = (Date.now() - snap.startedAt) / 180;
-      if (t >= 1) {
-        setSnapBack(null);
-        snapTimer.current = null;
-        return;
-      }
-      // Re-render at the eased position; the overlay reads
-      // snapBackPosition from the same clock.
-      setSnapBack({ ...snap });
-      snapTimer.current = setTimeout(step, 16);
-    };
-    snapTimer.current = setTimeout(step, 16);
   }
 
   // --- rendering helpers ---
-
-  function badge(count: number, key: string): React.ReactElement {
-    return (
-      <View
-        key={key}
-        style={{
-          position: "absolute",
-          left: CARD_W - 36,
-          top: 4,
-          width: 32,
-          height: 20,
-          borderRadius: 10,
-          backgroundColor: BADGE_BG,
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        <Text style={{ fontSize: 12, fontWeight: "bold", color: "#ffffff" }}>
-          {String(count)}
-        </Text>
-      </View>
-    );
-  }
-
-  /** A realistic patterned card back with medallion + shadow. */
-  function cardBack(
-    key: string,
-    opts: { badgeCount?: number; label?: string; glow?: boolean },
-  ): React.ReactElement {
-    return (
-      <View
-        key={key}
-        style={{
-          width: CARD_W,
-          height: CARD_H,
-          borderRadius: 8,
-          borderWidth: opts.glow ? 3 : 1,
-          borderColor: opts.glow ? GLOW_BORDER : "#e5e7eb",
-          overflow: "hidden",
-          ...CARD_SHADOW,
-        }}
-      >
-        <CardBackArt />
-        {opts.label ? (
-          <View
-            style={{
-              position: "absolute",
-              left: 0,
-              right: 0,
-              bottom: 8,
-              alignItems: "center",
-            }}
-          >
-            <Text style={{ fontSize: 13, fontWeight: "bold", color: "#ffffff" }}>
-              {opts.label}
-            </Text>
-          </View>
-        ) : null}
-        {opts.badgeCount !== undefined ? badge(opts.badgeCount, key + "-badge") : null}
-      </View>
-    );
-  }
-
-  function faceCard(
-    card: Card,
-    key: string,
-    opts: {
-      selected?: boolean;
-      glow?: boolean;
-      hover?: boolean;
-      dimmed?: boolean;
-      badgeCount?: number;
-    },
-  ): React.ReactElement {
-    const borderColor = opts.hover
-      ? GLOW_BORDER
-      : opts.glow
-        ? GLOW_BORDER
-        : opts.selected
-          ? SELECT_BORDER
-          : "#cbbf9d";
-    const corner = (bottom: boolean) => (
-      <View
-        style={{
-          position: "absolute",
-          ...(bottom ? { right: 4, bottom: 3 } : { left: 4, top: 3 }),
-          alignItems: "center",
-          transform: bottom ? [{ rotate: "180deg" }] : undefined,
-        }}
-      >
-        <Text
-          style={{
-            fontSize: card.rank === 10 ? 13 : 15,
-            fontWeight: "bold",
-            color: cardColor(card),
-            lineHeight: 15,
-          }}
-        >
-          {rankLabel(card.rank)}
-        </Text>
-        <Text style={{ fontSize: 12, color: cardColor(card), lineHeight: 13 }}>
-          {suitSymbol(card.suit)}
-        </Text>
-      </View>
-    );
-    return (
-      <View
-        key={key}
-        style={{
-          width: CARD_W,
-          height: CARD_H,
-          borderRadius: 8,
-          borderWidth: opts.selected || opts.glow || opts.hover ? 3 : 1,
-          borderColor,
-          overflow: "hidden",
-          backgroundColor: "#fffdf4",
-          ...CARD_SHADOW,
-        }}
-      >
-        <CardFaceArt card={card} dimmed={opts.dimmed} />
-        {corner(false)}
-        {corner(true)}
-        {opts.hover ? (
-          <View
-            style={{
-              position: "absolute",
-              left: 0,
-              right: 0,
-              top: 0,
-              bottom: 0,
-              backgroundColor: HOVER_FILL,
-              opacity: 0.35,
-            }}
-          />
-        ) : null}
-        {opts.badgeCount !== undefined ? badge(opts.badgeCount, key + "-badge") : null}
-      </View>
-    );
-  }
-
-  function emptySlot(
-    key: string,
-    label: string,
-    opts: { glow?: boolean; hover?: boolean },
-  ): React.ReactElement {
-    return (
-      <View
-        key={key}
-        style={{
-          width: CARD_W,
-          height: CARD_H,
-          borderRadius: 8,
-          borderWidth: opts.glow || opts.hover ? 3 : 1,
-          borderColor: opts.glow || opts.hover ? GLOW_BORDER : SLOT_BORDER,
-          backgroundColor: opts.hover ? HOVER_FILL : "#0f4023",
-          justifyContent: "center",
-          alignItems: "center",
-          opacity: 0.92,
-        }}
-      >
-        <Text
-          style={{
-            fontSize: 30,
-            color: opts.hover ? "#14532d" : "#ffffff",
-            opacity: 0.55,
-          }}
-        >
-          {label}
-        </Text>
-      </View>
-    );
-  }
 
   function glowFor(to: MoveTo): { glow: boolean; hover: boolean } {
     return {
@@ -1170,57 +901,23 @@ export function Solitaire(): React.ReactElement {
 
   const wasteTop = topCard(game.waste);
 
-  // The floating run: the dragged cards following the pointer, or
-  // the snap-back run easing home.
+  // The floating run: fly/snap/shake overlays own their clocks;
+  // the drag run follows the pointer (memoized cards, so a pointer
+  // move re-renders only this overlay + cheap board wrappers).
   let overlay: React.ReactElement | null = null;
   if (fly) {
-    const t = (Date.now() - fly.startedAt) / fly.duration;
-    const pos = flyPosition(fly.from, fly.to, t);
-    const lift = Math.sin(Math.max(0, Math.min(1, t)) * Math.PI) * 10;
-    overlay = (
-      <View
-        style={{
-          position: "absolute",
-          left: pos.x,
-          top: pos.y - lift,
-          width: CARD_W,
-          shadowColor: "#000000",
-          shadowOffset: { width: 4, height: 8 },
-          shadowOpacity: 0.45,
-          shadowRadius: 8,
-          elevation: 8,
-        }}
-      >
-        {fly.cards.map((card, i) => (
-          <View key={card.id} style={{ marginTop: i === 0 ? 0 : -(CARD_H - 30) }}>
-            {faceCard(card, "fly-" + card.id, { selected: true })}
-          </View>
-        ))}
-      </View>
-    );
+    overlay = <FlyOverlay fly={fly} onDone={flyDone} />;
   } else if (dragging) {
     const rect = dragRect(dragging);
     overlay = (
       <View style={{ position: "absolute", left: rect.x, top: rect.y, width: CARD_W }}>
-        {dragging.cards.map((card, i) => (
-          <View key={card.id} style={{ marginTop: i === 0 ? 0 : -(CARD_H - 30) }}>
-            {faceCard(card, "drag-" + card.id, { selected: true })}
-          </View>
-        ))}
+        <CardRun cards={dragging.cards} selected />
       </View>
     );
   } else if (snapBack) {
-    const t = (Date.now() - snapBack.startedAt) / 180;
-    const pos = snapBackPosition(snapBack.from, snapBack.to, t);
-    overlay = (
-      <View style={{ position: "absolute", left: pos.x, top: pos.y, width: CARD_W }}>
-        {snapBack.cards.map((card, i) => (
-          <View key={card.id} style={{ marginTop: i === 0 ? 0 : -(CARD_H - 30) }}>
-            {faceCard(card, "snap-" + card.id, {})}
-          </View>
-        ))}
-      </View>
-    );
+    overlay = <SnapOverlay snap={snapBack} onDone={() => setSnapBack(null)} />;
+  } else if (shake) {
+    overlay = <ShakeOverlay shake={shake} onDone={() => setShake(null)} />;
   }
 
   return (
@@ -1293,29 +990,24 @@ export function Solitaire(): React.ReactElement {
 
       <View style={{ flexDirection: "row", marginTop: GAP, height: CARD_H }}>
         <Pressable onPress={drawPressed}>
-          {game.stock.length > 0
-            ? cardBack("stock", { badgeCount: counts.stock, label: "Draw" })
-            : emptySlot("stock-empty", "Draw", {})}
+          {game.stock.length > 0 ? (
+            <CardBackView badgeCount={counts.stock} label="Draw" />
+          ) : (
+            <EmptySlotView label="Draw" />
+          )}
         </Pressable>
         <View style={{ width: GAP }} />
         {wasteTop ? (
-          <Pressable
-            onPress={(ev: PressEvent) => cardPressed(ev, { kind: "waste" })}
-            style={{
-              marginLeft:
-                shake && shake.cardId === wasteTop.id
-                  ? shakeOffset((Date.now() - shake.startedAt) / 320)
-                  : 0,
-            }}
-          >
-            {faceCard(wasteTop, "waste", {
-              selected: isSelected(selection, "waste", 0, 0),
-              dimmed: inDragSource("waste", 0, 0),
-              badgeCount: counts.waste,
-            })}
+          <Pressable onPress={(ev: PressEvent) => cardPressed(ev, { kind: "waste" })}>
+            <CardFaceView
+              card={wasteTop}
+              selected={isSelected(selection, "waste", 0, 0)}
+              dimmed={inDragSource("waste", 0, 0) || shake?.card.id === wasteTop.id}
+              badgeCount={counts.waste}
+            />
           </Pressable>
         ) : (
-          emptySlot("waste-empty", "", {})
+          <EmptySlotView label="" />
         )}
         <View style={{ flex: 1 }} />
         {game.foundations.map((pile, i) => {
@@ -1332,14 +1024,22 @@ export function Solitaire(): React.ReactElement {
                   else cardPressed(ev, { kind: "foundation", index: i });
                 }}
               >
-                {top
-                  ? faceCard(top, "foundation-" + i, {
-                      selected: isSelected(selection, "foundation", i, 0),
-                      dimmed: inDragSource("foundation", i, 0),
-                      badgeCount: counts.foundations[i],
-                      ...glow,
-                    })
-                  : emptySlot("foundation-empty-" + i, suitSymbol(SUITS[i]), glow)}
+                {top ? (
+                  <CardFaceView
+                    card={top}
+                    selected={isSelected(selection, "foundation", i, 0)}
+                    dimmed={inDragSource("foundation", i, 0)}
+                    badgeCount={counts.foundations[i]}
+                    glow={glow.glow}
+                    hover={glow.hover}
+                  />
+                ) : (
+                  <EmptySlotView
+                    label={suitSymbol(SUITS[i])}
+                    glow={glow.glow}
+                    hover={glow.hover}
+                  />
+                )}
               </Pressable>
             </View>
           );
@@ -1362,7 +1062,7 @@ export function Solitaire(): React.ReactElement {
                     if (selection) tryMove({ kind: "tableau", column: col });
                   }}
                 >
-                  {emptySlot("tableau-empty-" + col, "Empty", glow)}
+                  <EmptySlotView label="Empty" glow={glow.glow} hover={glow.hover} />
                 </Pressable>
               ) : (
                 pile.map((card, index) => {
@@ -1377,10 +1077,6 @@ export function Solitaire(): React.ReactElement {
                       key={card.id}
                       style={{
                         marginTop: index === 0 ? 0 : -(CARD_H - overlap),
-                        marginLeft:
-                          shake && shake.cardId === card.id
-                            ? shakeOffset((Date.now() - shake.startedAt) / 320)
-                            : 0,
                         opacity: index * 7 + col < dealStep ? 1 : 0.12,
                       }}
                     >
@@ -1397,13 +1093,20 @@ export function Solitaire(): React.ReactElement {
                           cardPressed(ev, { kind: "tableau", column: col, index });
                         }}
                       >
-                        {card.faceUp
-                          ? faceCard(card, card.id, {
-                              selected: isSelected(selection, "tableau", col, index),
-                              dimmed: inDragSource("tableau", col, index),
-                              ...topGlow,
-                            })
-                          : cardBack(card.id, { badgeCount: badgeHere })}
+                        {card.faceUp ? (
+                          <CardFaceView
+                            card={card}
+                            selected={isSelected(selection, "tableau", col, index)}
+                            dimmed={
+                              inDragSource("tableau", col, index) ||
+                              shake?.card.id === card.id
+                            }
+                            glow={topGlow.glow}
+                            hover={topGlow.hover}
+                          />
+                        ) : (
+                          <CardBackView badgeCount={badgeHere} />
+                        )}
                       </Pressable>
                     </View>
                   );
@@ -1421,72 +1124,12 @@ export function Solitaire(): React.ReactElement {
       {overlay}
 
       {won ? (
-        <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
-          {Array.from({ length: 16 }, (_, i) => {
-            const pos = celebrationPosition(i, celebT, width, height);
-            const suit = SUITS[i % 4];
-            const rank = 13 - (i % 4);
-            const card: Card = {
-              id: "celeb-" + i,
-              suit,
-              rank,
-              faceUp: true,
-            };
-            return (
-              <View
-                key={i}
-                style={{
-                  position: "absolute",
-                  left: pos.x,
-                  top: pos.y,
-                  width: CARD_W,
-                  transform: [{ rotate: pos.rotate + "deg" }],
-                }}
-              >
-                {faceCard(card, "celeb-card-" + i, {})}
-              </View>
-            );
-          })}
-          <View
-            style={{
-              position: "absolute",
-              left: width / 2 - 170,
-              top: height / 2 - 84,
-              width: 340,
-              borderRadius: 16,
-              backgroundColor: "#052e16",
-              borderWidth: 2,
-              borderColor: "#d4a017",
-              padding: 20,
-              alignItems: "center",
-              ...CARD_SHADOW,
-            }}
-          >
-            <Text style={{ fontSize: 34, fontWeight: "bold", color: "#facc15" }}>
-              You win!
-            </Text>
-            <Text style={{ fontSize: 16, color: "#ffffff", marginTop: 6 }}>
-              Finished in {moves} moves
-            </Text>
-            <Pressable onPress={newGamePressed}>
-              <View
-                style={{
-                  marginTop: 14,
-                  borderRadius: 10,
-                  backgroundColor: "#ffffff",
-                  paddingLeft: 18,
-                  paddingRight: 18,
-                  paddingTop: 9,
-                  paddingBottom: 9,
-                }}
-              >
-                <Text style={{ fontSize: 16, fontWeight: "bold", color: "#14532d" }}>
-                  New game
-                </Text>
-              </View>
-            </Pressable>
-          </View>
-        </View>
+        <Celebration
+          width={width}
+          height={height}
+          moves={moves}
+          onNewGame={newGamePressed}
+        />
       ) : null}
 
       {lost ? (

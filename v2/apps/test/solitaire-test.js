@@ -536,4 +536,37 @@ check("fly/shake/celebration animation helpers", () => {
   assert.ok(c.x >= 0 && c.x <= 800 && c.y > -112 && c.y < 500);
 });
 
+check("card art: PNG assets, one Image per card, render budget", () => {
+  // 52 faces + back pre-rendered @3x; the app must never go back
+  // to live SVG card art (250-400 Fabric Views/card = freeze).
+  const cardsDir = path.join(__dirname, "..", "assets", "solitaire", "cards");
+  const pngs = fs.readdirSync(cardsDir).filter((n) => n.endsWith(".png"));
+  assert.equal(pngs.length, 53);
+  for (const suit of ["S", "H", "D", "C"])
+    for (let r = 1; r <= 13; r++)
+      assert.ok(pngs.includes(sol.cardId(suit, r) + ".png"), sol.cardId(suit, r));
+  assert.ok(pngs.includes("back.png"));
+  for (const name of pngs) {
+    const buf = fs.readFileSync(path.join(cardsDir, name));
+    assert.equal(buf.readUInt32BE(16), 288, name + " width @3x");
+    assert.equal(buf.readUInt32BE(20), 336, name + " height @3x");
+  }
+  assert.equal(
+    sol.cardImagePath(card("S", 13)),
+    "/var/lib/sevyn/apps/solitaire/assets/cards/KS.png",
+  );
+  assert.equal(
+    sol.cardBackImagePath(),
+    "/var/lib/sevyn/apps/solitaire/assets/cards/back.png",
+  );
+  assert.ok(sol.CARD_RENDER_NODE_BUDGET <= 4);
+  const ui = fs.readFileSync(path.join(__dirname, "..", "src", "Solitaire.tsx"), "utf8");
+  assert.ok(!ui.includes("react-native-svg"), "no live SVG card art");
+  assert.ok(ui.includes("React.memo"), "memoized card/board components");
+  assert.ok(ui.includes("useFrameClock"), "overlays own their frame clocks");
+  // Opening board node estimate: 29 visible cards x budget + chrome
+  // must stay two orders of magnitude under the 5,000+ SVG board.
+  assert.ok(29 * sol.CARD_RENDER_NODE_BUDGET + 60 < 200);
+});
+
 console.log(`\nsolitaire units: ${passed} checks passed`);
