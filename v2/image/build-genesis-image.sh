@@ -3297,6 +3297,19 @@ fi
 if [ "$APPS_VOLATILE" = "1" ]; then
   : > /run/sevyn-apps-volatile 2>/dev/null || echo "M7 init: WARNING could not write /run/sevyn-apps-volatile"
 fi
+# ARM Emulator pack + profiles (2026-12-22 one-tap install): the
+# pack is a ~310 MB on-demand download and profiles hold the
+# guest /data disk — both must survive reboot, so bind them to
+# the data disk like apps. Without this the pack lived in the
+# initramfs RAM rootfs and every reboot meant re-downloading.
+if [ -n "$DATA_MOUNTED" ]; then
+  mkdir -p /data/sevyn/packs /var/lib/sevyn/packs \
+           /data/sevyn/emulators /var/lib/sevyn/emulators
+  /bin/busybox mount -o bind /data/sevyn/packs /var/lib/sevyn/packs 2>/dev/null || \
+    echo "init: WARNING emulator packs bind-mount failed - pack will NOT survive a reboot"
+  /bin/busybox mount -o bind /data/sevyn/emulators /var/lib/sevyn/emulators 2>/dev/null || \
+    echo "init: WARNING emulator profiles bind-mount failed - profiles will NOT survive a reboot"
+fi
 # BCM4331 firmware assistant: extracted firmware persists in
 # /data/firmware/b43 (downloaded on-device; never in the image).
 # Modules insmodded before /data mounted, so b43 probed without

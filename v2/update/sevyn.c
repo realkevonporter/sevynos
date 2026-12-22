@@ -18666,7 +18666,7 @@ static int cmd_net_wifi_firmware_install(int argc, char **argv)
             char *dl_argv[] = { "sevyn", "net", "download",
                                 "--method", "GET", (char *)url,
                                 "--out", tarball, NULL };
-            if (cmd_net_download(9, dl_argv) == 0)
+            if (cmd_net_download(8, dl_argv) == 0)
                 downloaded = 1;
             if (override)
                 break;
@@ -19019,7 +19019,7 @@ static int cmd_bcm4360_install(int argc, char **argv, const char *slot)
             char *dl_argv[] = { "sevyn", "net", "download",
                                 "--method", "GET", (char *)url,
                                 "--out", tarball, NULL };
-            if (cmd_net_download(9, dl_argv) == 0)
+            if (cmd_net_download(8, dl_argv) == 0)
                 downloaded = 1;
             if (override)
                 break;
@@ -30368,35 +30368,261 @@ static int cmd_web(int argc, char **argv)
  * sevyn_emulator.py), which ships in the on-demand ARM Emulator
  * pack — QEMU + guest are never in the base image (initramfs
  * budget). Engine lookup: $SEVYN_EMULATOR_ENGINE, then the pack,
- * then a staged system copy. Absent engine => exit 3 + JSON
+ * then a staged system copy.
+ *
+ * One-tap bootstrap (Kevon, 2026-12-22: "I gotta type the
+ * address too?" — no): the base image has no python3 and no
+ * engine before the pack lands, so `install-pack` with no
+ * arguments is native here — download the baked default pack
+ * for this host arch, sha256-verify it (never trusted blindly),
+ * extract, atomic-rename into place (the BCM4360 firmware
+ * precedent). The pack carries its own python3 + stdlib
+ * (bin/python3); every later verb execs the engine with that
+ * interpreter (PYTHONHOME=<pack>). `pack-status` before install
+ * answers natively too, carrying defaultPack so the Emulator
+ * app can label its Install button from the engine's numbers.
+ * Keep the default-pack constants in sync with DEFAULT_PACKS in
+ * v2/arm/emulator/sevyn_emulator.py — test-emulator.py asserts
+ * they match. Absent pack + any other verb => exit 3 + JSON
  * pack-not-installed, never a fake success. */
+#define EMU_PACK_DIR "/var/lib/sevyn/packs/arm-emulator"
+#if defined(__x86_64__)
+#define EMU_DEFAULT_PACK_VERSION "1.0.1"
+#define EMU_DEFAULT_PACK_URL \
+    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.1-x86_64.tar.gz"
+#define EMU_DEFAULT_PACK_SHA256 "ed6104bf7df5b9ef58b6281e8a90b95fe89c7dac1370860374bdb1ab43e0244f"
+#define EMU_DEFAULT_PACK_SIZE 311938022
+#endif
+
+static const char *emu_pack_dir(void)
+{
+    return env_or("SEVYN_EMULATOR_PACK", EMU_PACK_DIR);
+}
+
+static int emu_pack_status_native(void)
+{
+    char manifest[1200];
+    snprintf(manifest, sizeof(manifest), "%s/pack.json",
+             emu_pack_dir());
+    if (access(manifest, R_OK) == 0) {
+        /* Pack present but engine/python missing is a broken
+         * pack, said honestly instead of a fake ready. */
+        printf("{\"packDir\":\"%s\",\"installed\":true,"
+               "\"ready\":false,\"error\":\"pack-engine-missing\","
+               "\"hint\":\"The ARM Emulator pack is incomplete; "
+               "run: sevyn emulator install-pack\"}\n",
+               emu_pack_dir());
+        return 0;
+    }
+#ifdef EMU_DEFAULT_PACK_URL
+    printf("{\"packDir\":\"%s\",\"installed\":false,"
+           "\"error\":\"pack-not-installed\","
+           "\"hint\":\"Tap Install pack in the Emulator app, or "
+           "run: sevyn emulator install-pack (downloads the "
+           "default pack; on-demand, not in the base image).\","
+           "\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+           "\"sha256\":\"%s\",\"sizeBytes\":%d}}\n",
+           emu_pack_dir(), EMU_DEFAULT_PACK_VERSION,
+           EMU_DEFAULT_PACK_URL, EMU_DEFAULT_PACK_SHA256,
+           EMU_DEFAULT_PACK_SIZE);
+#else
+    printf("{\"packDir\":\"%s\",\"installed\":false,"
+           "\"error\":\"pack-not-installed\","
+           "\"hint\":\"No default ARM Emulator pack for this host "
+           "arch yet; pass a pack file-or-url plus --sha256.\"}\n",
+           emu_pack_dir());
+#endif
+    return 0;
+}
+
+/* Native first install: download/copy, sha256-verify, extract
+ * to staging, require pack.json, atomic rename. Mirrors
+ * install_pack() in sevyn_emulator.py (which handles later
+ * updates once the pack's python exists). */
+static int emu_install_pack_native(int argc, char **argv)
+{
+    const char *source = NULL;
+    const char *sha = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc)
+            sha = argv[++i];
+        else if (argv[i][0] != '-' && !source)
+            source = argv[i];
+        else {
+            printf("{\"error\":\"usage: sevyn emulator install-pack "
+                   "[file-or-url --sha256 <hash>] (no arguments = "
+                   "default pack)\"}\n");
+            return 2;
+        }
+    }
+    if (!source) {
+#ifdef EMU_DEFAULT_PACK_URL
+        source = EMU_DEFAULT_PACK_URL;
+        sha = EMU_DEFAULT_PACK_SHA256;
+#else
+        printf("{\"error\":\"no default ARM Emulator pack for "
+               "this host arch; pass a pack file-or-url plus "
+               "--sha256\"}\n");
+        return 1;
+#endif
+    }
+    if (!sha || strlen(sha) != 64) {
+        printf("{\"error\":\"install-pack with a custom source "
+               "requires --sha256 <64-hex> (packs are verified, "
+               "never trusted blindly); run it with no arguments "
+               "for the default pack\"}\n");
+        return 1;
+    }
+    const char *pack = emu_pack_dir();
+    char parent[1100], tarball[1200], staging[1200], old[1200];
+    if (ai_dirname(pack, parent, sizeof(parent)) != 0 ||
+        ai_mkdir_p(parent) != 0) {
+        printf("{\"error\":\"cannot create pack parent dir %s\"}\n",
+               parent);
+        return 1;
+    }
+    snprintf(tarball, sizeof(tarball), "%s.download.tar.gz", pack);
+    snprintf(staging, sizeof(staging), "%s.staging", pack);
+    snprintf(old, sizeof(old), "%s.old", pack);
+    int is_url = strncmp(source, "https://", 8) == 0 ||
+                 strncmp(source, "http://", 7) == 0;
+    if (is_url) {
+        char *dl_argv[] = { "sevyn", "net", "download",
+                            "--method", "GET", (char *)source,
+                            "--out", tarball, NULL };
+        if (cmd_net_download(8, dl_argv) != 0) {
+            printf("{\"error\":\"pack download failed (network "
+                   "connected?)\"}\n");
+            return 1;
+        }
+    } else {
+        snprintf(tarball, sizeof(tarball), "%s", source);
+    }
+    char hex[129] = "";
+    if (fw_digest_file(tarball, EVP_sha256(), hex) != 0 ||
+        strcasecmp(hex, sha) != 0) {
+        if (is_url)
+            unlink(tarball);
+        printf("{\"error\":\"pack sha256 mismatch; refusing to "
+               "extract\"}\n");
+        return 1;
+    }
+    if (b43_remove_tree(staging) != 0 || ai_mkdir_p(staging) != 0) {
+        printf("{\"error\":\"cannot create staging dir %s\"}\n",
+               staging);
+        return 1;
+    }
+    char *out = NULL;
+    char *tar_argv[] = { (char *)env_or("SEVYN_BUSYBOX", "/bin/busybox"),
+                         "tar", "-xzf", tarball, "-C", staging,
+                         NULL };
+    int rc = run_capture(tar_argv, &out);
+    free(out);
+    if (is_url)
+        unlink(tarball);
+    if (rc != 0) {
+        b43_remove_tree(staging);
+        printf("{\"error\":\"pack extract failed\"}\n");
+        return 1;
+    }
+    /* Tarball wraps everything in one top-level dir
+     * (arm-emulator-pack/); accept a bare pack.json too. The
+     * sha256 above is the trust anchor, so member paths are
+     * the verified pack's own — same stance as BCM4360. */
+    char root[1300], probe[1400];
+    snprintf(probe, sizeof(probe), "%s/pack.json", staging);
+    if (access(probe, R_OK) == 0) {
+        snprintf(root, sizeof(root), "%s", staging);
+    } else {
+        snprintf(root, sizeof(root), "%s/arm-emulator-pack",
+                 staging);
+        snprintf(probe, sizeof(probe), "%s/pack.json", root);
+        if (access(probe, R_OK) != 0) {
+            b43_remove_tree(staging);
+            printf("{\"error\":\"pack tarball has no pack.json — "
+                   "not an ARM Emulator pack\"}\n");
+            return 1;
+        }
+    }
+    b43_remove_tree(old);
+    struct stat st;
+    if (stat(pack, &st) == 0 && rename(pack, old) != 0) {
+        printf("{\"error\":\"cannot move old pack aside\"}\n");
+        return 1;
+    }
+    if (rename(root, pack) != 0) {
+        rename(old, pack);
+        printf("{\"error\":\"cannot install pack into %s\"}\n",
+               pack);
+        return 1;
+    }
+    b43_remove_tree(staging);
+    b43_remove_tree(old);
+    printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":true,"
+           "\"hint\":\"ARM Emulator pack installed\"}\n", pack);
+    return 0;
+}
+
 static int cmd_emulator(int argc, char **argv)
 {
     if (argc < 1) {
         fprintf(stderr, "usage: sevyn emulator <verb> [args...] (see sevyn help)\n");
         return 2;
     }
+    char pack_engine[1200], pack_python[1200];
+    snprintf(pack_engine, sizeof(pack_engine),
+             "%s/engine/sevyn_emulator.py", emu_pack_dir());
+    snprintf(pack_python, sizeof(pack_python), "%s/bin/python3",
+             emu_pack_dir());
     const char *candidates[] = {
         getenv("SEVYN_EMULATOR_ENGINE"),
-        "/var/lib/sevyn/packs/arm-emulator/engine/sevyn_emulator.py",
+        pack_engine,
         "/usr/local/lib/sevyn/emulator/sevyn_emulator.py",
         NULL,
     };
     const char *engine = NULL;
-    for (int i = 0; candidates[i]; i++) {
-        if (access(candidates[i], R_OK) == 0) { engine = candidates[i]; break; }
+    for (int i = 0; i < 3; i++) {
+        if (candidates[i] && access(candidates[i], R_OK) == 0) {
+            engine = candidates[i];
+            break;
+        }
     }
+    /* install-pack is always native: the baked default-pack
+     * sha256 here is authoritative on device. (The engine copy
+     * inside a pack cannot contain that pack's own sha256 —
+     * self-reference — so engine-side resolution is only a
+     * dev/CI fallback from a repo checkout.) */
+    if (strcmp(argv[0], "install-pack") == 0)
+        return emu_install_pack_native(argc, argv);
     if (!engine) {
-        printf("{\"error\":\"pack-not-installed\",\"hint\":\"Install the ARM Emulator pack from the Store (on-demand download, not in the base image), then retry.\"}\n");
+        if (strcmp(argv[0], "pack-status") == 0)
+            return emu_pack_status_native();
+        printf("{\"error\":\"pack-not-installed\",\"hint\":\"Tap Install pack in the Emulator app, or run: sevyn emulator install-pack (on-demand download, not in the base image).\"}\n");
         return 3;
+    }
+    /* Interpreter: the pack's own python3 when the engine came
+     * from the pack (base image has no python3), else system. */
+    const char *python = "/usr/bin/python3";
+    if (engine == pack_engine && access(pack_python, X_OK) == 0) {
+        python = pack_python;
+        setenv("PYTHONHOME", emu_pack_dir(), 1);
+        char lib[1300];
+        snprintf(lib, sizeof(lib), "%s/lib", emu_pack_dir());
+        const char *prev = getenv("LD_LIBRARY_PATH");
+        char merged[2600];
+        if (prev && prev[0])
+            snprintf(merged, sizeof(merged), "%s:%s", lib, prev);
+        else
+            snprintf(merged, sizeof(merged), "%s", lib);
+        setenv("LD_LIBRARY_PATH", merged, 1);
     }
     char **child = malloc(sizeof(char *) * (size_t)(argc + 3));
     if (!child) return 1;
-    child[0] = (char *)"/usr/bin/python3";
+    child[0] = (char *)python;
     child[1] = (char *)engine;
     for (int i = 0; i < argc; i++) child[i + 2] = argv[i];
     child[argc + 2] = NULL;
-    execv("/usr/bin/python3", child);
+    execv(python, child);
     printf("{\"error\":\"engine-exec-failed\"}\n");
     return 3;
 }

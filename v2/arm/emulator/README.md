@@ -31,7 +31,10 @@ near-native. The app/CLI label is computed from the actual host
 
 QEMU + guest are an **on-demand pack**, never in the base image
 (initramfs ~473 MiB vs 476 MiB baseline). Install:
-`sevyn emulator install-pack <file-or-url> --sha256 <hash>` →
+`sevyn emulator install-pack` (no arguments: downloads the
+baked default pack for the host arch, sha256-verified — the
+user never types a URL/hash; custom packs still take
+`<file-or-url> --sha256 <hash>`) →
 `/var/lib/sevyn/packs/arm-emulator`. Profiles (per-device disk,
 state, serial log) live in `/var/lib/sevyn/emulators/<id>/`; the
 profile disk mounts as guest `/data` and persists passcode/apps
@@ -63,6 +66,7 @@ screenshot.
 
 ```
 sevyn emulator pack-status
+sevyn emulator install-pack   # no args = default pack
 sevyn emulator install-pack <file-or-url> --sha256 <hash>
 sevyn emulator create|list|start|stop|status <id>
 sevyn emulator screenshot|frame <id> [--out <png>]

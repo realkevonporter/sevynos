@@ -146,6 +146,38 @@ check("pack status version", emu.pack_status(pack_dst)["version"] == "0.1.0")
 check("missing pack honest",
       emu.pack_status(os.path.join(tmp, "nope"))["error"] == "pack-not-installed")
 
+# --- one-tap default pack (Kevon 2026-12-22: no typing URL/hash) ---
+src, sha = emu.resolve_install(None, None, machine="x86_64")
+check("no-arg install resolves baked default pack",
+      src == emu.DEFAULT_PACKS["x86_64"]["url"]
+      and sha == emu.DEFAULT_PACKS["x86_64"]["sha256"]
+      and len(sha) == 64 and src.startswith("https://"))
+try:
+    emu.resolve_install("https://example.invalid/pack.tar.gz", None)
+    check("custom source without sha refused", False)
+except ValueError:
+    check("custom source without sha refused", True)
+try:
+    emu.resolve_install(None, None, machine="riscv64")
+    check("unknown arch default refused honestly", False)
+except ValueError as e:
+    check("unknown arch default refused honestly", "riscv64" in str(e))
+check("custom source with sha unchanged",
+      emu.resolve_install(tar_path, digest) == (tar_path, digest))
+missing = emu.pack_status(os.path.join(tmp, "nope2"))
+check("missing pack hint is one-tap",
+      "Install pack" in missing["hint"]
+      and "--sha256" not in missing["hint"])
+# Native bootstrap constants in sevyn.c must match the engine's.
+sevyn_c = open(os.path.join(HERE, "..", "..", "update", "sevyn.c")).read()
+check("sevyn.c default pack url in sync",
+      emu.DEFAULT_PACKS["x86_64"]["url"] in sevyn_c)
+check("sevyn.c default pack sha in sync",
+      emu.DEFAULT_PACKS["x86_64"]["sha256"] in sevyn_c)
+check("sevyn.c default pack size in sync",
+      f'#define EMU_DEFAULT_PACK_SIZE {emu.DEFAULT_PACKS["x86_64"]["sizeBytes"]}'
+      in sevyn_c)
+
 # --- guest builder: module resolution + cpio ------------------------
 import importlib.util
 spec = importlib.util.spec_from_file_location(
