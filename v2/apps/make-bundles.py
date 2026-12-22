@@ -746,11 +746,13 @@ def main():
             manifest = {
                 "id": "solitaire",
                 "name": "Solitaire",
-                # 1.2.0: realistic SVG card faces/backs/courts,
-                # double-click fly-to-foundation, deal/draw/move
-                # animation, win cascade + lose detection.
-                "version": "1.2.0",
-                "build": 6,
+                # 1.2.1: realistic card art pre-rendered to PNG
+                # assets (one Image per card; live SVG froze the
+                # board), memoized board, isolated animation
+                # overlays. 1.2.0: double-click fly-to-foundation,
+                # deal/draw/move animation, win cascade + lose.
+                "version": "1.2.1",
+                "build": 7,
                 "entry": "app.hbc",
                 "color": "#16a34a",
                 "glyph": "S",
@@ -767,9 +769,18 @@ def main():
             }
             if not sound_assets:
                 raise SystemExit(f"no solitaire sounds in {sounds_dir}")
+            cards_dir = sounds_dir / "cards"
+            card_assets = {
+                f"assets/cards/{png.name}": png.read_bytes()
+                for png in sorted(cards_dir.glob("*.png"))
+            }
+            if len(card_assets) != 53:
+                raise SystemExit(
+                    f"expected 53 solitaire card PNGs in {cards_dir}, "
+                    f"found {len(card_assets)} (run generate-card-assets.py)")
             write_bundle(out_dir / "solitaire.sevyn", manifest,
                          hbc_for["solitaire"],
-                         assets={**sound_assets,
+                         assets={**sound_assets, **card_assets,
                                  **icon_font_assets(
                                      hbc_for["solitaire"],
                                      icon_fonts_dir)})

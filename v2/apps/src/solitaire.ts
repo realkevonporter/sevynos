@@ -646,6 +646,24 @@ export function soundAssetPath(sound: SolitaireSound): string {
   return "/var/lib/sevyn/apps/solitaire/assets/sounds/" + SOUND_FILES[sound];
 }
 
+// --- Card art ------------------------------------------------------
+// Realistic faces/backs are pre-rendered PNGs (52 faces + back @3x,
+// generate-card-assets.py) bundled under assets/cards/ — one host
+// Image per card. Rendering the art as live SVG cost 250-400 Fabric
+// Views per card through the SevynOS-side SVG renderer and froze
+// the board on every animation frame (1.2.0 build6 regression).
+
+export function cardImagePath(card: Card): string {
+  return "/var/lib/sevyn/apps/solitaire/assets/cards/" + card.id + ".png";
+}
+
+export function cardBackImagePath(): string {
+  return "/var/lib/sevyn/apps/solitaire/assets/cards/back.png";
+}
+
+/** Fabric nodes one rendered card may cost (render-budget guard). */
+export const CARD_RENDER_NODE_BUDGET = 4;
+
 // --- Animation, double-click, win/lose (2026-12-22 upgrade) ------
 
 /**
