@@ -27,7 +27,11 @@ declare module "react-native" {
     alignItems?: FlexAlign;
     alignSelf?: FlexAlign | "auto";
     backgroundColor?: string;
+    borderBottomLeftRadius?: number;
+    borderBottomRightRadius?: number;
     borderBottomWidth?: number;
+    borderTopLeftRadius?: number;
+    borderTopRightRadius?: number;
     borderColor?: string;
     borderLeftWidth?: number;
     borderRadius?: number;
@@ -49,6 +53,7 @@ declare module "react-native" {
     maxWidth?: number | string;
     minHeight?: number | string;
     minWidth?: number | string;
+    opacity?: number;
     overflow?: "visible" | "hidden" | "scroll";
     padding?: number;
     paddingBottom?: number;
@@ -60,7 +65,14 @@ declare module "react-native" {
     position?: Position;
     right?: number | string;
     top?: number | string;
+    transform?: (
+      | { translateX: number }
+      | { translateY: number }
+      | { scale: number }
+      | { rotate: string }
+    )[];
     width?: number | string;
+    zIndex?: number;
   }
 
   export interface TextStyle extends ViewStyle {
@@ -118,6 +130,7 @@ declare module "react-native" {
   }
 
   export interface PressableProps {
+    accessibilityLabel?: string;
     children?: React.ReactNode;
     disabled?: boolean;
     onPress?: () => void;
@@ -129,10 +142,62 @@ declare module "react-native" {
     testID?: string;
   }
 
+  export interface NativeScrollEvent {
+    contentOffset: { x: number; y: number };
+    contentSize: { width: number; height: number };
+    layoutMeasurement: { width: number; height: number };
+  }
+
   export interface ScrollViewProps {
     children?: React.ReactNode;
+    contentContainerStyle?: StyleProp<ViewStyle>;
+    maintainVisibleContentPosition?: {
+      minIndexForVisible: number;
+      autoscrollToTopThreshold?: number;
+    };
+    onContentSizeChange?: (width: number, height: number) => void;
+    onScroll?: (event: { nativeEvent: NativeScrollEvent }) => void;
+    scrollEventThrottle?: number;
+    showsVerticalScrollIndicator?: boolean;
     style?: StyleProp<ViewStyle>;
     testID?: string;
+  }
+
+  /** The real RN FlatList surface this app uses (vendored RN 0.88
+   * VirtualizedList under Fabric — virtualization, MVCP pinning,
+   * and the imperative scroll methods are the real module's). */
+  export interface FlatListProps<ItemT> {
+    data: ItemT[];
+    renderItem: (info: { item: ItemT; index: number }) => React.ReactElement | null;
+    keyExtractor: (item: ItemT, index: number) => string;
+    extraData?: unknown;
+    getItemLayout?: (
+      data: ItemT[] | null | undefined,
+      index: number,
+    ) => { length: number; offset: number; index: number };
+    initialNumToRender?: number;
+    maxToRenderPerBatch?: number;
+    windowSize?: number;
+    ItemSeparatorComponent?: React.ComponentType<Record<string, never>>;
+    ListEmptyComponent?: React.ReactElement | null;
+    ListFooterComponent?: React.ReactElement | null;
+    ListHeaderComponent?: React.ReactElement | null;
+    contentContainerStyle?: StyleProp<ViewStyle>;
+    maintainVisibleContentPosition?: {
+      minIndexForVisible: number;
+      autoscrollToTopThreshold?: number;
+    };
+    onContentSizeChange?: (width: number, height: number) => void;
+    onScroll?: (event: { nativeEvent: NativeScrollEvent }) => void;
+    scrollEventThrottle?: number;
+    showsVerticalScrollIndicator?: boolean;
+    style?: StyleProp<ViewStyle>;
+    testID?: string;
+  }
+
+  export interface FlatListHandle {
+    scrollToEnd: (params?: { animated?: boolean }) => void;
+    scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
   }
 
   export interface TextInputProps {
@@ -154,6 +219,9 @@ declare module "react-native" {
   export const Image: React.ComponentType<ImageProps>;
   export const Pressable: React.ComponentType<PressableProps>;
   export const ScrollView: React.ComponentType<ScrollViewProps>;
+  export const FlatList: <ItemT>(
+    props: FlatListProps<ItemT> & { ref?: React.Ref<FlatListHandle> },
+  ) => React.ReactElement;
   export const TextInput: React.ComponentType<TextInputProps>;
 
   export const AppRegistry: {

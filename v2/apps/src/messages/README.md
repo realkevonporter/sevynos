@@ -1,5 +1,16 @@
 # Messages on Fabric
 
+1.2.0 (build6, 2026-12-22): modernized with real RN modules only
+— virtualized FlatList conversation/thread lists pinned to
+newest, memoized rows/bubbles, @expo/vector-icons controls with
+pressed states, grouped bubbles + date separators, multiline
+composer, new-message overlay sheet (isolated entrance clock),
+narrow list→thread navigation with back, scroll-to-bottom pill.
+Pure logic in `messages-lib.ts`, unit-tested by
+`v2/apps/test/messages-lib-test.mjs`. No shim imports
+(reanimated/gesture-handler/bottom-sheet/safe-area/screens/svg/
+skia/expo-blur) and no core Animated.
+
 The Messages app, ported from `../Comms.tsx` to the real React
 Native runtime under Fabric (Phase 1 of the Messages rebuild —
 see `~/workspace/sevynos-messages-rebuild/SCOPE.md` §3/D3).
@@ -49,12 +60,13 @@ logic here — edit the canonical file and re-sync.
 - Avatar gradients: the host painter has no gradient fill, so the
   port uses each mockup gradient's first stop as a solid fill
   (deterministic per room).
-- Refresh / Voice / Video are text buttons: no refresh, phone, or
-  video symbol PNG is staged (`v2/shell/icons/build_icons.py`).
 - Attach shows an honest "not available yet" note: no file-send
   verb exists.
 - The unread badge renders only when a room carries `unreadCount`;
   commsd does not report one yet.
+- No typing indicator, reactions, or read receipts: the backend
+  has no verbs for them, so none are fabricated (own messages
+  read "Sent").
 - There is no staged-text section (D1) and no Matrix branding in
   the signed-in surface.
 

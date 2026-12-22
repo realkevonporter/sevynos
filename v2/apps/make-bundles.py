@@ -833,9 +833,9 @@ def main():
             manifest = {
                 "id": "messages",
                 "name": "Messages",
-                "version": "1.1.0",
-                # Vector-icons republish: catalog build 4 -> 5; bump together.
-                "build": 5,
+                "version": "1.2.0",
+                # Modernization: catalog build 5 -> 6; bump together.
+                "build": 6,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
