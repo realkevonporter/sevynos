@@ -331,6 +331,7 @@ export class MockWebd implements WebdClient {
         readerAvailable: false,
         pwaInstallable: false,
         trackersBlocked: 0,
+        fullscreen: false,
       },
       stack: [url],
       index: 0,

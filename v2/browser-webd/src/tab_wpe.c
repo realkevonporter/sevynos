@@ -161,6 +161,8 @@ static void push_state(bool force)
     json_obj_set(s, "readerAvailable", json_new_bool(g_reader_available));
     json_obj_set(s, "pwaInstallable", json_new_bool(g_pwa_installable));
     json_obj_set(s, "trackersBlocked", json_new_num(t->trackers_this_nav));
+    extern bool g_fullscreen;
+    json_obj_set(s, "fullscreen", json_new_bool(g_fullscreen));
     /* Load failure is shell-visible state, not just a log line: with
      * no network the page frame may never paint, so the shell needs
      * the reason to show an offline/error surface + Retry. */
@@ -174,6 +176,32 @@ static void push_state(bool force)
     send_msg(msg);
 }
 bool g_reader_available, g_pwa_installable;
+bool g_fullscreen;
+
+/* HTML fullscreen (YouTube, GF65 2026-12-22): unhandled, WebKit
+ * fullscreens its top-level window — WPE offscreen has none, so
+ * the element only filled the web viewport and Browser chrome
+ * stayed. Claim the transition (return TRUE): the shell reads
+ * state.fullscreen, hides its chrome, and fullscreens the app
+ * window through the host verb. */
+static gboolean on_enter_fullscreen(WebKitWebView *view, gpointer data)
+{
+    (void)view; (void)data;
+    g_fullscreen = true;
+    fprintf(stderr, "sevyn-webd tab %s: enter-fullscreen\n", g_tab->id);
+    fflush(stderr);
+    push_state(true);
+    return TRUE;
+}
+static gboolean on_leave_fullscreen(WebKitWebView *view, gpointer data)
+{
+    (void)view; (void)data;
+    g_fullscreen = false;
+    fprintf(stderr, "sevyn-webd tab %s: leave-fullscreen\n", g_tab->id);
+    fflush(stderr);
+    push_state(true);
+    return TRUE;
+}
 
 /* --- frames ----------------------------------------------------------- */
 
@@ -1265,6 +1293,12 @@ static void handle_command(Json *cmd)
         char *script = g_strdup_printf(READER_JS, req);
         eval_js(script);
         g_free(script);
+    } else if (strcmp(name, "exit-fullscreen") == 0) {
+        /* Esc/compositor exit sync: the window already left
+         * fullscreen host-side; tell the page so its element
+         * state (and YouTube's controls) agree. */
+        eval_js("if(document.fullscreenElement)"
+                "document.exitFullscreen().catch(function(){});");
     } else if (strcmp(name, "pwa-manifest") == 0) {
         char *script = g_strdup_printf(PWA_JS, req);
         eval_js(script);
@@ -1449,6 +1483,7 @@ int tab_process_main(int argc, char **argv)
     webkit_settings_set_enable_webrtc(settings, TRUE);
     webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
     webkit_settings_set_enable_site_specific_quirks(settings, TRUE);
+    webkit_settings_set_enable_fullscreen(settings, TRUE);
     /* No identity headers tied to the Sevyn ID (contract): a plain
      * engine UA, no per-user tokens. */
     webkit_settings_set_user_agent(
@@ -1466,6 +1501,10 @@ int tab_process_main(int argc, char **argv)
                      G_CALLBACK(on_load_failed_with_tls_errors), NULL);
     g_signal_connect(t->view, "resource-load-started",
                      G_CALLBACK(on_resource_load_started), NULL);
+    g_signal_connect(t->view, "enter-fullscreen",
+                     G_CALLBACK(on_enter_fullscreen), NULL);
+    g_signal_connect(t->view, "leave-fullscreen",
+                     G_CALLBACK(on_leave_fullscreen), NULL);
     g_signal_connect(t->view, "permission-request",
                      G_CALLBACK(on_permission_request), NULL);
     g_signal_connect(t->view, "web-process-terminated",

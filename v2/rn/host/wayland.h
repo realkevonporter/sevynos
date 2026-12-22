@@ -424,6 +424,7 @@ class Wayland {
   // fullscreen EXIT: Esc and the top-edge reveal's exit button both
   // call unsetFullscreen(), confirmed by the compositor through the
   // configure states array (see appFullscreen()).
+  void setFullscreen();
   void unsetFullscreen();
   bool maximized() const { return maximized_; }
   bool appFullscreen() const { return appFullscreen_; }

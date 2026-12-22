@@ -1662,9 +1662,9 @@ fi
 # out of both, so init's chgrp render + chmod 0660 on the render
 # node made it inaccessible to the dropped webd (GF65 2026-12-20
 # permission crash loop). Ensure membership either way.
-for _grp in render video; do
+for _grp in render video audio; do
   if ! grep -q "^$_grp:" "$STAGE/etc/group"; then
-    _gid=110; [ "$_grp" = video ] && _gid=44
+    _gid=110; [ "$_grp" = video ] && _gid=44; [ "$_grp" = audio ] && _gid=29
     printf '%s:x:%s:sevyn-web\n' "$_grp" "$_gid" >>"$STAGE/etc/group"
   elif ! grep -q "^$_grp:[^:]*:[^:]*:\([^,]*,\)\?sevyn-web\(,\|$\)" "$STAGE/etc/group"; then
     sed -i "s/^\($_grp:[^:]*:[^:]*:\)\(.*\)$/\1\2sevyn-web/; s/^\($_grp:[^:]*:[^:]*:[^,].*[^,]\)sevyn-web$/\1,sevyn-web/" "$STAGE/etc/group"
@@ -1672,6 +1672,17 @@ for _grp in render video; do
 done
 grep -q '^render:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in render group" >&2; exit 1; }
 grep -q '^video:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in video group" >&2; exit 1; }
+grep -q '^audio:[^:]*:[^:]*:.*sevyn-web' "$STAGE/etc/group" || { echo "error: sevyn-web not in audio group" >&2; exit 1; }
+# Page audio (YouTube sound, GF65 2026-12-22): ALSA's default PCM
+# is dmix with ipc_gid=audio/ipc_perm=0660. The sandboxed web
+# process drops supplementary groups and only uid/gid 1000 is
+# mapped in its userns, so it cannot claim an audio-gid shm.
+# Point the dmix IPC at the browser uid with open perms (the
+# sandbox IPC namespace already isolates the shm; audiod as root
+# is unaffected). Verified parseable by libasound snd_config.
+mkdir -p "$STAGE/etc"
+printf 'defaults.pcm.ipc_gid 1000\ndefaults.pcm.ipc_perm 0666\n' >"$STAGE/etc/asound.conf"
+chmod 0644 "$STAGE/etc/asound.conf"
 if ! grep -q '^sevyn-web:' "$STAGE/etc/passwd"; then
   printf 'sevyn-web:x:1000:1000:Sevyn Browser:/data/browser:/usr/sbin/nologin\n' >>"$STAGE/etc/passwd"
 fi
@@ -4024,6 +4035,15 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
       chgrp video "$d" 2>/dev/null || true
       chmod 0660 "$d" 2>/dev/null || true
     done
+    # Page audio: sevyn-bwrap binds /dev/snd/* into the sandbox,
+    # but inside the userns only uid/gid 1000 is mapped, so a
+    # root:audio 0660 node still refuses the web process. Own
+    # the nodes by sevyn-web (audiod runs as root, unaffected).
+    for d in /dev/snd/*; do
+      [ -e "$d" ] || continue
+      chown 1000:1000 "$d" 2>/dev/null || true
+      chmod 0660 "$d" 2>/dev/null || true
+    done
     # Session bus is (re)started inside the supervisor loop below:
     # a bus that died with a previous webd generation must not
     # leave restarted tabs pointing at a stale socket.
@@ -4053,6 +4073,12 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
         done
         mkdir -p /run/user/1000 /run/sevyn-webd
         chown 1000:1000 /run/user/1000 /run/sevyn-webd
+        for d in /dev/snd/*; do
+          [ -e "$d" ] || continue
+          chown 1000:1000 "$d" 2>/dev/null || true
+          chmod 0660 "$d" 2>/dev/null || true
+        done
+        ls -l /dev/snd >>/data/logs/sevyn-webd.log 2>&1 || echo "WEBD no /dev/snd (page audio unavailable)" >>/data/logs/sevyn-webd.log
         chmod 0700 /run/user/1000
         chmod 0755 /run/sevyn-webd
         rm -f /run/user/1000/bus

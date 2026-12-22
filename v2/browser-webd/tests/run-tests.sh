@@ -91,6 +91,11 @@ check "zoom clamped daemon-side" "$OUT" '"zoom":3'
 OUT=$(web zoom tab-1 1)
 check "zoom reset" "$OUT" '"zoom":1'
 
+OUT=$(web tabs)
+check "fullscreen state field" "$OUT" '"fullscreen":false'
+OUT=$(web exit-fullscreen tab-1)
+check "exit-fullscreen exit 0" "$OUT" "exit:0"
+
 OUT=$(web find tab-1 tokrah)
 check "find matches" "$OUT" '"matches":1'
 OUT=$(web reader tab-1)

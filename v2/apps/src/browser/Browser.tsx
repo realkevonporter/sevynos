@@ -53,6 +53,9 @@ declare const Sevyn: {
   exec(cmdline: string): string;
   log(msg: string): void;
   clipboardWrite?: (text: string) => void;
+  fullscreenApp?: () => boolean;
+  unfullscreenApp?: () => boolean;
+  onWindowState?: (fn: (ev: { fullscreen: boolean }) => void) => void;
 };
 
 type Panel = "none" | "privacy" | "extensions" | "downloads" | "history" | "find";
@@ -315,10 +318,47 @@ export function Browser(): React.ReactElement {
         st.inFlight = false;
       }
     };
-    const id = setInterval(tick, active.loading ? 300 : 2000);
+    // 600 ms settled (was 2 s): HTML fullscreen enter/leave rides
+    // this poll, and 2 s of chrome over a fullscreen video (or a
+    // stuck-hidden chrome after exit) reads as broken. Deduped
+    // JSON keeps unchanged polls render-free.
+    const id = setInterval(tick, active.loading ? 300 : 600);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, active?.id, active?.url, active?.loading]);
+
+  // HTML fullscreen (YouTube): webd claims the page transition
+  // and reports state.fullscreen; the shell hides all chrome
+  // (render branch below) and fullscreens the app window.
+  const pageFullscreen = engine === "wpe" && !!active?.fullscreen;
+  const pageFsRef = React.useRef(false);
+  pageFsRef.current = pageFullscreen;
+  const activeIdRef = React.useRef<string | null>(null);
+  activeIdRef.current = active?.id ?? null;
+  const prevPageFsRef = React.useRef(false);
+  React.useEffect(() => {
+    if (pageFullscreen === prevPageFsRef.current) return;
+    prevPageFsRef.current = pageFullscreen;
+    try {
+      if (pageFullscreen) Sevyn.fullscreenApp?.();
+      else Sevyn.unfullscreenApp?.();
+    } catch {}
+    Sevyn.log("BROWSER fullscreen " + (pageFullscreen ? "enter" : "leave"));
+  }, [pageFullscreen]);
+  // Esc / compositor exit: the host leaves window fullscreen
+  // before the page knows. Sync the page element so YouTube's
+  // controls and our chrome agree again.
+  React.useEffect(() => {
+    try {
+      Sevyn.onWindowState?.((ev) => {
+        if (!ev.fullscreen && pageFsRef.current && activeIdRef.current) {
+          try {
+            Sevyn.exec("sevyn web exit-fullscreen " + activeIdRef.current);
+          } catch {}
+        }
+      });
+    } catch {}
+  }, []);
 
   async function navigate(raw: string) {
     const url = resolveAddressInput(raw);
@@ -1129,6 +1169,14 @@ export function Browser(): React.ReactElement {
         </ScrollView>
       </View>
     );
+
+  if (pageFullscreen) {
+    return (
+      <View style={{ flex: 1, backgroundColor: "#000000" }}>
+        {pageSurface}
+      </View>
+    );
+  }
 
   return (
     <View

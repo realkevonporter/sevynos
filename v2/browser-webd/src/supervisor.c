@@ -257,6 +257,7 @@ static Json *default_tab_state(const char *id, const char *url, bool is_private)
     json_obj_set(s, "readerAvailable", json_new_bool(false));
     json_obj_set(s, "pwaInstallable", json_new_bool(false));
     json_obj_set(s, "trackersBlocked", json_new_num(0));
+    json_obj_set(s, "fullscreen", json_new_bool(false));
     return s;
 }
 
@@ -883,7 +884,7 @@ static Reply dispatch(const char *verb, Json *args)
     static const char *const tab_verbs[] = {
         "close-tab", "activate", "navigate", "back", "forward", "reload",
         "stop", "zoom", "find", "reader", "pwa-manifest", "pwa-install",
-        "share", "resize", "input", NULL
+        "share", "resize", "input", "exit-fullscreen", NULL
     };
     bool is_tab_verb = false;
     for (int i = 0; tab_verbs[i]; i++)
@@ -1009,6 +1010,11 @@ static Reply dispatch(const char *verb, Json *args)
             json_obj_set(cmd, "cmd", json_new_str("navigate"));
             json_obj_set(cmd, "url", json_new_str(url));
             tab_send(tab, cmd);
+        } else if (strcmp(verb, "exit-fullscreen") == 0) {
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str(verb));
+            tab_send(tab, cmd);
+            json_obj_set(tab->state, "fullscreen", json_new_bool(false));
         } else if (strcmp(verb, "back") == 0 || strcmp(verb, "forward") == 0 ||
                    strcmp(verb, "reload") == 0 || strcmp(verb, "stop") == 0) {
             Json *cmd = json_new_obj();

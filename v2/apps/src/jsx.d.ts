@@ -262,6 +262,7 @@ declare global {
     minimizeApp(): boolean;
     maximizeApp(): boolean;
     unmaximizeApp(): boolean;
+    fullscreenApp(): boolean;
     unfullscreenApp(): boolean;
     windowState: string;
     onWindowState(
