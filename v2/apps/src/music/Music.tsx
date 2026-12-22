@@ -46,6 +46,8 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import MultiSlider from "@ptomasroos/react-native-multi-slider";
+import Svg, { Path, Rect } from "react-native-svg";
 import { CastPicker } from "./cast-picker";
 import { runCli } from "./cli";
 import { symbolDarkPath, symbolPath } from "./icons";
@@ -91,10 +93,8 @@ import { resolveAccent, selectionTint, tokens, typeStyle, useTheme } from "./the
 import { action, declareActions, param, ActionError } from "@sevynos/agent";
 
 const STATUS_POLL_MS = 1000;
-const VOLUME_STEP = 10;
 const SEEK_STEP = 10;
 const SCRUB_SEGMENTS = 24;
-const VOLUME_SEGMENTS = 10;
 
 const SIDEBAR_WIDTH = 208;
 const SIDEBAR_COMPACT_WIDTH = 64;
@@ -412,6 +412,14 @@ export function Music(): React.ReactElement {
   const [newPlaylistName, setNewPlaylistName] = React.useState<string>("");
   const [miniPlayerOpen, setMiniPlayerOpen] = React.useState<boolean>(false);
   const [castOpen, setCastOpen] = React.useState<boolean>(false);
+  // Optimistic volume while the slider drags (null = follow the
+  // daemon status). Commits are throttled during the drag and the
+  // final value always commits on release.
+  const [volumeDrag, setVolumeDrag] = React.useState<number | null>(null);
+  const volumeCommitRef = React.useRef<{ at: number; value: number }>({
+    at: 0,
+    value: -1,
+  });
   // Sevyn Radio stations (Kevon 2026-12-12: radios listenable
   // in Music). Directory from music.sevynos.org, stream through
   // audiod like a track; radioSlug is the station on air here.
@@ -826,6 +834,34 @@ export function Music(): React.ReactElement {
     if (next !== null) setStatus(next);
   }
 
+  const displayVolume =
+    volumeDrag !== null ? clampVolume(volumeDrag) : clampVolume(status.volume);
+
+  function onVolumeDrag(values: number[]): void {
+    if (values.length === 0) return;
+    const value = clampVolume(Math.round(values[0]));
+    setVolumeDrag(value);
+    const now = Date.now();
+    const last = volumeCommitRef.current;
+    if (now - last.at >= 150 && value !== last.value) {
+      volumeCommitRef.current = { at: now, value };
+      void setVolumeTo(value);
+    }
+  }
+
+  function onVolumeDragFinish(values: number[]): void {
+    if (values.length === 0) {
+      setVolumeDrag(null);
+      return;
+    }
+    const value = clampVolume(Math.round(values[0]));
+    setVolumeDrag(value);
+    volumeCommitRef.current = { at: Date.now(), value };
+    void setVolumeTo(value).then(() => {
+      setVolumeDrag((cur) => (cur === value ? null : cur));
+    });
+  }
+
   async function rescan(): Promise<void> {
     setLoading(true);
     setError("");
@@ -934,6 +970,81 @@ export function Music(): React.ReactElement {
           source={{ uri: "file://" + glyph(icon) }}
           style={{ width: 20, height: 20 }}
         />
+      </Pressable>
+    );
+  }
+
+  // Inline SVG action icons (Kevon 2026-12-22: Stop / Cast /
+  // MiniPlayer as icons, not text). Inline so they ship in the
+  // Store bundle — staged glyph PNGs only land with a nightly,
+  // and no stop/mini glyph is staged. Theme/accent aware.
+  function actionIcon(
+    kind: "stop" | "cast" | "mini",
+    color: string,
+  ): React.ReactElement {
+    if (kind === "stop") {
+      return (
+        <Svg width={22} height={22} viewBox="0 0 24 24">
+          <Rect x={6} y={6} width={12} height={12} rx={2} fill={color} />
+        </Svg>
+      );
+    }
+    if (kind === "cast") {
+      return (
+        <Svg width={22} height={22} viewBox="0 0 24 24">
+          <Rect
+            x={3}
+            y={4.5}
+            width={18}
+            height={12}
+            rx={2}
+            fill="none"
+            stroke={color}
+            strokeWidth={1.8}
+          />
+          <Path d="M12 13.5 L16 19.5 H8 Z" fill={color} />
+        </Svg>
+      );
+    }
+    return (
+      <Svg width={22} height={22} viewBox="0 0 24 24">
+        <Rect
+          x={3}
+          y={5}
+          width={18}
+          height={14}
+          rx={2}
+          fill="none"
+          stroke={color}
+          strokeWidth={1.8}
+        />
+        <Rect x={12.5} y={12} width={6} height={4.5} rx={1} fill={color} />
+      </Svg>
+    );
+  }
+
+  function actionIconButton(
+    kind: "stop" | "cast" | "mini",
+    label: string,
+    onPress: () => void,
+    opts?: { active?: boolean },
+  ): React.ReactElement {
+    const active = opts?.active === true;
+    return (
+      <Pressable
+        accessibilityLabel={label}
+        onPress={onPress}
+        style={{
+          width: 36,
+          height: 36,
+          borderRadius: 10,
+          backgroundColor: active ? sidebarSelectedTint : colors.hover,
+          justifyContent: "center",
+          alignItems: "center",
+          flexShrink: 0,
+        }}
+      >
+        {actionIcon(kind, active ? accentResolved.text : colors.textPrimary)}
       </Pressable>
     );
   }
@@ -1047,38 +1158,49 @@ export function Music(): React.ReactElement {
     );
   }
 
-  function volumeBar(): React.ReactElement {
-    const filled = Math.round((clampVolume(status.volume) / 100) * VOLUME_SEGMENTS);
+  /** Volume slider (Kevon 2026-12-22: a slider, not -/+ buttons):
+   * @ptomasroos/react-native-multi-slider — the package he named,
+   * SevynOS-side implementation, drag + tap-to-jump, responder
+   * claim so drags win. Speaker glyph + slider; the value is
+   * optimistic while dragging (displayVolume), commits throttled,
+   * final value commits on release. */
+  function volumeSlider(sliderWidth: number): React.ReactElement {
     return (
-      <View style={{ flexDirection: "row", alignItems: "center" }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          flexShrink: 0,
+          minWidth: sliderWidth + 28,
+        }}
+      >
         <Image
           source={{ uri: "file://" + glyph("volume") }}
           style={{ width: 20, height: 16, marginRight: 8 }}
         />
-        <View style={{ flexDirection: "row", alignItems: "center" }}>
-          {Array.from({ length: VOLUME_SEGMENTS }, (_, i) => (
-            <Pressable
-              key={i}
-              onPress={() => {
-                void setVolumeTo(((i + 1) / VOLUME_SEGMENTS) * 100);
-              }}
-              style={{ width: 14, height: 20, justifyContent: "center", marginRight: 2 }}
-            >
-              <View
-                style={{
-                  height: 5,
-                  borderRadius: 3,
-                  backgroundColor: i < filled ? accentFill : colors.border,
-                }}
-              />
-            </Pressable>
-          ))}
-        </View>
-        <Text
-          style={{ ...typeStyle("callout"), color: colors.textSecondary, marginLeft: 8 }}
-        >
-          {"Volume " + String(clampVolume(status.volume)) + "%"}
-        </Text>
+        <MultiSlider
+          accessibilityLabel={"Volume " + String(displayVolume) + "%"}
+          values={[displayVolume]}
+          min={0}
+          max={100}
+          step={1}
+          sliderLength={sliderWidth}
+          onValuesChange={onVolumeDrag}
+          onValuesChangeFinish={onVolumeDragFinish}
+          containerStyle={{ height: 28 }}
+          trackStyle={{ height: 5, borderRadius: 3 }}
+          selectedStyle={{ backgroundColor: accentFill }}
+          unselectedStyle={{ backgroundColor: colors.border }}
+          markerStyle={{
+            width: 18,
+            height: 18,
+            borderRadius: 9,
+            backgroundColor: colors.textPrimary,
+            borderWidth: 2,
+            borderColor: accentFill,
+          }}
+          pressedMarkerStyle={{ transform: [{ scale: 1.25 }] }}
+        />
       </View>
     );
   }
@@ -2246,51 +2368,24 @@ export function Music(): React.ReactElement {
         }}
       >
         <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
-          {controlButton("Stop", () => {
+          {actionIconButton("stop", "Stop", () => {
             void stopPlayback();
           })}
         </View>
         <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
-          {controlButton(compactControlBar ? "Vol −" : "Volume −", () => {
-            void setVolumeTo(status.volume - VOLUME_STEP);
-          })}
-        </View>
-        <Text
-          numberOfLines={1}
-          style={{
-            ...typeStyle("title3"),
-            color: colors.textPrimary,
-            marginRight: 8,
-            marginBottom: wrapControlBar ? 6 : 0,
-            flexShrink: 0,
-            minWidth: compactControlBar ? 44 : 88,
-            textAlign: "center",
-          }}
-        >
-          {compactControlBar
-            ? String(clampVolume(status.volume)) + "%"
-            : "Volume " + String(clampVolume(status.volume)) + "%"}
-        </Text>
-        <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
-          {controlButton(compactControlBar ? "Vol +" : "Volume +", () => {
-            void setVolumeTo(status.volume + VOLUME_STEP);
-          })}
+          {volumeSlider(compactControlBar ? 84 : 120)}
         </View>
         <View style={{ marginRight: 8, marginBottom: wrapControlBar ? 6 : 0 }}>
-          {controlButton("Cast", () => setCastOpen(true), {
+          {actionIconButton("cast", "Cast", () => setCastOpen(true), {
             active: castOpen,
           })}
         </View>
         <View style={{ marginBottom: wrapControlBar ? 6 : 0 }}>
-          {controlButton(
-            compactControlBar
-              ? miniPlayerOpen
-                ? "Hide mini"
-                : "Mini"
-              : miniPlayerOpen
-                ? "Hide mini player"
-                : "Mini player",
+          {actionIconButton(
+            "mini",
+            miniPlayerOpen ? "Hide mini player" : "Mini player",
             toggleMiniPlayer,
+            { active: miniPlayerOpen },
           )}
         </View>
       </View>
@@ -2354,9 +2449,11 @@ export function Music(): React.ReactElement {
           >
             {"Now Playing" + (queueLabel !== "" ? " · " + queueLabel : "")}
           </Text>
-          {controlButton(
+          {actionIconButton(
+            "mini",
             miniPlayerOpen ? "Hide mini player" : "Mini player",
             toggleMiniPlayer,
+            { active: miniPlayerOpen },
           )}
         </View>
         <View style={{ flex: 1, flexDirection: "row", marginTop: 20 }}>
@@ -2443,9 +2540,9 @@ export function Music(): React.ReactElement {
                 marginTop: 18,
               }}
             >
-              {volumeBar()}
+              {volumeSlider(180)}
               <View style={{ marginLeft: 16 }}>
-                {controlButton("Stop", () => {
+                {actionIconButton("stop", "Stop", () => {
                   void stopPlayback();
                 })}
               </View>
