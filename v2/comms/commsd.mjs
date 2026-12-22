@@ -24,6 +24,8 @@
 // /run/sevyn-comms.sock). One line in, one line out:
 //   STATUS | LOGIN <user> <password> [homeserver] | LOGOUT | ROOMS |
 //   MESSAGES <roomId> [limit] | SEND <roomId> <text...> | DM <userId> |
+//   SENDFILE <roomId> [--voice] [--duration-ms N] <path...> |
+//   DOWNLOAD <roomId> <eventId> |
 //   CALL <roomId|userId> [--video|--audio] [--legacy] | ANSWER <callId> |
 //   HANGUP <callId> | CALLS | RTCCALL <roomId|userId> [--video|--audio] |
 //   RTCJOIN <callId> | RTCLEAVE <callId> | RCS STATUS | SHUTDOWN |
@@ -79,6 +81,22 @@
 // loop anywhere in this path: the app is told, it never asks.
 // The account (token + device) lives in <data>/account.json (0600).
 //
+// Attachments + voice notes: SENDFILE uploads a local file (<=50MB,
+// path is the rest of the line, spaces included) to the homeserver
+// media repo and sends it as m.image/m.video/m.audio/m.file by
+// extension; --voice sends an m.audio voice note (MSC3245 +
+// MSC1767) with --duration-ms. In an encrypted room the bytes are
+// AES-256-CTR encrypted per the Matrix spec before upload and the
+// event carries file{} (key/iv/sha256) instead of url — the
+// homeserver only ever sees ciphertext; in a plain room the event
+// carries the mxc url. DOWNLOAD resolves an event in the room's
+// live timeline, fetches its media (authenticated-media endpoint,
+// legacy fallback), decrypts + verifies sha256 when file{} is
+// present, and caches the plaintext at <data>/media/<eventId>.<ext>
+// (0600; a cache hit answers without fetching). MESSAGES (and the
+// SUBSCRIBE push) expose msgtype/url/file/info/voice/durationMs so
+// the app can render media without re-parsing content.
+//
 // Sevyn ID sign-in (P3): the app drives the hosted MAS pages in a
 // WebView (SEVYNID BEGIN returns the authorize URL; the app captures
 // the code out of the tab URL the way `sevyn id` does) and hands the
@@ -109,7 +127,7 @@ import net from "node:net";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, createHash, createCipheriv, createDecipheriv } from "node:crypto";
 import { ChromiumBridge, NullBridge } from "./bridge.mjs";
 import { NativeMedia } from "./native-media.mjs";
 import { rcsStatus, rcsProbe } from "./rcs.mjs";
@@ -715,28 +733,50 @@ function resolveMessage(ev) {
   const senderKey = wire?.sender_key ?? null;
   if (encrypted && failed && failureReason)
     logDecryptionFailureOnce(ev, failureReason, wire);
+  // Media fields (attachments + voice notes): exposed for plain
+  // events and for encrypted events whose plaintext is available.
+  // A failed/pending decryption exposes none of them — getContent()
+  // then holds ciphertext-shaped content, never media metadata.
+  // For media the body is the filename (Matrix spec), so body
+  // stays meaningful for every msgtype, not just m.text.
+  const rawContent = ev.getContent();
+  const content =
+    !encrypted || !failed
+      ? rawContent && typeof rawContent === "object"
+        ? rawContent
+        : null
+      : null;
+  const hasContent = !!(
+    content &&
+    (content.msgtype || content.body || content.url || content.file)
+  );
   let body = null;
   if (!encrypted) {
-    const content = ev.getContent();
-    if (type === "m.room.message") body = content.body ?? null;
-    else if (type === "m.room.member") body = null;
-    else body = null;
-  } else if (!failed) {
-    const content = ev.getContent();
-    if (content && content.msgtype === "m.text") body = content.body ?? null;
-    else if (content && content.body) body = content.body;
+    if (type === "m.room.message") body = content?.body ?? content?.filename ?? null;
+  } else if (hasContent) {
+    body = content.body ?? content.filename ?? null;
   }
+  const durationRaw =
+    content?.info?.duration ?? content?.["org.matrix.msc1767.audio"]?.duration ?? null;
   return {
     eventId: ev.getId(),
     sender: ev.getSender(),
     type: encrypted ? "m.room.message" : type,
     encrypted,
-    decrypted: encrypted ? !failed && body !== null : true,
+    // Decrypted means the plaintext content is here — a media
+    // event (m.image/m.audio/...) counts exactly like m.text.
+    decrypted: encrypted ? !failed && hasContent : true,
     decryptionFailureReason: failureReason,
     isBeingDecrypted: beingDecrypted,
     session_id: sessionId,
     sender_key: senderKey,
     body,
+    msgtype: content?.msgtype ?? null,
+    url: content?.url ?? null,
+    file: content?.file ?? null,
+    info: content?.info ?? null,
+    voice: !!(content && "org.matrix.msc3245.voice" in content),
+    durationMs: typeof durationRaw === "number" ? durationRaw : null,
     ts: ev.getTs(),
   };
 }
@@ -753,6 +793,282 @@ function roomInfo(room) {
     lastMessage:
       last && last.body ? { sender: last.sender, body: last.body, ts: last.ts } : null,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Attachments + voice notes (SENDFILE / DOWNLOAD)
+// ---------------------------------------------------------------------------
+// Real Matrix media: upload to the homeserver media repo, send an
+// m.image/m.video/m.audio/m.file event. Encrypted rooms get the
+// spec's encrypted-attachment shape (AES-256-CTR, file{} with the
+// key/iv/sha256 inside the Megolm-encrypted event) so the
+// homeserver stores only ciphertext; plain rooms get a bare mxc
+// url. DOWNLOAD is the mirror: authenticated-media fetch (legacy
+// endpoint fallback), sha256 verify + decrypt when file{} is
+// present, plaintext cached under <data>/media (0600).
+const MEDIA_MAX_BYTES = 50 * 1024 * 1024;
+const MIME_BY_EXT = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  wav: "audio/wav",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  opus: "audio/opus",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  zip: "application/zip",
+};
+const EXT_BY_MIME = Object.fromEntries(
+  Object.entries(MIME_BY_EXT).map(([ext, mime]) => [mime, ext]),
+);
+
+function mimeForPath(filePath) {
+  const ext = path.extname(filePath).slice(1).toLowerCase();
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
+function msgtypeForMime(mime) {
+  if (mime.startsWith("image/")) return "m.image";
+  if (mime.startsWith("video/")) return "m.video";
+  if (mime.startsWith("audio/")) return "m.audio";
+  return "m.file";
+}
+
+// Matrix attachment encodings: key material is base64url, iv and
+// hashes are standard base64 — both unpadded.
+function b64Unpadded(buf) {
+  return Buffer.from(buf).toString("base64").replace(/=+$/, "");
+}
+function b64DecodeLoose(value) {
+  // Accept either alphabet, padded or not (other clients vary).
+  const norm = String(value || "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  return Buffer.from(norm + "=".repeat((4 - (norm.length % 4)) % 4), "base64");
+}
+
+// Encrypt attachment bytes per the Matrix spec (EncryptedFile,
+// v2): AES-256-CTR with a random 32-byte key and a 16-byte IV
+// whose last 8 bytes are zero (the counter half) and whose first
+// bit is clear. Returns the ciphertext + the file{} fields minus
+// the url (filled in after upload).
+function encryptAttachment(plain) {
+  const key = randomBytes(32);
+  const iv = randomBytes(16);
+  iv.fill(0, 8);
+  iv[0] &= 0x7f;
+  const cipher = createCipheriv("aes-256-ctr", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return {
+    ciphertext,
+    file: {
+      key: {
+        kty: "oct",
+        alg: "A256CTR",
+        ext: true,
+        k: key.toString("base64url"),
+        key_ops: ["encrypt", "decrypt"],
+      },
+      iv: b64Unpadded(iv),
+      hashes: { sha256: b64Unpadded(createHash("sha256").update(ciphertext).digest()) },
+      v: "v2",
+    },
+  };
+}
+
+function decryptAttachment(ciphertext, file) {
+  const expected = file?.hashes?.sha256;
+  if (expected) {
+    const actual = createHash("sha256").update(ciphertext).digest();
+    if (!actual.equals(b64DecodeLoose(expected)))
+      throw new Error("attachment sha256 mismatch (corrupt or tampered media)");
+  }
+  const key = b64DecodeLoose(file?.key?.k);
+  const iv = b64DecodeLoose(file?.iv);
+  if (key.length !== 32 || iv.length !== 16)
+    throw new Error("attachment file{} has no usable key/iv");
+  const decipher = createDecipheriv("aes-256-ctr", key, iv);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+function homeserverBase() {
+  return String(account?.homeserver || "").replace(/\/+$/, "");
+}
+
+// Raw media upload (the SDK's uploadContent would do this too, but
+// the raw fetch keeps the exact bytes + content type under our
+// control for the encrypted case, where the payload is ciphertext
+// and the type must not leak the plaintext's).
+async function uploadMedia(bytes, filename, contentType) {
+  const url =
+    `${homeserverBase()}/_matrix/media/v3/upload` +
+    `?filename=${encodeURIComponent(filename)}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${account.accessToken}`,
+      "Content-Type": contentType,
+    },
+    body: bytes,
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    /* non-JSON error body */
+  }
+  if (!res.ok || !data?.content_uri) {
+    throw new Error(
+      `media upload failed (${res.status}): ` +
+        `${data?.error || text.slice(0, 120) || "no content_uri"}`,
+    );
+  }
+  return data.content_uri;
+}
+
+async function sendFile(roomId, { voice, durationMs, filePath }) {
+  const room = client.getRoom(roomId);
+  if (!room) throw new Error(`no such room ${roomId}`);
+  let stat;
+  try {
+    stat = await fs.stat(filePath);
+  } catch (e) {
+    throw new Error(`cannot read ${filePath}: ${String(e?.message || e)}`);
+  }
+  if (!stat.isFile()) throw new Error(`not a file: ${filePath}`);
+  if (stat.size > MEDIA_MAX_BYTES)
+    throw new Error(`file too large: ${stat.size} bytes (cap ${MEDIA_MAX_BYTES})`);
+  const plain = await fs.readFile(filePath);
+  const filename = path.basename(filePath);
+  const mimetype = mimeForPath(filePath);
+  const msgtype = voice ? "m.audio" : msgtypeForMime(mimetype);
+  const encrypted = room.hasEncryptionStateEvent();
+  const content = {
+    msgtype,
+    body: filename,
+    info: { mimetype, size: plain.length },
+  };
+  if (msgtype === "m.audio" && typeof durationMs === "number")
+    content.info.duration = durationMs;
+  if (voice) {
+    content["org.matrix.msc3245.voice"] = {};
+    content["org.matrix.msc1767.audio"] = { duration: durationMs ?? 0 };
+    content["org.matrix.msc1767.file"] = {
+      name: filename,
+      mimetype,
+      size: plain.length,
+    };
+  }
+  if (encrypted) {
+    const { ciphertext, file } = encryptAttachment(plain);
+    const mxc = await uploadMedia(ciphertext, filename, "application/octet-stream");
+    content.file = { url: mxc, ...file };
+  } else {
+    content.url = await uploadMedia(plain, filename, mimetype);
+  }
+  const { event_id } = await client.sendMessage(roomId, content);
+  log({ kind: "sent-file", roomId, eventId: event_id, msgtype, encrypted, voice });
+  return {
+    ok: true,
+    eventId: event_id,
+    msgtype,
+    encrypted,
+    voice: !!voice,
+    body: filename,
+    mimetype,
+    size: plain.length,
+  };
+}
+
+async function downloadMedia(roomId, eventId) {
+  const room = client.getRoom(roomId);
+  if (!room) throw new Error(`no such room ${roomId}`);
+  const ev = room
+    .getLiveTimeline()
+    .getEvents()
+    .find((e) => e.getId() === eventId);
+  if (!ev) throw new Error(`event ${eventId} not in the room's loaded timeline`);
+  const resolved = resolveMessage(ev);
+  if (resolved.encrypted && !resolved.decrypted)
+    throw new Error("event is encrypted and not decrypted yet");
+  const mxc = resolved.file?.url || resolved.url;
+  if (!mxc) throw new Error("event carries no media url/file");
+  const m = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxc);
+  if (!m) throw new Error(`not an mxc url: ${mxc}`);
+  const server = encodeURIComponent(decodeURIComponent(m[1]));
+  const mediaId = encodeURIComponent(decodeURIComponent(m[2]));
+  const mimetype = resolved.info?.mimetype || null;
+  // Cache: <data>/media/<sanitized eventId>.<ext>, 0600. The ext
+  // comes from the filename body when sane, else the mime type.
+  const bodyExt = path
+    .extname(resolved.body || "")
+    .slice(1)
+    .toLowerCase();
+  const ext = /^[a-z0-9]{1,10}$/.test(bodyExt) ? bodyExt : EXT_BY_MIME[mimetype] || "bin";
+  const cacheDir = path.join(DATA_DIR, "media");
+  const cachePath = path.join(
+    cacheDir,
+    `${eventId.replace(/[^A-Za-z0-9._-]/g, "_")}.${ext}`,
+  );
+  const view = (size) => ({
+    ok: true,
+    path: cachePath,
+    msgtype: resolved.msgtype,
+    body: resolved.body,
+    mimetype,
+    size,
+    voice: resolved.voice,
+    durationMs: resolved.durationMs,
+  });
+  try {
+    const cached = await fs.stat(cachePath);
+    if (cached.isFile()) return view(cached.size);
+  } catch {
+    /* cache miss — fetch below */
+  }
+  // Authenticated media first (MSC3916, what current homeservers
+  // require), legacy unauthenticated route as fallback.
+  const candidates = [
+    `${homeserverBase()}/_matrix/client/v1/media/download/${server}/${mediaId}`,
+    `${homeserverBase()}/_matrix/media/v3/download/${server}/${mediaId}`,
+  ];
+  let bytes = null;
+  const failures = [];
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${account.accessToken}` },
+      });
+      if (!res.ok) {
+        failures.push(`${res.status}`);
+        continue;
+      }
+      bytes = Buffer.from(await res.arrayBuffer());
+      break;
+    } catch (e) {
+      failures.push(String(e?.message || e));
+    }
+  }
+  if (!bytes) throw new Error(`media download failed (${failures.join(", ")})`);
+  if (resolved.file) bytes = decryptAttachment(bytes, resolved.file);
+  await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  const tmp = `${cachePath}.tmp-${process.pid}`;
+  await fs.writeFile(tmp, bytes, { mode: 0o600 });
+  await fs.chmod(tmp, 0o600).catch(() => {});
+  await fs.rename(tmp, cachePath);
+  await fs.chmod(cachePath, 0o600).catch(() => {});
+  log({ kind: "downloaded-media", roomId, eventId, size: bytes.length });
+  return view(bytes.length);
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1701,14 @@ function pushTimelineEvent(ev, room) {
     type: resolved.type,
     sender: resolved.sender,
     body: resolved.body,
+    msgtype: resolved.msgtype,
+    url: resolved.url,
+    file: resolved.file,
+    info: resolved.info,
+    voice: resolved.voice,
+    durationMs: resolved.durationMs,
+    encrypted: resolved.encrypted,
+    decrypted: resolved.decrypted,
     ts: resolved.ts,
   });
   for (const sock of [...subscribers]) {
@@ -2240,6 +2564,48 @@ async function handleLine(line) {
         });
         log({ kind: "sent", roomId, eventId: event_id });
         return { ok: true, eventId: event_id };
+      }
+      case "SENDFILE": {
+        if (!client) throw new Error("not logged in");
+        // SENDFILE <roomId> [--voice] [--duration-ms N] <path...>
+        // The path is the rest of the line (spaces included), so
+        // flags are consumed from the front only.
+        const m = /^SENDFILE\s+(\S+)\s+(.+)$/i.exec(line.trim());
+        if (!m)
+          throw new Error("usage: SENDFILE <roomId> [--voice] [--duration-ms N] <path>");
+        const roomId = m[1];
+        let rest = m[2].trim();
+        let voice = false;
+        let durationMs = null;
+        for (;;) {
+          const flag = /^--(voice|duration-ms)(?:=(\S+))?(?:\s+|$)/.exec(rest);
+          if (!flag) break;
+          rest = rest.slice(flag[0].length).trim();
+          if (flag[1] === "voice") {
+            voice = true;
+          } else {
+            let value = flag[2];
+            if (value === undefined) {
+              const num = /^(\S+)(?:\s+|$)/.exec(rest);
+              value = num?.[1];
+              if (num) rest = rest.slice(num[0].length).trim();
+            }
+            durationMs = Number(value);
+            if (!Number.isFinite(durationMs) || durationMs < 0)
+              throw new Error("--duration-ms needs a non-negative number");
+            durationMs = Math.round(durationMs);
+          }
+        }
+        if (!rest)
+          throw new Error("usage: SENDFILE <roomId> [--voice] [--duration-ms N] <path>");
+        return await sendFile(roomId, { voice, durationMs, filePath: rest });
+      }
+      case "DOWNLOAD": {
+        if (!client) throw new Error("not logged in");
+        const roomId = parts[1];
+        const eventId = parts[2];
+        if (!roomId || !eventId) throw new Error("usage: DOWNLOAD <roomId> <eventId>");
+        return await downloadMedia(roomId, eventId);
       }
       case "CALL": {
         if (!client) throw new Error("not logged in");

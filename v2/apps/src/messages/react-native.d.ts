@@ -41,6 +41,7 @@ declare module "react-native" {
     bottom?: number | string;
     flex?: number;
     flexDirection?: FlexDirection;
+    flexWrap?: "wrap" | "nowrap" | "wrap-reverse";
     height?: number | string;
     justifyContent?: FlexJustify;
     left?: number | string;
@@ -123,7 +124,12 @@ declare module "react-native" {
   }
 
   export interface ImageProps {
+    accessibilityLabel?: string;
     resizeMode?: ResizeMode;
+    // Fabric apps pass local files as { uri: "file://" + path }
+    // (music/Music.tsx artwork) — the reconciler apps' bare-string
+    // source (Photos.tsx) is a different renderer and does not
+    // apply here.
     source?: { uri?: string } | number;
     style?: StyleProp<ImageStyle>;
     testID?: string;
@@ -188,6 +194,12 @@ declare module "react-native" {
       autoscrollToTopThreshold?: number;
     };
     onContentSizeChange?: (width: number, height: number) => void;
+    // Real RN: VirtualizedList forwards onLayout to its ScrollView
+    // (a View prop) — the thread uses it to re-pin to the newest
+    // message when the viewport resizes while pinned.
+    onLayout?: (event: {
+      nativeEvent: { layout: { x: number; y: number; width: number; height: number } };
+    }) => void;
     onScroll?: (event: { nativeEvent: NativeScrollEvent }) => void;
     scrollEventThrottle?: number;
     showsVerticalScrollIndicator?: boolean;

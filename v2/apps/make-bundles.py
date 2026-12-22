@@ -833,9 +833,10 @@ def main():
             manifest = {
                 "id": "messages",
                 "name": "Messages",
-                "version": "1.2.0",
-                # Modernization: catalog build 5 -> 6; bump together.
-                "build": 6,
+                "version": "1.3.0",
+                # Attachments + voice + emoji: catalog build 6 -> 7;
+                # bump together.
+                "build": 7,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",

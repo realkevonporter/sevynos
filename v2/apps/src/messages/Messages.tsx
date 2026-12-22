@@ -54,9 +54,20 @@
 //     driver, same begin/exchange, same PKCE; the app never
 //     sees the password. The Matrix fallback is unchanged.
 //
+// 1.3.0 (2026-12-22): attachments + voice notes + emoji picker.
+// Attach opens a file-browser sheet over `sevyn files list` and
+// sends via `sevyn comms send-file`; media bubbles download via
+// `sevyn comms download` (image preview, file/video saved-path,
+// audio/voice playback via `sevyn music play/stop`); the mic
+// records via `sevyn music record` with preview before send.
+// Pin-to-newest is explicit scrollToEnd (open/growth/content-
+// size/layout while pinned; unpin only on scroll-up) — the old
+// maintainVisibleContentPosition autoscrollToTopThreshold
+// anchored to the wrong end and is gone.
+//
 // 1.2.0 modernization (2026-12-22): real RN modules only — the
 // conversation and thread lists are virtualized FlatLists (the
-// vendored RN VirtualizedList under Fabric, MVCP pin-to-newest),
+// vendored RN VirtualizedList under Fabric),
 // rows/bubbles are memoized, every control is an @expo/vector-icons
 // glyph (refresh/call/videocam/attach/send/search/back) with a
 // pressed state, bubbles group with date separators, the composer
@@ -72,8 +83,8 @@
 //   - Avatar gradients: the host painter has no gradient fill,
 //     so the port uses the mockup gradient's first stop as a
 //     solid fill (same hue, deterministic per room).
-//   - Attach shows an honest "not available yet" note: no
-//     file-send verb exists.
+//   - Video/file bubbles download and report the saved path:
+//     there is no in-thread video player verb, so none is faked.
 //   - The unread badge renders only when the room carries an
 //     unread count; commsd does not report one yet.
 //   - No typing indicator / reactions / read receipts: the
@@ -83,6 +94,7 @@ import * as React from "react";
 import {
   View,
   Text,
+  Image,
   Pressable,
   ScrollView,
   FlatList,
@@ -94,16 +106,29 @@ import {
   type ViewStyle,
 } from "react-native";
 import {
+  EMOJI_CATEGORIES,
+  VOICE_MAX_MS,
+  attachmentKind,
   avatarColorFor,
   buildThreadRows,
   canSend,
   composerHeight,
   decryptionBody,
   filterRooms,
+  formatBytes,
+  formatDuration,
   formatMessageTime,
+  isAttachment,
   isNearBottom,
+  joinPath,
+  messageDurationMs,
+  parentPath,
+  parseFilesList,
+  pinDecision,
   totalUnread,
   unreadLabel,
+  waveformBars,
+  type FileEntry,
   type Msg,
   type Room,
   type ThreadRow,
@@ -190,6 +215,44 @@ function readRooms(): Room[] {
 function readMessages(roomId: string): Msg[] {
   const data = cliJson<{ messages: Msg[] }>("sevyn comms messages " + q(roomId) + " 20");
   return data ? data.messages : [];
+}
+
+/** `sevyn comms download <room> <eventId>` reply: the daemon
+ * fetches + decrypts the media into its local cache and reports
+ * the path. The UI only ever touches that local path. */
+type DownloadResult = {
+  ok: boolean;
+  path: string;
+  msgtype: string | null;
+  body: string | null;
+  mimetype: string | null;
+  size: number | null;
+  voice: boolean;
+  durationMs: number | null;
+};
+
+// Downloaded media paths by room+event, for the app's lifetime:
+// the virtualized thread unmounts bubbles as they scroll away,
+// and re-downloading on every remount would hammer the daemon.
+// The daemon cache file is the durable copy; this is just the
+// path memo.
+const downloadCache = new Map<string, string>();
+
+async function downloadAttachment(
+  roomId: string,
+  eventId: string,
+): Promise<{ path: string | null; error: string | null }> {
+  const key = roomId + "\n" + eventId;
+  const cached = downloadCache.get(key);
+  if (cached) return { path: cached, error: null };
+  const { data, error } = await cliJsonResult<DownloadResult>(
+    "sevyn comms download " + q(roomId) + " " + q(eventId),
+  );
+  if (!data || !data.path) {
+    return { path: null, error: error || "Could not download the attachment." };
+  }
+  downloadCache.set(key, data.path);
+  return { path: data.path, error: null };
 }
 
 /** One timeline event from the host push feed (P4 socket piece). */
@@ -306,6 +369,43 @@ type MessagesStyles = {
   authPrimaryButton: ViewStyle;
   authPrimaryText: TextStyle;
   authInput: TextStyle;
+  // 1.3.0: emoji panel, attach sheet, media bubbles, voice bar.
+  emojiPanel: ViewStyle;
+  emojiScroll: ViewStyle;
+  emojiCategory: TextStyle;
+  emojiGrid: ViewStyle;
+  emojiCell: ViewStyle;
+  emojiText: TextStyle;
+  threadNoticeBar: ViewStyle;
+  threadNoticeText: TextStyle;
+  attachPlaces: ViewStyle;
+  attachPlaceChip: ViewStyle;
+  attachPlaceText: TextStyle;
+  attachPath: TextStyle;
+  attachList: ViewStyle;
+  attachRow: ViewStyle;
+  attachRowName: TextStyle;
+  attachEmpty: TextStyle;
+  mediaImage: ViewStyle;
+  mediaPlaceholder: ViewStyle;
+  mediaRow: ViewStyle;
+  mediaName: TextStyle;
+  mediaNameMe: TextStyle;
+  mediaSub: TextStyle;
+  mediaSubMe: TextStyle;
+  mediaError: TextStyle;
+  voiceRow: ViewStyle;
+  voicePlayButton: ViewStyle;
+  voiceBars: ViewStyle;
+  voiceBar: ViewStyle;
+  voiceDuration: TextStyle;
+  voiceDurationMe: TextStyle;
+  voiceBarWrap: ViewStyle;
+  voiceBarLabel: TextStyle;
+  voiceBarButton: ViewStyle;
+  voiceBarButtonText: TextStyle;
+  voiceSendButton: ViewStyle;
+  recordDot: ViewStyle;
 };
 
 /** The style table, built from the theme: bodies from the palette,
@@ -801,6 +901,179 @@ function messagesStyles(
       color: colors.textPrimary,
       marginBottom: 10,
     },
+    // 1.3.0 additions. The emoji panel sits above the composer;
+    // the attach sheet reuses the sheet card with a file list;
+    // media bubbles keep the bubble shape and add an image / file
+    // row / voice player inside it; the voice bar replaces the
+    // composer while recording or previewing.
+    emojiPanel: {
+      backgroundColor: colors.surface,
+      paddingLeft: 12,
+      paddingRight: 12,
+      paddingTop: 8,
+      paddingBottom: 8,
+    },
+    emojiScroll: { maxHeight: 216 },
+    emojiCategory: {
+      ...typeStyle("footnote"),
+      fontWeight: "700",
+      color: colors.textMuted,
+      marginTop: 8,
+      marginBottom: 4,
+    },
+    emojiGrid: { flexDirection: "row", flexWrap: "wrap" },
+    emojiCell: {
+      width: 40,
+      height: 40,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 8,
+    },
+    emojiText: { fontSize: 22 },
+    threadNoticeBar: {
+      backgroundColor: colors.sunken,
+      paddingLeft: 14,
+      paddingRight: 14,
+      paddingTop: 7,
+      paddingBottom: 7,
+    },
+    threadNoticeText: { ...typeStyle("callout"), color: colors.textSecondary },
+    attachPlaces: { flexDirection: "row", flexWrap: "wrap" },
+    attachPlaceChip: {
+      backgroundColor: colors.sunken,
+      borderRadius: 13,
+      paddingLeft: 10,
+      paddingRight: 10,
+      paddingTop: 5,
+      paddingBottom: 5,
+      marginRight: 6,
+      marginBottom: 8,
+    },
+    attachPlaceText: {
+      ...typeStyle("callout"),
+      fontWeight: "600",
+      color: colors.textPrimary,
+    },
+    attachPath: {
+      ...typeStyle("callout"),
+      color: colors.textMuted,
+      marginBottom: 8,
+    },
+    attachList: { maxHeight: 320 },
+    attachRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      paddingTop: 9,
+      paddingBottom: 9,
+      paddingLeft: 6,
+      paddingRight: 6,
+      borderRadius: 8,
+    },
+    attachRowName: {
+      ...typeStyle("body"),
+      color: colors.textPrimary,
+      marginLeft: 10,
+      flex: 1,
+    },
+    attachEmpty: { ...typeStyle("body"), color: colors.textMuted, padding: 12 },
+    mediaImage: {
+      width: 240,
+      height: 180,
+      borderRadius: 12,
+      marginBottom: 4,
+    },
+    mediaPlaceholder: {
+      width: 240,
+      height: 120,
+      borderRadius: 12,
+      alignItems: "center",
+      justifyContent: "center",
+      marginBottom: 4,
+    },
+    mediaRow: { flexDirection: "row", alignItems: "center", minWidth: 200 },
+    mediaName: {
+      ...typeStyle("body"),
+      fontWeight: "600",
+      color: colors.textPrimary,
+    },
+    mediaNameMe: { ...typeStyle("body"), fontWeight: "600", color: accentOnFill },
+    mediaSub: { ...typeStyle("footnote"), color: colors.textMuted, marginTop: 2 },
+    mediaSubMe: { ...typeStyle("footnote"), color: accentOnFill, marginTop: 2 },
+    mediaError: { ...typeStyle("footnote"), color: danger, marginTop: 4 },
+    voiceRow: { flexDirection: "row", alignItems: "center", minWidth: 220 },
+    voicePlayButton: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      alignItems: "center",
+      justifyContent: "center",
+      marginRight: 8,
+    },
+    voiceBars: {
+      flexDirection: "row",
+      alignItems: "center",
+      flex: 1,
+      height: 24,
+    },
+    voiceBar: { width: 3, borderRadius: 2, marginRight: 2 },
+    voiceDuration: {
+      ...typeStyle("callout"),
+      fontWeight: "600",
+      color: colors.textSecondary,
+      marginLeft: 8,
+    },
+    voiceDurationMe: {
+      ...typeStyle("callout"),
+      fontWeight: "600",
+      color: accentOnFill,
+      marginLeft: 8,
+    },
+    voiceBarWrap: {
+      minHeight: 60,
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: colors.surface,
+      paddingTop: 10,
+      paddingBottom: 10,
+      paddingLeft: 14,
+      paddingRight: 14,
+    },
+    voiceBarLabel: {
+      ...typeStyle("body"),
+      fontWeight: "600",
+      color: colors.textPrimary,
+      marginLeft: 8,
+      flex: 1,
+    },
+    voiceBarButton: {
+      backgroundColor: colors.hover,
+      borderRadius: 18,
+      height: 36,
+      paddingLeft: 14,
+      paddingRight: 14,
+      alignItems: "center",
+      justifyContent: "center",
+      marginLeft: 8,
+    },
+    voiceBarButtonText: {
+      ...typeStyle("headline"),
+      color: colors.textPrimary,
+    },
+    voiceSendButton: {
+      backgroundColor: accentFill,
+      borderRadius: 18,
+      width: 36,
+      height: 36,
+      alignItems: "center",
+      justifyContent: "center",
+      marginLeft: 8,
+    },
+    recordDot: {
+      width: 12,
+      height: 12,
+      borderRadius: 6,
+      backgroundColor: danger,
+    },
   };
 }
 
@@ -1071,7 +1344,7 @@ type MessagesTwoPaneProps = {
   onSend: () => void;
   onStartDm: () => void;
   onStartCall: (roomId: string, video: boolean) => void;
-  onAttach: () => void;
+  onMediaSent: (roomId: string) => void;
   onLogout: () => void;
   setDraft: (s: string) => void;
   setDmTarget: (s: string) => void;
@@ -1179,29 +1452,437 @@ const RoomRow = React.memo(function RoomRow(props: {
   );
 });
 
+/** The inside of a media bubble (1.3.0): image preview, voice
+ * player, audio row, or file/video row. Downloads go through
+ * the daemon (`sevyn comms download` -> local cache path);
+ * playback is `sevyn music play/stop` owned by the thread (one
+ * playing event at a time). Video/file taps download and show
+ * the saved path — no in-thread player verb exists, so none is
+ * faked. An attachment whose body has not decrypted yet never
+ * reaches here (BubbleRow shows the honest decryption text). */
+function AttachmentBubble(props: {
+  msg: Msg;
+  mine: boolean;
+  roomId: string;
+  S: MessagesStyles;
+  fgColor: string;
+  playing: boolean;
+  onToggleAudio: (msg: Msg) => void;
+}): React.ReactElement {
+  const { msg, S } = props;
+  const kind = attachmentKind(msg);
+  const name = msg.body || "Attachment";
+  const size = formatBytes(msg.info ? msg.info.size : null);
+  const durationMs = messageDurationMs(msg);
+  const [path, setPath] = React.useState<string | null>(
+    () => downloadCache.get(props.roomId + "\n" + msg.eventId) || null,
+  );
+  const [busy, setBusy] = React.useState<boolean>(false);
+  const [error, setError] = React.useState<string>("");
+  const mountedRef = React.useRef<boolean>(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const load = React.useCallback(async (): Promise<string | null> => {
+    if (path) return path;
+    setBusy(true);
+    setError("");
+    const result = await downloadAttachment(props.roomId, msg.eventId);
+    if (!mountedRef.current) return result.path;
+    setBusy(false);
+    if (result.path) setPath(result.path);
+    else setError(result.error || "Could not download the attachment.");
+    return result.path;
+  }, [path, props.roomId, msg.eventId]);
+
+  // Images preview as soon as the bubble mounts (the download is
+  // cached, so virtualized remounts are free).
+  React.useEffect(() => {
+    if (kind === "image" && !path) void load();
+    // load is stable enough for the mount fetch; a path landing
+    // re-runs this as a no-op.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind]);
+
+  const nameStyle = props.mine ? S.mediaNameMe : S.mediaName;
+  const subStyle = props.mine ? S.mediaSubMe : S.mediaSub;
+  const errorLine = error ? <Text style={S.mediaError}>{error}</Text> : null;
+
+  if (kind === "image") {
+    return (
+      <View>
+        {path ? (
+          <Image
+            source={{ uri: "file://" + path }}
+            resizeMode="cover"
+            style={S.mediaImage}
+            accessibilityLabel={name}
+          />
+        ) : (
+          <Pressed
+            style={S.mediaPlaceholder}
+            pressedStyle={S.pressedFill}
+            accessibilityLabel={"Load image " + name}
+            onPress={() => void load()}
+          >
+            <VectorIcon name="image-outline" size={30} color={props.fgColor} />
+            <Text style={subStyle}>{busy ? "Loading…" : "Tap to load"}</Text>
+          </Pressed>
+        )}
+        <Text style={subStyle} numberOfLines={1}>
+          {name}
+          {size ? " · " + size : ""}
+        </Text>
+        {errorLine}
+      </View>
+    );
+  }
+
+  if (kind === "voice") {
+    const bars = waveformBars(msg.eventId);
+    return (
+      <View>
+        <View style={S.voiceRow}>
+          <Pressed
+            style={S.voicePlayButton}
+            pressedStyle={S.pressedDim}
+            accessibilityLabel={props.playing ? "Stop voice note" : "Play voice note"}
+            onPress={() => props.onToggleAudio(msg)}
+          >
+            <VectorIcon
+              name={props.playing ? "pause" : "play"}
+              size={20}
+              color={props.fgColor}
+            />
+          </Pressed>
+          <View style={S.voiceBars}>
+            {bars.map((h, i) => (
+              <View
+                key={i}
+                style={[S.voiceBar, { height: h, backgroundColor: props.fgColor }]}
+              />
+            ))}
+          </View>
+          <Text style={props.mine ? S.voiceDurationMe : S.voiceDuration}>
+            {durationMs !== null ? formatDuration(durationMs) : "Voice"}
+          </Text>
+        </View>
+        {errorLine}
+      </View>
+    );
+  }
+
+  if (kind === "audio") {
+    return (
+      <View>
+        <View style={S.mediaRow}>
+          <Pressed
+            style={S.voicePlayButton}
+            pressedStyle={S.pressedDim}
+            accessibilityLabel={props.playing ? "Stop " + name : "Play " + name}
+            onPress={() => props.onToggleAudio(msg)}
+          >
+            <VectorIcon
+              name={props.playing ? "pause" : "play"}
+              size={20}
+              color={props.fgColor}
+            />
+          </Pressed>
+          <View style={{ flex: 1 }}>
+            <Text style={nameStyle} numberOfLines={1}>
+              {name}
+            </Text>
+            <Text style={subStyle}>
+              {[durationMs !== null ? formatDuration(durationMs) : "", size]
+                .filter(Boolean)
+                .join(" · ") || "Audio"}
+            </Text>
+          </View>
+        </View>
+        {errorLine}
+      </View>
+    );
+  }
+
+  // Video / file: tap downloads, then the saved path shows in
+  // the bubble (honest — opening it is Files'/Video's job).
+  return (
+    <View>
+      <Pressed
+        style={S.mediaRow}
+        pressedStyle={S.pressedDim}
+        accessibilityLabel={"Download " + name}
+        onPress={() => void load()}
+      >
+        <VectorIcon
+          name={kind === "video" ? "videocam-outline" : "document-outline"}
+          size={26}
+          color={props.fgColor}
+        />
+        <View style={{ flex: 1, marginLeft: 10 }}>
+          <Text style={nameStyle} numberOfLines={1}>
+            {name}
+          </Text>
+          <Text style={subStyle}>
+            {busy
+              ? "Downloading…"
+              : path
+                ? "Saved to " + path
+                : [size, "Tap to download"].filter(Boolean).join(" · ")}
+          </Text>
+        </View>
+        <VectorIcon name="download-outline" size={18} color={props.fgColor} />
+      </Pressed>
+      {errorLine}
+    </View>
+  );
+}
+
 /** One grouped bubble (memoized). Grouped corners: the tail
  * corner (bottom-right own / bottom-left theirs) tightens only on
- * the cluster's last bubble; the meta line rides that bubble. */
+ * the cluster's last bubble; the meta line rides that bubble.
+ * Media messages render their attachment inside the same shape;
+ * an undecrypted attachment shows the honest decryption text
+ * instead (its filename has not arrived either). */
 const BubbleRow = React.memo(function BubbleRow(props: {
   row: Extract<ThreadRow, { kind: "bubble" }>;
   S: MessagesStyles;
+  roomId: string;
+  fgColor: string;
+  playing: boolean;
+  onToggleAudio: (msg: Msg) => void;
 }): React.ReactElement {
   const { row, S } = props;
   const tail = row.lastInCluster ? 6 : 18;
   const shape: ViewStyle = row.mine
     ? { borderBottomRightRadius: tail, marginBottom: row.lastInCluster ? 10 : 3 }
     : { borderBottomLeftRadius: tail, marginBottom: row.lastInCluster ? 10 : 3 };
+  const showAttachment = isAttachment(row.msg) && row.msg.body !== null;
   return (
     <View style={[row.mine ? S.bubbleMe : S.bubbleThem, shape]}>
-      <Text selectable style={row.mine ? S.bubbleTextMe : S.bubbleTextThem}>
-        {decryptionBody(row.msg)}
-      </Text>
+      {showAttachment ? (
+        <AttachmentBubble
+          msg={row.msg}
+          mine={row.mine}
+          roomId={props.roomId}
+          S={S}
+          fgColor={props.fgColor}
+          playing={props.playing}
+          onToggleAudio={props.onToggleAudio}
+        />
+      ) : (
+        <Text selectable style={row.mine ? S.bubbleTextMe : S.bubbleTextThem}>
+          {decryptionBody(row.msg)}
+        </Text>
+      )}
       {row.lastInCluster && row.meta ? (
         <Text style={row.mine ? S.bubbleMetaMe : S.bubbleMetaThem}>{row.meta}</Text>
       ) : null}
     </View>
   );
 });
+
+/** The emoji picker panel above the composer (1.3.0). Memoized
+ * with only stable props (styles + a stable onPick), so typing
+ * in the composer never re-renders the grid. Tap appends to the
+ * draft — the host TextInput exposes no cursor position, so
+ * append is the honest insertion point. */
+const EmojiPanel = React.memo(function EmojiPanel(props: {
+  S: MessagesStyles;
+  onPick: (emoji: string) => void;
+}): React.ReactElement {
+  const { S } = props;
+  return (
+    <View style={S.emojiPanel}>
+      <ScrollView style={S.emojiScroll} showsVerticalScrollIndicator={false}>
+        {EMOJI_CATEGORIES.map((cat) => (
+          <View key={cat.name}>
+            <Text style={S.emojiCategory}>{cat.name}</Text>
+            <View style={S.emojiGrid}>
+              {cat.emojis.map((emoji) => (
+                <Pressed
+                  key={emoji}
+                  style={S.emojiCell}
+                  pressedStyle={S.pressedFill}
+                  accessibilityLabel={"Insert " + emoji}
+                  onPress={() => props.onPick(emoji)}
+                >
+                  <Text style={S.emojiText}>{emoji}</Text>
+                </Pressed>
+              ))}
+            </View>
+          </View>
+        ))}
+      </ScrollView>
+    </View>
+  );
+});
+
+const ATTACH_PLACES: { label: string; path: string }[] = [
+  { label: "Home", path: "/data" },
+  { label: "Pictures", path: "/data/Pictures" },
+  { label: "Downloads", path: "/data/Downloads" },
+  { label: "Documents", path: "/data/Documents" },
+  { label: "Music", path: "/data/Music" },
+];
+
+/** The attach file-browser sheet (1.3.0), the NewMessageSheet
+ * overlay pattern: quick places, `sevyn files list` rows,
+ * directories navigate (with ".." up), a file tap sends it via
+ * `sevyn comms send-file` and closes on success. Errors stay in
+ * the sheet; the busy row names the file being sent. */
+function AttachSheet(props: {
+  S: MessagesStyles;
+  iconColor: string;
+  roomId: string;
+  onClose: () => void;
+  onSent: () => void;
+}): React.ReactElement {
+  const { S } = props;
+  const [path, setPath] = React.useState<string>("/data");
+  const [entries, setEntries] = React.useState<FileEntry[]>([]);
+  const [loading, setLoading] = React.useState<boolean>(true);
+  const [sending, setSending] = React.useState<string>("");
+  const [error, setError] = React.useState<string>("");
+  const mountedRef = React.useRef<boolean>(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError("");
+    void (async () => {
+      const { code, out } = await runCliAsync("sevyn files list " + q(path));
+      if (cancelled || !mountedRef.current) return;
+      setLoading(false);
+      if (code !== 0) {
+        setEntries([]);
+        setError(out.trim() || "Could not list " + path);
+        return;
+      }
+      setEntries(parseFilesList(out));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  async function sendFile(entry: FileEntry): Promise<void> {
+    if (sending) return;
+    const full = joinPath(path, entry.name);
+    setSending(entry.name);
+    setError("");
+    const { data, error: sendError } = await cliJsonResult<{ eventId: string }>(
+      "sevyn comms send-file " + q(props.roomId) + " " + q(full),
+    );
+    if (!mountedRef.current) return;
+    setSending("");
+    if (!data || !data.eventId) {
+      setError(sendError || "Could not send " + entry.name + ".");
+      return;
+    }
+    Sevyn.log("COMMS sent-file room=" + props.roomId + " name=" + entry.name);
+    props.onSent();
+    props.onClose();
+  }
+
+  return (
+    <View style={S.sheetBackdrop}>
+      <Pressable style={S.sheetBackdropTap} onPress={props.onClose} />
+      <View style={S.sheetCard}>
+        <Text style={S.sheetTitle}>Attach a file</Text>
+        <Text style={S.sheetHint}>Pick a file to send to this conversation.</Text>
+        <View style={S.attachPlaces}>
+          {ATTACH_PLACES.map((place) => (
+            <Pressed
+              key={place.path}
+              style={S.attachPlaceChip}
+              pressedStyle={S.pressedFill}
+              accessibilityLabel={"Go to " + place.label}
+              onPress={() => setPath(place.path)}
+            >
+              <Text style={S.attachPlaceText}>{place.label}</Text>
+            </Pressed>
+          ))}
+        </View>
+        <Text style={S.attachPath} numberOfLines={1}>
+          {path}
+        </Text>
+        <ScrollView style={S.attachList} showsVerticalScrollIndicator={false}>
+          {path !== "/" ? (
+            <Pressed
+              style={S.attachRow}
+              pressedStyle={S.pressedFill}
+              accessibilityLabel="Go up one folder"
+              onPress={() => setPath(parentPath(path))}
+            >
+              <VectorIcon name="arrow-up-outline" size={20} color={props.iconColor} />
+              <Text style={S.attachRowName}>..</Text>
+            </Pressed>
+          ) : null}
+          {loading ? (
+            <Text style={S.attachEmpty}>Loading…</Text>
+          ) : entries.length === 0 ? (
+            <Text style={S.attachEmpty}>No files here.</Text>
+          ) : (
+            entries.map((entry) => (
+              <Pressed
+                key={entry.type + ":" + entry.name}
+                style={S.attachRow}
+                pressedStyle={S.pressedFill}
+                disabled={!!sending}
+                accessibilityLabel={
+                  entry.type === "d" ? "Open folder " + entry.name : "Send " + entry.name
+                }
+                onPress={() => {
+                  if (entry.type === "d") setPath(joinPath(path, entry.name));
+                  else void sendFile(entry);
+                }}
+              >
+                <VectorIcon
+                  name={
+                    entry.type === "d"
+                      ? "folder-outline"
+                      : entry.type === "l"
+                        ? "link-outline"
+                        : "document-outline"
+                  }
+                  size={20}
+                  color={props.iconColor}
+                />
+                <Text style={S.attachRowName} numberOfLines={1}>
+                  {entry.name}
+                </Text>
+                {sending === entry.name ? (
+                  <Text style={S.attachPath}>Sending…</Text>
+                ) : null}
+              </Pressed>
+            ))
+          )}
+        </ScrollView>
+        {error ? <Text style={S.error}>{error}</Text> : null}
+        <View style={S.newMsgButtons}>
+          <Pressed
+            style={S.newMsgCancel}
+            pressedStyle={S.pressedFill}
+            onPress={props.onClose}
+          >
+            <Text style={S.newMsgCancelText}>Cancel</Text>
+          </Pressed>
+        </View>
+      </View>
+    </View>
+  );
+}
 
 /** The new-message overlay sheet. Its entrance clock is isolated
  * in this component (setTimeout steps, no setInterval, no core
@@ -1281,8 +1962,11 @@ function NewMessageSheet(props: {
  * pressed states, grouped bubbles with date separators, multiline
  * composer, new-message overlay sheet, and narrow list→thread
  * navigation with a back button. The thread pins to the newest
- * message (MVCP + content-size pin while at the bottom) and shows
- * a scroll-to-bottom pill when the reader has scrolled up.
+ * message with explicit scrollToEnd (pinDecision in
+ * messages-lib: open/growth/content-size/layout while pinned,
+ * unpin only on scroll-up) and shows a scroll-to-bottom pill
+ * when the reader has scrolled up. 1.3.0 adds the emoji panel,
+ * attach sheet, media bubbles, and voice-note recording.
  *
  * Read state, honestly: `sevyn comms messages` carries no read
  * receipts, so an own message shows "Sent" rather than a
@@ -1341,30 +2025,50 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
     [onOpenRoom],
   );
 
-  // Thread pin-to-newest: pinned while the reader sits at the
-  // bottom; scrolling up unpins and reveals the pill. The host's
-  // MVCP anchoring keeps the viewport glued on growth near the
-  // bottom; the content-size pin covers the initial load.
+  // Thread pin-to-newest, explicit (1.3.0): scrollToEnd on room
+  // open (after the rows render — this effect runs on
+  // roomId+messages), on message growth while pinned, on
+  // content-size change while pinned (an image preview landing),
+  // and on layout while pinned (viewport resize). Unpin only
+  // when the reader scrolls up; the pill + "New messages" stay.
+  // No maintainVisibleContentPosition: its
+  // autoscrollToTopThreshold anchors to the top, the wrong end.
   const threadListRef = React.useRef<FlatListHandle | null>(null);
   const pinnedRef = React.useRef<boolean>(true);
   const [atBottom, setAtBottom] = React.useState<boolean>(true);
   const seenCountRef = React.useRef<number>(0);
   const [hasNewBelow, setHasNewBelow] = React.useState<boolean>(false);
+  const pinSeenRef = React.useRef<{ roomId: string | null; count: number }>({
+    roomId: null,
+    count: 0,
+  });
   React.useEffect(() => {
-    pinnedRef.current = true;
-    setAtBottom(true);
-    setHasNewBelow(false);
-    seenCountRef.current = props.messages.length;
-    // Room switch only — message growth is handled by the pin.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.roomId]);
-  React.useEffect(() => {
-    if (pinnedRef.current) {
-      seenCountRef.current = props.messages.length;
-    } else if (props.messages.length > seenCountRef.current) {
-      setHasNewBelow(true);
+    const prev = pinSeenRef.current;
+    const count = props.messages.length;
+    if (props.roomId !== prev.roomId) {
+      const decision = pinDecision(pinnedRef.current, "open");
+      pinnedRef.current = decision.pinned;
+      setAtBottom(true);
+      setHasNewBelow(false);
+      seenCountRef.current = count;
+      if (decision.scrollToEnd && threadListRef.current) {
+        threadListRef.current.scrollToEnd({ animated: false });
+      }
+    } else if (count > prev.count) {
+      const decision = pinDecision(pinnedRef.current, "growth");
+      if (decision.scrollToEnd) {
+        seenCountRef.current = count;
+        if (threadListRef.current) {
+          threadListRef.current.scrollToEnd({ animated: false });
+        }
+      } else {
+        setHasNewBelow(true);
+      }
+    } else if (pinnedRef.current) {
+      seenCountRef.current = count;
     }
-  }, [props.messages.length]);
+    pinSeenRef.current = { roomId: props.roomId, count };
+  }, [props.roomId, props.messages]);
 
   const scrollThreadToBottom = React.useCallback(
     (animated: boolean) => {
@@ -1389,10 +2093,11 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
         n.contentSize.height,
         n.layoutMeasurement.height,
       );
-      if (near !== pinnedRef.current) {
-        pinnedRef.current = near;
-        setAtBottom(near);
-        if (near) {
+      const decision = pinDecision(pinnedRef.current, "scroll", near);
+      if (decision.pinned !== pinnedRef.current) {
+        pinnedRef.current = decision.pinned;
+        setAtBottom(decision.pinned);
+        if (decision.pinned) {
           setHasNewBelow(false);
           seenCountRef.current = props.messages.length;
         }
@@ -1402,10 +2107,273 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
   );
 
   const onThreadContentSize = React.useCallback(() => {
-    if (pinnedRef.current && threadListRef.current) {
-      threadListRef.current.scrollToEnd({ animated: false });
+    if (pinDecision(pinnedRef.current, "contentSize").scrollToEnd) {
+      if (threadListRef.current) {
+        threadListRef.current.scrollToEnd({ animated: false });
+      }
     }
   }, []);
+
+  const onThreadLayout = React.useCallback(() => {
+    if (pinDecision(pinnedRef.current, "layout").scrollToEnd) {
+      if (threadListRef.current) {
+        threadListRef.current.scrollToEnd({ animated: false });
+      }
+    }
+  }, []);
+
+  // Thread-local notice/error (attach/voice/playback outcomes),
+  // shown above the composer where the action happened.
+  const [threadNotice, setThreadNotice] = React.useState<string>("");
+
+  // Emoji panel + attach sheet. The sheet captures the room it
+  // was opened for, so a room switch behind it cannot retarget
+  // the send.
+  const [emojiOpen, setEmojiOpen] = React.useState<boolean>(false);
+  const [attachRoomId, setAttachRoomId] = React.useState<string | null>(null);
+  const draftRef = React.useRef<string>(props.draft);
+  draftRef.current = props.draft;
+  const setDraftProp = props.setDraft;
+  const onPickEmoji = React.useCallback(
+    (emoji: string) => {
+      setDraftProp(draftRef.current + emoji);
+    },
+    [setDraftProp],
+  );
+
+  // Audio playback (voice notes + audio attachments): one
+  // playing event at a time, `sevyn music play/stop` after the
+  // daemon download. A known duration auto-clears the playing
+  // state; unknown durations stay until tapped again (honest —
+  // audiod reports no playback position to poll).
+  const [playingId, setPlayingId] = React.useState<string | null>(null);
+  const playingIdRef = React.useRef<string | null>(null);
+  const playTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopPlayback = React.useCallback((): void => {
+    if (playTimerRef.current !== null) {
+      clearTimeout(playTimerRef.current);
+      playTimerRef.current = null;
+    }
+    if (playingIdRef.current !== null) {
+      playingIdRef.current = null;
+      setPlayingId(null);
+      void runCliAsync("sevyn music stop");
+    }
+  }, []);
+  // Stop on room switch and on unmount (best-effort: the stop
+  // verb is fire-and-forget).
+  const playRoomRef = React.useRef<string | null>(props.roomId);
+  React.useEffect(() => {
+    if (playRoomRef.current !== props.roomId) {
+      playRoomRef.current = props.roomId;
+      stopPlayback();
+    }
+  }, [props.roomId, stopPlayback]);
+  React.useEffect(() => {
+    return () => {
+      if (playTimerRef.current !== null) clearTimeout(playTimerRef.current);
+      if (playingIdRef.current !== null) void runCliAsync("sevyn music stop");
+    };
+  }, []);
+
+  const roomIdForAudio = props.roomId;
+  const onToggleAudio = React.useCallback(
+    (msg: Msg): void => {
+      if (!roomIdForAudio) return;
+      if (playingIdRef.current === msg.eventId) {
+        stopPlayback();
+        return;
+      }
+      stopPlayback();
+      void (async () => {
+        const result = await downloadAttachment(roomIdForAudio, msg.eventId);
+        if (!result.path) {
+          setThreadNotice(result.error || "Could not download the audio.");
+          return;
+        }
+        const { code, out } = await runCliAsync("sevyn music play " + q(result.path));
+        if (code !== 0) {
+          setThreadNotice(out.trim() || "Could not play the audio.");
+          return;
+        }
+        playingIdRef.current = msg.eventId;
+        setPlayingId(msg.eventId);
+        const durationMs = messageDurationMs(msg);
+        if (durationMs !== null && durationMs > 0) {
+          playTimerRef.current = setTimeout(() => {
+            playTimerRef.current = null;
+            if (playingIdRef.current === msg.eventId) {
+              playingIdRef.current = null;
+              setPlayingId(null);
+            }
+          }, durationMs + 250);
+        }
+      })();
+    },
+    [roomIdForAudio, stopPlayback],
+  );
+
+  // Voice-note recording (1.3.0): mic -> `sevyn music record`
+  // to /data/Messages/voice-<epoch>.wav, elapsed timer, Cancel
+  // (record-stop + trash), Stop -> preview (play/delete/send).
+  // The note captures its room at record start; the bar shows
+  // only in that room, so switching rooms mid-note cannot
+  // retarget the send. Cap VOICE_MAX_MS auto-stops to preview.
+  type VoicePhase = "idle" | "recording" | "preview";
+  const [voicePhase, setVoicePhase] = React.useState<VoicePhase>("idle");
+  const [voiceRoomId, setVoiceRoomId] = React.useState<string | null>(null);
+  const [voicePath, setVoicePath] = React.useState<string>("");
+  const [voiceElapsedMs, setVoiceElapsedMs] = React.useState<number>(0);
+  const [voiceBusy, setVoiceBusy] = React.useState<boolean>(false);
+  const [previewPlaying, setPreviewPlaying] = React.useState<boolean>(false);
+  const voiceStartedRef = React.useRef<number>(0);
+  const voicePhaseRef = React.useRef<VoicePhase>("idle");
+  voicePhaseRef.current = voicePhase;
+  const previewTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const stopPreview = React.useCallback((): void => {
+    if (previewTimerRef.current !== null) {
+      clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    setPreviewPlaying(false);
+    void runCliAsync("sevyn music stop");
+  }, []);
+
+  const finishRecording = React.useCallback(async (): Promise<void> => {
+    const elapsed = Math.min(Date.now() - voiceStartedRef.current, VOICE_MAX_MS);
+    await runCliAsync("sevyn music record-stop");
+    setVoiceElapsedMs(elapsed);
+    setVoicePhase("preview");
+  }, []);
+
+  // Elapsed timer: self-rescheduling setTimeout (no setInterval),
+  // isolated to the voice bar's re-render.
+  React.useEffect(() => {
+    if (voicePhase !== "recording") return undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = (): void => {
+      const elapsed = Date.now() - voiceStartedRef.current;
+      if (elapsed >= VOICE_MAX_MS) {
+        setVoiceElapsedMs(VOICE_MAX_MS);
+        void finishRecording();
+        return;
+      }
+      setVoiceElapsedMs(elapsed);
+      timer = setTimeout(tick, 250);
+    };
+    timer = setTimeout(tick, 250);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [voicePhase, finishRecording]);
+
+  // Unmount mid-record/preview: stop the recorder/player
+  // best-effort so audiod is not left capturing.
+  React.useEffect(() => {
+    return () => {
+      if (previewTimerRef.current !== null) clearTimeout(previewTimerRef.current);
+      if (voicePhaseRef.current === "recording") {
+        void runCliAsync("sevyn music record-stop");
+      } else if (voicePhaseRef.current === "preview") {
+        void runCliAsync("sevyn music stop");
+      }
+    };
+  }, []);
+
+  async function startRecording(): Promise<void> {
+    if (!props.roomId || voicePhase !== "idle" || voiceBusy) return;
+    setVoiceBusy(true);
+    setThreadNotice("");
+    stopPlayback();
+    await runCliAsync("sevyn files mkdir " + q("/data/Messages"));
+    const path = "/data/Messages/voice-" + Date.now() + ".wav";
+    const { code, out } = await runCliAsync("sevyn music record " + q(path));
+    setVoiceBusy(false);
+    if (code !== 0) {
+      // Busy-honest: audiod refuses while a call owns the mic;
+      // its message is the surface.
+      setThreadNotice(out.trim() || "Could not start recording.");
+      return;
+    }
+    setVoiceRoomId(props.roomId);
+    setVoicePath(path);
+    setVoiceElapsedMs(0);
+    voiceStartedRef.current = Date.now();
+    setVoicePhase("recording");
+    setEmojiOpen(false);
+  }
+
+  async function discardVoice(): Promise<void> {
+    if (voiceBusy) return;
+    setVoiceBusy(true);
+    if (voicePhase === "recording") {
+      await runCliAsync("sevyn music record-stop");
+    } else if (previewPlaying) {
+      stopPreview();
+    }
+    const { code } = voicePath
+      ? await runCliAsync("sevyn files trash " + q(voicePath))
+      : { code: 0 };
+    setVoiceBusy(false);
+    setVoicePhase("idle");
+    setVoiceRoomId(null);
+    setVoicePath("");
+    setVoiceElapsedMs(0);
+    setPreviewPlaying(false);
+    setThreadNotice(
+      code === 0
+        ? "Voice note discarded."
+        : "Voice note discarded (the recording file could not be moved to Trash).",
+    );
+  }
+
+  async function togglePreview(): Promise<void> {
+    if (previewPlaying) {
+      stopPreview();
+      return;
+    }
+    stopPlayback();
+    const { code, out } = await runCliAsync("sevyn music play " + q(voicePath));
+    if (code !== 0) {
+      setThreadNotice(out.trim() || "Could not play the preview.");
+      return;
+    }
+    setPreviewPlaying(true);
+    if (voiceElapsedMs > 0) {
+      previewTimerRef.current = setTimeout(() => {
+        previewTimerRef.current = null;
+        setPreviewPlaying(false);
+      }, voiceElapsedMs + 250);
+    }
+  }
+
+  async function sendVoice(): Promise<void> {
+    if (!voiceRoomId || !voicePath || voiceBusy) return;
+    setVoiceBusy(true);
+    if (previewPlaying) stopPreview();
+    const { data, error } = await cliJsonResult<{ eventId: string }>(
+      "sevyn comms send-file " +
+        q(voiceRoomId) +
+        " " +
+        q(voicePath) +
+        " --voice --duration-ms " +
+        Math.round(voiceElapsedMs),
+    );
+    setVoiceBusy(false);
+    if (!data || !data.eventId) {
+      setThreadNotice(error || "Could not send the voice note.");
+      return;
+    }
+    Sevyn.log("COMMS sent-voice room=" + voiceRoomId);
+    const sentRoomId = voiceRoomId;
+    setVoicePhase("idle");
+    setVoiceRoomId(null);
+    setVoicePath("");
+    setVoiceElapsedMs(0);
+    props.onMediaSent(sentRoomId);
+    scrollThreadToBottom(true);
+  }
 
   const renderRoom = React.useCallback(
     ({ item }: { item: Room }) => (
@@ -1434,9 +2402,18 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
       if (item.kind === "sender") {
         return <Text style={S.sender}>{item.label}</Text>;
       }
-      return <BubbleRow row={item} S={S} />;
+      return (
+        <BubbleRow
+          row={item}
+          S={S}
+          roomId={props.roomId || ""}
+          fgColor={item.mine ? accentOnFill : colors.textPrimary}
+          playing={playingId === item.msg.eventId}
+          onToggleAudio={onToggleAudio}
+        />
+      );
     },
-    [S],
+    [S, props.roomId, accentOnFill, colors.textPrimary, playingId, onToggleAudio],
   );
 
   const sendEnabled = canSend(props.draft);
@@ -1613,13 +2590,11 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
               maxToRenderPerBatch={16}
               windowSize={9}
               contentContainerStyle={S.threadContent}
-              maintainVisibleContentPosition={{
-                minIndexForVisible: 0,
-                autoscrollToTopThreshold: 120,
-              }}
+              extraData={playingId}
               onScroll={onThreadScroll}
               scrollEventThrottle={64}
               onContentSizeChange={onThreadContentSize}
+              onLayout={onThreadLayout}
               ListEmptyComponent={
                 <View style={S.threadEmpty}>
                   <View style={S.emptyIconWrap}>
@@ -1652,35 +2627,134 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
             ) : null}
           </View>
           <View style={S.hairline} />
-          <View style={S.composerBar}>
-            <Pressed
-              style={S.attachButton}
-              pressedStyle={S.pressedFill}
-              accessibilityLabel="Attach"
-              onPress={props.onAttach}
-            >
-              <VectorIcon name="attach" size={20} color={colors.textSecondary} />
-            </Pressed>
-            <TextInput
-              style={[S.composerInput, { height: composerHeight(props.draft) }]}
-              placeholder={"Message " + selectedRoom.name + "…"}
-              value={props.draft}
-              onChangeText={props.setDraft}
-              multiline={true}
-            />
-            <Pressed
-              style={S.sendButton}
-              pressedStyle={S.pressedDim}
-              disabled={!sendEnabled}
-              accessibilityLabel="Send message"
-              onPress={() => {
-                props.onSend();
-                scrollThreadToBottom(true);
-              }}
-            >
-              <VectorIcon name="send" size={17} color={accentOnFill} />
-            </Pressed>
-          </View>
+          {threadNotice ? (
+            <View style={S.threadNoticeBar}>
+              <Text style={S.threadNoticeText}>{threadNotice}</Text>
+            </View>
+          ) : null}
+          {emojiOpen && voicePhase === "idle" ? (
+            <EmojiPanel S={S} onPick={onPickEmoji} />
+          ) : null}
+          {voicePhase !== "idle" && voiceRoomId === selectedRoom.roomId ? (
+            <View style={S.voiceBarWrap}>
+              {voicePhase === "recording" ? (
+                <React.Fragment>
+                  <View style={S.recordDot} />
+                  <Text style={S.voiceBarLabel}>
+                    Recording {formatDuration(voiceElapsedMs)} /{" "}
+                    {formatDuration(VOICE_MAX_MS)}
+                  </Text>
+                  <Pressed
+                    style={S.voiceBarButton}
+                    pressedStyle={S.pressedFill}
+                    disabled={voiceBusy}
+                    accessibilityLabel="Cancel voice note"
+                    onPress={() => void discardVoice()}
+                  >
+                    <Text style={S.voiceBarButtonText}>Cancel</Text>
+                  </Pressed>
+                  <Pressed
+                    style={S.voiceBarButton}
+                    pressedStyle={S.pressedFill}
+                    disabled={voiceBusy}
+                    accessibilityLabel="Stop recording"
+                    onPress={() => void finishRecording()}
+                  >
+                    <Text style={S.voiceBarButtonText}>Stop</Text>
+                  </Pressed>
+                </React.Fragment>
+              ) : (
+                <React.Fragment>
+                  <Pressed
+                    style={S.voicePlayButton}
+                    pressedStyle={S.pressedFill}
+                    accessibilityLabel={previewPlaying ? "Stop preview" : "Play preview"}
+                    onPress={() => void togglePreview()}
+                  >
+                    <VectorIcon
+                      name={previewPlaying ? "pause" : "play"}
+                      size={20}
+                      color={colors.textPrimary}
+                    />
+                  </Pressed>
+                  <Text style={S.voiceBarLabel}>
+                    Voice note · {formatDuration(voiceElapsedMs)}
+                    {voiceBusy ? " · Sending…" : ""}
+                  </Text>
+                  <Pressed
+                    style={S.voiceBarButton}
+                    pressedStyle={S.pressedFill}
+                    disabled={voiceBusy}
+                    accessibilityLabel="Delete voice note"
+                    onPress={() => void discardVoice()}
+                  >
+                    <Text style={S.voiceBarButtonText}>Delete</Text>
+                  </Pressed>
+                  <Pressed
+                    style={S.voiceSendButton}
+                    pressedStyle={S.pressedDim}
+                    disabled={voiceBusy}
+                    accessibilityLabel="Send voice note"
+                    onPress={() => void sendVoice()}
+                  >
+                    <VectorIcon name="send" size={17} color={accentOnFill} />
+                  </Pressed>
+                </React.Fragment>
+              )}
+            </View>
+          ) : (
+            <View style={S.composerBar}>
+              <Pressed
+                style={S.attachButton}
+                pressedStyle={S.pressedFill}
+                accessibilityLabel="Attach a file"
+                onPress={() => {
+                  setThreadNotice("");
+                  setAttachRoomId(selectedRoom.roomId);
+                }}
+              >
+                <VectorIcon name="attach" size={20} color={colors.textSecondary} />
+              </Pressed>
+              <Pressed
+                style={S.attachButton}
+                pressedStyle={S.pressedFill}
+                accessibilityLabel={
+                  emojiOpen ? "Close emoji picker" : "Open emoji picker"
+                }
+                onPress={() => setEmojiOpen((open) => !open)}
+              >
+                <VectorIcon name="happy-outline" size={21} color={colors.textSecondary} />
+              </Pressed>
+              <TextInput
+                style={[S.composerInput, { height: composerHeight(props.draft) }]}
+                placeholder={"Message " + selectedRoom.name + "…"}
+                value={props.draft}
+                onChangeText={props.setDraft}
+                multiline={true}
+              />
+              <Pressed
+                style={S.attachButton}
+                pressedStyle={S.pressedFill}
+                disabled={voiceBusy || voicePhase !== "idle"}
+                accessibilityLabel="Record a voice note"
+                onPress={() => void startRecording()}
+              >
+                <VectorIcon name="mic" size={20} color={colors.textSecondary} />
+              </Pressed>
+              <Pressed
+                style={S.sendButton}
+                pressedStyle={S.pressedDim}
+                disabled={!sendEnabled}
+                accessibilityLabel="Send message"
+                onPress={() => {
+                  props.onSend();
+                  scrollThreadToBottom(true);
+                }}
+              >
+                <VectorIcon name="send" size={17} color={accentOnFill} />
+              </Pressed>
+            </View>
+          )}
         </React.Fragment>
       ) : (
         <View style={S.threadEmpty}>
@@ -1700,6 +2774,18 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
     <View style={S.messagesRoot}>
       {showList ? listPane : null}
       {showThread ? threadPane : null}
+      {attachRoomId ? (
+        <AttachSheet
+          S={S}
+          iconColor={colors.textSecondary}
+          roomId={attachRoomId}
+          onClose={() => setAttachRoomId(null)}
+          onSent={() => {
+            props.onMediaSent(attachRoomId);
+            scrollThreadToBottom(true);
+          }}
+        />
+      ) : null}
       {newMsgOpen ? (
         <NewMessageSheet
           S={S}
@@ -1949,10 +3035,14 @@ export function Messages(): React.ReactElement {
     setNotice("Calling — manage the call in the Calls app.");
   }
 
-  function attach(): void {
-    // No file-send verb exists yet: say so honestly instead of a
-    // dead button (the Calls controlUnavailable pattern).
-    setNotice("Attachments aren't available yet.");
+  // An attachment / voice note landed: refresh the open thread
+  // (when it is still the room it was sent to) and the room list
+  // preview. The thread's pin-to-newest scrolls it into view.
+  function mediaSent(sentRoomId: string): void {
+    if (roomIdRef.current === sentRoomId) {
+      setMessages(readMessages(sentRoomId));
+    }
+    setRooms(readRooms());
   }
 
   // Logged-in Messages is the two-pane app; the scroll view below
@@ -1975,7 +3065,7 @@ export function Messages(): React.ReactElement {
         onSend={() => void send()}
         onStartDm={() => void startDm()}
         onStartCall={(id, v) => void startCall(id, v)}
-        onAttach={attach}
+        onMediaSent={mediaSent}
         onLogout={() => void logout()}
         setDraft={setDraft}
         setDmTarget={setDmTarget}
