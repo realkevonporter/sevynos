@@ -661,7 +661,14 @@ if (!entryName) fail(`no index.tsx / index.ts / index.js in ${srcDir}`);
 // apps "built" but never appeared).
 {
   const entrySrc = readFileSync(join(srcAbs, entryName), "utf8");
-  if (!/\brender\s*\(/.test(entrySrc) && !/runApplication\s*\(/.test(entrySrc)) {
+  if (
+    !/\brender\s*\(/.test(entrySrc) &&
+    !/runApplication\s*\(/.test(entrySrc) &&
+    // Fabric entries register the root component; the native side
+    // owns the mount (AppRegistry + startSurface). Messages is the
+    // pure form — no error-boundary render() to trip the check above.
+    !/registerComponent\s*\(/.test(entrySrc)
+  ) {
     fail(
       `${entryName} never renders: call render(React.createElement(App)) ` +
         `from 'sevyn-renderer', or AppRegistry.runApplication(...) ` +
