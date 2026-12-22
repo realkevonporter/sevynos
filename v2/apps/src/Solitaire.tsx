@@ -592,8 +592,14 @@ export function Solitaire(): React.ReactElement {
   // Win cascade clock.
   React.useEffect(() => {
     if (!won) return;
-    const t = setInterval(() => setCelebT((v) => (v + 0.02) % 1.4), 50);
-    return () => clearInterval(t);
+    // Self-rescheduling setTimeout: no setInterval in this runtime.
+    let t: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      setCelebT((v) => (v + 0.02) % 1.4);
+      t = setTimeout(tick, 50);
+    };
+    t = setTimeout(tick, 50);
+    return () => clearTimeout(t);
   }, [won]);
 
   function startFly(f: Fly): void {
