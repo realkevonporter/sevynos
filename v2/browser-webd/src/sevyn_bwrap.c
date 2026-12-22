@@ -697,9 +697,14 @@ static void apply_ops(void) {
              * this tmpfs /dev carried only the basic nodes.
              * Bind the /dev/snd nodes (snd only, sandbox stays on);
              * absent hardware logs, never dies. Node access is
-             * init's job (chown sevyn-web, 0660): inside the
-             * userns only uid/gid 1000 is mapped, so a
-             * root:audio 0660 node would still refuse. */
+             * init's job (root:audio 0666): inside the userns only
+             * uid/gid 1000 is mapped, so a root:audio 0660 node
+             * would still refuse; 0666 serves audiod (root) and
+             * sevyn-web alike. The dmix IPC config is scoped to
+             * this sandbox via ALSA_CONFIG_PATH below — the global
+             * config stays audio/0660 for audiod (#733 put a
+             * numeric ipc_gid globally, libasound rejects numeric
+             * ipc_gid at config load, and all audio died). */
             {
                 char snddst[PATH_MAX];
                 snprintf(snddst, sizeof snddst, "%s/snd", target);
@@ -732,6 +737,23 @@ static void apply_ops(void) {
                     fprintf(stderr, "sevyn-bwrap: bound %d /dev/snd "
                                     "nodes for page audio\n", bound);
                 }
+            }
+            /* ALSA dmix resolves ipc_gid sevyn-web via getgrnam,
+             * which reads /etc/group — not guaranteed bound whole
+             * by the launcher. Bind passwd/group (world-readable
+             * identity files) best-effort; if a later op binds
+             * /etc whole, the real files show through anyway. */
+            for (int i = 0; i < 2; i++) {
+                const char *name = i ? "group" : "passwd";
+                char src[PATH_MAX], dst[PATH_MAX];
+                snprintf(src, sizeof src, "/etc/%s", name);
+                dest_path(dst, sizeof dst, i ? "/etc/group" : "/etc/passwd");
+                mkdir_parents(dst);
+                int fd = open(dst, O_CREAT | O_WRONLY, 0644);
+                if (fd >= 0) close(fd);
+                if (mount(src, dst, NULL, MS_BIND, NULL) != 0)
+                    fprintf(stderr, "sevyn-bwrap: bind %s failed: %s\n",
+                            src, strerror(errno));
             }
             char linkpath[PATH_MAX];
             snprintf(linkpath, sizeof linkpath, "%s/fd", target);
@@ -1013,6 +1035,14 @@ int main(int argc, char **argv) {
         if (e->value) setenv(e->name, e->value, 1);
         else unsetenv(e->name);
     }
+    /* Page-audio ALSA config, sandbox-scoped (2026-12-22): the
+     * web dmix shm must belong to sevyn-web (gid 1000, the only
+     * gid mapped in this userns), but that override must never
+     * reach audiod — globally it broke all audio (#733 numeric
+     * ipc_gid). Set after clearenv/--setenv so the launcher
+     * cannot scrub or override it; the file lives under /usr,
+     * which the sandbox ro-binds. Sandbox stays on. */
+    setenv("ALSA_CONFIG_PATH", "/usr/share/sevyn/alsa/sevyn-web.conf", 1);
 
     /* Inside the user namespace we are uid sandbox_uid already via
      * the map; make sure real/effective ids match it and drop

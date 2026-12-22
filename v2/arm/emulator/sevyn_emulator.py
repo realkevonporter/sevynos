@@ -65,11 +65,11 @@ PHONE_W, PHONE_H = 384, 832
 # sha256; this table is the dev/CI fallback from a checkout.
 DEFAULT_PACKS = {
     "x86_64": {
-        "version": "1.0.1",
+        "version": "1.0.2",
         "url": "https://api.sevynos.org/packs/"
-               "arm-emulator-pack-1.0.1-x86_64.tar.gz",
-        "sha256": "ed6104bf7df5b9ef58b6281e8a90b95fe89c7dac1370860374bdb1ab43e0244f",
-        "sizeBytes": 311938022,
+               "arm-emulator-pack-1.0.2-x86_64.tar.gz",
+        "sha256": "1b94770c4386df27d2cabbe4c14fe853d8770fad1d1c1f9324b043e4dbb4fc66",
+        "sizeBytes": 353541660,
     },
 }
 
@@ -163,8 +163,29 @@ def pack_status(pack):
                 "guest/initramfs.cpio.gz"):
         if not os.path.isfile(os.path.join(pack, rel)):
             missing.append(rel)
+    qemu = os.path.join(pack, "bin/qemu-system-aarch64")
+    if os.path.isfile(qemu) and not os.access(qemu, os.X_OK):
+        missing.append("bin/qemu-system-aarch64 (not executable)")
+    # QEMU's accel/ui/block/audio backends are dlopen modules, not
+    # in the ldd closure. Pack 1.0.1 shipped without them: QEMU
+    # exited early on the GF65 (no system QEMU modules there) and
+    # Start silently fell back to stopped (2026-12-22). A pack
+    # without an accel module is not ready, honestly.
+    moddir = os.path.join(pack, "lib", "qemu")
+    modules = []
+    if os.path.isdir(moddir):
+        modules = sorted(n for n in os.listdir(moddir)
+                         if n.endswith(".so"))
+    status["qemuModules"] = modules
+    if not any(n.startswith("accel-") for n in modules):
+        missing.append("lib/qemu/accel-*.so (QEMU dlopen modules)")
     status["missing"] = missing
     status["ready"] = not missing
+    if missing:
+        status["hint"] = ("Pack is incomplete (missing "
+                          + ", ".join(missing)
+                          + "). Tap Install pack to download the "
+                          "current pack.")
     acc, label = accel()
     status["accel"] = acc
     status["perfLabel"] = label
@@ -273,6 +294,32 @@ def running_pid(pid_):
     return pid
 
 
+def qemu_log_tail(pid_, lines=12):
+    """Last lines of qemu.log, or "" — the start failure reason
+    the app must show instead of a silent stopped (2026-12-22)."""
+    path = os.path.join(profile_dir(pid_), "qemu.log")
+    try:
+        with open(path, errors="replace") as f:
+            tail = [ln.rstrip() for ln in f.read().splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    return "\n".join(tail[-lines:])
+
+
+def qemu_env(pack):
+    """Environment for the pack QEMU: its lib closure plus
+    QEMU_MODULE_DIR so dlopen backends resolve inside the pack,
+    never from a system QEMU install the device does not have."""
+    env = dict(os.environ)
+    lib = os.path.join(pack, "lib")
+    if os.path.isdir(lib):
+        env["LD_LIBRARY_PATH"] = lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    moddir = os.path.join(pack, "lib", "qemu")
+    if os.path.isdir(moddir):
+        env["QEMU_MODULE_DIR"] = moddir
+    return env
+
+
 def start(pid_, pack):
     profile = load_profile(pid_) or create_profile(pid_)
     if running_pid(pid_):
@@ -287,10 +334,7 @@ def start(pid_, pack):
         except OSError:
             pass
     argv = qemu_argv(pack, pid_, profile)
-    env = dict(os.environ)
-    lib = os.path.join(pack, "lib")
-    if os.path.isdir(lib):
-        env["LD_LIBRARY_PATH"] = lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    env = qemu_env(pack)
     log = open(os.path.join(d, "qemu.log"), "ab")
     proc = subprocess.Popen(argv, stdout=log, stderr=log, env=env,
                             start_new_session=True)
@@ -304,8 +348,12 @@ def start(pid_, pack):
     deadline = time.time() + 30
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise ValueError(f"QEMU exited early (code {proc.returncode}); "
-                             f"see {os.path.join(d, 'qemu.log')}")
+            log.close()
+            tail = qemu_log_tail(pid_)
+            raise ValueError(
+                f"QEMU exited early (code {proc.returncode})"
+                + (f": {tail}" if tail else
+                   f"; see {os.path.join(d, 'qemu.log')}"))
         if os.path.exists(os.path.join(d, "vnc.sock")):
             break
         time.sleep(0.1)
@@ -388,9 +436,16 @@ def status(pid_):
         with open(serial, "rb") as f:
             lock_ready = LOCK_READY_MARKER.encode() in f.read()
     acc, label = accel()
-    return {"id": pid_, "exists": True, "running": bool(pid), "pid": pid,
-            "width": profile["width"], "height": profile["height"],
-            "lockReady": lock_ready, "accel": acc, "perfLabel": label}
+    result = {"id": pid_, "exists": True, "running": bool(pid), "pid": pid,
+              "width": profile["width"], "height": profile["height"],
+              "lockReady": lock_ready, "accel": acc, "perfLabel": label}
+    if not pid:
+        # Surface why QEMU last died (module load, missing file…)
+        # instead of a bare stopped state (GF65 2026-12-22).
+        tail = qemu_log_tail(pid_)
+        if tail:
+            result["lastError"] = tail
+    return result
 
 
 def png_encode(width, height, bgra):

@@ -11,6 +11,11 @@ are never in the base SevynOS image (initramfs budget). Layout:
                               runs TCG on the GF65; aarch64 pack
                               gets KVM on ARM hosts)
     lib/                      QEMU shared-library closure
+    lib/qemu/*.so             QEMU dlopen modules (accel/ui/block/
+                              audio backends — NOT in the ldd
+                              closure; without them QEMU exits
+                              early on hosts with no system QEMU,
+                              GF65 2026-12-22 pack 1.0.1)
     share/qemu/               QEMU data (keymaps, firmware blobs)
     guest/Image               arm64 kernel
     guest/initramfs.cpio.gz   arm64 SevynOS guest rootfs
@@ -134,11 +139,69 @@ def stage_python(python, root):
           f"(trimmed {sorted(PYTHON_STDLIB_TRIM)})")
 
 
+def find_qemu_modules(qemu, explicit=None):
+    """QEMU's dlopen module dir for this binary. Distro layout is
+    /usr/lib/<triplet>/qemu; also try lib/qemu beside the binary
+    prefix. Returns the dir or None."""
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    prefix = os.path.dirname(os.path.dirname(os.path.realpath(qemu)))
+    for base in (prefix, "/usr", "/usr/local"):
+        for libdir in ("lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu",
+                       "lib64", "lib"):
+            candidates.append(os.path.join(base, libdir, "qemu"))
+    for cand in candidates:
+        if os.path.isdir(cand) and any(
+                n.endswith(".so") for n in os.listdir(cand)):
+            return cand
+    return None
+
+
+def stage_qemu_modules(qemu, root, explicit=None):
+    """Stage QEMU dlopen modules into lib/qemu + their ldd closure
+    into lib/. The engine sets QEMU_MODULE_DIR=<pack>/lib/qemu.
+    Fail the build when no accel module is staged — a pack that
+    cannot start QEMU on a host without system QEMU must never
+    ship again (pack 1.0.1, GF65 Start -> stopped silently)."""
+    moddir = find_qemu_modules(qemu, explicit)
+    if not moddir:
+        raise SystemExit(
+            "QEMU module dir not found (looked beside the qemu "
+            "binary and under /usr/lib/*/qemu); pass "
+            "--qemu-modules <dir> — the pack must carry QEMU's "
+            "dlopen modules, they are not in the ldd closure")
+    dst_dir = os.path.join(root, "lib", "qemu")
+    os.makedirs(dst_dir, exist_ok=True)
+    staged = []
+    for name in sorted(os.listdir(moddir)):
+        if not name.endswith(".so"):
+            continue
+        src = os.path.join(moddir, name)
+        shutil.copy2(os.path.realpath(src), os.path.join(dst_dir, name))
+        staged.append(name)
+        for lib in ldd_closure(src):
+            dst = os.path.join(root, "lib", os.path.basename(lib))
+            if not os.path.exists(dst):
+                shutil.copy2(os.path.realpath(lib), dst)
+    accel = [n for n in staged if n.startswith("accel-")]
+    if not accel:
+        raise SystemExit(
+            f"no accel-*.so QEMU module staged from {moddir} "
+            f"(staged: {staged}); QEMU would exit early on device")
+    print(f"qemu modules staged: {len(staged)} from {moddir} "
+          f"(accel: {', '.join(accel)})")
+    return staged
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qemu", required=True,
                     help="qemu-system-aarch64 binary for the host arch")
     ap.add_argument("--qemu-share", default="/usr/share/qemu")
+    ap.add_argument("--qemu-modules", default=None,
+                    help="QEMU dlopen module dir (default: auto-detect "
+                         "/usr/lib/<triplet>/qemu beside --qemu)")
     ap.add_argument("--guest", required=True,
                     help="guest dir from build-guest-image.py")
     ap.add_argument("--version", required=True)
@@ -179,6 +242,7 @@ def main():
             if os.path.lexists(link):
                 os.unlink(link)
             os.symlink(os.path.basename(real), link)
+    stage_qemu_modules(args.qemu, root, args.qemu_modules)
     if os.path.isdir(args.qemu_share):
         shutil.copytree(args.qemu_share, os.path.join(root, "share/qemu"),
                         symlinks=True)

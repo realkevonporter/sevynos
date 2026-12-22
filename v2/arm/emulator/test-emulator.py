@@ -123,10 +123,12 @@ check("rfb events sent", [e[0] for e in events] == ["pointer", "pointer", "key"]
 pack_src = os.path.join(tmp, "packsrc/arm-emulator-pack")
 os.makedirs(os.path.join(pack_src, "bin"))
 os.makedirs(os.path.join(pack_src, "guest"))
+os.makedirs(os.path.join(pack_src, "lib/qemu"))
 for rel in ("bin/qemu-system-aarch64", "guest/Image",
-            "guest/initramfs.cpio.gz"):
+            "guest/initramfs.cpio.gz", "lib/qemu/accel-tcg-x86_64.so"):
     with open(os.path.join(pack_src, rel), "wb") as f:
         f.write(b"fake-" + rel.encode())
+os.chmod(os.path.join(pack_src, "bin/qemu-system-aarch64"), 0o755)
 with open(os.path.join(pack_src, "pack.json"), "w") as f:
     json.dump({"name": "arm-emulator", "version": "0.1.0",
                "guestArch": "aarch64", "hostArch": "x86_64"}, f)
@@ -145,6 +147,72 @@ check("pack installed ready", result["ready"] is True)
 check("pack status version", emu.pack_status(pack_dst)["version"] == "0.1.0")
 check("missing pack honest",
       emu.pack_status(os.path.join(tmp, "nope"))["error"] == "pack-not-installed")
+
+# --- QEMU modules + error surfacing (GF65 2026-12-22) -------------
+check("pack status lists qemu modules",
+      "accel-tcg-x86_64.so" in emu.pack_status(pack_dst)["qemuModules"])
+env = emu.qemu_env(pack_dst)
+check("qemu env sets QEMU_MODULE_DIR into pack",
+      env.get("QEMU_MODULE_DIR") == os.path.join(pack_dst, "lib/qemu"))
+check("qemu env sets LD_LIBRARY_PATH into pack",
+      env.get("LD_LIBRARY_PATH", "").startswith(os.path.join(pack_dst, "lib")))
+# A pack without accel modules (the 1.0.1 shape) is not ready.
+nomod = os.path.join(tmp, "packs/no-modules")
+os.makedirs(os.path.join(nomod, "bin"))
+os.makedirs(os.path.join(nomod, "guest"))
+for rel in ("bin/qemu-system-aarch64", "guest/Image",
+            "guest/initramfs.cpio.gz"):
+    with open(os.path.join(nomod, rel), "wb") as f:
+        f.write(b"fake")
+os.chmod(os.path.join(nomod, "bin/qemu-system-aarch64"), 0o755)
+with open(os.path.join(nomod, "pack.json"), "w") as f:
+    json.dump({"name": "arm-emulator", "version": "1.0.1",
+               "guestArch": "aarch64", "hostArch": "x86_64"}, f)
+nomod_status = emu.pack_status(nomod)
+check("pack without accel module not ready",
+      nomod_status["ready"] is False
+      and any("accel" in m for m in nomod_status["missing"])
+      and "Install pack" in nomod_status.get("hint", ""))
+# Start failure surfaces the qemu.log tail, status keeps lastError.
+emu.create_profile("phone-err")
+with open(os.path.join(tmp, "emulators/phone-err/qemu.log"), "w") as f:
+    f.write("qemu-system-aarch64: could not load module "
+            "'accel-tcg-x86_64.so'\n")
+check("qemu log tail surfaced",
+      "could not load module" in emu.qemu_log_tail("phone-err"))
+check("status lastError when stopped",
+      "could not load module" in emu.status("phone-err").get("lastError", ""))
+# build-pack module staging: fake module dir with a real .so shape
+# (ldd on a text file yields no closure; accel assert must pass
+# with accel present and fail without).
+import importlib.util
+spec_bp = importlib.util.spec_from_file_location(
+    "build_pack", os.path.join(HERE, "build-pack.py"))
+build_pack = importlib.util.module_from_spec(spec_bp)
+spec_bp.loader.exec_module(build_pack)
+modsrc = os.path.join(tmp, "qemu-modules")
+os.makedirs(modsrc)
+for name in ("accel-tcg-x86_64.so", "ui-console.so"):
+    with open(os.path.join(modsrc, name), "wb") as f:
+        f.write(b"fake-module")
+stage_root = os.path.join(tmp, "pack-stage")
+os.makedirs(os.path.join(stage_root, "lib"))
+staged = build_pack.stage_qemu_modules(
+    "/usr/bin/qemu-system-aarch64", stage_root, explicit=modsrc)
+check("build-pack stages accel module",
+      "accel-tcg-x86_64.so" in staged
+      and os.path.isfile(os.path.join(
+          stage_root, "lib/qemu/accel-tcg-x86_64.so")))
+empty_mods = os.path.join(tmp, "qemu-modules-empty")
+os.makedirs(empty_mods)
+with open(os.path.join(empty_mods, "ui-console.so"), "wb") as f:
+    f.write(b"fake-module")
+try:
+    build_pack.stage_qemu_modules(
+        "/usr/bin/qemu-system-aarch64", stage_root, explicit=empty_mods)
+    check("build-pack refuses pack without accel module", False)
+except SystemExit:
+    check("build-pack refuses pack without accel module", True)
 
 # --- one-tap default pack (Kevon 2026-12-22: no typing URL/hash) ---
 src, sha = emu.resolve_install(None, None, machine="x86_64")
