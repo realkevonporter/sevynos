@@ -1,0 +1,280 @@
+# SevynOS ARM Emulator (2026-12-21, Kevon: true QEMU ARM, not
+# simulator-first). Three jobs:
+#   unit        — engine/RFB/pack/guest-builder tests, Emulator app
+#                 bundle build, sevyn.c syntax (x86).
+#   guest-arm64 — arm64 runner builds the real guest: Genesis +
+#                 RN host (Hermes) + phone.hbc + Ubuntu arm64
+#                 kernel/modules -> guest Image + initramfs.
+#   boot-tcg    — x86 runner (the GF65 shape: TCG, no KVM for a
+#                 foreign arch) builds the on-demand pack, installs
+#                 it through the engine, boots qemu-system-aarch64
+#                 to the phone lock screen, and asserts a non-blank
+#                 RFB framebuffer screenshot + serial lock marker.
+# Honest label: boot-tcg proves the ARM guest boots and paints;
+# it does not prove GF65 interactive performance (TCG is slow)
+# or Pi/6T hardware boot. GF65 proof is owed on device.
+name: SevynOS v2 ARM Emulator
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "v2/arm/emulator/**"
+      - "v2/apps/src/Emulator.tsx"
+      - "v2/apps/src/emulator-main.tsx"
+      - "v2/apps/build-app.mjs"
+      - "v2/apps/make-bundles.py"
+      - "v2/update/sevyn.c"
+      - "v2/rn/host/build-host.sh"
+      - ".github/workflows/v2-emulator.yml"
+  pull_request:
+    paths:
+      - "v2/arm/emulator/**"
+      - "v2/apps/src/Emulator.tsx"
+      - "v2/apps/src/emulator-main.tsx"
+      - "v2/apps/build-app.mjs"
+      - "v2/apps/make-bundles.py"
+      - "v2/update/sevyn.c"
+      - "v2/rn/host/build-host.sh"
+      - ".github/workflows/v2-emulator.yml"
+
+concurrency:
+  group: v2-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Engine / RFB / pack / guest-builder tests
+        run: python3 v2/arm/emulator/test-emulator.py
+      - name: sevyn.c syntax (emulator verb)
+        run: gcc -fsyntax-only v2/update/sevyn.c
+      - name: Emulator app bundle builds
+        working-directory: v2/apps
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node build-app.mjs --entry emulator --out "$RUNNER_TEMP/app-dist"
+          test -s "$RUNNER_TEMP/app-dist/emulator.js"
+      - name: Standalone Store bundle (emulator.sevyn)
+        run: |
+          python3 v2/apps/make-bundles.py \
+            --hbc "$RUNNER_TEMP/app-dist/emulator.js" \
+            --crash-hbc "$RUNNER_TEMP/app-dist/emulator.js" \
+            --emulator-hbc "$RUNNER_TEMP/app-dist/emulator.js" \
+            --out "$RUNNER_TEMP/bundles" \
+            --trusted-keys-dir "$RUNNER_TEMP/trusted"
+          test -s "$RUNNER_TEMP/bundles/emulator.sevyn"
+          python3 - "$RUNNER_TEMP/bundles/emulator.sevyn" <<'PYEOF'
+          import json, sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          m = json.loads(z.read("manifest.json"))
+          assert m["id"] == "emulator" and m["permissions"] == ["cli.exec"], m
+          assert m["agent"]["actions"], "agent catalog missing"
+          print("emulator.sevyn manifest ok:", m["version"], m["build"])
+          PYEOF
+
+  guest-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install guest build + runtime deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc g++ cmake ninja-build pkg-config curl python3 zstd \
+            libwayland-dev libegl-dev libgles-dev wayland-protocols \
+            libfreetype-dev libpng-dev libssl-dev libicu-dev \
+            fonts-dejavu-core libcurl4-openssl-dev libuv1-dev \
+            libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev \
+            zlib1g-dev libjpeg-turbo8-dev ccache libasound2-dev \
+            libxkbcommon-dev libudev-dev libinput-dev libgbm-dev \
+            libseat-dev libpixman-1-dev seatd busybox-static \
+            e2fsprogs udev xkb-data libegl1 libgles2 libgl1-mesa-dri \
+            linux-image-generic
+      - name: Cache native deps (Hermes + Yoga, arm64)
+        uses: actions/cache/restore@v4
+        with:
+          path: v2/rn/host/deps
+          key: sevyn-deps-arm64-${{ hashFiles('v2/rn/host/build-deps.sh') }}
+          restore-keys: |
+            sevyn-deps-arm64-
+      - name: Build native deps (Hermes + Yoga arm64)
+        run: sh v2/rn/host/build-deps.sh
+      # Save immediately (not post-job): a later step failing must
+      # not throw away a 30-minute Fabric/Hermes build.
+      - name: Save native deps cache (arm64)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: v2/rn/host/deps
+          key: sevyn-deps-arm64-${{ hashFiles('v2/rn/host/build-deps.sh') }}
+      - name: Cache Fabric build (arm64)
+        uses: actions/cache/restore@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-arm64-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          restore-keys: |
+            sevyn-fabric-arm64-
+      - name: Build the Fabric static lib (arm64)
+        run: sh v2/rn/host/build-fabric.sh
+      - name: Save Fabric cache (arm64)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-arm64-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+      - name: Build RN host (aarch64)
+        run: |
+          sh v2/rn/host/build-host.sh v2/rn/host/deps \
+            /usr/share/wayland-protocols "$RUNNER_TEMP/sevyn-rn-host" \
+            "$RUNNER_TEMP/sevyn-host-build"
+          file "$RUNNER_TEMP/sevyn-rn-host" | grep -q "ARM aarch64"
+      - name: Fetch pinned Genesis tree (digest-verified)
+        run: |
+          GENESIS_TREE="$(v2/image/fetch-genesis.sh tree "$RUNNER_TEMP/genesis")"
+          echo "GENESIS_TREE=$GENESIS_TREE" >> "$GITHUB_ENV"
+      - name: Build Genesis compositor (aarch64)
+        run: |
+          cargo build --locked --release \
+            --manifest-path "$GENESIS_TREE/compositor/Cargo.toml"
+          file "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
+            | grep -q "ARM aarch64"
+      - name: Build phone shell bundle (phone.hbc)
+        run: |
+          cd v2/shell && npm ci --ignore-scripts --no-audit --no-fund
+          node build-shell.mjs \
+            --hermesc "$GITHUB_WORKSPACE/v2/rn/host/deps/prefix/bin/hermesc" \
+            --out "$RUNNER_TEMP/shell-dist"
+          test -s "$RUNNER_TEMP/shell-dist/phone.hbc"
+      - name: Build guest image (kernel + initramfs)
+        run: |
+          KERNEL_SRC="$(ls -t /boot/vmlinuz-* | head -1)"
+          KVER="$(basename "$KERNEL_SRC" | sed 's/^vmlinuz-//')"
+          echo "kernel $KERNEL_SRC ($KVER)"
+          test -d "/lib/modules/$KVER"
+          # virtio_gpu lives in the versioned extra-modules package
+          # on Ubuntu arm64 (no -generic meta for it).
+          sudo apt-get install -y -qq "linux-modules-extra-$KVER"
+          # /boot/vmlinuz-* is root-only (0600) on Ubuntu arm64.
+          sudo cp "$KERNEL_SRC" "$RUNNER_TEMP/Image"
+          sudo chmod 644 "$RUNNER_TEMP/Image"
+          KERNEL="$RUNNER_TEMP/Image"
+          python3 v2/arm/emulator/build-guest-image.py \
+            --kernel "$KERNEL" \
+            --modules-dir "/lib/modules/$KVER" \
+            --genesis "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
+            --rn-host "$RUNNER_TEMP/sevyn-rn-host" \
+            --phone-hbc "$RUNNER_TEMP/shell-dist/phone.hbc" \
+            --busybox "$(command -v busybox)" \
+            --out "$RUNNER_TEMP/guest"
+          ls -la "$RUNNER_TEMP/guest"
+      - name: Upload guest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-emulator-guest
+          path: |
+            ${{ runner.temp }}/guest/Image
+            ${{ runner.temp }}/guest/initramfs.cpio.gz
+            ${{ runner.temp }}/guest/guest-manifest.json
+          retention-days: 7
+
+  boot-tcg:
+    needs: guest-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download guest artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: arm-emulator-guest
+          path: ${{ runner.temp }}/guest
+      - name: Install QEMU (x86 host, aarch64 guest = TCG)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm qemu-utils
+          qemu-system-aarch64 --version
+      - name: Build + install the on-demand pack through the engine
+        run: |
+          python3 v2/arm/emulator/build-pack.py \
+            --qemu "$(command -v qemu-system-aarch64)" \
+            --guest "$RUNNER_TEMP/guest" \
+            --version "0.1.0-ci" --host-arch x86_64 \
+            --out "$RUNNER_TEMP/arm-emulator-pack.tar.gz"
+          SHA="$(sha256sum "$RUNNER_TEMP/arm-emulator-pack.tar.gz" | cut -d' ' -f1)"
+          export SEVYN_EMULATOR_HOME="$RUNNER_TEMP/emulators"
+          export SEVYN_EMULATOR_PACK="$RUNNER_TEMP/packs/arm-emulator"
+          python3 v2/arm/emulator/sevyn_emulator.py \
+            install-pack "$RUNNER_TEMP/arm-emulator-pack.tar.gz" --sha256 "$SHA"
+          python3 v2/arm/emulator/sevyn_emulator.py pack-status
+      - name: Boot to phone lock (TCG) + RFB screenshot proof
+        run: |
+          export SEVYN_EMULATOR_HOME="$RUNNER_TEMP/emulators"
+          export SEVYN_EMULATOR_PACK="$RUNNER_TEMP/packs/arm-emulator"
+          ENG="python3 v2/arm/emulator/sevyn_emulator.py"
+          $ENG create phone-1
+          $ENG start phone-1
+          # TCG boot of Genesis+Hermes takes minutes; poll the
+          # serial lock marker via status (15 min budget).
+          for i in $(seq 1 180); do
+            if $ENG status phone-1 | grep -q '"lockReady": true'; then
+              echo "lock ready after ~$((i * 5))s of polling"
+              break
+            fi
+            if ! $ENG status phone-1 | grep -q '"running": true'; then
+              echo "error: guest exited before lock" >&2
+              $ENG log phone-1 --lines 120
+              exit 1
+            fi
+            sleep 5
+          done
+          $ENG status phone-1 | grep -q '"lockReady": true' || {
+            echo "error: lock marker never appeared" >&2
+            $ENG log phone-1 --lines 120
+            exit 1
+          }
+          # The VNC surface can lag the lock marker (QEMU placeholder
+          # until the first scanout flip lands): retry the frame
+          # until it is the real 384x832 guest framebuffer.
+          SHOT=""
+          for i in $(seq 1 24); do
+            SHOT="$($ENG screenshot phone-1 --out "$RUNNER_TEMP/lock.png")"
+            echo "$SHOT"
+            if echo "$SHOT" | python3 -c "import json,sys; d=json.load(sys.stdin); assert (d['width'],d['height'])==(384,832) and d['brightSamples']>20" 2>/dev/null; then
+              break
+            fi
+            $ENG tap phone-1 195 422 || true
+            sleep 5
+          done
+          echo "$SHOT" | python3 -c "import json,sys; d=json.load(sys.stdin); assert (d['width'],d['height'])==(384,832), d; assert d['brightSamples'] > 20, 'lock UI not painted (dark frame)'"
+          python3 - "$RUNNER_TEMP/lock.png" <<'PYEOF'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+          w, h = struct.unpack(">II", data[16:24])
+          print(f"lock screenshot {w}x{h}, {len(data)} bytes")
+          assert (w, h) == (384, 832), f"unexpected frame size {w}x{h}"
+          PYEOF
+          # Touch + key input reach the guest without error.
+          $ENG tap phone-1 195 422
+          $ENG key phone-1 return
+          sleep 3
+          $ENG screenshot phone-1 --out "$RUNNER_TEMP/after-tap.png"
+          $ENG stop phone-1
+          echo "ARM emulator boot-to-lock ok (TCG)"
+      - name: Upload boot proof (screenshots + serial)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-emulator-boot-proof
+          path: |
+            ${{ runner.temp }}/lock.png
+            ${{ runner.temp }}/after-tap.png
+            ${{ runner.temp }}/emulators/phone-1/serial.log
+            ${{ runner.temp }}/emulators/phone-1/qemu.log
+          retention-days: 14
+          if-no-files-found: ignore

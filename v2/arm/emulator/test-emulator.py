@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""ARM emulator unit tests: argv shape, profiles, RFB against a
+fake QEMU VNC server, PNG encoding, pack install verification,
+guest module resolution + cpio. Real boot proof is CI
+(.github/workflows/v2-emulator.yml), not claimed here."""
+import hashlib
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import sevyn_emulator as emu  # noqa: E402
+from rfb import RfbClient  # noqa: E402
+
+failures = []
+
+
+def check(name, cond):
+    print(("ok  " if cond else "FAIL") + f" {name}")
+    if not cond:
+        failures.append(name)
+
+
+tmp = tempfile.mkdtemp(prefix="sevyn-emu-test-")
+os.environ["SEVYN_EMULATOR_HOME"] = os.path.join(tmp, "emulators")
+
+# --- profile + argv -------------------------------------------------
+profile = emu.create_profile("phone-1")
+check("profile geometry 384x832",
+      profile["width"] == 384 and profile["height"] == 832)
+check("profile disk created sparse",
+      os.path.getsize(os.path.join(tmp, "emulators/phone-1/disk.img"))
+      == 4 * 1024 ** 3)
+argv = emu.qemu_argv("/packs/arm", "phone-1", profile)
+joined = " ".join(argv)
+for needle in ("-machine virt,gic-version=3,graphics=off", "virtio-gpu-pci,xres=384,yres=832",
+               "virtio-tablet-pci", "virtio-keyboard-pci",
+               "virtio-net-pci,netdev=net0", "user,id=net0",
+               "virtio-blk-pci,drive=data", "vnc=unix:", "qmp",
+               "console=ttyAMA0", "sevyn.shell=phone",
+               "/packs/arm/guest/Image", "/packs/arm/guest/initramfs.cpio.gz"):
+    check(f"argv has {needle}", needle in joined)
+acc, label = emu.accel()
+check("accel label honest", "TCG" in label or "KVM" in label)
+if acc == "tcg":
+    check("tcg cpu cortex-a72", "cortex-a72" in argv)
+try:
+    emu.create_profile("Bad Id!")
+    check("invalid id refused", False)
+except ValueError:
+    check("invalid id refused", True)
+
+# --- PNG ------------------------------------------------------------
+png = emu.png_encode(2, 1, bytes([0, 0, 255, 0, 0, 255, 0, 0]))
+check("png signature", png[:8] == b"\x89PNG\r\n\x1a\n")
+check("png ihdr dims", struct.unpack(">II", png[16:24]) == (2, 1))
+
+w, h, bgra = emu._ppm_to_bgra(b"P6\n2 1\n255\n" + bytes([255,0,0, 0,255,0]))
+check("ppm parse", (w,h)==(2,1) and bgra[:4]==bytes([0,0,255,255]))
+
+# --- fake RFB server (QEMU VNC shape) -------------------------------
+sock_path = os.path.join(tmp, "vnc.sock")
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sock_path)
+server.listen(1)
+events = []
+
+
+def serve():
+    conn, _ = server.accept()
+    conn.sendall(b"RFB 003.008\n")
+    assert conn.recv(12) == b"RFB 003.008\n"
+    conn.sendall(bytes([1, 1]))          # one security type: None
+    assert conn.recv(1) == b"\x01"
+    conn.sendall(struct.pack(">I", 0))   # security result OK
+    assert conn.recv(1) == b"\x01"       # ClientInit shared
+    fmt = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+    name = b"SevynOS ARM Emulator"
+    conn.sendall(struct.pack(">HH", 384, 832) + fmt
+                 + struct.pack(">I", len(name)) + name)
+    # SetPixelFormat (20 bytes) + SetEncodings (4 + 4)
+    assert conn.recv(20)[0] == 0
+    enc = conn.recv(8)
+    assert enc[0] == 2
+    # FramebufferUpdateRequest (10 bytes)
+    req = conn.recv(10)
+    assert req[0] == 3 and req[1] == 0  # non-incremental
+    # One Raw rect, full frame, solid BGRA (B=30,G=20,R=10)
+    pixels = bytes([30, 20, 10, 0]) * (384 * 832)
+    conn.sendall(bytes([0, 0]) + struct.pack(">H", 1)
+                 + struct.pack(">HHHHi", 0, 0, 384, 832, 0) + pixels)
+    # Pointer + key events from tap/key
+    for _ in range(3):
+        head = conn.recv(1)
+        if head == b"\x05":
+            events.append(("pointer", conn.recv(5)))
+        elif head == b"\x04":
+            events.append(("key", conn.recv(7)))
+    conn.close()
+
+
+thread = threading.Thread(target=serve, daemon=True)
+thread.start()
+client = RfbClient(sock_path)
+check("rfb geometry", (client.width, client.height) == (384, 832))
+w, h, bgra = client.request_frame()
+check("rfb frame size", len(bgra) == 384 * 832 * 4)
+check("rfb frame pixel", bgra[:4] == bytes([30, 20, 10, 0]))
+client.tap(100, 200)
+client.key(0xFF0D, down=True)
+client.close()
+thread.join(timeout=5)
+check("rfb events sent", [e[0] for e in events] == ["pointer", "pointer", "key"])
+
+# --- pack install verification --------------------------------------
+pack_src = os.path.join(tmp, "packsrc/arm-emulator-pack")
+os.makedirs(os.path.join(pack_src, "bin"))
+os.makedirs(os.path.join(pack_src, "guest"))
+for rel in ("bin/qemu-system-aarch64", "guest/Image",
+            "guest/initramfs.cpio.gz"):
+    with open(os.path.join(pack_src, rel), "wb") as f:
+        f.write(b"fake-" + rel.encode())
+with open(os.path.join(pack_src, "pack.json"), "w") as f:
+    json.dump({"name": "arm-emulator", "version": "0.1.0",
+               "guestArch": "aarch64", "hostArch": "x86_64"}, f)
+tar_path = os.path.join(tmp, "pack.tar.gz")
+with tarfile.open(tar_path, "w:gz") as tar:
+    tar.add(pack_src, arcname="arm-emulator-pack")
+digest = hashlib.sha256(open(tar_path, "rb").read()).hexdigest()
+pack_dst = os.path.join(tmp, "packs/arm-emulator")
+try:
+    emu.install_pack(tar_path, "0" * 64, pack_dst)
+    check("pack sha mismatch refused", False)
+except ValueError:
+    check("pack sha mismatch refused", True)
+result = emu.install_pack(tar_path, digest, pack_dst)
+check("pack installed ready", result["ready"] is True)
+check("pack status version", emu.pack_status(pack_dst)["version"] == "0.1.0")
+check("missing pack honest",
+      emu.pack_status(os.path.join(tmp, "nope"))["error"] == "pack-not-installed")
+
+# --- guest builder: module resolution + cpio ------------------------
+import importlib.util
+spec = importlib.util.spec_from_file_location(
+    "build_guest", os.path.join(HERE, "build-guest-image.py"))
+build_guest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(build_guest)
+mods = os.path.join(tmp, "modules")
+os.makedirs(os.path.join(mods, "kernel/drivers"))
+dep_lines = []
+for name in build_guest.MODULES:
+    rel = f"kernel/drivers/{name}.ko"
+    with open(os.path.join(mods, rel), "wb") as f:
+        f.write(b"\x7fELF fake " + name.encode())
+    dep_lines.append(f"{rel}:")
+# virtio_gpu depends on drm (dependency must come first)
+dep_lines = [l if not l.startswith("kernel/drivers/virtio_gpu")
+             else "kernel/drivers/virtio_gpu.ko: kernel/drivers/drm.ko"
+             for l in dep_lines]
+with open(os.path.join(mods, "modules.dep"), "w") as f:
+    f.write("\n".join(dep_lines) + "\n")
+ordered = build_guest.resolve_modules(mods)
+check("module deps ordered",
+      ordered.index("kernel/drivers/drm.ko")
+      < ordered.index("kernel/drivers/virtio_gpu.ko"))
+root = os.path.join(tmp, "rootfs")
+os.makedirs(os.path.join(root, "bin"))
+with open(os.path.join(root, "init"), "w") as f:
+    f.write("#!/bin/sh\n")
+os.chmod(os.path.join(root, "init"), 0o755)
+cpio = os.path.join(tmp, "initramfs.cpio.gz")
+build_guest.write_cpio_gz(root, cpio)
+import gzip
+raw = gzip.open(cpio, "rb").read()
+check("cpio magic + init + trailer",
+      raw[:6] == b"070701" and b"init" in raw and b"TRAILER!!!" in raw)
+
+# --- CLI surface ------------------------------------------------------
+env = dict(os.environ)
+out = subprocess.run([sys.executable, os.path.join(HERE, "sevyn_emulator.py"),
+                      "--pack", pack_dst, "pack-status"],
+                     capture_output=True, text=True, env=env)
+check("cli pack-status json",
+      out.returncode == 0 and json.loads(out.stdout)["ready"] is True)
+out = subprocess.run([sys.executable, os.path.join(HERE, "sevyn_emulator.py"),
+                      "status", "phone-1"],
+                     capture_output=True, text=True, env=env)
+st = json.loads(out.stdout)
+check("cli status honest not-running",
+      st["exists"] is True and st["running"] is False
+      and st["lockReady"] is False)
+
+print(f"\n{len(failures)} failures" if failures else "\nall emulator tests ok")
+sys.exit(1 if failures else 0)

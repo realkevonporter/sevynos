@@ -298,6 +298,16 @@ AGENT_BLOCKS = {
                                   maxLength=128)}),
         ],
     },
+    "emulator": {
+        "sdk": 1,
+        "description": "ARM Emulator — boot and control the real aarch64 SevynOS guest in QEMU.",
+        "actions": [
+            _act("emulator_status", "Read the ARM emulator pack and guest status", "routine"),
+            _act("start_emulator", "Start the ARM emulator guest (TCG on x86: slow boot)", "sensitive"),
+            _act("stop_emulator", "Stop the ARM emulator guest", "sensitive"),
+            _act("emulator_screenshot", "Capture the guest framebuffer as a PNG", "routine"),
+        ],
+    },
     "terminal": {
         "sdk": 1,
         "description": "Terminal — read-only system status through the sevyn CLI.",
@@ -485,6 +495,8 @@ def main():
                     help="video app.hbc (defaults to the template)")
     ap.add_argument("--solitaire-hbc", default=None,
                     help="solitaire app.hbc (defaults to the template)")
+    ap.add_argument("--emulator-hbc", default=None,
+                    help="emulator app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
     ap.add_argument("--messages-hbc", default=None,
@@ -572,6 +584,8 @@ def main():
                   if args.video_hbc else hbc),
         "solitaire": (Path(args.solitaire_hbc).read_bytes()
                       if args.solitaire_hbc else hbc),
+        "emulator": (Path(args.emulator_hbc).read_bytes()
+                     if args.emulator_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
                  if args.maps_hbc else hbc),
     }
@@ -773,6 +787,32 @@ def main():
             print("  messages.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec', 'browser'], "
                   "renderer=fabric)")
+
+        if args.emulator_hbc:
+            # Standalone Store app (Kevon, 2026-12-21: true QEMU ARM
+            # emulator). Not in apps.ts; built only when
+            # --emulator-hbc is passed, so no emulator bundle is
+            # baked into the base image. QEMU + guest ship as the
+            # on-demand ARM Emulator pack, never in the image.
+            manifest = {
+                "id": "emulator",
+                "name": "Emulator",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#0ea5e9",
+                "glyph": "E",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec"],
+                "agent": AGENT_BLOCKS["emulator"],
+                "bundleHash": sha256_hex(hbc_for["emulator"]),
+            }
+            write_bundle(out_dir / "emulator.sevyn", manifest,
+                         hbc_for["emulator"])
+            print("  emulator.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec'])")
 
         if test_dir:
             # Crash fixture: the crash bytecode under its own manifest.

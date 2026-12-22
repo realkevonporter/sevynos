@@ -452,6 +452,13 @@ static void print_usage(FILE *f)
             "                              privacy-report/downloads/...;\n"
             "                              forwarded to sevyn-webd, JSON\n"
             "                              on stdout, exit 0/1/2/3)\n"
+            "  sevyn emulator <verb> [args...]\n"
+            "                              ARM Emulator: real aarch64\n"
+            "                              SevynOS in QEMU (pack-status/\n"
+            "                              install-pack/create/start/\n"
+            "                              stop/status/screenshot/tap/\n"
+            "                              key/power/reset; JSON out;\n"
+            "                              TCG-slow on x86, KVM on ARM)\n"
             "  sevyn comms [--socket <path>] <verb>\n"
             "                              talk to a commsd other than the\n"
             "                              system one (the M10 check runs a\n"
@@ -30199,6 +30206,7 @@ static int cmd_suspend_policy(int argc, char **argv)
 /* ------------------------------------------------------------------ */
 
 static int cmd_web(int argc, char **argv);
+static int cmd_emulator(int argc, char **argv);
 static int dispatch(int argc, char **argv)
 {
     if (argc < 2)
@@ -30260,6 +30268,8 @@ static int dispatch(int argc, char **argv)
         return cmd_code(argc, argv);
     if (strcmp(argv[1], "web") == 0)
         return cmd_web(argc - 2, argv + 2);
+    if (strcmp(argv[1], "emulator") == 0)
+        return cmd_emulator(argc - 2, argv + 2);
     if (strcmp(argv[1], "browser") == 0)
         return cmd_browser(argc, argv);
     if (strcmp(argv[1], "comms") == 0)
@@ -30350,6 +30360,44 @@ static int cmd_web(int argc, char **argv)
     child[argc + 1] = NULL;
     execv(bin, child);
     printf("{\"error\":\"daemon-not-running\"}\n");
+    return 3;
+}
+
+/* sevyn emulator ... — ARM Emulator (true QEMU ARM, 2026-12-21).
+ * Thin forwarder to the emulator engine (v2/arm/emulator/
+ * sevyn_emulator.py), which ships in the on-demand ARM Emulator
+ * pack — QEMU + guest are never in the base image (initramfs
+ * budget). Engine lookup: $SEVYN_EMULATOR_ENGINE, then the pack,
+ * then a staged system copy. Absent engine => exit 3 + JSON
+ * pack-not-installed, never a fake success. */
+static int cmd_emulator(int argc, char **argv)
+{
+    if (argc < 1) {
+        fprintf(stderr, "usage: sevyn emulator <verb> [args...] (see sevyn help)\n");
+        return 2;
+    }
+    const char *candidates[] = {
+        getenv("SEVYN_EMULATOR_ENGINE"),
+        "/var/lib/sevyn/packs/arm-emulator/engine/sevyn_emulator.py",
+        "/usr/local/lib/sevyn/emulator/sevyn_emulator.py",
+        NULL,
+    };
+    const char *engine = NULL;
+    for (int i = 0; candidates[i]; i++) {
+        if (access(candidates[i], R_OK) == 0) { engine = candidates[i]; break; }
+    }
+    if (!engine) {
+        printf("{\"error\":\"pack-not-installed\",\"hint\":\"Install the ARM Emulator pack from the Store (on-demand download, not in the base image), then retry.\"}\n");
+        return 3;
+    }
+    char **child = malloc(sizeof(char *) * (size_t)(argc + 3));
+    if (!child) return 1;
+    child[0] = (char *)"/usr/bin/python3";
+    child[1] = (char *)engine;
+    for (int i = 0; i < argc; i++) child[i + 2] = argv[i];
+    child[argc + 2] = NULL;
+    execv("/usr/bin/python3", child);
+    printf("{\"error\":\"engine-exec-failed\"}\n");
     return 3;
 }
 
