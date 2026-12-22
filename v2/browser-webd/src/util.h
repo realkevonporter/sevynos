@@ -14,6 +14,12 @@ bool webd_is_blank_url(const char *url);
 char *webd_host_of(const char *url);
 /* Contract clamp: 0.5..3, snapped to 0.05 steps (browser-lib clampZoom). */
 double webd_clamp_zoom(double z);
+/* True for Microsoft mail/auth hosts that reject our Linux+Safari
+ * hybrid UA as unsupported (Outlook OwaBasicUnsupportedException,
+ * GF65 2026-12-21): exact host or subdomain of the listed domains.
+ * Those navigations get a coherent macOS Safari UA per-navigation;
+ * every other site keeps the default SevynBrowser UA. */
+bool webd_is_microsoft_mail_host(const char *host);
 /* True when `host` equals a tracker domain or is a subdomain of one. */
 bool webd_is_tracker_host(const char *host);
 /* NULL-terminated seed tracker domain table (content filter rules). */

@@ -82,6 +82,16 @@ static void test_util(void)
     CHECK(webd_is_tracker_host("ads.doubleclick.net"), "tracker subdomain");
     CHECK(!webd_is_tracker_host("notdoubleclick.net"), "tracker suffix trap");
     CHECK(!webd_is_tracker_host("tokrah.app"), "tracker negative");
+
+    CHECK(webd_is_microsoft_mail_host("outlook.live.com"), "ms mail outlook live");
+    CHECK(webd_is_microsoft_mail_host("outlook.office.com"), "ms mail office");
+    CHECK(webd_is_microsoft_mail_host("login.microsoftonline.com"), "ms mail login");
+    CHECK(webd_is_microsoft_mail_host("foo.outlook.com"), "ms mail subdomain");
+    CHECK(!webd_is_microsoft_mail_host("notoutlook.com"), "ms mail suffix trap");
+    CHECK(!webd_is_microsoft_mail_host("outlook.com.evil.example"), "ms mail prefix trap");
+    CHECK(!webd_is_microsoft_mail_host("tokrah.app"), "ms mail negative");
+    CHECK(!webd_is_microsoft_mail_host(""), "ms mail empty");
+    CHECK(!webd_is_microsoft_mail_host(NULL), "ms mail null");
     printf("util: done\n");
 }
 

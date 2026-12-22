@@ -70,6 +70,29 @@ static const char *const TRACKER_DOMAINS[] = {
 
 const char *const *webd_tracker_domains(void) { return TRACKER_DOMAINS; }
 
+static const char *const MICROSOFT_MAIL_DOMAINS[] = {
+    "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+    "outlook.com", "outlook.cloud.microsoft",
+    "login.live.com", "login.microsoftonline.com", "login.microsoft.com",
+    NULL
+};
+
+bool webd_is_microsoft_mail_host(const char *host)
+{
+    if (!host || !*host)
+        return false;
+    size_t hlen = strlen(host);
+    for (int i = 0; MICROSOFT_MAIL_DOMAINS[i]; i++) {
+        size_t dlen = strlen(MICROSOFT_MAIL_DOMAINS[i]);
+        if (hlen == dlen && strcmp(host, MICROSOFT_MAIL_DOMAINS[i]) == 0)
+            return true;
+        if (hlen > dlen && host[hlen - dlen - 1] == '.' &&
+            strcmp(host + hlen - dlen, MICROSOFT_MAIL_DOMAINS[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
 bool webd_is_tracker_host(const char *host)
 {
     if (!host || !*host)

@@ -26,6 +26,27 @@ typedef struct _WebKitURIRequest WebKitURIRequest;
 typedef struct _WebKitWebResource WebKitWebResource;
 typedef struct _WebKitPermissionRequest WebKitPermissionRequest;
 typedef struct _WebKitNetworkProxySettings WebKitNetworkProxySettings;
+typedef struct _WebKitPolicyDecision WebKitPolicyDecision;
+typedef struct _WebKitNavigationPolicyDecision WebKitNavigationPolicyDecision;
+typedef struct _WebKitNavigationAction WebKitNavigationAction;
+typedef struct _WebKitWebsitePolicies WebKitWebsitePolicies;
+#define WEBKIT_NAVIGATION_POLICY_DECISION(obj) ((WebKitNavigationPolicyDecision *)(obj))
+
+typedef enum {
+    WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION,
+    WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION,
+    WEBKIT_POLICY_DECISION_TYPE_RESPONSE
+} WebKitPolicyDecisionType;
+
+/* Policy decisions / per-navigation website policies (2.54
+ * custom-user-agent property). */
+WebKitNavigationAction *webkit_navigation_policy_decision_get_navigation_action(
+    WebKitNavigationPolicyDecision *decision);
+WebKitURIRequest *webkit_navigation_action_get_request(WebKitNavigationAction *action);
+WebKitWebsitePolicies *webkit_website_policies_new_with_policies(
+    const char *first_policy_name, ...);
+void webkit_policy_decision_use_with_policies(WebKitPolicyDecision *decision,
+                                              WebKitWebsitePolicies *policies);
 
 #define WEBKIT_TYPE_WEB_VIEW (webkit_web_view_get_type())
 #define WEBKIT_WEB_VIEW(obj) ((WebKitWebView *)(obj))
@@ -102,6 +123,7 @@ void webkit_settings_set_enable_media_stream(WebKitSettings *settings, gboolean 
 void webkit_settings_set_enable_webrtc(WebKitSettings *settings, gboolean enabled);
 void webkit_settings_set_user_agent(WebKitSettings *settings, const char *user_agent);
 void webkit_settings_set_enable_smooth_scrolling(WebKitSettings *settings, gboolean enabled);
+void webkit_settings_set_enable_site_specific_quirks(WebKitSettings *settings, gboolean enabled);
 
 /* WebKitNetworkSession / cookies / proxy */
 WebKitNetworkSession *webkit_network_session_new(const char *data_directory,

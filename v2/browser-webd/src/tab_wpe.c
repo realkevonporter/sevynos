@@ -531,6 +531,47 @@ static void send_history_and_trackers(void)
     }
 }
 
+/* Outlook compat (GF65 2026-12-21): Microsoft supports Outlook in
+ * Safari only on macOS, so our Linux+Safari hybrid UA gets the
+ * unsupported/basic StartupData (OwaBasicUnsupportedException ->
+ * "undefined|undefined" SyntaxError, "Something went wrong").
+ * Upstream's UA quirk covers outlook.office.com, not
+ * outlook.live.com. For Microsoft mail/auth hosts only, accept the
+ * navigation with a coherent macOS Safari UA via the 2.54
+ * per-navigation WebKitWebsitePolicies custom-user-agent; every
+ * other navigation returns FALSE and keeps the default UA. */
+static gboolean on_decide_policy(WebKitWebView *view,
+                                 WebKitPolicyDecision *decision,
+                                 WebKitPolicyDecisionType type,
+                                 gpointer data)
+{
+    (void)view; (void)data;
+    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION)
+        return FALSE;
+    WebKitNavigationAction *action =
+        webkit_navigation_policy_decision_get_navigation_action(
+            WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+    if (!action)
+        return FALSE;
+    WebKitURIRequest *request = webkit_navigation_action_get_request(action);
+    const char *uri = request ? webkit_uri_request_get_uri(request) : NULL;
+    char *host = webd_host_of(uri ? uri : "");
+    bool microsoft_mail = webd_is_microsoft_mail_host(host);
+    free(host);
+    if (!microsoft_mail)
+        return FALSE;
+    WebKitWebsitePolicies *policies =
+        webkit_website_policies_new_with_policies(
+            "custom-user-agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            "Version/18.3 Safari/605.1.15",
+            NULL);
+    webkit_policy_decision_use_with_policies(decision, policies);
+    g_object_unref(policies);
+    return TRUE;
+}
+
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
                             gpointer data)
 {
@@ -1407,6 +1448,7 @@ int tab_process_main(int argc, char **argv)
     webkit_settings_set_enable_media_stream(settings, TRUE);
     webkit_settings_set_enable_webrtc(settings, TRUE);
     webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
+    webkit_settings_set_enable_site_specific_quirks(settings, TRUE);
     /* No identity headers tied to the Sevyn ID (contract): a plain
      * engine UA, no per-user tokens. */
     webkit_settings_set_user_agent(
@@ -1416,6 +1458,8 @@ int tab_process_main(int argc, char **argv)
 
     g_signal_connect(t->wpe_view, "buffer-rendered",
                      G_CALLBACK(on_buffer_rendered), NULL);
+    g_signal_connect(t->view, "decide-policy",
+                     G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);
     g_signal_connect(t->view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(t->view, "load-failed-with-tls-errors",
