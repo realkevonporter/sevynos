@@ -194,6 +194,28 @@ check("parse: daemon metadata order notes-before-failure", () => {
   assert.equal(U.deriveUpdateView(s, local(), NOW), "available");
 });
 
+check("parse: changelog list + version gating", () => {
+  const us = "\u001f";
+  const s = U.parseUpdateStatus(
+    "version=res-1 channel=nightly active=A good=A attempts=0 applying=no " +
+      "available=res-2 phase=idle restart_pending=no download_bytes=589824 " +
+      "published_at=2026-11-07T05:00:00.000Z changes_version=res-2 " +
+      "changes=Browser: YouTube plays with sound" + us +
+      "Music: volume slider" + us + "+3 more changes " +
+      "notes=SevynOS nightly res-2. failure=none\n",
+  );
+  assert.deepEqual(s.changes, [
+    "Browser: YouTube plays with sound",
+    "Music: volume slider",
+    "+3 more changes",
+  ]);
+  assert.equal(s.changesVersion, "res-2");
+  assert.equal(s.notes, "SevynOS nightly res-2.");
+  assert.deepEqual(U.changesFor(s, "res-2"), s.changes);
+  assert.deepEqual(U.changesFor(s, "res-1"), []);
+  assert.deepEqual(U.changesFor(s, ""), []);
+});
+
 check("derive: superseding apply beats restart-needed", () => {
   // Restart-pending slot being replaced by a newer nightly:
   // progress + Cancel, never "Restart Now" into the old pending slot.

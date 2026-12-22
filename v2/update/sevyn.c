@@ -1175,7 +1175,7 @@ static int cmd_update(int argc, char **argv)
         close(fd);
         return 1;
     }
-    char line[8192];
+    char line[16384];
     int n = read_line(fd, line, sizeof(line));
     close(fd);
     if (n <= 0) {

@@ -552,9 +552,9 @@ def main():
         OVERRIDES["settings"] = {
             **OVERRIDES["settings"],
             "renderer": "fabric",
-            # Vector-icons republish: catalog 2.2.0 build 8 -> 9 (2026-12-22).
+            # Update changelog list: catalog 2.2.0 build 9 -> 10.
             "version": "2.2.0",
-            "build": 9,
+            "build": 10,
             "singleInstance": True,
         }
 

@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -339,9 +341,38 @@ jobs:
           if [ -f v2/update/trusted-update-keys.json ]; then
             ANCHOR_ARGS="--anchor v2/update/trusted-update-keys.json"
           fi
+          # Changelog for Settings: squash subjects (= PR titles)
+          # since the previously served nightly version. Best-effort:
+          # an unknown previous version falls back to the last 20.
+          python3 - <<'PYEOF'
+          import json, re, subprocess, urllib.request
+          prev = ""
+          try:
+              with urllib.request.urlopen(
+                  "https://github.com/realkevonporter/sevynos/releases"
+                  "/download/nightly/updates-v2.json", timeout=20) as r:
+                  prev = json.load(r).get("version", "")
+          except Exception as e:
+              print(f"prev manifest unreadable: {e}")
+          rng = f"{prev}..HEAD" if prev else "HEAD"
+          out = subprocess.run(["git", "log", rng, "--format=%s"],
+                               capture_output=True, text=True)
+          subjects = out.stdout.splitlines() if out.returncode == 0 else []
+          if not subjects:
+              out = subprocess.run(["git", "log", "-20", "--format=%s"],
+                                   capture_output=True, text=True)
+              subjects = out.stdout.splitlines()
+          changes = [re.sub(r"\s*\(#\d+\)\s*$", "", s).strip()
+                     for s in subjects if s.strip()]
+          if len(changes) > 20:
+              changes = changes[:20] + [f"+{len(changes) - 20} more changes"]
+          json.dump(changes, open("/tmp/update-changes.json", "w"))
+          print(f"changelog: {len(changes)} entries since {prev or 'start'}")
+          PYEOF
           # shellcheck disable=SC2086
           python3 v2/image/make-v2-feed.py --build-dir v2/image/build \
-            --out v2/image/build/updates-v2.json $KEY_ARGS $ANCHOR_ARGS
+            --out v2/image/build/updates-v2.json \
+            --changes-file /tmp/update-changes.json $KEY_ARGS $ANCHOR_ARGS
       - name: Guard release assets under the 2 GiB cap
         run: |
           # GitHub caps release assets at 2 GiB (2147483648 bytes). The

@@ -80,6 +80,7 @@ import { SevynAudio } from "./sevyn-audio";
 import {
   parseUpdateStatus,
   deriveUpdateView,
+  changesFor,
   updateNeedsPoll,
   formatMB,
   formatSpeed,
@@ -4503,6 +4504,46 @@ export function Settings(): React.ReactElement {
         )}
       </>
     );
+    const changesList = (
+      title: string,
+      items: string[],
+    ): React.ReactElement | null =>
+      items.length === 0 ? null : (
+        <View style={{ marginTop: 12 }}>
+          <Text
+            style={{
+              fontSize: 13.5,
+              lineHeight: 19,
+              fontWeight: "bold",
+              color: palette.text,
+            }}
+          >
+            {title}
+          </Text>
+          {items.map((item, i) => (
+            <View
+              key={i}
+              style={{ flexDirection: "row", marginTop: 4, paddingRight: 8 }}
+            >
+              <Text
+                style={{ fontSize: 13.5, lineHeight: 19, color: palette.text2 }}
+              >
+                {"•  "}
+              </Text>
+              <Text
+                style={{
+                  flex: 1,
+                  fontSize: 13.5,
+                  lineHeight: 19,
+                  color: palette.text2,
+                }}
+              >
+                {item}
+              </Text>
+            </View>
+          ))}
+        </View>
+      );
     const lastCheckedLine = (): string =>
       effective.lastChecked > 0
         ? "Last checked " + formatEpoch(effective.lastChecked)
@@ -4525,6 +4566,10 @@ export function Settings(): React.ReactElement {
             <>
               {headline("Update " + version + " is available")}
               {line("Download it whenever you're ready — nothing downloads on its own.")}
+              {changesList(
+                "What's in this update",
+                changesFor(effective, version),
+              )}
               {buttons(
                 primaryButton("Download and Install", () => void downloadAndInstall()),
               )}
@@ -4542,7 +4587,14 @@ export function Settings(): React.ReactElement {
           <>
             {headline("Update available: " + version)}
             {line(meta.join(" · "))}
-            {effective.notes !== "" ? line(effective.notes, 10) : null}
+            {changesFor(effective, version).length > 0
+              ? changesList(
+                  "What's in this update",
+                  changesFor(effective, version),
+                )
+              : effective.notes !== ""
+                ? line(effective.notes, 10)
+                : null}
             {buttons(
               <>
                 {primaryButton("Download and Install", () => void downloadAndInstall())}
@@ -4558,6 +4610,10 @@ export function Settings(): React.ReactElement {
           <>
             {headline("Downloading system image…")}
             {progressLines()}
+            {changesList(
+              "What's in this update",
+              changesFor(effective, effective.available),
+            )}
             {buttons(secondaryButton("Cancel", () => void cancelUpdate(false), true))}
           </>,
         );
@@ -4591,6 +4647,10 @@ export function Settings(): React.ReactElement {
             {headline("Verifying download…")}
             {line("Checking the signature and fingerprint before anything is installed.")}
             {progressBar()}
+            {changesList(
+              "What's in this update",
+              changesFor(effective, effective.available),
+            )}
           </>,
         );
         break;
@@ -4604,6 +4664,10 @@ export function Settings(): React.ReactElement {
               "Writing the new system to the standby slot. Your current system stays untouched until restart.",
             )}
             {progressBar()}
+            {changesList(
+              "What's in this update",
+              changesFor(effective, effective.available),
+            )}
           </>,
         );
         break;
@@ -4620,6 +4684,10 @@ export function Settings(): React.ReactElement {
                 "Restart to finish — SevynOS will keep reminding you with a badge until you do.",
             )}
             {line(restartPendingDetail(effective), 10)}
+            {changesList(
+              "What's in this update",
+              changesFor(effective, version),
+            )}
             {buttons(
               <>
                 {primaryButton("Restart Now", () => void restartForUpdate())}
@@ -4698,6 +4766,10 @@ export function Settings(): React.ReactElement {
                 " channel",
             )}
             {line(lastCheckedLine(), 2)}
+            {changesList(
+              "What's new in " + effective.version,
+              changesFor(effective, effective.version),
+            )}
             {buttons(primaryButton("Check for Updates", () => void checkForUpdates()))}
           </>,
         );
@@ -4747,6 +4819,10 @@ export function Settings(): React.ReactElement {
               <>
                 {headline("Updated to " + updatedTo)}
                 {line("You're on the latest " + channelLabel(channel) + ".")}
+                {changesList(
+                  "What's new in " + updatedTo,
+                  changesFor(effective, updatedTo),
+                )}
               </>,
             )
           : null}
