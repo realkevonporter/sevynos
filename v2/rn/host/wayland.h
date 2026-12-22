@@ -49,6 +49,7 @@
 #include "file-drag.h"
 #include "genesis-presenter.h"
 #include "key-modifiers.h"
+#include "key-repeat.h"
 #include "lock-client-state.h"
 #include "output-primary.h"
 #include "painter.h"
@@ -1048,6 +1049,14 @@ class Wayland {
   // modifiers event is not used for this: its bitmask needs the
   // keymap to interpret, and the keymap fd is closed unread.
   KeyModifiers modifiers_;
+
+  // Press-and-hold key repeat (key-repeat.h): armed by
+  // onKeyboardKey, timed by the compositor's repeat_info (stored
+  // in onKeyboardRepeatInfo — it used to be discarded, so holding
+  // Backspace deleted one character), fired through keyHandler_
+  // from dispatch() so a repeat is indistinguishable from a
+  // physical press downstream (Terminal, TextInputs, Browser).
+  KeyRepeat keyRepeat_;
 
   PointerHandler pointerHandler_;
   TouchHandler touchHandler_;

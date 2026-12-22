@@ -145,6 +145,10 @@ declare module "react-native" {
     children?: React.ReactNode;
     disabled?: boolean;
     onPress?: () => void;
+    // Host emits onTouchStart (sevyn-fabric.cc), so Pressability
+    // press-in/out are real on SevynOS, not just upstream RN.
+    onPressIn?: () => void;
+    onPressOut?: () => void;
     onLongPress?: () => void;
     accessibilityLabel?: string;
     style?: StyleProp<ViewStyle>;

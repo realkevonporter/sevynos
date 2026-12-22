@@ -639,11 +639,20 @@ class GenesisPresenter {
     int w = 0, h = 0;
   };
   std::vector<ImageTex> images_;
-  // Live camera frame texture: one dedicated texture, re-uploaded
-  // on every present that draws a live frame (the frame changes, so
-  // it must never go through the path-keyed cache above). 0 = not
-  // created yet; deleted in shutdown().
+  // Live frame texture (camera/video/map/web): one dedicated
+  // texture. Storage is allocated once per size — glTexImage2D
+  // reallocates on every call, and doing that per present was a
+  // full-frame GPU realloc + upload even for a still page (the
+  // Browser lag). Same-size frames upload with glTexSubImage2D,
+  // and a frame whose staging pointer is unchanged since the
+  // last upload (the painter double-buffers staging, so pointer
+  // equality means the identical cached frame) skips the upload
+  // entirely. 0 = not created yet; deleted in shutdown().
   uint32_t liveTex_ = 0;
+  int liveTexW_ = 0;
+  int liveTexH_ = 0;
+  const uint8_t* liveTexSrc_ = nullptr;
+  uint64_t liveTexSeq_ = 0;
 
   // Clip stack (surface pixels, y-down). The scissor is the
   // intersection of every entry's rect; entries with radius > 0

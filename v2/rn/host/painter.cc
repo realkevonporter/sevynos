@@ -1366,6 +1366,7 @@ const Painter::ImagePixels* Painter::liveSurfaceScratch(LiveSurface& s) {
   liveImageScratch_.w = img.w;
   liveImageScratch_.h = img.h;
   liveImageScratch_.rgba = img.rgba.data();
+  liveImageScratch_.seq = s.seq;
   return &liveImageScratch_;
 }
 

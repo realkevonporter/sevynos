@@ -119,6 +119,12 @@ class Painter {
   struct ImagePixels {
     int w = 0, h = 0;
     const uint8_t* rgba = nullptr; // w*h*4 straight-alpha RGBA bytes
+    // Live surfaces only: the frame sequence this staging buffer
+    // holds (0 for static images). Lets the presenter skip
+    // re-uploading the identical frame without trusting pointer
+    // equality alone (a freed staging buffer can be realloc'd at
+    // the same address with different pixels).
+    uint64_t seq = 0;
   };
   const ImagePixels* imagePixels(const std::string& path);
 
