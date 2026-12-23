@@ -31,7 +31,7 @@ const GUEST_H = 832;
 // pack 1.0.1) reports ready with no defaultPack. Keep in
 // sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
 const LATEST_PACK_VERSION = "1.0.6";
-const LATEST_PACK_SIZE = 354564165;
+const LATEST_PACK_SIZE = 354565144;
 
 function versionOlder(a: string, b: string): boolean {
   const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
