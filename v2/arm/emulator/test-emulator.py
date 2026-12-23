@@ -304,6 +304,10 @@ phone_tsx = open(os.path.join(HERE, "..", "..", "shell", "src",
                               "PhoneShell.tsx")).read()
 phone_model = open(os.path.join(HERE, "..", "..", "shell", "src",
                                 "phone-shell-model.js")).read()
+guest_builder = open(os.path.join(HERE, "build-guest-image.py")).read()
+check("guest stages sevyn CLI at host exec path",
+      '"usr/local/bin/sevyn"' in guest_builder
+      and "--sevyn-cli" in guest_builder)
 check("phone shell no-passcode tap-to-unlock gate",
       "sevyn lock status" in phone_tsx
       and "Tap to unlock" in phone_tsx

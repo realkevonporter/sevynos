@@ -161,6 +161,12 @@ jobs:
             --manifest-path "$GENESIS_TREE/compositor/Cargo.toml"
           file "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
             | grep -q "ARM aarch64"
+      - name: Build sevyn CLI (aarch64, guest /usr/local/bin/sevyn)
+        run: |
+          gcc -O2 -Wall -Wextra -o "$RUNNER_TEMP/sevyn" \
+            v2/update/sevyn.c -lssl -lcrypto -lz
+          file "$RUNNER_TEMP/sevyn" | grep -q "ARM aarch64"
+          "$RUNNER_TEMP/sevyn" lock status || true
       - name: Build phone shell bundle (phone.hbc)
         run: |
           cd v2/shell && npm ci --ignore-scripts --no-audit --no-fund
@@ -186,6 +192,7 @@ jobs:
             --modules-dir "/lib/modules/$KVER" \
             --genesis "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
             --rn-host "$RUNNER_TEMP/sevyn-rn-host" \
+            --sevyn-cli "$RUNNER_TEMP/sevyn" \
             --phone-hbc "$RUNNER_TEMP/shell-dist/phone.hbc" \
             --busybox "$(command -v busybox)" \
             --out "$RUNNER_TEMP/guest"
