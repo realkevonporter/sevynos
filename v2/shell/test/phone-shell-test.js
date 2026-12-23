@@ -16,6 +16,8 @@ const {
   formatPhoneDate,
   batteryLabel,
   createPasscodeEntry,
+  parsePasscodeStatus,
+  lockTapAction,
 } = require("../src/phone-shell-model");
 
 let passed = 0;
@@ -64,6 +66,32 @@ check("navigation: lock refuses apps, unlock -> home -> app -> home -> lock", ()
   s.lock();
   assert.equal(s.screen, "lock");
   assert.equal(s.app, null);
+});
+
+check("no-passcode unlock: lock status parse + tap action (GF65 2026-12-23)", () => {
+  assert.equal(parsePasscodeStatus("0\npasscode: no\nlocked: no\n"), "unset");
+  assert.equal(parsePasscodeStatus("0\npasscode: yes\nlocked: yes\n"), "set");
+  // Corrupt exits 1 with the field present — field decides.
+  assert.equal(parsePasscodeStatus("1\npasscode: corrupt\nlocked: no\n"), "corrupt");
+  assert.equal(parsePasscodeStatus(""), "unknown");
+  assert.equal(parsePasscodeStatus("ERR exec failed"), "unknown");
+  assert.equal(parsePasscodeStatus("0\nlocked: no\n"), "unknown");
+  assert.equal(parsePasscodeStatus(null), "unknown");
+  // Fresh guest: no passcode, onboarding not done -> onboarding, no pad.
+  assert.equal(lockTapAction("unset", "0"), "onboarding");
+  assert.equal(lockTapAction("unset", null), "onboarding");
+  assert.equal(lockTapAction("unset", "1"), "home");
+  assert.equal(lockTapAction("set", "1"), "pad");
+  assert.equal(lockTapAction("set", "0"), "pad");
+  assert.equal(lockTapAction("corrupt", "1"), "corrupt");
+  assert.equal(lockTapAction("unknown", "0"), "unknown");
+  const s = createPhoneShell();
+  assert.equal(s.startOnboarding(), true);
+  assert.equal(s.screen, "onboarding");
+  assert.equal(s.openApp("messages"), false);
+  assert.equal(s.goHome(), false);
+  assert.equal(s.completeOnboarding(), true);
+  assert.equal(s.screen, "home");
 });
 
 async function telephonyChecks() {

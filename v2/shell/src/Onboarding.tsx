@@ -275,6 +275,10 @@ export interface OnboardingProps {
    * together, so they cannot diverge. */
   mode?: ThemeMode;
   accent?: string | null;
+  /** Surface width (phone shell passes 384); panel caps at
+   * PANEL_WIDTH and shrinks to fit narrow surfaces instead of
+   * clipping off both edges. */
+  width?: number;
 }
 
 // One `sevyn settings get` field, mirroring Shell.tsx's readSetting:
@@ -397,6 +401,8 @@ export interface StepProps {
   /** The live mode + accent, for step chrome. */
   mode: ThemeMode;
   accent: string | null;
+  /** Panel inner width, for steps with fixed-width cards. */
+  width?: number;
 }
 
 export interface StepDef {
@@ -838,6 +844,7 @@ function SevynIdOnboardingStep(props: StepProps): React.ReactElement {
         props.next();
       }}
       onBackToHello={props.back}
+      width={props.width}
     />
   );
 }
@@ -999,6 +1006,11 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
     props.onComplete();
   };
 
+  const panelWidth =
+    props.width && props.width > 0
+      ? Math.min(PANEL_WIDTH, Math.max(280, props.width - 32))
+      : PANEL_WIDTH;
+  const panelPadding = panelWidth < PANEL_WIDTH ? 20 : PANEL_PADDING;
   const step = STEPS[stepIndex];
   const StepComponent = step.component;
   const canContinue = step.canContinue ? step.canContinue(state) : true;
@@ -1010,6 +1022,7 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
     back,
     mode,
     accent,
+    width: panelWidth - panelPadding * 2,
   };
 
   // Dots: one per step in the array — 4 at this head, 11 when the
@@ -1047,10 +1060,10 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
       >
         <View
           style={{
-            width: PANEL_WIDTH,
+            width: panelWidth,
             backgroundColor: PANEL_BG[mode],
             borderRadius: PANEL_RADIUS,
-            padding: PANEL_PADDING,
+            padding: panelPadding,
             flexDirection: "column",
             alignItems: "center",
           }}

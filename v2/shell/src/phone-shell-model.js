@@ -121,6 +121,43 @@ function createPasscodeEntry(verify, nowFn) {
 }
 
 /**
+ * Passcode record state from a `sevyn lock status` exec answer
+ * ("<exit>\npasscode: yes|no|corrupt\nlocked: ..."). The host
+ * verify function existing says NOTHING about whether a passcode
+ * is set (GF65 2026-12-23: fresh emulator guest showed a pad with
+ * no passcode behind it — no digits could ever unlock). Corrupt
+ * answers exit 1 with the field present, so the field decides,
+ * not the exit code alone. Anything unparseable is "unknown" —
+ * never guessed as unset (that would fake-unlock a set device).
+ */
+function parsePasscodeStatus(out) {
+  if (typeof out !== "string" || out.startsWith("ERR")) return "unknown";
+  const nl = out.indexOf("\n");
+  const body = nl < 0 ? out : out.slice(nl + 1);
+  const m = body.match(/(?:^|\n)passcode\s*:\s*([^\s]+)/);
+  if (!m) return "unknown";
+  if (m[1] === "yes") return "set";
+  if (m[1] === "no") return "unset";
+  if (m[1] === "corrupt") return "corrupt";
+  return "unknown";
+}
+
+/**
+ * What a tap on the lock screen does, by passcode state:
+ * set -> pad; unset -> onboarding (first run) or home;
+ * corrupt/unknown -> honest blocked state, never a pad into
+ * the void and never a fake unlock.
+ */
+function lockTapAction(passcodeStatus, onboardingCompleted) {
+  if (passcodeStatus === "set") return "pad";
+  if (passcodeStatus === "unset") {
+    return onboardingCompleted === "1" ? "home" : "onboarding";
+  }
+  if (passcodeStatus === "corrupt") return "corrupt";
+  return "unknown";
+}
+
+/**
  * Phone navigation state machine.
  * lock --unlock--> home --open(app)--> app --home--> home
  * Any state --lock--> lock. Opening an app while locked is refused.
@@ -141,20 +178,32 @@ function createPhoneShell() {
       app = null;
       return true;
     },
+    startOnboarding() {
+      if (screen !== "lock") return false;
+      screen = "onboarding";
+      app = null;
+      return true;
+    },
+    completeOnboarding() {
+      if (screen !== "onboarding") return false;
+      screen = "home";
+      app = null;
+      return true;
+    },
     lock() {
       screen = "lock";
       app = null;
       return true;
     },
     openApp(id) {
-      if (screen === "lock") return false;
+      if (screen === "lock" || screen === "onboarding") return false;
       if (!PHONE_APPS.some((a) => a.id === id)) return false;
       screen = "app";
       app = id;
       return true;
     },
     goHome() {
-      if (screen === "lock") return false;
+      if (screen === "lock" || screen === "onboarding") return false;
       screen = "home";
       app = null;
       return true;
@@ -237,4 +286,4 @@ function createMmcliTelephony(run) {
   });
 }
 
-module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, createPhoneShell, createTelephony, createMmcliTelephony, validNumber };
+module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, parsePasscodeStatus, lockTapAction, createPhoneShell, createTelephony, createMmcliTelephony, validNumber };

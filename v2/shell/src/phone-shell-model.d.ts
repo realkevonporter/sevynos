@@ -31,9 +31,11 @@ export interface PasscodeEntry {
   clear(): void;
 }
 export interface PhoneShellState {
-  readonly screen: "lock" | "home" | "app";
+  readonly screen: "lock" | "onboarding" | "home" | "app";
   readonly app: string | null;
   unlock(): boolean;
+  startOnboarding(): boolean;
+  completeOnboarding(): boolean;
   lock(): boolean;
   openApp(id: string): boolean;
   goHome(): boolean;
@@ -60,6 +62,12 @@ export function createPasscodeEntry(
   verify: ((code: string) => { ok: boolean; retryAfter: number; error?: string }) | null | undefined,
   nowFn?: () => number,
 ): PasscodeEntry;
+export type PasscodeStatus = "set" | "unset" | "corrupt" | "unknown";
+export function parsePasscodeStatus(out: unknown): PasscodeStatus;
+export function lockTapAction(
+  passcodeStatus: PasscodeStatus,
+  onboardingCompleted: string | null | undefined,
+): "pad" | "onboarding" | "home" | "corrupt" | "unknown";
 export function createPhoneShell(): PhoneShellState;
 export function createTelephony(modem: unknown): Telephony;
 export function createMmcliTelephony(run: unknown): Telephony;

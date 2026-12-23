@@ -30,7 +30,7 @@ const GUEST_H = 832;
 // even on an old nightly whose pack-status (old engine in
 // pack 1.0.1) reports ready with no defaultPack. Keep in
 // sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
-const LATEST_PACK_VERSION = "1.0.5";
+const LATEST_PACK_VERSION = "1.0.6";
 const LATEST_PACK_SIZE = 354262043;
 
 function versionOlder(a: string, b: string): boolean {
@@ -256,14 +256,25 @@ export function Emulator(): React.ReactElement {
     status?.lockReady === true &&
     frame?.placeholderLike === false;
   const packInstalled = !!(pack && (pack.installed || pack.version));
-  const latestVersion = pack?.defaultPack?.version || LATEST_PACK_VERSION;
-  const latestSize = pack?.defaultPack?.sizeBytes || LATEST_PACK_SIZE;
+  const latestVersion = LATEST_PACK_VERSION;
+  const latestSize =
+    pack?.defaultPack?.version === LATEST_PACK_VERSION
+      ? pack.defaultPack.sizeBytes || LATEST_PACK_SIZE
+      : LATEST_PACK_SIZE;
+  // The native installer in an older nightly still downloads its
+  // own baked pack, so a newer app-baked pack cannot install
+  // until that nightly is applied — say so instead of offering
+  // an Update button that would reinstall the old pack.
+  const updateNeedsNightly = !!(
+    pack?.defaultPack?.version &&
+    versionOlder(pack.defaultPack.version, LATEST_PACK_VERSION)
+  );
   const packOutdated = !!(
     pack &&
     (pack.outdated || (pack.version && versionOlder(pack.version, latestVersion)))
   );
   const packReady = !!(pack && pack.ready) && !packOutdated;
-  const showPackAction = !packReady || packOutdated;
+  const showPackAction = !packReady || packOutdated || updateNeedsNightly;
   const frameW = 300;
   const frameH = Math.round((frameW * GUEST_H) / GUEST_W);
 
@@ -384,11 +395,13 @@ export function Emulator(): React.ReactElement {
             <Text style={{ color: "#f87171", fontSize: 14 }}>
               {installing
                 ? "Installing pack… downloading + verifying (this takes a while on Wi-Fi)."
-                : packOutdated
-                  ? `Pack ${pack?.version ?? ""} is outdated. Update replaces it with ${latestVersion} — no need to delete the old pack first.`
-                  : (pack && (pack.hint || pack.error)) ||
-                    "The QEMU + guest pack is an on-demand download, " +
-                      "not part of the base image."}
+                : updateNeedsNightly
+                  ? `Pack ${latestVersion} needs the latest nightly first — apply the system update, reboot, then update the pack here.`
+                  : packOutdated
+                    ? `Pack ${pack?.version ?? ""} is outdated. Update replaces it with ${latestVersion} — no need to delete the old pack first.`
+                    : (pack && (pack.hint || pack.error)) ||
+                      "The QEMU + guest pack is an on-demand download, " +
+                        "not part of the base image."}
             </Text>
             {installError ? (
               <Text style={{ color: "#f87171", fontSize: 13, marginTop: 8 }}>
@@ -402,9 +415,12 @@ export function Emulator(): React.ReactElement {
               </Text>
             ) : null}
             <Pressable
-              onPress={() => !installing && !running && void installPack()}
+              onPress={() =>
+                !installing && !running && !updateNeedsNightly && void installPack()
+              }
               style={{
-                backgroundColor: installing || running ? "#374151" : "#0ea5e9",
+                backgroundColor:
+                  installing || running || updateNeedsNightly ? "#374151" : "#0ea5e9",
                 borderRadius: 10,
                 paddingLeft: 16,
                 paddingRight: 16,
@@ -417,9 +433,11 @@ export function Emulator(): React.ReactElement {
               <Text style={{ color: "#f9fafb", fontSize: 15, fontWeight: "600" }}>
                 {installing
                   ? "Installing…"
-                  : running
-                    ? "Stop first to update pack"
-                    : `${packInstalled ? `Update pack to ${latestVersion}` : "Install pack"} (~${Math.round(latestSize / 1000000)} MB)`}
+                  : updateNeedsNightly
+                    ? "Apply nightly first to update pack"
+                    : running
+                      ? "Stop first to update pack"
+                      : `${packInstalled ? `Update pack to ${latestVersion}` : "Install pack"} (~${Math.round(latestSize / 1000000)} MB)`}
               </Text>
             </Pressable>
             {packInstalled && !running ? (
@@ -499,7 +517,8 @@ export function Emulator(): React.ReactElement {
         </View>
 
         <Text style={{ color: "#9ca3af", fontSize: 13, marginTop: 12 }}>
-          Tap the frame to touch the guest. Passcode keys:
+          Tap the frame to touch the guest. A fresh guest has no passcode — tap the frame
+          to unlock into setup. Passcode keys (only if a passcode is set on the guest):
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
           {"1234567890".split("").map((d) => (

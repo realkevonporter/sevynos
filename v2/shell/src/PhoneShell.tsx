@@ -11,6 +11,7 @@ import { Wallpaper } from "./Wallpaper";
 import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
 import { appIconPath } from "./icons";
 import { VectorIcon, batteryIconName } from "./vector-icon";
+import { Onboarding } from "./Onboarding";
 import { getStatusSnapshot, subscribeStatus } from "../../rn/renderer/sevyn-renderer";
 import {
   PHONE_APPS,
@@ -21,7 +22,10 @@ import {
   createTelephony,
   formatPhoneClock,
   formatPhoneDate,
+  lockTapAction,
+  parsePasscodeStatus,
   phoneLayout,
+  type PasscodeStatus,
 } from "./phone-shell-model";
 
 export interface PhoneShellProps {
@@ -42,6 +46,19 @@ function readSetting(key: string): string | null {
   }
 }
 
+// Passcode record state, NOT host-verify availability: a fresh
+// guest has Sevyn.verifyPasscode but no passcode set, and showing
+// a pad then is a dead end (GF65 2026-12-23, pack 1.0.5).
+function readPasscodeStatus(): PasscodeStatus {
+  try {
+    return parsePasscodeStatus(Sevyn.exec("sevyn lock status"));
+  } catch {
+    return "unknown";
+  }
+}
+
+const LOCK_STATUS_MAX_RETRIES = 5;
+
 export function PhoneShell(props: PhoneShellProps): React.ReactElement {
   const mode = props.mode ?? "dark";
   const colors = colorsFor(mode);
@@ -61,6 +78,10 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
   const [now, setNow] = React.useState(() => new Date());
   const [padShown, setPadShown] = React.useState(false);
   const [padMessage, setPadMessage] = React.useState("");
+  const [passcodeStatus, setPasscodeStatus] =
+    React.useState<PasscodeStatus>(readPasscodeStatus);
+  const [lockAttempts, setLockAttempts] = React.useState(0);
+  const prevScreenRef = React.useRef(shell.screen);
   const status = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot) as Record<
     string,
     string | undefined
@@ -78,12 +99,58 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
     return () => clearTimeout(timer);
   }, [now]);
 
+  // Re-read the passcode record every time the lock engages, so a
+  // passcode set during onboarding (or cleared in recovery) is
+  // honoured on the next lock instead of a stale mount-time read.
+  React.useEffect(() => {
+    if (shell.screen === "lock" && prevScreenRef.current !== "lock") {
+      setPadShown(false);
+      setPadMessage("");
+      setLockAttempts(0);
+      setPasscodeStatus(readPasscodeStatus());
+    }
+    prevScreenRef.current = shell.screen;
+  });
+
+  // Unknown (exec bridge not up yet at boot): bounded retry, then
+  // an honest unavailable state with tap-to-retry. Never unlock
+  // on a guess.
+  React.useEffect(() => {
+    if (shell.screen !== "lock") return;
+    if (passcodeStatus !== "unknown") return;
+    if (lockAttempts >= LOCK_STATUS_MAX_RETRIES) return;
+    const timer = setTimeout(() => {
+      setLockAttempts((a) => a + 1);
+      setPasscodeStatus(readPasscodeStatus());
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [passcodeStatus, lockAttempts, shell.screen]);
+
+  const tapLock = () => {
+    const action = lockTapAction(passcodeStatus, readSetting("onboardingCompleted"));
+    if (action === "pad") {
+      setPadShown(true);
+    } else if (action === "onboarding") {
+      shell.startOnboarding();
+    } else if (action === "home") {
+      shell.unlock();
+    } else if (action === "unknown") {
+      // Tap-to-retry after the bounded retries are exhausted.
+      setLockAttempts(0);
+      setPasscodeStatus(readPasscodeStatus());
+    }
+    // corrupt: stay locked; the recovery guidance is on screen
+    // and a re-read happens on the next lock engage.
+    rerender();
+  };
+
   const pressDigit = (d: string) => {
     const res = passcodeRef.current.press(d);
     if (res.state === "unlocked") {
       setPadMessage("");
       setPadShown(false);
-      shell.unlock();
+      if (readSetting("onboardingCompleted") === "1") shell.unlock();
+      else shell.startOnboarding();
     } else if (res.state === "wrong") {
       setPadMessage(
         res.retryAfter && res.retryAfter > 0
@@ -185,24 +252,42 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
           {formatPhoneDate(now)}
         </Text>
         <Text style={{ color: colors.textPrimary, fontSize: 72 }}>{formatPhoneClock(now)}</Text>
-        {!padShown ? (
-          <Pressable
-            onPress={() => {
-              if (passcodeRef.current.available) setPadShown(true);
-              else shell.unlock();
-              rerender();
-            }}
-            style={{
-              height: layout.touchTarget,
-              alignItems: "center",
-              justifyContent: "center",
-              marginTop: 120,
-            }}
-          >
-            <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>
-              {passcodeRef.current.available ? "Tap to enter passcode" : "Tap to unlock"}
-            </Text>
-          </Pressable>
+        {!padShown || passcodeStatus !== "set" ? (
+          <View style={{ alignItems: "center", marginTop: 120, paddingLeft: 32, paddingRight: 32 }}>
+            <Pressable
+              onPress={tapLock}
+              style={{
+                height: layout.touchTarget,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>
+                {passcodeStatus === "set"
+                  ? "Tap to enter passcode"
+                  : passcodeStatus === "unset"
+                    ? "Tap to unlock"
+                    : passcodeStatus === "corrupt"
+                      ? "Passcode record damaged"
+                      : lockAttempts >= LOCK_STATUS_MAX_RETRIES
+                        ? "Passcode status unavailable — tap to retry"
+                        : "Checking passcode…"}
+              </Text>
+            </Pressable>
+            {passcodeStatus === "corrupt" ? (
+              <Text
+                style={{
+                  color: colors.textSecondary,
+                  fontSize: 14,
+                  textAlign: "center",
+                  marginTop: 16,
+                }}
+              >
+                Recovery: reboot with sevyn.recovery=1, run `sevyn lock
+                clear-passcode`, then set a new passcode in Settings.
+              </Text>
+            ) : null}
+          </View>
         ) : (
           <View style={{ alignItems: "center", marginTop: 24 }}>
             <Text style={{ color: colors.textPrimary, fontSize: 20 }}>
@@ -257,6 +342,27 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
             </View>
           </View>
         )}
+      </View>
+    );
+  } else if (shell.screen === "onboarding") {
+    body = (
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: layout.statusBarHeight,
+          width: layout.width,
+          height: layout.height - layout.statusBarHeight,
+        }}
+      >
+        <Onboarding
+          mode={mode}
+          width={layout.width}
+          onComplete={() => {
+            shell.completeOnboarding();
+            rerender();
+          }}
+        />
       </View>
     );
   } else if (shell.screen === "app" && shell.app) {

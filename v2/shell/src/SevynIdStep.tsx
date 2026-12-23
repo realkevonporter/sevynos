@@ -105,6 +105,8 @@ export interface SevynIdStepProps {
    *  stored furthest step still says "2", so a power-off here
    *  re-opens the ID step, the skeleton's resume rule). */
   onBackToHello: () => void;
+  /** Available width (phone onboarding); card caps at 480. */
+  width?: number;
 }
 
 type IdMode = "create" | "signin";
@@ -277,7 +279,7 @@ export function SevynIdStep(props: SevynIdStepProps): React.ReactElement {
       >
         <View
           style={{
-            width: 480,
+            width: props.width && props.width > 0 ? Math.min(480, props.width) : 480,
             backgroundColor: CARD_BACKGROUND,
             borderRadius: 12,
             padding: 32,

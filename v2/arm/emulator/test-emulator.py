@@ -295,7 +295,21 @@ check("app baked latest + update/delete buttons",
       "LATEST_PACK_VERSION" in app_tsx
       and "Update pack to" in app_tsx
       and "Delete pack" in app_tsx
-      and emu.DEFAULT_PACKS["x86_64"]["version"] in app_tsx)
+      and emu.DEFAULT_PACKS["x86_64"]["version"] in app_tsx
+      and "fresh guest has no passcode" in app_tsx
+      and "Apply nightly first to update pack" in app_tsx)
+# No-passcode guest (GF65 2026-12-23): PhoneShell must gate the
+# pad on the passcode record, not host-verify availability.
+phone_tsx = open(os.path.join(HERE, "..", "..", "shell", "src",
+                              "PhoneShell.tsx")).read()
+phone_model = open(os.path.join(HERE, "..", "..", "shell", "src",
+                                "phone-shell-model.js")).read()
+check("phone shell no-passcode tap-to-unlock gate",
+      "sevyn lock status" in phone_tsx
+      and "Tap to unlock" in phone_tsx
+      and "parsePasscodeStatus" in phone_model
+      and "lockTapAction" in phone_model
+      and "startOnboarding" in phone_model)
 
 # --- guest builder: module resolution + cpio ------------------------
 import importlib.util
