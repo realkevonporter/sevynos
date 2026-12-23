@@ -30919,11 +30919,11 @@ static int cmd_web(int argc, char **argv)
  * pack-not-installed, never a fake success. */
 #define EMU_PACK_DIR "/var/lib/sevyn/packs/arm-emulator"
 #if defined(__x86_64__)
-#define EMU_DEFAULT_PACK_VERSION "1.0.4"
+#define EMU_DEFAULT_PACK_VERSION "1.0.5"
 #define EMU_DEFAULT_PACK_URL \
-    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.4-x86_64.tar.gz"
-#define EMU_DEFAULT_PACK_SHA256 "2f83729e3086e92b22fcdba9125e84eb4417d7f47f13a8d3bd0703b6e2f08a41"
-#define EMU_DEFAULT_PACK_SIZE 353735258
+    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.5-x86_64.tar.gz"
+#define EMU_DEFAULT_PACK_SHA256 "b2654cc1d40da819c6f1288013786324f25bf86a6cc161633b3c1ae8eda7b58f"
+#define EMU_DEFAULT_PACK_SIZE 354262043
 #endif
 
 static const char *emu_pack_dir(void)
@@ -31068,46 +31068,60 @@ static int emu_pack_status_native(void)
     return 0;
 }
 
-/* remove-pack: delete pack + .old/.staging, refuse while a
- * guest runs (QEMU executes from the pack). Profiles stay. */
-static int emu_remove_pack_native(void)
+/* First profile whose QEMU is actually running, or NULL.
+ * install-pack/remove-pack replace/delete the tree QEMU
+ * executes from: updating under a running guest leaves the
+ * OLD guest up while pack status reads the new version
+ * (GF65 2026-12-23, pack 1.0.4) — both refuse. */
+static const char *emu_running_guest(char *name, size_t name_len)
 {
     const char *home = env_or("SEVYN_EMULATOR_HOME",
                               "/var/lib/sevyn/emulators");
     DIR *d = opendir(home);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (e->d_name[0] == '.') continue;
-            char state[1300];
-            snprintf(state, sizeof(state), "%s/%s/state.json",
-                     home, e->d_name);
-            FILE *f = fopen(state, "r");
-            if (!f) continue;
-            char buf[4096];
-            size_t got = fread(buf, 1, sizeof(buf) - 1, f);
-            fclose(f);
-            buf[got] = '\0';
-            const char *pp = strstr(buf, "\"pid\"");
-            long pid = pp ? strtol(strchr(pp, ':') + 1, NULL, 10) : 0;
-            if (pid <= 0 || kill((pid_t)pid, 0) != 0) continue;
-            char proc[128], cmd[512] = "";
-            snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
-            FILE *cf = fopen(proc, "r");
-            if (cf) {
-                size_t cg = fread(cmd, 1, sizeof(cmd) - 1, cf);
-                fclose(cf);
-                for (size_t i = 0; i < cg; i++)
-                    if (cmd[i] == '\0') cmd[i] = ' ';
-            }
-            if (!cf || strstr(cmd, "qemu-system-aarch64")) {
-                closedir(d);
-                printf("{\"error\":\"stop emulator %s before "
-                       "deleting the pack\"}\n", e->d_name);
-                return 1;
-            }
+    if (!d) return NULL;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char state[1300];
+        snprintf(state, sizeof(state), "%s/%s/state.json",
+                 home, e->d_name);
+        FILE *f = fopen(state, "r");
+        if (!f) continue;
+        char buf[4096];
+        size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[got] = '\0';
+        const char *pp = strstr(buf, "\"pid\"");
+        long pid = pp ? strtol(strchr(pp, ':') + 1, NULL, 10) : 0;
+        if (pid <= 0 || kill((pid_t)pid, 0) != 0) continue;
+        char proc[128], cmd[512] = "";
+        snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
+        FILE *cf = fopen(proc, "r");
+        if (cf) {
+            size_t cg = fread(cmd, 1, sizeof(cmd) - 1, cf);
+            fclose(cf);
+            for (size_t i = 0; i < cg; i++)
+                if (cmd[i] == '\0') cmd[i] = ' ';
         }
-        closedir(d);
+        if (!cf || strstr(cmd, "qemu-system-aarch64")) {
+            snprintf(name, name_len, "%s", e->d_name);
+            closedir(d);
+            return name;
+        }
+    }
+    closedir(d);
+    return NULL;
+}
+
+/* remove-pack: delete pack + .old/.staging, refuse while a
+ * guest runs (QEMU executes from the pack). Profiles stay. */
+static int emu_remove_pack_native(void)
+{
+    char running[256];
+    if (emu_running_guest(running, sizeof(running))) {
+        printf("{\"error\":\"stop emulator %s before "
+               "deleting the pack\"}\n", running);
+        return 1;
     }
     const char *pack = emu_pack_dir();
     char old[1200], staging[1200];
@@ -31130,6 +31144,13 @@ static int emu_remove_pack_native(void)
  * updates once the pack's python exists). */
 static int emu_install_pack_native(int argc, char **argv)
 {
+    char running[256];
+    if (emu_running_guest(running, sizeof(running))) {
+        printf("{\"error\":\"stop emulator %s before "
+               "updating the pack (a running guest keeps "
+               "executing the old pack)\"}\n", running);
+        return 1;
+    }
     const char *source = NULL;
     const char *sha = NULL;
     for (int i = 1; i < argc; i++) {

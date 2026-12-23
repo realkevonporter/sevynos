@@ -26,6 +26,8 @@ on:
       - "v2/apps/make-bundles.py"
       - "v2/update/sevyn.c"
       - "v2/rn/host/build-host.sh"
+      - "v2/rn/host/wayland.cc"
+      - "v2/rn/host/wayland.h"
       - ".github/workflows/v2-emulator.yml"
   pull_request:
     paths:
@@ -36,6 +38,8 @@ on:
       - "v2/apps/make-bundles.py"
       - "v2/update/sevyn.c"
       - "v2/rn/host/build-host.sh"
+      - "v2/rn/host/wayland.cc"
+      - "v2/rn/host/wayland.h"
       - ".github/workflows/v2-emulator.yml"
 
 concurrency:

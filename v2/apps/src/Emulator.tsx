@@ -30,8 +30,8 @@ const GUEST_H = 832;
 // even on an old nightly whose pack-status (old engine in
 // pack 1.0.1) reports ready with no defaultPack. Keep in
 // sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
-const LATEST_PACK_VERSION = "1.0.4";
-const LATEST_PACK_SIZE = 353735258;
+const LATEST_PACK_VERSION = "1.0.5";
+const LATEST_PACK_SIZE = 354262043;
 
 function versionOlder(a: string, b: string): boolean {
   const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
@@ -54,10 +54,31 @@ interface EmuStatus {
   // null/undefined = booting or old pack, not yet known.
   displayActive?: boolean | null;
   renderer?: string | null;
+  bootId?: string | null;
+  packVersion?: string | null;
   hint?: string;
   perfLabel?: string;
   error?: string;
   lastError?: string;
+}
+
+interface FrameStatus {
+  path?: string;
+  placeholderLike?: boolean;
+  displayActive?: boolean | null;
+  lockReady?: boolean;
+  renderer?: string | null;
+  bootId?: string | null;
+  packVersion?: string | null;
+  error?: string;
+}
+
+interface LogStatus {
+  lines?: string[];
+  renderer?: string | null;
+  bootId?: string | null;
+  packVersion?: string | null;
+  error?: string;
 }
 
 interface PackStatus {
@@ -121,6 +142,9 @@ export function Emulator(): React.ReactElement {
   const [installError, setInstallError] = React.useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [actionError, setActionError] = React.useState<string | null>(null);
+  const [frame, setFrame] = React.useState<FrameStatus | null>(null);
+  const [log, setLog] = React.useState<LogStatus | null>(null);
+  const [showLog, setShowLog] = React.useState(false);
   const frameCounter = React.useRef(0);
 
   const refresh = React.useCallback(async () => {
@@ -132,11 +156,21 @@ export function Emulator(): React.ReactElement {
     setStatus(s);
     if (s && s.running) {
       // Rotate frame filenames: the host image cache is keyed by
-      // path, so a fresh path is a fresh frame.
+      // path, so a fresh path is a fresh frame. The frame verdict
+      // is consumed, never discarded (GF65 2026-12-23: serial
+      // claimed lock-ready, frame was QEMU's placeholder, and
+      // the app printed "phone lock screen up" from serial only).
       const n = frameCounter.current++ % 4;
       const out = `/var/lib/sevyn/emulators/${PROFILE}/frame-${n}.png`;
-      const f = await emu<{ path?: string }>(`frame ${PROFILE} --out ${out}`);
-      if (f && f.path) setFramePath(f.path);
+      const f = await emu<FrameStatus>(`frame ${PROFILE} --out ${out}`);
+      if (f && f.path) {
+        setFramePath(f.path);
+        setFrame(f);
+      }
+      const l = await emu<LogStatus>(`log ${PROFILE} --lines 40`);
+      if (l && l.lines) setLog(l);
+    } else {
+      setFrame(null);
     }
   }, []);
 
@@ -210,7 +244,17 @@ export function Emulator(): React.ReactElement {
   };
 
   const running = !!(status && status.running);
-  const displayInactive = running && status?.displayActive === false;
+  // Believe the frame over serial: a placeholder frame is never
+  // "lock screen up", whatever the serial verdict claims.
+  const placeholder = running && frame?.placeholderLike === true;
+  const displayInactive =
+    running && (status?.displayActive === false || frame?.displayActive === false);
+  const lockUp =
+    running &&
+    !placeholder &&
+    !displayInactive &&
+    status?.lockReady === true &&
+    frame?.placeholderLike === false;
   const packInstalled = !!(pack && (pack.installed || pack.version));
   const latestVersion = pack?.defaultPack?.version || LATEST_PACK_VERSION;
   const latestSize = pack?.defaultPack?.sizeBytes || LATEST_PACK_SIZE;
@@ -351,10 +395,16 @@ export function Emulator(): React.ReactElement {
                 {`Install failed: ${installError}`}
               </Text>
             ) : null}
+            {running ? (
+              <Text style={{ color: "#fbbf24", fontSize: 13, marginTop: 8 }}>
+                Stop the emulator first — updating the pack while the guest is running
+                would leave the old guest up under the new pack version.
+              </Text>
+            ) : null}
             <Pressable
-              onPress={() => !installing && void installPack()}
+              onPress={() => !installing && !running && void installPack()}
               style={{
-                backgroundColor: installing ? "#374151" : "#0ea5e9",
+                backgroundColor: installing || running ? "#374151" : "#0ea5e9",
                 borderRadius: 10,
                 paddingLeft: 16,
                 paddingRight: 16,
@@ -367,7 +417,9 @@ export function Emulator(): React.ReactElement {
               <Text style={{ color: "#f9fafb", fontSize: 15, fontWeight: "600" }}>
                 {installing
                   ? "Installing…"
-                  : `${packInstalled ? `Update pack to ${latestVersion}` : "Install pack"} (~${Math.round(latestSize / 1000000)} MB)`}
+                  : running
+                    ? "Stop first to update pack"
+                    : `${packInstalled ? `Update pack to ${latestVersion}` : "Install pack"} (~${Math.round(latestSize / 1000000)} MB)`}
               </Text>
             </Pressable>
             {packInstalled && !running ? (
@@ -399,9 +451,11 @@ export function Emulator(): React.ReactElement {
                 running
                   ? displayInactive
                     ? "display inactive — guest display never turned on. Tap Stop, then Start to retry."
-                    : status?.lockReady
+                    : lockUp
                       ? "phone lock screen up"
-                      : "booting (TCG takes minutes)"
+                      : placeholder && status?.lockReady
+                        ? "display not active yet — frame is still the placeholder, waiting for first present"
+                        : "booting (TCG takes minutes)"
                   : "stopped"
               }`}
             </Text>
@@ -491,6 +545,35 @@ export function Emulator(): React.ReactElement {
               ),
             ).join("\n")}
           </Text>
+        ) : null}
+
+        <Pressable
+          onPress={() => setShowLog(!showLog)}
+          style={{
+            backgroundColor: "#1f2937",
+            borderRadius: 10,
+            paddingLeft: 14,
+            paddingRight: 14,
+            paddingTop: 9,
+            paddingBottom: 9,
+            marginTop: 16,
+            alignSelf: "flex-start",
+          }}
+        >
+          <Text style={{ color: "#f9fafb", fontSize: 14 }}>
+            {showLog ? "Hide serial log" : "Show serial log"}
+          </Text>
+        </Pressable>
+        {showLog ? (
+          <View style={{ marginTop: 10 }}>
+            <Text style={{ color: "#9ca3af", fontSize: 12 }}>
+              {`renderer=${log?.renderer || status?.renderer || "unknown"} boot=${log?.bootId || status?.bootId || "unknown"} pack=${log?.packVersion || status?.packVersion || pack?.version || "unknown"}`}
+            </Text>
+            <Text style={{ color: "#6b7280", fontSize: 11, marginTop: 6 }}>
+              {(log?.lines || []).slice(-25).join("\n") ||
+                "No serial log yet — Start the emulator first."}
+            </Text>
+          </View>
         ) : null}
 
         <Text style={{ color: "#6b7280", fontSize: 12, marginTop: 16 }}>

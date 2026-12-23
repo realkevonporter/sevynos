@@ -46,6 +46,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+import uuid
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -65,11 +66,11 @@ PHONE_W, PHONE_H = 384, 832
 # sha256; this table is the dev/CI fallback from a checkout.
 DEFAULT_PACKS = {
     "x86_64": {
-        "version": "1.0.4",
+        "version": "1.0.5",
         "url": "https://api.sevynos.org/packs/"
-               "arm-emulator-pack-1.0.4-x86_64.tar.gz",
-        "sha256": "2f83729e3086e92b22fcdba9125e84eb4417d7f47f13a8d3bd0703b6e2f08a41",
-        "sizeBytes": 353735258,
+               "arm-emulator-pack-1.0.5-x86_64.tar.gz",
+        "sha256": "b2654cc1d40da819c6f1288013786324f25bf86a6cc161633b3c1ae8eda7b58f",
+        "sizeBytes": 354262043,
     },
 }
 
@@ -267,8 +268,15 @@ def create_profile(pid_, disk_gib=4, memory_mib=2048, cpus=2):
     return profile
 
 
-def qemu_argv(pack, pid_, profile):
-    """The exact QEMU command line for a profile (unit-tested)."""
+def qemu_argv(pack, pid_, profile, boot_id=None, pack_version=None):
+    """The exact QEMU command line for a profile (unit-tested).
+
+    boot_id/pack_version ride the kernel cmdline so the guest
+    echoes them on serial (SEVYN_EMULATOR_INIT boot=… pack=…):
+    a verdict is only ever read against the boot that produced
+    it, never a previous guest's leftover serial log (GF65
+    2026-12-23: pack updated under a running old guest, status
+    read the new pack + the old guest's lock-ready)."""
     d = profile_dir(pid_)
     acc, _ = accel()
     qemu = os.path.join(pack, "bin/qemu-system-aarch64")
@@ -283,7 +291,10 @@ def qemu_argv(pack, pid_, profile):
         "-kernel", os.path.join(pack, "guest/Image"),
         "-initrd", os.path.join(pack, "guest/initramfs.cpio.gz"),
         "-append", ("console=ttyAMA0 earlycon root=/dev/ram0 rw "
-                    "sevyn.shell=phone sevyn.emulator=1"),
+                    "sevyn.shell=phone sevyn.emulator=1"
+                    + (f" sevyn.emulator_boot={boot_id}" if boot_id else "")
+                    + (f" sevyn.emulator_pack={pack_version}"
+                       if pack_version else "")),
         "-device", f"virtio-gpu-pci,xres={profile['width']},yres={profile['height']}",
         "-device", "virtio-tablet-pci",
         "-device", "virtio-keyboard-pci",
@@ -326,6 +337,46 @@ def running_pid(pid_):
     except OSError:
         pass
     return pid
+
+
+def load_state(pid_):
+    path = os.path.join(profile_dir(pid_), "state.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def running_guests():
+    """Ids of every profile whose QEMU is actually running."""
+    home = emulator_home()
+    if not os.path.isdir(home):
+        return []
+    return [pid_ for pid_ in sorted(os.listdir(home))
+            if ID_RE.match(pid_) and load_profile(pid_)
+            and running_pid(pid_)]
+
+
+def refuse_while_running(action):
+    """install-pack/remove-pack replace/delete the tree QEMU
+    executes from. Updating under a running guest leaves the
+    OLD guest running while pack status reads the new version
+    (GF65 2026-12-23, pack 1.0.4) — refuse, honestly."""
+    for pid_ in running_guests():
+        raise ValueError(
+            f"stop emulator {pid_!r} before {action} the pack "
+            "(a running guest keeps executing the old pack)")
+
+
+def rotate_log(pid_, name):
+    """serial.log/qemu.log -> <name>.prev (one generation), so a
+    fresh start never inherits the previous boot's verdicts."""
+    path = os.path.join(profile_dir(pid_), name)
+    try:
+        os.replace(path, path + ".prev")
+    except OSError:
+        pass
 
 
 def qemu_log_tail(pid_, lines=12):
@@ -375,14 +426,23 @@ def start(pid_, pack):
             os.unlink(os.path.join(d, sock))
         except OSError:
             pass
-    argv = qemu_argv(pack, pid_, profile)
+    # Fresh boot, fresh logs: rotate serial/qemu so no verdict
+    # from a previous guest (or previous pack) can be read as
+    # this boot's. The boot id binds state <-> serial markers.
+    rotate_log(pid_, "serial.log")
+    rotate_log(pid_, "qemu.log")
+    boot_id = uuid.uuid4().hex[:12]
+    pack_version = status.get("version")
+    argv = qemu_argv(pack, pid_, profile, boot_id=boot_id,
+                     pack_version=pack_version)
     env = qemu_env(pack)
     log = open(os.path.join(d, "qemu.log"), "ab")
     proc = subprocess.Popen(argv, stdout=log, stderr=log, env=env,
                             start_new_session=True)
     acc, label = accel()
     state = {"pid": proc.pid, "started": int(time.time()), "accel": acc,
-             "perfLabel": label, "argv": argv}
+             "perfLabel": label, "argv": argv, "bootId": boot_id,
+             "packVersion": pack_version}
     with open(os.path.join(d, "state.json"), "w") as f:
         json.dump(state, f, indent=2)
     # Wait for the VNC socket so the app can attach immediately;
@@ -400,7 +460,8 @@ def start(pid_, pack):
             break
         time.sleep(0.1)
     return {"id": pid_, "running": True, "pid": proc.pid, "accel": acc,
-            "perfLabel": label,
+            "perfLabel": label, "bootId": boot_id,
+            "packVersion": pack_version,
             "vncSocket": os.path.join(d, "vnc.sock")}
 
 
@@ -467,40 +528,118 @@ def stop(pid_, force=False):
     return {"id": pid_, "running": False}
 
 
-def parse_serial_status(data):
-    """Boot/display verdict from guest serial markers.
+def parse_serial_status(data, expected_boot=None):
+    """Boot/display verdict from guest serial markers, read
+    sequentially (GF65 2026-12-23: status lied twice over).
 
-    lockReady only when LOCK_READY is the latest verdict (an
-    older pack emitted it regardless of renderer/scanout; pack
-    1.0.4 guest init gates it on Genesis renderer=gles).
-    displayActive: True on lock-ready, False when the guest
-    declared DISPLAY_INACTIVE (Pixman/failsafe/no READY — the
-    frame is QEMU's "Display output is not active."
-    placeholder), None while booting / unknown (old pack)."""
+    - SEVYN_EMULATOR_INIT (a new boot — fresh start OR Reset,
+      which appends to the same serial file) resets the
+      verdict: an old LOCK_READY never survives a reboot.
+    - GUEST_EXITED / LOCK_FAILED clear lockReady.
+    - When expected_boot is known, markers from a different
+      boot id (leftover serial from a previous guest/pack)
+      are ignored; old-pack markers with no boot id at all
+      still count (no binding existed to check).
+    lockReady only when LOCK_READY is the latest verdict for
+    this boot. displayActive: True on lock-ready, False when
+    the guest declared DISPLAY_INACTIVE, None while booting."""
     text = data.decode(errors="replace") if isinstance(data, bytes) else data
-    lock_idx = text.rfind(LOCK_READY_MARKER)
-    inactive_idx = text.rfind(DISPLAY_INACTIVE_MARKER)
+    lock_ready = False
+    display_active = None
     renderer = None
-    for m in re.finditer(
+    boot_id = None
+    pack_version = None
+    for line in text.splitlines():
+        if "SEVYN_EMULATOR_INIT" in line:
+            m = re.search(r"\bboot=([A-Za-z0-9-]+)", line)
+            boot_id = m.group(1) if m else None
+            m = re.search(r"\bpack=([0-9][0-9A-Za-z.-]*)", line)
+            pack_version = m.group(1) if m else pack_version
+            lock_ready = False
+            display_active = None
+            renderer = None
+            continue
+        # Markers bound to another boot never describe this one.
+        m = re.search(r"\bboot=([A-Za-z0-9-]+)", line)
+        line_boot = m.group(1) if m else None
+        bound = line_boot or boot_id
+        if expected_boot and bound and bound != expected_boot:
+            continue
+        m = re.search(
             r"SEVYN_EMULATOR_(?:GENESIS|DISPLAY_INACTIVE|LOCK_READY)"
-            r"[^\n]*?renderer=([a-z]+)", text):
-        renderer = m.group(1)
-    if inactive_idx > lock_idx:
-        return {"lockReady": False, "displayActive": False,
-                "renderer": renderer}
-    if lock_idx >= 0:
-        return {"lockReady": True, "displayActive": True,
-                "renderer": renderer}
-    return {"lockReady": False, "displayActive": None,
-            "renderer": renderer}
+            r"[^\n]*?renderer=([a-z]+)", line)
+        if m:
+            renderer = m.group(1)
+        if DISPLAY_INACTIVE_MARKER in line:
+            lock_ready = False
+            display_active = False
+        elif LOCK_READY_MARKER in line:
+            lock_ready = True
+            display_active = True
+        elif ("SEVYN_EMULATOR_GUEST_EXITED" in line
+              or "SEVYN_EMULATOR_LOCK_FAILED" in line):
+            lock_ready = False
+            if display_active is True:
+                display_active = None
+    return {"lockReady": lock_ready, "displayActive": display_active,
+            "renderer": renderer, "bootId": boot_id,
+            "packVersion": pack_version}
 
 
 def serial_status(pid_):
     serial = os.path.join(profile_dir(pid_), "serial.log")
+    state = load_state(pid_)
+    expected = state.get("bootId")
     if os.path.isfile(serial):
         with open(serial, "rb") as f:
-            return parse_serial_status(f.read())
-    return parse_serial_status(b"")
+            data = f.read()
+        # After Reset/Power the same QEMU appends to the same
+        # serial file; only bytes past the reset offset describe
+        # the new boot. Without this, status reads the pre-reset
+        # LOCK_READY as "lock screen up" through the whole reboot.
+        offset = state.get("serialOffset") or 0
+        if 0 < offset <= len(data):
+            data = data[offset:]
+        return parse_serial_status(data, expected_boot=expected)
+    return parse_serial_status(b"", expected_boot=expected)
+
+
+def reset_guest(pid_, verb, pack=None):
+    """Reset = stop + fresh start (new bootId, rotated logs).
+    QMP system_reset cannot reboot this guest: QEMU runs with
+    -no-reboot (so guest poweroff exits instead of looping),
+    and system_reset under -no-reboot exits QEMU outright —
+    Reset killed the guest and status read stopped, not
+    booting (masked proof, 2026-12-23). Power = QMP
+    system_powerdown + verdict offset, so status is honestly
+    booting from the tap, not from whenever the guest next
+    prints INIT."""
+    if verb == "reset":
+        if not running_pid(pid_):
+            raise ValueError(f"emulator {pid_!r} is not running")
+        stop(pid_, force=True)
+        result = start(pid_, pack or pack_dir())
+        result["sent"] = "reset"
+        result["lockReady"] = False
+        result["displayActive"] = None
+        return result
+    if not running_pid(pid_):
+        raise ValueError(f"emulator {pid_!r} is not running")
+    serial = os.path.join(profile_dir(pid_), "serial.log")
+    offset = os.path.getsize(serial) if os.path.isfile(serial) else 0
+    qmp = Qmp(pid_)
+    try:
+        qmp.execute("system_powerdown" if verb == "power"
+                    else "system_reset")
+    finally:
+        qmp.close()
+    state = load_state(pid_)
+    state["serialOffset"] = offset
+    state["resetAt"] = int(time.time())
+    with open(os.path.join(profile_dir(pid_), "state.json"), "w") as f:
+        json.dump(state, f, indent=2)
+    return {"id": pid_, "sent": verb, "bootId": state.get("bootId"),
+            "lockReady": False, "displayActive": None}
 
 
 def status(pid_):
@@ -509,12 +648,19 @@ def status(pid_):
         return {"id": pid_, "exists": False}
     pid = running_pid(pid_)
     boot = serial_status(pid_)
+    state = load_state(pid_)
     acc, label = accel()
     result = {"id": pid_, "exists": True, "running": bool(pid), "pid": pid,
               "width": profile["width"], "height": profile["height"],
-              "lockReady": boot["lockReady"],
-              "displayActive": boot["displayActive"],
+              # A stopped guest is never lock-ready, whatever its
+              # last serial verdict said.
+              "lockReady": bool(pid) and boot["lockReady"],
+              "displayActive": boot["displayActive"] if pid else None,
               "renderer": boot["renderer"],
+              "bootId": state.get("bootId") or boot.get("bootId"),
+              "packVersion": (state.get("packVersion")
+                              or boot.get("packVersion")),
+              "started": state.get("started"),
               "accel": acc, "perfLabel": label}
     if pid and boot["displayActive"] is False:
         result["hint"] = ("Display output is not active (Genesis "
@@ -665,10 +811,15 @@ def frame(pid_, out_path):
         # Serial claims lock-ready but the frame is the QEMU
         # placeholder: believe the frame.
         display_active = False
+    state = load_state(pid_)
     return {"id": pid_, "path": out_path, "width": w, "height": h,
             "nonBlankSamples": nonzero, "brightSamples": bright,
             "source": source, "placeholderLike": placeholder,
             "displayActive": display_active,
+            "lockReady": boot["lockReady"] and not placeholder,
+            "bootId": state.get("bootId") or boot.get("bootId"),
+            "packVersion": (state.get("packVersion")
+                            or boot.get("packVersion")),
             "renderer": boot["renderer"]}
 
 
@@ -709,12 +860,7 @@ def remove_pack(pack):
     """Delete the installed pack (+ .old/.staging leftovers).
     Refuses while any guest is running — QEMU executes from
     the pack. Profiles/guest data are untouched."""
-    home = emulator_home()
-    if os.path.isdir(home):
-        for pid_ in sorted(os.listdir(home)):
-            if load_profile(pid_) and running_pid(pid_):
-                raise ValueError(
-                    f"stop emulator {pid_!r} before deleting the pack")
+    refuse_while_running("deleting")
     removed = []
     for path in (pack, pack + ".old", pack + ".staging"):
         if os.path.isdir(path):
@@ -729,7 +875,11 @@ def remove_pack(pack):
 
 def install_pack(source, sha256, pack):
     """Download/copy a pack tarball, verify sha256, install atomically.
-    source=None installs the baked default pack for this host arch."""
+    source=None installs the baked default pack for this host arch.
+    Refuses while any guest is running (GF65 2026-12-23: updating
+    1.0.3->1.0.4 under a running guest left the old guest up while
+    status read 1.0.4) — checked before any download."""
+    refuse_while_running("updating")
     source, sha256 = resolve_install(source, sha256)
     os.makedirs(os.path.dirname(pack) or ".", exist_ok=True)
     tmp_tar = pack + ".download.tar.gz"
@@ -837,13 +987,7 @@ def main(argv=None):
         elif args.verb == "key":
             result = key(args.id, args.name)
         elif args.verb in ("power", "reset"):
-            qmp = Qmp(args.id)
-            try:
-                qmp.execute("system_powerdown" if args.verb == "power"
-                            else "system_reset")
-            finally:
-                qmp.close()
-            result = {"id": args.id, "sent": args.verb}
+            result = reset_guest(args.id, args.verb, pack)
         elif args.verb == "reset-profile":
             if running_pid(args.id):
                 raise ValueError("stop the emulator before resetting its profile")
@@ -865,7 +1009,16 @@ def main(argv=None):
             if os.path.isfile(path):
                 with open(path, errors="replace") as f:
                     lines = f.read().splitlines()[-args.lines:]
-            result = {"id": args.id, "lines": lines}
+            boot = serial_status(args.id)
+            state = load_state(args.id)
+            result = {"id": args.id, "lines": lines,
+                      "renderer": boot["renderer"],
+                      "lockReady": boot["lockReady"],
+                      "displayActive": boot["displayActive"],
+                      "bootId": state.get("bootId") or boot.get("bootId"),
+                      "packVersion": (state.get("packVersion")
+                                      or boot.get("packVersion")),
+                      "started": state.get("started")}
         else:  # pragma: no cover
             raise ValueError(f"unknown verb {args.verb}")
     except (ValueError, OSError, RfbError) as e:

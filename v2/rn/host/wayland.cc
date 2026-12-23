@@ -627,11 +627,17 @@ void Wayland::applySlotGeometry() {
 
 // First-frame proof: see wayland.h. Called from doPresent after
 // a commit actually lands (GPU swap or SHM commit), never for a
-// deferred/skipped/hidden frame.
+// deferred/skipped/hidden frame. Slot mode writes
+// $SEVYN_SLOT_READY_FILE; any mode writes $SEVYN_FIRST_FRAME_FILE
+// when set (the ARM emulator guest init gates LOCK_READY on it:
+// host bundle-ready alone never proved a frame presented —
+// GF65 2026-12-23 display-inactive recurrence).
 void Wayland::writeSlotReadyFile() {
-  if (!isSlotMode() || slotReadyWritten_)
+  if (slotReadyWritten_)
     return;
-  const char* path = getenv("SEVYN_SLOT_READY_FILE");
+  const char* path = getenv("SEVYN_FIRST_FRAME_FILE");
+  if (!path || !*path)
+    path = isSlotMode() ? getenv("SEVYN_SLOT_READY_FILE") : nullptr;
   if (!path || !*path) {
     // Nothing to prove to: latch so presents stop checking.
     slotReadyWritten_ = true;
@@ -668,8 +674,9 @@ void Wayland::writeSlotReadyFile() {
     return; // retried on the next present
   }
   slotReadyWritten_ = true;
-  logLine("WAYLAND slot %s ready file written %s (%dx%d)",
-          slot_.c_str(), path, width_, height_);
+  logLine("WAYLAND first frame presented, ready file written %s "
+          "(slot=%s %dx%d)",
+          path, slot_.c_str(), width_, height_);
 }
 
 void Wayland::setOverlayFullscreen(bool fullscreen) {
