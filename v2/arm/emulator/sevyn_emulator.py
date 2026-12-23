@@ -66,11 +66,11 @@ PHONE_W, PHONE_H = 384, 832
 # sha256; this table is the dev/CI fallback from a checkout.
 DEFAULT_PACKS = {
     "x86_64": {
-        "version": "1.0.5",
+        "version": "1.0.6",
         "url": "https://api.sevynos.org/packs/"
-               "arm-emulator-pack-1.0.5-x86_64.tar.gz",
-        "sha256": "b2654cc1d40da819c6f1288013786324f25bf86a6cc161633b3c1ae8eda7b58f",
-        "sizeBytes": 354262043,
+               "arm-emulator-pack-1.0.6-x86_64.tar.gz",
+        "sha256": "1c71248a640fd2502135ed50eec52c53b7089840b80a59be2eb24d4019dab28b",
+        "sizeBytes": 354565098,
     },
 }
 

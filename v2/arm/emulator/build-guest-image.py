@@ -489,6 +489,10 @@ def main():
     ap.add_argument("--modules-dir", required=True)
     ap.add_argument("--genesis", required=True)
     ap.add_argument("--rn-host", required=True)
+    ap.add_argument("--sevyn-cli", required=True,
+                    help="arm64 sevyn CLI (v2/update/sevyn.c); staged at "
+                         "/usr/local/bin/sevyn — the RN host execs only "
+                         "that path (lock status/verify, settings)")
     ap.add_argument("--phone-hbc", required=True)
     ap.add_argument("--busybox", required=True)
     ap.add_argument("--sysroot", default="/")
@@ -497,6 +501,7 @@ def main():
 
     for label, path in [("kernel", args.kernel), ("genesis", args.genesis),
                         ("rn-host", args.rn_host),
+                        ("sevyn-cli", args.sevyn_cli),
                         ("phone-hbc", args.phone_hbc),
                         ("busybox", args.busybox)]:
         if not os.path.isfile(path):
@@ -513,6 +518,7 @@ def main():
     manifest = {"inputs": {}}
     for label, path in [("kernel", args.kernel), ("genesis", args.genesis),
                         ("rn-host", args.rn_host),
+                        ("sevyn-cli", args.sevyn_cli),
                         ("phone-hbc", args.phone_hbc)]:
         manifest["inputs"][label] = {"path": path, "sha256": sha256(path)}
 
@@ -537,6 +543,10 @@ def main():
     # Real stack: Genesis + RN host + phone bundle, with closures.
     stage_binary(root, args.genesis, "usr/local/bin/sevyn-compositor")
     stage_binary(root, args.rn_host, "usr/local/bin/sevyn-rn-host")
+    # The sevyn CLI: without it every Sevyn.exec in the guest fails
+    # (lock status/verify, settings, onboarding writes) — the
+    # no-passcode lock read "unknown" forever (GF65/KVM 2026-12-23).
+    stage_binary(root, args.sevyn_cli, "usr/local/bin/sevyn")
     stage_file(root, args.phone_hbc, "usr/share/sevyn/shell/phone.hbc")
 
     # seatd + udev + disk tools from the sysroot (closure-staged).
@@ -648,7 +658,8 @@ def main():
     # Hard-verify the staged rootfs can exec its binaries: the
     # interpreter and every staged binary must exist in-rootfs.
     for rel in ("usr/local/bin/sevyn-compositor",
-                "usr/local/bin/sevyn-rn-host", "bin/busybox", "init"):
+                "usr/local/bin/sevyn-rn-host", "usr/local/bin/sevyn",
+                "bin/busybox", "init"):
         if not os.path.isfile(os.path.join(root, rel)):
             raise SystemExit(f"guest rootfs missing {rel}")
     interp_found = [os.path.join(dp, f) for dp, _dn, fn in os.walk(root)

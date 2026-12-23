@@ -21,6 +21,12 @@ on:
     paths:
       - "v2/arm/emulator/**"
       - "v2/apps/src/Emulator.tsx"
+      - "v2/shell/src/PhoneShell.tsx"
+      - "v2/shell/src/phone-shell-model.js"
+      - "v2/shell/src/phone-shell-model.d.ts"
+      - "v2/shell/src/Onboarding.tsx"
+      - "v2/shell/src/SevynIdStep.tsx"
+      - "v2/shell/test/phone-shell-test.js"
       - "v2/apps/src/emulator-main.tsx"
       - "v2/apps/build-app.mjs"
       - "v2/apps/make-bundles.py"
@@ -33,6 +39,12 @@ on:
     paths:
       - "v2/arm/emulator/**"
       - "v2/apps/src/Emulator.tsx"
+      - "v2/shell/src/PhoneShell.tsx"
+      - "v2/shell/src/phone-shell-model.js"
+      - "v2/shell/src/phone-shell-model.d.ts"
+      - "v2/shell/src/Onboarding.tsx"
+      - "v2/shell/src/SevynIdStep.tsx"
+      - "v2/shell/test/phone-shell-test.js"
       - "v2/apps/src/emulator-main.tsx"
       - "v2/apps/build-app.mjs"
       - "v2/apps/make-bundles.py"
@@ -54,6 +66,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Engine / RFB / pack / guest-builder tests
         run: python3 v2/arm/emulator/test-emulator.py
+      - name: Phone shell model tests (no-passcode unlock)
+        run: node v2/shell/test/phone-shell-test.js
       - name: sevyn.c syntax (emulator verb)
         run: gcc -fsyntax-only v2/update/sevyn.c
       - name: Emulator app bundle builds
@@ -147,6 +161,12 @@ jobs:
             --manifest-path "$GENESIS_TREE/compositor/Cargo.toml"
           file "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
             | grep -q "ARM aarch64"
+      - name: Build sevyn CLI (aarch64, guest /usr/local/bin/sevyn)
+        run: |
+          gcc -O2 -Wall -Wextra -o "$RUNNER_TEMP/sevyn" \
+            v2/update/sevyn.c -lssl -lcrypto -lz
+          file "$RUNNER_TEMP/sevyn" | grep -q "ARM aarch64"
+          "$RUNNER_TEMP/sevyn" lock status || true
       - name: Build phone shell bundle (phone.hbc)
         run: |
           cd v2/shell && npm ci --ignore-scripts --no-audit --no-fund
@@ -172,6 +192,7 @@ jobs:
             --modules-dir "/lib/modules/$KVER" \
             --genesis "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
             --rn-host "$RUNNER_TEMP/sevyn-rn-host" \
+            --sevyn-cli "$RUNNER_TEMP/sevyn" \
             --phone-hbc "$RUNNER_TEMP/shell-dist/phone.hbc" \
             --busybox "$(command -v busybox)" \
             --out "$RUNNER_TEMP/guest"
