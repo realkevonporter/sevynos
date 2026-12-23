@@ -69,8 +69,8 @@ DEFAULT_PACKS = {
         "version": "1.0.6",
         "url": "https://api.sevynos.org/packs/"
                "arm-emulator-pack-1.0.6-x86_64.tar.gz",
-        "sha256": "f69f6f321ed6b749e8afd04584a0d94aeef87f4a6b1120f56f844d7f756661b2",
-        "sizeBytes": 354565144,
+        "sha256": "1c71248a640fd2502135ed50eec52c53b7089840b80a59be2eb24d4019dab28b",
+        "sizeBytes": 354565098,
     },
 }
 
