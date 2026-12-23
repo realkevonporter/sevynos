@@ -65,17 +65,32 @@ PHONE_W, PHONE_H = 384, 832
 # sha256; this table is the dev/CI fallback from a checkout.
 DEFAULT_PACKS = {
     "x86_64": {
-        "version": "1.0.2",
+        "version": "1.0.3",
         "url": "https://api.sevynos.org/packs/"
-               "arm-emulator-pack-1.0.2-x86_64.tar.gz",
-        "sha256": "1b94770c4386df27d2cabbe4c14fe853d8770fad1d1c1f9324b043e4dbb4fc66",
-        "sizeBytes": 353541660,
+               "arm-emulator-pack-1.0.3-x86_64.tar.gz",
+        "sha256": "66461d5d2eda62cb4f14c96edb90150f57e69fd3622120f4b39ce04f188f3a35",
+        "sizeBytes": 353747105,
     },
 }
 
 
 def default_pack(machine=None):
     return DEFAULT_PACKS.get(machine or platform.machine())
+
+
+def version_tuple(v):
+    parts = []
+    for p in str(v or "").split("."):
+        digits = "".join(c for c in p if c.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) or (0,)
+
+
+def pack_outdated(version, machine=None):
+    pack = default_pack(machine)
+    if not pack or not version:
+        return False
+    return version_tuple(version) < version_tuple(pack["version"])
 
 
 def resolve_install(source, sha256, machine=None):
@@ -179,9 +194,27 @@ def pack_status(pack):
     status["qemuModules"] = modules
     if not any(n.startswith("accel-") for n in modules):
         missing.append("lib/qemu/accel-*.so (QEMU dlopen modules)")
+    # Device models are dlopen modules too (GF65 pack 1.0.2:
+    # "virtio-gpu-pci is not a valid device model" — accel was
+    # staged, hw-display/hw-net device modules were not), and
+    # virtio-net needs its option ROM from the QEMU data dir.
+    # virtio-net/blk/tablet/keyboard-pci are built into the
+    # QEMU binary (no module exists); only virtio-gpu-pci is
+    # a dlopen device module pair.
+    for name in ("hw-display-virtio-gpu.so",
+                 "hw-display-virtio-gpu-pci.so"):
+        if name not in modules:
+            missing.append(f"lib/qemu/{name} (QEMU device module)")
+    if not os.path.isfile(os.path.join(pack, "share/qemu/efi-virtio.rom")):
+        missing.append("share/qemu/efi-virtio.rom (QEMU ROM)")
     status["missing"] = missing
     status["ready"] = not missing
-    if missing:
+    status["outdated"] = pack_outdated(manifest.get("version"))
+    if status["outdated"] and pack_info:
+        status["hint"] = (f"Pack {manifest.get('version')} is outdated; "
+                          f"tap Update pack to install "
+                          f"{pack_info['version']} (replaces the old pack).")
+    elif missing:
         status["hint"] = ("Pack is incomplete (missing "
                           + ", ".join(missing)
                           + "). Tap Install pack to download the "
@@ -254,7 +287,7 @@ def qemu_argv(pack, pid_, profile):
         "-device", "virtio-tablet-pci",
         "-device", "virtio-keyboard-pci",
         "-netdev", "user,id=net0",
-        "-device", "virtio-net-pci,netdev=net0",
+        "-device", "virtio-net-pci,netdev=net0,romfile=",  # direct-kernel boot never PXEs; ROM staged anyway
         "-drive", f"file={os.path.join(d, 'disk.img')},format=raw,if=none,id=data",
         "-device", "virtio-blk-pci,drive=data",
         "-display", f"vnc=unix:{os.path.join(d, 'vnc.sock')}",
@@ -303,7 +336,15 @@ def qemu_log_tail(pid_, lines=12):
             tail = [ln.rstrip() for ln in f.read().splitlines() if ln.strip()]
     except OSError:
         return ""
-    return "\n".join(tail[-lines:])
+    # QEMU repeats the same device-model error per device; the
+    # app showed it five times (GF65 2026-12-22). Dedupe,
+    # keeping first occurrence order.
+    seen, unique = set(), []
+    for ln in tail:
+        if ln not in seen:
+            seen.add(ln)
+            unique.append(ln)
+    return "\n".join(unique[-lines:])
 
 
 def qemu_env(pack):
@@ -573,6 +614,28 @@ def key(pid_, name):
     return {"id": pid_, "key": name}
 
 
+def remove_pack(pack):
+    """Delete the installed pack (+ .old/.staging leftovers).
+    Refuses while any guest is running — QEMU executes from
+    the pack. Profiles/guest data are untouched."""
+    home = emulator_home()
+    if os.path.isdir(home):
+        for pid_ in sorted(os.listdir(home)):
+            if load_profile(pid_) and running_pid(pid_):
+                raise ValueError(
+                    f"stop emulator {pid_!r} before deleting the pack")
+    removed = []
+    for path in (pack, pack + ".old", pack + ".staging"):
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+            removed.append(path)
+        elif os.path.exists(path):
+            os.unlink(path)
+            removed.append(path)
+    return {"packDir": pack, "removed": True, "installed": False,
+            "removedPaths": removed}
+
+
 def install_pack(source, sha256, pack):
     """Download/copy a pack tarball, verify sha256, install atomically.
     source=None installs the baked default pack for this host arch."""
@@ -621,6 +684,7 @@ def main(argv=None):
                     "$SEVYN_EMULATOR_PACK or /var/lib/sevyn/packs/arm-emulator)")
     sub = ap.add_subparsers(dest="verb", required=True)
     sub.add_parser("pack-status")
+    sub.add_parser("remove-pack")
     p = sub.add_parser("install-pack")
     p.add_argument("source", nargs="?", default=None,
                    help="pack file-or-url (default: the baked default "
@@ -657,6 +721,8 @@ def main(argv=None):
     try:
         if args.verb == "pack-status":
             result = pack_status(pack)
+        elif args.verb == "remove-pack":
+            result = remove_pack(pack)
         elif args.verb == "install-pack":
             result = install_pack(args.source, args.sha256, pack)
         elif args.verb == "create":

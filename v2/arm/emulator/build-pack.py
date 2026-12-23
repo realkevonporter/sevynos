@@ -122,8 +122,11 @@ def stage_python(python, root):
     def ignore(_dir, names):
         return [n for n in names if n in PYTHON_STDLIB_TRIM]
 
+    # Dereference: Ubuntu stdlib has absolute symlinks
+    # (sitecustomize.py -> /etc/...) that ship nothing.
     shutil.copytree(stdlib, os.path.join(root, "lib", version),
-                    symlinks=True, ignore=ignore)
+                    symlinks=False, ignore=ignore,
+                    ignore_dangling_symlinks=True)
     env = dict(os.environ, PYTHONHOME=root,
                LD_LIBRARY_PATH=os.path.join(root, "lib"))
     smoke = subprocess.run(
@@ -189,6 +192,17 @@ def stage_qemu_modules(qemu, root, explicit=None):
         raise SystemExit(
             f"no accel-*.so QEMU module staged from {moddir} "
             f"(staged: {staged}); QEMU would exit early on device")
+    # Device models too (pack 1.0.2 GF65: accel staged but
+    # virtio-gpu-pci/virtio-net-pci "not a valid device model"
+    # — those modules live in separate distro packages the
+    # build host may not have installed).
+    for name in ("hw-display-virtio-gpu.so",
+                 "hw-display-virtio-gpu-pci.so"):
+        if name not in staged:
+            raise SystemExit(
+                f"{name} QEMU device module not staged from "
+                f"{moddir} (staged: {staged}); install the distro "
+                "QEMU device-module packages on the build host")
     print(f"qemu modules staged: {len(staged)} from {moddir} "
           f"(accel: {', '.join(accel)})")
     return staged
@@ -244,11 +258,32 @@ def main():
             os.symlink(os.path.basename(real), link)
     stage_qemu_modules(args.qemu, root, args.qemu_modules)
     if os.path.isdir(args.qemu_share):
+        # Dereference: /usr/share/qemu/efi-virtio.rom is an
+        # absolute symlink into /usr/lib/ipxe — shipping the
+        # link ships nothing on device (pack 1.0.2 GF65).
         shutil.copytree(args.qemu_share, os.path.join(root, "share/qemu"),
-                        symlinks=True)
-    else:
-        print(f"warning: {args.qemu_share} missing — QEMU keymaps/"
-              "firmware blobs not staged", file=sys.stderr)
+                        symlinks=False, ignore_dangling_symlinks=True)
+    # virtio-net loads efi-virtio.rom from the QEMU data dir
+    # (GF65 pack 1.0.2: "failed to find romfile efi-virtio.rom").
+    # It may live beside the share dir (ipxe-qemu package);
+    # stage it into share/qemu and fail the build without it.
+    rom_dst = os.path.join(root, "share/qemu/efi-virtio.rom")
+    if os.path.islink(rom_dst) or not os.path.isfile(rom_dst):
+        if os.path.islink(rom_dst):
+            os.unlink(rom_dst)
+        for cand in (os.path.join(args.qemu_share, "efi-virtio.rom"),
+                     "/usr/share/qemu/efi-virtio.rom",
+                     "/usr/lib/ipxe/qemu/efi-virtio.rom",
+                     "/usr/share/ipxe/qemu/efi-virtio.rom"):
+            if os.path.isfile(cand):
+                os.makedirs(os.path.dirname(rom_dst), exist_ok=True)
+                shutil.copy2(os.path.realpath(cand), rom_dst)
+                break
+    if not os.path.isfile(rom_dst):
+        raise SystemExit(
+            "efi-virtio.rom not found in QEMU share dir "
+            f"{args.qemu_share} or ipxe dirs; virtio-net would "
+            "fail on device — install ipxe-qemu on the build host")
     for name in ("Image", "initramfs.cpio.gz", "guest-manifest.json"):
         src = os.path.join(args.guest, name)
         if os.path.isfile(src):
@@ -259,6 +294,13 @@ def main():
                      os.path.join(root, "engine", name))
     stage_python(args.python, root)
 
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) and os.path.isabs(os.readlink(full)):
+                raise SystemExit(
+                    f"absolute symlink in pack stage: {full} -> "
+                    f"{os.readlink(full)} (target won't exist on device)")
     files = {}
     for dirpath, _dirnames, filenames in os.walk(root):
         for name in filenames:

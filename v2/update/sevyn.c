@@ -30919,11 +30919,11 @@ static int cmd_web(int argc, char **argv)
  * pack-not-installed, never a fake success. */
 #define EMU_PACK_DIR "/var/lib/sevyn/packs/arm-emulator"
 #if defined(__x86_64__)
-#define EMU_DEFAULT_PACK_VERSION "1.0.2"
+#define EMU_DEFAULT_PACK_VERSION "1.0.3"
 #define EMU_DEFAULT_PACK_URL \
-    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.2-x86_64.tar.gz"
-#define EMU_DEFAULT_PACK_SHA256 "1b94770c4386df27d2cabbe4c14fe853d8770fad1d1c1f9324b043e4dbb4fc66"
-#define EMU_DEFAULT_PACK_SIZE 353541660
+    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.3-x86_64.tar.gz"
+#define EMU_DEFAULT_PACK_SHA256 "66461d5d2eda62cb4f14c96edb90150f57e69fd3622120f4b39ce04f188f3a35"
+#define EMU_DEFAULT_PACK_SIZE 353747105
 #endif
 
 static const char *emu_pack_dir(void)
@@ -30931,39 +30931,196 @@ static const char *emu_pack_dir(void)
     return env_or("SEVYN_EMULATOR_PACK", EMU_PACK_DIR);
 }
 
+/* Dotted-version compare: -1/0/1. Non-numeric parts count 0. */
+static int emu_version_cmp(const char *a, const char *b)
+{
+    while (*a || *b) {
+        long va = strtol(a, (char **)&a, 10);
+        long vb = strtol(b, (char **)&b, 10);
+        if (va != vb) return va < vb ? -1 : 1;
+        if (*a == '.') a++;
+        if (*b == '.') b++;
+    }
+    return 0;
+}
+
+static int emu_module_present(const char *pack, const char *needle)
+{
+    char dir[1300];
+    snprintf(dir, sizeof(dir), "%s/lib/qemu", pack);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t n = strlen(e->d_name);
+        if (n > 3 && strcmp(e->d_name + n - 3, ".so") == 0 &&
+            strstr(e->d_name, needle)) { found = 1; break; }
+    }
+    closedir(d);
+    return found;
+}
+
+/* pack-status is ALWAYS native: the installed pack's own
+ * engine cannot know it is outdated (pack 1.0.1 reported
+ * ready and hid the Install button, GF65 2026-12-22), and
+ * only the image knows the baked default pack. Report
+ * installed version vs default + outdated + defaultPack
+ * even when installed, plus honest ready (QEMU binary,
+ * guest, accel + virtio device modules, efi-virtio.rom). */
 static int emu_pack_status_native(void)
 {
+    const char *pack = emu_pack_dir();
     char manifest[1200];
-    snprintf(manifest, sizeof(manifest), "%s/pack.json",
-             emu_pack_dir());
-    if (access(manifest, R_OK) == 0) {
-        /* Pack present but engine/python missing is a broken
-         * pack, said honestly instead of a fake ready. */
-        printf("{\"packDir\":\"%s\",\"installed\":true,"
-               "\"ready\":false,\"error\":\"pack-engine-missing\","
-               "\"hint\":\"The ARM Emulator pack is incomplete; "
-               "run: sevyn emulator install-pack\"}\n",
-               emu_pack_dir());
+    snprintf(manifest, sizeof(manifest), "%s/pack.json", pack);
+    FILE *f = fopen(manifest, "r");
+    if (!f) {
+#ifdef EMU_DEFAULT_PACK_URL
+        printf("{\"packDir\":\"%s\",\"installed\":false,"
+               "\"ready\":false,\"outdated\":false,"
+               "\"error\":\"pack-not-installed\","
+               "\"hint\":\"Tap Install pack in the Emulator app, or "
+               "run: sevyn emulator install-pack (downloads the "
+               "default pack; on-demand, not in the base image).\","
+               "\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+               "\"sha256\":\"%s\",\"sizeBytes\":%d}}\n",
+               pack, EMU_DEFAULT_PACK_VERSION,
+               EMU_DEFAULT_PACK_URL, EMU_DEFAULT_PACK_SHA256,
+               EMU_DEFAULT_PACK_SIZE);
+#else
+        printf("{\"packDir\":\"%s\",\"installed\":false,"
+               "\"ready\":false,\"outdated\":false,"
+               "\"error\":\"pack-not-installed\","
+               "\"hint\":\"No default ARM Emulator pack for this host "
+               "arch yet; pass a pack file-or-url plus --sha256.\"}\n",
+               pack);
+#endif
         return 0;
     }
+    char buf[8192];
+    size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[got] = '\0';
+    char version[64] = "";
+    const char *vp = strstr(buf, "\"version\"");
+    if (vp && (vp = strchr(vp, ':')) && (vp = strchr(vp, '"'))) {
+        vp++;
+        size_t i = 0;
+        while (vp[i] && vp[i] != '"' && i < sizeof(version) - 1) {
+            version[i] = vp[i];
+            i++;
+        }
+        version[i] = '\0';
+    }
+    char path[1300];
+    int missing = 0;
+    snprintf(path, sizeof(path), "%s/bin/qemu-system-aarch64", pack);
+    if (access(path, X_OK) != 0) missing = 1;
+    snprintf(path, sizeof(path), "%s/guest/Image", pack);
+    if (access(path, R_OK) != 0) missing = 1;
+    snprintf(path, sizeof(path), "%s/guest/initramfs.cpio.gz", pack);
+    if (access(path, R_OK) != 0) missing = 1;
+    if (!emu_module_present(pack, "accel-")) missing = 1;
+    if (!emu_module_present(pack, "hw-display-virtio-gpu.so"))
+        missing = 1;
+    if (!emu_module_present(pack, "hw-display-virtio-gpu-pci.so"))
+        missing = 1;
+    snprintf(path, sizeof(path), "%s/share/qemu/efi-virtio.rom", pack);
+    if (access(path, R_OK) != 0) missing = 1;
+    int outdated = 0;
 #ifdef EMU_DEFAULT_PACK_URL
-    printf("{\"packDir\":\"%s\",\"installed\":false,"
-           "\"error\":\"pack-not-installed\","
-           "\"hint\":\"Tap Install pack in the Emulator app, or "
-           "run: sevyn emulator install-pack (downloads the "
-           "default pack; on-demand, not in the base image).\","
-           "\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
-           "\"sha256\":\"%s\",\"sizeBytes\":%d}}\n",
-           emu_pack_dir(), EMU_DEFAULT_PACK_VERSION,
-           EMU_DEFAULT_PACK_URL, EMU_DEFAULT_PACK_SHA256,
-           EMU_DEFAULT_PACK_SIZE);
-#else
-    printf("{\"packDir\":\"%s\",\"installed\":false,"
-           "\"error\":\"pack-not-installed\","
-           "\"hint\":\"No default ARM Emulator pack for this host "
-           "arch yet; pass a pack file-or-url plus --sha256.\"}\n",
-           emu_pack_dir());
+    outdated = version[0] &&
+               emu_version_cmp(version, EMU_DEFAULT_PACK_VERSION) < 0;
 #endif
+    printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":%s,"
+           "\"version\":\"%s\",\"outdated\":%s",
+           pack, missing ? "false" : "true", version,
+           outdated ? "true" : "false");
+#ifdef EMU_DEFAULT_PACK_URL
+    printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+           "\"sha256\":\"%s\",\"sizeBytes\":%d}",
+           EMU_DEFAULT_PACK_VERSION, EMU_DEFAULT_PACK_URL,
+           EMU_DEFAULT_PACK_SHA256, EMU_DEFAULT_PACK_SIZE);
+#endif
+#if defined(__aarch64__)
+    printf(",\"perfLabel\":\"%s\"",
+           access("/dev/kvm", F_OK) == 0
+               ? "ARM emulation — KVM accelerated (near-native)"
+               : "ARM emulation — TCG software emulation (no /dev/kvm); "
+                 "slow, for boot verification");
+#else
+    printf(",\"perfLabel\":\"ARM emulation on x86_64 — TCG software "
+           "emulation, slow, for boot verification (KVM cannot "
+           "accelerate a foreign architecture)\"");
+#endif
+    if (outdated)
+#ifdef EMU_DEFAULT_PACK_URL
+        printf(",\"hint\":\"Pack %s is outdated; tap Update pack "
+               "to install %s (replaces the old pack).\"",
+               version, EMU_DEFAULT_PACK_VERSION);
+#else
+        printf(",\"hint\":\"Pack is outdated.\"");
+#endif
+    else if (missing)
+        printf(",\"hint\":\"Pack is incomplete; tap Update pack "
+               "to download the current pack.\"");
+    printf("}\n");
+    return 0;
+}
+
+/* remove-pack: delete pack + .old/.staging, refuse while a
+ * guest runs (QEMU executes from the pack). Profiles stay. */
+static int emu_remove_pack_native(void)
+{
+    const char *home = env_or("SEVYN_EMULATOR_HOME",
+                              "/var/lib/sevyn/emulators");
+    DIR *d = opendir(home);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char state[1300];
+            snprintf(state, sizeof(state), "%s/%s/state.json",
+                     home, e->d_name);
+            FILE *f = fopen(state, "r");
+            if (!f) continue;
+            char buf[4096];
+            size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[got] = '\0';
+            const char *pp = strstr(buf, "\"pid\"");
+            long pid = pp ? strtol(strchr(pp, ':') + 1, NULL, 10) : 0;
+            if (pid <= 0 || kill((pid_t)pid, 0) != 0) continue;
+            char proc[128], cmd[512] = "";
+            snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
+            FILE *cf = fopen(proc, "r");
+            if (cf) {
+                size_t cg = fread(cmd, 1, sizeof(cmd) - 1, cf);
+                fclose(cf);
+                for (size_t i = 0; i < cg; i++)
+                    if (cmd[i] == '\0') cmd[i] = ' ';
+            }
+            if (!cf || strstr(cmd, "qemu-system-aarch64")) {
+                closedir(d);
+                printf("{\"error\":\"stop emulator %s before "
+                       "deleting the pack\"}\n", e->d_name);
+                return 1;
+            }
+        }
+        closedir(d);
+    }
+    const char *pack = emu_pack_dir();
+    char old[1200], staging[1200];
+    snprintf(old, sizeof(old), "%s.old", pack);
+    snprintf(staging, sizeof(staging), "%s.staging", pack);
+    if (b43_remove_tree(pack) != 0 ||
+        b43_remove_tree(old) != 0 ||
+        b43_remove_tree(staging) != 0) {
+        printf("{\"error\":\"cannot delete pack %s\"}\n", pack);
+        return 1;
+    }
+    printf("{\"packDir\":\"%s\",\"removed\":true,"
+           "\"installed\":false}\n", pack);
     return 0;
 }
 
@@ -31126,9 +31283,11 @@ static int cmd_emulator(int argc, char **argv)
      * dev/CI fallback from a repo checkout.) */
     if (strcmp(argv[0], "install-pack") == 0)
         return emu_install_pack_native(argc, argv);
+    if (strcmp(argv[0], "pack-status") == 0)
+        return emu_pack_status_native();
+    if (strcmp(argv[0], "remove-pack") == 0)
+        return emu_remove_pack_native();
     if (!engine) {
-        if (strcmp(argv[0], "pack-status") == 0)
-            return emu_pack_status_native();
         printf("{\"error\":\"pack-not-installed\",\"hint\":\"Tap Install pack in the Emulator app, or run: sevyn emulator install-pack (on-demand download, not in the base image).\"}\n");
         return 3;
     }
