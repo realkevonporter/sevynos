@@ -30922,8 +30922,8 @@ static int cmd_web(int argc, char **argv)
 #define EMU_DEFAULT_PACK_VERSION "1.0.6"
 #define EMU_DEFAULT_PACK_URL \
     "https://api.sevynos.org/packs/arm-emulator-pack-1.0.6-x86_64.tar.gz"
-#define EMU_DEFAULT_PACK_SHA256 "3c7e45de33a5c1d8cd68a4481189b56b35037bcee5707d91f747209976be3b05"
-#define EMU_DEFAULT_PACK_SIZE 354307443
+#define EMU_DEFAULT_PACK_SHA256 "25351128292061168dfc5740dd48ca655583abd943dee2807db9c3ae01659015"
+#define EMU_DEFAULT_PACK_SIZE 354564165
 #endif
 
 static const char *emu_pack_dir(void)
