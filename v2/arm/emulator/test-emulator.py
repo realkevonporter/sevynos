@@ -97,7 +97,7 @@ def serve():
     conn.sendall(bytes([0, 0]) + struct.pack(">H", 1)
                  + struct.pack(">HHHHi", 0, 0, 384, 832, 0) + pixels)
     # Pointer + key events from tap/key
-    for _ in range(3):
+    for _ in range(4):
         head = conn.recv(1)
         if head == b"\x05":
             events.append(("pointer", conn.recv(5)))
@@ -117,7 +117,7 @@ client.tap(100, 200)
 client.key(0xFF0D, down=True)
 client.close()
 thread.join(timeout=5)
-check("rfb events sent", [e[0] for e in events] == ["pointer", "pointer", "key"])
+check("rfb events sent", [e[0] for e in events] == ["pointer", "pointer", "pointer", "key"])
 
 # --- pack install verification --------------------------------------
 pack_src = os.path.join(tmp, "packsrc/arm-emulator-pack")

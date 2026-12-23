@@ -11,6 +11,7 @@ pretending to support VNC auth we do not implement.
 """
 import socket
 import struct
+import time
 
 
 class RfbError(Exception):
@@ -128,7 +129,13 @@ class RfbClient:
         self.sock.sendall(struct.pack(">BBHI", 4, 1 if down else 0, 0, keysym))
 
     def tap(self, x, y):
+        # Move, press, HOLD, release. An instant down/up pair is
+        # lost by the TCG guest's input polling under load — pad
+        # digits dropped in masked proof (2026-12-23), which is
+        # exactly what a user tapping the frame would hit.
+        self.pointer(x, y, buttons=0)
         self.pointer(x, y, buttons=1)
+        time.sleep(0.15)
         self.pointer(x, y, buttons=0)
 
     def close(self):
