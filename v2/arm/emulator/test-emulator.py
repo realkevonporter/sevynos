@@ -124,8 +124,12 @@ pack_src = os.path.join(tmp, "packsrc/arm-emulator-pack")
 os.makedirs(os.path.join(pack_src, "bin"))
 os.makedirs(os.path.join(pack_src, "guest"))
 os.makedirs(os.path.join(pack_src, "lib/qemu"))
+os.makedirs(os.path.join(pack_src, "share/qemu"))
 for rel in ("bin/qemu-system-aarch64", "guest/Image",
-            "guest/initramfs.cpio.gz", "lib/qemu/accel-tcg-x86_64.so"):
+            "guest/initramfs.cpio.gz", "lib/qemu/accel-tcg-x86_64.so",
+            "lib/qemu/hw-display-virtio-gpu.so",
+            "lib/qemu/hw-display-virtio-gpu-pci.so",
+            "share/qemu/efi-virtio.rom"):
     with open(os.path.join(pack_src, rel), "wb") as f:
         f.write(b"fake-" + rel.encode())
 os.chmod(os.path.join(pack_src, "bin/qemu-system-aarch64"), 0o755)
@@ -172,7 +176,7 @@ nomod_status = emu.pack_status(nomod)
 check("pack without accel module not ready",
       nomod_status["ready"] is False
       and any("accel" in m for m in nomod_status["missing"])
-      and "Install pack" in nomod_status.get("hint", ""))
+      and "Update pack" in nomod_status.get("hint", ""))
 # Start failure surfaces the qemu.log tail, status keeps lastError.
 emu.create_profile("phone-err")
 with open(os.path.join(tmp, "emulators/phone-err/qemu.log"), "w") as f:
@@ -192,7 +196,9 @@ build_pack = importlib.util.module_from_spec(spec_bp)
 spec_bp.loader.exec_module(build_pack)
 modsrc = os.path.join(tmp, "qemu-modules")
 os.makedirs(modsrc)
-for name in ("accel-tcg-x86_64.so", "ui-console.so"):
+for name in ("accel-tcg-x86_64.so", "ui-console.so",
+             "hw-display-virtio-gpu.so",
+             "hw-display-virtio-gpu-pci.so"):
     with open(os.path.join(modsrc, name), "wb") as f:
         f.write(b"fake-module")
 stage_root = os.path.join(tmp, "pack-stage")
@@ -245,6 +251,51 @@ check("sevyn.c default pack sha in sync",
 check("sevyn.c default pack size in sync",
       f'#define EMU_DEFAULT_PACK_SIZE {emu.DEFAULT_PACKS["x86_64"]["sizeBytes"]}'
       in sevyn_c)
+
+# --- outdated / remove-pack / dedupe (GF65 2026-12-22) -------------
+check("pack outdated vs default",
+      emu.pack_outdated("1.0.1") is True
+      and emu.pack_outdated(emu.DEFAULT_PACKS["x86_64"]["version"]) is False
+      and emu.pack_outdated(None) is False)
+old_status = emu.pack_status(nomod)  # 1.0.1, no modules
+check("old pack status outdated + defaultPack",
+      old_status["outdated"] is True
+      and old_status["defaultPack"]["version"]
+      == emu.DEFAULT_PACKS["x86_64"]["version"]
+      and "Update pack" in old_status.get("hint", ""))
+check("device modules required for ready",
+      any("virtio-gpu" in m for m in old_status["missing"])
+      and any("efi-virtio.rom" in m for m in old_status["missing"]))
+# dedupe repeated QEMU errors
+emu.create_profile("phone-dedupe")
+with open(os.path.join(tmp, "emulators/phone-dedupe/qemu.log"), "w") as f:
+    f.write("virtio-gpu-pci is not a valid device model\n" * 5
+            + "failed to find romfile efi-virtio.rom\n")
+tail = emu.qemu_log_tail("phone-dedupe")
+check("qemu log tail deduped",
+      tail.count("virtio-gpu-pci") == 1 and "efi-virtio" in tail)
+# remove-pack: pack + .old/.staging gone, profiles untouched
+rm_dst = os.path.join(tmp, "packs/to-remove")
+os.makedirs(os.path.join(rm_dst, "bin"))
+for suffix in (".old", ".staging"):
+    os.makedirs(rm_dst + suffix)
+res = emu.remove_pack(rm_dst)
+check("remove-pack deletes pack/old/staging",
+      res["removed"] is True and not os.path.exists(rm_dst)
+      and not os.path.exists(rm_dst + ".old")
+      and not os.path.exists(rm_dst + ".staging")
+      and os.path.isdir(os.path.join(tmp, "emulators/phone-1")))
+check("sevyn.c native pack-status outdated/remove-pack",
+      "emu_remove_pack_native" in sevyn_c
+      and '"outdated"' in sevyn_c.replace("\\", "")
+      and "remove-pack" in sevyn_c)
+app_tsx = open(os.path.join(HERE, "..", "..", "apps", "src",
+                            "Emulator.tsx")).read()
+check("app baked latest + update/delete buttons",
+      "LATEST_PACK_VERSION" in app_tsx
+      and "Update pack to" in app_tsx
+      and "Delete pack" in app_tsx
+      and emu.DEFAULT_PACKS["x86_64"]["version"] in app_tsx)
 
 # --- guest builder: module resolution + cpio ------------------------
 import importlib.util

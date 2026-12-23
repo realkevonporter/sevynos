@@ -26,6 +26,22 @@ const GUEST_H = 832;
 // Pressable carries no locationX in this host, so touch is a
 // grid of tap targets over the frame (the Music scrub-bar
 // pattern). 13x28 cells => ~30px guest resolution per tap.
+// App-baked latest pack: build4 alone must surface Update
+// even on an old nightly whose pack-status (old engine in
+// pack 1.0.1) reports ready with no defaultPack. Keep in
+// sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
+const LATEST_PACK_VERSION = "1.0.3";
+const LATEST_PACK_SIZE = 353747105;
+
+function versionOlder(a: string, b: string): boolean {
+  const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
+  const pb = b.split(".").map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0);
+  }
+  return false;
+}
+
 const TAP_COLS = 13;
 const TAP_ROWS = 28;
 
@@ -41,6 +57,8 @@ interface EmuStatus {
 interface PackStatus {
   installed?: boolean;
   ready?: boolean;
+  outdated?: boolean;
+  removed?: boolean;
   version?: string;
   perfLabel?: string;
   hint?: string;
@@ -95,6 +113,7 @@ export function Emulator(): React.ReactElement {
   const [busy, setBusy] = React.useState(false);
   const [installing, setInstalling] = React.useState(false);
   const [installError, setInstallError] = React.useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = React.useState(false);
   const [actionError, setActionError] = React.useState<string | null>(null);
   const frameCounter = React.useRef(0);
 
@@ -137,6 +156,25 @@ export function Emulator(): React.ReactElement {
     }
   };
 
+  const removePack = async () => {
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
+    setConfirmDelete(false);
+    setBusy(true);
+    setActionError(null);
+    try {
+      const r = await emu<{ error?: string }>("remove-pack");
+      if (r && r.error) setActionError(`Delete pack failed: ${r.error}`);
+      await refresh();
+    } catch (e) {
+      setActionError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const act = async (args: string) => {
     setBusy(true);
     setActionError(null);
@@ -166,7 +204,15 @@ export function Emulator(): React.ReactElement {
   };
 
   const running = !!(status && status.running);
-  const packReady = !!(pack && pack.ready);
+  const packInstalled = !!(pack && (pack.installed || pack.version));
+  const latestVersion = pack?.defaultPack?.version || LATEST_PACK_VERSION;
+  const latestSize = pack?.defaultPack?.sizeBytes || LATEST_PACK_SIZE;
+  const packOutdated = !!(
+    pack &&
+    (pack.outdated || (pack.version && versionOlder(pack.version, latestVersion)))
+  );
+  const packReady = !!(pack && pack.ready) && !packOutdated;
+  const showPackAction = !packReady || packOutdated;
   const frameW = 300;
   const frameH = Math.round((frameW * GUEST_H) / GUEST_W);
 
@@ -232,11 +278,13 @@ export function Emulator(): React.ReactElement {
               }}
             >
               <Text style={{ color: "#9ca3af", fontSize: 15, textAlign: "center" }}>
-                {!packReady
-                  ? "ARM Emulator pack not installed"
-                  : running
-                    ? "Booting ARM SevynOS…"
-                    : "Emulator stopped"}
+                {packOutdated
+                  ? `Pack ${pack?.version ?? ""} outdated — update to ${latestVersion}`
+                  : !packReady
+                    ? "ARM Emulator pack not installed"
+                    : running
+                      ? "Booting ARM SevynOS…"
+                      : "Emulator stopped"}
               </Text>
             </View>
           )}
@@ -280,14 +328,16 @@ export function Emulator(): React.ReactElement {
         <Text style={{ color: "#fbbf24", fontSize: 13, marginTop: 10 }}>
           {(status && status.perfLabel) || (pack && pack.perfLabel) || "Checking pack…"}
         </Text>
-        {!packReady ? (
+        {showPackAction ? (
           <View style={{ marginTop: 12 }}>
             <Text style={{ color: "#f87171", fontSize: 14 }}>
               {installing
                 ? "Installing pack… downloading + verifying (this takes a while on Wi-Fi)."
-                : (pack && (pack.hint || pack.error)) ||
-                  "The QEMU + guest pack is an on-demand download, " +
-                    "not part of the base image."}
+                : packOutdated
+                  ? `Pack ${pack?.version ?? ""} is outdated. Update replaces it with ${latestVersion} — no need to delete the old pack first.`
+                  : (pack && (pack.hint || pack.error)) ||
+                    "The QEMU + guest pack is an on-demand download, " +
+                      "not part of the base image."}
             </Text>
             {installError ? (
               <Text style={{ color: "#f87171", fontSize: 13, marginTop: 8 }}>
@@ -310,24 +360,60 @@ export function Emulator(): React.ReactElement {
               <Text style={{ color: "#f9fafb", fontSize: 15, fontWeight: "600" }}>
                 {installing
                   ? "Installing…"
-                  : `Install pack${
-                      pack?.defaultPack?.sizeBytes
-                        ? ` (~${Math.round(pack.defaultPack.sizeBytes / 1000000)} MB)`
-                        : ""
-                    }`}
+                  : `${packInstalled ? `Update pack to ${latestVersion}` : "Install pack"} (~${Math.round(latestSize / 1000000)} MB)`}
               </Text>
             </Pressable>
+            {packInstalled && !running ? (
+              <Pressable
+                onPress={() => !installing && !busy && void removePack()}
+                style={{
+                  backgroundColor: confirmDelete ? "#dc2626" : "#374151",
+                  borderRadius: 10,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  paddingTop: 11,
+                  paddingBottom: 11,
+                  marginTop: 8,
+                  alignSelf: "flex-start",
+                }}
+              >
+                <Text style={{ color: "#f9fafb", fontSize: 15, fontWeight: "600" }}>
+                  {confirmDelete ? "Tap again to delete pack" : "Delete pack"}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : (
-          <Text style={{ color: "#6ee7b7", fontSize: 13, marginTop: 12 }}>
-            {`Pack ${pack?.version ?? ""} ready · ${
-              running
-                ? status?.lockReady
-                  ? "phone lock screen up"
-                  : "booting (TCG takes minutes)"
-                : "stopped"
-            }`}
-          </Text>
+          <View style={{ marginTop: 12 }}>
+            <Text style={{ color: "#6ee7b7", fontSize: 13 }}>
+              {`Pack ${pack?.version ?? ""} ready · ${
+                running
+                  ? status?.lockReady
+                    ? "phone lock screen up"
+                    : "booting (TCG takes minutes)"
+                  : "stopped"
+              }`}
+            </Text>
+            {!running ? (
+              <Pressable
+                onPress={() => !busy && void removePack()}
+                style={{
+                  backgroundColor: confirmDelete ? "#dc2626" : "#374151",
+                  borderRadius: 10,
+                  paddingLeft: 14,
+                  paddingRight: 14,
+                  paddingTop: 9,
+                  paddingBottom: 9,
+                  marginTop: 8,
+                  alignSelf: "flex-start",
+                }}
+              >
+                <Text style={{ color: "#f9fafb", fontSize: 14 }}>
+                  {confirmDelete ? "Tap again to delete pack" : "Delete pack"}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         )}
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 20 }}>
@@ -383,12 +469,17 @@ export function Emulator(): React.ReactElement {
 
         {actionError || (!running && status?.lastError) ? (
           <Text style={{ color: "#f87171", fontSize: 13, marginTop: 12 }}>
-            {actionError || `Last start error: ${status?.lastError}`}
+            {Array.from(
+              new Set(
+                (actionError || `Last start error: ${status?.lastError}`).split("\n"),
+              ),
+            ).join("\n")}
           </Text>
         ) : null}
 
         <Text style={{ color: "#6b7280", fontSize: 12, marginTop: 16 }}>
-          CLI: sevyn emulator create|start|stop|status|screenshot|tap|key
+          CLI: sevyn emulator
+          install-pack|remove-pack|create|start|stop|status|screenshot|tap|key
         </Text>
       </View>
     </View>
