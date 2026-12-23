@@ -74,7 +74,14 @@ mkdir -p /dev/pts /run /tmp /data
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
-echo "SEVYN_EMULATOR_INIT starting"
+BOOT_ID=""; PACK_VER=""
+for tok in $(cat /proc/cmdline); do
+  case "$tok" in
+    sevyn.emulator_boot=*) BOOT_ID=${tok#sevyn.emulator_boot=} ;;
+    sevyn.emulator_pack=*) PACK_VER=${tok#sevyn.emulator_pack=} ;;
+  esac
+done
+echo "SEVYN_EMULATOR_INIT starting boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
 ls -la /usr/local/bin /lib/ld-linux-aarch64.so.1 /usr/sbin/seatd 2>&1 | head -20
 # Kernel modules in dependency order (build-guest-image.py wrote
 # modules.txt from modules.dep). Failures are loud on serial.
@@ -130,10 +137,19 @@ fi
 # scanout is the working path.
 export LIBGL_ALWAYS_SOFTWARE=1
 export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
-# Genesis compositor, with one retry: only a renderer=gles
-# READY activates scanout. Pixman/failsafe/no-READY gets killed
-# and retried once; a second failure is reported honestly as
-# DISPLAY_INACTIVE with diagnostics, never as lock-ready.
+# Genesis + RN host, joint retry once (pack 1.0.5): LOCK_READY
+# requires ALL of Genesis renderer=gles, host bundle-ready, and
+# present proof — the host's first-frame file (written after
+# its first present commit is flushed to Genesis,
+# SEVYN_FIRST_FRAME_FILE in wayland.cc) plus a DRM connector
+# with dpms=On (scanout actually active on virtio-gpu). Bundle
+# -ready + sleep was not present-proof: under GF65 TCG the
+# first present takes minutes and a stalled commit left QEMU's
+# "Display output is not active." placeholder up while status
+# claimed lock-ready (2026-12-23). No present within the
+# TCG-scaled wait => kill BOTH and retry once (a Genesis-only
+# retry cannot fix a host commit stall, and vice versa); a
+# second failure is DISPLAY_INACTIVE with serial diagnostics.
 start_genesis() {
   rm -f /run/wayland-0 /tmp/genesis.log /tmp/genesis-stderr.log
   /usr/local/bin/sevyn-compositor --standalone --socket wayland-0 \
@@ -141,8 +157,7 @@ start_genesis() {
   GENESIS_PID=$!
 }
 wait_genesis() {
-  # TCG-scaled: up to ~120s guest time per attempt (the old
-  # 30s wait proceeded even on FAILED under GF65 TCG load).
+  # TCG-scaled: up to ~120s guest time per attempt.
   i=0
   while [ "$i" -lt 1200 ]; do
     if [ -S /run/wayland-0 ] && grep -q "SEVYN READY" /tmp/genesis.log 2>/dev/null; then
@@ -153,8 +168,81 @@ wait_genesis() {
   done
   return 1
 }
-GENESIS_RENDERER=""
-DISPLAY_ACTIVE=0
+start_host() {
+  rm -f /tmp/first-frame /tmp/sevyn-host.log
+  SEVYN_FIRST_FRAME_FILE=/tmp/first-frame \
+    env -u EGL_PLATFORM /usr/local/bin/sevyn-rn-host \
+    --bundle /usr/share/sevyn/shell/phone.hbc --width 384 --height 832 \
+    2>/tmp/sevyn-host.log &
+  HOST_PID=$!
+}
+wait_host() {
+  # TCG-scaled: up to ~300s for Hermes + phone bundle eval.
+  i=0
+  while [ "$i" -lt 3000 ]; do
+    if grep -qE "SEVYNOS_M2_READY|SEVYNOS_M3_APP_READY" /tmp/sevyn-host.log 2>/dev/null; then
+      return 0
+    fi
+    kill -0 "$HOST_PID" 2>/dev/null || return 1
+    sleep 0.1; i=$((i+1))
+  done
+  return 1
+}
+drm_state() {
+  # on = a connector's CRTC is scanning out; off = connectors
+  # exist but none active; none = no dpms sysfs to judge by.
+  seen=0
+  for s in /sys/class/drm/card*-*/dpms; do
+    [ -f "$s" ] || continue
+    seen=1
+    [ "$(cat "$s" 2>/dev/null)" = "On" ] && { echo on; return; }
+  done
+  [ "$seen" = "1" ] && echo off || echo none
+}
+wait_present() {
+  # TCG-scaled: up to ~420s for first present + scanout.
+  i=0
+  while [ "$i" -lt 4200 ]; do
+    if [ -f /tmp/first-frame ]; then
+      case "$(drm_state)" in
+        on|none) return 0 ;;
+      esac
+    fi
+    kill -0 "$GENESIS_PID" 2>/dev/null || return 1
+    kill -0 "$HOST_PID" 2>/dev/null || return 1
+    sleep 0.1; i=$((i+1))
+  done
+  return 1
+}
+diagnostics() {
+  echo "SEVYN_EMULATOR_DIAG boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown} renderer=${GENESIS_RENDERER:-none} first_frame=$([ -f /tmp/first-frame ] && echo yes || echo no) drm=$(drm_state)"
+  grep -iE "renderer|failsafe|gles|egl|mesa" /tmp/genesis.log /tmp/genesis-stderr.log 2>/dev/null | head -10
+  echo "--- genesis.log tail ---"
+  tail -n 30 /tmp/genesis.log 2>/dev/null
+  echo "--- genesis-stderr.log tail ---"
+  tail -n 30 /tmp/genesis-stderr.log 2>/dev/null
+  echo "--- sevyn-host.log tail ---"
+  tail -n 30 /tmp/sevyn-host.log 2>/dev/null
+  for s in /sys/class/drm/*/status /sys/class/drm/*/dpms; do
+    [ -f "$s" ] && echo "drm $s: $(cat "$s" 2>/dev/null)"
+  done
+}
+stop_stack() {
+  [ -n "${HOST_PID:-}" ] && kill "$HOST_PID" 2>/dev/null
+  [ -n "${GENESIS_PID:-}" ] && kill "$GENESIS_PID" 2>/dev/null
+  sleep 1
+  [ -n "${HOST_PID:-}" ] && kill -9 "$HOST_PID" 2>/dev/null
+  [ -n "${GENESIS_PID:-}" ] && kill -9 "$GENESIS_PID" 2>/dev/null
+  [ -n "${HOST_PID:-}" ] && wait "$HOST_PID" 2>/dev/null
+  [ -n "${GENESIS_PID:-}" ] && wait "$GENESIS_PID" 2>/dev/null
+  HOST_PID=""; GENESIS_PID=""
+}
+# RN host present path: sevyn.genesis=0 forces CPU painter.
+case " $(cat /proc/cmdline) " in
+  *" sevyn.genesis=0 "*) export SEVYN_GENESIS=0 ;;
+esac
+GENESIS_PID=""; HOST_PID=""; GENESIS_RENDERER=""
+LOCK_OK=0; HOST_READY=0
 attempt=1
 while [ "$attempt" -le 2 ]; do
   start_genesis
@@ -166,74 +254,48 @@ while [ "$attempt" -le 2 ]; do
       *renderer=pixman*) GENESIS_RENDERER=pixman ;;
       *) GENESIS_RENDERER=unknown ;;
     esac
-    echo "SEVYN_EMULATOR_GENESIS attempt=$attempt renderer=$GENESIS_RENDERER"
+    echo "SEVYN_EMULATOR_GENESIS attempt=$attempt renderer=$GENESIS_RENDERER boot=${BOOT_ID:-unknown}"
     echo "$READY_LINE"
   else
-    echo "SEVYN_EMULATOR_GENESIS attempt=$attempt renderer=none (no SEVYN READY)"
+    echo "SEVYN_EMULATOR_GENESIS attempt=$attempt renderer=none boot=${BOOT_ID:-unknown} (no SEVYN READY)"
   fi
   if [ "$GENESIS_RENDERER" = "gles" ]; then
-    DISPLAY_ACTIVE=1
-    break
+    start_host
+    if wait_host; then
+      HOST_READY=1
+      echo "SEVYN_EMULATOR_HOST attempt=$attempt ready boot=${BOOT_ID:-unknown}; waiting for first present"
+      if wait_present; then
+        LOCK_OK=1
+        break
+      fi
+      echo "SEVYN_EMULATOR_PRESENT attempt=$attempt timeout first_frame=$([ -f /tmp/first-frame ] && echo yes || echo no) drm=$(drm_state) boot=${BOOT_ID:-unknown}"
+    else
+      echo "SEVYN_EMULATOR_HOST attempt=$attempt failed boot=${BOOT_ID:-unknown}"
+    fi
   fi
   if [ "$attempt" -lt 2 ]; then
-    echo "SEVYN_EMULATOR_GENESIS retrying (renderer=${GENESIS_RENDERER:-none} never activates virtio-gpu scanout)"
-    kill "$GENESIS_PID" 2>/dev/null
-    sleep 1
-    kill -9 "$GENESIS_PID" 2>/dev/null
-    wait "$GENESIS_PID" 2>/dev/null
+    echo "SEVYN_EMULATOR_RETRY joint Genesis+host retry (attempt=$attempt renderer=${GENESIS_RENDERER:-none} host_ready=$HOST_READY)"
+    stop_stack
+    sleep 2
   fi
   attempt=$((attempt+1))
 done
-if [ "$DISPLAY_ACTIVE" != "1" ]; then
-  echo "SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=${GENESIS_RENDERER:-none}"
-  grep -iE "renderer|failsafe|gles|egl|mesa" /tmp/genesis.log /tmp/genesis-stderr.log 2>/dev/null | head -10
-  echo "--- genesis.log tail ---"
-  tail -n 30 /tmp/genesis.log 2>/dev/null
-  echo "--- genesis-stderr.log tail ---"
-  tail -n 30 /tmp/genesis-stderr.log 2>/dev/null
-  for s in /sys/class/drm/*/status; do
-    [ -f "$s" ] && echo "drm $s: $(cat "$s" 2>/dev/null)"
-  done
-fi
-# RN host: real phone shell at phone geometry (software GL
-# already exported above; sevyn.genesis=0 forces CPU painter).
-case " $(cat /proc/cmdline) " in
-  *" sevyn.genesis=0 "*) export SEVYN_GENESIS=0 ;;
-esac
-env -u EGL_PLATFORM /usr/local/bin/sevyn-rn-host \
-  --bundle /usr/share/sevyn/shell/phone.hbc --width 384 --height 832 \
-  2>/tmp/sevyn-host.log &
-HOST_PID=$!
-i=0
-while [ "$i" -lt 1800 ]; do
-  if grep -qE "SEVYNOS_M2_READY|SEVYNOS_M3_APP_READY" /tmp/sevyn-host.log 2>/dev/null; then break; fi
-  kill -0 "$HOST_PID" 2>/dev/null || break
-  sleep 0.1; i=$((i+1))
-done
-if grep -qE "SEVYNOS_M2_READY|SEVYNOS_M3_APP_READY" /tmp/sevyn-host.log 2>/dev/null; then
-  if [ "$DISPLAY_ACTIVE" = "1" ]; then
-    # Give the first frame a moment to present before declaring
-    # the lock screen up (CI screenshots right after this marker).
-    sleep 2
-    echo "SEVYN_EMULATOR_LOCK_READY renderer=gles"
-  else
-    # Host is up but scanout never activated: the frame is
-    # QEMU's placeholder. Say so; never claim lock-ready.
-    echo "SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=${GENESIS_RENDERER:-none} host=ready"
-  fi
+if [ "$LOCK_OK" = "1" ]; then
+  echo "SEVYN_EMULATOR_LOCK_READY renderer=gles boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown} present=host-first-frame drm=$(drm_state)"
 else
-  echo "SEVYN_EMULATOR_LOCK_FAILED; host log:"
-  cat /tmp/sevyn-host.log 2>/dev/null
-  if [ "$DISPLAY_ACTIVE" != "1" ]; then
-    echo "SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=${GENESIS_RENDERER:-none} host=failed"
+  if [ "$HOST_READY" != "1" ]; then
+    echo "SEVYN_EMULATOR_LOCK_FAILED boot=${BOOT_ID:-unknown}"
   fi
+  echo "SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=${GENESIS_RENDERER:-none} boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown} host_ready=$HOST_READY present=none"
+  diagnostics
 fi
 # Supervise: if Genesis or the host dies, say so on serial instead
 # of leaving a frozen frame that looks alive.
-while kill -0 "$GENESIS_PID" 2>/dev/null && kill -0 "$HOST_PID" 2>/dev/null; do
+while [ -n "${GENESIS_PID:-}" ] && kill -0 "$GENESIS_PID" 2>/dev/null && \
+      { [ -z "${HOST_PID:-}" ] || kill -0 "$HOST_PID" 2>/dev/null; }; do
   sleep 2
 done
-echo "SEVYN_EMULATOR_GUEST_EXITED genesis=$GENESIS_PID host=$HOST_PID"
+echo "SEVYN_EMULATOR_GUEST_EXITED genesis=${GENESIS_PID:-none} host=${HOST_PID:-none} boot=${BOOT_ID:-unknown}"
 cat /tmp/genesis-stderr.log 2>/dev/null
 tail -n 50 /tmp/sevyn-host.log 2>/dev/null
 poweroff -f

@@ -387,13 +387,138 @@ check("init software GL exported before Genesis",
       < init_src.index("sevyn-compositor"))
 check("init waits renderer=gles with one retry",
       "renderer=gles" in init_src and "attempt" in init_src
-      and "retrying" in init_src)
+      and "SEVYN_EMULATOR_RETRY" in init_src)
 check("init honest DISPLAY_INACTIVE + gated LOCK_READY",
       "SEVYN_EMULATOR_DISPLAY_INACTIVE" in init_src
-      and 'DISPLAY_ACTIVE" = "1"' in init_src
+      and 'LOCK_OK" = "1"' in init_src
       and "/sys/class/drm/" in init_src)
 check("app display-inactive status text",
       "display inactive" in app_tsx and "displayActive" in app_tsx)
+
+# --- display-inactive recurrence (GF65 2026-12-23, pack 1.0.5) --
+# INIT resets the verdict (Reset appends to the same serial file).
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_INIT starting boot=aaa pack=1.0.4\n"
+    b"SEVYN_EMULATOR_LOCK_READY renderer=gles boot=aaa\n"
+    b"SEVYN_EMULATOR_INIT starting boot=aaa pack=1.0.4\n")
+check("serial INIT after lock resets to booting (Reset honest)",
+      st["lockReady"] is False and st["displayActive"] is None)
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_LOCK_READY renderer=gles boot=aaa\n"
+    b"SEVYN_EMULATOR_GUEST_EXITED boot=aaa\n")
+check("serial GUEST_EXITED clears lock-ready",
+      st["lockReady"] is False and st["displayActive"] is None)
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_LOCK_READY renderer=gles boot=aaa\n"
+    b"SEVYN_EMULATOR_LOCK_FAILED boot=aaa\n"
+    b"SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=gles boot=aaa\n")
+check("serial LOCK_FAILED + inactive never lock-ready",
+      st["lockReady"] is False and st["displayActive"] is False)
+# Boot binding: another boot's verdict is ignored entirely.
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_INIT starting boot=old pack=1.0.4\n"
+    b"SEVYN_EMULATOR_LOCK_READY renderer=gles boot=old\n",
+    expected_boot="new")
+check("serial verdict from other boot ignored",
+      st["lockReady"] is False and st["displayActive"] is None)
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_INIT starting boot=new pack=1.0.5\n"
+    b"SEVYN_EMULATOR_LOCK_READY renderer=gles boot=new pack=1.0.5 "
+    b"present=host-first-frame drm=on\n",
+    expected_boot="new")
+check("serial verdict from this boot honoured + pack bound",
+      st["lockReady"] is True and st["bootId"] == "new"
+      and st["packVersion"] == "1.0.5")
+# install-pack refuses while a guest runs (before any download).
+# Fake a running guest: state pid = this test process is not
+# QEMU, so running_pid's cmdline guard rejects it; use a real
+# qemu-named sleeper via a copied /bin/sleep named correctly.
+import shutil as _sh
+fake_qemu = os.path.join(tmp, "qemu-system-aarch64")
+_sh.copy("/bin/sleep", fake_qemu)
+emu.create_profile("phone-running")
+sleeper = subprocess.Popen([fake_qemu, "60"])
+try:
+    with open(os.path.join(tmp, "emulators/phone-running/state.json"),
+              "w") as f:
+        json.dump({"pid": sleeper.pid, "bootId": "testboot",
+                   "packVersion": "1.0.4", "started": 1}, f)
+    check("running guest detected", emu.running_guests() == ["phone-running"])
+    try:
+        emu.install_pack(tar_path, digest, pack_dst)
+        check("install-pack refused while running", False)
+    except ValueError as e:
+        check("install-pack refused while running",
+              "stop emulator" in str(e) and "updating" in str(e))
+    try:
+        emu.remove_pack(pack_dst)
+        check("remove-pack refused while running", False)
+    except ValueError as e:
+        check("remove-pack refused while running", "deleting" in str(e))
+    st = emu.status("phone-running")
+    check("status carries boot/pack binding",
+          st["bootId"] == "testboot" and st["packVersion"] == "1.0.4"
+          and st["running"] is True)
+finally:
+    sleeper.kill()
+    sleeper.wait()
+check("stopped guest never lock-ready in status",
+      emu.status("phone-running")["lockReady"] is False)
+# Log rotation keeps one generation, fresh file absent after.
+with open(os.path.join(tmp, "emulators/phone-1/serial.log"), "w") as f:
+    f.write("old verdict\n")
+emu.rotate_log("phone-1", "serial.log")
+check("start rotates serial log",
+      open(os.path.join(tmp, "emulators/phone-1/serial.log.prev")).read()
+      == "old verdict\n"
+      and not os.path.exists(
+          os.path.join(tmp, "emulators/phone-1/serial.log")))
+# Reset offset: pre-reset verdict invisible, post-reset counts.
+emu.create_profile("phone-reset")
+with open(os.path.join(tmp, "emulators/phone-reset/serial.log"), "w") as f:
+    f.write("SEVYN_EMULATOR_INIT boot=b1 pack=1.0.5\n"
+            "SEVYN_EMULATOR_LOCK_READY renderer=gles boot=b1\n")
+with open(os.path.join(tmp, "emulators/phone-reset/state.json"), "w") as f:
+    json.dump({"pid": None, "bootId": "b1", "serialOffset":
+               os.path.getsize(os.path.join(
+                   tmp, "emulators/phone-reset/serial.log"))}, f)
+check("reset offset hides pre-reset lock-ready",
+      emu.serial_status("phone-reset")["lockReady"] is False)
+with open(os.path.join(tmp, "emulators/phone-reset/serial.log"), "a") as f:
+    f.write("SEVYN_EMULATOR_INIT boot=b1 pack=1.0.5\n")
+check("post-reset INIT reads booting",
+      emu.serial_status("phone-reset")["displayActive"] is None)
+# Guest init present-proof + joint retry + boot echo.
+check("init echoes boot/pack from cmdline",
+      "sevyn.emulator_boot=" in init_src
+      and "SEVYN_EMULATOR_INIT starting boot=" in init_src)
+check("init LOCK_READY gated on first-present + drm dpms",
+      "SEVYN_FIRST_FRAME_FILE=/tmp/first-frame" in init_src
+      and "wait_present" in init_src and "dpms" in init_src
+      and "present=host-first-frame" in init_src)
+check("init joint Genesis+host retry once + diagnostics",
+      "SEVYN_EMULATOR_RETRY joint" in init_src
+      and "stop_stack" in init_src
+      and "SEVYN_EMULATOR_DIAG" in init_src
+      and "sevyn-host.log tail" in init_src)
+check("argv carries boot/pack binding",
+      "sevyn.emulator_boot=abc" in " ".join(
+          emu.qemu_argv("/packs/arm", "phone-1", profile,
+                        boot_id="abc", pack_version="1.0.5"))
+      and "sevyn.emulator_pack=1.0.5" in " ".join(
+          emu.qemu_argv("/packs/arm", "phone-1", profile,
+                        boot_id="abc", pack_version="1.0.5")))
+check("native install-pack running guard",
+      "emu_running_guest" in sevyn_c
+      and "before " in sevyn_c and "updating the pack" in sevyn_c)
+check("reset is stop+fresh start, not QMP system_reset (-no-reboot exits)",
+      "stop(pid_, force=True)" in open(
+          os.path.join(HERE, "sevyn_emulator.py")).read())
+check("app consumes frame verdict + stop-first update + log panel",
+      "placeholderLike" in app_tsx and "lockUp" in app_tsx
+      and "Stop first to update pack" in app_tsx
+      and "Show serial log" in app_tsx
+      and "renderer=" in app_tsx)
 
 # --- CLI surface ------------------------------------------------------
 env = dict(os.environ)

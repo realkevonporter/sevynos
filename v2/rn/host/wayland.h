@@ -530,12 +530,13 @@ class Wayland {
   // primary-output re-home both go through it). A no-op without
   // a layer surface or outside slot mode.
   void applySlotGeometry();
-  // First-frame proof (slot mode): after the first successful
-  // present commit, write $SEVYN_SLOT_READY_FILE once
+  // First-frame proof: after the first successful present
+  // commit, write $SEVYN_FIRST_FRAME_FILE (any mode, when set)
+  // or $SEVYN_SLOT_READY_FILE (slot mode) once
   // ("slot=<slot>\nposition=<pos>\nwidth=<w>\nheight=<h>\n
   // frame=1\n", via a temp file + rename so a reader never sees
-  // a partial file). A no-op outside slot mode, when the env
-  // var is unset/empty, and after the write lands; a failed
+  // a partial file). A no-op when neither env var is set, and
+  // after the write lands; a failed
   // write is logged once and retried on the next present.
   void writeSlotReadyFile();
   // Overlay hide (P9a): detach the layer surface's buffer and clear
