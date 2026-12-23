@@ -135,8 +135,14 @@ class RfbClient:
         # exactly what a user tapping the frame would hit.
         self.pointer(x, y, buttons=0)
         self.pointer(x, y, buttons=1)
-        time.sleep(0.15)
+        time.sleep(0.3)
         self.pointer(x, y, buttons=0)
+        # Keep the connection open after release: closing the RFB
+        # client immediately drops queued pointer events before
+        # the TCG guest drains its virtio-input queue — half the
+        # pad digits never reached the guest in masked proof
+        # (2026-12-23), even with 25 s between taps.
+        time.sleep(1.0)
 
     def close(self):
         try:
