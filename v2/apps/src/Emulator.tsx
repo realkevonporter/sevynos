@@ -26,12 +26,12 @@ const GUEST_H = 832;
 // Pressable carries no locationX in this host, so touch is a
 // grid of tap targets over the frame (the Music scrub-bar
 // pattern). 13x28 cells => ~30px guest resolution per tap.
-// App-baked latest pack: build4 alone must surface Update
+// App-baked latest pack: build5 alone must surface Update
 // even on an old nightly whose pack-status (old engine in
 // pack 1.0.1) reports ready with no defaultPack. Keep in
 // sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
-const LATEST_PACK_VERSION = "1.0.3";
-const LATEST_PACK_SIZE = 353747105;
+const LATEST_PACK_VERSION = "1.0.4";
+const LATEST_PACK_SIZE = 353735258;
 
 function versionOlder(a: string, b: string): boolean {
   const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
@@ -49,6 +49,12 @@ interface EmuStatus {
   exists?: boolean;
   running?: boolean;
   lockReady?: boolean;
+  // false = guest declared DISPLAY_INACTIVE (Genesis renderer
+  // never activated scanout; frame is QEMU's placeholder).
+  // null/undefined = booting or old pack, not yet known.
+  displayActive?: boolean | null;
+  renderer?: string | null;
+  hint?: string;
   perfLabel?: string;
   error?: string;
   lastError?: string;
@@ -204,6 +210,7 @@ export function Emulator(): React.ReactElement {
   };
 
   const running = !!(status && status.running);
+  const displayInactive = running && status?.displayActive === false;
   const packInstalled = !!(pack && (pack.installed || pack.version));
   const latestVersion = pack?.defaultPack?.version || LATEST_PACK_VERSION;
   const latestSize = pack?.defaultPack?.sizeBytes || LATEST_PACK_SIZE;
@@ -385,15 +392,24 @@ export function Emulator(): React.ReactElement {
           </View>
         ) : (
           <View style={{ marginTop: 12 }}>
-            <Text style={{ color: "#6ee7b7", fontSize: 13 }}>
+            <Text
+              style={{ color: displayInactive ? "#f87171" : "#6ee7b7", fontSize: 13 }}
+            >
               {`Pack ${pack?.version ?? ""} ready · ${
                 running
-                  ? status?.lockReady
-                    ? "phone lock screen up"
-                    : "booting (TCG takes minutes)"
+                  ? displayInactive
+                    ? "display inactive — guest display never turned on. Tap Stop, then Start to retry."
+                    : status?.lockReady
+                      ? "phone lock screen up"
+                      : "booting (TCG takes minutes)"
                   : "stopped"
               }`}
             </Text>
+            {displayInactive && status?.hint ? (
+              <Text style={{ color: "#fbbf24", fontSize: 13, marginTop: 6 }}>
+                {status.hint}
+              </Text>
+            ) : null}
             {!running ? (
               <Pressable
                 onPress={() => !busy && void removePack()}

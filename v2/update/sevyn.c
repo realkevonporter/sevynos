@@ -30919,11 +30919,11 @@ static int cmd_web(int argc, char **argv)
  * pack-not-installed, never a fake success. */
 #define EMU_PACK_DIR "/var/lib/sevyn/packs/arm-emulator"
 #if defined(__x86_64__)
-#define EMU_DEFAULT_PACK_VERSION "1.0.3"
+#define EMU_DEFAULT_PACK_VERSION "1.0.4"
 #define EMU_DEFAULT_PACK_URL \
-    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.3-x86_64.tar.gz"
-#define EMU_DEFAULT_PACK_SHA256 "66461d5d2eda62cb4f14c96edb90150f57e69fd3622120f4b39ce04f188f3a35"
-#define EMU_DEFAULT_PACK_SIZE 353747105
+    "https://api.sevynos.org/packs/arm-emulator-pack-1.0.4-x86_64.tar.gz"
+#define EMU_DEFAULT_PACK_SHA256 "2f83729e3086e92b22fcdba9125e84eb4417d7f47f13a8d3bd0703b6e2f08a41"
+#define EMU_DEFAULT_PACK_SIZE 353735258
 #endif
 
 static const char *emu_pack_dir(void)
