@@ -865,7 +865,7 @@ def main():
                 "id": "emulator",
                 "name": "Emulator",
                 "version": "1.0.0",
-                "build": 4,
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#0ea5e9",
                 "glyph": "E",

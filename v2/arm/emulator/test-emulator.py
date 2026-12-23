@@ -333,6 +333,68 @@ raw = gzip.open(cpio, "rb").read()
 check("cpio magic + init + trailer",
       raw[:6] == b"070701" and b"init" in raw and b"TRAILER!!!" in raw)
 
+# --- display-inactive honesty (GF65 2026-12-22, pack 1.0.4) -------
+# Serial verdict parsing: gles lock-ready vs inactive vs booting.
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_GENESIS attempt=1 renderer=gles\n"
+    b"SEVYN_EMULATOR_LOCK_READY renderer=gles\n")
+check("serial gles lock-ready displayActive",
+      st["lockReady"] is True and st["displayActive"] is True
+      and st["renderer"] == "gles")
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_GENESIS attempt=1 renderer=pixman\n"
+    b"SEVYN_EMULATOR_GENESIS attempt=2 renderer=pixman\n"
+    b"SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=pixman\n"
+    b"SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=pixman host=ready\n")
+check("serial pixman display inactive, never lock-ready",
+      st["lockReady"] is False and st["displayActive"] is False
+      and st["renderer"] == "pixman")
+st = emu.parse_serial_status(b"SEVYN_EMULATOR_INIT starting\n")
+check("serial booting displayActive unknown",
+      st["lockReady"] is False and st["displayActive"] is None)
+st = emu.parse_serial_status(b"SEVYN_EMULATOR_LOCK_READY\n")
+check("serial old-pack lock-ready still honoured",
+      st["lockReady"] is True and st["displayActive"] is True)
+st = emu.parse_serial_status(
+    b"SEVYN_EMULATOR_LOCK_READY\n"
+    b"SEVYN_EMULATOR_DISPLAY_INACTIVE renderer=none host=failed\n")
+check("serial inactive after lock wins (latest verdict)",
+      st["lockReady"] is False and st["displayActive"] is False)
+# Placeholder detection: QEMU inactive text on black at correct
+# geometry vs a painted lock screen.
+placeholder = bytearray(384 * 832 * 4)
+for px in range(0, 384 * 832, 4000):  # sparse white text pixels
+    placeholder[px * 4:px * 4 + 3] = b"\xff\xff\xff"
+check("placeholder frame detected",
+      emu.frame_placeholder_like(384, 832, bytes(placeholder)) is True)
+check("all-black frame placeholder-like",
+      emu.frame_placeholder_like(384, 832, bytes(384 * 832 * 4)) is True)
+lock = bytes([200, 120, 60, 255]) * (384 * 832)
+check("painted lock frame not placeholder",
+      emu.frame_placeholder_like(384, 832, lock) is False)
+dark_ui = bytearray(384 * 832 * 4)
+for px in range(0, 384 * 832, 7):  # dark UI, plenty non-black
+    dark_ui[px * 4:px * 4 + 3] = bytes([30, 30, 40])
+check("dark painted UI not placeholder",
+      emu.frame_placeholder_like(384, 832, bytes(dark_ui)) is False)
+# Guest init: software GL before Genesis, gles gate + retry,
+# LOCK_READY only when display active.
+init_src = build_guest.INIT
+check("init software GL exported before Genesis",
+      init_src.index("LIBGL_ALWAYS_SOFTWARE=1")
+      < init_src.index("sevyn-compositor")
+      and init_src.index("MESA_LOADER_DRIVER_OVERRIDE=kms_swrast")
+      < init_src.index("sevyn-compositor"))
+check("init waits renderer=gles with one retry",
+      "renderer=gles" in init_src and "attempt" in init_src
+      and "retrying" in init_src)
+check("init honest DISPLAY_INACTIVE + gated LOCK_READY",
+      "SEVYN_EMULATOR_DISPLAY_INACTIVE" in init_src
+      and 'DISPLAY_ACTIVE" = "1"' in init_src
+      and "/sys/class/drm/" in init_src)
+check("app display-inactive status text",
+      "display inactive" in app_tsx and "displayActive" in app_tsx)
+
 # --- CLI surface ------------------------------------------------------
 env = dict(os.environ)
 out = subprocess.run([sys.executable, os.path.join(HERE, "sevyn_emulator.py"),

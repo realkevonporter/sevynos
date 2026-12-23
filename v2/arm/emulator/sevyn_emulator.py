@@ -65,11 +65,11 @@ PHONE_W, PHONE_H = 384, 832
 # sha256; this table is the dev/CI fallback from a checkout.
 DEFAULT_PACKS = {
     "x86_64": {
-        "version": "1.0.3",
+        "version": "1.0.4",
         "url": "https://api.sevynos.org/packs/"
-               "arm-emulator-pack-1.0.3-x86_64.tar.gz",
-        "sha256": "66461d5d2eda62cb4f14c96edb90150f57e69fd3622120f4b39ce04f188f3a35",
-        "sizeBytes": 353747105,
+               "arm-emulator-pack-1.0.4-x86_64.tar.gz",
+        "sha256": "2f83729e3086e92b22fcdba9125e84eb4417d7f47f13a8d3bd0703b6e2f08a41",
+        "sizeBytes": 353735258,
     },
 }
 
@@ -113,6 +113,7 @@ def resolve_install(source, sha256, machine=None):
                          "arguments for the default pack")
     return source, sha256
 LOCK_READY_MARKER = "SEVYN_EMULATOR_LOCK_READY"
+DISPLAY_INACTIVE_MARKER = "SEVYN_EMULATOR_DISPLAY_INACTIVE"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 
@@ -466,20 +467,59 @@ def stop(pid_, force=False):
     return {"id": pid_, "running": False}
 
 
+def parse_serial_status(data):
+    """Boot/display verdict from guest serial markers.
+
+    lockReady only when LOCK_READY is the latest verdict (an
+    older pack emitted it regardless of renderer/scanout; pack
+    1.0.4 guest init gates it on Genesis renderer=gles).
+    displayActive: True on lock-ready, False when the guest
+    declared DISPLAY_INACTIVE (Pixman/failsafe/no READY — the
+    frame is QEMU's "Display output is not active."
+    placeholder), None while booting / unknown (old pack)."""
+    text = data.decode(errors="replace") if isinstance(data, bytes) else data
+    lock_idx = text.rfind(LOCK_READY_MARKER)
+    inactive_idx = text.rfind(DISPLAY_INACTIVE_MARKER)
+    renderer = None
+    for m in re.finditer(
+            r"SEVYN_EMULATOR_(?:GENESIS|DISPLAY_INACTIVE|LOCK_READY)"
+            r"[^\n]*?renderer=([a-z]+)", text):
+        renderer = m.group(1)
+    if inactive_idx > lock_idx:
+        return {"lockReady": False, "displayActive": False,
+                "renderer": renderer}
+    if lock_idx >= 0:
+        return {"lockReady": True, "displayActive": True,
+                "renderer": renderer}
+    return {"lockReady": False, "displayActive": None,
+            "renderer": renderer}
+
+
+def serial_status(pid_):
+    serial = os.path.join(profile_dir(pid_), "serial.log")
+    if os.path.isfile(serial):
+        with open(serial, "rb") as f:
+            return parse_serial_status(f.read())
+    return parse_serial_status(b"")
+
+
 def status(pid_):
     profile = load_profile(pid_)
     if not profile:
         return {"id": pid_, "exists": False}
     pid = running_pid(pid_)
-    serial = os.path.join(profile_dir(pid_), "serial.log")
-    lock_ready = False
-    if os.path.isfile(serial):
-        with open(serial, "rb") as f:
-            lock_ready = LOCK_READY_MARKER.encode() in f.read()
+    boot = serial_status(pid_)
     acc, label = accel()
     result = {"id": pid_, "exists": True, "running": bool(pid), "pid": pid,
               "width": profile["width"], "height": profile["height"],
-              "lockReady": lock_ready, "accel": acc, "perfLabel": label}
+              "lockReady": boot["lockReady"],
+              "displayActive": boot["displayActive"],
+              "renderer": boot["renderer"],
+              "accel": acc, "perfLabel": label}
+    if pid and boot["displayActive"] is False:
+        result["hint"] = ("Display output is not active (Genesis "
+                          f"renderer={boot['renderer'] or 'none'} never "
+                          "activated scanout). Stop, then Start to retry.")
     if not pid:
         # Surface why QEMU last died (module load, missing file…)
         # instead of a bare stopped state (GF65 2026-12-22).
@@ -535,14 +575,63 @@ def _ppm_to_bgra(data):
     return w, h, bytes(bgra)
 
 
+def frame_sample_stats(bgra):
+    """(samples, nonzero, bright) over a strided pixel sample."""
+    samples = nonzero = bright = 0
+    for i in range(0, len(bgra) - 3, 4 * 97):
+        samples += 1
+        px = bgra[i:i + 3]
+        if px != b"\x00\x00\x00":
+            nonzero += 1
+        if max(px) > 80:
+            bright += 1
+    return samples, nonzero, bright
+
+
+def frame_placeholder_like(w, h, bgra):
+    """QEMU's inactive-console placeholder ("Display output is
+    not active." white text on black, at the CORRECT 384x832
+    geometry — GF65 2026-12-22) vs a real lock screen: near-all
+    black with only sparse bright text pixels. A painted lock
+    screen (wallpaper/clock/keypad) has orders of magnitude
+    more bright/non-black coverage."""
+    if not bgra or w <= 0 or h <= 0:
+        return True
+    samples, nonzero, bright = frame_sample_stats(bgra)
+    if samples == 0:
+        return True
+    return (bright / samples < 0.01) and (nonzero / samples < 0.05)
+
+
+def _qmp_screendump(pid_):
+    ppm_path = os.path.join(profile_dir(pid_), "screendump.ppm")
+    qmp = Qmp(pid_)
+    try:
+        qmp.execute("screendump", {"filename": ppm_path,
+                                   "format": "ppm"})
+    finally:
+        qmp.close()
+    # QEMU resolves screendump before the file is fully written.
+    for _ in range(50):
+        if os.path.isfile(ppm_path) and os.path.getsize(ppm_path) > 0:
+            break
+        time.sleep(0.1)
+    with open(ppm_path, "rb") as f:
+        return _ppm_to_bgra(f.read())
+
+
 def frame(pid_, out_path):
     """Pull one frame and write it as PNG.
 
-    Primary path is RFB over QEMU's VNC socket. When the VNC
-    console is not the active scanout (QEMU's 640x480 placeholder
-    while Genesis pixman flips on virtio-gpu — boot CI 2026-12-22),
-    fall back to QMP screendump, the capture path the x86 Genesis
-    checks prove. The source is reported honestly in the result.
+    Primary path is RFB over QEMU's VNC socket. Fall back to
+    QMP screendump (the capture path the x86 Genesis checks
+    prove) when the VNC console is not the active scanout:
+    either wrong geometry (640x480 placeholder, boot CI
+    2026-12-22) or the right geometry but placeholder-like
+    near-all-black content ("Display output is not active.",
+    GF65 2026-12-22). Source + displayActive are reported
+    honestly — a placeholder frame is never passed off as a
+    painted lock screen.
     """
     if not running_pid(pid_):
         raise ValueError(f"emulator {pid_!r} is not running")
@@ -553,32 +642,34 @@ def frame(pid_, out_path):
     finally:
         client.close()
     source = "rfb"
-    if (w, h) != (profile.get("width", PHONE_W),
-                  profile.get("height", PHONE_H)):
-        ppm_path = os.path.join(profile_dir(pid_), "screendump.ppm")
-        qmp = Qmp(pid_)
+    wrong_geometry = (w, h) != (profile.get("width", PHONE_W),
+                                 profile.get("height", PHONE_H))
+    if wrong_geometry or frame_placeholder_like(w, h, bgra):
         try:
-            qmp.execute("screendump", {"filename": ppm_path,
-                                       "format": "ppm"})
-        finally:
-            qmp.close()
-        # QEMU resolves screendump before the file is fully written.
-        for _ in range(50):
-            if os.path.isfile(ppm_path) and os.path.getsize(ppm_path) > 0:
-                break
-            time.sleep(0.1)
-        with open(ppm_path, "rb") as f:
-            w, h, bgra = _ppm_to_bgra(f.read())
-        source = "qmp-screendump"
+            sw, sh, sbgra = _qmp_screendump(pid_)
+        except (OSError, ValueError):
+            sw = sh = None
+            sbgra = None
+        if sbgra is not None and (
+                wrong_geometry
+                or not frame_placeholder_like(sw, sh, sbgra)):
+            w, h, bgra = sw, sh, sbgra
+            source = "qmp-screendump"
     with open(out_path, "wb") as f:
         f.write(png_encode(w, h, bgra))
-    nonzero = sum(1 for i in range(0, len(bgra), 4 * 997)
-                  if bgra[i:i + 3] != b"\x00\x00\x00")
-    bright = sum(1 for i in range(0, len(bgra), 4 * 97)
-                 if max(bgra[i:i + 3]) > 80)
+    _samples, nonzero, bright = frame_sample_stats(bgra)
+    placeholder = frame_placeholder_like(w, h, bgra)
+    boot = serial_status(pid_)
+    display_active = boot["displayActive"]
+    if placeholder and boot["lockReady"]:
+        # Serial claims lock-ready but the frame is the QEMU
+        # placeholder: believe the frame.
+        display_active = False
     return {"id": pid_, "path": out_path, "width": w, "height": h,
             "nonBlankSamples": nonzero, "brightSamples": bright,
-            "source": source}
+            "source": source, "placeholderLike": placeholder,
+            "displayActive": display_active,
+            "renderer": boot["renderer"]}
 
 
 def tap(pid_, x, y):
