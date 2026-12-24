@@ -90,6 +90,7 @@ import {
   parseWifiScan,
   parseWifiSaved,
   parseWifiStatus,
+  parseWifiCaptive,
   wifiMenuAnchor,
   wifiConnectError,
   execResult,
@@ -97,8 +98,10 @@ import {
   WIFI_TOGGLE_ITEM,
   WIFI_DISCONNECT_ITEM,
   WIFI_SETTINGS_ITEM,
+  WIFI_SIGNIN_ITEM,
   WIFI_NETWORK_PREFIX,
   type WifiMenuNetwork,
+  type WifiCaptiveState,
 } from "./wifi-menu";
 import { WifiPasswordDialog } from "./WifiPasswordDialog";
 import {
@@ -510,6 +513,7 @@ export function Shell(): React.ReactElement {
   // arrives after the render that opened the menu.
   const [wifiBusy, setWifiBusy] = React.useState(false);
   const [wifiPasswordSsid, setWifiPasswordSsid] = React.useState("");
+  const [wifiPasswordEnterprise, setWifiPasswordEnterprise] = React.useState(false);
   const [wifiConnecting, setWifiConnecting] = React.useState(false);
   const [wifiMessage, setWifiMessage] = React.useState("");
   const wifiMenuData = React.useRef<{
@@ -517,7 +521,16 @@ export function Shell(): React.ReactElement {
     radioOn: boolean;
     currentSsid: string | null;
     available: boolean;
-  }>({ networks: [], radioOn: true, currentSsid: null, available: false });
+    captive: WifiCaptiveState;
+    portal: string | null;
+  }>({
+    networks: [],
+    radioOn: true,
+    currentSsid: null,
+    available: false,
+    captive: "unknown",
+    portal: null,
+  });
   // Automatic scanning while the dropdown is open (wifi-menu.ts
   // cadence): timer + consecutive-failure count for the backoff,
   // and ref mirrors of the busy/connecting flags so a timer tick
@@ -1618,6 +1631,40 @@ export function Shell(): React.ReactElement {
     }
     wifiMenuTimerRef.current = timer;
   }
+  // The menu's three reads in parallel (scan is the slow one).
+  // When the cached status verdict says captive, a fresh probe
+  // (`sevyn net wifi captive`) starts as soon as the status lands
+  // — in parallel with the still-running scan — and its verdict
+  // wins only if it concludes by the time the scan does: the
+  // menu never waits on the probe.
+  async function readWifiMenuData(): Promise<{
+    scanRaw: string;
+    savedRaw: string;
+    status: ReturnType<typeof parseWifiStatus>;
+  }> {
+    const scanP = Sevyn.execAsync("sevyn net wifi scan");
+    const savedP = Sevyn.execAsync("sevyn net wifi saved");
+    const probe: { p: Promise<string> | null } = { p: null };
+    const statusP = Sevyn.execAsync("sevyn net wifi status").then((raw) => {
+      const st = parseWifiStatus(raw);
+      if (st.captive === "yes" && st.currentSsid) {
+        probe.p = Sevyn.execAsync("sevyn net wifi captive");
+      }
+      return st;
+    });
+    const [scanRaw, savedRaw, status] = await Promise.all([scanP, savedP, statusP]);
+    if (probe.p) {
+      const fresh = await Promise.race([
+        probe.p.then((raw) => parseWifiCaptive(raw)),
+        Promise.resolve(null),
+      ]);
+      if (fresh && fresh.captive !== "unknown") {
+        status.captive = fresh.captive;
+        status.portal = fresh.portal;
+      }
+    }
+    return { scanRaw, savedRaw, status };
+  }
   async function refreshWifiMenu(): Promise<void> {
     if (!wifiMenuIsOpen()) return;
     if (wifiBusyRef.current || wifiConnectingRef.current) {
@@ -1625,11 +1672,7 @@ export function Shell(): React.ReactElement {
       return;
     }
     wifiBusyRef.current = true;
-    const [scanRaw, savedRaw, statusRaw] = await Promise.all([
-      Sevyn.execAsync("sevyn net wifi scan"),
-      Sevyn.execAsync("sevyn net wifi saved"),
-      Sevyn.execAsync("sevyn net wifi status"),
-    ]);
+    const { scanRaw, savedRaw, status } = await readWifiMenuData();
     wifiBusyRef.current = false;
     if (!wifiMenuIsOpen()) return;
     const scan = execResult(scanRaw);
@@ -1640,7 +1683,6 @@ export function Shell(): React.ReactElement {
     }
     wifiMenuFailuresRef.current = 0;
     const saved = parseWifiSaved(savedRaw);
-    const status = parseWifiStatus(statusRaw);
     const marked = parseWifiScan(scanRaw).map((n) => ({
       ...n,
       saved: saved.indexOf(n.ssid) >= 0,
@@ -1651,12 +1693,16 @@ export function Shell(): React.ReactElement {
       !prev.available ||
       prev.radioOn !== status.radioOn ||
       prev.currentSsid !== status.currentSsid ||
+      prev.captive !== status.captive ||
+      prev.portal !== status.portal ||
       wifiNetworksChanged(prev.networks, merged, false);
     wifiMenuData.current = {
       networks: merged,
       radioOn: status.radioOn,
       currentSsid: status.currentSsid,
       available: true,
+      captive: status.captive,
+      portal: status.portal,
     };
     if (changed) {
       const items = buildWifiMenuItems(
@@ -1665,6 +1711,7 @@ export function Shell(): React.ReactElement {
         status.currentSsid,
         status.radioOn,
         true,
+        { captive: status.captive, portal: status.portal },
       );
       const anchor = wifiMenuAnchor(getSurfaceSizeSnapshot().width);
       openWifiMenu(anchor.x, anchor.y, items, handleWifiPick, stopWifiMenuAutoRefresh);
@@ -1680,17 +1727,12 @@ export function Shell(): React.ReactElement {
     setControlCenter(false);
     wifiBusyRef.current = true;
     setWifiBusy(true);
-    const [scanRaw, savedRaw, statusRaw] = await Promise.all([
-      Sevyn.execAsync("sevyn net wifi scan"),
-      Sevyn.execAsync("sevyn net wifi saved"),
-      Sevyn.execAsync("sevyn net wifi status"),
-    ]);
+    const { scanRaw, savedRaw, status } = await readWifiMenuData();
     wifiBusyRef.current = false;
     setWifiBusy(false);
     const scan = execResult(scanRaw);
     const networks = parseWifiScan(scanRaw);
     const saved = parseWifiSaved(savedRaw);
-    const status = parseWifiStatus(statusRaw);
     // The saved marks go on the networks the pick handler reads —
     // a saved secured network tries its stored credentials and
     // opens the password dialog if that fails, an unsaved one
@@ -1704,6 +1746,8 @@ export function Shell(): React.ReactElement {
       radioOn: status.radioOn,
       currentSsid: status.currentSsid,
       available: scan.code === 0,
+      captive: status.captive,
+      portal: status.portal,
     };
     const items = buildWifiMenuItems(
       marked,
@@ -1711,6 +1755,7 @@ export function Shell(): React.ReactElement {
       status.currentSsid,
       status.radioOn,
       scan.code === 0,
+      { captive: status.captive, portal: status.portal },
     );
     const anchor = wifiMenuAnchor(getSurfaceSizeSnapshot().width);
     const opened = openWifiMenu(
@@ -1745,11 +1790,19 @@ export function Shell(): React.ReactElement {
       onLaunch("settings");
       return;
     }
+    if (item === WIFI_SIGNIN_ITEM) {
+      const portal = wifiMenuData.current.portal;
+      Sevyn.log("WIFI captive sign-in " + (portal ?? "none"));
+      if (portal) Sevyn.launchApp("browser", portal);
+      return;
+    }
     if (item.startsWith(WIFI_NETWORK_PREFIX)) {
       const ssid = item.slice(WIFI_NETWORK_PREFIX.length);
       const net = wifiMenuData.current.networks.find((n) => n.ssid === ssid);
+      const enterprise = net?.akm === "enterprise";
       if (net && net.secured && !net.saved) {
         setWifiMessage("");
+        setWifiPasswordEnterprise(enterprise);
         setWifiPasswordSsid(ssid);
         return;
       }
@@ -1760,7 +1813,10 @@ export function Shell(): React.ReactElement {
         // to fail forever with no way to re-enter it. The dialog
         // shows the failure message.
         const ok = await connectWifiFromMenu(ssid, "");
-        if (!ok) setWifiPasswordSsid(ssid);
+        if (!ok) {
+          setWifiPasswordEnterprise(enterprise);
+          setWifiPasswordSsid(ssid);
+        }
         return;
       }
       void connectWifiFromMenu(ssid, "");
@@ -1773,12 +1829,22 @@ export function Shell(): React.ReactElement {
   // connect succeeded, so the pick handler can open the password
   // dialog when a stored-credential connect fails. Failures show
   // the CLI's final error line in the dialog (not a retry note).
-  async function connectWifiFromMenu(ssid: string, password: string): Promise<boolean> {
+  async function connectWifiFromMenu(
+    ssid: string,
+    password: string,
+    identity?: string,
+    eap?: "peap" | "ttls",
+  ): Promise<boolean> {
     if (wifiConnectingRef.current) return true;
     wifiConnectingRef.current = true;
     setWifiConnecting(true);
     setWifiMessage("");
-    const cmd = "sevyn net wifi connect " + q(ssid) + (password ? " " + q(password) : "");
+    const cmd =
+      "sevyn net wifi connect " +
+      q(ssid) +
+      (password ? " " + q(password) : "") +
+      (identity ? " --identity " + q(identity) : "") +
+      (eap ? " --eap " + eap : "");
     setWifiMessage("Connecting to " + ssid + "…");
     // Ladder notes stream as live progress; final verdict
     // replaces them (never a note as the final message).
@@ -1806,6 +1872,14 @@ export function Shell(): React.ReactElement {
     setWifiPasswordSsid("");
     setWifiMessage("");
     Sevyn.log("WIFI connected " + ssid);
+    // Captive portal: this was an explicit connect, so open the
+    // sign-in page right away — connected-but-no-internet with
+    // no prompt is the failure this exists to end.
+    const verdict = parseWifiCaptive(out);
+    if (verdict.captive === "yes" && verdict.portal) {
+      Sevyn.log("WIFI captive portal " + verdict.portal);
+      Sevyn.launchApp("browser", verdict.portal);
+    }
     return true;
   }
 
@@ -2089,8 +2163,9 @@ export function Shell(): React.ReactElement {
               ssid={wifiPasswordSsid}
               connecting={wifiConnecting}
               message={wifiMessage}
-              onConnect={(password) =>
-                void connectWifiFromMenu(wifiPasswordSsid, password)
+              enterprise={wifiPasswordEnterprise}
+              onConnect={(password, identity, eap) =>
+                void connectWifiFromMenu(wifiPasswordSsid, password, identity, eap)
               }
               onClose={() => {
                 setWifiPasswordSsid("");

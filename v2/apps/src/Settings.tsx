@@ -129,6 +129,8 @@ import {
   wifiAutoscanDelayMs,
   wifiNetworksChanged,
   wifiStateIsConnecting,
+  parseWifiCaptive,
+  type WifiCaptiveState,
 } from "./wifi-autoscan";
 
 function readWallpaperStyle(): string {
@@ -718,16 +720,29 @@ type WifiState = {
   state: string;
   ssid: string;
   address: string;
+  captive: WifiCaptiveState;
+  portal: string | null;
 };
 
 function readWifi(): WifiState {
   const { code, out } = runCli("sevyn net wifi status");
-  if (code !== 0) return { available: false, state: "", ssid: "", address: "" };
+  if (code !== 0)
+    return {
+      available: false,
+      state: "",
+      ssid: "",
+      address: "",
+      captive: "unknown",
+      portal: null,
+    };
+  const verdict = parseWifiCaptive(out);
   return {
     available: true,
     state: parseField(out, "state") ?? "unknown",
     ssid: parseField(out, "ssid") ?? "none",
     address: parseField(out, "address") ?? "none",
+    captive: verdict.captive,
+    portal: verdict.portal,
   };
 }
 
@@ -751,7 +766,13 @@ function readWifiFirmwareState(): WifiFirmwareState {
   };
 }
 
-type WifiNetwork = { ssid: string; signal: number; secured: boolean; saved: boolean };
+type WifiNetwork = {
+  ssid: string;
+  signal: number;
+  secured: boolean;
+  saved: boolean;
+  akm: string;
+};
 
 type TimeState = {
   available: boolean;
@@ -1142,6 +1163,11 @@ export function Settings(): React.ReactElement {
   const [connecting, setConnecting] = React.useState<string>("");
   const [selected, setSelected] = React.useState<string>("");
   const [password, setPassword] = React.useState<string>("");
+  const [wifiUsername, setWifiUsername] = React.useState<string>("");
+  const [wifiEap, setWifiEap] = React.useState<"peap" | "ttls">("peap");
+  const [wifiDomain, setWifiDomain] = React.useState<string>("");
+  const [wifiCaCert, setWifiCaCert] = React.useState<string>("");
+  const [captiveChecking, setCaptiveChecking] = React.useState<boolean>(false);
   const [wifiMessage, setWifiMessage] = React.useState<string>("");
   const [fwState, setFwState] = React.useState<WifiFirmwareState>(() =>
     readWifiFirmwareState(),
@@ -1330,7 +1356,9 @@ export function Settings(): React.ReactElement {
         fresh.available !== wifiRef.current.available ||
         fresh.state !== wifiRef.current.state ||
         fresh.ssid !== wifiRef.current.ssid ||
-        fresh.address !== wifiRef.current.address
+        fresh.address !== wifiRef.current.address ||
+        fresh.captive !== wifiRef.current.captive ||
+        fresh.portal !== wifiRef.current.portal
       ) {
         setWifi(fresh);
       }
@@ -1988,6 +2016,7 @@ export function Settings(): React.ReactElement {
           signal: parseInt(parts[1], 10) || 0,
           secured: parts[2] === "secured",
           saved: saved.has(parts[0]),
+          akm: parts.length >= 4 ? parts[3] : "unknown",
         });
       }
     }
@@ -2010,12 +2039,32 @@ export function Settings(): React.ReactElement {
   }
   scanWifiRef.current = scanWifi;
 
-  async function connectWifi(ssid: string, psk: string): Promise<boolean> {
+  async function connectWifi(
+    ssid: string,
+    psk: string,
+    enterprise?: {
+      identity: string;
+      eap: "peap" | "ttls";
+      domain?: string;
+      caCert?: string;
+    },
+  ): Promise<boolean> {
     if (connectingRef.current !== "") return true;
     connectingRef.current = ssid;
     setConnecting(ssid);
     setWifiMessage("");
-    const cmd = "sevyn net wifi connect " + q(ssid) + (psk ? " " + q(psk) : "");
+    const cmd =
+      "sevyn net wifi connect " +
+      q(ssid) +
+      (psk ? " " + q(psk) : "") +
+      (enterprise
+        ? " --identity " +
+          q(enterprise.identity) +
+          " --eap " +
+          enterprise.eap +
+          (enterprise.domain ? " --domain " + q(enterprise.domain) : "") +
+          (enterprise.caCert ? " --ca-cert " + q(enterprise.caCert) : "")
+        : "");
     setWifiMessage("Connecting to " + ssid + "…");
     // Ladder notes stream in as live progress; the final
     // verdict below always replaces them (a note is never
@@ -2034,9 +2083,31 @@ export function Settings(): React.ReactElement {
     setWifi(readWifi());
     setSelected("");
     setPassword("");
+    setWifiUsername("");
     setWifiMessage("Connected to " + ssid + ".");
     Sevyn.log("SETTINGS wifi=" + ssid);
+    // Captive portal: explicit connect, so open the sign-in
+    // page right away instead of leaving connected-no-internet.
+    const verdict = parseWifiCaptive(out);
+    if (verdict.captive === "yes" && verdict.portal) {
+      Sevyn.log("SETTINGS wifi captive portal " + verdict.portal);
+      Sevyn.launchApp("browser", verdict.portal);
+    }
     return true;
+  }
+
+  // "Check again" on the captive banner: one fresh probe, then
+  // the banner follows the verdict — including honest unknown
+  // (the verb exits 1 then, lines still printed).
+  async function checkCaptive(): Promise<void> {
+    if (captiveChecking) return;
+    setCaptiveChecking(true);
+    const { out } = await runCliAsync("sevyn net wifi captive");
+    setCaptiveChecking(false);
+    const verdict = parseWifiCaptive(out);
+    setWifi((prev) => ({ ...prev, captive: verdict.captive, portal: verdict.portal }));
+    if (verdict.captive === "unknown")
+      setWifiMessage("Could not check for a sign-in page — try again in a moment.");
   }
 
   async function disconnectWifi(): Promise<void> {
@@ -2744,6 +2815,7 @@ export function Settings(): React.ReactElement {
           if (n.secured && !n.saved) {
             setSelected(n.ssid);
             setPassword("");
+            setWifiUsername("");
           } else if (n.secured) {
             // Saved secured network: try the stored password first.
             // If that fails (wrong/stale PSK), offer the password
@@ -2754,6 +2826,7 @@ export function Settings(): React.ReactElement {
             if (!ok) {
               setSelected(n.ssid);
               setPassword("");
+              setWifiUsername("");
             }
           } else {
             // Open network: connect without a prompt.
@@ -2779,7 +2852,7 @@ export function Settings(): React.ReactElement {
         <Text
           style={{ ...typeStyle("body"), color: colors.textSecondary, marginLeft: 8 }}
         >
-          {n.secured ? "Secured" : "Open"}
+          {n.akm === "enterprise" ? "Enterprise" : n.secured ? "Secured" : "Open"}
         </Text>
       </Pressable>
     );
@@ -2790,12 +2863,43 @@ export function Settings(): React.ReactElement {
   // password is typed — an empty password used to reach the CLI as
   // a password-less connect, which saved an OPEN entry for the
   // secured SSID and trapped every later attempt).
-  function passwordPrompt(ssid: string): React.ReactElement {
+  function passwordPrompt(n: WifiNetwork): React.ReactElement {
+    const ssid = n.ssid;
+    const enterprise = n.akm === "enterprise";
+    const canConnect =
+      password.length > 0 && (!enterprise || wifiUsername.trim().length > 0);
+    const fieldStyle = {
+      height: 32,
+      backgroundColor: colors.elevated,
+      borderRadius: 6,
+      paddingLeft: 12,
+      paddingRight: 12,
+      marginTop: 8,
+      ...typeStyle("body"),
+      color: colors.textPrimary,
+    };
     return (
       <View style={{ marginTop: 12 }}>
         <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
-          Password for {ssid}
+          {enterprise ? "Sign in to " + ssid : "Password for " + ssid}
         </Text>
+        {enterprise ? (
+          <React.Fragment>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
+              Enter your username and password for this network.
+            </Text>
+            <TextInput
+              value={wifiUsername}
+              onChangeText={setWifiUsername}
+              placeholder="Username"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+          </React.Fragment>
+        ) : null}
         <TextInput
           value={password}
           onChangeText={setPassword}
@@ -2816,16 +2920,83 @@ export function Settings(): React.ReactElement {
           The password is saved on this device, so the network reconnects without asking
           again.
         </Text>
+        {enterprise ? (
+          <React.Fragment>
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {(["peap", "ttls"] as const).map((method) => (
+                <Pressable
+                  key={method}
+                  onPress={() => setWifiEap(method)}
+                  style={{
+                    width: 96,
+                    height: 32,
+                    borderRadius: 6,
+                    backgroundColor: wifiEap === method ? accentFill : colors.elevated,
+                    justifyContent: "center",
+                    alignItems: "center",
+                    marginRight: method === "peap" ? 8 : 0,
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      fontWeight: "bold",
+                      color:
+                        wifiEap === method
+                          ? resolvedAccent.onFill
+                          : colors.textPrimary,
+                    }}
+                  >
+                    {method.toUpperCase()}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <TextInput
+              value={wifiDomain}
+              onChangeText={setWifiDomain}
+              placeholder="Domain (optional)"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <TextInput
+              value={wifiCaCert}
+              onChangeText={setWifiCaCert}
+              placeholder="CA certificate path (optional)"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
+              The server certificate isn't verified unless a CA certificate is set.
+            </Text>
+          </React.Fragment>
+        ) : null}
         <Pressable
           onPress={() => {
-            if (password.length > 0) void connectWifi(ssid, password);
+            if (!canConnect) return;
+            void connectWifi(
+              ssid,
+              password,
+              enterprise
+                ? {
+                    identity: wifiUsername.trim(),
+                    eap: wifiEap,
+                    domain: wifiDomain.trim() || undefined,
+                    caCert: wifiCaCert.trim() || undefined,
+                  }
+                : undefined,
+            );
           }}
           style={{
             width: 120,
             height: 32,
             borderRadius: 6,
             backgroundColor: accentFill,
-            opacity: password.length === 0 || connecting ? 0.4 : 1,
+            opacity: !canConnect || connecting ? 0.4 : 1,
             justifyContent: "center",
             alignItems: "center",
             marginTop: 12,
@@ -3066,6 +3237,42 @@ export function Settings(): React.ReactElement {
               </>,
             )
           : null}
+        {wifi.captive === "yes" && connectedSsid
+          ? card(
+              <>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    fontWeight: "bold",
+                    color: colors.textPrimary,
+                  }}
+                >
+                  Sign-in required
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textSecondary,
+                    marginTop: 4,
+                    marginBottom: 12,
+                  }}
+                >
+                  Sign-in required — this network needs you to sign in before internet
+                  works.
+                </Text>
+                <View style={{ flexDirection: "row" }}>
+                  {primaryButton("Sign in", () => {
+                    if (wifi.portal) Sevyn.launchApp("browser", wifi.portal);
+                  })}
+                  {secondaryButton(
+                    captiveChecking ? "Checking…" : "Check again",
+                    () => void checkCaptive(),
+                    true,
+                  )}
+                </View>
+              </>,
+            )
+          : null}
         {card(
           <>
             <View style={{ flexDirection: "row" }}>
@@ -3084,7 +3291,7 @@ export function Settings(): React.ReactElement {
             {networks.map((n) => (
               <React.Fragment key={n.ssid}>
                 {networkRow(n)}
-                {n.ssid === selected ? passwordPrompt(n.ssid) : null}
+                {n.ssid === selected ? passwordPrompt(n) : null}
               </React.Fragment>
             ))}
             {networks.length === 0 && wifiMessage === "" ? (

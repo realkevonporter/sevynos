@@ -11,11 +11,18 @@
 // trap every later attempt). The shell connects via execAsync and
 // shows the CLI's final error line in the dialog when it fails,
 // so the user can retry.
+//
+// Enterprise (802.1X) variant: a username field above the
+// password and a PEAP/TTLS method toggle (PEAP default — the
+// common school/work setup). Connect needs both fields. The
+// certificate note is honest about the default: without a CA
+// certificate (set in Wi-Fi Settings) the server certificate is
+// not verified.
 
 import * as React from "react";
-import { View, Text, TextInput } from "./host";
+import { View, Text, TextInput, Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
-import { typeStyle, type ThemeMode } from "./theme";
+import { resolveAccent, typeStyle, type ThemeMode } from "./theme";
 import { DialogShell, DialogTitle, DialogMessage, DialogButtons } from "./Dialog";
 
 export interface WifiPasswordDialogProps {
@@ -24,38 +31,101 @@ export interface WifiPasswordDialogProps {
   ssid: string;
   connecting: boolean;
   message: string;
-  onConnect(password: string): void;
+  enterprise?: boolean;
+  onConnect(password: string, identity?: string, eap?: "peap" | "ttls"): void;
   onClose(): void;
 }
 
 export function WifiPasswordDialog(props: WifiPasswordDialogProps): React.ReactElement {
   const { mode } = props;
   const palette = tokens.color[mode];
+  const accent = resolveAccent(props.accent, mode);
+  const [username, setUsername] = React.useState("");
   const [password, setPassword] = React.useState("");
-  const canConnect = password.length > 0 && !props.connecting;
+  const [eap, setEap] = React.useState<"peap" | "ttls">("peap");
+  const canConnect =
+    password.length > 0 &&
+    (!props.enterprise || username.trim().length > 0) &&
+    !props.connecting;
+  const fieldStyle = {
+    height: 36,
+    backgroundColor: palette.sunken,
+    borderRadius: tokens.radii.input,
+    paddingLeft: 12,
+    paddingRight: 12,
+    marginTop: 12,
+    ...typeStyle("body"),
+    color: palette.textPrimary,
+  };
   return (
     <DialogShell mode={mode}>
       <DialogTitle mode={mode}>Join {props.ssid}</DialogTitle>
       <View style={{ marginTop: 8 }}>
-        <DialogMessage mode={mode}>Enter the password for this network.</DialogMessage>
+        <DialogMessage mode={mode}>
+          {props.enterprise
+            ? "Enter your username and password for this network."
+            : "Enter the password for this network."}
+        </DialogMessage>
       </View>
+      {props.enterprise ? (
+        <TextInput
+          value={username}
+          onChangeText={setUsername}
+          placeholder="Username"
+          autoFocus
+          style={fieldStyle}
+        />
+      ) : null}
       <TextInput
         value={password}
         onChangeText={setPassword}
         placeholder="Password"
         secureTextEntry={true}
-        autoFocus
-        style={{
-          height: 36,
-          backgroundColor: palette.sunken,
-          borderRadius: tokens.radii.input,
-          paddingLeft: 12,
-          paddingRight: 12,
-          marginTop: 12,
-          ...typeStyle("body"),
-          color: palette.textPrimary,
-        }}
+        autoFocus={!props.enterprise}
+        style={fieldStyle}
       />
+      {props.enterprise ? (
+        <React.Fragment>
+          <View style={{ flexDirection: "row", marginTop: 12 }}>
+            {(["peap", "ttls"] as const).map((method) => (
+              <Pressable
+                key={method}
+                testID={"wifi-eap-" + method}
+                onPress={() => setEap(method)}
+                style={{
+                  flex: 1,
+                  height: 32,
+                  borderRadius: tokens.radii.input,
+                  backgroundColor: eap === method ? accent.fill : palette.sunken,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  marginRight: method === "peap" ? 8 : 0,
+                }}
+              >
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    fontWeight: eap === method ? "bold" : "normal",
+                    color: eap === method ? accent.onFill : palette.textPrimary,
+                  }}
+                >
+                  {method.toUpperCase()}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: palette.textSecondary,
+              marginTop: 8,
+            }}
+          >
+            The server certificate isn't verified unless a CA certificate is set in Wi-Fi
+            Settings.
+          </Text>
+        </React.Fragment>
+      ) : null}
       {props.message ? (
         <Text
           style={{
@@ -79,7 +149,9 @@ export function WifiPasswordDialog(props: WifiPasswordDialogProps): React.ReactE
           {
             label: props.connecting ? "Connecting…" : "Connect",
             onPress: () => {
-              if (canConnect) props.onConnect(password);
+              if (!canConnect) return;
+              if (props.enterprise) props.onConnect(password, username.trim(), eap);
+              else props.onConnect(password);
             },
             kind: "default",
             disabled: !canConnect,

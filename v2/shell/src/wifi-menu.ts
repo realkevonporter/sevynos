@@ -30,6 +30,7 @@ export const WIFI_MENU_WIDTH = 280;
 export const WIFI_TOGGLE_ITEM = "wifi-toggle";
 export const WIFI_DISCONNECT_ITEM = "wifi-disconnect";
 export const WIFI_SETTINGS_ITEM = "wifi-settings";
+export const WIFI_SIGNIN_ITEM = "wifi-signin";
 export const WIFI_NETWORK_PREFIX = "wifi-net:";
 
 // One scanned network (the `sevyn net wifi scan` row:
@@ -76,14 +77,47 @@ export function parseWifiSaved(raw: string): string[] {
     .filter((l) => l.length > 0);
 }
 
+export type WifiCaptiveState = "yes" | "no" | "unknown";
+
+// The captive-portal verdict lines the CLI prints on connect,
+// status (cached) and the `captive` probe: "captive: yes|no|
+// unknown" + "portal: <url>|none". Unknown is honest: the probe
+// could not conclude (offline, timeout) — never read as "no".
+export function parseWifiCaptive(raw: string): {
+  captive: WifiCaptiveState;
+  portal: string | null;
+} {
+  // Accepts either an execAsync result ("<code>\n<out>" — the code
+  // line never matches a verdict prefix) or the bare output.
+  const out = raw;
+  let captive: WifiCaptiveState = "unknown";
+  let portal: string | null = null;
+  for (const line of out.split("\n")) {
+    const t = line.trim();
+    if (t.startsWith("captive: ")) {
+      const v = t.slice(9).trim();
+      captive = v === "yes" || v === "no" ? v : "unknown";
+    }
+    if (t.startsWith("portal: ")) {
+      const v = t.slice(8).trim();
+      portal = v && v !== "none" ? v : null;
+    }
+  }
+  return { captive, portal };
+}
+
 // Parse a `sevyn net wifi status` execAsync result ("state: X\n
-// ssid: Y\naddress: Z"). `radioOn` is false only when the state is
-// literally "off" (the iface is down); `currentSsid` is null when
-// not associated.
+// ssid: Y\naddress: Z\ncaptive: ...\nportal: ..."). `radioOn` is
+// false only when the state is literally "off" (the iface is
+// down); `currentSsid` is null when not associated. The captive
+// lines are the CLI's cached verdict (absent on an older CLI —
+// unknown, no portal).
 export function parseWifiStatus(raw: string): {
   radioOn: boolean;
   currentSsid: string | null;
   state: string;
+  captive: WifiCaptiveState;
+  portal: string | null;
 } {
   const nl = raw.indexOf("\n");
   const out = nl < 0 ? "" : raw.slice(nl + 1);
@@ -93,10 +127,13 @@ export function parseWifiStatus(raw: string): {
     if (line.startsWith("state: ")) state = line.slice(7).trim();
     if (line.startsWith("ssid: ")) ssid = line.slice(6).trim();
   }
+  const { captive, portal } = parseWifiCaptive(raw);
   return {
     radioOn: state !== "off",
     currentSsid: ssid && ssid !== "none" ? ssid : null,
     state,
+    captive,
+    portal,
   };
 }
 
@@ -180,6 +217,7 @@ export function wifiNetworksChanged<T extends WifiMenuNetwork>(
     if (
       a.ssid !== b.ssid ||
       a.secured !== b.secured ||
+      a.akm !== b.akm ||
       a.saved !== b.saved ||
       (includeSignal && a.signal !== b.signal)
     ) {
@@ -193,6 +231,7 @@ export function wifiNetworksChanged<T extends WifiMenuNetwork>(
 // right-aligned, muted): "-45 dBm" for open, "-45 dBm · Secured"
 // for secured. "·" (U+00B7) is Latin-1 and in DejaVu Sans.
 export function wifiNetworkShortcut(n: WifiMenuNetwork): string {
+  if (n.akm === "enterprise") return n.signal + " dBm · Enterprise";
   return n.signal + " dBm" + (n.secured ? " · Secured" : "");
 }
 
@@ -206,6 +245,7 @@ export function buildWifiMenuItems(
   currentSsid: string | null,
   radioOn: boolean,
   available: boolean,
+  captiveInfo?: { captive: WifiCaptiveState; portal: string | null },
 ): SevynMenuItem[] {
   const items: SevynMenuItem[] = [];
   if (!available) {
@@ -228,6 +268,15 @@ export function buildWifiMenuItems(
       id: WIFI_DISCONNECT_ITEM,
       label: "Disconnect from " + currentSsid,
     });
+    // Captive portal: connected but the internet is behind a
+    // sign-in page — the way through is one pick away, right
+    // under Disconnect where the connection state lives.
+    if (captiveInfo && captiveInfo.captive === "yes") {
+      items.push({
+        id: WIFI_SIGNIN_ITEM,
+        label: "Sign in to " + currentSsid + "…",
+      });
+    }
   }
   items.push({ id: "wifi-sep-1", label: "", separator: true });
   const marked = networks.map((n) => ({

@@ -505,11 +505,11 @@ export function Browser(): React.ReactElement {
     return true;
   }
 
-  // Open a local file (an image, a PDF, a page from Files) in
-  // Chromium: the WebView opens the file:// URL through
-  // `browser open` and Chromium renders it.
+  // Open a launch path: an http(s) URL (a captive-portal sign-in
+  // page handed over by launchApp) navigates as-is; a local file
+  // (an image, a PDF, a page from Files) opens as file://.
   function openPath(path: string): void {
-    const url = fileUrl(path);
+    const url = /^https?:\/\//i.test(path) ? path : fileUrl(path);
     setError(null);
     setEmbedDied(null);
     setSource({ uri: url });

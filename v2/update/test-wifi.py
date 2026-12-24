@@ -92,6 +92,21 @@ Scenarios:
                   connect lock never DHCP; forked watcher is a
                   singleton (Jamaica 2026-12-17: connected (none)
                   until manual reconnect)
+  enterprise      WPA2-EAP / FT-EAP scan rows classify
+                  enterprise+secured; PEAP connect writes
+                  key_mgmt WPA-EAP, eap/identity/password/
+                  phase1/phase2 (+domain fields, unverified-CA
+                  note); TTLS writes phase2 auth=PAP; missing
+                  username/password refuses before any entry
+                  is created; stored enterprise reconnects
+                  with no arguments; a class change recreates
+                  the entry; EAP failure is named as enterprise
+                  authentication failure, never wrong-PSK
+  captive         generate_204 probe against a local HTTP
+                  server: 302 -> captive yes + resolved portal
+                  on connect, 204 -> captive no, 200 -> captive
+                  yes; the captive verb + status cache lines;
+                  RFC 8908 capport JSON wins over generate_204
   scan            automatic scanning's CLI gate: a plain scan
                   lists networks; FAIL-BUSY fails honestly with
                   no stale scan_results read; a connect in
@@ -104,7 +119,9 @@ Run: python3 v2/update/test-wifi.py
 Exit 0 = all checks pass.
 """
 import fcntl
+import http.server
 import os
+import threading
 import signal
 import time
 import subprocess
@@ -170,6 +187,10 @@ elif cmd == "scan_results":
         print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA3-SAE-CCMP][ESS]\tJamaica")
     else:
         print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]\tJamaica")
+    if scenario.startswith("enterprise") or scenario in (
+            "eap-failure", "stored-enterprise"):
+        print("aa:bb:cc:dd:ee:03\t5180\t-50\t[WPA2-EAP-CCMP][ESS]\tCorpNet")
+        print("aa:bb:cc:dd:ee:04\t2462\t-65\t[FT-EAP-CCMP][ESS]\tCampus")
     print("aa:bb:cc:dd:ee:01\t5180\t-60\t[ESS]\txfinitywifi")
     if scenario == "hidden-scan":
         print("aa:bb:cc:dd:ee:02\t2462\t-70\t[WPA2-PSK-CCMP][ESS]\t"
@@ -194,6 +215,8 @@ elif cmd == "list_networks":
     elif scenario in ("stored-psk-no-sae", "stored-psk-sae",
                       "stored-psk-m3"):
         print("0\tJamaica\tany\t")
+    elif scenario in ("stored-enterprise", "enterprise-recreate"):
+        print("0\tCorpNet\tany\t")
 elif cmd == "add_network":
     print("0")
 elif cmd == "get_network":
@@ -206,6 +229,18 @@ elif cmd == "get_network":
     elif scenario == "stored-psk-sae" and field in ("psk",
                                                      "sae_password"):
         print('"stored-password"')
+    elif scenario == "stored-enterprise" and field == "identity":
+        print('"alice@example.com"')
+    elif scenario == "stored-enterprise" and field == "password":
+        print('"stored-secret"')
+    elif scenario == "stored-enterprise" and field == "key_mgmt":
+        print("WPA-EAP")
+    elif scenario == "stored-enterprise" and field == "eap":
+        print("PEAP")
+    elif scenario == "enterprise-recreate" and field == "key_mgmt":
+        print("WPA-PSK")
+    elif scenario == "enterprise-recreate" and field == "psk":
+        print('"old-password"')
     else:
         print("FAIL")
 elif cmd == "select_network":
@@ -293,6 +328,10 @@ elif cmd == "select_network":
         "auth-reject": [
             "wlan0: CTRL-EVENT-AUTH-REJECT bssid=fa:d0:0e:02:cc:f5 auth_type=0 auth_transaction=2 status_code=13",
         ],
+        "eap-failure": [
+            "wlan0: CTRL-EVENT-EAP-FAILURE EAP authentication failed",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=aa:bb:cc:dd:ee:03 reason=23",
+        ],
     }.get(scenario, [])
     with open(log_path, "a") as f:
         for line in lines:
@@ -311,6 +350,11 @@ elif cmd == "status":
         print("wpa_state=COMPLETED")
         print("ssid=Jamaica")
         print("bssid=fa:d0:0e:02:cc:f5")
+    elif scenario == "captive-connected":
+        print("wpa_state=COMPLETED")
+        print("ssid=xfinitywifi")
+        print("bssid=aa:bb:cc:dd:ee:01")
+        print("ip_address=10.0.0.5")
     elif scenario == "xfinity-after-jamaica":
         if st == "jamaica-retry":
             print("wpa_state=4WAY_HANDSHAKE")
@@ -359,9 +403,22 @@ elif cmd == "status":
             "ptk-fails": "4WAY_HANDSHAKE",
             "dhcp-retry": "COMPLETED",
             "dhcp-no-lease": "COMPLETED",
+            "enterprise-peap": "COMPLETED",
+            "enterprise-ttls": "COMPLETED",
+            "enterprise-recreate": "COMPLETED",
+            "stored-enterprise": "COMPLETED",
+            "eap-failure": "AUTHENTICATING",
+            "captive-302": "COMPLETED",
+            "captive-204": "COMPLETED",
         }.get(scenario, "DISCONNECTED")
         print(f"wpa_state={state}")
-        print("ssid=xfinitywifi" if scenario.startswith("dhcp") else "ssid=Jamaica")
+        if scenario.startswith(("dhcp", "captive")):
+            print("ssid=xfinitywifi")
+        elif scenario.startswith("enterprise") or scenario in (
+                "eap-failure", "stored-enterprise"):
+            print("ssid=CorpNet")
+        else:
+            print("ssid=Jamaica")
         print("bssid=fa:d0:0e:02:cc:f5")
     else:
         print("wpa_state=DISCONNECTED")
@@ -449,8 +506,13 @@ def main():
     calls = os.path.join(tmp, "calls.txt")
     state_file = os.path.join(tmp, "mock-state.txt")
 
+    captive_state = os.path.join(tmp, "captive.state")
+    capport_file = os.path.join(tmp, "udhcpc-wlan0.capport")
+    no_capport = os.path.join(tmp, "no-such-capport")
+
     def connect(scenario, ssid="Jamaica", psk="test-password-123",
-                dhcp_mode="success", iw_mode="fail"):
+                dhcp_mode="success", iw_mode="fail",
+                extra_args=None, extra_env=None):
         # Fresh log per attempt, seeded with a stale line from a
         # PREVIOUS attempt: its disconnect reason must not leak
         # into this attempt's verdict (the CLI snapshots the log
@@ -463,6 +525,10 @@ def main():
         Path(state_file).write_text(
             "jamaica-retry" if scenario == "xfinity-after-jamaica" else ""
         )
+        # Captive cache isolation: each connect starts with no
+        # cached verdict (the captive scenarios then read back
+        # exactly what their connect wrote).
+        Path(captive_state).unlink(missing_ok=True)
         env = dict(os.environ)
         env.update({
             "SEVYN_WPA_CLI": mock,
@@ -483,10 +549,21 @@ def main():
             "SEVYN_NET_LOCK_DIR": lock_dir,
             "SEVYN_WIRED_CARRIER_WAIT_S": "0",
             "SEVYN_WIFI_DHCP_WATCH": "0",
+            # Connect now probes for a captive portal after
+            # DHCP; off by default so existing scenarios never
+            # touch the network. Captive scenarios override the
+            # probe URL to the local test server.
+            "SEVYN_CAPTIVE_PROBE": "off",
+            "SEVYN_CAPTIVE_STATE": captive_state,
+            "SEVYN_CAPTIVE_CAPPORT_FILE": no_capport,
         })
+        if extra_env:
+            env.update(extra_env)
         argv = [binary, "net", "wifi", "connect", ssid]
         if psk:
             argv.append(psk)
+        if extra_args:
+            argv.extend(extra_args)
         r = subprocess.run(
             argv, env=env, capture_output=True, text=True, timeout=60,
         )
@@ -515,6 +592,9 @@ def main():
             "SEVYN_NET_LOCK_DIR": lock_dir,
             "SEVYN_WIRED_CARRIER_WAIT_S": "0",
             "SEVYN_WIFI_DHCP_WATCH": "0",
+            "SEVYN_CAPTIVE_PROBE": "off",
+            "SEVYN_CAPTIVE_STATE": captive_state,
+            "SEVYN_CAPTIVE_CAPPORT_FILE": no_capport,
         })
         if extra_env:
             env.update(extra_env)
@@ -929,12 +1009,233 @@ def main():
     check("log grep without pattern errors with example",
           rc != 0 and "log grep" in out, out)
 
+    # Enterprise 802.1X (2026-12-24): scan classification,
+    # PEAP/TTLS profiles, missing-credential refusal, stored
+    # reconnect, class-change recreation, EAP failure verdict.
+    rc, out = run_cli(["net", "wifi", "scan"],
+                      scenario="enterprise-scan",
+                      extra_env={"SEVYN_WIFI_SCAN_WAIT_S": "0"})
+    check("enterprise scan row is secured/enterprise",
+          rc == 0 and "CorpNet\t-50\tsecured\tenterprise" in out, out)
+    check("FT-EAP scan row is secured/enterprise",
+          "Campus\t-65\tsecured\tenterprise" in out, out)
+
+    # Short (7-char) password: the PSK 8-63 rule must not refuse
+    # an enterprise password.
+    rc, out = connect("enterprise-peap", ssid="CorpNet", psk="s3cret!",
+                      extra_args=["--identity", "alice@example.com",
+                                  "--domain", "example.com"])
+    ecalls = read_calls()
+    check("enterprise PEAP connects", rc == 0
+          and "connected: CorpNet" in out, out)
+    check("PEAP profile: WPA-EAP/eap/identity/password/phase1/phase2",
+          any(c.endswith("key_mgmt WPA-EAP") for c in ecalls)
+          and any(c.endswith("eap PEAP") for c in ecalls)
+          and any('identity "alice@example.com"' in c for c in ecalls)
+          and any('password "s3cret!"' in c for c in ecalls)
+          and any('phase1 "peaplabel=0"' in c for c in ecalls)
+          and any('phase2 "auth=MSCHAPV2"' in c for c in ecalls),
+          str(ecalls))
+    check("PEAP profile: PMF on, CCMP pairwise, group CCMP+TKIP",
+          any("ieee80211w 1" in c for c in ecalls)
+          and any(c.endswith("pairwise CCMP") for c in ecalls)
+          and any(c.endswith("group CCMP TKIP") for c in ecalls)
+          and any(c.endswith(
+              "group_mgmt AES-128-CMAC BIP-GMAC-128") for c in ecalls)
+          and any(c.endswith("bssid any") for c in ecalls)
+          and "save_config" in ecalls, str(ecalls))
+    check("PEAP domain writes anonymous identity + suffix match",
+          any('anonymous_identity "anonymous@example.com"' in c
+              for c in ecalls)
+          and any('domain_suffix_match "example.com"' in c
+                  for c in ecalls), str(ecalls))
+    check("PEAP without CA cert says server cert not verified",
+          "enterprise server certificate not verified" in out, out)
+    check("connect prints captive lines (probe off -> unknown)",
+          "captive: unknown" in out and "portal: none" in out, out)
+
+    # Flags in any order, password as a bare positional between
+    # them; --ca-cert silences the unverified note.
+    rc, out = connect("enterprise-ttls", ssid="CorpNet", psk=None,
+                      extra_args=["--identity", "bob", "hunter2pass",
+                                  "--eap", "ttls",
+                                  "--ca-cert", "/tmp/ca.pem"])
+    ecalls = read_calls()
+    check("enterprise TTLS connects", rc == 0
+          and "connected: CorpNet" in out, out)
+    check("TTLS profile: eap TTLS, phase2 auth=PAP, ca_cert set",
+          any(c.endswith("eap TTLS") for c in ecalls)
+          and any('phase2 "auth=PAP"' in c for c in ecalls)
+          and any('ca_cert "/tmp/ca.pem"' in c for c in ecalls)
+          and any('identity "bob"' in c for c in ecalls)
+          and any('password "hunter2pass"' in c for c in ecalls),
+          str(ecalls))
+    check("TTLS with CA cert has no unverified note",
+          "not verified" not in out, out)
+
+    rc, out = connect("enterprise-no-username", ssid="CorpNet",
+                      psk="whatever1")
+    check("enterprise without username refuses by name",
+          rc != 0 and "username required for CorpNet "
+          "(enterprise network)" in out, out)
+    check("username-required creates no entry",
+          not any("add_network" in c for c in read_calls())
+          and not any("set_network" in c for c in read_calls()),
+          str(read_calls()))
+
+    rc, out = connect("enterprise-no-password", ssid="CorpNet",
+                      psk=None,
+                      extra_args=["--identity", "alice"])
+    check("enterprise without password refuses by name",
+          rc != 0 and "password required for CorpNet" in out, out)
+    check("password-required creates no entry",
+          not any("add_network" in c for c in read_calls()),
+          str(read_calls()))
+
+    rc, out = connect("stored-enterprise", ssid="CorpNet", psk=None)
+    ecalls = read_calls()
+    check("stored enterprise reconnects with no arguments",
+          rc == 0 and "connected: CorpNet" in out, out)
+    check("stored enterprise keeps stored identity/password/method",
+          any(c.endswith("key_mgmt WPA-EAP") for c in ecalls)
+          and not any(c.startswith("set_network 0 identity ")
+                      for c in ecalls)
+          and not any(c.startswith("set_network 0 password ")
+                      for c in ecalls)
+          and not any(c.startswith("set_network 0 eap ")
+                      for c in ecalls), str(ecalls))
+
+    rc, out = connect("enterprise-recreate", ssid="CorpNet",
+                      psk="new-secret",
+                      extra_args=["--identity", "alice"])
+    ecalls = read_calls()
+    check("class change (PSK entry -> enterprise) recreates entry",
+          rc == 0 and "connected: CorpNet" in out
+          and "remove_network 0" in ecalls
+          and "add_network" in ecalls
+          and ecalls.index("remove_network 0")
+          < ecalls.index("add_network"), out + str(ecalls))
+
+    rc, out = connect("eap-failure", ssid="CorpNet", psk="wrong",
+                      extra_args=["--identity", "alice"])
+    check("EAP failure named enterprise authentication failed",
+          rc != 0 and "enterprise authentication failed" in out
+          and "check the username, password" in out, out)
+    check("EAP failure is not a wrong-PSK/handshake verdict",
+          "wrong password is the usual cause" not in out
+          and "association timed out" not in out
+          and sum("select_network" in c
+                  for c in read_calls()) == 1, out)
+
+    # Captive portal: local HTTP server stands in for the
+    # generate_204 endpoint and the RFC 8908 API.
+    class ProbeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/generate_204":
+                self.send_response(204)
+                self.end_headers()
+            elif self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/portal-signin")
+                self.end_headers()
+            elif self.path == "/capport":
+                body = (b'{"captive": true, "user-portal-url": '
+                        b'"https://portal.example.com/signin"}')
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "application/captive+json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b"<html>sign in</html>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    probe_server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), ProbeHandler)
+    probe_port = probe_server.server_address[1]
+    threading.Thread(target=probe_server.serve_forever,
+                     daemon=True).start()
+    probe_base = f"http://127.0.0.1:{probe_port}"
+
+    rc, out = connect(
+        "captive-302", ssid="xfinitywifi", psk=None,
+        extra_env={"SEVYN_CAPTIVE_PROBE": "on",
+                   "SEVYN_CAPTIVE_PROBE_URL": probe_base + "/redirect"})
+    check("captive 302 connect prints captive yes + portal",
+          rc == 0 and "captive: yes" in out
+          and f"portal: {probe_base}/portal-signin" in out, out)
+    check("captive 302 connect notes sign-in required",
+          "sign-in required" in out, out)
+
+    rc, out = run_cli(["net", "wifi", "status"],
+                      scenario="captive-connected")
+    check("status shows cached captive verdict without probing",
+          rc == 0 and "captive: yes" in out
+          and f"portal: {probe_base}/portal-signin" in out, out)
+
+    rc, out = run_cli(
+        ["net", "wifi", "captive"], scenario="captive-connected",
+        extra_env={"SEVYN_CAPTIVE_PROBE": "on",
+                   "SEVYN_CAPTIVE_PROBE_URL":
+                       probe_base + "/generate_204"})
+    check("captive verb 204 -> captive no, exit 0",
+          rc == 0 and "captive: no" in out
+          and "portal: none" in out, out)
+    rc, out = run_cli(["net", "wifi", "status"],
+                      scenario="captive-connected")
+    check("status cache updated by captive verb",
+          "captive: no" in out and "portal: none" in out, out)
+
+    # RFC 8908 capport wins over generate_204 (which says 204).
+    Path(capport_file).write_text(probe_base + "/capport\n")
+    rc, out = run_cli(
+        ["net", "wifi", "captive"], scenario="captive-connected",
+        extra_env={"SEVYN_CAPTIVE_PROBE": "on",
+                   "SEVYN_CAPTIVE_PROBE_URL":
+                       probe_base + "/generate_204",
+                   "SEVYN_CAPTIVE_CAPPORT_FILE": capport_file})
+    check("capport JSON captive true -> portal from user-portal-url",
+          rc == 0 and "captive: yes" in out
+          and "portal: https://portal.example.com/signin" in out,
+          out)
+
+    rc, out = run_cli(
+        ["net", "wifi", "captive"], scenario="captive-connected",
+        extra_env={"SEVYN_CAPTIVE_PROBE": "on",
+                   "SEVYN_CAPTIVE_PROBE_URL":
+                       probe_base + "/portal-page"})
+    check("captive verb 200 -> captive yes, portal is probe URL",
+          rc == 0 and "captive: yes" in out
+          and f"portal: {probe_base}/portal-page" in out, out)
+
+    rc, out = run_cli(["net", "wifi", "disconnect"],
+                      scenario="captive-connected")
+    check("disconnect clears the captive cache",
+          rc == 0 and not Path(captive_state).exists(), out)
+
+    rc, out = run_cli(["net", "wifi", "captive"])
+    check("captive verb not associated -> unknown, exit 1",
+          rc != 0 and "captive: unknown" in out
+          and "portal: none" in out, out)
+    probe_server.shutdown()
+
     # Host deadline pin: wifi connect gets 150s (scan + ladder
     # + DHCP + margin); 90s let a wedged rung eat the attempt.
     host_cc = (HERE.parent / "rn" / "host" /
                "sevyn-rn-host.cc").read_text()
+    # Whitespace-tolerant: the ternary is formatted across
+    # lines in the host source.
+    import re as _re
     check("host wifi-connect deadline is 150s",
-          "isWifiConnect ? 150" in host_cc, "deadline pin")
+          _re.search(r"isWifiConnect\s*\?\s*150\b", host_cc)
+          is not None, "deadline pin")
     menu_ts = (HERE.parent / "shell" / "src" /
                "wifi-menu.ts").read_text()
     check("wifiConnectError maps 124 and skips note lines",

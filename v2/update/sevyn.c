@@ -620,12 +620,24 @@ static void print_usage(FILE *f)
             "  sevyn net wifi status       association state, SSID,\n"
             "                              address\n"
             "  sevyn net wifi connect <ssid> [password]\n"
+            "                              [--identity <user>]\n"
+            "                              [--eap peap|ttls]\n"
+            "                              [--domain <domain>]\n"
+            "                              [--ca-cert <path>]\n"
             "                              join a network (WPA2 PSK,\n"
-            "                              transitional, or open);\n"
-            "                              saves it for later; a saved\n"
-            "                              network reconnects on its\n"
-            "                              stored password when no\n"
-            "                              password is given\n"
+            "                              transitional, open, or\n"
+            "                              enterprise 802.1X with\n"
+            "                              --identity); saves it for\n"
+            "                              later; a saved network\n"
+            "                              reconnects on its stored\n"
+            "                              credentials when none are\n"
+            "                              given; after connecting,\n"
+            "                              prints captive-portal state\n"
+            "  sevyn net wifi captive      probe for a captive portal\n"
+            "                              (sign-in page) on the\n"
+            "                              current network; prints\n"
+            "                              captive: yes|no|unknown\n"
+            "                              and portal: <url>|none\n"
             "  sevyn net wifi disconnect   drop the association\n"
             "  sevyn net wifi forget <ssid> remove a saved network\n"
             "  sevyn net wifi saved        list saved networks\n"
@@ -16366,16 +16378,22 @@ struct wifi_hit {
 };
 
 /* The AKM a scan's flags string implies: "wpa2" (WPA/WPA2-PSK),
- * "wpa3" (SAE only), "transitional" (PSK + SAE), "wep", "open".
+ * "wpa3" (SAE only), "transitional" (PSK + SAE), "enterprise"
+ * (802.1X/EAP with no PSK/SAE half), "wep", "open".
  * The flags are the supplicant's scan_results field, e.g.
  * "[WPA2-PSK-CCMP][ESS]", "[RSN-SAE-CCMP][ESS]",
- * "[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]". */
+ * "[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]",
+ * "[WPA2-EAP-CCMP][ESS]", "[WPA3-EAP-CCMP][ESS]",
+ * "[FT-EAP-CCMP][ESS]". A mixed EAP+PSK (or EAP+SAE) BSS keeps
+ * its PSK/SAE classification — the personal half is joinable
+ * with a password alone, and that is the prompt the UI shows. */
 static void wifi_flags_akm(const char *flags, char *akm, size_t cap)
 {
     /* PSK is the marker — not "WPA"/"RSN" (the RSN family string
      * also appears in RSN-SAE-CCMP, which is WPA3-only, not PSK). */
     int psk = strstr(flags, "PSK") != NULL;
     int sae = strstr(flags, "SAE") != NULL;
+    int eap = strstr(flags, "EAP") != NULL;
     const char *v;
     if (sae && psk)
         v = "transitional";
@@ -16383,6 +16401,8 @@ static void wifi_flags_akm(const char *flags, char *akm, size_t cap)
         v = "wpa3";
     else if (psk)
         v = "wpa2";
+    else if (eap)
+        v = "enterprise";
     else if (strstr(flags, "WEP") != NULL)
         v = "wep";
     else
@@ -16781,6 +16801,455 @@ static int wifi_connect_lock_held(void)
     return held;
 }
 
+/* Captive-portal detection (2026-12-24). An open (or enterprise)
+ * network can associate and lease an address yet intercept every
+ * request behind a sign-in page; without a probe that reads as
+ * "connected, no internet". Two signals, in order:
+ *   1. RFC 8908: DHCP option 114 names a captive-portal API URL
+ *      (udhcpc.script records it in /run/udhcpc-<iface>.capport);
+ *      GET it (HTTPS verified against the staged CA bundle, the
+ *      net fetch model) and read "captive" / "user-portal-url".
+ *   2. The generate_204 probe: GET the well-known no-content URL
+ *      over plain HTTP. 204 = open internet; a redirect or any
+ *      other HTTP answer = something intercepted it (captive);
+ *      no answer at all = unknown (offline is not proof of a
+ *      portal, and a portal is not proof of offline).
+ * The verdict is cached in /run/sevyn-captive.state so `status`
+ * stays fast (no probe on the poll path); the cache is keyed by
+ * SSID and expires after 10 minutes. SEVYN_CAPTIVE_PROBE=off
+ * disables probing (unknown), SEVYN_CAPTIVE_PROBE_URL /
+ * SEVYN_CAPTIVE_CAPPORT_FILE / SEVYN_CAPTIVE_STATE are test
+ * hooks, unset in the image. */
+#define CAPTIVE_PROBE_URL_DEFAULT \
+    "http://connectivitycheck.gstatic.com/generate_204"
+#define CAPTIVE_STATE_PATH "/run/sevyn-captive.state"
+#define CAPTIVE_CACHE_MAX_AGE_S 600
+
+struct captive_result {
+    char state[16];   /* "yes" | "no" | "unknown" */
+    char portal[1024]; /* portal URL, or "none" */
+};
+
+static const char *captive_state_path(void)
+{
+    return env_or("SEVYN_CAPTIVE_STATE", CAPTIVE_STATE_PATH);
+}
+
+static void captive_result_unknown(struct captive_result *r)
+{
+    snprintf(r->state, sizeof(r->state), "unknown");
+    snprintf(r->portal, sizeof(r->portal), "none");
+}
+
+static void captive_cache_clear(void)
+{
+    /* Best effort: a stale cache must never outlive the
+     * association it described (disconnect/forget/off call this). */
+    unlink(captive_state_path());
+}
+
+static void captive_cache_write(const char *ssid,
+                                const struct captive_result *r)
+{
+    char tmp[600];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", captive_state_path(),
+                 (long)getpid()) >= (int)sizeof(tmp))
+        return;
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fprintf(f, "ssid=%s\ncaptive=%s\nportal=%s\nepoch=%lld\n", ssid,
+            r->state, r->portal, (long long)time(NULL));
+    if (fclose(f) != 0 || rename(tmp, captive_state_path()) != 0)
+        unlink(tmp);
+}
+
+/* The cached verdict for <ssid>, or unknown/none when the cache
+ * is absent, for another SSID, malformed, or older than 10
+ * minutes. Never probes — status must stay fast. */
+static void captive_cache_read(const char *ssid,
+                               struct captive_result *r)
+{
+    captive_result_unknown(r);
+    FILE *f = fopen(captive_state_path(), "r");
+    if (!f)
+        return;
+    char c_ssid[128] = "", c_state[16] = "", c_portal[1024] = "";
+    long long epoch = -1;
+    char line[1200];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (strncmp(line, "ssid=", 5) == 0)
+            snprintf(c_ssid, sizeof(c_ssid), "%.127s", line + 5);
+        else if (strncmp(line, "captive=", 8) == 0)
+            snprintf(c_state, sizeof(c_state), "%.15s", line + 8);
+        else if (strncmp(line, "portal=", 7) == 0)
+            snprintf(c_portal, sizeof(c_portal), "%.1023s", line + 7);
+        else if (strncmp(line, "epoch=", 6) == 0)
+            epoch = strtoll(line + 6, NULL, 10);
+    }
+    fclose(f);
+    long long age = (long long)time(NULL) - epoch;
+    if (epoch < 0 || age < 0 || age >= CAPTIVE_CACHE_MAX_AGE_S)
+        return;
+    if (strcmp(c_ssid, ssid) != 0)
+        return;
+    if (strcmp(c_state, "yes") != 0 && strcmp(c_state, "no") != 0 &&
+        strcmp(c_state, "unknown") != 0)
+        return;
+    snprintf(r->state, sizeof(r->state), "%s", c_state);
+    snprintf(r->portal, sizeof(r->portal), "%s",
+             c_portal[0] ? c_portal : "none");
+}
+
+static void captive_print(const struct captive_result *r)
+{
+    printf("captive: %s\n", r->state);
+    printf("portal: %s\n", r->portal);
+}
+
+static void captive_print_cached(const char *ssid)
+{
+    struct captive_result r;
+    captive_cache_read(ssid, &r);
+    captive_print(&r);
+}
+
+static long long captive_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* One bounded HTTP(S) GET for the probe: raw socket + getaddrinfo
+ * (net_connect_with_timeout), TLS via net_tls_wrap when the URL
+ * is https (RFC 8908 API), no shelling out, no redirect
+ * following — the redirect itself is the captive signal.
+ * HTTP/1.0 + Connection: close keeps the body unchunked and
+ * EOF-terminated. Returns 0 with *status_out (and Location /
+ * body when asked) on any HTTP response, -1 when no response
+ * arrived before the deadline. DNS itself is bounded by the
+ * resolver, not the deadline (getaddrinfo has no timeout knob);
+ * connect/send/read all honour it. */
+static int captive_http_get(const char *url, long long deadline_ms,
+                            int want_body, int *status_out,
+                            char *location, size_t loc_cap,
+                            char *body, size_t body_cap)
+{
+    if (location && loc_cap)
+        location[0] = '\0';
+    if (body && body_cap)
+        body[0] = '\0';
+    struct net_url u;
+    if (net_parse_url(url, &u) != 0)
+        return -1;
+    long long remain = deadline_ms - captive_now_ms();
+    if (remain <= 0)
+        return -1;
+    int timeout_s = (int)((remain + 999) / 1000);
+    if (timeout_s < 1)
+        timeout_s = 1;
+    int fd = net_connect_with_timeout(u.host, u.port, timeout_s);
+    if (fd < 0)
+        return -1;
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    if (u.tls) {
+        ssl = net_tls_wrap(fd, &u, &ctx);
+        if (!ssl) {
+            close(fd);
+            return -1;
+        }
+    }
+    char hostport[320];
+    net_hostport(&u, hostport, sizeof(hostport));
+    char req[2600];
+    int req_len = snprintf(req, sizeof(req),
+                           "GET %s HTTP/1.0\r\n"
+                           "Host: %s\r\n"
+                           "User-Agent: SevynOS captive-probe\r\n"
+                           "Accept: */*\r\n"
+                           "Connection: close\r\n\r\n",
+                           u.path, hostport);
+    int ok = 0;
+    if (req_len > 0 && req_len < (int)sizeof(req)) {
+        int sent = 0;
+        ok = 1;
+        while (sent < req_len) {
+            if (captive_now_ms() >= deadline_ms) {
+                ok = 0;
+                break;
+            }
+            ssize_t n = ssl ? SSL_write(ssl, req + sent,
+                                        req_len - sent)
+                            : send(fd, req + sent,
+                                   (size_t)(req_len - sent),
+                                   MSG_NOSIGNAL);
+            if (n <= 0) {
+                ok = 0;
+                break;
+            }
+            sent += (int)n;
+        }
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    const size_t cap = 32768;
+    if (ok) {
+        buf = malloc(cap);
+        if (!buf)
+            ok = 0;
+        else
+            buf[0] = '\0';
+    }
+    while (ok && len + 1 < cap) {
+        /* Headers alone settle the generate_204 probe; only the
+         * capport fetch needs the body. */
+        if (!want_body &&
+            (strstr(buf, "\r\n\r\n") || strstr(buf, "\n\n")))
+            break;
+        long long left = deadline_ms - captive_now_ms();
+        if (left <= 0)
+            break;
+        if (!(ssl && SSL_pending(ssl) > 0)) {
+            struct pollfd pfd = {fd, POLLIN, 0};
+            int pr = poll(&pfd, 1, left > 4000 ? 4000 : (int)left);
+            if (pr <= 0)
+                break;
+        }
+        ssize_t n = ssl ? SSL_read(ssl, buf + len,
+                                   (int)(cap - 1 - len))
+                        : recv(fd, buf + len, cap - 1 - len, 0);
+        if (n <= 0)
+            break;
+        len += (size_t)n;
+        buf[len] = '\0';
+    }
+    if (buf)
+        buf[len] = '\0';
+    int status = 0;
+    int got = ok && buf && len > 0 &&
+              (sscanf(buf, "HTTP/%*d.%*d %d", &status) == 1 ||
+               sscanf(buf, "HTTP %d", &status) == 1);
+    if (got) {
+        *status_out = status;
+        /* Header block end, for Location + body extraction. */
+        const char *hdr_end = strstr(buf, "\r\n\r\n");
+        size_t hdr_len = hdr_end ? (size_t)(hdr_end - buf) + 4 : 0;
+        if (!hdr_end) {
+            hdr_end = strstr(buf, "\n\n");
+            hdr_len = hdr_end ? (size_t)(hdr_end - buf) + 2 : len;
+        }
+        if (location && loc_cap) {
+            for (const char *p = buf; p && p < buf + hdr_len;) {
+                const char *eol = strchr(p, '\n');
+                size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+                if (llen > 9 && strncasecmp(p, "Location:", 9) == 0) {
+                    const char *v = p + 9;
+                    const char *vend = p + llen;
+                    while (v < vend && (*v == ' ' || *v == '\t'))
+                        v++;
+                    while (vend > v &&
+                           (vend[-1] == '\r' || vend[-1] == ' ' ||
+                            vend[-1] == '\t'))
+                        vend--;
+                    size_t vlen = (size_t)(vend - v);
+                    if (vlen >= loc_cap)
+                        vlen = loc_cap - 1;
+                    memcpy(location, v, vlen);
+                    location[vlen] = '\0';
+                    break;
+                }
+                p = eol ? eol + 1 : NULL;
+            }
+        }
+        if (body && body_cap && hdr_len < len) {
+            size_t blen = len - hdr_len;
+            if (blen >= body_cap)
+                blen = body_cap - 1;
+            memcpy(body, buf + hdr_len, blen);
+            body[blen] = '\0';
+        }
+    }
+    free(buf);
+    if (ssl)
+        SSL_free(ssl);
+    if (ctx)
+        SSL_CTX_free(ctx);
+    close(fd);
+    return got ? 0 : -1;
+}
+
+/* A JSON string value for "key" in a small object, unescaping
+ * the simple escapes a URL can carry (\/ \\ \"). Returns 1 and
+ * fills out when found. Deliberately tiny: the RFC 8908 body is
+ * a flat object and this reads one field from it. */
+static int captive_json_string(const char *json, const char *key,
+                               char *out, size_t cap)
+{
+    char pat[64];
+    if (snprintf(pat, sizeof(pat), "\"%s\"", key) >=
+        (int)sizeof(pat))
+        return 0;
+    const char *p = strstr(json, pat);
+    if (!p)
+        return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (*p != ':')
+        return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (*p != '"')
+        return 0;
+    p++;
+    size_t o = 0;
+    for (; *p && *p != '"' && o + 1 < cap; p++) {
+        if (*p == '\\' && p[1])
+            p++;
+        out[o++] = *p;
+    }
+    out[o] = '\0';
+    return o > 0;
+}
+
+/* RFC 8908 signal: the DHCP option-114 URL udhcpc.script
+ * recorded for this interface. Returns 1 when the API answered
+ * (its verdict wins), 0 when there is no usable API — the
+ * generate_204 probe then decides. BusyBox exports an unknown
+ * option as hex ("opt114=0x..."); the script decodes it, and
+ * this reader tolerates a still-hex value from an older script
+ * rather than fetching a nonsense URL. */
+static int captive_capport_probe(const char *iface,
+                                 long long deadline_ms,
+                                 struct captive_result *r)
+{
+    char path[512];
+    const char *override = getenv("SEVYN_CAPTIVE_CAPPORT_FILE");
+    if (override && override[0])
+        snprintf(path, sizeof(path), "%s", override);
+    else if (snprintf(path, sizeof(path), "/run/udhcpc-%s.capport",
+                      iface) >= (int)sizeof(path))
+        return 0;
+    char *url = read_file_cap(path, 2048);
+    if (!url)
+        return 0;
+    char *u = url;
+    while (*u == ' ' || *u == '\t')
+        u++;
+    if (u[0] == '0' && (u[1] == 'x' || u[1] == 'X')) {
+        /* Hex-decode in place (decoded is half the length). */
+        size_t hex_len = strlen(u + 2);
+        int hex_ok = hex_len > 0 && hex_len % 2 == 0;
+        for (size_t i = 0; hex_ok && i < hex_len; i++)
+            hex_ok = isxdigit((unsigned char)u[2 + i]) != 0;
+        if (!hex_ok) {
+            free(url);
+            return 0;
+        }
+        for (size_t i = 0; i < hex_len / 2; i++) {
+            char pair[3] = {u[2 + i * 2], u[3 + i * 2], '\0'};
+            u[i] = (char)strtol(pair, NULL, 16);
+        }
+        u[hex_len / 2] = '\0';
+    }
+    if (strncmp(u, "http://", 7) != 0 &&
+        strncmp(u, "https://", 8) != 0) {
+        free(url);
+        return 0;
+    }
+    int status = 0;
+    char body[8192] = "";
+    int rc = captive_http_get(u, deadline_ms, 1, &status, NULL, 0,
+                              body, sizeof(body));
+    free(url);
+    if (rc != 0 || status != 200)
+        return 0;
+    const char *p = strstr(body, "\"captive\"");
+    if (!p)
+        return 0;
+    p += strlen("\"captive\"");
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (*p != ':')
+        return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    if (strncmp(p, "false", 5) == 0) {
+        snprintf(r->state, sizeof(r->state), "no");
+        snprintf(r->portal, sizeof(r->portal), "none");
+        return 1;
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        snprintf(r->state, sizeof(r->state), "yes");
+        if (!captive_json_string(body, "user-portal-url",
+                                 r->portal, sizeof(r->portal)))
+            snprintf(r->portal, sizeof(r->portal), "none");
+        return 1;
+    }
+    return 0;
+}
+
+/* The probe itself: capport first (half the ~4 s budget), then
+ * generate_204 with what remains. Unknown is an honest answer —
+ * it never guesses captive from silence. */
+static void captive_probe(const char *iface,
+                          struct captive_result *r)
+{
+    captive_result_unknown(r);
+    const char *mode = getenv("SEVYN_CAPTIVE_PROBE");
+    if (mode && strcmp(mode, "off") == 0)
+        return;
+    long long start = captive_now_ms();
+    if (captive_capport_probe(iface, start + 2000, r))
+        return;
+    const char *url =
+        env_or("SEVYN_CAPTIVE_PROBE_URL", CAPTIVE_PROBE_URL_DEFAULT);
+    int status = 0;
+    char location[1024] = "";
+    if (captive_http_get(url, start + 4000, 0, &status, location,
+                         sizeof(location), NULL, 0) != 0)
+        return; /* no response: unknown, portal none */
+    if (status == 204) {
+        snprintf(r->state, sizeof(r->state), "no");
+        snprintf(r->portal, sizeof(r->portal), "none");
+        return;
+    }
+    /* Any other HTTP answer means something answered in the
+     * probe host's place: a sign-in page is intercepting. */
+    snprintf(r->state, sizeof(r->state), "yes");
+    if (status >= 300 && status < 400 && location[0]) {
+        struct net_url probe_url;
+        if (net_parse_url(url, &probe_url) == 0 &&
+            net_resolve_redirect(&probe_url, location, r->portal,
+                                 sizeof(r->portal)) == 0)
+            return;
+    }
+    snprintf(r->portal, sizeof(r->portal), "%s", url);
+}
+
+/* Probe, print the two lines, cache the verdict, and name the
+ * sign-in requirement on stderr when captive (stdout is the
+ * machine-readable channel the UI parses; the note is for the
+ * human reading the Terminal). */
+static void captive_probe_and_report(const char *iface,
+                                     const char *ssid)
+{
+    struct captive_result r;
+    captive_probe(iface, &r);
+    captive_print(&r);
+    fflush(stdout);
+    captive_cache_write(ssid, &r);
+    if (strcmp(r.state, "yes") == 0)
+        fprintf(stderr,
+                "note: sign-in required — this network has a "
+                "captive portal\n");
+}
+
 static int cmd_net_wifi_scan(void)
 {
     char iface[IFNAMSIZ] = "";
@@ -16916,7 +17385,11 @@ static int cmd_net_wifi_scan(void)
                 flags[flen] = '\0';
                 hit.secured = strstr(flags, "WPA") != NULL ||
                               strstr(flags, "RSN") != NULL ||
-                              strstr(flags, "WEP") != NULL;
+                              strstr(flags, "WEP") != NULL ||
+                              /* [FT-EAP-...] carries none of
+                               * the markers above but is an
+                               * enterprise (secured) network. */
+                              strstr(flags, "EAP") != NULL;
                 wifi_flags_akm(flags, hit.akm, sizeof(hit.akm));
                 /* scan_results is one row per BSSID, so one SSID
                  * on several radios/extenders (or a repeated row)
@@ -17001,6 +17474,7 @@ static int cmd_net_wifi_status(void)
      * daemon the user just turned off. */
     if (wifi_iface_up(iface) == 0) {
         printf("state: off\nssid: none\naddress: none\n");
+        printf("captive: unknown\nportal: none\n");
         return 0;
     }
     if (wifi_ensure_supplicant(iface) != 0)
@@ -17018,6 +17492,13 @@ static int cmd_net_wifi_status(void)
     printf("state: %s\n", state[0] ? state : "unknown");
     printf("ssid: %s\n", ssid[0] ? ssid : "none");
     printf("address: %s\n", addr[0] ? addr : "none");
+    /* Captive verdict from the cache only (SSID-matched, <10
+     * min old) — status polls must stay fast, so it never
+     * probes; `net wifi captive` and connect refresh it. */
+    if (ssid[0])
+        captive_print_cached(ssid);
+    else
+        printf("captive: unknown\nportal: none\n");
     free(out);
     /* Associated with no address is the auto-connect DHCP gap:
      * make sure the watcher is running to close it (it DHCPs on
@@ -17029,19 +17510,79 @@ static int cmd_net_wifi_status(void)
     return 0;
 }
 
-/* Does the saved network <id> already hold <field>? `get_network
- * <id> <field>` prints the stored (quoted) value, or FAIL when
- * none is set. */
-static int wifi_network_has_field(const char *iface, const char *id,
-                                  const char *field)
+/* `sevyn net wifi captive` — probe the current network for a
+ * captive portal now (the re-probe after sign-in, and the
+ * Settings/topbar refresh). Always prints the two lines; exit
+ * 0 only when the probe concluded yes/no. Not associated, radio
+ * off, or no interface is unknown/none with exit 1 — and never
+ * starts the supplicant the user turned off. A concluded probe
+ * updates the cache `status` reads. */
+static int cmd_net_wifi_captive(void)
+{
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface)) ||
+        wifi_iface_up(iface) == 0) {
+        printf("captive: unknown\nportal: none\n");
+        return 1;
+    }
+    if (wifi_ensure_supplicant(iface) != 0) {
+        printf("captive: unknown\nportal: none\n");
+        return 1;
+    }
+    char *out = NULL;
+    if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) != 0) {
+        free(out);
+        printf("captive: unknown\nportal: none\n");
+        return 1;
+    }
+    char state[64] = "", ssid[64] = "";
+    wpa_status_field_into(out, "wpa_state", state, sizeof(state));
+    wpa_status_field_into(out, "ssid", ssid, sizeof(ssid));
+    free(out);
+    if (strcmp(state, "COMPLETED") != 0 || !ssid[0]) {
+        /* No association: any cached verdict describes a network
+         * we are no longer on. */
+        captive_cache_clear();
+        printf("captive: unknown\nportal: none\n");
+        return 1;
+    }
+    struct captive_result r;
+    captive_probe(iface, &r);
+    captive_print(&r);
+    captive_cache_write(ssid, &r);
+    return strcmp(r.state, "unknown") == 0 ? 1 : 0;
+}
+
+/* The saved network <id>'s <field> value, as `get_network`
+ * prints it (quoted for string fields), or 0 when none is set
+ * (FAIL reply, empty, or a failed call — all read as "not
+ * stored", never as a value). */
+static int wifi_network_get_field(const char *iface, const char *id,
+                                  const char *field, char *buf,
+                                  size_t cap)
 {
     char *out = NULL;
     int rc = wpa_cli(iface, &out,
                      (const char *[]){"get_network", id, field, NULL});
     int has = rc == 0 && out && out[0] != '\0' &&
               strncmp(out, "FAIL", 4) != 0;
+    if (has && buf && cap) {
+        size_t len = strcspn(out, "\r\n");
+        if (len >= cap)
+            len = cap - 1;
+        memcpy(buf, out, len);
+        buf[len] = '\0';
+        has = buf[0] != '\0';
+    }
     free(out);
     return has;
+}
+
+/* Does the saved network <id> already hold <field>? */
+static int wifi_network_has_field(const char *iface, const char *id,
+                                  const char *field)
+{
+    return wifi_network_get_field(iface, id, field, NULL, 0);
 }
 
 static int wifi_network_has_psk(const char *iface, const char *id)
@@ -17080,6 +17621,7 @@ struct wifi_attempt {
     int ptk_alg;       /* alg= from the PTK failure line, -1 none */
     int ptk_keylen;    /* keylen= from the PTK failure line */
     int psk_failed;    /* "4-Way Handshake failed" log line */
+    int eap_failed;    /* CTRL-EVENT-EAP-FAILURE / EAP failure */
     int disconnect_reason; /* last CTRL-EVENT-DISCONNECTED reason= */
     int m4_disconnect_reason; /* disconnect AFTER Message 4 sent */
     int auth_reject_status;  /* CTRL-EVENT-AUTH-REJECT status_code= */
@@ -17129,6 +17671,17 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
     }
     char line[1024];
     while (fgets(line, sizeof(line), f)) {
+        /* Enterprise verdict first: CTRL-EVENT-EAP-FAILURE (or
+         * the EAP layer's own failure line) means the RADIUS
+         * server refused the identity/password/method — it must
+         * never be reported as a wrong-PSK handshake failure.
+         * EAPOL lines are excluded: they are the 4-way
+         * handshake, not EAP authentication. */
+        if (strstr(line, "CTRL-EVENT-EAP-FAILURE") ||
+            (strstr(line, "EAP") && !strstr(line, "EAPOL") &&
+             (strstr(line, "failure") || strstr(line, "FAILURE") ||
+              strstr(line, "Failed") || strstr(line, "failed"))))
+            a->eap_failed = 1;
         /* IGTK before GTK: "IGTK" contains "GTK". Jamaica
          * 2026-12-13 reached Message 3 then stalled: with
          * ieee80211w=1 written explicitly, wpa_supplicant skips
@@ -17213,6 +17766,11 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
 static void wifi_attempt_report(const struct wifi_attempt *a,
                                 const char *ssid)
 {
+    if (a->eap_failed) {
+        fprintf(stderr, "error: enterprise authentication failed for %s — check the username, password and EAP method (PEAP/TTLS)\n",
+                ssid);
+        return;
+    }
     if (a->auth_reject_status >= 0) {
         fprintf(stderr, "error: %s refused authentication (status %d) — the access point rejected the client before association; the password was not tested\n",
                ssid, a->auth_reject_status);
@@ -17421,7 +17979,9 @@ static int dhcp_lock_acquire(const char *iface, int *fd_out)
  * lease, the udhcpc exit code otherwise, -1 when the per-iface
  * lock could not be taken (reason already printed). Shared by
  * the connect path, wired renew and `sevyn net resume`
- * (post-suspend lease renewal) — every caller gets the lock. */
+ * (post-suspend lease renewal) — every caller gets the lock.
+ * -O 114 requests the RFC 8908 captive-portal API URL option;
+ * udhcpc.script records it for the captive probe. */
 static int dhcp_renew_iface(const char *iface)
 {
     int lock_fd = -1;
@@ -17436,13 +17996,13 @@ static int dhcp_renew_iface(const char *iface)
             char *dhcp_argv[] = {(char *)udhcpc_override, "-i",
                                  (char *)iface, "-s",
                                  "/etc/udhcpc.script", "-q", "-t", "5",
-                                 "-n", NULL};
+                                 "-n", "-O", "114", NULL};
             dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
         } else {
             char *dhcp_argv[] = {"/bin/busybox", "udhcpc", "-i",
                                  (char *)iface, "-s",
                                  "/etc/udhcpc.script", "-q", "-t", "5",
-                                 "-n", NULL};
+                                 "-n", "-O", "114", NULL};
             dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
             if (dhcp_rc == 127) {
                 /* BusyBox multi-call binary not at /bin/busybox
@@ -17453,7 +18013,8 @@ static int dhcp_renew_iface(const char *iface)
                 dhcp_out = NULL;
                 char *dhcp_argv2[] = {"udhcpc", "-i", (char *)iface,
                                       "-s", "/etc/udhcpc.script", "-q",
-                                      "-t", "5", "-n", NULL};
+                                      "-t", "5", "-n", "-O", "114",
+                                      NULL};
                 dhcp_rc = run_capture(dhcp_argv2, &dhcp_out);
             }
         }
@@ -17947,18 +18508,130 @@ static int wifi_profile_apply(const char *iface, const char *id,
                       (const char *[]){"save_config", NULL});
 }
 
+/* add_network and capture the new id ("0" alone on a line).
+ * Returns 0 with id filled, 1 with the reason printed. */
+static int wifi_add_network(const char *iface, char *id, size_t cap)
+{
+    char *out = NULL;
+    if (wpa_cli(iface, &out, (const char *[]){"add_network", NULL}) != 0) {
+        free(out);
+        fprintf(stderr, "error: add_network failed\n");
+        return 1;
+    }
+    char *nl = strchr(out, '\n');
+    size_t idlen = nl ? (size_t)(nl - out) : strlen(out);
+    if (idlen == 0 || idlen >= cap) {
+        free(out);
+        fprintf(stderr, "error: add_network returned no id\n");
+        return 1;
+    }
+    memcpy(id, out, idlen);
+    id[idlen] = '\0';
+    free(out);
+    return 0;
+}
+
+/* set_network with a quoted+escaped string value (identity,
+ * password, phase1/2, ca_cert — the EAP string fields). */
+static int wifi_set_network_quoted(const char *iface, const char *id,
+                                   const char *var, const char *value,
+                                   const char *what)
+{
+    char esc[1200], val[1300];
+    wifi_escape(value, esc, sizeof(esc));
+    snprintf(val, sizeof(val), "\"%s\"", esc);
+    return wpa_cli_ok(iface, what,
+                      (const char *[]){"set_network", id, var, val,
+                                       NULL});
+}
+
+/* Re-write a value captured from get_network (already in quoted
+ * form for string fields) onto a recreated entry. */
+static int wifi_set_network_stored(const char *iface, const char *id,
+                                   const char *var,
+                                   const char *stored,
+                                   const char *what)
+{
+    if (stored[0] == '"')
+        return wpa_cli_ok(iface, what,
+                          (const char *[]){"set_network", id, var,
+                                           stored, NULL});
+    return wifi_set_network_quoted(iface, id, var, stored, what);
+}
+
 static int cmd_net_wifi_connect(int argc, char **argv)
 {
-    if (argc < 5 || argc > 6)
+    if (argc < 5)
         return usage();
     const char *ssid = argv[4];
-    const char *psk = argc == 6 ? argv[5] : NULL;
+    /* `connect <ssid> [password] [--identity <user>]
+     * [--eap peap|ttls] [--domain <domain>] [--ca-cert <path>]`
+     * — flags in any order after the SSID, at most one bare
+     * positional (the password). --identity makes the target
+     * enterprise (802.1X) even before the scan classifies it. */
+    const char *psk = NULL;
+    const char *identity = NULL;
+    const char *eap_method = NULL; /* "peap" | "ttls" */
+    const char *domain = NULL;
+    const char *ca_cert = NULL;
+    for (int i = 5; i < argc; i++) {
+        const char **slot = NULL;
+        if (strcmp(argv[i], "--identity") == 0)
+            slot = &identity;
+        else if (strcmp(argv[i], "--eap") == 0)
+            slot = &eap_method;
+        else if (strcmp(argv[i], "--domain") == 0)
+            slot = &domain;
+        else if (strcmp(argv[i], "--ca-cert") == 0)
+            slot = &ca_cert;
+        if (slot) {
+            if (*slot || i + 1 >= argc)
+                return usage();
+            *slot = argv[++i];
+        } else if (strncmp(argv[i], "--", 2) == 0 || psk) {
+            return usage();
+        } else {
+            psk = argv[i];
+        }
+    }
     if (strlen(ssid) == 0 || strlen(ssid) > 32) {
         fprintf(stderr, "error: ssid must be 1-32 characters\n");
         return 1;
     }
-    if (psk && (strlen(psk) < 8 || strlen(psk) > 63)) {
-        fprintf(stderr, "error: password must be 8-63 characters\n");
+    if (identity && (strlen(identity) == 0 ||
+                     strlen(identity) > 128)) {
+        fprintf(stderr, "error: username must be 1-128 characters\n");
+        return 1;
+    }
+    if (eap_method && strcmp(eap_method, "peap") != 0 &&
+        strcmp(eap_method, "ttls") != 0) {
+        fprintf(stderr, "error: --eap must be peap or ttls\n");
+        return 1;
+    }
+    if (domain) {
+        /* A DNS suffix: letters/digits/dot/hyphen only — it is
+         * written into anonymous_identity/domain_suffix_match. */
+        int bad = strlen(domain) == 0 || strlen(domain) > 253;
+        for (const char *p = domain; *p && !bad; p++)
+            bad = !isalnum((unsigned char)*p) && *p != '.' &&
+                  *p != '-';
+        if (bad) {
+            fprintf(stderr, "error: invalid --domain %s\n", domain);
+            return 1;
+        }
+    }
+    if (ca_cert && (ca_cert[0] == '\0' || strlen(ca_cert) > 512 ||
+                    strchr(ca_cert, '"') || strchr(ca_cert, '\n'))) {
+        fprintf(stderr, "error: invalid --ca-cert path\n");
+        return 1;
+    }
+    /* Password length is checked after the scan classifies the
+     * network: 8-63 is the PSK rule, enterprise passwords are
+     * 1-128 (a short enterprise password must not be refused
+     * as a bad PSK before the AKM is known). With --identity
+     * the target is already known enterprise. */
+    if (identity && psk && strlen(psk) > 128) {
+        fprintf(stderr, "error: password must be 1-128 characters\n");
         return 1;
     }
     char iface[IFNAMSIZ] = "";
@@ -18002,6 +18675,10 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             first_up_iface(name, sizeof(name), addr, sizeof(addr));
             printf("connected: %s\n", ssid);
             printf("address: %s\n", addr[0] ? addr : "none");
+            /* Already connected: no fresh probe (that is the
+             * `captive` verb's job), but the caller still gets
+             * the cached verdict lines. */
+            captive_print_cached(ssid);
             return 0;
         }
         if (strcmp(cur_state, "AUTHENTICATING") == 0 ||
@@ -18031,6 +18708,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     int secured = strcmp(akm, "wpa2") == 0 ||
                   strcmp(akm, "wpa3") == 0 ||
                   strcmp(akm, "transitional") == 0 ||
+                  strcmp(akm, "enterprise") == 0 ||
                   strcmp(akm, "wep") == 0 ||
                   /* "unknown" counts as secured: the scan missed the
                    * SSID, so the AKM is unproven. A password-less
@@ -18048,38 +18726,112 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     }
     char id[16] = "";
     int saved = wifi_find_network_id(iface, ssid, id, sizeof(id));
-    /* No password given: a saved entry with a stored PSK reconnects
-     * on its own credentials (the dropdown's known-network tap);
-     * without one, a secured network needs a password — refusing
-     * here is what closes the open-entry trap (the old code took
-     * the no-psk branch, set key_mgmt NONE, saved an OPEN entry for
-     * the secured SSID, and every later correct-password attempt
-     * reused that entry and timed out). */
-    int stored_psk = saved && wifi_network_has_psk(iface, id);
-    if (!psk && !stored_psk && secured) {
+    /* The saved entry's key_mgmt class (open/psk/eap), read via
+     * get_network. FAIL/unknown keeps the entry (existing
+     * behaviour — never destroy a saved profile on a guess);
+     * a positively different class with new credentials (or an
+     * open target) recreates it fresh below, so no stale fields
+     * from the old class ride along (an EAP identity left on a
+     * PSK entry, a PSK left on an enterprise entry). */
+    enum { KM_UNKNOWN = 0, KM_OPEN, KM_PSK, KM_EAP };
+    int stored_class = KM_UNKNOWN;
+    if (saved) {
+        char km[64] = "";
+        if (wifi_network_get_field(iface, id, "key_mgmt", km,
+                                   sizeof(km))) {
+            if (strstr(km, "EAP") || strstr(km, "IEEE8021X"))
+                stored_class = KM_EAP;
+            else if (strstr(km, "PSK") || strstr(km, "SAE"))
+                stored_class = KM_PSK;
+            else if (strcmp(km, "NONE") == 0)
+                stored_class = KM_OPEN;
+        }
+    }
+    /* Enterprise when the scan says so or --identity was given.
+     * A scan miss (unknown AKM) on a stored enterprise entry is
+     * still enterprise — reconnecting it as PSK would rewrite
+     * the profile into one that can never authenticate. */
+    int enterprise = strcmp(akm, "enterprise") == 0 || identity ||
+                     (strcmp(akm, "unknown") == 0 &&
+                      stored_class == KM_EAP);
+    if (psk && enterprise && strlen(psk) > 128) {
+        fprintf(stderr, "error: password must be 1-128 characters\n");
+        return 1;
+    }
+    if (psk && !enterprise &&
+        (strlen(psk) < 8 || strlen(psk) > 63)) {
+        fprintf(stderr, "error: password must be 8-63 characters\n");
+        return 1;
+    }
+    /* Stored credentials, captured as values (not just presence)
+     * so a class-change recreation can carry the half the user
+     * did not retype instead of silently dropping it. */
+    char stored_identity[300] = "", stored_password[300] = "";
+    char stored_anon[300] = "", stored_domain[300] = "";
+    char stored_ca[600] = "";
+    int has_stored_identity = 0, has_stored_password = 0;
+    int has_stored_eap = 0;
+    if (saved && enterprise) {
+        has_stored_identity = wifi_network_get_field(
+            iface, id, "identity", stored_identity,
+            sizeof(stored_identity));
+        has_stored_password = wifi_network_get_field(
+            iface, id, "password", stored_password,
+            sizeof(stored_password));
+        wifi_network_get_field(iface, id, "anonymous_identity",
+                               stored_anon, sizeof(stored_anon));
+        wifi_network_get_field(iface, id, "domain_suffix_match",
+                               stored_domain, sizeof(stored_domain));
+        wifi_network_get_field(iface, id, "ca_cert", stored_ca,
+                               sizeof(stored_ca));
+        has_stored_eap =
+            wifi_network_has_field(iface, id, "eap");
+    }
+    /* Missing credentials refuse BEFORE any entry is created or
+     * modified: an enterprise connect without a username must
+     * not leave a half-written saved profile behind. A saved
+     * entry with stored credentials reconnects on its own (the
+     * known-network tap); without them, a secured network needs
+     * a password — refusing here is what closes the open-entry
+     * trap (the old code took the no-psk branch, set key_mgmt
+     * NONE, saved an OPEN entry for the secured SSID, and every
+     * later correct-password attempt reused that entry and
+     * timed out). */
+    int stored_psk = saved && !enterprise &&
+                     wifi_network_has_psk(iface, id);
+    if (enterprise && !identity && !has_stored_identity) {
+        fprintf(stderr,
+                "error: username required for %s (enterprise "
+                "network)\n",
+                ssid);
+        return 1;
+    }
+    if (enterprise && !psk && !has_stored_password) {
         fprintf(stderr, "error: password required for %s\n", ssid);
         return 1;
     }
-    if (!saved) {
-        char *out = NULL;
-        if (wpa_cli(iface, &out, (const char *[]){"add_network", NULL}) != 0) {
-            free(out);
-            fprintf(stderr, "error: add_network failed\n");
-            return 1;
-        }
-        /* add_network prints the new id alone ("0"). */
-        char *nl = strchr(out, '\n');
-        size_t idlen = nl ? (size_t)(nl - out) : strlen(out);
-        if (idlen == 0 || idlen >= sizeof(id)) {
-            free(out);
-            fprintf(stderr, "error: add_network returned no id\n");
-            return 1;
-        }
-        memcpy(id, out, idlen);
-        id[idlen] = '\0';
-        free(out);
+    if (!enterprise && !psk && !stored_psk && secured) {
+        fprintf(stderr, "error: password required for %s\n", ssid);
+        return 1;
     }
-    char esc[128], val[256];
+    int open_target = !enterprise && strcmp(akm, "open") == 0;
+    int target_class = enterprise ? KM_EAP
+                       : open_target ? KM_OPEN
+                                     : KM_PSK;
+    int recreated = 0;
+    if (saved && stored_class != KM_UNKNOWN &&
+        stored_class != target_class &&
+        (psk || identity || open_target)) {
+        if (wpa_cli_ok(iface, "remove_network",
+                       (const char *[]){"remove_network", id,
+                                        NULL}) != 0)
+            return 1;
+        saved = 0;
+        recreated = 1;
+    }
+    if (!saved && wifi_add_network(iface, id, sizeof(id)) != 0)
+        return 1;
+    char esc[600], val[700];
     wifi_escape(ssid, esc, sizeof(esc));
     /* wpa_cli's set_network needs three arguments (id, variable,
      * value). Passing "ssid \"...\"" as one element makes wpa_cli
@@ -18119,8 +18871,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * an open SSID, or left by an older entry) must not force
      * WPA-PSK onto an open AP — that association can only time
      * out. The stored PSK is simply not used for open networks. */
-    int open_network = strcmp(akm, "open") == 0;
-    int use_psk = !open_network && (psk || stored_psk);
+    int open_network = open_target;
+    int use_psk = !open_network && !enterprise && (psk || stored_psk);
     /* W4: only offer SAE when a sae_password will actually be in
      * place — set below from a password argument, or already
      * stamped on the saved entry. A stored-PSK reconnect whose
@@ -18135,8 +18887,10 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                                             "sae_password");
     int offer_sae = use_psk && strcmp(akm, "wpa2") != 0 &&
                     (psk || stored_sae);
-    const char *key_mgmt =
-        offer_sae ? "WPA-PSK SAE" : use_psk ? "WPA-PSK" : "NONE";
+    const char *key_mgmt = enterprise ? "WPA-EAP"
+                           : offer_sae ? "WPA-PSK SAE"
+                           : use_psk   ? "WPA-PSK"
+                                       : "NONE";
     if (wpa_cli_ok(iface, "set key_mgmt",
                     (const char *[]){"set_network", id, "key_mgmt",
                                      key_mgmt, NULL}) != 0)
@@ -18160,7 +18914,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                           (strcmp(akm, "transitional") == 0 ||
                            strcmp(akm, "unknown") == 0);
     char group_mgmt_buf[96] = "AES-128-CMAC BIP-GMAC-128";
-    if (use_psk && !ladder_eligible)
+    if ((use_psk && !ladder_eligible) || enterprise)
         wifi_group_mgmt_ciphers(iface, group_mgmt_buf,
                                 sizeof(group_mgmt_buf));
     /* Pairwise CCMP-only on EVERY secured profile, not just
@@ -18175,10 +18929,10 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * fails the GTK install on every rung identically
      * (Jamaica round 3 audit). */
     struct wifi_profile initial_profile = {
-        key_mgmt, offer_sae ? "1" : "0", group_mgmt_buf,
-        "CCMP", "CCMP TKIP",
+        key_mgmt, (offer_sae || enterprise) ? "1" : "0",
+        group_mgmt_buf, "CCMP", "CCMP TKIP",
     };
-    if (use_psk) {
+    if (use_psk || enterprise) {
         const struct {
             const char *var;
             const char *val;
@@ -18202,7 +18956,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                 return 1;
         }
     }
-    if (!use_psk) {
+    if (!use_psk && !enterprise) {
         /* Clear the secured-profile fields a reused entry may
          * carry (PMF on, non-open auth) so the open association
          * is exactly open. */
@@ -18227,7 +18981,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     }
     /* Same three-argument shape as the ssid call above. Only when a
      * password was given — a stored PSK is left in place. */
-    if (psk && !open_network) {
+    if (psk && !open_network && !enterprise) {
         wifi_escape(psk, esc, sizeof(esc));
         snprintf(val, sizeof(val), "\"%s\"", esc);
         if (wpa_cli_ok(iface, "set key",
@@ -18246,6 +19000,111 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                                          "sae_password", val,
                                          NULL}) != 0)
             return 1;
+    }
+    if (enterprise) {
+        /* 802.1X profile: PEAP/MSCHAPv2 by default, TTLS/PAP
+         * with --eap ttls. The method fields are rewritten when
+         * credentials or a method were supplied, the entry was
+         * recreated, or no method is stored — a stored TTLS
+         * entry reconnecting with no arguments keeps its method
+         * instead of being flipped to PEAP under it. */
+        const char *method = eap_method ? eap_method : "peap";
+        int write_method = eap_method || identity || psk ||
+                           recreated || !has_stored_eap;
+        if (write_method) {
+            if (wpa_cli_ok(iface, "set eap",
+                           (const char *[]){"set_network", id, "eap",
+                                            strcmp(method, "ttls") == 0
+                                                ? "TTLS"
+                                                : "PEAP",
+                                            NULL}) != 0)
+                return 1;
+            if (strcmp(method, "ttls") == 0) {
+                /* Clear any PEAP phase1 a previous profile left;
+                 * TTLS carries its inner method in phase2. */
+                if (wifi_set_network_quoted(iface, id, "phase1", "",
+                                            "set phase1") != 0)
+                    return 1;
+                if (wifi_set_network_quoted(iface, id, "phase2",
+                                            "auth=PAP",
+                                            "set phase2") != 0)
+                    return 1;
+            } else {
+                if (wifi_set_network_quoted(iface, id, "phase1",
+                                            "peaplabel=0",
+                                            "set phase1") != 0)
+                    return 1;
+                if (wifi_set_network_quoted(iface, id, "phase2",
+                                            "auth=MSCHAPV2",
+                                            "set phase2") != 0)
+                    return 1;
+            }
+        }
+        if (identity) {
+            if (wifi_set_network_quoted(iface, id, "identity",
+                                        identity,
+                                        "set identity") != 0)
+                return 1;
+        } else if (recreated && stored_identity[0]) {
+            if (wifi_set_network_stored(iface, id, "identity",
+                                        stored_identity,
+                                        "set identity") != 0)
+                return 1;
+        }
+        if (psk) {
+            if (wifi_set_network_quoted(iface, id, "password", psk,
+                                        "set password") != 0)
+                return 1;
+        } else if (recreated && stored_password[0]) {
+            if (wifi_set_network_stored(iface, id, "password",
+                                        stored_password,
+                                        "set password") != 0)
+                return 1;
+        }
+        if (domain) {
+            char anon[320];
+            snprintf(anon, sizeof(anon), "anonymous@%s", domain);
+            if (wifi_set_network_quoted(iface, id,
+                                        "anonymous_identity", anon,
+                                        "set anonymous_identity") != 0)
+                return 1;
+            if (wifi_set_network_quoted(iface, id,
+                                        "domain_suffix_match", domain,
+                                        "set domain_suffix_match") != 0)
+                return 1;
+        } else if (recreated) {
+            if (stored_anon[0] &&
+                wifi_set_network_stored(iface, id,
+                                        "anonymous_identity",
+                                        stored_anon,
+                                        "set anonymous_identity") != 0)
+                return 1;
+            if (stored_domain[0] &&
+                wifi_set_network_stored(iface, id,
+                                        "domain_suffix_match",
+                                        stored_domain,
+                                        "set domain_suffix_match") != 0)
+                return 1;
+        }
+        if (ca_cert) {
+            if (wifi_set_network_quoted(iface, id, "ca_cert",
+                                        ca_cert, "set ca_cert") != 0)
+                return 1;
+        } else if (recreated && stored_ca[0]) {
+            if (wifi_set_network_stored(iface, id, "ca_cert",
+                                        stored_ca,
+                                        "set ca_cert") != 0)
+                return 1;
+        }
+        /* Honest state: without a CA certificate the RADIUS
+         * server's certificate is not verified, so a rogue AP
+         * could harvest the inner credentials. Connect anyway
+         * (that is how most enterprise networks are joined),
+         * but never silently. */
+        if (!ca_cert && !stored_ca[0])
+            fprintf(stderr,
+                    "note: enterprise server certificate not "
+                    "verified (no CA certificate configured)\n");
     }
     /* Every mutating step is checked (wpa_cli_ok: exit 0 AND an "OK"
      * reply) and named on failure — the old code ignored the return
@@ -18284,7 +19143,11 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * starts at the plain rung, so its ladder is plain ->
      * PMF-on. Never on a pure-WPA3 network, and never when
      * the password was actually refused (no Message 3). */
-    int wait_s = ladder_eligible ? 20 : 30;
+    /* Enterprise gets ~45 s: RADIUS round-trips (and a slow
+     * server) take longer than a PSK handshake. No ladder for
+     * enterprise — ladder_eligible is PSK-only above. The env
+     * override still wins (test hook). */
+    int wait_s = enterprise ? 45 : ladder_eligible ? 20 : 30;
     const char *wait_env = getenv("SEVYN_WIFI_CONNECT_WAIT_S");
     if (wait_env && atoi(wait_env) > 0)
         wait_s = atoi(wait_env);
@@ -18477,7 +19340,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             if (associated)
                 break;
             wifi_attempt_scan_log(&attempt);
-            if (attempt.ctrl_wedged ||
+            if (attempt.ctrl_wedged || attempt.eap_failed ||
                 attempt.auth_reject_status >= 0 ||
                 attempt.assoc_reject_status >= 0 ||
                 attempt.igtk_failed || attempt.gtk_failed ||
@@ -18507,6 +19370,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             total.ptk_keylen = attempt.ptk_keylen;
         }
         total.psk_failed |= attempt.psk_failed;
+        total.eap_failed |= attempt.eap_failed;
         total.ctrl_wedged |= attempt.ctrl_wedged;
         if (attempt.disconnect_reason >= 0)
             total.disconnect_reason = attempt.disconnect_reason;
@@ -18604,6 +19468,11 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     first_up_iface(name, sizeof(name), addr, sizeof(addr));
     printf("connected: %s\n", ssid);
     printf("address: %s\n", addr[0] ? addr : "none");
+    fflush(stdout);
+    /* Associated + leased is not necessarily online: probe for
+     * a captive portal and print/cache the verdict (the UI's
+     * "Sign in required" reads these lines). */
+    captive_probe_and_report(iface, ssid);
     return 0;
 }
 
@@ -18615,6 +19484,7 @@ static int cmd_net_wifi_disconnect(void)
         return 1;
     }
     if (wifi_iface_up(iface) == 0) {
+        captive_cache_clear();
         printf("disconnected\n");
         return 0;
     }
@@ -18623,6 +19493,7 @@ static int cmd_net_wifi_disconnect(void)
     if (wpa_cli_ok(iface, "disconnect",
                     (const char *[]){"disconnect", NULL}) != 0)
         return 1;
+    captive_cache_clear();
     cmd_net_announce();
     printf("disconnected\n");
     return 0;
@@ -18655,6 +19526,7 @@ static int cmd_net_wifi_forget(const char *ssid)
     if (wpa_cli_ok(iface, "save_config",
                     (const char *[]){"save_config", NULL}) != 0)
         return 1;
+    captive_cache_clear();
     printf("forgotten: %s\n", ssid);
     return 0;
 }
@@ -18713,6 +19585,7 @@ static int cmd_net_wifi_off(void)
         return 1;
     }
     if (wifi_iface_up(iface) == 0) {
+        captive_cache_clear();
         printf("wifi: off\n");
         return 0;
     }
@@ -18734,6 +19607,7 @@ static int cmd_net_wifi_off(void)
         fprintf(stderr, "error: could not bring %s down\n", iface);
         return 1;
     }
+    captive_cache_clear();
     cmd_net_announce();
     printf("wifi: off\n");
     return 0;
@@ -19735,6 +20609,11 @@ static int cmd_net_wifi(int argc, char **argv)
     }
     if (strcmp(argv[3], "connect") == 0)
         return cmd_net_wifi_connect(argc, argv);
+    if (strcmp(argv[3], "captive") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_net_wifi_captive();
+    }
     if (strcmp(argv[3], "disconnect") == 0) {
         if (argc != 4)
             return usage();

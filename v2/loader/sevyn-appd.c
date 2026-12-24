@@ -1561,12 +1561,19 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         } else {
             snprintf(id, sizeof(id), "%s", arg);
         }
-        /* The path is a file to open: it must be absolute, carry no
-         * newline (the protocol is newline-terminated, and EVENT
-         * OPEN carries it verbatim), and leave room in the event
-         * line ("EVENT OPEN <id> <path>\n" fits in LINE_CAP). */
+        /* The path is a file to open (absolute) or an http(s) URL
+         * to open (a captive-portal sign-in page launchApp hands
+         * to the Browser). Either way: no newline (the protocol
+         * is newline-terminated, and EVENT OPEN carries it
+         * verbatim), a URL carries no whitespace at all, and it
+         * must leave room in the event line ("EVENT OPEN <id>
+         * <path>\n" fits in LINE_CAP). */
+        int is_url = path && (strncmp(path, "http://", 7) == 0 ||
+                              strncmp(path, "https://", 8) == 0);
         if (path &&
-            (path[0] != '/' || strchr(path, '\n') || strchr(path, '\r') ||
+            ((!is_url && path[0] != '/') ||
+             (is_url && (strchr(path, ' ') || strchr(path, '\t'))) ||
+             strchr(path, '\n') || strchr(path, '\r') ||
              strlen(path) > (size_t)(LINE_CAP - 80))) {
             if (from_ctl)
                 log_line("APPD LAUNCH FAIL bad path");

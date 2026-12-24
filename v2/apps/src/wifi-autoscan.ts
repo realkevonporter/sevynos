@@ -51,6 +51,36 @@ export interface WifiAutoscanNetwork {
   signal: number;
   secured: boolean;
   saved: boolean;
+  // Scan AKM class ("enterprise" for 802.1X); absent on rows
+  // built before the field existed.
+  akm?: string;
+}
+
+export type WifiCaptiveState = "yes" | "no" | "unknown";
+
+// The captive-portal verdict lines the CLI prints on connect,
+// status (cached) and the `captive` probe: "captive: yes|no|
+// unknown" + "portal: <url>|none". Unknown is honest: the probe
+// could not conclude — never read as "no". Bare CLI output (the
+// runCli shape), not an execAsync code-prefixed result.
+export function parseWifiCaptive(out: string): {
+  captive: WifiCaptiveState;
+  portal: string | null;
+} {
+  let captive: WifiCaptiveState = "unknown";
+  let portal: string | null = null;
+  for (const line of out.split("\n")) {
+    const t = line.trim();
+    if (t.startsWith("captive: ")) {
+      const v = t.slice(9).trim();
+      captive = v === "yes" || v === "no" ? v : "unknown";
+    }
+    if (t.startsWith("portal: ")) {
+      const v = t.slice(8).trim();
+      portal = v && v !== "none" ? v : null;
+    }
+  }
+  return { captive, portal };
 }
 
 // Merge a fresh scan into the list already on screen without
@@ -90,6 +120,7 @@ export function wifiNetworksChanged(
     if (
       a.ssid !== b.ssid ||
       a.secured !== b.secured ||
+      a.akm !== b.akm ||
       a.saved !== b.saved ||
       a.signal !== b.signal
     ) {

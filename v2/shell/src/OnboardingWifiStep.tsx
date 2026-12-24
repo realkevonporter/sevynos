@@ -54,6 +54,7 @@ import {
   parseWifiScan,
   parseWifiSaved,
   parseWifiStatus,
+  parseWifiCaptive,
   execResult,
   wifiConnectError,
   q,
@@ -85,6 +86,11 @@ const STRINGS = {
   connected: "Connected to ",
   connectFailed: "Could not connect.",
   skip: "Continue without Wi-Fi",
+  usernamePlaceholder: "Username",
+  enterpriseBody: "Enter your username and password for this network.",
+  captiveNote:
+    "Sign-in required — this network needs you to sign in before internet works.",
+  captiveSignIn: "Sign in",
 };
 
 // Panel tokens mirroring Onboarding.tsx (the frame owns its own
@@ -127,6 +133,9 @@ export function WifiStep(props: StepProps): React.ReactElement {
   const [networks, setNetworks] = React.useState<WifiMenuNetwork[]>([]);
   const [selected, setSelected] = React.useState<WifiMenuNetwork | null>(null);
   const [password, setPassword] = React.useState("");
+  const [username, setUsername] = React.useState("");
+  const [eap, setEap] = React.useState<"peap" | "ttls">("peap");
+  const [captivePortal, setCaptivePortal] = React.useState<string | null>(null);
   const [error, setError] = React.useState("");
   const [connectedSsid, setConnectedSsid] = React.useState<string | null>(null);
   const [connectingSsid, setConnectingSsid] = React.useState("");
@@ -171,6 +180,7 @@ export function WifiStep(props: StepProps): React.ReactElement {
     if (current) {
       props.setState({ wifi: current });
       setConnectedSsid(current);
+      setCaptivePortal(status.captive === "yes" ? status.portal : null);
     }
     const [scanRaw, savedRaw] = await Promise.all([
       Sevyn.execAsync("sevyn net wifi scan"),
@@ -282,11 +292,18 @@ export function WifiStep(props: StepProps): React.ReactElement {
     ssid: string,
     psk: string,
     fromPassword: boolean,
+    identity?: string,
+    method?: "peap" | "ttls",
   ): Promise<boolean> => {
     setPhase("connecting");
     setConnectingSsid(ssid);
     setError("");
-    const cmd = "sevyn net wifi connect " + q(ssid) + (psk ? " " + q(psk) : "");
+    const cmd =
+      "sevyn net wifi connect " +
+      q(ssid) +
+      (psk ? " " + q(psk) : "") +
+      (identity ? " --identity " + q(identity) : "") +
+      (method ? " --eap " + method : "");
     const raw = await Sevyn.execAsync(cmd);
     if (!alive.current) return false;
     const { code, out } = execResult(raw);
@@ -298,6 +315,16 @@ export function WifiStep(props: StepProps): React.ReactElement {
     props.setState({ wifi: ssid });
     setConnectedSsid(ssid);
     setPassword("");
+    setUsername("");
+    // Captive portal: note + Sign in button on the Connected
+    // view, NOT an auto-launch — onboarding is a gated
+    // full-screen flow and an app window over it can strand
+    // setup; the explicit button opens the same portal page
+    // and Continue stays available either way.
+    const verdict = parseWifiCaptive(out);
+    setCaptivePortal(verdict.captive === "yes" ? verdict.portal : null);
+    if (verdict.captive === "yes")
+      Sevyn.log("ONBOARDING wifi captive portal " + (verdict.portal ?? "none"));
     setPhase("connected");
     return true;
   };
@@ -315,6 +342,7 @@ export function WifiStep(props: StepProps): React.ReactElement {
         if (!ok && net.secured && alive.current) {
           setSelected(net);
           setPassword("");
+          setUsername("");
           setPhase("password");
         }
       });
@@ -322,6 +350,7 @@ export function WifiStep(props: StepProps): React.ReactElement {
     }
     setSelected(net);
     setPassword("");
+    setUsername("");
     setError("");
     setPhase("password");
   };
@@ -350,7 +379,11 @@ export function WifiStep(props: StepProps): React.ReactElement {
   };
 
   const accent = resolveAccent(props.accent, props.mode);
-  const canConnect = password.length > 0 && phase === "password";
+  const enterprise = selected?.akm === "enterprise";
+  const canConnect =
+    password.length > 0 &&
+    (!enterprise || username.trim().length > 0) &&
+    phase === "password";
 
   const rows = networks.map((net, i) => (
     <React.Fragment key={net.ssid}>
@@ -434,17 +467,50 @@ export function WifiStep(props: StepProps): React.ReactElement {
       ) : null}
 
       {phase === "connected" && connectedSsid ? (
-        <Text
-          style={{
-            fontSize: 15,
-            fontWeight: "bold",
-            color: CONNECTED_GREEN,
-            textAlign: "center",
-            marginTop: 20,
-          }}
-        >
-          {"✓ " + STRINGS.connected + connectedSsid}
-        </Text>
+        <React.Fragment>
+          <Text
+            style={{
+              fontSize: 15,
+              fontWeight: "bold",
+              color: CONNECTED_GREEN,
+              textAlign: "center",
+              marginTop: 20,
+            }}
+          >
+            {"✓ " + STRINGS.connected + connectedSsid}
+          </Text>
+          {captivePortal ? (
+            <React.Fragment>
+              <Text
+                style={{
+                  fontSize: 13,
+                  color: SUB_COLOR[props.mode],
+                  textAlign: "center",
+                  marginTop: 12,
+                }}
+              >
+                {STRINGS.captiveNote}
+              </Text>
+              <Pressable
+                testID="onboarding-wifi-captive-signin"
+                onPress={() => Sevyn.launchApp("browser", captivePortal)}
+                style={{
+                  width: "100%",
+                  height: BUTTON_HEIGHT,
+                  marginTop: 12,
+                  backgroundColor: accentFill(props.accent, props.mode),
+                  borderRadius: BUTTON_HEIGHT / 2,
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ fontSize: 15, fontWeight: "bold", color: accent.onFill }}>
+                  {STRINGS.captiveSignIn}
+                </Text>
+              </Pressable>
+            </React.Fragment>
+          ) : null}
+        </React.Fragment>
       ) : null}
 
       {phase === "off" ? (
@@ -537,13 +603,45 @@ export function WifiStep(props: StepProps): React.ReactElement {
           >
             {STRINGS.joinTitle + selected.ssid}
           </Text>
+          {enterprise ? (
+            <React.Fragment>
+              <Text
+                style={{
+                  fontSize: 13,
+                  color: SUB_COLOR[props.mode],
+                  textAlign: "center",
+                  marginTop: 8,
+                }}
+              >
+                {STRINGS.enterpriseBody}
+              </Text>
+              <TextInput
+                testID="onboarding-wifi-username"
+                value={username}
+                onChangeText={setUsername}
+                placeholder={STRINGS.usernamePlaceholder}
+                autoFocus
+                style={{
+                  width: "100%",
+                  height: BUTTON_HEIGHT,
+                  backgroundColor: INPUT_BG[props.mode],
+                  borderRadius: BUTTON_HEIGHT / 2,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  marginTop: 12,
+                  fontSize: 15,
+                  color: TITLE_COLOR[props.mode],
+                }}
+              />
+            </React.Fragment>
+          ) : null}
           <TextInput
             testID="onboarding-wifi-password"
             value={password}
             onChangeText={setPassword}
             placeholder={STRINGS.passwordPlaceholder}
             secureTextEntry={true}
-            autoFocus
+            autoFocus={!enterprise}
             style={{
               width: "100%",
               height: BUTTON_HEIGHT,
@@ -556,6 +654,39 @@ export function WifiStep(props: StepProps): React.ReactElement {
               color: TITLE_COLOR[props.mode],
             }}
           />
+          {enterprise ? (
+            <View style={{ width: "100%", flexDirection: "row", marginTop: 12 }}>
+              {(["peap", "ttls"] as const).map((method) => (
+                <Pressable
+                  key={method}
+                  testID={"onboarding-wifi-eap-" + method}
+                  onPress={() => setEap(method)}
+                  style={{
+                    flex: 1,
+                    height: 36,
+                    borderRadius: 18,
+                    backgroundColor:
+                      eap === method
+                        ? accentFill(props.accent, props.mode)
+                        : INPUT_BG[props.mode],
+                    justifyContent: "center",
+                    alignItems: "center",
+                    marginRight: method === "peap" ? 8 : 0,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      fontWeight: eap === method ? "bold" : "normal",
+                      color: eap === method ? accent.onFill : TITLE_COLOR[props.mode],
+                    }}
+                  >
+                    {method.toUpperCase()}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
           {error !== "" ? (
             <Text
               style={{
@@ -571,7 +702,14 @@ export function WifiStep(props: StepProps): React.ReactElement {
           <Pressable
             testID="onboarding-wifi-connect"
             onPress={() => {
-              if (canConnect) void connect(selected.ssid, password, true);
+              if (canConnect)
+                void connect(
+                  selected.ssid,
+                  password,
+                  true,
+                  enterprise ? username.trim() : undefined,
+                  enterprise ? eap : undefined,
+                );
             }}
             style={{
               width: "100%",
@@ -594,6 +732,7 @@ export function WifiStep(props: StepProps): React.ReactElement {
             onPress={() => {
               setSelected(null);
               setPassword("");
+              setUsername("");
               setError("");
               setPhase("list");
             }}
