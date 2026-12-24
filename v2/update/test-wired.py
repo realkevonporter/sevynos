@@ -113,6 +113,7 @@ def main():
             "MOCK_DHCP_CALLS": dhcp_calls,
             "SEVYN_WIRED_CARRIER_WAIT_S": wait_s,
             "SEVYN_STATUS_SOCK": os.path.join(tmp, "no-statusd.sock"),
+            "SEVYN_NET_LOCK_DIR": tmp,
         })
         r = subprocess.run(
             [binary] + argv, env=env, capture_output=True, text=True,
@@ -160,6 +161,7 @@ def main():
         "MOCK_DHCP_CALLS": dhcp_calls,
         "SEVYN_WIRED_CARRIER_WAIT_S": "5",
         "SEVYN_STATUS_SOCK": os.path.join(tmp, "no-statusd.sock"),
+        "SEVYN_NET_LOCK_DIR": tmp,
     })
     r = subprocess.run([binary, "net", "wired", "renew"], env=env,
                        capture_output=True, text=True, timeout=60)

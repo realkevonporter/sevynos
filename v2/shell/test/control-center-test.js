@@ -84,6 +84,8 @@ check("wifi tile label: SSID, On, Off, Unavailable, unknown", () => {
   assert.equal(M.wifiTileLabel("off", null), "Off");
   assert.equal(M.wifiTileLabel("unavailable", null), "Unavailable");
   assert.equal(M.wifiTileLabel("unknown", null), "…");
+  assert.equal(M.wifiTileLabel("on", "CoffeeShop", "yes"), "Sign-in required");
+  assert.equal(M.wifiTileLabel("on", "CoffeeShop", "no"), "CoffeeShop");
 });
 
 check("focus tile label", () => {

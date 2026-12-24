@@ -72,9 +72,13 @@ export function airplanePlan(
 export function wifiTileLabel(
   radio: "on" | "off" | "unavailable" | "unknown",
   ssid: string | null,
+  captive?: "yes" | "no" | "unknown",
 ): string {
   if (radio === "unavailable") return "Unavailable";
   if (radio === "off") return "Off";
+  // Connected but behind a captive-portal sign-in: say so instead
+  // of a bare SSID that implies working internet.
+  if (ssid && captive === "yes") return "Sign-in required";
   if (ssid) return ssid;
   return radio === "on" ? "On" : "…";
 }

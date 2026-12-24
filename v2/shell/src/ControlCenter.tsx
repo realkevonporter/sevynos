@@ -339,6 +339,9 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
   // pretend to toggle.
   const [wifiRadio, setWifiRadio] = React.useState<WifiRadio>("unknown");
   const [wifiSsid, setWifiSsid] = React.useState<string | null>(null);
+  const [wifiCaptive, setWifiCaptive] = React.useState<"yes" | "no" | "unknown">(
+    "unknown",
+  );
   const [wifiBusy, setWifiBusy] = React.useState(false);
   const refreshWifi = React.useCallback((): Promise<void> => {
     return Sevyn.execAsync("sevyn net wifi status").then((raw) => {
@@ -346,11 +349,13 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
       if (code !== 0) {
         setWifiRadio("unavailable");
         setWifiSsid(null);
+        setWifiCaptive("unknown");
         return;
       }
       const parsed = parseWifiStatus(raw);
       setWifiRadio(parsed.radioOn ? "on" : "off");
       setWifiSsid(parsed.currentSsid);
+      setWifiCaptive(parsed.captive);
     });
   }, []);
   React.useEffect(() => {
@@ -361,7 +366,10 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
     setWifiBusy(true);
     // Optimistic tile; the refresh after the verb is the truth.
     setWifiRadio(next ? "on" : "off");
-    if (!next) setWifiSsid(null);
+    if (!next) {
+      setWifiSsid(null);
+      setWifiCaptive("unknown");
+    }
     return Sevyn.execAsync("sevyn net wifi " + (next ? "on" : "off")).then((raw) => {
       setWifiBusy(false);
       const code = parseInt(raw.split("\n")[0], 10);
@@ -747,7 +755,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               "cc-wifi-toggle",
               wifiRadio === "on" ? "wifi" : "wifi-outline",
               "Wi-Fi",
-              wifiTileLabel(wifiRadio, wifiSsid),
+              wifiTileLabel(wifiRadio, wifiSsid, wifiCaptive),
               wifiRadio === "on",
               toggleWifi,
             )}

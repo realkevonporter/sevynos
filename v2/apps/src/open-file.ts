@@ -33,10 +33,12 @@ export function parseOpenEvent(line: string, appId: string): string | null {
   if (sp <= 0) return null;
   if (rest.slice(0, sp) !== appId) return null;
   const path = rest.slice(sp + 1);
-  // A file to open is always absolute (appd rejects anything else
-  // at LAUNCH); a relative path here is a malformed event, not a
-  // file to open.
-  if (path === "" || !path.startsWith("/")) return null;
+  // A file to open is absolute; an http(s) URL is a page to open
+  // (captive-portal sign-in via launchApp). appd rejects
+  // anything else at LAUNCH; a relative path here is a malformed
+  // event, not a file to open.
+  if (path === "") return null;
+  if (!path.startsWith("/") && !/^https?:\/\/[^\s]+$/i.test(path)) return null;
   return path;
 }
 

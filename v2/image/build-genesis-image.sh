@@ -2413,6 +2413,14 @@ done
 # `deconfig` keeps a still-valid address (a renewal round starts
 # with deconfig — clearing a live lease there would drop the
 # network if the renewal then failed).
+# Captive portal (2026-12-24): udhcpc requests DHCP option 114
+# (RFC 8908 captive-portal API URL, -O 114 in dhcp_renew_iface);
+# bound/renew records it in /run/udhcpc-<iface>.capport for the
+# `sevyn net wifi captive` probe, absent/expired removes it.
+# BusyBox exports an option it has no name for as hex
+# ($opt114=0x...); a named export ($captive_portal) is checked
+# too, and the hex form is decoded here so the file always
+# holds the plain URL.
 cat >"$STAGE/etc/udhcpc.script" <<'UDHCPC_EOF'
 #!/bin/busybox sh
 # Route/DNS faults are logged, never discarded (2026-12-15 net
@@ -2458,6 +2466,29 @@ case "$1" in
     if [ "$_now" -gt 0 ]; then
       printf '%s %s\n' "$((_now + _lease))" "$_lease" > "/run/udhcpc-$interface.lease" 2>/dev/null || true
     fi
+    # RFC 8908 captive-portal API URL (option 114), if offered.
+    _capport="${opt114:-}"
+    [ -n "$_capport" ] || _capport="${captive_portal:-}"
+    case "$_capport" in
+      0x*|0X*)
+        _hex=${_capport#0x}; _hex=${_hex#0X}
+        _capport=""
+        while [ -n "$_hex" ]; do
+          _pair=$(printf '%.2s' "$_hex")
+          _hex=${_hex#??}
+          case "$_pair" in *[!0-9a-fA-F]*|'') _capport=""; break;; esac
+          _capport="$_capport$(printf "\\$(printf '%03o' "0x$_pair")")"
+        done
+        ;;
+    esac
+    case "$_capport" in
+      http://*|https://*)
+        printf '%s\n' "$_capport" > "/run/udhcpc-$interface.capport" 2>/dev/null || true
+        ;;
+      *)
+        rm -f "/run/udhcpc-$interface.capport" 2>/dev/null || true
+        ;;
+    esac
     # resolv.conf comes from the preferred interface only: wired
     # always writes; wifi writes only when no wired interface
     # holds a live lease or a default route (otherwise a wifi
@@ -2528,6 +2559,7 @@ case "$1" in
     if [ "$_expiry" -le "$_now" ]; then
       /bin/busybox ifconfig "$interface" 0.0.0.0
       rm -f "/run/udhcpc-$interface.lease" 2>/dev/null || true
+      rm -f "/run/udhcpc-$interface.capport" 2>/dev/null || true
     fi
     ;;
   leasefail|nak)

@@ -53,6 +53,9 @@ import { VectorIcon, VectorIconMCI } from "./vector-icon";
 declare const Sevyn: {
   exec(cmdline: string): string;
   log(msg: string): void;
+  appId?: string;
+  openFile?: string;
+  onAppEvent?: (fn: (line: string) => void) => void;
   clipboardWrite?: (text: string) => void;
   fullscreenApp?: () => boolean;
   unfullscreenApp?: () => boolean;
@@ -235,6 +238,10 @@ export function Browser(): React.ReactElement {
   } | null>(null);
   const [sidebar, setSidebar] = React.useState(true);
   const findSeqRef = React.useRef(0);
+  // A launch path delivered before the engine/tab is ready
+  // (fresh launch to a captive-portal sign-in page): held until
+  // there is an active tab to navigate.
+  const pendingLaunchRef = React.useRef<string | null>(null);
   const findTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -432,6 +439,55 @@ export function Browser(): React.ReactElement {
     }
     await syncTabs(client());
   }
+
+  // Launch path (Sevyn.openFile at fresh launch, EVENT OPEN
+  // while running — launchApp("browser", path)): an http(s) URL
+  // (captive-portal sign-in) navigates as-is, a local file opens
+  // as file://. Before the first tab exists the path is queued
+  // and flushed when one lands.
+  function openLaunchPath(path: string): void {
+    const url = /^https?:\/\//i.test(path)
+      ? path
+      : "file://" + path.split("/").map(encodeURIComponent).join("/");
+    if (!active || !clientRef.current) {
+      pendingLaunchRef.current = url;
+      return;
+    }
+    Sevyn.log("BROWSER launch open " + url);
+    void navigate(url);
+  }
+  const openLaunchRef = React.useRef(openLaunchPath);
+  openLaunchRef.current = openLaunchPath;
+  React.useEffect(() => {
+    try {
+      const initial = Sevyn.openFile;
+      if (typeof initial === "string" && initial !== "")
+        openLaunchRef.current(initial);
+      Sevyn.onAppEvent?.((line: string) => {
+        const prefix = "EVENT OPEN ";
+        if (!line.startsWith(prefix)) return;
+        const rest = line.slice(prefix.length);
+        const sp = rest.indexOf(" ");
+        if (sp <= 0) return;
+        if (Sevyn.appId && rest.slice(0, sp) !== Sevyn.appId) return;
+        const path = rest.slice(sp + 1);
+        if (path.startsWith("/") || /^https?:\/\/[^\s]+$/i.test(path))
+          openLaunchRef.current(path);
+      });
+    } catch {}
+    // Mount only: deliveries after that ride onAppEvent.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  React.useEffect(() => {
+    if (active && clientRef.current && pendingLaunchRef.current) {
+      const url = pendingLaunchRef.current;
+      pendingLaunchRef.current = null;
+      Sevyn.log("BROWSER launch open " + url);
+      void navigate(url);
+    }
+    // navigate reads the active tab this effect keys on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id, engine]);
 
   // Typed-actions bridge (A3), refreshed each render.
   browserAgentBridge = {

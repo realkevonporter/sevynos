@@ -31,11 +31,12 @@ esbuild.buildSync({
 });
 const W = require(bundle);
 
-const net = (ssid, signal, secured = true, saved = false) => ({
+const net = (ssid, signal, secured = true, saved = false, akm = "wpa2") => ({
   ssid,
   signal,
   secured,
   saved,
+  akm,
 });
 
 check("cadence: 10s after success, doubling backoff capped at 60s", () => {
@@ -86,6 +87,39 @@ check("changed: identical list is not a change, signal wobble is", () => {
   assert.equal(W.wifiNetworksChanged(a, [net("Jamaica", -46, true, true)]), true);
   assert.equal(W.wifiNetworksChanged(a, []), true);
   assert.equal(W.wifiNetworksChanged(a, [net("Jamaica", -45, true, false)]), true);
+});
+
+check("changed: an akm flip (enterprise) is a change", () => {
+  const a = [net("Campus", -50, true, false, "wpa2")];
+  assert.equal(
+    W.wifiNetworksChanged(a, [net("Campus", -50, true, false, "wpa2")]),
+    false,
+  );
+  assert.equal(
+    W.wifiNetworksChanged(a, [net("Campus", -50, true, false, "enterprise")]),
+    true,
+  );
+});
+
+check("parseWifiCaptive: yes/no/unknown verdicts", () => {
+  assert.deepEqual(
+    W.parseWifiCaptive(
+      "connected: CoffeeShop\ncaptive: yes\nportal: http://10.0.0.1/login\n",
+    ),
+    { captive: "yes", portal: "http://10.0.0.1/login" },
+  );
+  assert.deepEqual(W.parseWifiCaptive("captive: no\nportal: none\n"), {
+    captive: "no",
+    portal: null,
+  });
+  assert.deepEqual(W.parseWifiCaptive("captive: unknown\nportal: none\n"), {
+    captive: "unknown",
+    portal: null,
+  });
+  assert.deepEqual(W.parseWifiCaptive("state: COMPLETED\n"), {
+    captive: "unknown",
+    portal: null,
+  });
 });
 
 check("synced copy: settings/wifi-autoscan.ts is byte-identical", () => {
