@@ -355,6 +355,30 @@ export function isVoice(m: Msg): boolean {
   return attachmentKind(m) === "voice";
 }
 
+/** The kind fallback for opening a downloaded attachment
+ * (1.3.2), used when the file-associations table has no entry
+ * for the cache path's extension — a cache file whose extension
+ * is missing or ".bin" (the daemon preserves the sender's
+ * extension when it can, but a body with no extension and an
+ * unknown mime lands extensionless): video opens in Video,
+ * image in Photos, audio/voice in Music. A plain file returns
+ * null — the bubble says no app can open it and shows the saved
+ * path, never guesses. Messages.tsx composes this with
+ * appForPath (extension first, the Files resolution). */
+export function attachmentKindFallbackApp(kind: AttachmentKind | null): string | null {
+  switch (kind) {
+    case "video":
+      return "video";
+    case "image":
+      return "photos";
+    case "audio":
+    case "voice":
+      return "music";
+    default:
+      return null;
+  }
+}
+
 /** A media message's duration in ms: the daemon's durationMs
  * first, then Matrix info.duration (also ms). Null when neither
  * is reported — the bubble then shows no invented length. */

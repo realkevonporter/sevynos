@@ -46,6 +46,9 @@ const browser = path.join(apps, "browser");
 
 const byteIdentical = [
   [msg, "cli.ts", path.join(apps, "cli.ts")],
+  // Attachment open (1.3.2): the file-associations table, so a
+  // bubble tap resolves the same app Files would.
+  [msg, "file-associations.ts", path.join(apps, "file-associations.ts")],
   [msg, "icons.ts", path.join(apps, "icons.ts")],
   [msg, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
   [msg, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
