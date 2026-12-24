@@ -10,6 +10,7 @@ import {
   EMOJI_CATEGORIES,
   VOICE_MAX_MS,
   attachmentKind,
+  attachmentKindFallbackApp,
   avatarColorFor,
   buildThreadRows,
   canSend,
@@ -35,6 +36,7 @@ import {
   unreadLabel,
   waveformBars,
 } from "../src/messages/messages-lib.ts";
+import { appForPath } from "../src/messages/file-associations.ts";
 
 let passed = 0;
 function check(name, fn) {
@@ -312,6 +314,31 @@ check("attachmentKind/isAttachment/isVoice: msgtypes, voice flag, text/null", ()
   assert.equal(isVoice(at({ msgtype: "m.audio" })), false);
   assert.equal(isVoice(at({ msgtype: "m.text", voice: true })), false);
 });
+
+check(
+  "attachment open: association by extension, kind fallback, unmapped file null",
+  () => {
+    // The composition Messages.tsx uses: extension first (the
+    // Files resolution, case-insensitive), then the kind fallback.
+    const openApp = (kind, path) => appForPath(path) ?? attachmentKindFallbackApp(kind);
+    assert.equal(openApp("video", "/cache/clip.MP4"), "video");
+    assert.equal(openApp("image", "/cache/photo.jpg"), "photos");
+    assert.equal(openApp("image", "/cache/anim.gif"), "browser");
+    assert.equal(openApp("file", "/cache/report.pdf"), "browser");
+    assert.equal(openApp("file", "/cache/notes.txt"), "notes");
+    assert.equal(openApp("file", "/cache/song.flac"), "music");
+    // Extensionless / .bin cache file: the kind decides.
+    assert.equal(openApp("video", "/cache/blob.bin"), "video");
+    assert.equal(openApp("video", "/cache/blob"), "video");
+    assert.equal(openApp("image", "/cache/blob.bin"), "photos");
+    assert.equal(openApp("audio", "/cache/blob.bin"), "music");
+    assert.equal(openApp("voice", "/cache/blob"), "music");
+    // A plain file with no mapped type: no app, never a guess.
+    assert.equal(openApp("file", "/cache/archive.zip"), null);
+    assert.equal(openApp("file", "/cache/blob.bin"), null);
+    assert.equal(openApp(null, "/cache/blob.bin"), null);
+  },
+);
 
 check("messageDurationMs: durationMs first, info.duration fallback, else null", () => {
   const at = (extra) => msg("a", "@them:x", today(9, 0), extra);

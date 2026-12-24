@@ -69,6 +69,13 @@
 // initial pin + content-size follow + host MVCP near-bottom
 // anchoring), explicit scrollToEnd stays, and only a real
 // scroll-up (offset moving up) unpins.
+// 1.3.2 (2026-12-23): attachment bubbles open. A tap downloads
+// (cached) then Sevyn.launchApp opens the file in its app —
+// file-associations by extension with a kind fallback (video ->
+// Video, photo -> Photos), the same path Files uses. Before
+// this, a video/file tap only downloaded and showed the saved
+// path and a photo preview had no tap handler at all, so
+// nothing could be opened from the thread (Kevon 2026-12-23).
 //
 // 1.2.0 modernization (2026-12-22): real RN modules only — the
 // conversation and thread lists are virtualized FlatLists (the
@@ -88,8 +95,6 @@
 //   - Avatar gradients: the host painter has no gradient fill,
 //     so the port uses the mockup gradient's first stop as a
 //     solid fill (same hue, deterministic per room).
-//   - Video/file bubbles download and report the saved path:
-//     there is no in-thread video player verb, so none is faked.
 //   - The unread badge renders only when the room carries an
 //     unread count; commsd does not report one yet.
 //   - No typing indicator / reactions / read receipts: the
@@ -115,6 +120,7 @@ import {
   EMOJI_CATEGORIES,
   VOICE_MAX_MS,
   attachmentKind,
+  attachmentKindFallbackApp,
   avatarColorFor,
   buildThreadRows,
   canSend,
@@ -140,6 +146,7 @@ import {
   type ThreadRow,
 } from "./messages-lib";
 import { runCli, runCliAsync } from "./cli";
+import { appForPath } from "./file-associations";
 import { resolveAccent, stateStyle, tokens, typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
 import { VectorIcon } from "./vector-icon";
@@ -1462,10 +1469,11 @@ const RoomRow = React.memo(function RoomRow(props: {
  * player, audio row, or file/video row. Downloads go through
  * the daemon (`sevyn comms download` -> local cache path);
  * playback is `sevyn music play/stop` owned by the thread (one
- * playing event at a time). Video/file taps download and show
- * the saved path — no in-thread player verb exists, so none is
- * faked. An attachment whose body has not decrypted yet never
- * reaches here (BubbleRow shows the honest decryption text). */
+ * playing event at a time). A tap on a photo preview or a
+ * video/file row opens the downloaded file in its app
+ * (1.3.2, Sevyn.launchApp — the Files path). An attachment
+ * whose body has not decrypted yet never reaches here
+ * (BubbleRow shows the honest decryption text). */
 function AttachmentBubble(props: {
   msg: Msg;
   mine: boolean;
@@ -1505,6 +1513,32 @@ function AttachmentBubble(props: {
     return result.path;
   }, [path, props.roomId, msg.eventId]);
 
+  // Open the attachment in its app (1.3.2): download first when
+  // needed (the cache makes repeat taps free), then launchApp
+  // with the file — a running single-instance app gets it as an
+  // open event, a fresh one starts on it. No app for the type,
+  // or a launch the host refuses, says so with the saved path;
+  // never a silent dead tap.
+  const open = React.useCallback(async (): Promise<void> => {
+    const localPath = await load();
+    if (!localPath) return;
+    const appId = appForPath(localPath) ?? attachmentKindFallbackApp(kind);
+    if (appId === null) {
+      if (mountedRef.current) {
+        setError("No app can open this file. Saved to " + localPath);
+      }
+      return;
+    }
+    if (Sevyn.launchApp(appId, localPath)) {
+      Sevyn.log("MESSAGES open " + localPath + " in " + appId);
+      if (mountedRef.current) setError("");
+      return;
+    }
+    if (mountedRef.current) {
+      setError("Could not open " + name + " in " + appId + ". Saved to " + localPath);
+    }
+  }, [load, kind, name]);
+
   // Images preview as soon as the bubble mounts (the download is
   // cached, so virtualized remounts are free).
   React.useEffect(() => {
@@ -1522,12 +1556,19 @@ function AttachmentBubble(props: {
     return (
       <View>
         {path ? (
-          <Image
-            source={{ uri: "file://" + path }}
-            resizeMode="cover"
-            style={S.mediaImage}
-            accessibilityLabel={name}
-          />
+          <Pressed
+            style={{ width: 240, height: 180, borderRadius: 12, marginBottom: 4 }}
+            pressedStyle={S.pressedDim}
+            accessibilityLabel={"Open photo " + name}
+            onPress={() => void open()}
+          >
+            <Image
+              source={{ uri: "file://" + path }}
+              resizeMode="cover"
+              style={[S.mediaImage, { marginBottom: 0 }]}
+              accessibilityLabel={name}
+            />
+          </Pressed>
         ) : (
           <Pressed
             style={S.mediaPlaceholder}
@@ -1542,6 +1583,7 @@ function AttachmentBubble(props: {
         <Text style={subStyle} numberOfLines={1}>
           {name}
           {size ? " · " + size : ""}
+          {path ? " · Tap to open" : ""}
         </Text>
         {errorLine}
       </View>
@@ -1614,15 +1656,15 @@ function AttachmentBubble(props: {
     );
   }
 
-  // Video / file: tap downloads, then the saved path shows in
-  // the bubble (honest — opening it is Files'/Video's job).
+  // Video / file: tap downloads (cached), then opens in its
+  // app — Video for a video, the association for a file.
   return (
     <View>
       <Pressed
         style={S.mediaRow}
         pressedStyle={S.pressedDim}
-        accessibilityLabel={"Download " + name}
-        onPress={() => void load()}
+        accessibilityLabel={"Open " + name}
+        onPress={() => void open()}
       >
         <VectorIcon
           name={kind === "video" ? "videocam-outline" : "document-outline"}
@@ -1636,12 +1678,20 @@ function AttachmentBubble(props: {
           <Text style={subStyle}>
             {busy
               ? "Downloading…"
-              : path
-                ? "Saved to " + path
-                : [size, "Tap to download"].filter(Boolean).join(" · ")}
+              : [
+                  durationMs !== null ? formatDuration(durationMs) : "",
+                  size,
+                  "Tap to open",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
           </Text>
         </View>
-        <VectorIcon name="download-outline" size={18} color={props.fgColor} />
+        <VectorIcon
+          name={kind === "video" ? "play" : "open-outline"}
+          size={18}
+          color={props.fgColor}
+        />
       </Pressed>
       {errorLine}
     </View>
