@@ -1656,6 +1656,26 @@ PairableTimeout = 0
 [Policy]
 AutoEnable = true
 BTEOF
+# Bluetooth HID input config (GF65 2026-12-25: a paired controller
+# turned itself off right after connecting and never appeared in
+# Settings -> Controllers). BlueZ's input plugin defaults to the
+# kernel HIDP transport (UserspaceHID=false), but SevynOS stages
+# uhid, not hidp — so neither transport existed: the pad paired,
+# the HID channel failed, the pad disconnected and powered off,
+# and no evdev node was ever created for sevyn-gamepadd to see.
+# UserspaceHID=true makes BlueZ create pads through the staged
+# uhid module instead. ClassicBondedOnly=false is required for
+# Xbox Bluetooth pads (they do not bond the classic way BlueZ
+# expects by default); DualSense/DualShock/Switch pads work over
+# uhid either way.
+cat >"$STAGE/etc/bluetooth/input.conf" <<'BTEOF'
+[General]
+UserspaceHID=true
+ClassicBondedOnly=false
+BTEOF
+chmod 0644 "$STAGE/etc/bluetooth/main.conf" "$STAGE/etc/bluetooth/input.conf"
+grep -q '^UserspaceHID=true$' "$STAGE/etc/bluetooth/input.conf" || { echo "error: bluetooth input.conf missing UserspaceHID=true (BT controllers will pair then power off)" >&2; exit 1; }
+grep -q '^ClassicBondedOnly=false$' "$STAGE/etc/bluetooth/input.conf" || { echo "error: bluetooth input.conf missing ClassicBondedOnly=false (Xbox BT pads will not connect)" >&2; exit 1; }
 if ! grep -q '^messagebus:' "$STAGE/etc/group"; then
   printf 'messagebus:x:106:\n' >>"$STAGE/etc/group"
 fi
@@ -1728,10 +1748,11 @@ chmod 0755 "$STAGE/etc" "$STAGE/usr" "$STAGE/usr/share"
 for f in "$STAGE/usr/libexec/bluetooth/bluetoothd" "$STAGE/usr/bin/bluetoothctl" \
          "$STAGE/usr/bin/dbus-daemon" "$STAGE/usr/bin/bluealsa" \
          "$STAGE/usr/share/dbus-1/system.conf" \
+         "$STAGE/etc/bluetooth/main.conf" "$STAGE/etc/bluetooth/input.conf" \
          "$STAGE/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_bluealsa.so"; do
   [ -e "$f" ] || { echo "error: Bluetooth staging incomplete: $f missing" >&2; exit 1; }
 done
-echo "bluetooth staged: bluetoothd + bluetoothctl + dbus-daemon + bluealsa + ALSA plugin + config"
+echo "bluetooth staged: bluetoothd + bluetoothctl + dbus-daemon + bluealsa + ALSA plugin + main.conf + input.conf (UserspaceHID)"
 
 # M11: the bootloader files the installer stages onto the new ESP.
 # (The .signed names are the signed binaries; the installer expects
@@ -2908,8 +2929,12 @@ fi
 # hid-playstation (DualSense) + hid-sony (DualShock), hid-nintendo
 # (Switch Pro / Joy-Con), and uhid — Bluetooth HID pads arrive
 # through uhid, so without it a paired pad never becomes an evdev
-# node. The init insmods the whole staged manifest (dependencies
-# first, so ff-memless and friends come along via dep closure)
+# node. uhid alone is not enough: BlueZ only uses it when
+# /etc/bluetooth/input.conf sets UserspaceHID=true (staged above;
+# without it BlueZ defaults to the unstaged hidp transport and a
+# paired pad disconnects and powers off). The init insmods the
+# whole staged manifest (dependencies first, so ff-memless and
+# friends come along via dep closure)
 # before sevyn-gamepadd starts; gamepadd itself only speaks evdev.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
@@ -3938,8 +3963,14 @@ ls -la /dev/input/ 2>/dev/null || echo "M4 init: no /dev/input (no input devices
 # becomes an evdev node through uhid) if the manifest order ever
 # changes. Hotplug after boot is gamepadd's own scan.
 if ! grep -q '^uhid ' /proc/modules 2>/dev/null; then
-  _uhid="/lib/modules/$(uname -r)/kernel/drivers/hid/uhid.ko"
-  [ -f "$_uhid" ] && { /bin/busybox insmod "$_uhid" || echo "M4 init: insmod uhid failed (Bluetooth pads will not appear)"; }
+  # Glob: staged modules may be uhid.ko or uhid.ko.zst depending on
+  # the kernel package; the exact-.ko path silently skipped the
+  # backstop on compressed-module images.
+  for _uhid in "/lib/modules/$(uname -r)/kernel/drivers/hid/uhid.ko"*; do
+    [ -f "$_uhid" ] || continue
+    /bin/busybox insmod "$_uhid" || echo "M4 init: insmod uhid failed (Bluetooth pads will not appear)"
+    break
+  done
 fi
 /usr/local/bin/sevyn-gamepadd &
 echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
