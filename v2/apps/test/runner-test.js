@@ -236,17 +236,25 @@ check("step is pure: input state not mutated", () => {
 });
 
 // --- wiring guards ----------------------------------------------------
-check("bundle wiring: entry, manifest permission, version", () => {
-  const buildApp = fs.readFileSync(path.join(__dirname, "..", "build-app.mjs"), "utf8");
-  assert.match(buildApp, /"runner"/);
+check("bundle wiring: Fabric embed, manifest permissions, version", () => {
   const bundles = fs.readFileSync(path.join(__dirname, "..", "make-bundles.py"), "utf8");
   assert.match(bundles, /--runner-hbc/);
   assert.match(bundles, /"id": "runner"/);
   assert.match(bundles, /"name": "Sevyn Runner"/);
-  assert.match(bundles, /"permissions": \["gamepad"\]/);
-  const ui = fs.readFileSync(path.join(__dirname, "..", "src", "Runner.tsx"), "utf8");
+  assert.match(bundles, /"version": "1.1.0"/);
+  assert.match(bundles, /"permissions": \["gamepad", "browser", "cli.exec"\]/);
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "src", "runner", "manifest.json"), "utf8"),
+  );
+  assert.equal(manifest.renderer, "fabric");
+  assert.deepEqual(manifest.permissions, ["gamepad", "browser", "cli.exec"]);
+  const ui = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "RunnerApp.tsx"), "utf8");
   assert.match(ui, /getGamepads/);
   assert.match(ui, /subscribeGamepad/);
+  assert.match(ui, /SevynWebView/);
+  assert.match(ui, /games\.sevynos\.org\/runner/);
+  assert.match(ui, /sevyn web open-tab/);
   assert.doesNotMatch(ui, /Sevyn\.onKey\(/);
 });
 

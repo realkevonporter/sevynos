@@ -909,24 +909,28 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner, the controller test game (Tester + Runner
-            # over Sevyn.gamepads). Not in apps.ts; built only
-            # when --runner-hbc is passed (the Store build), so
-            # no runner bundle is baked into the image. The
-            # "gamepad" permission is what lets the host answer
-            # Sevyn.gamepads()/subscribeGamepad for this app.
+            # Runner 1.1.0 build 2 — Fabric (src/runner/):
+            # native Tester over Sevyn.gamepads + Runner screen
+            # embedding the exact Three.js game from
+            # games.sevynos.org in a WPE surface (SevynWebView +
+            # sevyn web open-tab, hence browser + cli.exec).
+            # Not in apps.ts; built only when --runner-hbc is
+            # passed (the Store build), so no runner bundle is
+            # baked into the image. Manifest mirrors
+            # v2/apps/src/runner/manifest.json.
             manifest = {
                 "id": "runner",
                 "name": "Sevyn Runner",
-                "version": "1.0.0",
-                "build": 1,
+                "version": "1.1.0",
+                "build": 2,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",
                 "system": False,
                 "protected": False,
                 "singleInstance": True,
-                "permissions": ["gamepad"],
+                "renderer": "fabric",
+                "permissions": ["gamepad", "browser", "cli.exec"],
                 "bundleHash": sha256_hex(hbc_for["runner"]),
             }
             write_bundle(out_dir / "runner.sevyn", manifest,
@@ -934,7 +938,8 @@ def main():
                          assets=icon_font_assets(hbc_for["runner"],
                                                  icon_fonts_dir))
             print("  runner.sevyn (standalone Store app, unsigned, "
-                  "system=False, perms=['gamepad'])")
+                  "system=False, renderer=fabric, "
+                  "perms=['gamepad', 'browser', 'cli.exec'])")
 
         if args.code_hbc:
             # Standalone Store app (2026-12-25): Sevyn Code, the
