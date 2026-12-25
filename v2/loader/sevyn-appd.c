@@ -1886,6 +1886,34 @@ static void seed_from_pristine(void)
     log_line("APPD seed complete (%zu bundles)", n);
 }
 
+/* Heal app dirs installed before the loader chmod fix: mkdtemp
+ * left them 0700 root, so unprivileged daemons (webd/sevyn-web
+ * reading browser/app.hbc for PWA install) could not traverse
+ * them. Top-level app dirs only; never recurse into app data. */
+static void normalize_app_dir_modes(void)
+{
+    DIR *d = opendir(g_apps_dir);
+    if (!d)
+        return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        char *dir = path_join(g_apps_dir, de->d_name);
+        struct stat st;
+        if (dir && stat(dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+            (st.st_mode & 0777) != 0755) {
+            if (chmod(dir, 0755) == 0)
+                log_line("APPD normalized app dir mode %s", de->d_name);
+            else
+                log_line("APPD chmod %s failed: %s", dir,
+                         strerror(errno));
+        }
+        free(dir);
+    }
+    closedir(d);
+}
+
 /* --- main loop --- */
 
 int main(int argc, char **argv)
@@ -1932,6 +1960,7 @@ int main(int argc, char **argv)
                  "mounted) - installed apps will NOT survive a reboot");
 
     seed_from_pristine();
+    normalize_app_dir_modes();
 
     /* Listen socket. */
     unlink(g_sock_path);

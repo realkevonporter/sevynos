@@ -336,6 +336,10 @@ def main():
         "SEVYN_SETTINGS_PATH": str(tmp / "settings.json"),
         "SEVYN_SHELL_RUN_DIR": str(tmp / "shell-run"),
     }
+    # Pre-existing 0700 app dir (pre-fix loader installs): appd must
+    # normalize it to 0755 at boot so webd can traverse it.
+    (apps / "browser").mkdir(parents=True, exist_ok=True)
+    os.chmod(apps / "browser", 0o700)
     appd_log = open(tmp / "appd.log", "w")
     appd = subprocess.Popen([str(appd_bin)], env=env, stdout=appd_log,
                             stderr=subprocess.STDOUT)
@@ -356,6 +360,9 @@ def main():
             "seed terminal",
             lambda: "APPD seeded terminal.sevyn" in log_text()))
         reg = json.loads((apps / "registry.json").read_text())
+        check("appd normalized 0700 app dir to 0755",
+              (apps / "browser").stat().st_mode & 0o777 == 0o755,
+              oct((apps / "browser").stat().st_mode))
         check("registry seeded with 3 apps",
               {a["id"] for a in reg["apps"]} == {"files", "notes", "terminal"})
         reg_by_id = {a["id"]: a for a in reg["apps"]}
