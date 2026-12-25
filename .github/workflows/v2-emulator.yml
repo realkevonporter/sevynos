@@ -52,9 +52,9 @@ on:
       - "v2/shell/icons/**"
       - "v2/image/trusted-keys/**"
       - "v2/update/sevyn.c"
-      - "v2/rn/host/build-host.sh"
-      - "v2/rn/host/wayland.cc"
-      - "v2/rn/host/wayland.h"
+      # The guest builds the RN host from source, so any host
+      # change (sevyn-rn-host.cc included) must re-run the gate.
+      - "v2/rn/host/**"
       - ".github/workflows/v2-emulator.yml"
   pull_request:
     paths:
@@ -86,9 +86,9 @@ on:
       - "v2/shell/icons/**"
       - "v2/image/trusted-keys/**"
       - "v2/update/sevyn.c"
-      - "v2/rn/host/build-host.sh"
-      - "v2/rn/host/wayland.cc"
-      - "v2/rn/host/wayland.h"
+      # The guest builds the RN host from source, so any host
+      # change (sevyn-rn-host.cc included) must re-run the gate.
+      - "v2/rn/host/**"
       - ".github/workflows/v2-emulator.yml"
 
 concurrency:
