@@ -18,7 +18,7 @@ import {
   applyPadEvent,
   formatAxis,
   testerStatus,
-} from "./runner.js";
+} from "./runner";
 
 export const RUNNER_URL = "https://games.sevynos.org/runner";
 
