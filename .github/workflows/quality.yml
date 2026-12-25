@@ -812,6 +812,13 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-comms-client
           v2/rn/host/comms-client.cc v2/rn/host/test-comms-client.cc
           -lpthread && /tmp/test-comms-client
+      - name: Compile + run the gamepad client test (fake daemon)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-gamepad-client
+          v2/rn/host/gamepad-client.cc v2/rn/host/test-gamepad-client.cc
+          -lpthread && /tmp/test-gamepad-client
+      - name: Run the gamepadd daemon tests (mapping + protocol)
+        run: python3 v2/services/test-gamepadd.py
       - name: Build the Rust workspace
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

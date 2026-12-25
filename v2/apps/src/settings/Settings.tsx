@@ -59,6 +59,7 @@
 
 import * as React from "react";
 import {
+  DeviceEventEmitter,
   Pressable,
   ScrollView,
   Text,
@@ -72,7 +73,19 @@ import {
   runCliStream,
   parseField,
 } from "./cli";
-import { VectorIcon, VectorIconMCI } from "./vector-icon";
+import { VectorIcon, VectorIconMCI, batteryIconName } from "./vector-icon";
+import {
+  GAMEPAD_BUTTON_NAMES,
+  batteryLabel,
+  bluetoothDeviceType,
+  bluetoothKindIcon,
+  gamepadDisplayName,
+  normalizeBattery,
+  parseGamepadList,
+  readGamepadStateFromApi,
+  readGamepadsFromApi,
+  type GamepadState,
+} from "./gamepad";
 import { SecretField } from "./SecretField";
 import { AgentAccess } from "./AgentAccess";
 import { readThemeMode, resolveAccent, tokens } from "./theme";
@@ -907,22 +920,38 @@ type BluetoothDevice = {
   name: string;
   paired: boolean;
   connected: boolean;
+  // BlueZ Icon (input-gaming = controller, input-keyboard, …)
+  // and battery percent, when the CLI emits them. `sevyn bt list`
+  // does not yet (sevyn.c prints addr/paired/connected/name only),
+  // so both are optional: the row types controllers by name —
+  // labeled "by name" — until `icon=` lands (see ./gamepad.ts).
+  icon?: string;
+  battery?: number | null;
 };
 
 // `sevyn bt list|scan` device lines:
 // device AA:BB:CC:DD:EE:FF paired=yes connected=no name=<rest>
+// Optional icon=<bluez-icon> / battery=<percent> fields may sit
+// between connected= and name= when the CLI grows them.
 function parseBluetoothDevices(out: string): BluetoothDevice[] {
   const found: BluetoothDevice[] = [];
   for (const line of out.split("\n")) {
     const m = line.match(
-      /^device ([0-9A-Fa-f:]{17}) paired=(yes|no) connected=(yes|no) name=(.*)$/,
+      /^device ([0-9A-Fa-f:]{17}) paired=(yes|no) connected=(yes|no)(?:\s+(.*?))?\s+name=(.*)$/,
     );
     if (m) {
+      const extra = m[4] ?? "";
+      const batteryRaw = extra.match(/(?:^|\s)battery=([0-9]+(?:\.[0-9]+)?)/)?.[1];
       found.push({
         addr: m[1],
         paired: m[2] === "yes",
         connected: m[3] === "yes",
-        name: m[4] || m[1],
+        name: m[5] || m[1],
+        icon: extra.match(/(?:^|\s)icon=([^\s]+)/)?.[1],
+        battery:
+          batteryRaw === undefined
+            ? undefined
+            : normalizeBattery(parseFloat(batteryRaw)),
       });
     }
   }
@@ -1184,7 +1213,8 @@ type PaneId =
   | "storage"
   | "accessibility"
   | "language"
-  | "keyboard";
+  | "keyboard"
+  | "controllers";
 
 type NavItem = {
   id: PaneId;
@@ -1291,6 +1321,11 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
         tile: ["#94a3b8", "#475569"],
         glyph: "\u2328",
       },
+      {
+        id: "controllers",
+        label: "Controllers",
+        tile: ["#818cf8", "#4f46e5"],
+      },
     ],
   },
 ];
@@ -1324,6 +1359,7 @@ const PANE_ICONS: Record<string, { name: string; mci?: boolean }> = {
   storage: { name: "server-outline" },
   accessibility: { name: "accessibility" },
   keyboard: { name: "keyboard-outline", mci: true },
+  controllers: { name: "game-controller" },
 };
 
 // The mockup palette (sevynos-settings-rn-mockup CSS variables),
@@ -1522,6 +1558,17 @@ export function Settings(): React.ReactElement {
   const [btScanning, setBtScanning] = React.useState<boolean>(false);
   const [btBusyAddr, setBtBusyAddr] = React.useState<string>("");
   const [btMessage, setBtMessage] = React.useState<string>("");
+  // Controllers pane (gamepad.ts): the pad list, the pad under
+  // test, and where the data came from. "unavailable" (no RN API
+  // and the CLI verb failed — an older build) is worded apart
+  // from "none" (support present, nothing connected).
+  const [gamepads, setGamepads] = React.useState<GamepadState[]>([]);
+  const [gamepadSource, setGamepadSource] = React.useState<
+    "api" | "cli" | "none" | "unavailable"
+  >("none");
+  const [gamepadSelected, setGamepadSelected] = React.useState<number>(0);
+  const [gamepadMessage, setGamepadMessage] = React.useState<string>("");
+  const [gamepadRumbling, setGamepadRumbling] = React.useState<boolean>(false);
   const [powerMessage, setPowerMessage] = React.useState<string>("");
   // Suspend settings (2026-12-14): read on mount, re-read when the
   // Power pane opens (the Terminal may have changed them), written
@@ -2849,6 +2896,174 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS bluetooth=" + verb + " " + device.addr);
   }
 
+  // Controllers (gamepad.ts): the RN API first (live buttons and
+  // sticks), `sevyn gamepad list` as the fallback. While the pane
+  // is open it polls on a self-rescheduling timeout (no
+  // setInterval guarantee in this runtime) — 100 ms against the
+  // API so the test visualizer tracks presses, 500 ms against
+  // the CLI — and re-reads at once on the DeviceEvents when the
+  // host emits them. State only lands when the picture changed
+  // (axes rounded), so an idle pad does not re-render the pane.
+  const gamepadSelectedRef = React.useRef(gamepadSelected);
+  gamepadSelectedRef.current = gamepadSelected;
+
+  async function refreshGamepads(): Promise<void> {
+    const api = await readGamepadsFromApi();
+    if (api !== null) {
+      setGamepads(api);
+      setGamepadSource(api.length > 0 ? "api" : "none");
+      return;
+    }
+    const { code, out } = await runCliAsync("sevyn gamepad list");
+    if (code === 0) {
+      const pads = parseGamepadList(out);
+      setGamepads(pads);
+      setGamepadSource(pads.length > 0 ? "cli" : "none");
+    } else {
+      setGamepads([]);
+      setGamepadSource("unavailable");
+    }
+  }
+
+  React.useEffect(() => {
+    if (pane !== "controllers") return undefined;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cliInFlight = false;
+    let signature = "";
+    const apply = (pads: GamepadState[], source: typeof gamepadSource): void => {
+      if (stopped) return;
+      const next =
+        source +
+        JSON.stringify(
+          pads.map((p) => [
+            p.index,
+            p.id,
+            p.connected,
+            p.battery,
+            p.buttons.map((b) => Math.round(b.value * 20)),
+            p.axes.map((a) => Math.round(a * 50)),
+          ]),
+        );
+      if (next === signature) return;
+      signature = next;
+      setGamepads(pads);
+      setGamepadSource(source);
+      if (
+        pads.length > 0 &&
+        !pads.some((p) => p.index === gamepadSelectedRef.current)
+      ) {
+        const first = pads.find((p) => p.connected) ?? pads[0];
+        gamepadSelectedRef.current = first.index;
+        setGamepadSelected(first.index);
+      }
+    };
+    // One read; returns the poll delay for the next. Events call
+    // this directly (no extra timer chain); an in-flight read is
+    // never doubled.
+    let readInFlight = false;
+    const readOnce = async (): Promise<number> => {
+      if (readInFlight) return 100;
+      readInFlight = true;
+      try {
+        const api = await readGamepadsFromApi();
+        if (api !== null) {
+          // The selected pad's live state, when the list read is
+          // coarser than the per-pad read.
+          const live = await readGamepadStateFromApi(
+            gamepadSelectedRef.current,
+          );
+          apply(
+            live ? api.map((p) => (p.index === live.index ? live : p)) : api,
+            api.length > 0 ? "api" : "none",
+          );
+          return 100;
+        }
+        if (!cliInFlight) {
+          cliInFlight = true;
+          const { code, out } = await runCliAsync("sevyn gamepad list");
+          cliInFlight = false;
+          if (code === 0) {
+            const pads = parseGamepadList(out);
+            apply(pads, pads.length > 0 ? "cli" : "none");
+          } else {
+            apply([], "unavailable");
+          }
+        }
+        return 500;
+      } finally {
+        readInFlight = false;
+      }
+    };
+    const tick = (): void => {
+      if (stopped) return;
+      void readOnce().then((delay) => {
+        if (!stopped) timer = setTimeout(tick, delay);
+      });
+    };
+    tick();
+    const subs: Array<{ remove(): void }> = [];
+    try {
+      // The host subscription (connected/disconnected/button/axis)
+      // and its DeviceEventEmitter twin; either just prompts an
+      // immediate re-read — the poll remains the state feed, so a
+      // missed event never leaves the pane stale.
+      const host = Sevyn as unknown as {
+        subscribeGamepad?: (fn: (ev: unknown) => void) => () => void;
+      };
+      if (typeof host.subscribeGamepad === "function") {
+        const off = host.subscribeGamepad(() => void readOnce());
+        if (typeof off === "function") subs.push({ remove: off });
+      }
+      if (typeof DeviceEventEmitter?.addListener === "function") {
+        for (const name of [
+          "sevynGamepad",
+          "gamepadconnected",
+          "gamepaddisconnected",
+          "gamepadbutton",
+        ]) {
+          subs.push(
+            DeviceEventEmitter.addListener(name, () => void readOnce()),
+          );
+        }
+      }
+    } catch {
+      // No event surface on this build — the poll above is the feed.
+    }
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      for (const sub of subs) {
+        try {
+          sub.remove();
+        } catch {
+          // Already gone.
+        }
+      }
+    };
+    // pane is the trigger; the setters and refs are stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pane]);
+
+  async function rumbleGamepad(pad: GamepadState): Promise<void> {
+    if (gamepadRumbling) return;
+    setGamepadRumbling(true);
+    setGamepadMessage("");
+    const { code, out } = await runCliAsync(
+      "sevyn gamepad rumble " + pad.index + " 400",
+    );
+    setGamepadRumbling(false);
+    if (code !== 0) {
+      setGamepadMessage(
+        out.trim().split("\n")[0] ||
+          "Rumble failed — this controller may not support it.",
+      );
+      return;
+    }
+    setGamepadMessage("Rumble sent to " + gamepadDisplayName(pad) + ".");
+    Sevyn.log("SETTINGS gamepad=rumble " + pad.index);
+  }
+
   function bluetoothStatusLine(): string {
     if (!bluetooth.available) return "No Bluetooth hardware on this device.";
     if (!bluetooth.power) return "Bluetooth is off.";
@@ -3005,6 +3220,8 @@ export function Settings(): React.ReactElement {
         return wifiMessage;
       case "bluetooth":
         return btMessage;
+      case "controllers":
+        return gamepadMessage;
       case "channel":
         return message;
       case "datetime":
@@ -4500,6 +4717,10 @@ export function Settings(): React.ReactElement {
     first: boolean,
   ): React.ReactElement {
     const busy = btBusyAddr === device.addr;
+    // Device type (gamepad.ts): BlueZ Icon=input-gaming when the
+    // CLI emits it, else a labeled name heuristic for controllers.
+    const type = bluetoothDeviceType(device);
+    const isController = type.kind === "controller";
     return (
       <View
         style={{
@@ -4513,13 +4734,34 @@ export function Settings(): React.ReactElement {
       >
         <View
           style={{
-            width: 8,
-            height: 8,
-            borderRadius: 4,
-            backgroundColor: device.connected ? "#30d158" : palette.text3,
+            width: 36,
+            height: 36,
+            borderRadius: 10,
+            backgroundColor: isController ? accentFill : palette.seg,
+            justifyContent: "center",
+            alignItems: "center",
             marginRight: 12,
           }}
-        />
+        >
+          <VectorIcon
+            name={bluetoothKindIcon(type.kind)}
+            size={19}
+            color={isController ? onAccent : palette.text2}
+          />
+          <View
+            style={{
+              position: "absolute",
+              right: -2,
+              bottom: -2,
+              width: 10,
+              height: 10,
+              borderRadius: 5,
+              borderWidth: 2,
+              borderColor: palette.card,
+              backgroundColor: device.connected ? "#30d158" : palette.text3,
+            }}
+          />
+        </View>
         <View style={{ flex: 1, marginRight: 12 }}>
           <Text
             style={{
@@ -4539,10 +4781,22 @@ export function Settings(): React.ReactElement {
               marginTop: 2,
             }}
           >
-            {device.connected ? "Connected" : device.paired ? "Paired" : "Not paired"} ·{" "}
-            {device.addr}
+            {type.kind !== "unknown" ? type.label + " · " : ""}
+            {device.connected ? "Connected" : device.paired ? "Paired" : "Not paired"}
+            {device.battery !== undefined && device.battery !== null
+              ? " · " + batteryLabel(device.battery)
+              : ""}{" "}
+            · {device.addr}
           </Text>
         </View>
+        {device.battery !== undefined && device.battery !== null ? (
+          <VectorIcon
+            name={batteryIconName(device.battery)}
+            size={20}
+            color={palette.text2}
+            style={{ marginRight: 12 }}
+          />
+        ) : null}
         {device.connected
           ? secondaryButton(
               busy ? "…" : "Disconnect",
@@ -4574,7 +4828,7 @@ export function Settings(): React.ReactElement {
       <View>
         {paneTitle(
           "Bluetooth",
-          "Pair headphones, speakers, keyboards and mice. Audio devices take over sound output when they connect.",
+          "Pair headphones, speakers, keyboards, mice and game controllers. Audio devices take over sound output when they connect.",
         )}
         {card(
           <>
@@ -4622,6 +4876,13 @@ export function Settings(): React.ReactElement {
                   () => void scanBluetooth(),
                   btScanning,
                 )}
+                {btDevices.some(
+                  (d) => bluetoothDeviceType(d).kind === "controller",
+                )
+                  ? secondaryButton("Controller test", () =>
+                      selectPane("controllers"),
+                    )
+                  : null}
               </View>
             ) : null}
           </>,
@@ -4644,6 +4905,300 @@ export function Settings(): React.ReactElement {
                   : "Turn Bluetooth on to see nearby devices."}
               </Text>,
             )}
+      </View>
+    );
+  }
+
+  // Controllers: connected pads with battery, a live button/stick
+  // test for the selected pad (polled in the effect above), a
+  // rumble test through the CLI, and the pairing shortcut. No pad
+  // and no support are different states and read differently.
+  function renderControllersPane(): React.ReactElement {
+    const selectedPad =
+      gamepads.find((p) => p.index === gamepadSelected) ?? gamepads[0];
+    const stickWell = (label: string, x: number, y: number): React.ReactElement => (
+      <View style={{ alignItems: "center", marginRight: 20 }}>
+        <View
+          style={{
+            width: 104,
+            height: 104,
+            borderRadius: 52,
+            backgroundColor: palette.seg,
+            borderWidth: 1,
+            borderColor: palette.sep,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: palette.text3,
+              position: "absolute",
+            }}
+          />
+          <View
+            style={{
+              width: 26,
+              height: 26,
+              borderRadius: 13,
+              backgroundColor: accentFill,
+              position: "absolute",
+              left: 39 + Math.round(x * 34),
+              top: 39 + Math.round(y * 34),
+            }}
+          />
+        </View>
+        <Text
+          style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 8 }}
+        >
+          {label} · {x.toFixed(2)}, {y.toFixed(2)}
+        </Text>
+      </View>
+    );
+    const triggerBar = (label: string, value: number): React.ReactElement => (
+      <View style={{ flexDirection: "row", alignItems: "center", marginTop: 10 }}>
+        <Text
+          style={{
+            fontSize: 12.5,
+            lineHeight: 18,
+            fontWeight: "bold",
+            color: palette.text2,
+            width: 32,
+          }}
+        >
+          {label}
+        </Text>
+        <View
+          style={{
+            flex: 1,
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: palette.seg,
+          }}
+        >
+          <View
+            style={{
+              width: (String(Math.round(value * 100)) + "%") as `${number}%`,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: accentFill,
+            }}
+          />
+        </View>
+        <Text
+          style={{
+            fontSize: 12.5,
+            lineHeight: 18,
+            color: palette.text2,
+            width: 44,
+            textAlign: "right",
+          }}
+        >
+          {Math.round(value * 100)}%
+        </Text>
+      </View>
+    );
+    return (
+      <View>
+        {paneTitle(
+          "Controllers",
+          "Xbox, PlayStation and other game controllers work over Bluetooth or USB. The d-pad moves around the dock and launcher, A selects, B goes back, and Guide opens the launcher.",
+        )}
+        {gamepads.length === 0
+          ? card(
+              <>
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  <VectorIcon
+                    name="game-controller-outline"
+                    size={28}
+                    color={palette.text3}
+                    style={{ marginRight: 14 }}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={{
+                        fontSize: 14.5,
+                        lineHeight: 19,
+                        fontWeight: "bold",
+                        color: palette.text,
+                      }}
+                    >
+                      {gamepadSource === "unavailable"
+                        ? "Controller support is not available on this build yet"
+                        : "No controller connected"}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        lineHeight: 18,
+                        color: palette.text2,
+                        marginTop: 2,
+                      }}
+                    >
+                      {gamepadSource === "unavailable"
+                        ? "Neither the controller service nor the sevyn gamepad command answered. Update SevynOS, then check here again."
+                        : "Put the controller in pairing mode and pair it in Bluetooth, or plug it in with a USB cable — it will appear here."}
+                    </Text>
+                  </View>
+                </View>
+                <View style={{ flexDirection: "row", marginTop: 14 }}>
+                  {primaryButton("Pair via Bluetooth", () =>
+                    selectPane("bluetooth"),
+                  )}
+                  {secondaryButton("Refresh", () => void refreshGamepads())}
+                </View>
+              </>,
+            )
+          : cardFlush(
+              <>
+                {gamepads.map((pad, i) => {
+                  const active = selectedPad?.index === pad.index;
+                  return (
+                    <Pressable
+                      key={pad.index}
+                      onPress={() => setGamepadSelected(pad.index)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        paddingHorizontal: 16,
+                        paddingVertical: 12,
+                        borderTopWidth: i === 0 ? 0 : 1,
+                        borderTopColor: palette.sep,
+                        backgroundColor: active ? palette.cardHover : "transparent",
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 36,
+                          height: 36,
+                          borderRadius: 10,
+                          backgroundColor: accentFill,
+                          justifyContent: "center",
+                          alignItems: "center",
+                          marginRight: 12,
+                        }}
+                      >
+                        <VectorIcon name="game-controller" size={19} color={onAccent} />
+                      </View>
+                      <View style={{ flex: 1, marginRight: 12 }}>
+                        <Text
+                          style={{
+                            fontSize: 14.5,
+                            lineHeight: 19,
+                            fontWeight: "bold",
+                            color: palette.text,
+                          }}
+                        >
+                          {gamepadDisplayName(pad)}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 12.5,
+                            lineHeight: 18,
+                            color: palette.text2,
+                            marginTop: 2,
+                          }}
+                        >
+                          {pad.connected ? "Connected" : "Not connected"} ·{" "}
+                          {batteryLabel(pad.battery)}
+                          {active ? " · Testing" : ""}
+                        </Text>
+                      </View>
+                      <VectorIcon
+                        name={batteryIconName(pad.battery)}
+                        size={20}
+                        color={palette.text2}
+                      />
+                    </Pressable>
+                  );
+                })}
+              </>,
+            )}
+        {selectedPad ? (
+          <>
+            {sectionLabel("Test — " + gamepadDisplayName(selectedPad))}
+            {card(
+              <>
+                {gamepadSource === "cli" ? (
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      lineHeight: 18,
+                      color: palette.text2,
+                      marginBottom: 12,
+                    }}
+                  >
+                    Live button and stick state is not available from the
+                    command-line list on this build — the pad above is real,
+                    this test view just cannot see presses yet.
+                  </Text>
+                ) : null}
+                <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                  {GAMEPAD_BUTTON_NAMES.map((name, i) => {
+                    const button = selectedPad.buttons[i];
+                    const pressed = button?.pressed === true;
+                    return (
+                      <View
+                        key={name}
+                        style={{
+                          minWidth: 52,
+                          minHeight: 36,
+                          borderRadius: 9,
+                          backgroundColor: pressed ? accentFill : palette.seg,
+                          justifyContent: "center",
+                          alignItems: "center",
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          marginRight: 8,
+                          marginBottom: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            lineHeight: 18,
+                            fontWeight: "bold",
+                            color: pressed ? onAccent : palette.text2,
+                            textAlign: "center",
+                          }}
+                        >
+                          {name}
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+                {triggerBar("LT", selectedPad.buttons[6]?.value ?? 0)}
+                {triggerBar("RT", selectedPad.buttons[7]?.value ?? 0)}
+                <View style={{ flexDirection: "row", marginTop: 18 }}>
+                  {stickWell(
+                    "Left stick",
+                    selectedPad.axes[0] ?? 0,
+                    selectedPad.axes[1] ?? 0,
+                  )}
+                  {stickWell(
+                    "Right stick",
+                    selectedPad.axes[2] ?? 0,
+                    selectedPad.axes[3] ?? 0,
+                  )}
+                </View>
+                <View style={{ flexDirection: "row", marginTop: 18 }}>
+                  {primaryButton(
+                    gamepadRumbling ? "Rumbling…" : "Test rumble",
+                    () => void rumbleGamepad(selectedPad),
+                    gamepadRumbling || !selectedPad.connected,
+                  )}
+                  {secondaryButton("Pair another via Bluetooth", () =>
+                    selectPane("bluetooth"),
+                  )}
+                </View>
+              </>,
+            )}
+          </>
+        ) : null}
       </View>
     );
   }
@@ -7402,6 +7957,8 @@ export function Settings(): React.ReactElement {
         return renderLanguagePane();
       case "keyboard":
         return renderKeyboardPane();
+      case "controllers":
+        return renderControllersPane();
     }
   }
 

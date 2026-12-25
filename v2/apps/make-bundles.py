@@ -120,7 +120,7 @@ OVERRIDES = {
     # through the `settings.section` status key, so Settings reads
     # status — without status.read the host gates getStatus() /
     # onStatus and the key never arrives (Files already holds it).
-    "settings": {"permissions": ["cli.exec", "status.read"]},
+    "settings": {"permissions": ["cli.exec", "status.read", "gamepad"]},
     "files": {"permissions": ["status.read", "cli.exec"],
               "singleInstance": False},
     "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},
@@ -554,9 +554,9 @@ def main():
         OVERRIDES["settings"] = {
             **OVERRIDES["settings"],
             "renderer": "fabric",
-            # Update changelog list: catalog 2.2.0 build 9 -> 10.
-            "version": "2.2.0",
-            "build": 10,
+            # Controllers pane: catalog 2.2.0 build 10 -> 2.3.0/11.
+            "version": "2.3.0",
+            "build": 11,
             "singleInstance": True,
         }
 

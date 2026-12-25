@@ -412,6 +412,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 \
   "$ROOT/rn/host/wayland.cc" "$ROOT/rn/host/status.cc" \
   "$ROOT/rn/host/appclient.cc" \
   "$ROOT/rn/host/audiod-client.cc" \
+  "$ROOT/rn/host/gamepad-client.cc" \
   "$ROOT/rn/host/comms-client.cc" \
   "$ROOT/rn/host/sevyn-websocket.cc" \
   "$ROOT/rn/host/videod-client.cc" \

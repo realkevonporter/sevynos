@@ -97,6 +97,7 @@
 #include "common.h"
 #include "compositor-bridge.h"
 #include "fabric/sevyn-fabric.h"
+#include "gamepad-client.h"
 #include "media-ownership.h"
 #include "menu-json.h"
 #include "painter.h"
@@ -690,6 +691,27 @@ struct CommsQueueEvent {
 std::mutex g_commsMutex;
 std::queue<CommsQueueEvent> g_commsQueue;
 
+// --- Sevyn.subscribeGamepad: sevyn-gamepadd WATCH events ----------
+// Same shape as the comms queue above: the GamepadWatchClient reader
+// thread only moves events into this queue (never touches the
+// runtime); the main loop drains it on the JS thread
+// (drainGamepadEvents), calls the subscriber's onEvent, and also
+// emits the event on the RN DeviceEventEmitter as "sevynGamepad"
+// when the bundle has one. Button/axis events can arrive at pad
+// rate, so the queue is capped: past the cap the oldest events are
+// dropped (a stalled JS thread must not grow memory without bound;
+// the app re-snapshots with Sevyn.gamepads()).
+struct GamepadQueueEvent {
+  std::shared_ptr<jsi::Function> fn;
+  std::shared_ptr<std::atomic<bool>> active;
+  GamepadEvent event;
+  // onGamepadButton subscriptions get derived button edges only.
+  bool buttonOnly = false;
+};
+std::mutex g_gamepadMutex;
+std::queue<GamepadQueueEvent> g_gamepadQueue;
+constexpr size_t kMaxQueuedGamepadEvents = 1024;
+
 // SevynOS v2 — the JS `WebSocket` global for the RN runtime.
 //
 // Inserted into v2/rn/host/sevyn-rn-host.cc (anonymous namespace,
@@ -1080,6 +1102,131 @@ void onAppTerminateSignal(int) {
     g_appExitRequested->store(true);
 }
 
+// --- Gamepad JS shaping -------------------------------------------------
+// sevyn-gamepadd replies are JSON lines; the host parses them with
+// the runtime's own JSON.parse (no JSON parser in C++ — the same
+// reason the manifest is string-scanned) and reshapes daemon pads
+// into the RN API shape the shell/settings/apps consume:
+//   {index, id, name, connected, battery (percent|null),
+//    batteryCharging, buttons: boolean[17], buttonValues: number[17],
+//    axes: number[4], mapping, rumble, vendor, product, timestamp}
+// Daemon pads carry counts in buttons/axes and the live state in
+// button_values/button_pressed/axis_values (LIST has no state;
+// STATE and WATCH pads do) — normalizeGamepadPad hides that split.
+jsi::Value parseJsonLine(jsi::Runtime& rt, const std::string& line) {
+  jsi::Object json = rt.global().getPropertyAsObject(rt, "JSON");
+  jsi::Function parse = json.getPropertyAsFunction(rt, "parse");
+  return parse.call(rt, jsi::String::createFromUtf8(rt, line));
+}
+
+// The daemon's {ok:false,error} message, or "" when the reply is
+// not an error reply.
+std::string gamepadReplyError(jsi::Runtime& rt, const jsi::Value& v) {
+  if (!v.isObject())
+    return "bad reply";
+  jsi::Object o = v.asObject(rt);
+  jsi::Value ok = o.getProperty(rt, "ok");
+  if (!ok.isBool() || ok.getBool())
+    return "";
+  jsi::Value err = o.getProperty(rt, "error");
+  return err.isString() ? err.asString(rt).utf8(rt) : "gamepad error";
+}
+
+jsi::Array gamepadNumberArray(jsi::Runtime& rt, const jsi::Value& v,
+                              size_t count) {
+  jsi::Array out(rt, count);
+  for (size_t i = 0; i < count; i++) {
+    double n = 0;
+    if (v.isObject() && v.asObject(rt).isArray(rt)) {
+      jsi::Array arr = v.asObject(rt).getArray(rt);
+      if (i < arr.size(rt)) {
+        jsi::Value e = arr.getValueAtIndex(rt, i);
+        if (e.isNumber())
+          n = e.asNumber();
+      }
+    }
+    out.setValueAtIndex(rt, i, jsi::Value(n));
+  }
+  return out;
+}
+
+// One daemon pad object -> the RN API pad shape. `state` (the STATE
+// reply's pad, when gamepads() merged it in) wins for the live
+// fields; pass the same object twice when it already has state.
+jsi::Object normalizeGamepadPad(jsi::Runtime& rt, const jsi::Object& pad,
+                                const jsi::Object& state) {
+  jsi::Object o(rt);
+  auto numProp = [&](const jsi::Object& src, const char* name,
+                     double fallback) {
+    jsi::Value v = src.getProperty(rt, name);
+    return v.isNumber() ? v.asNumber() : fallback;
+  };
+  auto strProp = [&](const jsi::Object& src, const char* name) {
+    jsi::Value v = src.getProperty(rt, name);
+    return v.isString() ? v.asString(rt).utf8(rt) : std::string();
+  };
+  o.setProperty(rt, "index", numProp(pad, "index", -1));
+  std::string name = strProp(pad, "name");
+  std::string id = strProp(pad, "id");
+  o.setProperty(rt, "id", (name.empty() ? id : name).c_str());
+  o.setProperty(rt, "name", name.c_str());
+  jsi::Value connected = pad.getProperty(rt, "connected");
+  o.setProperty(rt, "connected",
+                !connected.isBool() || connected.getBool());
+  // Battery: daemon {level: 0..1, charging, status} | null ->
+  // percent | null (+ charging when known).
+  jsi::Value battery = state.getProperty(rt, "battery");
+  if (!battery.isObject())
+    battery = pad.getProperty(rt, "battery");
+  if (battery.isObject()) {
+    jsi::Object b = battery.asObject(rt);
+    jsi::Value level = b.getProperty(rt, "level");
+    if (level.isNumber())
+      o.setProperty(rt, "battery", level.asNumber() * 100.0);
+    else
+      o.setProperty(rt, "battery", jsi::Value::null());
+    jsi::Value charging = b.getProperty(rt, "charging");
+    if (charging.isBool())
+      o.setProperty(rt, "batteryCharging", charging.getBool());
+  } else {
+    o.setProperty(rt, "battery", jsi::Value::null());
+  }
+  // Buttons: boolean[17] for consumers that only care pressed/not,
+  // buttonValues keeps the analog 0..1 (triggers).
+  jsi::Value values = state.getProperty(rt, "button_values");
+  jsi::Value pressed = state.getProperty(rt, "button_pressed");
+  o.setProperty(rt, "buttonValues", gamepadNumberArray(rt, values, 17));
+  jsi::Array buttons(rt, 17);
+  for (size_t i = 0; i < 17; i++) {
+    bool down = false;
+    if (pressed.isObject() && pressed.asObject(rt).isArray(rt)) {
+      jsi::Array arr = pressed.asObject(rt).getArray(rt);
+      if (i < arr.size(rt)) {
+        jsi::Value e = arr.getValueAtIndex(rt, i);
+        down = e.isBool() && e.getBool();
+      }
+    } else if (values.isObject() && values.asObject(rt).isArray(rt)) {
+      jsi::Array arr = values.asObject(rt).getArray(rt);
+      if (i < arr.size(rt)) {
+        jsi::Value e = arr.getValueAtIndex(rt, i);
+        down = e.isNumber() && e.asNumber() > 0.5;
+      }
+    }
+    buttons.setValueAtIndex(rt, i, jsi::Value(down));
+  }
+  o.setProperty(rt, "buttons", buttons);
+  o.setProperty(rt, "axes",
+                gamepadNumberArray(
+                    rt, state.getProperty(rt, "axis_values"), 4));
+  o.setProperty(rt, "mapping", strProp(pad, "mapping").c_str());
+  jsi::Value rumble = pad.getProperty(rt, "rumble");
+  o.setProperty(rt, "rumble", rumble.isBool() && rumble.getBool());
+  o.setProperty(rt, "vendor", numProp(pad, "vendor", 0));
+  o.setProperty(rt, "product", numProp(pad, "product", 0));
+  o.setProperty(rt, "timestamp", numProp(state, "timestamp_ms", 0));
+  return o;
+}
+
 class RnHost {
  public:
   RnHost(int width, int height, std::string bundle, std::string appId,
@@ -1122,6 +1269,7 @@ class RnHost {
     // queue events, but a queued event's callback must never fire
     // into a destroyed runtime. Clearing joins every reader thread.
     commsClients_.clear();
+    gamepadWatchers_.clear();
     // Gap unit 18: clear the text-input flag before the control
     // server stops — the compositor's record-removal on disconnect
     // is the backstop, not the mechanism.
@@ -1244,6 +1392,7 @@ class RnHost {
   void drainMenuEventQueue();
   void drainExecCompletions(jsi::Runtime& rt);
   void drainCommsEvents(jsi::Runtime& rt);
+  void drainGamepadEvents(jsi::Runtime& rt);
   void drainWsEvents(jsi::Runtime& rt);
   // Headless helpers: write the latest present's ops as JSON, log the
   // compact ops (texts + pressable rects) when the screen changes,
@@ -1447,6 +1596,11 @@ class RnHost {
   // connection per call). Copied — never shared — into the worker
   // threads that run the calls.
   CamdClient camd_;
+  // The gamepad client for Sevyn.gamepads/getGamepadState: one
+  // client per host process, stateless (one short-lived socket
+  // connection per call). Copied — never shared — into the worker
+  // threads that run the calls.
+  GamepadClient gamepad_;
   std::unique_ptr<jsi::Runtime> runtime_;
   // The Fabric runtime (B1b), for fabric-marked bundles. Declared
   // after runtime_ so it is destroyed BEFORE the runtime (the
@@ -1460,6 +1614,14 @@ class RnHost {
   // stops them explicitly first, so no reader thread can outlive
   // the runtime its callbacks call into.
   std::vector<std::unique_ptr<CommsClient>> commsClients_;
+  // Gamepad WATCH subscriptions (Sevyn.subscribeGamepad): one
+  // GamepadWatchClient per call, same lifecycle as commsClients_
+  // (the destructor stops them first).
+  std::vector<std::unique_ptr<GamepadWatchClient>> gamepadWatchers_;
+  // Last pressed[17] seen per pad index (drainGamepadEvents diffs
+  // WATCH state events into button edges for onGamepadButton /
+  // the gamepadbutton DeviceEvent).
+  std::unordered_map<int, std::vector<bool>> gamepadPrevPressed_;
   std::unordered_map<std::string, std::string> statusSnapshot_;
   std::mutex statusMutex_;
   std::queue<std::pair<std::string, std::string>> statusQueue_;
@@ -2968,6 +3130,149 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            // Promise executor uses above) — a bare Function return
            // does not convert implicitly.
            return jsi::Value(std::move(unsubscribe));
+         });
+  // Sevyn.gamepads / getGamepadState / subscribeGamepad /
+  // onGamepadButton: controller state + events from sevyn-gamepadd
+  // (gamepad-client.h). Gated by the "gamepad" manifest permission
+  // (the shell, empty appId, is exempt — hasPermission's standing
+  // rule). The snapshot verbs are SYNCHRONOUS, like getStatus /
+  // listApps: a local-socket roundtrip is sub-millisecond when the
+  // daemon is up and an instant refusal when it is not, and the
+  // shell's nav poll + Settings pane read them inline. The client
+  // timeout (500 ms) bounds a wedged daemon. gamepads() throws on
+  // permission-denied / daemon-unavailable (callers distinguish
+  // "unavailable" from "no pads" that way); getGamepadState(i)
+  // returns null when no pad sits at that index. Pad shape:
+  // normalizeGamepadPad above; typed wrapper v2/apps/src/gamepad.ts.
+  hostFn("gamepads", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!hasPermission("gamepad"))
+             throw jsi::JSError(rt, "gamepads: permission denied: gamepad");
+           jsi::Value reply = parseJsonLine(rt, gamepad_.list());
+           std::string error = gamepadReplyError(rt, reply);
+           if (!error.empty())
+             throw jsi::JSError(rt, "gamepads: " + error);
+           jsi::Value padsValue =
+               reply.asObject(rt).getProperty(rt, "pads");
+           if (!padsValue.isObject() ||
+               !padsValue.asObject(rt).isArray(rt))
+             return jsi::Value(jsi::Array(rt, 0));
+           jsi::Array pads = padsValue.asObject(rt).getArray(rt);
+           jsi::Array out(rt, pads.size(rt));
+           for (size_t i = 0; i < pads.size(rt); i++) {
+             jsi::Object pad =
+                 pads.getValueAtIndex(rt, i).asObject(rt);
+             // LIST carries no live state; merge STATE per pad so
+             // buttons/axes are real, not zeros. A pad that
+             // vanished between the two calls keeps its LIST shape
+             // (zeroed state) rather than failing the snapshot.
+             jsi::Object state = pad;
+             jsi::Value indexValue = pad.getProperty(rt, "index");
+             if (indexValue.isNumber()) {
+               try {
+                 jsi::Value stateReply = parseJsonLine(
+                     rt, gamepad_.state((int)indexValue.asNumber()));
+                 if (gamepadReplyError(rt, stateReply).empty()) {
+                   jsi::Value statePad =
+                       stateReply.asObject(rt).getProperty(rt, "pad");
+                   if (statePad.isObject())
+                     state = statePad.asObject(rt);
+                 }
+               } catch (const jsi::JSError&) {
+                 // Keep the LIST shape for this pad.
+               }
+             }
+             out.setValueAtIndex(rt, i,
+                                 normalizeGamepadPad(rt, pad, state));
+           }
+           return jsi::Value(std::move(out));
+         });
+  hostFn("getGamepadState", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("gamepad"))
+             throw jsi::JSError(
+                 rt, "getGamepadState: permission denied: gamepad");
+           if (count < 1 || !args[0].isNumber())
+             return jsi::Value::null();
+           jsi::Value reply = parseJsonLine(
+               rt, gamepad_.state((int)args[0].asNumber()));
+           if (!gamepadReplyError(rt, reply).empty())
+             return jsi::Value::null();
+           jsi::Value pad = reply.asObject(rt).getProperty(rt, "pad");
+           if (!pad.isObject())
+             return jsi::Value::null();
+           jsi::Object padObj = pad.asObject(rt);
+           return jsi::Value(normalizeGamepadPad(rt, padObj, padObj));
+         });
+  // Sevyn.subscribeGamepad(onEvent) / Sevyn.onGamepadButton(onButton):
+  // the WATCH push API, mirroring subscribeComms — holds the
+  // gamepadd socket open on a reader thread and delivers on the JS
+  // thread via the gamepad queue (drainGamepadEvents).
+  // subscribeGamepad gets every event ({type: watch|connected|
+  // disconnected|state, index?, id?, pad?, pads?, buttons?,
+  // buttonPressed?, axes?, timestamp?, raw}); onGamepadButton gets
+  // only derived button edges ({index, button, pressed, value}) —
+  // the shell nav surface. Drain also emits DeviceEvents
+  // "gamepadconnected" / "gamepaddisconnected" / "gamepadbutton"
+  // (and "sevynGamepad" with the full event) when the bundle has an
+  // emitter. Both return an unsubscribe function and throw when the
+  // permission is missing or sevyn-gamepadd cannot be reached (the
+  // caller falls back to polling gamepads()); a socket that drops
+  // after subscribing reconnects in the background — events sent
+  // while disconnected are missed, never invented.
+  auto subscribeGamepadImpl = [this](jsi::Runtime& rt,
+                                     const jsi::Value* args, size_t count,
+                                     bool buttonOnly) {
+    if (!hasPermission("gamepad"))
+      throw jsi::JSError(rt, "subscribeGamepad: permission denied: gamepad");
+    if (count < 1 || !args[0].isObject())
+      throw jsi::JSError(rt, "ERR usage: subscribeGamepad(onEvent)");
+    jsi::Function onEvent = args[0].asObject(rt).asFunction(rt);
+    auto onEventShared =
+        std::make_shared<jsi::Function>(std::move(onEvent));
+    auto active = std::make_shared<std::atomic<bool>>(true);
+    auto client = std::make_unique<GamepadWatchClient>();
+    client->setHandler([onEventShared, active, buttonOnly](
+                           const GamepadEvent& ev) {
+      std::lock_guard<std::mutex> lk(g_gamepadMutex);
+      while (g_gamepadQueue.size() >= kMaxQueuedGamepadEvents)
+        g_gamepadQueue.pop();
+      g_gamepadQueue.push(
+          GamepadQueueEvent{onEventShared, active, ev, buttonOnly});
+    });
+    if (!client->start()) {
+      throw jsi::JSError(
+          rt, "subscribeGamepad: cannot reach the gamepad daemon");
+    }
+    GamepadWatchClient* raw = client.get();
+    gamepadWatchers_.push_back(std::move(client));
+    jsi::Function unsubscribe = jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "sevynGamepadUnsubscribe"), 0,
+        [this, raw, active](jsi::Runtime&, const jsi::Value&,
+                            const jsi::Value*, size_t) {
+          active->store(false);
+          auto it = std::find_if(
+              gamepadWatchers_.begin(), gamepadWatchers_.end(),
+              [raw](const std::unique_ptr<GamepadWatchClient>& c) {
+                return c.get() == raw;
+              });
+          if (it != gamepadWatchers_.end())
+            gamepadWatchers_.erase(it);
+          return jsi::Value::undefined();
+        });
+    return jsi::Value(std::move(unsubscribe));
+  };
+  hostFn("subscribeGamepad", 1,
+         [subscribeGamepadImpl](jsi::Runtime& rt, const jsi::Value&,
+                                const jsi::Value* args, size_t count) {
+           return subscribeGamepadImpl(rt, args, count, false);
+         });
+  hostFn("onGamepadButton", 1,
+         [subscribeGamepadImpl](jsi::Runtime& rt, const jsi::Value&,
+                                const jsi::Value* args, size_t count) {
+           return subscribeGamepadImpl(rt, args, count, true);
          });
   // Sevyn.audio*: the RN audio module (port of PR #129) — async audiod
   // calls, off the JS thread via makeAsyncPromise (a dead daemon must
@@ -5567,6 +5872,189 @@ void RnHost::drainCommsEvents(jsi::Runtime& rt) {
   }
 }
 
+void RnHost::drainGamepadEvents(jsi::Runtime& rt) {
+  std::queue<GamepadQueueEvent> done;
+  {
+    std::lock_guard<std::mutex> lk(g_gamepadMutex);
+    done.swap(g_gamepadQueue);
+  }
+  while (!done.empty()) {
+    GamepadQueueEvent c = std::move(done.front());
+    done.pop();
+    if (!c.active->load())
+      continue;
+    try {
+      // Enrich from the raw line: state events carry the live
+      // buttons/pressed/axes arrays, watch/connected carry pad
+      // objects — all normalized to the RN API shape here, where
+      // JSON.parse is available. Derived button edges come from
+      // diffing pressed[] against the last state seen for that
+      // index; a duplicate subscription's copy of the same state
+      // diffs to nothing, so edges (and the gamepadbutton
+      // DeviceEvent) fire once.
+      struct ButtonEdge {
+        int button;
+        bool pressed;
+        double value;
+      };
+      std::vector<ButtonEdge> edges;
+      jsi::Value parsed = jsi::Value::null();
+      try {
+        parsed = parseJsonLine(rt, c.event.raw);
+      } catch (const jsi::JSError&) {
+        parsed = jsi::Value::null();
+      }
+      if (c.event.type == "state" && c.event.hasIndex &&
+          parsed.isObject()) {
+        jsi::Object o = parsed.asObject(rt);
+        jsi::Value pressedValue = o.getProperty(rt, "pressed");
+        jsi::Value buttonsValue = o.getProperty(rt, "buttons");
+        std::vector<bool>& prev = gamepadPrevPressed_[c.event.index];
+        if (prev.size() != 17)
+          prev.assign(17, false);
+        for (size_t i = 0; i < 17; i++) {
+          bool down = false;
+          double value = 0;
+          if (pressedValue.isObject() &&
+              pressedValue.asObject(rt).isArray(rt)) {
+            jsi::Array arr = pressedValue.asObject(rt).getArray(rt);
+            if (i < arr.size(rt)) {
+              jsi::Value e = arr.getValueAtIndex(rt, i);
+              down = e.isBool() && e.getBool();
+            }
+          }
+          if (buttonsValue.isObject() &&
+              buttonsValue.asObject(rt).isArray(rt)) {
+            jsi::Array arr = buttonsValue.asObject(rt).getArray(rt);
+            if (i < arr.size(rt)) {
+              jsi::Value e = arr.getValueAtIndex(rt, i);
+              if (e.isNumber())
+                value = e.asNumber();
+            }
+          }
+          if (down != prev[i])
+            edges.push_back(ButtonEdge{(int)i, down, value});
+          prev[i] = down;
+        }
+      }
+      if (c.event.type == "disconnected" && c.event.hasIndex)
+        gamepadPrevPressed_.erase(c.event.index);
+
+      auto makeEvent = [&]() {
+        jsi::Object ev(rt);
+        ev.setProperty(rt, "type", c.event.type.c_str());
+        if (c.event.hasIndex)
+          ev.setProperty(rt, "index", (double)c.event.index);
+        if (c.event.hasId)
+          ev.setProperty(rt, "id", c.event.id.c_str());
+        if (parsed.isObject()) {
+          jsi::Object o = parsed.asObject(rt);
+          jsi::Value pad = o.getProperty(rt, "pad");
+          if (pad.isObject()) {
+            jsi::Object padObj = pad.asObject(rt);
+            ev.setProperty(rt, "pad",
+                           normalizeGamepadPad(rt, padObj, padObj));
+          }
+          jsi::Value pads = o.getProperty(rt, "pads");
+          if (pads.isObject() && pads.asObject(rt).isArray(rt)) {
+            jsi::Array arr = pads.asObject(rt).getArray(rt);
+            jsi::Array out(rt, arr.size(rt));
+            for (size_t i = 0; i < arr.size(rt); i++) {
+              jsi::Object padObj =
+                  arr.getValueAtIndex(rt, i).asObject(rt);
+              out.setValueAtIndex(
+                  rt, i, normalizeGamepadPad(rt, padObj, padObj));
+            }
+            ev.setProperty(rt, "pads", out);
+          }
+          if (c.event.type == "state") {
+            ev.setProperty(
+                rt, "buttons",
+                gamepadNumberArray(rt, o.getProperty(rt, "buttons"),
+                                   17));
+            jsi::Value pressedValue = o.getProperty(rt, "pressed");
+            jsi::Array pressed(rt, 17);
+            for (size_t i = 0; i < 17; i++) {
+              bool down = false;
+              if (pressedValue.isObject() &&
+                  pressedValue.asObject(rt).isArray(rt)) {
+                jsi::Array arr =
+                    pressedValue.asObject(rt).getArray(rt);
+                if (i < arr.size(rt)) {
+                  jsi::Value e = arr.getValueAtIndex(rt, i);
+                  down = e.isBool() && e.getBool();
+                }
+              }
+              pressed.setValueAtIndex(rt, i, jsi::Value(down));
+            }
+            ev.setProperty(rt, "buttonPressed", pressed);
+            ev.setProperty(
+                rt, "axes",
+                gamepadNumberArray(rt, o.getProperty(rt, "axes"), 4));
+            jsi::Value ts = o.getProperty(rt, "timestamp_ms");
+            if (ts.isNumber())
+              ev.setProperty(rt, "timestamp", ts.asNumber());
+          }
+        }
+        ev.setProperty(rt, "raw", c.event.raw.c_str());
+        return ev;
+      };
+
+      if (c.buttonOnly) {
+        for (const ButtonEdge& edge : edges) {
+          jsi::Object ev(rt);
+          if (c.event.hasIndex)
+            ev.setProperty(rt, "index", (double)c.event.index);
+          ev.setProperty(rt, "button", (double)edge.button);
+          ev.setProperty(rt, "pressed", edge.pressed);
+          ev.setProperty(rt, "value", edge.value);
+          c.fn->call(rt, ev);
+        }
+      } else {
+        c.fn->call(rt, makeEvent());
+      }
+
+      // DeviceEvents (the emitDimensionsUpdate mechanism), for
+      // bundles that listen the RN way. Absent emitter = no-op.
+      // gamepadconnected/disconnected fire once per live
+      // subscription; gamepadbutton edges fire once total (the
+      // diff above dedupes duplicate subscriptions).
+      jsi::Value emitter =
+          rt.global().getProperty(rt, "__rctDeviceEventEmitter");
+      if (!emitter.isUndefined() && !emitter.isNull()) {
+        jsi::Object emitterObj = emitter.asObject(rt);
+        jsi::Function emitFn =
+            emitterObj.getPropertyAsFunction(rt, "emit");
+        auto emit = [&](const char* name, jsi::Object ev) {
+          emitFn.callWithThis(
+              rt, emitterObj, jsi::String::createFromUtf8(rt, name),
+              std::move(ev));
+        };
+        if (!c.buttonOnly) {
+          emit("sevynGamepad", makeEvent());
+          if (c.event.type == "connected")
+            emit("gamepadconnected", makeEvent());
+          else if (c.event.type == "disconnected")
+            emit("gamepaddisconnected", makeEvent());
+        }
+        for (const ButtonEdge& edge : edges) {
+          jsi::Object ev(rt);
+          if (c.event.hasIndex)
+            ev.setProperty(rt, "index", (double)c.event.index);
+          ev.setProperty(rt, "button", (double)edge.button);
+          ev.setProperty(rt, "pressed", edge.pressed);
+          ev.setProperty(rt, "value", edge.value);
+          emit("gamepadbutton", std::move(ev));
+        }
+      }
+      rt.drainMicrotasks();
+    } catch (const jsi::JSError& e) {
+      logLine("HOST subscribeGamepad handler failed: %s",
+              e.getMessage().c_str());
+    }
+  }
+}
+
 // Build one WebSocket event object ({type, target, ...}) for a
 // queued event. `target` is the JS WebSocket object (the jsObject
 // alias in the state).
@@ -6577,6 +7065,7 @@ int RnHost::run() {
         drainMenuEventQueue();
         drainExecCompletions(rt);
         drainCommsEvents(rt);
+        drainGamepadEvents(rt);
         drainWsEvents(rt);
         if (fabric_)
           fabric_->drainExecutorQueue(rt);
@@ -6652,6 +7141,7 @@ int RnHost::run() {
       drainMenuEventQueue();
       drainExecCompletions(rt);
       drainCommsEvents(rt);
+      drainGamepadEvents(rt);
       drainWsEvents(rt);
       if (fabric_)
         fabric_->drainExecutorQueue(rt);

@@ -440,6 +440,17 @@ def main():
     p5 = [a for a in reg["apps"] if a["id"] == "perm5"][0]
     check("notifications recorded", p5["permissions"] == ["notifications"])
 
+    # 16e. gamepad (controller support) is a known permission too:
+    # an app declaring it installs, and the permission is recorded
+    # so appd passes it to the host for Sevyn.gamepads et al.
+    b10e = tmp / "perm6.sevyn"
+    make_bundle(b10e, app_id="perm6", permissions=["gamepad"])
+    rc, out = run_loader(env, "install", str(b10e))
+    check("gamepad installs", rc == 0, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    p6 = [a for a in reg["apps"] if a["id"] == "perm6"][0]
+    check("gamepad recorded", p6["permissions"] == ["gamepad"])
+
     # 17. reserved id "shell" is refused.
     b11 = tmp / "shell.sevyn"
     make_bundle(b11, app_id="shell")
@@ -463,7 +474,7 @@ def main():
     # 20. registry survives a reload: list after a fresh process.
     rc, out = run_loader(env, "list")
     ids = {line.split("|")[0] for line in out.strip().splitlines()}
-    check("registry persists", ids == {"files", "iconapp", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5"}, out)
+    check("registry persists", ids == {"files", "iconapp", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5", "perm6"}, out)
 
     # 21. native browser (PR 2): signed with a trusted key, binary
     # present + executable under the native bin dir — installs, and

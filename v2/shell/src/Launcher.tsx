@@ -39,6 +39,7 @@ import {
 import type { ShellApp } from "./apps";
 import type { ShellMode } from "./ControlCenter";
 import { VectorIcon } from "./vector-icon";
+import { gridMove, type GamepadNavAction } from "./gamepad-nav";
 
 export const LAUNCHER_WIDTH = 600;
 
@@ -70,6 +71,12 @@ export interface LauncherProps {
   onAction(actionId: string): void;
   onClose(): void;
   initialMode: "spotlight" | "grid";
+  // Game-controller navigation (gamepad-nav.ts): the shell owns
+  // the one subscription and forwards actions here while the
+  // launcher is open. The launcher registers its handler in this
+  // ref on every render (live highlight/view closures) and clears
+  // it on unmount; returning true means the action was consumed.
+  gamepadNavRef?: React.MutableRefObject<((action: GamepadNavAction) => boolean) | null>;
 }
 
 const EMPTY_GROUPS: SearchGroups = { apps: [], files: [], settings: [], actions: [] };
@@ -267,6 +274,46 @@ export function Launcher(props: LauncherProps): React.ReactElement {
       return Math.max(0, Math.min(n - 1, h + delta));
     });
   }
+
+  // Controller navigation, the keyboard model with a pad: dpad
+  // moves the same highlight the arrows move (left/right step one
+  // tile in the grid; in Spotlight they flip Search ↔ Grid, the
+  // segmented toggle), A is Enter, B is Esc. Guide is the shell's
+  // toggle and is never consumed here.
+  if (props.gamepadNavRef) {
+    props.gamepadNavRef.current = (action: GamepadNavAction): boolean => {
+      switch (action) {
+        case "up":
+        case "down":
+          moveHighlight(action === "up" ? -1 : 1);
+          return true;
+        case "left":
+        case "right":
+          if (view === "grid") {
+            setGridHighlight((h) => gridMove(h, action, gridPerRow, gridApps.length));
+          } else {
+            setView(action === "right" ? "grid" : "spotlight");
+          }
+          return true;
+        case "select":
+          activateHighlighted();
+          return true;
+        case "back":
+          props.onClose();
+          return true;
+        default:
+          return false;
+      }
+    };
+  }
+  React.useEffect(
+    () => () => {
+      if (props.gamepadNavRef) props.gamepadNavRef.current = null;
+    },
+    // The ref object is the shell's, stable across renders.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   // The shared search field (both modes): the same TextInput, so
   // focus survives the Spotlight ↔ Grid toggle. Arrows move the

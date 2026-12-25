@@ -186,4 +186,15 @@ declare module "react-native" {
     scale: number;
     fontScale: number;
   };
+
+  // Device events (game controllers): the host emits
+  // gamepadconnected / gamepaddisconnected / gamepadbutton.
+  // addListener returns a subscription whose remove() unsubscribes
+  // (the real RN signature, narrowed to the used surface).
+  export const DeviceEventEmitter: {
+    addListener(
+      eventType: string,
+      listener: (event: unknown) => void,
+    ): { remove(): void };
+  };
 }

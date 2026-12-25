@@ -429,6 +429,30 @@ declare global {
     onGlobalShortcut(
       fn: (ev: { id: string; trigger: string; activated: boolean }) => void,
     ): void;
+    // Game controllers (optional: absent on builds without the
+    // gamepad daemon/API — every caller guards with typeof, see
+    // gamepad-nav.ts). gamepads()/getGamepadState(i) resolve to
+    // ONE JSON line ({"gamepads":[{index, id, connected, battery,
+    // buttons[17], axes[4]}]} / one pad, or an {ok:false,...}
+    // line); they never reject. subscribeGamepad delivers
+    // {type:"connected"|"disconnected"|"button"|"axis", index?,
+    // button?, pressed?, value?} and returns an unsubscribe; it
+    // throws when sevyn-gamepadd cannot be reached. Standard
+    // mapping; battery is a percent when the pad reports one.
+    gamepads?(): Promise<string>;
+    getGamepadState?(index: number): Promise<string>;
+    subscribeGamepad?(
+      fn: (ev: {
+        type: "connected" | "disconnected" | "button" | "axis";
+        index?: number;
+        id?: string;
+        button?: number;
+        axis?: number;
+        value?: number;
+        pressed?: boolean;
+        raw: string;
+      }) => void,
+    ): () => void;
     log(msg: string): void;
   };
 }
