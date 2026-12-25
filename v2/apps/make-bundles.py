@@ -886,10 +886,10 @@ def main():
                 "id": "emulator",
                 "name": "Emulator",
                 "version": "1.0.0",
-                # build 8 (2026-12-25): refresh in-flight guard +
-                # post-tap/key refresh (stale-paint fix; the
-                # presenter half ships in the nightly).
-                "build": 8,
+                # build 9 (2026-12-25): Phone Simulator mode
+                # (native x86_64 KVM guest, default) + ARM
+                # Emulator verification mode toggle.
+                "build": 9,
                 "entry": "app.hbc",
                 "color": "#0ea5e9",
                 "glyph": "E",

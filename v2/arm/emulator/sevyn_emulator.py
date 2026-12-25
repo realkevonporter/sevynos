@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""SevynOS ARM Emulator engine + `sevyn emulator` backend.
+"""SevynOS phone emulator/simulator engine + `sevyn emulator` backend.
+
+Two profile kinds (Kevon, 2026-12-25 — Apple Simulator model):
+  emulator   real aarch64 guest in qemu-system-aarch64. On an
+             x86_64 host that is TCG software emulation: slow,
+             honest hardware-verification mode.
+  simulator  native-arch guest: on x86_64, an x86_64 SevynOS
+             guest in qemu-system-x86_64 with KVM when /dev/kvm
+             exists — near-native speed, same 384x832 phone
+             shell, same pristine laptop .sevyn bundles
+             responsive, same appd/registry/Store install path.
+             Without KVM it falls back to x86 TCG and says so.
+Each kind has its own on-demand pack (arm-emulator /
+phone-simulator) and its own profiles; neither replaces the
+other.
 
 True QEMU ARM (Kevon, 2026-12-21 — not simulator-first):
 qemu-system-aarch64 boots the real aarch64 SevynOS guest (kernel +
@@ -64,6 +78,13 @@ PHONE_W, PHONE_H = 384, 832
 # device install-pack is always native (sevyn.c), because the
 # engine copy inside a pack cannot contain that pack's own
 # sha256; this table is the dev/CI fallback from a checkout.
+KINDS = {
+    "emulator": {"guestArch": "aarch64", "qemu": "qemu-system-aarch64",
+                 "packName": "arm-emulator"},
+    "simulator": {"guestArch": "x86_64", "qemu": "qemu-system-x86_64",
+                  "packName": "phone-simulator"},
+}
+
 DEFAULT_PACKS = {
     "x86_64": {
         "version": "1.0.6",
@@ -75,8 +96,17 @@ DEFAULT_PACKS = {
 }
 
 
-def default_pack(machine=None):
-    return DEFAULT_PACKS.get(machine or platform.machine())
+# Simulator default pack: baked in once the first simulator pack
+# is built by CI and hosted (constants PR, same sequence as the
+# ARM pack). Until then install-pack --simulator with no source
+# fails honestly instead of pointing at a pack that does not
+# exist; a custom source + --sha256 always works (CI/dev).
+DEFAULT_SIMULATOR_PACKS = {}
+
+
+def default_pack(machine=None, kind="emulator"):
+    table = DEFAULT_PACKS if kind == "emulator" else DEFAULT_SIMULATOR_PACKS
+    return table.get(machine or platform.machine())
 
 
 def version_tuple(v):
@@ -87,24 +117,23 @@ def version_tuple(v):
     return tuple(parts) or (0,)
 
 
-def pack_outdated(version, machine=None):
-    pack = default_pack(machine)
+def pack_outdated(version, machine=None, kind="emulator"):
+    pack = default_pack(machine, kind)
     if not pack or not version:
         return False
     return version_tuple(version) < version_tuple(pack["version"])
 
 
-def resolve_install(source, sha256, machine=None):
+def resolve_install(source, sha256, machine=None, kind="emulator"):
     """(source, sha256) for install-pack. No source = the baked
     default pack for this host arch. A custom source without a
     sha256 is refused — packs are verified, never trusted."""
     if not source:
-        pack = default_pack(machine)
+        pack = default_pack(machine, kind)
         if not pack:
             raise ValueError(
-                "no default ARM Emulator pack for host arch "
-                f"{machine or platform.machine()!r} (supported: "
-                f"{', '.join(sorted(DEFAULT_PACKS))}); pass a pack "
+                f"no default {kind} pack for host arch "
+                f"{machine or platform.machine()!r}; pass a pack "
                 "file-or-url plus --sha256")
         return pack["url"], pack["sha256"]
     if not sha256 or len(sha256) != 64:
@@ -128,21 +157,39 @@ def emulator_home():
     return os.path.expanduser("~/.local/share/sevyn/emulators")
 
 
-def pack_dir(explicit=None):
+def pack_dir(explicit=None, kind="emulator"):
     if explicit:
         return explicit
     env = os.environ.get("SEVYN_EMULATOR_PACK")
-    if env:
+    if env and kind == "emulator":
         return env
-    return "/var/lib/sevyn/packs/arm-emulator"
+    env = os.environ.get("SEVYN_SIMULATOR_PACK")
+    if env and kind == "simulator":
+        return env
+    return f"/var/lib/sevyn/packs/{KINDS[kind]['packName']}"
 
 
-def accel():
-    """(accel, honest label) for this host."""
-    machine = platform.machine()
-    if machine in ("aarch64", "arm64") and os.path.exists("/dev/kvm"):
+def accel(kind="emulator", machine=None, kvm=None):
+    """(accel, honest label) for this host + profile kind."""
+    machine = machine or platform.machine()
+    if kvm is None:
+        kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    guest = KINDS[kind]["guestArch"]
+    native = machine == guest or (machine == "arm64" and guest == "aarch64")
+    if kind == "simulator":
+        if native and kvm:
+            return "kvm", ("Phone Simulator — native x86_64 guest, "
+                           "KVM accelerated (near-native)")
+        if native:
+            return "tcg", ("Phone Simulator — native x86_64 guest, "
+                           "TCG (no /dev/kvm); faster than ARM "
+                           "emulation but not native speed")
+        return "tcg", (f"Phone Simulator guest is x86_64 on {machine} "
+                       "— foreign-arch TCG, slow; the simulator is "
+                       "only fast on a native-arch host")
+    if native and kvm:
         return "kvm", "ARM emulation — KVM accelerated (near-native)"
-    if machine in ("aarch64", "arm64"):
+    if native:
         return "tcg", "ARM emulation — TCG software emulation (no /dev/kvm); slow, for boot verification"
     return "tcg", (f"ARM emulation on {machine} — TCG software emulation, "
                    "slow, for boot verification (KVM cannot accelerate a "
@@ -157,10 +204,10 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def pack_status(pack):
+def pack_status(pack, kind="emulator"):
     manifest_path = os.path.join(pack, "pack.json")
     status = {"packDir": pack, "installed": False}
-    pack_info = default_pack()
+    pack_info = default_pack(kind=kind)
     if pack_info:
         status["defaultPack"] = pack_info
     if not os.path.isfile(manifest_path):
@@ -175,14 +222,18 @@ def pack_status(pack):
                    "version": manifest.get("version"),
                    "guestArch": manifest.get("guestArch"),
                    "hostArch": manifest.get("hostArch")})
+    qemu_name = KINDS[kind]["qemu"]
     missing = []
-    for rel in ("bin/qemu-system-aarch64", "guest/Image",
+    if manifest.get("guestArch") not in (None, KINDS[kind]["guestArch"]):
+        missing.append(f"guest arch {manifest.get('guestArch')} "
+                       f"!= {kind} guest {KINDS[kind]['guestArch']}")
+    for rel in (f"bin/{qemu_name}", "guest/Image",
                 "guest/initramfs.cpio.gz"):
         if not os.path.isfile(os.path.join(pack, rel)):
             missing.append(rel)
-    qemu = os.path.join(pack, "bin/qemu-system-aarch64")
+    qemu = os.path.join(pack, "bin", qemu_name)
     if os.path.isfile(qemu) and not os.access(qemu, os.X_OK):
-        missing.append("bin/qemu-system-aarch64 (not executable)")
+        missing.append(f"bin/{qemu_name} (not executable)")
     # QEMU's accel/ui/block/audio backends are dlopen modules, not
     # in the ldd closure. Pack 1.0.1 shipped without them: QEMU
     # exited early on the GF65 (no system QEMU modules there) and
@@ -211,7 +262,7 @@ def pack_status(pack):
         missing.append("share/qemu/efi-virtio.rom (QEMU ROM)")
     status["missing"] = missing
     status["ready"] = not missing
-    status["outdated"] = pack_outdated(manifest.get("version"))
+    status["outdated"] = pack_outdated(manifest.get("version"), kind=kind)
     if status["outdated"] and pack_info:
         status["hint"] = (f"Pack {manifest.get('version')} is outdated; "
                           f"tap Update pack to install "
@@ -221,7 +272,8 @@ def pack_status(pack):
                           + ", ".join(missing)
                           + "). Tap Install pack to download the "
                           "current pack.")
-    acc, label = accel()
+    acc, label = accel(kind)
+    status["kind"] = kind
     status["accel"] = acc
     status["perfLabel"] = label
     return status
@@ -249,7 +301,7 @@ def save_profile(pid_, profile):
         json.dump(profile, f, indent=2)
 
 
-def create_profile(pid_, disk_gib=4, memory_mib=2048, cpus=2):
+def create_profile(pid_, disk_gib=4, memory_mib=2048, cpus=2, kind="emulator"):
     if load_profile(pid_):
         raise ValueError(f"emulator {pid_!r} already exists")
     d = profile_dir(pid_)
@@ -261,7 +313,9 @@ def create_profile(pid_, disk_gib=4, memory_mib=2048, cpus=2):
         # across emulator restarts; the rootfs is the initramfs).
         with open(disk, "wb") as f:
             f.truncate(disk_gib * 1024 ** 3)
-    profile = {"id": pid_, "width": PHONE_W, "height": PHONE_H,
+    if kind not in KINDS:
+        raise ValueError(f"unknown profile kind {kind!r}")
+    profile = {"id": pid_, "kind": kind, "width": PHONE_W, "height": PHONE_H,
                "diskGiB": disk_gib, "memoryMiB": memory_mib, "cpus": cpus,
                "created": int(time.time())}
     save_profile(pid_, profile)
@@ -278,8 +332,51 @@ def qemu_argv(pack, pid_, profile, boot_id=None, pack_version=None):
     2026-12-23: pack updated under a running old guest, status
     read the new pack + the old guest's lock-ready)."""
     d = profile_dir(pid_)
-    acc, _ = accel()
-    qemu = os.path.join(pack, "bin/qemu-system-aarch64")
+    kind = profile.get("kind", "emulator")
+    acc, _ = accel(kind)
+    qemu = os.path.join(pack, "bin", KINDS[kind]["qemu"])
+    if kind == "simulator":
+        # Native-arch guest (Apple Simulator model): q35 + KVM
+        # -cpu host on x86_64; honest TCG fallback (qemu64)
+        # when /dev/kvm is absent. Direct bzImage boot, serial
+        # ttyS0, same virtio phone devices + markers as ARM.
+        argv = [
+            qemu,
+            "-machine", "q35",
+            # No default VGA: q35's std VGA would be the primary
+            # console (720x400 placeholder screendump, CI
+            # 2026-12-25) and virtio-gpu secondary. Same reason
+            # ARM virt uses graphics=off.
+            "-vga", "none",
+            "-cpu", "host" if acc == "kvm" else "qemu64",
+            "-accel", "kvm" if acc == "kvm" else "tcg,thread=multi",
+            "-m", str(profile.get("memoryMiB", 2048)),
+            "-smp", str(profile.get("cpus", 2)),
+            "-kernel", os.path.join(pack, "guest/Image"),
+            "-initrd", os.path.join(pack, "guest/initramfs.cpio.gz"),
+            "-append", ("console=ttyS0 earlycon root=/dev/ram0 rw "
+                        "sevyn.shell=phone sevyn.emulator=1 "
+                        "sevyn.simulator=1"
+                        + (f" sevyn.emulator_boot={boot_id}" if boot_id else "")
+                        + (f" sevyn.emulator_pack={pack_version}"
+                           if pack_version else "")),
+            "-device", f"virtio-gpu-pci,xres={profile['width']},yres={profile['height']}",
+            "-device", "virtio-tablet-pci",
+            "-device", "virtio-keyboard-pci",
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-pci,netdev=net0,romfile=",
+            "-drive", f"file={os.path.join(d, 'disk.img')},format=raw,if=none,id=data",
+            "-device", "virtio-blk-pci,drive=data",
+            "-display", f"vnc=unix:{os.path.join(d, 'vnc.sock')}",
+            "-qmp", f"unix:{os.path.join(d, 'qmp.sock')},server=on,wait=off",
+            "-serial", f"file:{os.path.join(d, 'serial.log')}",
+            "-rtc", "base=utc",
+            "-no-reboot",
+        ]
+        share = os.path.join(pack, "share/qemu")
+        if os.path.isdir(share):
+            argv += ["-L", share]
+        return argv
     argv = [
         qemu,
         "-machine", "virt,gic-version=3,graphics=off",  # no ramfb: VNC must show virtio-gpu, not the 640x480 placeholder console
@@ -332,7 +429,7 @@ def running_pid(pid_):
     # Guard against pid reuse: the cmdline must be our QEMU.
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            if b"qemu-system-aarch64" not in f.read():
+            if b"qemu-system-" not in f.read():
                 return None
     except OSError:
         pass
@@ -413,11 +510,13 @@ def qemu_env(pack):
     return env
 
 
-def start(pid_, pack):
+def start(pid_, pack=None):
     profile = load_profile(pid_) or create_profile(pid_)
+    kind = profile.get("kind", "emulator")
+    pack = pack or pack_dir(kind=kind)
     if running_pid(pid_):
         raise ValueError(f"emulator {pid_!r} is already running")
-    status = pack_status(pack)
+    status = pack_status(pack, kind)
     if not status.get("ready"):
         raise ValueError(json.dumps(status))
     d = profile_dir(pid_)
@@ -439,8 +538,9 @@ def start(pid_, pack):
     log = open(os.path.join(d, "qemu.log"), "ab")
     proc = subprocess.Popen(argv, stdout=log, stderr=log, env=env,
                             start_new_session=True)
-    acc, label = accel()
+    acc, label = accel(kind)
     state = {"pid": proc.pid, "started": int(time.time()), "accel": acc,
+             "kind": kind,
              "perfLabel": label, "argv": argv, "bootId": boot_id,
              "packVersion": pack_version}
     with open(os.path.join(d, "state.json"), "w") as f:
@@ -459,7 +559,7 @@ def start(pid_, pack):
         if os.path.exists(os.path.join(d, "vnc.sock")):
             break
         time.sleep(0.1)
-    return {"id": pid_, "running": True, "pid": proc.pid, "accel": acc,
+    return {"id": pid_, "kind": kind, "running": True, "pid": proc.pid, "accel": acc,
             "perfLabel": label, "bootId": boot_id,
             "packVersion": pack_version,
             "vncSocket": os.path.join(d, "vnc.sock")}
@@ -618,7 +718,7 @@ def reset_guest(pid_, verb, pack=None):
         if not running_pid(pid_):
             raise ValueError(f"emulator {pid_!r} is not running")
         stop(pid_, force=True)
-        result = start(pid_, pack or pack_dir())
+        result = start(pid_, pack)
         result["sent"] = "reset"
         result["lockReady"] = False
         result["displayActive"] = None
@@ -649,8 +749,9 @@ def status(pid_):
     pid = running_pid(pid_)
     boot = serial_status(pid_)
     state = load_state(pid_)
-    acc, label = accel()
-    result = {"id": pid_, "exists": True, "running": bool(pid), "pid": pid,
+    kind = profile.get("kind", "emulator")
+    acc, label = accel(kind)
+    result = {"id": pid_, "kind": kind, "exists": True, "running": bool(pid), "pid": pid,
               "width": profile["width"], "height": profile["height"],
               # A stopped guest is never lock-ready, whatever its
               # last serial verdict said.
@@ -873,14 +974,14 @@ def remove_pack(pack):
             "removedPaths": removed}
 
 
-def install_pack(source, sha256, pack):
+def install_pack(source, sha256, pack, kind="emulator"):
     """Download/copy a pack tarball, verify sha256, install atomically.
     source=None installs the baked default pack for this host arch.
     Refuses while any guest is running (GF65 2026-12-23: updating
     1.0.3->1.0.4 under a running guest left the old guest up while
     status read 1.0.4) — checked before any download."""
     refuse_while_running("updating")
-    source, sha256 = resolve_install(source, sha256)
+    source, sha256 = resolve_install(source, sha256, kind=kind)
     os.makedirs(os.path.dirname(pack) or ".", exist_ok=True)
     tmp_tar = pack + ".download.tar.gz"
     if source.startswith(("https://", "http://")):
@@ -908,7 +1009,7 @@ def install_pack(source, sha256, pack):
         root = os.path.join(staging, entries[0])
     if not os.path.isfile(os.path.join(root, "pack.json")):
         shutil.rmtree(staging, ignore_errors=True)
-        raise ValueError("pack tarball has no pack.json — not an ARM Emulator pack")
+        raise ValueError(f"pack tarball has no pack.json — not a {kind} pack")
     old = pack + ".old"
     shutil.rmtree(old, ignore_errors=True)
     if os.path.isdir(pack):
@@ -916,7 +1017,7 @@ def install_pack(source, sha256, pack):
     os.rename(root, pack)
     shutil.rmtree(staging, ignore_errors=True)
     shutil.rmtree(old, ignore_errors=True)
-    return pack_status(pack)
+    return pack_status(pack, kind)
 
 
 def main(argv=None):
@@ -924,18 +1025,25 @@ def main(argv=None):
     ap.add_argument("--pack", default=None, help="pack dir (default: "
                     "$SEVYN_EMULATOR_PACK or /var/lib/sevyn/packs/arm-emulator)")
     sub = ap.add_subparsers(dest="verb", required=True)
-    sub.add_parser("pack-status")
-    sub.add_parser("remove-pack")
+    for verb in ("pack-status", "remove-pack"):
+        p = sub.add_parser(verb)
+        p.add_argument("--simulator", action="store_true",
+                       help="the native-arch Phone Simulator pack "
+                            "(default: ARM Emulator pack)")
     p = sub.add_parser("install-pack")
     p.add_argument("source", nargs="?", default=None,
                    help="pack file-or-url (default: the baked default "
                         "pack for this host arch)")
     p.add_argument("--sha256", default=None,
                    help="required with a custom source")
+    p.add_argument("--simulator", action="store_true",
+                   help="install the Phone Simulator pack")
     p = sub.add_parser("create")
     p.add_argument("id")
     p.add_argument("--disk-gib", type=int, default=4)
     p.add_argument("--memory-mib", type=int, default=2048)
+    p.add_argument("--simulator", action="store_true",
+                   help="native-arch simulator profile (KVM on x86_64)")
     sub.add_parser("list")
     for verb in ("start", "stop", "status", "reset-profile", "delete",
                  "power", "reset"):
@@ -958,23 +1066,24 @@ def main(argv=None):
     p.add_argument("id")
     p.add_argument("--lines", type=int, default=80)
     args = ap.parse_args(argv)
-    pack = pack_dir(args.pack)
+    kind = "simulator" if getattr(args, "simulator", False) else "emulator"
+    pack = pack_dir(args.pack, kind)
     try:
         if args.verb == "pack-status":
-            result = pack_status(pack)
+            result = pack_status(pack, kind)
         elif args.verb == "remove-pack":
             result = remove_pack(pack)
         elif args.verb == "install-pack":
-            result = install_pack(args.source, args.sha256, pack)
+            result = install_pack(args.source, args.sha256, pack, kind)
         elif args.verb == "create":
-            result = create_profile(args.id, args.disk_gib, args.memory_mib)
+            result = create_profile(args.id, args.disk_gib, args.memory_mib, kind=kind)
         elif args.verb == "list":
             home = emulator_home()
             ids = sorted(os.listdir(home)) if os.path.isdir(home) else []
             result = {"emulators": [status(i) for i in ids
                                     if load_profile(i)]}
         elif args.verb == "start":
-            result = start(args.id, pack)
+            result = start(args.id, args.pack)
         elif args.verb == "stop":
             result = stop(args.id, force=args.force)
         elif args.verb == "status":
@@ -987,7 +1096,7 @@ def main(argv=None):
         elif args.verb == "key":
             result = key(args.id, args.name)
         elif args.verb in ("power", "reset"):
-            result = reset_guest(args.id, args.verb, pack)
+            result = reset_guest(args.id, args.verb, args.pack)
         elif args.verb == "reset-profile":
             if running_pid(args.id):
                 raise ValueError("stop the emulator before resetting its profile")

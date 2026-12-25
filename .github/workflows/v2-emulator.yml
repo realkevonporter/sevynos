@@ -15,6 +15,11 @@
 #                 RFB framebuffer screenshot + serial lock marker +
 #                 SEVYN_EMULATOR_APPS_READY (appd seeded the
 #                 registry from pristine; a no-apps guest fails).
+#   guest-x86_64 + boot-simulator — native-arch Phone Simulator
+#                 (Kevon 2026-12-25): same guest stack built x86_64,
+#                 qemu-system-x86_64 KVM when the runner has
+#                 /dev/kvm (honest TCG fallback label otherwise),
+#                 same lock + apps-ready assertions.
 # Honest label: boot-tcg proves the ARM guest boots and paints;
 # it does not prove GF65 interactive performance (TCG is slow)
 # or Pi/6T hardware boot. GF65 proof is owed on device.
@@ -464,6 +469,359 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: arm-emulator-boot-proof
+          path: |
+            ${{ runner.temp }}/lock.png
+            ${{ runner.temp }}/after-tap.png
+            ${{ runner.temp }}/emulators/phone-1/serial.log
+            ${{ runner.temp }}/emulators/phone-1/qemu.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+  guest-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install guest build + runtime deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc g++ cmake ninja-build pkg-config curl python3 zstd \
+            libwayland-dev libegl-dev libgles-dev wayland-protocols \
+            libfreetype-dev libpng-dev libssl-dev libicu-dev \
+            fonts-dejavu-core libcurl4-openssl-dev libuv1-dev \
+            libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev \
+            zlib1g-dev libjpeg-turbo8-dev ccache libasound2-dev \
+            libxkbcommon-dev libudev-dev libinput-dev libgbm-dev \
+            libseat-dev libpixman-1-dev seatd busybox-static \
+            e2fsprogs udev xkb-data libegl1 libgles2 libgl1-mesa-dri \
+            linux-image-generic
+      - name: Cache native deps (Hermes + Yoga, x86_64)
+        uses: actions/cache/restore@v4
+        with:
+          path: v2/rn/host/deps
+          key: sevyn-deps-x86_64-${{ hashFiles('v2/rn/host/build-deps.sh') }}
+          restore-keys: |
+            sevyn-deps-x86_64-
+      - name: Build native deps (Hermes + Yoga x86_64)
+        run: sh v2/rn/host/build-deps.sh
+      # Save immediately (not post-job): a later step failing must
+      # not throw away a 30-minute Fabric/Hermes build.
+      - name: Save native deps cache (x86_64)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: v2/rn/host/deps
+          key: sevyn-deps-x86_64-${{ hashFiles('v2/rn/host/build-deps.sh') }}
+      - name: Cache Fabric build (x86_64)
+        uses: actions/cache/restore@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-x86_64-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          restore-keys: |
+            sevyn-fabric-x86_64-
+      - name: Build the Fabric static lib (x86_64)
+        run: sh v2/rn/host/build-fabric.sh
+      - name: Save Fabric cache (x86_64)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-x86_64-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+      - name: Build RN host (x86_64)
+        run: |
+          sh v2/rn/host/build-host.sh v2/rn/host/deps \
+            /usr/share/wayland-protocols "$RUNNER_TEMP/sevyn-rn-host" \
+            "$RUNNER_TEMP/sevyn-host-build"
+          file "$RUNNER_TEMP/sevyn-rn-host" | grep -q "x86-64"
+      - name: Fetch pinned Genesis tree (digest-verified)
+        run: |
+          GENESIS_TREE="$(v2/image/fetch-genesis.sh tree "$RUNNER_TEMP/genesis")"
+          echo "GENESIS_TREE=$GENESIS_TREE" >> "$GITHUB_ENV"
+      - name: Build Genesis compositor (x86_64)
+        run: |
+          cargo build --locked --release \
+            --manifest-path "$GENESIS_TREE/compositor/Cargo.toml"
+          file "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
+            | grep -q "x86-64"
+      - name: Build sevyn CLI (x86_64, guest /usr/local/bin/sevyn)
+        run: |
+          gcc -O2 -Wall -Wextra -o "$RUNNER_TEMP/sevyn" \
+            v2/update/sevyn.c -lssl -lcrypto -lz
+          file "$RUNNER_TEMP/sevyn" | grep -q "x86-64"
+          "$RUNNER_TEMP/sevyn" lock status || true
+      # App daemon + loader (x86_64), same sources/flags as
+      # build-genesis-image.sh: appd seeds the registry from
+      # pristine and serves /run/sevyn-apps.sock; the loader
+      # (OpenSSL Ed25519 verify) is what appd forks to
+      # seed/install. Without them the guest has no apps.
+      - name: Build sevyn-appd + sevyn-loader (x86_64)
+        run: |
+          gcc -O2 -Wall -Wextra -o "$RUNNER_TEMP/sevyn-loader" \
+            v2/loader/sevyn-loader.c v2/loader/json.c \
+            v2/loader/verify.c -lcrypto
+          gcc -O2 -Wall -Wextra -o "$RUNNER_TEMP/sevyn-appd" \
+            v2/loader/sevyn-appd.c v2/loader/json.c
+          file "$RUNNER_TEMP/sevyn-loader" | grep -q "x86-64"
+          file "$RUNNER_TEMP/sevyn-appd" | grep -q "x86-64"
+      # The SAME laptop pristine bundles the desktop image ships
+      # (build-genesis-image.sh bundle steps, mirrored): esbuild
+      # app hbcs + Music/Settings/Browser as Fabric (Metro via
+      # the staged RN toolchain), then make-bundles.py
+      # --settings-fabric --browser-fabric. No mobile forks —
+      # the arch-neutral hbcs lay out at phone width. Calls
+      # stays Store-only exactly as on the laptop (--comms-hbc
+      # deliberately not passed; comms.hbc still built+checked
+      # so a broken Comms.tsx fails here). Browser rides along
+      # as the laptop bundle; sevyn-webd/WPE is not staged in
+      # the guest, so it shows its honest engine-down state.
+      - name: Build laptop pristine app bundles (make-bundles.py)
+        run: |
+          ROOT="$GITHUB_WORKSPACE/v2"
+          PREFIX="$ROOT/rn/host/deps/prefix"
+          BUILD_TMP="$RUNNER_TEMP"
+          APPS_DIR="$ROOT/apps"
+          (cd "$APPS_DIR" && npm ci --no-audit --no-fund)
+          (cd "$APPS_DIR" && node build-app.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry crash --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry terminal --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry files --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry browser --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry installer --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry camera --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry mini-player --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry comms --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry store --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry photos --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          (cd "$APPS_DIR" && node build-app.mjs --entry video --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+          APP_BUILD_DIR="$ROOT/app-build"
+          (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
+          RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
+          mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
+          cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$ROOT/app-build/shell-sdk.js" "$ROOT/app-build/agent-sdk.js" "$RN_TOOLCHAIN/"
+          cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
+          cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
+          cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"
+          cp -a "$APP_BUILD_DIR/node_modules" "$RN_TOOLCHAIN/node_modules"
+          cp -a "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
+          cp "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
+          ln -s "$PREFIX/bin/hermesc" "$RN_TOOLCHAIN/hermesc"
+          for app in music settings browser; do
+            SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/src/$app" --out "$BUILD_TMP/$app-fabric.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro --renderer fabric
+            test -f "$BUILD_TMP/$app-fabric.sevyn"
+            mkdir -p "$BUILD_TMP/$app-fabric"
+            python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/$app-fabric.sevyn" "$BUILD_TMP/$app-fabric"
+            grep -q '"renderer": *"fabric"' "$BUILD_TMP/$app-fabric/manifest.json"
+            cp "$BUILD_TMP/$app-fabric/app.hbc" "$BUILD_TMP/app-dist/$app.hbc"
+          done
+          for hbc in app crash terminal settings files browser installer camera music mini-player comms store photos video; do
+            test -f "$BUILD_TMP/app-dist/$hbc.hbc"
+          done
+          python3 "$APPS_DIR/make-bundles.py" \
+            --hbc "$BUILD_TMP/app-dist/app.hbc" \
+            --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
+            --terminal-hbc "$BUILD_TMP/app-dist/terminal.hbc" \
+            --settings-hbc "$BUILD_TMP/app-dist/settings.hbc" \
+            --settings-fabric \
+            --files-hbc "$BUILD_TMP/app-dist/files.hbc" \
+            --browser-hbc "$BUILD_TMP/app-dist/browser.hbc" \
+            --browser-fabric \
+            --installer-hbc "$BUILD_TMP/app-dist/installer.hbc" \
+            --camera-hbc "$BUILD_TMP/app-dist/camera.hbc" \
+            --music-hbc "$BUILD_TMP/app-dist/music.hbc" \
+            --mini-player-hbc "$BUILD_TMP/app-dist/mini-player.hbc" \
+            --store-hbc "$BUILD_TMP/app-dist/store.hbc" \
+            --photos-hbc "$BUILD_TMP/app-dist/photos.hbc" \
+            --video-hbc "$BUILD_TMP/app-dist/video.hbc" \
+            --out "$BUILD_TMP/pristine" \
+            --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
+            --test-bundles-dir "$BUILD_TMP/test-bundles"
+          ls -la "$BUILD_TMP/pristine" "$BUILD_TMP/trusted-keys"
+          # Core stock bundles the guest must carry (the builder
+          # re-checks this; fail here with the bundle list shown).
+          for id in settings store files terminal camera photos music video browser; do
+            test -s "$BUILD_TMP/pristine/$id.sevyn"
+          done
+      - name: Build phone shell bundle (phone.hbc)
+        run: |
+          cd v2/shell && npm ci --ignore-scripts --no-audit --no-fund
+          node build-shell.mjs \
+            --hermesc "$GITHUB_WORKSPACE/v2/rn/host/deps/prefix/bin/hermesc" \
+            --out "$RUNNER_TEMP/shell-dist"
+          test -s "$RUNNER_TEMP/shell-dist/phone.hbc"
+      - name: Build guest image (kernel + initramfs)
+        run: |
+          KERNEL_SRC="$(ls -t /boot/vmlinuz-* | head -1)"
+          KVER="$(basename "$KERNEL_SRC" | sed 's/^vmlinuz-//')"
+          echo "kernel $KERNEL_SRC ($KVER)"
+          test -d "/lib/modules/$KVER"
+          # virtio_gpu in extra-modules on Ubuntu.
+          sudo apt-get install -y -qq "linux-modules-extra-$KVER"
+          # /boot/vmlinuz-* may be root-only.
+          sudo cp "$KERNEL_SRC" "$RUNNER_TEMP/Image"
+          sudo chmod 644 "$RUNNER_TEMP/Image"
+          KERNEL="$RUNNER_TEMP/Image"
+          python3 v2/arm/emulator/build-guest-image.py --arch x86_64 \
+            --kernel "$KERNEL" \
+            --modules-dir "/lib/modules/$KVER" \
+            --genesis "$GENESIS_TREE/compositor/target/release/sevyn-compositor" \
+            --rn-host "$RUNNER_TEMP/sevyn-rn-host" \
+            --sevyn-cli "$RUNNER_TEMP/sevyn" \
+            --sevyn-appd "$RUNNER_TEMP/sevyn-appd" \
+            --sevyn-loader "$RUNNER_TEMP/sevyn-loader" \
+            --phone-hbc "$RUNNER_TEMP/shell-dist/phone.hbc" \
+            --pristine-dir "$RUNNER_TEMP/pristine" \
+            --trusted-keys-dir "$RUNNER_TEMP/trusted-keys" \
+            --official-trusted-keys-dir "$GITHUB_WORKSPACE/v2/image/trusted-keys" \
+            --shell-icons-dir "$GITHUB_WORKSPACE/v2/shell/icons" \
+            --busybox "$(command -v busybox)" \
+            --out "$RUNNER_TEMP/guest"
+          ls -la "$RUNNER_TEMP/guest"
+      - name: Upload guest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-simulator-guest
+          path: |
+            ${{ runner.temp }}/guest/Image
+            ${{ runner.temp }}/guest/initramfs.cpio.gz
+            ${{ runner.temp }}/guest/guest-manifest.json
+          retention-days: 7
+
+  boot-simulator:
+    needs: guest-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download guest artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: phone-simulator-guest
+          path: ${{ runner.temp }}/guest
+      - name: Install QEMU (x86_64 host + guest = KVM when available)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils
+          qemu-system-x86_64 --version
+          # Runner /dev/kvm exists but is not writable by the
+          # job user; engine now requires R_OK|W_OK, so make
+          # it usable for a real KVM boot proof (else honest
+          # TCG fallback would mask the native-speed claim).
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; ls -l /dev/kvm; fi
+      - name: Build + install the on-demand pack through the engine
+        run: |
+          python3 v2/arm/emulator/build-pack.py \
+            --qemu "$(command -v qemu-system-x86_64)" --kind simulator \
+            --guest "$RUNNER_TEMP/guest" \
+            --version "0.1.0-ci" --host-arch x86_64 \
+            --out "$RUNNER_TEMP/phone-simulator-pack.tar.gz"
+          SHA="$(sha256sum "$RUNNER_TEMP/phone-simulator-pack.tar.gz" | cut -d' ' -f1)"
+          export SEVYN_EMULATOR_HOME="$RUNNER_TEMP/emulators"
+          export SEVYN_SIMULATOR_PACK="$RUNNER_TEMP/packs/phone-simulator"
+          python3 v2/arm/emulator/sevyn_emulator.py \
+            install-pack "$RUNNER_TEMP/phone-simulator-pack.tar.gz" --sha256 "$SHA" --simulator
+          python3 v2/arm/emulator/sevyn_emulator.py pack-status --simulator
+      - name: Boot to phone lock + apps seeded (simulator) + RFB screenshot proof
+        run: |
+          export SEVYN_EMULATOR_HOME="$RUNNER_TEMP/emulators"
+          export SEVYN_SIMULATOR_PACK="$RUNNER_TEMP/packs/phone-simulator"
+          ENG="python3 v2/arm/emulator/sevyn_emulator.py"
+          $ENG create phone-1 --simulator
+          $ENG start phone-1
+          # Simulator boot (KVM on runner when /dev/kvm exists,
+          # else x86 TCG); poll the
+          # serial lock marker via status (15 min budget).
+          for i in $(seq 1 180); do
+            if $ENG status phone-1 | grep -q '"lockReady": true'; then
+              echo "lock ready after ~$((i * 5))s of polling"
+              break
+            fi
+            if ! $ENG status phone-1 | grep -q '"running": true'; then
+              echo "error: guest exited before lock" >&2
+              $ENG log phone-1 --lines 120
+              exit 1
+            fi
+            sleep 5
+          done
+          $ENG status phone-1 | grep -q '"lockReady": true' || {
+            echo "error: lock marker never appeared" >&2
+            $ENG log phone-1 --lines 120
+            exit 1
+          }
+          # The VNC surface can lag the lock marker (QEMU placeholder
+          # until the first scanout flip lands): retry the frame
+          # until it is the real 384x832 guest framebuffer.
+          SHOT=""
+          for i in $(seq 1 24); do
+            SHOT="$($ENG screenshot phone-1 --out "$RUNNER_TEMP/lock.png")"
+            echo "$SHOT"
+            if echo "$SHOT" | python3 -c "import json,sys; d=json.load(sys.stdin); assert (d['width'],d['height'])==(384,832) and d['brightSamples']>20" 2>/dev/null; then
+              break
+            fi
+            $ENG tap phone-1 195 422 || true
+            sleep 5
+          done
+          echo "$SHOT" | python3 -c "import json,sys; d=json.load(sys.stdin); assert (d['width'],d['height'])==(384,832), d; assert d['brightSamples'] > 20, 'lock UI not painted (dark frame)'"
+          python3 - "$RUNNER_TEMP/lock.png" <<'PYEOF'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+          w, h = struct.unpack(">II", data[16:24])
+          print(f"lock screenshot {w}x{h}, {len(data)} bytes")
+          assert (w, h) == (384, 832), f"unexpected frame size {w}x{h}"
+          PYEOF
+          # Apps seeded: appd must seed the registry from the
+          # laptop pristine bundles and init must say so on
+          # serial (SEVYN_EMULATOR_APPS_READY count=N). The
+          # watcher runs up to ~15 min; seeding overlaps the
+          # lock boot, so poll the serial log with the same
+          # budget shape. APPS_FAILED (empty registry / appd
+          # exited) fails fast — a guest with no apps is the
+          # GF65 2026-12-25 bug, never a pass.
+          SERIAL="$RUNNER_TEMP/emulators/phone-1/serial.log"
+          for i in $(seq 1 180); do
+            if grep -q 'SEVYN_EMULATOR_APPS_FAILED' "$SERIAL"; then
+              echo "error: guest apps failed to seed" >&2
+              grep 'SEVYN_EMULATOR_APPS' "$SERIAL" >&2 || true
+              $ENG log phone-1 --lines 160
+              exit 1
+            fi
+            if grep -q 'SEVYN_EMULATOR_APPS_READY count=[1-9]' "$SERIAL"; then
+              grep 'SEVYN_EMULATOR_APPS_READY' "$SERIAL"
+              break
+            fi
+            if ! $ENG status phone-1 | grep -q '"running": true'; then
+              echo "error: guest exited before apps ready" >&2
+              $ENG log phone-1 --lines 160
+              exit 1
+            fi
+            sleep 5
+          done
+          grep -q 'SEVYN_EMULATOR_APPS_READY count=[1-9]' "$SERIAL" || {
+            echo "error: SEVYN_EMULATOR_APPS_READY never appeared" >&2
+            grep 'SEVYN_EMULATOR_APPS' "$SERIAL" >&2 || true
+            $ENG log phone-1 --lines 160
+            exit 1
+          }
+          # Touch + key input reach the guest without error.
+          $ENG tap phone-1 195 422
+          $ENG key phone-1 return
+          sleep 3
+          $ENG screenshot phone-1 --out "$RUNNER_TEMP/after-tap.png"
+          $ENG stop phone-1
+          echo "Phone Simulator boot-to-lock + apps-ready ok"
+      - name: Upload simulator pack (hosting candidate)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-simulator-pack
+          path: ${{ runner.temp }}/phone-simulator-pack.tar.gz
+          retention-days: 14
+      - name: Upload boot proof (screenshots + serial)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-simulator-boot-proof
           path: |
             ${{ runner.temp }}/lock.png
             ${{ runner.temp }}/after-tap.png
