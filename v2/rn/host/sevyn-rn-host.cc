@@ -3167,7 +3167,9 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              // buttons/axes are real, not zeros. A pad that
              // vanished between the two calls keeps its LIST shape
              // (zeroed state) rather than failing the snapshot.
-             jsi::Object state = pad;
+             // jsi::Object is move-only; hold the STATE pad in an
+             // optional and fall back to the LIST pad below.
+             std::optional<jsi::Object> state;
              jsi::Value indexValue = pad.getProperty(rt, "index");
              if (indexValue.isNumber()) {
                try {
@@ -3183,8 +3185,9 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                  // Keep the LIST shape for this pad.
                }
              }
-             out.setValueAtIndex(rt, i,
-                                 normalizeGamepadPad(rt, pad, state));
+             out.setValueAtIndex(
+                 rt, i,
+                 normalizeGamepadPad(rt, pad, state ? *state : pad));
            }
            return jsi::Value(std::move(out));
          });
