@@ -31,14 +31,26 @@ export interface PasscodeEntry {
   clear(): void;
 }
 export interface PhoneShellState {
-  readonly screen: "lock" | "onboarding" | "home" | "app";
-  readonly app: string | null;
+  readonly screen: "lock" | "onboarding" | "home";
   unlock(): boolean;
   startOnboarding(): boolean;
   completeOnboarding(): boolean;
   lock(): boolean;
-  openApp(id: string): boolean;
-  goHome(): boolean;
+}
+/** One installed-registry entry (appd via Sevyn.listApps()). */
+export interface InstalledPhoneApp {
+  id: string;
+  name: string;
+  color: string;
+  glyph: string;
+  singleInstance: boolean;
+  iconLight?: string;
+  iconDark?: string;
+}
+export interface PhoneLaunchResult {
+  ok: boolean;
+  action: "launch" | "focus";
+  error?: string;
 }
 export interface Telephony {
   readonly hasModem: boolean;
@@ -55,6 +67,15 @@ export function formFactor(width: number, height: number): FormFactor;
 export function phoneLayout(width: number, height: number): PhoneLayout;
 export const PHONE_APPS: readonly PhoneApp[];
 export const PHONE_DOCK_APPS: readonly string[];
+export const PHONE_HIDDEN_APPS: readonly string[];
+export function phoneHomeApps<T extends { id: string }>(installed: readonly T[] | null | undefined): T[];
+export function phoneDockApps<T extends { id: string }>(installed: readonly T[] | null | undefined): T[];
+export function launchPhoneApp(
+  app: { id: string; singleInstance?: boolean } | null | undefined,
+  runningIds: readonly string[] | null | undefined,
+  launch: ((appId: string) => boolean) | null | undefined,
+  focus: ((appId: string) => boolean) | null | undefined,
+): PhoneLaunchResult;
 export function formatPhoneClock(date: Date): string;
 export function formatPhoneDate(date: Date): string;
 export function batteryLabel(status: Record<string, string | undefined> | null | undefined): string | null;
