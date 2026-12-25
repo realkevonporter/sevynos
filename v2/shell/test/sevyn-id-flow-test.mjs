@@ -1,14 +1,15 @@
-// Sevyn ID WebView flow test (PR 2) — mock IdP end-to-end.
+// Sevyn ID Browser/WPE flow test — mock IdP end-to-end.
 //
 // Drives the real flow driver (v2/shell/src/sevyn-id-flow.ts,
 // bundled with esbuild) against a tiny local mock IdP and the REAL
 // compiled `sevyn` binary for the `sevyn id` verbs — the same
-// mock-IdP shape as v2/update/test-sevynid.py, plus the WebView
-// side: the authorize URL comes from a real `begin`, the IdP
-// redirect is followed for real (node http, no redirect-following
-// — the 302 Location IS the callback URL), and the browser half
-// (tab listing + nav-state event + tab close) is a fake exec, the
-// way the renderer test fakes Sevyn.exec.
+// mock-IdP shape as v2/update/test-sevynid.py, plus the Browser
+// side: the authorize URL comes from a real `begin`, the driver
+// opens it as a private webd tab (`sevyn web open-tab --private`,
+// fake exec), the IdP redirect is followed for real (node http,
+// no redirect-following — the 302 Location IS the callback URL),
+// and the fake `sevyn web tabs` JSON reports that tab landing on
+// the callback. No Chromium verb may appear anywhere.
 //
 // The mock runs as a CHILD PROCESS (sevyn-id-mock-server.mjs),
 // not in this process: the fake exec runs the binary through
@@ -18,12 +19,12 @@
 // serving while the parent blocks; the test steers it through the
 // control endpoints between the blocking calls.
 //
-// What is simulated, honestly: the browser's tab reporting. The
-// fake `browser tabs` returns the callback URL with its query the
-// way Chromium is expected to (DESIGN.md §2.2) — whether real
-// Chromium does is the A2 loopback-capture probe, still owed (needs
-// QEMU + a built image; the sandbox has neither). This test proves
-// the driver's logic given that tab behavior, plus the real
+// What is simulated, honestly: webd's tab reporting. The fake
+// `sevyn web tabs` returns the callback URL with its query the
+// way WPE reports the landed redirect — whether real WPE does on
+// device is GF65 proof, still owed. This test proves the
+// driver's logic given that tab behavior (private tab opened,
+// capture from that tab id only, tab closed), plus the real
 // begin/exchange/status verbs and the real mock redirect.
 //
 // The mock never points at auth.sevynid.com and no real account is
@@ -146,17 +147,22 @@ function getMockState() {
   return mockRequest("GET", "/__state");
 }
 
-// --- fake browser ---------------------------------------------------
+// --- fake webd (sevyn web …) ---------------------------------------
 const browser = {
-  tabs: [], // {id, title, url}
+  tabs: [], // {id, url, private}
   closes: [],
   tabsCalls: 0,
+  opens: [], // raw open-tab command lines
+  nextTabSeq: 0,
+  failOpen: false,
 };
 
 function tabsOutput() {
   return (
-    browser.tabs.map((t) => `TAB ${t.id}\t${t.title}\t${t.url}`).join("\n") +
-    (browser.tabs.length ? "\n" : "")
+    JSON.stringify({
+      tabs: browser.tabs,
+      activeId: browser.tabs.length ? browser.tabs[browser.tabs.length - 1].id : null,
+    }) + "\n"
   );
 }
 
@@ -198,7 +204,8 @@ function splitArgv(line) {
 
 // --- fake Sevyn.exec ------------------------------------------------
 // `sevyn id ...` goes to the real binary (fresh record/pending per
-// case); `sevyn browser ...` is the simulated Chromium.
+// case); `sevyn web ...` is the simulated webd. Any other command
+// (notably a Chromium `sevyn browser …`) fails the case.
 function makeExec(binary, envOverrides, opts = {}) {
   const calls = [];
   const exec = (cmdline) => {
@@ -214,13 +221,25 @@ function makeExec(binary, envOverrides, opts = {}) {
       });
       return `${r.status ?? 1}\n${r.stdout || ""}`;
     }
-    if (cmdline === "sevyn browser tabs") {
+    if (cmdline.startsWith("sevyn web open-tab ")) {
+      browser.opens.push(cmdline);
+      if (browser.failOpen) return "3\n{\"error\":\"daemon-not-running\"}\n";
+      const args = splitArgv(cmdline.slice("sevyn web open-tab ".length));
+      const priv = args.includes("--private");
+      const url = args[args.length - 1];
+      const id = "tab-" + ++browser.nextTabSeq;
+      browser.tabs.push({ id, url, private: priv });
+      return "0\n" + JSON.stringify({ tab: { id, url, private: priv } }) + "\n";
+    }
+    if (cmdline === "sevyn web tabs") {
       browser.tabsCalls += 1;
       return "0\n" + tabsOutput();
     }
-    if (cmdline.startsWith("sevyn browser close ")) {
-      browser.closes.push(cmdline.slice("sevyn browser close ".length));
-      return "0\nclosed\n";
+    if (cmdline.startsWith("sevyn web close-tab ")) {
+      const id = splitArgv(cmdline.slice("sevyn web close-tab ".length))[0];
+      browser.closes.push(id);
+      browser.tabs = browser.tabs.filter((t) => t.id !== id);
+      return "0\n" + JSON.stringify({ closed: id }) + "\n";
     }
     return "1\nunexpected command: " + cmdline;
   };
@@ -287,7 +306,7 @@ async function main() {
     console.log("FAILURES:", FAILURES);
     return 1;
   }
-  const { SevynIdFlow, parseAuthorizeUrl, parseCallback, parseTabs } = createRequire(
+  const { SevynIdFlow, parseAuthorizeUrl, parseCallback, parseWebTabs, parseOpenedTabId } = createRequire(
     import.meta.url,
   )(driverOut);
 
@@ -343,9 +362,21 @@ async function main() {
     parseCallback(`${CALLBACK}?state=s1`, CALLBACK).error === "incomplete",
   );
   check(
-    "parseTabs parses TAB lines",
-    parseTabs("TAB abc\tTitle\thttp://x/\nnoise\nTAB d2\t\t" + CALLBACK + "?code=c\n")
-      .length === 2,
+    "parseWebTabs parses webd JSON",
+    parseWebTabs(
+      JSON.stringify({
+        tabs: [
+          { id: "tab-1", url: "http://x/", private: true },
+          { id: "tab-2", url: CALLBACK + "?code=c", private: false },
+          { bogus: true },
+        ],
+      }),
+    ).length === 2,
+  );
+  check("parseWebTabs rejects garbage", parseWebTabs("TAB abc\tT\thttp://x/").length === 0);
+  check(
+    "parseOpenedTabId extracts the tab id",
+    parseOpenedTabId(JSON.stringify({ tab: { id: "tab-9" } })) === "tab-9",
   );
 
   // --- 1. create authorize URL ---------------------------------------
@@ -418,7 +449,10 @@ async function main() {
       location.startsWith(CALLBACK + "?code="),
       location,
     );
-    flow.onNavigationStateChange({ url: location, tabId: "tab-7" });
+    // A callback in some OTHER tab must never capture.
+    flow.onNavigationStateChange({ url: location, tabId: "tab-999" });
+    check("navstate: foreign tab ignored", flow.state === "loading", flow.state);
+    flow.onNavigationStateChange({ url: location, tabId: flow.authTabId });
     check("navstate: state done", flow.state === "done", flow.state);
     check(
       "navstate: transitions loading -> capturing -> done",
@@ -432,8 +466,16 @@ async function main() {
     );
     check("navstate: verified", flow.verified === true);
     check(
-      "navstate: tab closed",
-      browser.closes.includes("tab-7"),
+      "navstate: private tab opened via webd",
+      browser.opens.length > 0 &&
+        browser.opens[browser.opens.length - 1].startsWith(
+          "sevyn web open-tab --private ",
+        ),
+      JSON.stringify(browser.opens),
+    );
+    check(
+      "navstate: auth tab closed",
+      browser.closes.length > 0,
       JSON.stringify(browser.closes),
     );
     const mockState = await getMockState();
@@ -491,7 +533,13 @@ async function main() {
     // not title (DESIGN.md §2.2).
     await sleep(60);
     const pollsBefore = browser.tabsCalls;
-    browser.tabs = [{ id: "tab-9", title: "", url: location }];
+    // A foreign tab already sitting on a callback URL must not
+    // capture; only the auth tab landing there does.
+    browser.tabs.push({ id: "tab-foreign", url: location, private: false });
+    await sleep(80);
+    check("poll: foreign callback tab ignored", flow.state === "loading", flow.state);
+    const authTab = browser.tabs.find((t) => t.id === flow.authTabId);
+    authTab.url = location;
     await sleep(200);
     check("poll: state done", flow.state === "done", flow.state);
     check(
@@ -504,7 +552,7 @@ async function main() {
       browser.tabsCalls > pollsBefore,
       String(browser.tabsCalls),
     );
-    check("poll: tab closed", browser.closes.includes("tab-9"));
+    check("poll: auth tab closed", browser.closes.length > 0);
     const pollState = await getMockState();
     check(
       "poll: exchange called once",
@@ -533,7 +581,7 @@ async function main() {
     flow.start(false);
     const location = await fetchRedirect(flow.authorizeUrl);
     const wrong = location.replace(/state=[^&]+/, "state=AAAAAAAAAAAAAAAAAAAAAA");
-    flow.onNavigationStateChange({ url: wrong, tabId: "tab-1" });
+    flow.onNavigationStateChange({ url: wrong, tabId: flow.authTabId });
     check("mismatch: state error", flow.state === "error", flow.state);
     const mismatchState = await getMockState();
     check(
@@ -561,7 +609,7 @@ async function main() {
     const flow = new SevynIdFlow({ exec, pollMs: 25 });
     flow.start(false);
     const location = await fetchRedirect(flow.authorizeUrl);
-    flow.onNavigationStateChange({ url: location, tabId: "tab-1" });
+    flow.onNavigationStateChange({ url: location, tabId: flow.authTabId });
     check("idperror: state error", flow.state === "error", flow.state);
     const idpErrorState = await getMockState();
     check(
@@ -596,7 +644,7 @@ async function main() {
     const flow = new SevynIdFlow({ exec, pollMs: 25 });
     flow.start(false);
     const location = await fetchRedirect(flow.authorizeUrl);
-    flow.onNavigationStateChange({ url: location, tabId: "tab-1" });
+    flow.onNavigationStateChange({ url: location, tabId: flow.authTabId });
     check("exchangefail: state error", flow.state === "error", flow.state);
     const exchangeState = await getMockState();
     check(
@@ -625,7 +673,7 @@ async function main() {
     const flow = new SevynIdFlow({ exec, pollMs: 25 });
     flow.start(false);
     const location = await fetchRedirect(flow.authorizeUrl);
-    flow.onNavigationStateChange({ url: location, tabId: "tab-1" });
+    flow.onNavigationStateChange({ url: location, tabId: flow.authTabId });
     check("specialcode: state done", flow.state === "done", flow.state);
     const specialState = await getMockState();
     const specialParams = specialState.lastTokenParams || {};
@@ -668,8 +716,14 @@ async function main() {
     const exec = makeExec(binary, env);
     const flow = new SevynIdFlow({ exec, pollMs: 25 });
     flow.start(false);
+    const stopTabId = flow.authTabId;
     flow.stop();
     check("stop: state idle", flow.state === "idle", flow.state);
+    check(
+      "stop: private auth tab closed on cancel",
+      browser.closes.includes(stopTabId),
+      JSON.stringify(browser.closes),
+    );
     await sleep(120);
     const after = browser.tabsCalls;
     await sleep(120);
@@ -680,7 +734,30 @@ async function main() {
     );
   }
 
-  // --- 12. double nav-state captures once ------------------------------
+  // --- 12. webd down -> honest error, no Chromium fallback -------
+  {
+    await setMockMode("ok");
+    browser.failOpen = true;
+    const env = caseEnv("webddown");
+    const exec = makeExec(binary, env);
+    const flow = new SevynIdFlow({ exec, pollMs: 25 });
+    flow.start(false);
+    browser.failOpen = false;
+    check("webddown: state error", flow.state === "error", flow.state);
+    check(
+      "webddown: error names the Browser engine",
+      /Browser engine is not answering/.test(flow.errorMessage),
+      flow.errorMessage,
+    );
+    check(
+      "webddown: no Chromium verb was tried",
+      !exec.calls.some((c) => c.startsWith("sevyn browser")),
+      JSON.stringify(exec.calls),
+    );
+    flow.stop();
+  }
+
+  // --- 13. double nav-state captures once ------------------------------
   {
     await setMockMode("ok");
     const env = caseEnv("double");
@@ -688,8 +765,8 @@ async function main() {
     const flow = new SevynIdFlow({ exec, pollMs: 25 });
     flow.start(false);
     const location = await fetchRedirect(flow.authorizeUrl);
-    flow.onNavigationStateChange({ url: location, tabId: "tab-1" });
-    flow.onNavigationStateChange({ url: location, tabId: "tab-1" });
+    flow.onNavigationStateChange({ url: location, tabId: flow.authTabId });
+    flow.onNavigationStateChange({ url: location, tabId: flow.authTabId });
     check("double: state done", flow.state === "done", flow.state);
     const doubleState = await getMockState();
     check(

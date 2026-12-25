@@ -45,6 +45,7 @@ WebKitNavigationAction *webkit_navigation_policy_decision_get_navigation_action(
 WebKitURIRequest *webkit_navigation_action_get_request(WebKitNavigationAction *action);
 WebKitWebsitePolicies *webkit_website_policies_new_with_policies(
     const char *first_policy_name, ...);
+void webkit_policy_decision_ignore(WebKitPolicyDecision *decision);
 void webkit_policy_decision_use_with_policies(WebKitPolicyDecision *decision,
                                               WebKitWebsitePolicies *policies);
 
