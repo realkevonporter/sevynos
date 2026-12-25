@@ -168,6 +168,35 @@ class FabricRuntime {
   __attribute__((weak)) void setTextInputActiveCallback(
       TextInputActiveCallback callback);
 
+  // Host clipboard for Fabric TextInput copy/cut/paste: the SAME
+  // Wayland selection (or headless string) Sevyn.clipboardRead/Write
+  // and the Clipboard TurboModule use, so text copied in a Fabric
+  // field pastes in legacy/Browser/other apps and vice versa.
+  // Write returns whether the copy landed. Set by the host right
+  // after createFabricRuntime; unset = copy/paste are honest no-ops.
+  using ClipboardReadCallback = std::function<std::string()>;
+  using ClipboardWriteCallback = std::function<bool(const std::string&)>;
+  __attribute__((weak)) void setClipboardCallbacks(
+      ClipboardReadCallback read, ClipboardWriteCallback write);
+
+  // Right-click TextInput context menu: Fabric asks the host to open
+  // a Genesis inline popup (items are id/label/disabled triples);
+  // the host routes the pick back through handleTextMenuPick before
+  // any JS onMenuPick handler sees it. Returns whether it opened.
+  struct TextMenuItem {
+    std::string id;
+    std::string label;
+    bool disabled = false;
+  };
+  using TextMenuCallback =
+      std::function<bool(int x, int y, const std::vector<TextMenuItem>&)>;
+  __attribute__((weak)) void setTextMenuCallback(TextMenuCallback callback);
+  // Consume a Genesis menu pick/dismiss for a pending TextInput
+  // menu. True = consumed (host must not forward to JS handlers).
+  __attribute__((weak)) bool handleTextMenuPick(
+      const std::string& menu, const std::string& item);
+  __attribute__((weak)) bool handleTextMenuDismiss(const std::string& menu);
+
   // Feed one raw Genesis pointer event to Fabric (B1c, press only).
   // `type` is the host's pointer type ("button" / "motion" from
   // Wayland, "down" / "up" / "move" from a headless input file);
@@ -234,9 +263,9 @@ class FabricRuntime {
   // `pressed` is key-down (key-up carries no text and is ignored);
   // the booleans are the modifier state at the event. Only the
   // focused TextInput consumes the key (typing, Backspace/Delete,
-  // arrows/Home/End, Enter to submit); with no field focused the
-  // call is a no-op. Ctrl/Alt/Meta suppress typing (shortcuts are
-  // a gap — see sevyn-text-input.h). Runs on the JS thread; throws
+  // arrows/Home/End, Enter to submit, Ctrl/Cmd+A/C/X/V clipboard,
+  // Shift-selection, Ctrl word-jump); with no field focused the
+  // call is a no-op. Alt suppresses typing. Runs on the JS thread; throws
   // nothing the host does not catch.
   __attribute__((weak)) void dispatchKey(
       uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta);

@@ -75,19 +75,33 @@ INPUT="$WORK/input.txt"
 cat >"$INPUT" <<'EOF'
 1000 tap 400 38
 1200 type hello@sevyn.test
-2100 key 28 down 0
-2200 key 28 up 0
-2600 tap 400 98
-2800 type secret1
-3500 key 28 down 0
-3600 key 28 up 0
+2100 key 30 down 0 ctrl
+2150 key 30 up 0 ctrl
+2200 key 46 down 0 ctrl
+2250 key 46 up 0 ctrl
+2300 key 45 down 0 ctrl
+2350 key 45 up 0 ctrl
+2400 key 47 down 0 ctrl
+2450 key 47 up 0 ctrl
+2600 key 28 down 0
+2700 key 28 up 0
+3000 tap 400 98
+3200 key 47 down 0 ctrl
+3250 key 47 up 0 ctrl
+3300 key 30 down 0 ctrl
+3350 key 30 up 0 ctrl
+3400 key 45 down 0 ctrl
+3450 key 45 up 0 ctrl
+3600 type secret1
+4300 key 28 down 0
+4400 key 28 up 0
 EOF
 
 # --- Run the host headless ---
 LOG="$WORK/host.log"
 "$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 500 \
   --app rn-fabric-textinput --name "Fabric TextInput" --color "#5B5BD6" --glyph T \
-  --headless --headless-seconds 8 --headless-input "$INPUT" >"$LOG" 2>&1 || {
+  --headless --headless-seconds 9 --headless-input "$INPUT" >"$LOG" 2>&1 || {
   echo "error: host exited non-zero; log:" >&2; cat "$LOG" >&2; exit 1; }
 
 # --- Assertions (each is a hard failure when absent) ---
@@ -108,6 +122,8 @@ grep -q "HOST headless ops " "$LOG" || fail "no headless ops (mount did not pres
 # Focus + submit: the tap focused a field, Enter submitted one.
 grep -q "SEVYN_TEXTINPUT focus" "$LOG" || fail "no SEVYN_TEXTINPUT focus (tap did not focus a field)"
 grep -q "SEVYN_TEXTINPUT submit" "$LOG" || fail "no SEVYN_TEXTINPUT submit (Enter did not submit)"
+grep -q "SEVYN_TEXTINPUT copy len=16 ok=1" "$LOG" || fail "no copy len=16 (Ctrl+A/C did not copy the email)"
+grep -q "SEVYN_TEXTINPUT paste len=16" "$LOG" || fail "no paste len=16 (Ctrl+X/V round-trip failed)"
 # The typed email committed through onChangeText into JS state: the
 # "Typed:" status Text mirrors it (and the field itself renders it).
 grep -q "hello@sevyn.test" "$LOG" || fail "no hello@sevyn.test in headless ops (typed text did not commit)"
