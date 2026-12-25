@@ -868,6 +868,8 @@ jobs:
         run: python3 v2/update/test-s4-services.py
       - name: Run the CLI Bluetooth tests (mock bluetoothctl)
         run: python3 v2/update/test-bluetooth.py
+      - name: Run the Bluetooth input.conf staging tests (UserspaceHID/uhid; no image build)
+        run: python3 v2/image/test-bluetooth-input-conf.py
       - name: Run the CLI Wi-Fi connect-reporting tests (mock wpa_cli)
         run: python3 v2/update/test-wifi.py
       - name: Run the CLI wired DHCP tests (fake sysfs + mock udhcpc)
