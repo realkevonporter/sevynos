@@ -96,12 +96,19 @@ DEFAULT_PACKS = {
 }
 
 
-# Simulator default pack: baked in once the first simulator pack
-# is built by CI and hosted (constants PR, same sequence as the
-# ARM pack). Until then install-pack --simulator with no source
-# fails honestly instead of pointing at a pack that does not
-# exist; a custom source + --sha256 always works (CI/dev).
-DEFAULT_SIMULATOR_PACKS = {}
+# Simulator default pack 1.0.0: CI boot-simulator pack
+# (PR #765, KVM boot-to-lock + apps-ready green 2026-12-25),
+# hosted on the KVM box like the ARM pack. Keep in sync with
+# sevyn.c SIM_DEFAULT_PACK_* — test-emulator.py asserts.
+DEFAULT_SIMULATOR_PACKS = {
+    "x86_64": {
+        "version": "1.0.0",
+        "url": "https://api.sevynos.org/packs/"
+               "phone-simulator-pack-1.0.0-x86_64.tar.gz",
+        "sha256": "a166a70887d720c7c76d4214e13ef2c19e1b62cbdccccf19e4f230c8361f23b7",
+        "sizeBytes": 371374998,
+    },
+}
 
 
 def default_pack(machine=None, kind="emulator"):
