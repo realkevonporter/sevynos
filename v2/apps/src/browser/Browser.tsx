@@ -230,13 +230,22 @@ export function Browser(): React.ReactElement {
   const [extensions, setExtensions] = React.useState<Extension[]>([]);
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
   const [pwa, setPwa] = React.useState<PwaManifest | null>(null);
+  const [pwaBusy, setPwaBusy] = React.useState(false);
+  const [pwaError, setPwaError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [findText, setFindText] = React.useState("");
   const [findResult, setFindResult] = React.useState<{
     matches: number;
     active: number;
   } | null>(null);
-  const [sidebar, setSidebar] = React.useState(true);
+  // A PWA window (Add to Dock) is this same Browser bundle under a
+  // pwa-* app id: standalone means no sidebar by default and no
+  // nested Add to Dock; navigation chrome stays for safety.
+  const isPwaWindow =
+    typeof Sevyn !== "undefined" &&
+    typeof Sevyn.appId === "string" &&
+    Sevyn.appId.startsWith("pwa-");
+  const [sidebar, setSidebar] = React.useState(!isPwaWindow);
   const findSeqRef = React.useRef(0);
   // A launch path delivered before the engine/tab is ready
   // (fresh launch to a captive-portal sign-in page): held until
@@ -556,18 +565,37 @@ export function Browser(): React.ReactElement {
 
   async function openPwaSheet() {
     if (!active) return;
-    const m = await client().pwaManifest(active.id);
-    if (m) setPwa(m);
-    else flash("This site isn't an installable web app");
+    try {
+      const m = await client().pwaManifest(active.id);
+      if (m) {
+        setPwaError(null);
+        setPwa(m);
+      } else flash("This site isn't an installable web app");
+    } catch (e) {
+      Sevyn.log("BROWSER pwa-manifest failed err=" + String(e));
+      flash(
+        "Couldn't check this site — " +
+          (e instanceof Error ? e.message : String(e)),
+      );
+    }
   }
 
   async function installPwa() {
-    if (!active || !pwa) return;
-    const installed = await client().pwaInstall(active.id);
-    setPwa(null);
-    if (installed) {
-      Sevyn.log("BROWSER pwa-install " + installed.name);
+    if (!active || !pwa || pwaBusy) return;
+    setPwaBusy(true);
+    setPwaError(null);
+    try {
+      const installed = await client().pwaInstall(active.id);
+      setPwa(null);
+      Sevyn.log("BROWSER pwa-install " + installed.id);
       flash(installed.name + " added to the Dock");
+    } catch (e) {
+      // Keep the sheet open with the real error — never the old
+      // silent close that made Add to Dock look dead.
+      Sevyn.log("BROWSER pwa-install failed err=" + String(e));
+      setPwaError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPwaBusy(false);
     }
   }
 
@@ -1641,7 +1669,7 @@ export function Browser(): React.ReactElement {
                   ? "Private — nothing is saved"
                   : "Start Page")}
           </Text>
-          {active?.pwaInstallable ? (
+          {active?.pwaInstallable && !isPwaWindow ? (
             <Pressable onPress={openPwaSheet} style={{ paddingHorizontal: 8 }}>
               <Text style={{ fontSize: 12, fontWeight: "600", color: p.accentText }}>
                 Add to Dock
@@ -1761,13 +1789,13 @@ export function Browser(): React.ReactElement {
                 lineHeight: 20,
               }}
             >
-              {pwa.name} will open in its own window like a SevynOS app — offline support,
-              notifications, no browser chrome.
+              {pwa.name} will get its own Dock icon and open in its own
+              window at {hostOf(pwa.startUrl)}.
             </Text>
             {[
-              "Notifications — only with your permission",
-              "Storage — isolated from other sites",
+              "Opens straight to " + pwa.startUrl,
               "Updates — straight from " + hostOf(pwa.startUrl),
+              "Remove it any time like other apps",
             ].map((line) => (
               <View key={line} style={{ marginTop: 7 }}>
                 {glyphLabel("checkmark-circle-outline", line, {
@@ -1776,11 +1804,26 @@ export function Browser(): React.ReactElement {
                 })}
               </View>
             ))}
+            {pwaError ? (
+              <Text
+                style={{
+                  fontSize: 13,
+                  color: "#e5484d",
+                  marginTop: 14,
+                  lineHeight: 18,
+                }}
+              >
+                Couldn't add it — {pwaError}
+              </Text>
+            ) : null}
             <View
               style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 20 }}
             >
               <Pressable
-                onPress={() => setPwa(null)}
+                onPress={() => {
+                  setPwa(null);
+                  setPwaError(null);
+                }}
                 style={{
                   paddingHorizontal: 16,
                   paddingVertical: 9,
@@ -1792,15 +1835,17 @@ export function Browser(): React.ReactElement {
               </Pressable>
               <Pressable
                 onPress={installPwa}
+                disabled={pwaBusy}
                 style={{
                   paddingHorizontal: 16,
                   paddingVertical: 9,
                   borderRadius: 9,
                   backgroundColor: p.accent,
+                  opacity: pwaBusy ? 0.6 : 1,
                 }}
               >
                 <Text style={{ fontSize: 14, fontWeight: "600", color: p.onAccent }}>
-                  Add to Dock
+                  {pwaBusy ? "Adding…" : "Add to Dock"}
                 </Text>
               </Pressable>
             </View>

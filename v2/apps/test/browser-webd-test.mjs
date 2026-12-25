@@ -11,7 +11,7 @@
 //   node test/browser-webd-test.mjs
 
 import assert from "node:assert/strict";
-import { chooseEngine, quoteArg } from "../src/browser/webd.ts";
+import { CliWebdClient, chooseEngine, quoteArg } from "../src/browser/webd.ts";
 
 let passed = 0;
 function check(name, fn) {
@@ -55,6 +55,62 @@ check("silent daemon is down in production, never fixture", () => {
 });
 check("fixture only under explicit dev preview", () => {
   assert.equal(chooseEngine(false, true), "mock");
+});
+
+// PWA Add to Dock: daemon errors must throw with the real reason,
+// never collapse into the silent null that made the button look dead.
+async function checkAsync(name, fn) {
+  await fn();
+  passed++;
+  console.log("ok - " + name);
+}
+function stubExec(replies) {
+  const calls = [];
+  globalThis.Sevyn = {
+    execAsync: async (cmd) => {
+      calls.push(cmd);
+      const reply = replies.shift();
+      if (reply === undefined) throw new Error("unexpected exec: " + cmd);
+      return reply;
+    },
+    log: () => {},
+  };
+  return calls;
+}
+await checkAsync("pwaInstall daemon error throws", async () => {
+  stubExec(['1\n{"error":"bad-manifest: start_url must be https"}']);
+  await assert.rejects(
+    () => new CliWebdClient().pwaInstall("tab-1"),
+    /start_url must be https/,
+  );
+});
+await checkAsync("pwaInstall installs bundle through appd", async () => {
+  const calls = stubExec([
+    '0\n{"bundle":{"id":"pwa-x-1","name":"X","path":"/data/browser/pwa/pwa-x-1.sevyn"}}',
+    "0\ninstalled /data/browser/pwa/pwa-x-1.sevyn",
+  ]);
+  const installed = await new CliWebdClient().pwaInstall("tab-1");
+  assert.deepEqual(installed, { id: "pwa-x-1", name: "X" });
+  assert.match(calls[1], /^sevyn app install "/);
+});
+await checkAsync("pwaInstall appd refusal throws", async () => {
+  stubExec([
+    '0\n{"bundle":{"id":"pwa-x-1","name":"X","path":"/data/pwa.sevyn"}}',
+    "1\nERR app is running",
+  ]);
+  await assert.rejects(
+    () => new CliWebdClient().pwaInstall("tab-1"),
+    /app is running/,
+  );
+});
+await checkAsync("pwaManifest not-installable is null, other errors throw", async () => {
+  stubExec(['1\n{"error":"not-installable"}']);
+  assert.equal(await new CliWebdClient().pwaManifest("tab-1"), null);
+  stubExec(['3\n{"error":"daemon-not-running"}']);
+  await assert.rejects(
+    () => new CliWebdClient().pwaManifest("tab-1"),
+    /daemon-not-running/,
+  );
 });
 
 console.log(passed + " checks passed");

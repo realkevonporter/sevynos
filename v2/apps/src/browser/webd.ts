@@ -61,12 +61,12 @@ export interface Extension {
 }
 export interface PwaManifest {
   name: string;
-  shortName?: string;
+  shortName?: string | null;
   startUrl: string;
   scope: string;
-  themeColor?: string;
-  iconUrl?: string;
-  display: "standalone" | "minimal-ui" | "browser";
+  themeColor?: string | null;
+  iconUrl?: string | null;
+  display: "standalone" | "minimal-ui" | "browser" | "fullscreen";
 }
 export interface PageContent {
   // Mock-only surface payload. With the real daemon the page is a
@@ -110,7 +110,7 @@ export interface WebdClient {
   grantExtensionSite(id: string, host: string): Promise<Extension[]>;
   revokeExtensionSite(id: string, host: string): Promise<Extension[]>;
   pwaManifest(id: string): Promise<PwaManifest | null>;
-  pwaInstall(id: string): Promise<{ id: string; name: string } | null>;
+  pwaInstall(id: string): Promise<{ id: string; name: string }>;
 }
 
 // --- CLI transport -------------------------------------------------
@@ -306,14 +306,41 @@ export class CliWebdClient implements WebdClient {
     return data?.extensions ?? [];
   }
   async pwaManifest(id: string) {
-    const { data } = await verb<{ manifest?: PwaManifest }>(["pwa-manifest", id]);
-    return data?.manifest ?? null;
+    const { code, data } = await verb<{
+      manifest?: PwaManifest;
+      error?: string;
+    }>(["pwa-manifest", id]);
+    if (data?.manifest) return data.manifest;
+    // null means exactly one thing: this site is not installable.
+    // Every other daemon failure throws with its real reason —
+    // swallowing it into null is what made Add to Dock look dead.
+    if (data?.error === "not-installable") return null;
+    throw new Error(data?.error ?? "pwa-manifest failed (" + code + ")");
   }
   async pwaInstall(id: string) {
-    const { data } = await verb<{ installed?: { id: string; name: string } }>([
-      "pwa-install",
-      id,
-    ]);
-    return data?.installed ?? null;
+    // Step 1: webd validates the tab's real manifest and packages
+    // a .sevyn user bundle (Browser hbc + manifest pwa block).
+    const { code, data } = await verb<{
+      bundle?: { id: string; name: string; path: string };
+      error?: string;
+    }>(["pwa-install", id]);
+    if (code !== 0 || !data?.bundle)
+      throw new Error(data?.error ?? "pwa-install failed (" + code + ")");
+    // Step 2: install through appd, which owns the registry, the
+    // signature policy and EVENT INSTALLED (dock updates live).
+    // webd runs as the unprivileged browser user and never writes
+    // the registry itself.
+    const raw = await Sevyn.execAsync(
+      "sevyn app install " + quoteArg(data.bundle.path),
+    );
+    const nl = raw.indexOf("\n");
+    const installCode = nl < 0 ? -1 : parseInt(raw.slice(0, nl), 10);
+    const out = nl < 0 ? raw : raw.slice(nl + 1);
+    if (installCode !== 0 || out.startsWith("ERR"))
+      throw new Error(
+        out.trim().replace(/^ERR\s*/, "") ||
+          "app install failed (" + installCode + ")",
+      );
+    return { id: data.bundle.id, name: data.bundle.name };
   }
 }
