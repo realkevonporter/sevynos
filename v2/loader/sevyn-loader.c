@@ -1921,6 +1921,12 @@ static int cmd_install(const char *bundle_path)
         }
         /* tmp_dir is now the app dir; do not delete it in cleanup. */
         tmp_dir[0] = '\0';
+        /* mkdtemp made tmp_dir 0700; the installed app dir must be
+         * traversable by unprivileged daemons (webd as sevyn-web
+         * reads browser/app.hbc for PWA Add to Dock). */
+        if (chmod(dest, 0755) != 0)
+            log_line("LOADER install warning: chmod %s: %s", dest,
+                     strerror(errno));
         if (backup)
             rm_rf(backup); /* backup is the stack bak_tmpl buffer: no free */
         /* Update the registry. */

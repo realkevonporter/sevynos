@@ -269,6 +269,9 @@ def main():
     rc, out = run_loader(env, "install", str(b1))
     check("install unsigned app", rc == 0 and "LOADER installed files 1.0.0" in out, out)
     check("app dir exists", (apps / "files" / "app.hbc").exists())
+    check("app dir mode 0755 (webd can traverse)",
+          (apps / "files").stat().st_mode & 0o777 == 0o755,
+          oct((apps / "files").stat().st_mode))
     reg = json.loads((apps / "registry.json").read_text())
     check("registry has files", len(reg["apps"]) == 1 and reg["apps"][0]["id"] == "files")
     check("registry protected=false for normal app",

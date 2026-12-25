@@ -6,6 +6,7 @@
 #include "pwa.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -354,11 +355,14 @@ int pwa_validate_manifest(const Json *manifest, PwaApp *out,
 /* --- bundle writer (stored zip) ---------------------------------- */
 
 static unsigned char *read_file_cap(const char *path, size_t cap,
-                                    size_t *len_out)
+                                    size_t *len_out, int *errno_out)
 {
     FILE *f = fopen(path, "rb");
-    if (!f)
+    if (!f) {
+        *errno_out = errno;
         return NULL;
+    }
+    *errno_out = 0;
     unsigned char *buf = malloc(cap + 1);
     if (!buf) {
         fclose(f);
@@ -398,10 +402,17 @@ int pwa_write_bundle(const PwaApp *app, const char *browser_hbc_path,
                      char *err, size_t errcap)
 {
     size_t hbc_len = 0;
+    int read_errno = 0;
     unsigned char *hbc = read_file_cap(browser_hbc_path,
-                                       64u * 1024 * 1024, &hbc_len);
+                                       64u * 1024 * 1024, &hbc_len,
+                                       &read_errno);
     if (!hbc) {
-        snprintf(err, errcap, "browser bundle unavailable");
+        if (read_errno)
+            snprintf(err, errcap, "browser bundle unavailable (%s: %s)",
+                     browser_hbc_path, strerror(read_errno));
+        else
+            snprintf(err, errcap, "browser bundle unavailable (%s)",
+                     browser_hbc_path);
         return -1;
     }
     char bundle_hash[65];
