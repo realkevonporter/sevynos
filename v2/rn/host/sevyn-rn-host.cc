@@ -5806,11 +5806,17 @@ void RnHost::drainMenuEventQueue() {
       std::string menu = menuEventField(line, "menu");
       if (menu.empty())
         continue;
-      if (event == "menu-picked" && hasMenuPickHandler_) {
+      if (event == "menu-picked" && fabric_ &&
+          fabric_->handleTextMenuPick(menu, menuEventField(line, "item"))) {
+        // Consumed by the Fabric TextInput context menu.
+      } else if (event == "menu-picked" && hasMenuPickHandler_) {
         jsi::Object ev(rt);
         ev.setProperty(rt, "menu", menu.c_str());
         ev.setProperty(rt, "item", menuEventField(line, "item").c_str());
         menuPickHandler_->call(rt, ev);
+      } else if (event == "menu-dismissed" && fabric_ &&
+                 fabric_->handleTextMenuDismiss(menu)) {
+        // Consumed by the Fabric TextInput context menu.
       } else if (event == "menu-dismissed" && hasMenuDismissHandler_) {
         jsi::Object ev(rt);
         ev.setProperty(rt, "menu", menu.c_str());
@@ -6399,6 +6405,8 @@ void RnHost::parsePointerModifiers(std::istringstream& es, HeadlessEvent& hev) {
     if (token == "ctrl") hev.ctrl = true;
     if (token == "meta" || token == "super") hev.meta = true;
     if (token == "alt") hev.alt = true;
+    if (token == "right") hev.code = 3;
+    if (token == "middle") hev.code = 2;
   }
 }
 
@@ -6471,6 +6479,7 @@ void RnHost::loadHeadlessInput() {
       up.ctrl = down.ctrl;
       up.meta = down.meta;
       up.alt = down.alt;
+      up.code = down.code;
       headlessEvents_.push_back(down);
       headlessEvents_.push_back(up);
     } else if (kind == "scroll") {
@@ -6527,6 +6536,14 @@ void RnHost::loadHeadlessInput() {
       hev.isPointer = false;
       hev.pressed = action == "down";
       hev.shift = shift != 0;
+      // Optional trailing modifier tokens: `key 30 down 0 ctrl`.
+      std::string token;
+      while (es >> token) {
+        if (token == "shift") hev.shift = true;
+        if (token == "ctrl") hev.ctrl = true;
+        if (token == "meta" || token == "super") hev.meta = true;
+        if (token == "alt") hev.alt = true;
+      }
       headlessEvents_.push_back(hev);
     } else if (kind == "type") {
       // The rest of the event (up to ';' or end of line) is the text.
@@ -6596,12 +6613,13 @@ void RnHost::fireDueHeadlessInput() {
       modifiers.onKey(29, ev.ctrl);   // KEY_LEFTCTRL
       modifiers.onKey(56, ev.alt);    // KEY_LEFTALT
       modifiers.onKey(125, ev.meta);  // KEY_LEFTMETA (Super / Cmd)
-      dispatchPointer(ev.type, ev.x, ev.y, /*button=*/1, ev.pressed, modifiers);
+      dispatchPointer(ev.type, ev.x, ev.y, ev.code ? ev.code : 1, ev.pressed, modifiers);
     } else {
-      // Headless `key` lines carry shift only (no per-side
-      // keycodes, no Ctrl/Alt/Super) — the snapshot is shift-only.
       KeyModifiers modifiers;
       modifiers.setShift(ev.shift);
+      modifiers.onKey(29, ev.ctrl);
+      modifiers.onKey(56, ev.alt);
+      modifiers.onKey(125, ev.meta);
       dispatchKey(ev.code, ev.pressed, modifiers);
     }
   }
@@ -6945,6 +6963,43 @@ int RnHost::run() {
     // Ctrl+arrows word-jumping instead of snapping the window.
     fabric_->setTextInputActiveCallback(
         [this](bool active) { setTextInputActive(active); });
+    // Fabric TextInput clipboard: the same Wayland selection /
+    // headless string as Sevyn.clipboardRead/Write, so copy/paste
+    // round-trips across Fabric, legacy, Browser and other apps.
+    fabric_->setClipboardCallbacks(
+        [this]() {
+          return wayland_ ? wayland_->clipboardText() : headlessClipboard_;
+        },
+        [this](const std::string& text) {
+          if (wayland_)
+            return wayland_->setClipboardText(text);
+          headlessClipboard_ = text;
+          return true;
+        });
+    // Right-click TextInput menu via the Genesis inline popup;
+    // picks route back through Fabric before JS onMenuPick.
+    fabric_->setTextMenuCallback(
+        [this](int x, int y,
+               const std::vector<sevyn::fabric::FabricRuntime::TextMenuItem>&
+                   items) {
+          if (!runtimeControl_)
+            return false;
+          std::vector<MenuItem> menuItems;
+          for (const auto& item : items) {
+            MenuItem mi;
+            mi.id = item.id;
+            mi.label = item.label;
+            mi.disabled = item.disabled;
+            menuItems.push_back(std::move(mi));
+          }
+          std::string error;
+          if (!runtimeControl_->menuOpenInline(
+                  menuItemsJson(menuItems), x, y, error)) {
+            logLine("MENU text-input inline failed: %s", error.c_str());
+            return false;
+          }
+          return true;
+        });
     // Bundled fonts for the Fabric measurement painter (the Wayland
     // painters loaded the same dir above, or — headless — there are
     // no Wayland painters and this is the only load). Before the

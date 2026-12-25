@@ -285,6 +285,11 @@ struct FabricRuntime::Impl {
   // Gap unit 18: the host's text-input-active report, wired to the
   // sessions' focus-change hook by setTextInputActiveCallback.
   TextInputActiveCallback textInputActiveCallback;
+  ClipboardReadCallback clipboardRead;
+  ClipboardWriteCallback clipboardWrite;
+  TextMenuCallback textMenu;
+  // Tag of the field whose context menu is open (0 = none).
+  facebook::react::Tag textMenuTag = 0;
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
@@ -588,7 +593,9 @@ void focusTextInput(FabricRuntime::Impl& impl, facebook::react::Tag tag) {
   auto root = currentRoot(impl.scheduler->getUIManager().get());
   auto node = findNodeByTag(root, tag);
   const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
-  if (props == nullptr || !props->editable || props->readOnly)
+  // Read-only fields still focus: selection + copy work there,
+  // editing stays gated in the key/menu handlers.
+  if (props == nullptr)
     return;
   auto sessions = impl.textInputSessions;
   if (sessions->isFocused(tag))
@@ -642,6 +649,126 @@ void blurTextInput(FabricRuntime::Impl& impl, facebook::react::Tag tag) {
 void blurFocusedTextInput(FabricRuntime::Impl& impl) {
   if (auto tag = impl.textInputSessions->focusedTag())
     blurTextInput(impl, *tag);
+}
+
+// --- TextInput clipboard / selection (shared by keys + menu) --------
+// Selection text: the selected range, or the WHOLE value when the
+// caret is collapsed (the legacy renderer's selectionTextFor rule —
+// Ctrl+C with no selection copies the field, never nothing).
+std::string selectionTextOf(const TextInputSession& session) {
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  if (lo == hi)
+    return session.text;
+  return session.text.substr(lo, hi - lo);
+}
+
+bool copySelection(FabricRuntime::Impl& impl, const TextInputSession& session) {
+  if (!impl.clipboardWrite)
+    return false;
+  std::string text = selectionTextOf(session);
+  if (text.empty())
+    return false;
+  bool ok = impl.clipboardWrite(text);
+  // Length only — clipboard contents are never logged.
+  logLine("SEVYN_TEXTINPUT copy len=%zu ok=%d", text.size(), ok ? 1 : 0);
+  return ok;
+}
+
+// Delete the selection (or whole value when collapsed, matching
+// copy's whole-value rule). Caller fires onChange.
+bool deleteSelectionOrAll(TextInputSession& session) {
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  if (lo == hi) {
+    if (session.text.empty())
+      return false;
+    lo = 0;
+    hi = session.text.size();
+  }
+  session.text.erase(lo, hi - lo);
+  session.cursor = lo;
+  session.anchor = lo;
+  return true;
+}
+
+// Paste clipboard text replacing the selection. Single-line strips
+// CR/LF runs (legacy rule); maxLength truncates by code point.
+bool pasteInto(
+    FabricRuntime::Impl& impl, const SevynTextInputProps& props,
+    TextInputSession& session) {
+  if (!impl.clipboardRead)
+    return false;
+  std::string text = impl.clipboardRead();
+  if (text.empty()) {
+    logLine("SEVYN_TEXTINPUT paste: clipboard empty");
+    return false;
+  }
+  if (!props.multiline) {
+    std::string stripped;
+    stripped.reserve(text.size());
+    for (char c : text)
+      if (c != '\r' && c != '\n')
+        stripped += c;
+    text = std::move(stripped);
+    if (text.empty())
+      return false;
+  }
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  size_t kept = utf8CodePointCount(session.text) -
+      utf8CodePointCount(session.text.substr(lo, hi - lo));
+  if ((int)kept >= props.maxLength)
+    return false;
+  size_t room = (size_t)props.maxLength - kept;
+  if (utf8CodePointCount(text) > room)
+    text = text.substr(0, utf8ByteOffsetForCodePoint(text, room));
+  session.text.erase(lo, hi - lo);
+  session.text.insert(lo, text);
+  session.cursor = lo + text.size();
+  session.anchor = session.cursor;
+  logLine("SEVYN_TEXTINPUT paste len=%zu", text.size());
+  return true;
+}
+
+bool isWordByte(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+}
+size_t wordStartBefore(const std::string& text, size_t pos) {
+  while (pos > 0 && !isWordByte((unsigned char)text[pos - 1]))
+    pos = utf8PrevCodePoint(text, pos);
+  while (pos > 0 && isWordByte((unsigned char)text[pos - 1]))
+    pos = utf8PrevCodePoint(text, pos);
+  return pos;
+}
+size_t wordEndAfter(const std::string& text, size_t pos) {
+  while (pos < text.size() && !isWordByte((unsigned char)text[pos]))
+    pos = utf8NextCodePoint(text, pos);
+  while (pos < text.size() && isWordByte((unsigned char)text[pos]))
+    pos = utf8NextCodePoint(text, pos);
+  return pos;
+}
+
+// Fire onChange + represent after a clipboard edit.
+void commitTextEdit(
+    FabricRuntime::Impl& impl,
+    const facebook::react::ShadowNode& node, TextInputSession& session) {
+  session.eventCount++;
+  fireTextInputEvent(
+      node, session, session.text,
+      &facebook::react::TextInputEventEmitter::onChange);
+  if (impl.delegate)
+    impl.delegate->represent();
+}
+void commitSelection(
+    FabricRuntime::Impl& impl,
+    const facebook::react::ShadowNode& node, TextInputSession& session) {
+  fireTextInputEvent(
+      node, session, session.text,
+      &facebook::react::TextInputEventEmitter::onSelectionChange);
+  if (impl.delegate)
+    impl.delegate->represent();
 }
 
 // A folly::dynamic number as an int: JS numbers arrive as int64 or
@@ -862,11 +989,51 @@ void handleTextInputKey(
     sessions->clearFocus();
     return;
   }
-  if (!props->editable || props->readOnly)
-    return;
   auto* session = sessions->sessionFor(*focused);
   if (session == nullptr)
     return;
+  const bool canEdit = props->editable && !props->readOnly;
+  // Clipboard chords (Ctrl or Cmd): A select-all, C copy, X cut,
+  // V paste; Ctrl+Insert copy, Shift+Insert paste. Copy/select-all
+  // work read-only; cut/paste need an editable field. This was the
+  // reported break: every Ctrl chord fell into the gap return below.
+  if ((ctrl || meta) && !alt) {
+    if (key == 30) { // A
+      session->anchor = 0;
+      session->cursor = session->text.size();
+      commitSelection(impl, *node, *session);
+      return;
+    }
+    if (key == 46 || key == 110) { // C / Insert
+      copySelection(impl, *session);
+      return;
+    }
+    if (key == 45) { // X
+      if (canEdit && copySelection(impl, *session) &&
+          deleteSelectionOrAll(*session))
+        commitTextEdit(impl, *node, *session);
+      return;
+    }
+    if (key == 47) { // V
+      if (canEdit && pasteInto(impl, *props, *session))
+        commitTextEdit(impl, *node, *session);
+      return;
+    }
+    if (key != 105 && key != 106 && key != 102 && key != 107)
+      return; // other Ctrl/Cmd chords: never typed
+    // Ctrl+arrows/Home/End fall through to caret movement below.
+  }
+  if (shift && key == 110) { // Shift+Insert paste
+    if (canEdit && pasteInto(impl, *props, *session))
+      commitTextEdit(impl, *node, *session);
+    return;
+  }
+  if (shift && key == 111) { // Shift+Delete cut
+    if (canEdit && copySelection(impl, *session) &&
+        deleteSelectionOrAll(*session))
+      commitTextEdit(impl, *node, *session);
+    return;
+  }
   // evdev codes (linux/input-event-codes.h): Enter 28, Backspace 14,
   // Delete 111, Left 105, Right 106, Home 102, End 107. Tab (15) is
   // not a text key and falls through to the no-op below (focus
@@ -889,11 +1056,11 @@ void handleTextInputKey(
     }
     return;
   }
-  if (ctrl || alt || meta)
-    return; // shortcuts (Ctrl+A/C/V/...) are a gap
+  if (alt)
+    return; // Alt chords are never typed
   bool modified = false;
   bool caretMoved = false;
-  if (key == 14) { // Backspace
+  if (key == 14 && canEdit) { // Backspace
     size_t lo = std::min(session->anchor, session->cursor);
     size_t hi = std::max(session->anchor, session->cursor);
     if (lo != hi) {
@@ -914,7 +1081,7 @@ void handleTextInputKey(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onChange);
     modified = true;
-  } else if (key == 111) { // Delete (forward)
+  } else if (key == 111 && canEdit) { // Delete (forward)
     size_t lo = std::min(session->anchor, session->cursor);
     size_t hi = std::max(session->anchor, session->cursor);
     if (lo != hi) {
@@ -935,32 +1102,37 @@ void handleTextInputKey(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onChange);
     modified = true;
-  } else if (key == 105) { // Left
-    if (session->cursor > 0) {
-      session->cursor = utf8PrevCodePoint(session->text, session->cursor);
-      session->anchor = session->cursor;
+  } else if (key == 105 || key == 106 || key == 102 || key == 107) {
+    // Caret movement: Shift extends the selection from the anchor,
+    // Ctrl jumps by word (Home/End: value start/end), plain arrows
+    // collapse a selection to its edge before moving.
+    size_t target = session->cursor;
+    if (key == 102)
+      target = 0;
+    else if (key == 107)
+      target = session->text.size();
+    else if (key == 105) {
+      if (!shift && session->anchor != session->cursor)
+        target = std::min(session->anchor, session->cursor);
+      else if (ctrl || meta)
+        target = wordStartBefore(session->text, session->cursor);
+      else if (session->cursor > 0)
+        target = utf8PrevCodePoint(session->text, session->cursor);
+    } else {
+      if (!shift && session->anchor != session->cursor)
+        target = std::max(session->anchor, session->cursor);
+      else if (ctrl || meta)
+        target = wordEndAfter(session->text, session->cursor);
+      else if (session->cursor < session->text.size())
+        target = utf8NextCodePoint(session->text, session->cursor);
+    }
+    if (target != session->cursor || (!shift && session->anchor != target)) {
+      session->cursor = target;
+      if (!shift)
+        session->anchor = target;
       caretMoved = true;
     }
-  } else if (key == 106) { // Right
-    if (session->cursor < session->text.size()) {
-      session->cursor = utf8NextCodePoint(session->text, session->cursor);
-      session->anchor = session->cursor;
-      caretMoved = true;
-    }
-  } else if (key == 102) { // Home
-    if (session->cursor != 0 || session->anchor != 0) {
-      session->cursor = 0;
-      session->anchor = 0;
-      caretMoved = true;
-    }
-  } else if (key == 107) { // End
-    if (session->cursor != session->text.size() ||
-        session->anchor != session->text.size()) {
-      session->cursor = session->text.size();
-      session->anchor = session->text.size();
-      caretMoved = true;
-    }
-  } else {
+  } else if (canEdit && !ctrl && !meta) {
     char c = 0;
     if (!evdevKeyToChar(key, shift, c))
       return; // not a text key (Tab, Esc, F-keys, ...)
@@ -1652,6 +1824,56 @@ void FabricRuntime::setTextInputActiveCallback(TextInputActiveCallback callback)
     impl_->textInputSessions->setFocusChangeCallback(callback);
 }
 
+void FabricRuntime::setClipboardCallbacks(
+    ClipboardReadCallback read, ClipboardWriteCallback write) {
+  if (!impl_)
+    return;
+  impl_->clipboardRead = std::move(read);
+  impl_->clipboardWrite = std::move(write);
+}
+
+void FabricRuntime::setTextMenuCallback(TextMenuCallback callback) {
+  if (impl_)
+    impl_->textMenu = std::move(callback);
+}
+
+bool FabricRuntime::handleTextMenuDismiss(const std::string& menu) {
+  if (!impl_ || impl_->textMenuTag == 0 || menu != "inline")
+    return false;
+  impl_->textMenuTag = 0;
+  return true;
+}
+
+bool FabricRuntime::handleTextMenuPick(
+    const std::string& menu, const std::string& item) {
+  if (!impl_ || impl_->textMenuTag == 0 || menu != "inline")
+    return false;
+  facebook::react::Tag tag = impl_->textMenuTag;
+  impl_->textMenuTag = 0;
+  auto node = findNodeByTag(
+      currentRoot(impl_->scheduler->getUIManager().get()), tag);
+  const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
+  auto* session = impl_->textInputSessions->sessionFor(tag);
+  if (props == nullptr || session == nullptr)
+    return true; // consumed: it was our menu, field just went away
+  const bool canEdit = props->editable && !props->readOnly;
+  if (item == "copy") {
+    copySelection(*impl_, *session);
+  } else if (item == "cut") {
+    if (canEdit && copySelection(*impl_, *session) &&
+        deleteSelectionOrAll(*session))
+      commitTextEdit(*impl_, *node, *session);
+  } else if (item == "paste") {
+    if (canEdit && pasteInto(*impl_, *props, *session))
+      commitTextEdit(*impl_, *node, *session);
+  } else if (item == "select-all") {
+    session->anchor = 0;
+    session->cursor = session->text.size();
+    commitSelection(*impl_, *node, *session);
+  }
+  return true;
+}
+
 void FabricRuntime::dispatchPointer(
     const std::string& type, double x, double y, uint32_t button, bool pressed,
     bool shift, bool ctrl, bool alt, bool meta) {
@@ -1667,8 +1889,8 @@ void FabricRuntime::dispatchPointer(
   // button numbers (0 left, 1 middle, 2 right) — the raw evdev
   // code used to leak into PointerEvent.button.
   const int w3cButton = (button == 272 || button == 1)   ? 0
-                        : button == 274                  ? 1
-                        : button == 273                  ? 2
+                        : (button == 274 || button == 2) ? 1
+                        : (button == 273 || button == 3) ? 2
                         : button > 272                   ? (int)button - 272
                                                          : 0;
   const int buttonBit = 1 << (w3cButton == 0 ? 0 : w3cButton == 2 ? 1 : 2);
@@ -1789,6 +2011,26 @@ void FabricRuntime::dispatchPointer(
     } else {
       blurFocusedTextInput(*impl_);
     }
+  }
+  // Right-click on a TextInput: focus it (keeping any selection)
+  // and open the Cut/Copy/Paste/Select All menu through the host's
+  // Genesis inline popup. Disabled states are honest: Paste needs
+  // clipboard text, Cut/Paste need an editable field.
+  if (down && w3cButton == 2 &&
+      isTextInputComponentName(target->getComponentName()) && impl_->textMenu) {
+    focusTextInput(*impl_, target->getTag());
+    const SevynTextInputProps* props = textInputPropsOf(*target);
+    const bool canEdit = props && props->editable && !props->readOnly;
+    const bool hasClip =
+        impl_->clipboardRead && !impl_->clipboardRead().empty();
+    std::vector<TextMenuItem> items = {
+        {"cut", "Cut", !canEdit},
+        {"copy", "Copy", false},
+        {"paste", "Paste", !canEdit || !hasClip},
+        {"select-all", "Select All", false},
+    };
+    if (impl_->textMenu((int)x, (int)y, items))
+      impl_->textMenuTag = target->getTag();
   }
 
   // Sevyn Browser — host-side web pointer ownership (the map
