@@ -693,7 +693,7 @@ sim = emu.create_profile("phone-sim", kind="simulator")
 check("simulator profile kind", sim["kind"] == "simulator")
 sargv = emu.qemu_argv("/packs/sim", "phone-sim", sim)
 sjoined = " ".join(sargv)
-for needle in ("qemu-system-x86_64", "-machine q35",
+for needle in ("qemu-system-x86_64", "-machine q35", "-vga none",
                "console=ttyS0", "sevyn.simulator=1",
                "virtio-gpu-pci,xres=384,yres=832",
                "/packs/sim/guest/Image"):

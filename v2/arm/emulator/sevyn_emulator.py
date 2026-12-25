@@ -343,6 +343,11 @@ def qemu_argv(pack, pid_, profile, boot_id=None, pack_version=None):
         argv = [
             qemu,
             "-machine", "q35",
+            # No default VGA: q35's std VGA would be the primary
+            # console (720x400 placeholder screendump, CI
+            # 2026-12-25) and virtio-gpu secondary. Same reason
+            # ARM virt uses graphics=off.
+            "-vga", "none",
             "-cpu", "host" if acc == "kvm" else "qemu64",
             "-accel", "kvm" if acc == "kvm" else "tcg,thread=multi",
             "-m", str(profile.get("memoryMiB", 2048)),
