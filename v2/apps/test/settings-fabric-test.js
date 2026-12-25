@@ -159,6 +159,38 @@ assert(settings.includes('label: "Accounts"'), "nav label Accounts");
 assert(settings.includes('"sevyn id status"'), "accounts reads sevyn id status");
 assert(settings.includes('"sevyn id signout"'), "accounts sign-out verb");
 
+// Accounts sign-in (Sevyn ID persistence): a real Sign In /
+// Create Account flow in the pane — begin mints the authorize
+// URL, the hosted page opens in a private WPE tab (never
+// Chromium), the pane polls that tab for the redirect, closes
+// it, and exchanges the code. An expired access token renews
+// through `sevyn id refresh` when status says needs_refresh.
+for (const verb of [
+  '"sevyn id begin"',
+  '"sevyn id begin --create"',
+  '"sevyn web open-tab --private "',
+  '"sevyn web tabs"',
+  '"sevyn web close-tab "',
+  '"sevyn id exchange "',
+  '"sevyn id refresh"',
+]) {
+  assert(settings.includes(verb), "accounts sign-in verb " + verb);
+}
+assert(settings.includes('"needs_refresh"'), "accounts reads needs_refresh");
+assert(settings.includes('primaryButton("Sign In"'), "accounts Sign In button");
+assert(
+  settings.includes('secondaryButton("Create Account"'),
+  "accounts Create Account button",
+);
+assert(
+  settings.includes('secondaryButton("Cancel Sign-In"'),
+  "accounts cancel sign-in button",
+);
+assert(
+  !settings.includes("Sign in during setup or from Messages"),
+  "accounts no longer defers sign-in to setup/Messages",
+);
+
 // Storage pane (gap unit 47): disk usage through the CLI.
 assert(settings.includes('"sevyn storage status"'), "storage reads sevyn storage status");
 

@@ -528,6 +528,19 @@ std::string runSevynStreaming(
   if (tokens.size() >= 4 && tokens[1] == "comms" &&
       tokens[2] == "livekit" && tokens[3] == "join")
     logCmdline = "sevyn comms livekit join <redacted>";
+  // Matrix crypto setup: `comms crypto setup [recovery key...]`
+  // carries the recovery key in argv; redact it the same way.
+  if (tokens.size() >= 4 && tokens[1] == "comms" &&
+      tokens[2] == "crypto" && tokens[3] == "setup")
+    logCmdline = "sevyn comms crypto setup <redacted>";
+  // Sevyn ID sign-in: `id exchange <code> <state>` and
+  // `comms sevynid exchange <code> <state>` carry the single-use
+  // authorization code in argv; redact both the same way.
+  if (tokens.size() >= 3 && tokens[1] == "id" && tokens[2] == "exchange")
+    logCmdline = "sevyn id exchange <redacted>";
+  if (tokens.size() >= 4 && tokens[1] == "comms" &&
+      tokens[2] == "sevynid" && tokens[3] == "exchange")
+    logCmdline = "sevyn comms sevynid exchange <redacted>";
   // Sevyn Radio: `music dj load <deck> <url> <token>` carries the
   // account login token in argv; redact it the same way.
   if (isDjLoad && tokens.size() >= 7)
