@@ -24,6 +24,11 @@ apps.ts, built only when --messages-hbc is passed, permissions
 ["cli.exec", "browser"], renderer "fabric" for the Fabric port. The
 image build never passes --messages-hbc, so no messages bundle is
 baked into the image.
+Sevyn Runner is a standalone Store app too (Kevon, 2026-12-25,
+controller test game): not in apps.ts, built only when
+--runner-hbc is passed, permissions ["gamepad"] so the host lets
+it call Sevyn.gamepads. The image build never passes
+--runner-hbc, so no runner bundle is baked into the image.
 Calls is Store-only too (Calls finish): it stays in apps.ts (the
 shell's appd-down fallback list + icon staging), but the stock loop
 below SKIPS it, so no calls.sevyn is baked into pristine. Its
@@ -530,6 +535,8 @@ def main():
                     help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--emulator-hbc", default=None,
                     help="emulator app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--runner-hbc", default=None,
+                    help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
                     help="radio app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
@@ -628,6 +635,8 @@ def main():
                       if args.solitaire_hbc else hbc),
         "emulator": (Path(args.emulator_hbc).read_bytes()
                      if args.emulator_hbc else hbc),
+        "runner": (Path(args.runner_hbc).read_bytes()
+                   if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
                   if args.radio_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
@@ -887,6 +896,35 @@ def main():
                                                  icon_fonts_dir))
             print("  emulator.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
+
+        if args.runner_hbc:
+            # Standalone Store app (Kevon, 2026-12-25): Sevyn
+            # Runner, the controller test game (Tester + Runner
+            # over Sevyn.gamepads). Not in apps.ts; built only
+            # when --runner-hbc is passed (the Store build), so
+            # no runner bundle is baked into the image. The
+            # "gamepad" permission is what lets the host answer
+            # Sevyn.gamepads()/subscribeGamepad for this app.
+            manifest = {
+                "id": "runner",
+                "name": "Sevyn Runner",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#f97316",
+                "glyph": "R",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["gamepad"],
+                "bundleHash": sha256_hex(hbc_for["runner"]),
+            }
+            write_bundle(out_dir / "runner.sevyn", manifest,
+                         hbc_for["runner"],
+                         assets=icon_font_assets(hbc_for["runner"],
+                                                 icon_fonts_dir))
+            print("  runner.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['gamepad'])")
 
         if args.radio_hbc:
             # Standalone Store app: Sevyn Radio is not in apps.ts
