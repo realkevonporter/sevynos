@@ -333,32 +333,50 @@ export function Browser(): React.ReactElement {
 
   const client = () => clientRef.current as WebdClient;
 
-  // Live tab state: poll while a real page is showing so loading,
-  // progress, title and load errors reach the chrome. Without this
-  // the shell froze at navigate-time state (blank page, no error).
-  // Each poll is a CLI exec + a potential re-render, so: fast
-  // (300 ms) only while the page is actually loading, slow
-  // (2 s) when settled, never overlapping, and state is only set
-  // when the tab list actually changed — the old fixed 1 s poll
-  // re-rendered the whole chrome every second forever, which the
-  // page surface paid for in frame time.
-  const pollStateRef = React.useRef<{ inFlight: boolean; lastJson: string }>({
+  // Live tab state: poll so loading, progress, title and load
+  // errors reach the chrome — and so tabs opened/closed outside
+  // this window surface here (the Sevyn ID sign-in flow opens a
+  // private auth tab via `sevyn web open-tab --private` and
+  // closes it on capture/cancel; a Browser sitting on the Start
+  // Page must still show that tab, and must not strand on a
+  // closed one). Each poll is a CLI exec + a potential
+  // re-render, so: fast (300 ms) only while the page is actually
+  // loading, 600 ms settled, never overlapping, and state is
+  // only set when the tab list actually changed.
+  const pollStateRef = React.useRef<{
+    inFlight: boolean;
+    lastJson: string;
+    hadTabs: boolean;
+  }>({
     inFlight: false,
     lastJson: "",
+    hadTabs: false,
   });
   React.useEffect(() => {
-    if (engine !== "wpe" || !active || isBlankUrl(active.url)) return;
+    if (engine !== "wpe") return;
     const tick = async () => {
       const st = pollStateRef.current;
       if (st.inFlight) return;
       st.inFlight = true;
       try {
         const { tabs: list, activeId: aid } = await client().tabs();
+        if (list.length > 0) st.hadTabs = true;
+        if (list.length === 0 && st.hadTabs) {
+          // The last tab was closed outside this window (auth
+          // capture/cancel): land on a fresh Start Page, the
+          // same as closing the last tab in the chrome.
+          st.hadTabs = false;
+          st.lastJson = "";
+          const fresh = await client().openTab("sevyn://start");
+          await syncTabs(client(), fresh.id);
+          return;
+        }
         const json = JSON.stringify([list, aid]);
         if (json !== st.lastJson) {
           st.lastJson = json;
           setTabs(list);
           if (aid) setActiveId(aid);
+          else if (list.length > 0) setActiveId(list[0].id);
         }
       } catch {
       } finally {
@@ -369,7 +387,7 @@ export function Browser(): React.ReactElement {
     // this poll, and 2 s of chrome over a fullscreen video (or a
     // stuck-hidden chrome after exit) reads as broken. Deduped
     // JSON keeps unchanged polls render-free.
-    const id = setInterval(tick, active.loading ? 300 : 600);
+    const id = setInterval(tick, active?.loading ? 300 : 600);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, active?.id, active?.url, active?.loading]);

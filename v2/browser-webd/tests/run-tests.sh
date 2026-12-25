@@ -148,6 +148,20 @@ OUT=$(web history)
 check "history has public" "$OUT" "tokrah.app"
 check_not "history excludes private" "$OUT" "private.example"
 
+# Popup: window.open from a private tab opens ONE new private
+# tab (create + policy dedupe), active, no history leak.
+OUT=$(web navigate "$PRIVATE_ID" "https://private.example/popup-test")
+OUT=$(wait_tabs 'popup.example/oauth')
+check "popup tab opened" "$OUT" "popup.example/oauth"
+POPUP_COUNT=$(echo "$OUT" | grep -o 'popup.example/oauth' | wc -l)
+check "popup deduped to one tab" "$POPUP_COUNT" "1"
+POPUP_ID=$(echo "$OUT" | sed -n 's/.*"activeId":"\(tab-[0-9]*\)".*/\1/p')
+check "popup tab is active" "$POPUP_ID" "tab-3"
+OUT=$(web history)
+check_not "popup private history excluded" "$OUT" "popup.example"
+OUT=$(web close-tab "$POPUP_ID")
+check "close popup tab" "$OUT" '"closed"'
+
 OUT=$(web privacy-report)
 check "privacy report shape" "$OUT" '"windowDays":7'
 check "privacy counted trackers" "$OUT" '"host":"journal.sevyn.app","blocked":'

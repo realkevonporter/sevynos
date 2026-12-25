@@ -13,12 +13,13 @@
 // fake record (signed-in only after a successful exchange, the way
 // the real record gates it), `sevyn id begin [--create]` prints a
 // fake authorize URL (state per begin, prompt=create only on the
-// create paths), and the `sevyn browser ...` verbs model the
-// WebView's side: `browser open` reports the tab, `browser tabs`
-// reports the loopback callback tab (the mock IdP's 302, the way
-// Chromium is expected to — DESIGN.md §2.2 / the A2 probe), `browser
-// close` drops it, `browser embed-app` confirms the adoption (or
-// refuses it, for the embed-failure flow). The exchange validates
+// create paths), and the `sevyn web ...` verbs model webd's side:
+// `web open-tab --private` reports the private auth tab, `web tabs`
+// reports it landing on the loopback callback (the mock IdP's 302,
+// the way WPE reports it), `web close-tab` drops it. Presenting
+// the Browser window is Sevyn.launchApp("browser") (mock host;
+// refused for the surface-failure flow). No Chromium verb may
+// appear. The exchange validates
 // the state against the begin that issued it and writes the fake
 // record + display handle, the way sevyn.c does.
 //
@@ -84,17 +85,18 @@ function makeCtx(initial) {
   const beginCalls = [];
   const exchangeCalls = [];
   const settingsWrites = [];
-  const browserOpens = [];
+  const browserOpens = []; // sevyn web open-tab command lines
   let beginCount = 0;
   let lastBeginState = "";
   let lastOpenState = "";
   let beginFails = !!initial.beginFails;
   let openFails = !!initial.openFails;
-  let embedNo = !!initial.embedNo;
-  // What `browser tabs` reports: "callback" (the mock IdP's 302
+  let embedNo = !!initial.embedNo; // launchApp("browser") refused
+  if (embedNo) S.launchApp = () => false;
+  // What `sevyn web tabs` reports: "callback" (the mock IdP's 302
   // landed — the capture signal) or "authorize" (the tab still
-  // shows the authorize page — no capture, e.g. the embed-failure
-  // flow). Set to "callback" by a successful `browser open`.
+  // shows the authorize page — no capture, e.g. the surface-
+  // failure flow). Set to "callback" by a successful open-tab.
   let tabsMode = initial.tabsMode || "empty";
 
   S._execHandler = (cmd) => {
@@ -141,43 +143,46 @@ function makeCtx(initial) {
         create;
       return "0\nauthorize_url=" + url + "\n";
     }
-    if (cmd.startsWith("sevyn browser open ")) {
-      const url = cmd.slice("sevyn browser open ".length);
-      browserOpens.push(url);
-      if (openFails) return "1\nerror: could not open " + url + "\n";
-      const m = url.match(/[?&]state=([^&]+)/);
+    if (cmd.startsWith("sevyn web open-tab ")) {
+      browserOpens.push(cmd);
+      if (openFails) return '3\n{"error":"daemon-not-running"}\n';
+      if (!cmd.startsWith("sevyn web open-tab --private "))
+        return '1\n{"error":"auth tab must be private"}\n';
+      const m = cmd.match(/[?&]state=([^&"]+)/);
       lastOpenState = m ? m[1] : "";
-      // The open normally lands the mock's 302 (tabsMode "callback"
-      // — the capture signal), unless the flow pinned the authorize
-      // tab (the embed-failure flow: no capture, the tab stays on
-      // the authorize page so the embed attempt actually runs).
       if (tabsMode !== "authorize") tabsMode = "callback";
-      return "0\nopened: " + url + "\ntab: tab-1\tMock IdP\t" + url + "\n";
+      return (
+        '0\n{"tab":{"id":"tab-1","url":"' +
+        MOCK_ISSUER +
+        '/oauth/v2/authorize","private":true}}\n'
+      );
     }
-    if (cmd === "sevyn browser tabs") {
+    if (cmd === "sevyn web tabs") {
       if (tabsMode === "callback") {
         return (
-          "0\nTAB tab-1\tCallback\thttp://127.0.0.1:8765/callback" +
+          '0\n{"tabs":[{"id":"tab-1","url":"http://127.0.0.1:8765/callback' +
           "?code=mock-code-1&state=" +
           lastOpenState +
-          "\n"
+          '","private":true}],"activeId":"tab-1"}\n'
         );
       }
       if (tabsMode === "authorize") {
-        return "0\nTAB tab-1\tMock IdP\t" + MOCK_ISSUER + "/oauth/v2/authorize\n";
+        return (
+          '0\n{"tabs":[{"id":"tab-1","url":"' +
+          MOCK_ISSUER +
+          '/oauth/v2/authorize","private":true}],"activeId":"tab-1"}\n'
+        );
       }
-      return "0\n";
+      return '0\n{"tabs":[],"activeId":null}\n';
     }
-    if (cmd.startsWith("sevyn browser close ")) return "0\n";
-    if (cmd.startsWith("sevyn browser embed-app ")) {
-      if (embedNo) return "0\nembedded: no\n";
-      return "0\nembedded: yes 0,0,480x420\n";
+    if (cmd.startsWith("sevyn web close-tab ")) {
+      tabsMode = "empty";
+      return '0\n{"closed":"tab-1"}\n';
     }
-    if (cmd.startsWith("sevyn browser embedded-app ")) {
-      if (embedNo) return "0\nembedded: no\n";
-      return "0\nembedded: yes 0,0,480x420\n";
+    if (cmd.startsWith("sevyn browser ")) {
+      // The Chromium popup is gone: any such verb is a failure.
+      return "1\nchromium auth path must not be used: " + cmd + "\n";
     }
-    if (cmd.startsWith("sevyn browser release-app ")) return "0\n";
     if (cmd.startsWith("sevyn id exchange ")) {
       const parts = cmd.split(" ");
       const code = parts[3] ? parts[3].replace(/^"|"$/g, "") : "";
@@ -249,8 +254,8 @@ function makeCtx(initial) {
     assert.ok(r, "agree switch present");
     click(r);
   };
-  // The WebView + flow settle asynchronously (passive effects, the
-  // driver's 1 s tabs poll as the backup capture): poll until the
+  // The flow settles asynchronously (passive effects, the
+  // driver's 1 s web-tabs poll as the capture): poll until the
   // condition holds or the bound hits.
   const waitFor = async (label, fn, timeoutMs = 5000) => {
     const deadline = Date.now() + timeoutMs;
@@ -287,6 +292,7 @@ function makeCtx(initial) {
     },
     setEmbedNo: (v) => {
       embedNo = v;
+      S.launchApp = v ? () => false : () => true;
     },
     setTabsMode: (v) => {
       tabsMode = v;
@@ -453,11 +459,11 @@ function makeCtx(initial) {
     });
   }
 
-  // --- Flow 6: offline — the WebView fails to load the authorize URL. ---
+  // --- Flow 6: webd down — open-tab fails, honest error. ---
   {
     const c = makeCtx({ openFails: true });
     c.tapText("Create a Sevyn ID");
-    await checkAsync("browser-open failure shows the offline copy", async () => {
+    await checkAsync("webd-down failure shows the offline copy", async () => {
       await c.waitFor("offline copy", () =>
         c.texts().includes("You're offline — a Sevyn ID needs the internet"),
       );
@@ -473,12 +479,12 @@ function makeCtx(initial) {
     });
   }
 
-  // --- Flow 7: embed failure — no blank area, skip still works. ---
+  // --- Flow 7: Browser window refused — no blank wait, skip works. ---
   {
     const c = makeCtx({ embedNo: true, tabsMode: "authorize" });
     c.tapText("Create a Sevyn ID");
-    await checkAsync("embed failure shows the failure + try again + skip", async () => {
-      await c.waitFor("embed failure copy", () =>
+    await checkAsync("surface failure shows the failure + try again + skip", async () => {
+      await c.waitFor("surface failure copy", () =>
         c
           .texts()
           .includes("The sign-in page couldn't be shown. Try again, or set up later."),
@@ -487,7 +493,7 @@ function makeCtx(initial) {
       assert.ok(c.texts().includes("Set up later"), "skip offered");
       assert.equal(c.exchangeCalls.length, 0, "no capture without the callback tab");
     });
-    check("skip from the embed failure reaches Ready with no exchange", () => {
+    check("skip from the surface failure reaches Ready with no exchange", () => {
       c.tapText("Set up later");
       c.tapText("Set up later");
       c.tapText("Continue");
@@ -537,7 +543,7 @@ function makeCtx(initial) {
     );
   }
 
-  // --- Flow 9: Back — intro to Hello, WebView to intro, flow stopped. ---
+  // --- Flow 9: Back — intro to Hello, waiting to intro, flow stopped. ---
   {
     // tabsMode "authorize": the tab stays on the authorize page,
     // so no capture happens before Back — the wait below proves
@@ -551,9 +557,11 @@ function makeCtx(initial) {
     c.tapText("Continue");
     c.tapText("Create a Sevyn ID");
     await checkAsync(
-      "back from the WebView returns to the intro, flow stopped",
+      "back from waiting returns to the intro, flow stopped",
       async () => {
-        await c.waitFor("webview loading", () => c.texts().includes("Loading Sevyn ID…"));
+        await c.waitFor("waiting panel", () =>
+          c.texts().some((t) => t.includes("private tab")),
+        );
         assert.equal(c.beginCalls.length, 1, "one begin call");
         c.tapText("Back");
         await c.waitFor("intro paths again", () =>

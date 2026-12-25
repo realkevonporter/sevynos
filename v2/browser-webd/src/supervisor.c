@@ -614,6 +614,43 @@ static void release_frame(Tab *tab, long seq, int owner_fd)
     }
 }
 
+static bool url_acceptable(const char *url);
+
+/* Create + spawn a tab and make it active. Shared by the
+ * open-tab verb and popup requests (window.open / target=_blank
+ * from a page — OAuth popups must land somewhere real). Returns
+ * NULL at the tab cap. Caller validates the URL. */
+static Tab *create_tab(const char *url, bool is_private, int width, int height)
+{
+    if (g_n_tabs >= MAX_TABS)
+        return NULL;
+    Tab *tab = calloc(1, sizeof(*tab));
+    char id[32];
+    snprintf(id, sizeof(id), "tab-%lu", ++g_tab_seq);
+    tab->id = strdup(id);
+    tab->is_private = is_private;
+    tab->width = width > 0 ? width : 1280;
+    tab->height = height > 0 ? height : 800;
+    tab->scale = 1;
+    tab->fd = -1;
+    tab->err_fd = -1;
+    tab->pid = -1;
+    tab->state = default_tab_state(id, url, is_private);
+    g_tabs[g_n_tabs++] = tab;
+    free(g_active_id);
+    g_active_id = strdup(id);
+    if (!spawn_tab_process(tab)) {
+        mark_tab_crashed(tab, "could not start tab process");
+    } else if (!webd_is_blank_url(url)) {
+        Json *cmd = json_new_obj();
+        json_obj_set(cmd, "cmd", json_new_str("navigate"));
+        json_obj_set(cmd, "url", json_new_str(url));
+        tab_send(tab, cmd);
+    }
+    broadcast_tab_state(tab);
+    return tab;
+}
+
 static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
 {
     Json *msg = json_parse(text);
@@ -697,6 +734,36 @@ static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
             json_obj_set(ev, "event", json_new_str("permission-request"));
         broadcast(ev, tab->id, NULL, 0, NULL, NULL);
         json_free(ev);
+    } else if (strcmp(type, "open-popup") == 0) {
+        /* window.open / target=_blank (OAuth popups): open a real
+         * new tab inheriting the opener's privacy and size, and
+         * make it active so the shell surfaces it. The tab sends
+         * this from BOTH the create signal and the new-window
+         * policy decision when WebKit fires both — dedupe the
+         * same opener+URL inside 1.5 s. */
+        const char *url = json_obj_get_str(msg, "url", "");
+        static char *last_opener;
+        static char *last_url;
+        static long long last_ms;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        long long now_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        bool dupe = last_opener && last_url &&
+                    strcmp(last_opener, tab->id) == 0 &&
+                    strcmp(last_url, url) == 0 && now_ms - last_ms < 1500;
+        if (!dupe && url_acceptable(url) && !webd_is_blank_url(url)) {
+            Tab *popup = create_tab(url, tab->is_private, tab->width, tab->height);
+            if (popup)
+                log_msg("tab %s popup -> %s private=%d", tab->id, popup->id,
+                        tab->is_private);
+            else
+                log_msg("tab %s popup refused (tab cap)", tab->id);
+        }
+        free(last_opener);
+        free(last_url);
+        last_opener = strdup(tab->id);
+        last_url = strdup(url);
+        last_ms = now_ms;
     } else if (strcmp(type, "response") == 0) {
         long req = (long)json_obj_get_num(msg, "req", -1);
         if (g_wait.tab == tab && g_wait.req == req && !g_wait.done) {
@@ -852,31 +919,9 @@ static Reply dispatch(const char *verb, Json *args)
         }
         if (!url_acceptable(url))
             return reply_err(1, "bad-url");
-        if (g_n_tabs >= MAX_TABS)
+        Tab *tab = create_tab(url, is_private, 1280, 800);
+        if (!tab)
             return reply_err(1, "too-many-tabs");
-        Tab *tab = calloc(1, sizeof(*tab));
-        char id[32];
-        snprintf(id, sizeof(id), "tab-%lu", ++g_tab_seq);
-        tab->id = strdup(id);
-        tab->is_private = is_private;
-        tab->width = 1280;
-        tab->height = 800;
-        tab->scale = 1;
-        tab->fd = -1;
-        tab->err_fd = -1;
-        tab->pid = -1;
-        tab->state = default_tab_state(id, url, is_private);
-        g_tabs[g_n_tabs++] = tab;
-        free(g_active_id);
-        g_active_id = strdup(id);
-        if (!spawn_tab_process(tab)) {
-            mark_tab_crashed(tab, "could not start tab process");
-        } else if (!webd_is_blank_url(url)) {
-            Json *cmd = json_new_obj();
-            json_obj_set(cmd, "cmd", json_new_str("navigate"));
-            json_obj_set(cmd, "url", json_new_str(url));
-            tab_send(tab, cmd);
-        }
         Json *r = json_new_obj();
         json_obj_set(r, "tab", tab_state_clone(tab));
         return reply_ok(r);

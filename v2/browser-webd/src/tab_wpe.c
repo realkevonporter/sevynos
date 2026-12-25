@@ -582,12 +582,49 @@ static void send_history_and_trackers(void)
  * navigation with a coherent macOS Safari UA via the 2.54
  * per-navigation WebKitWebsitePolicies custom-user-agent; every
  * other navigation returns FALSE and keeps the default UA. */
+/* Popup (window.open / target=_blank — OAuth sign-in popups):
+ * there is no second window in this engine, so ask the
+ * supervisor to open a real new tab (inheriting this tab's
+ * privacy) instead of dropping the navigation. Sent from both
+ * the create signal and the new-window policy decision; the
+ * supervisor dedupes when WebKit fires both. */
+static void request_popup_tab(const char *uri)
+{
+    if (!uri || !*uri)
+        return;
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("open-popup"));
+    json_obj_set(msg, "url", json_new_str(uri));
+    send_msg(msg);
+}
+
+static WebKitWebView *on_create(WebKitWebView *view,
+                                WebKitNavigationAction *action,
+                                gpointer data)
+{
+    (void)view; (void)data;
+    WebKitURIRequest *request =
+        action ? webkit_navigation_action_get_request(action) : NULL;
+    request_popup_tab(request ? webkit_uri_request_get_uri(request) : NULL);
+    return NULL; /* no in-process view: the supervisor tab is it */
+}
+
 static gboolean on_decide_policy(WebKitWebView *view,
                                  WebKitPolicyDecision *decision,
                                  WebKitPolicyDecisionType type,
                                  gpointer data)
 {
     (void)view; (void)data;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationAction *action =
+            webkit_navigation_policy_decision_get_navigation_action(
+                WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+        WebKitURIRequest *request =
+            action ? webkit_navigation_action_get_request(action) : NULL;
+        request_popup_tab(request ? webkit_uri_request_get_uri(request) : NULL);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION)
         return FALSE;
     WebKitNavigationAction *action =
@@ -1515,6 +1552,7 @@ int tab_process_main(int argc, char **argv)
 
     g_signal_connect(t->wpe_view, "buffer-rendered",
                      G_CALLBACK(on_buffer_rendered), NULL);
+    g_signal_connect(t->view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(t->view, "decide-policy",
                      G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);

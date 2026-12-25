@@ -124,6 +124,19 @@ static void commit_navigation(void)
         free(host);
     }
     send_frame();
+    /* Popup proof (test build only): a page that window.opens —
+     * sent twice, the way tab_wpe's create + new-window policy
+     * both fire; the supervisor must open exactly one new tab
+     * inheriting this tab's privacy. */
+    if (strstr(url, "popup-test")) {
+        for (int i = 0; i < 2; i++) {
+            Json *pop = json_new_obj();
+            json_obj_set(pop, "type", json_new_str("open-popup"));
+            json_obj_set(pop, "url",
+                         json_new_str("https://popup.example/oauth"));
+            send_msg(pop);
+        }
+    }
 }
 
 static void navigate(const char *url)
