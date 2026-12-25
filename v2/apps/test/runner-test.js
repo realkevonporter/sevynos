@@ -1,5 +1,5 @@
 "use strict";
-// Unit tests for Sevyn Runner pure logic (v2/apps/src/runner.ts):
+// Unit tests for Sevyn Runner pure logic (v2/apps/src/runner/runner.ts):
 // game step (steer/jump/collision/score/pause) and tester state
 // mapping (permission/error/empty/connected, pad-event merge).
 // Bundled with esbuild like solitaire-test.js.
@@ -23,7 +23,7 @@ const bundle = path.join(tmpDir, "bundle.cjs");
 fs.writeFileSync(
   entry,
   "export * as run from " +
-    JSON.stringify(path.join(__dirname, "..", "src", "runner.ts")) +
+    JSON.stringify(path.join(__dirname, "..", "src", "runner", "runner.ts")) +
     ";\n",
 );
 esbuild.buildSync({

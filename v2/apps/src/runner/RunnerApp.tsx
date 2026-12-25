@@ -11,14 +11,14 @@
 import * as React from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { SevynWebView } from "sevyn-web-view";
-import { getGamepads, hasGamepadPermission, subscribeGamepad } from "../gamepad";
+import { getGamepads, hasGamepadPermission, subscribeGamepad } from "./gamepad";
 import {
   AXIS_LABELS,
   BUTTON_LABELS,
   applyPadEvent,
   formatAxis,
   testerStatus,
-} from "../runner.js";
+} from "./runner.js";
 
 export const RUNNER_URL = "https://games.sevynos.org/runner";
 
