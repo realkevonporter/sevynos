@@ -67,6 +67,63 @@ declare global {
     width?: number;
   }
 
+  // One controller, as Sevyn.gamepads()/getGamepadState report it
+  // (the host reshapes sevyn-gamepadd pads into this shape).
+  // Buttons use the standard mapping order (0 A, 1 B, 2 X, 3 Y,
+  // 4 LB, 5 RB, 6 LT, 7 RT, 8 Back, 9 Start, 10 L3, 11 R3,
+  // 12-15 D-pad, 16 Guide); axes are [LX, LY, RX, RY] in -1..1.
+  // See v2/apps/src/gamepad.ts for the typed wrapper + constants.
+  interface SevynGamepad {
+    index: number;
+    /** Display name, e.g. "Xbox Wireless Controller". */
+    id: string;
+    name: string;
+    connected: boolean;
+    /** Battery percent 0..100, or null when the pad reports none. */
+    battery: number | null;
+    batteryCharging?: boolean;
+    /** Pressed/not per button, standard mapping order. */
+    buttons: boolean[];
+    /** Analog value 0..1 per button (triggers). */
+    buttonValues: number[];
+    axes: number[];
+    mapping: string;
+    rumble: boolean;
+    vendor: number;
+    product: number;
+    /** Daemon monotonic timestamp of the state (ms). */
+    timestamp: number;
+  }
+
+  // One sevyn-gamepadd WATCH event, as Sevyn.subscribeGamepad
+  // delivers it (the "sevynGamepad" DeviceEvent carries the same
+  // object; "gamepadconnected"/"gamepaddisconnected"/
+  // "gamepadbutton" carry the connected/disconnected/button-edge
+  // subsets). "watch" is the initial snapshot on subscribe.
+  interface SevynGamepadEvent {
+    type: "watch" | "connected" | "disconnected" | "state";
+    index?: number;
+    id?: string;
+    pad?: SevynGamepad;
+    pads?: SevynGamepad[];
+    /** state events: analog button values 0..1. */
+    buttons?: number[];
+    /** state events: pressed/not per button. */
+    buttonPressed?: boolean[];
+    axes?: number[];
+    timestamp?: number;
+    // The daemon's untouched JSON line (fields this type does not
+    // know yet are never lost).
+    raw: string;
+  }
+
+  interface SevynGamepadButtonEvent {
+    index?: number;
+    button: number;
+    pressed: boolean;
+    value: number;
+  }
+
   const Sevyn: {
     yogaCreateNode(): number;
     yogaFreeNode(id: number): void;
@@ -156,6 +213,24 @@ declare global {
     videoStop(id: number): Promise<string>;
     videoStatus(id: number): Promise<string>;
     videoSetMuted(id: number, muted: boolean): Promise<string>;
+    // Gamepads (controller support): sevyn-gamepadd state +
+    // events. Gated by the "gamepad" manifest permission (the
+    // shell is exempt). gamepads() is a synchronous snapshot
+    // (local-socket roundtrip; throws when the permission is
+    // missing or the daemon is unreachable — [] means daemon up,
+    // no pads). getGamepadState(i) is one pad or null.
+    // subscribeGamepad delivers every WATCH event;
+    // onGamepadButton only derived button edges. Both throw when
+    // the daemon cannot be reached and return an unsubscribe
+    // function. Prefer the wrapper in gamepad.ts.
+    gamepads(): SevynGamepad[];
+    getGamepadState(index: number): SevynGamepad | null;
+    subscribeGamepad(
+      fn: (ev: SevynGamepadEvent) => void,
+    ): () => void;
+    onGamepadButton(
+      fn: (ev: SevynGamepadButtonEvent) => void,
+    ): () => void;
     // Surface resize (M9): the renderer subscribes in render().
     onWindowResize(fn: (ev: { width: number; height: number }) => void): void;
     listApps(): SevynAppInfo[];

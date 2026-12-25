@@ -142,6 +142,13 @@
  *   sevyn time set <epoch-ms|ISO-8601>
  *                               set the clock (+ RTC) by hand
  *   sevyn time timezone [tz]    show, or set, the IANA timezone
+ *   sevyn gamepad list          connected game controllers (JSON,
+ *                               via sevyn-gamepadd)
+ *   sevyn gamepad test          stream live controller state
+ *                               (JSON lines) until Ctrl-C
+ *   sevyn gamepad rumble [index] [ms]
+ *                               rumble a controller (default
+ *                               index 0, 300 ms)
  *   sevyn poweroff              power the system off (clean teardown)
  *   sevyn reboot                reboot the system (clean teardown)
  *
@@ -693,6 +700,12 @@ static void print_usage(FILE *f)
             "  sevyn time set <epoch-ms|ISO-8601>\n"
             "                              set the clock (+ RTC) by hand\n"
             "  sevyn time timezone [tz]  show, or set, the IANA timezone\n"
+            "  sevyn gamepad list        connected game controllers (JSON)\n"
+            "  sevyn gamepad test        stream live controller state\n"
+            "                              (JSON lines) until Ctrl-C\n"
+            "  sevyn gamepad rumble [index] [ms]\n"
+            "                              rumble a controller (default\n"
+            "                              index 0, 300 ms)\n"
             "  sevyn install probe [--disk <disk>]\n"
             "                              list disks, partitions, and\n"
             "                              detected OSes (read-only)\n"
@@ -21244,10 +21257,31 @@ static int cmd_bt_list(void)
         n_connected = bt_parse_devices(out, connected, BT_MAX_DEVICES);
     free(out);
     for (int i = 0; i < n_all; i++) {
-        printf("device %s paired=%s connected=%s name=%s\n", all[i].addr,
+        /* BlueZ Icon (input-gaming for controllers) + Battery1
+         * percentage, when the device reports them. Settings renders
+         * the type icon/battery from these; absent = fields omitted. */
+        char icon[64] = "", battery[16] = "";
+        char *info = NULL;
+        if (bt_ctl(&info, (const char *[]){"info", all[i].addr, NULL}) == 0 && info) {
+            bt_field(info, "Icon", icon, sizeof(icon));
+            char pct[32] = "";
+            if (bt_field(info, "Battery Percentage", pct, sizeof(pct))) {
+                /* "0x5a (90)" or plain "90" depending on BlueZ. */
+                const char *paren = strchr(pct, '(');
+                int v = paren ? atoi(paren + 1) : atoi(pct);
+                if (v >= 0 && v <= 100)
+                    snprintf(battery, sizeof(battery), "%d", v);
+            }
+        }
+        free(info);
+        printf("device %s paired=%s connected=%s", all[i].addr,
                bt_addr_in(paired, n_paired, all[i].addr) ? "yes" : "no",
-               bt_addr_in(connected, n_connected, all[i].addr) ? "yes" : "no",
-               all[i].name);
+               bt_addr_in(connected, n_connected, all[i].addr) ? "yes" : "no");
+        if (icon[0])
+            printf(" icon=%s", icon);
+        if (battery[0])
+            printf(" battery=%s", battery);
+        printf(" name=%s\n", all[i].name);
     }
     printf("count: %d\n", n_all);
     return 0;
@@ -31415,6 +31449,176 @@ static int cmd_time(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* gamepad — `sevyn gamepad list|test|rumble`                          */
+/* sevyn-gamepadd owns the evdev nodes (classification, W3C standard   */
+/* mapping, rumble, battery); the CLI only talks to its socket        */
+/* (/run/sevyn-gamepad.sock, SEVYN_GAMEPAD_SOCK override for tests)   */
+/* and relays the JSON. A missing daemon, a missing pad and a pad     */
+/* without force feedback are all honest errors, never fake success.  */
+/* ------------------------------------------------------------------ */
+
+#define GAMEPAD_SOCK "/run/sevyn-gamepad.sock"
+
+static int gamepad_connect(void)
+{
+    int fd = connect_sock("SEVYN_GAMEPAD_SOCK", GAMEPAD_SOCK);
+    if (fd < 0) {
+        fprintf(stderr,
+                "error: cannot reach the gamepad daemon (%s) — "
+                "is sevyn-gamepadd running?\n",
+                env_or("SEVYN_GAMEPAD_SOCK", GAMEPAD_SOCK));
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+/* Print a daemon JSON reply: the line itself on ok:true, the error
+ * text on ok:false. Returns the process exit code. */
+static int gamepad_print_reply(const char *reply)
+{
+    if (strstr(reply, "\"ok\":true") != NULL) {
+        printf("%s\n", reply);
+        return 0;
+    }
+    char *err = json_string_after(reply, NULL, "\"error\"");
+    fprintf(stderr, "error: %s\n",
+            err ? err : "gamepad daemon refused the request");
+    free(err);
+    return 1;
+}
+
+static int cmd_gamepad_list(void)
+{
+    int fd = gamepad_connect();
+    if (fd < 0)
+        return 1;
+    if (send_line(fd, "LIST") != 0) {
+        fprintf(stderr, "error: cannot talk to the gamepad daemon\n");
+        close(fd);
+        return 1;
+    }
+    char reply[16384];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0) {
+        fprintf(stderr, "error: no reply from the gamepad daemon\n");
+        return 1;
+    }
+    if (strstr(reply, "\"ok\":true") != NULL &&
+        strstr(reply, "\"pads\":[]") != NULL) {
+        printf("no gamepads connected\n");
+        return 0;
+    }
+    return gamepad_print_reply(reply);
+}
+
+/* Stream WATCH events until Ctrl-C / EOF: the live input test.
+ * Works with zero pads connected (hotplug events arrive as pads
+ * are plugged in), so it never fails just for an empty list. */
+static int cmd_gamepad_test(void)
+{
+    int fd = gamepad_connect();
+    if (fd < 0)
+        return 1;
+    /* No receive timeout here: idle pads are quiet for minutes. */
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (send_line(fd, "WATCH") != 0) {
+        fprintf(stderr, "error: cannot talk to the gamepad daemon\n");
+        close(fd);
+        return 1;
+    }
+    fprintf(stderr,
+            "watching gamepads — press buttons / move sticks, "
+            "Ctrl-C to stop\n");
+    char line[16384];
+    int n;
+    while ((n = read_line(fd, line, sizeof(line))) > 0) {
+        printf("%s\n", line);
+        fflush(stdout);
+    }
+    close(fd);
+    if (n < 0 && errno != EINTR) {
+        fprintf(stderr, "error: gamepad daemon closed the stream\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_gamepad_rumble(int argc, char **argv)
+{
+    long index = 0;
+    long ms = 300;
+    if (argc >= 4) {
+        char *end = NULL;
+        index = strtol(argv[3], &end, 10);
+        if (end == argv[3] || *end != '\0' || index < 0) {
+            fprintf(stderr,
+                    "error: invalid gamepad index '%s'\n", argv[3]);
+            return 1;
+        }
+    }
+    if (argc >= 5) {
+        char *end = NULL;
+        ms = strtol(argv[4], &end, 10);
+        if (end == argv[4] || *end != '\0' || ms <= 0 || ms > 30000) {
+            fprintf(stderr,
+                    "error: invalid rumble duration '%s' "
+                    "(1..30000 ms)\n",
+                    argv[4]);
+            return 1;
+        }
+    }
+    char request[96];
+    snprintf(request, sizeof(request), "RUMBLE %ld 1.0 1.0 %ld",
+             index, ms);
+    int fd = gamepad_connect();
+    if (fd < 0)
+        return 1;
+    if (send_line(fd, request) != 0) {
+        fprintf(stderr, "error: cannot talk to the gamepad daemon\n");
+        close(fd);
+        return 1;
+    }
+    char reply[4096];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0) {
+        fprintf(stderr, "error: no reply from the gamepad daemon\n");
+        return 1;
+    }
+    if (strstr(reply, "\"ok\":true") != NULL) {
+        printf("rumble: index=%ld duration_ms=%ld\n", index, ms);
+        return 0;
+    }
+    return gamepad_print_reply(reply);
+}
+
+static int cmd_gamepad(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "list") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_gamepad_list();
+    }
+    if (strcmp(argv[2], "test") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_gamepad_test();
+    }
+    if (strcmp(argv[2], "rumble") == 0) {
+        if (argc > 5)
+            return usage();
+        return cmd_gamepad_rumble(argc, argv);
+    }
+    return usage();
+}
+
+/* ------------------------------------------------------------------ */
 /* dispatch + REPL                                                     */
 /* `sevyn poweroff` / `sevyn reboot`: ask statusd to power the
  * system off or reboot it (statusd signals init, which does the
@@ -31707,6 +31911,8 @@ static int dispatch(int argc, char **argv)
         return cmd_tailscale(argc, argv);
     if (strcmp(argv[1], "time") == 0)
         return cmd_time(argc, argv);
+    if (strcmp(argv[1], "gamepad") == 0)
+        return cmd_gamepad(argc, argv);
     if (strcmp(argv[1], "tokrah") == 0)
         return cmd_tokrah(argc, argv);
     if (strcmp(argv[1], "app") == 0)

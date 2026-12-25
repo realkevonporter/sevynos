@@ -390,6 +390,14 @@ fi
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
+# The game controller daemon: owns gamepad-class evdev nodes
+# (classification + W3C standard mapping in services/gamepad-map.h),
+# serves /run/sevyn-gamepad.sock (LIST/STATE/WATCH/RUMBLE). Pure
+# libc; the kernel drivers it relies on are staged with the module
+# list below (xpad, hid-playstation, hid-nintendo, hid-sony,
+# hid-microsoft, uhid).
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-gamepadd" \
+  "$ROOT/services/gamepadd.c"
 
 # The loader + app daemon (M3): install/verify/uninstall .sevyn
 # bundles, own the registry, seed it from pristine at first boot, and
@@ -1259,6 +1267,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-compositor:/usr/local/bin/sevyn-compositor" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
+  "$BUILD_TMP/sevyn-gamepadd:/usr/local/bin/sevyn-gamepadd" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
   "$BUILD_TMP/sevyn-mountd:/usr/local/bin/sevyn-mountd" \
@@ -1294,7 +1303,7 @@ python3 "$ROOT/image/copy-closure.py" \
 # Measured on the 5e875cf nightly: rn-host 408,413,024 B raw /
 # 142,360,119 B gz -> 29,855,048 B raw / 11,313,776 B gz.
 for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
-    sevyn-statusd sevyn-status-client sevyn-loader sevyn-appd \
+    sevyn-statusd sevyn-status-client sevyn-gamepadd sevyn-loader sevyn-appd \
     sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
     sevyn-audiod sevyn-videod; do
   strip --strip-all "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
@@ -2895,6 +2904,13 @@ fi
 # networks work. stage-modules.py skips builtins and fails
 # loudly if a name is neither staged nor builtin, so listing
 # them is safe on kernels that build them in.
+# Game controllers: xpad + hid-microsoft (Xbox wired/wireless),
+# hid-playstation (DualSense) + hid-sony (DualShock), hid-nintendo
+# (Switch Pro / Joy-Con), and uhid — Bluetooth HID pads arrive
+# through uhid, so without it a paired pad never becomes an evdev
+# node. The init insmods the whole staged manifest (dependencies
+# first, so ff-memless and friends come along via dep closure)
+# before sevyn-gamepadd starts; gamepadd itself only speaks evdev.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
   i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
@@ -2921,6 +2937,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   ahci sdhci_pci sdhci_acpi mmc_block ata_piix sr_mod \
   btmtk hci_uart btqca \
   hid-apple hid-magicmouse applesmc bcm5974 hid-logitech-hidpp \
+  xpad hid-playstation hid-nintendo hid-sony hid-microsoft uhid \
   thunderbolt intel_ish_ipc intel_ishtp_hid intel-hid \
   b43 b43legacy bcma ssb \
   tg3 \
@@ -3912,6 +3929,20 @@ echo "M4 init: settle done @ $(cut -d" " -f1 /proc/uptime)s"
 ls -la /dev/input/ 2>/dev/null || echo "M4 init: no /dev/input (no input devices?)"
 # Status service first: the shell subscribes to it.
 /usr/local/bin/sevyn-statusd &
+# Game controller daemon: owns gamepad-class evdev nodes, serves
+# /run/sevyn-gamepad.sock. The pad drivers (xpad, hid-playstation,
+# hid-nintendo, hid-sony, hid-microsoft, uhid) were insmodded with
+# the staged module manifest above, before udevd settled, so a pad
+# plugged in at boot is already an event node; the guarded uhid
+# load below is the backstop for Bluetooth HID (a paired pad only
+# becomes an evdev node through uhid) if the manifest order ever
+# changes. Hotplug after boot is gamepadd's own scan.
+if ! grep -q '^uhid ' /proc/modules 2>/dev/null; then
+  _uhid="/lib/modules/$(uname -r)/kernel/drivers/hid/uhid.ko"
+  [ -f "$_uhid" ] && { /bin/busybox insmod "$_uhid" || echo "M4 init: insmod uhid failed (Bluetooth pads will not appear)"; }
+fi
+/usr/local/bin/sevyn-gamepadd &
+echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
 # Tell statusd the link state (M5): `net announce` reads eth0's
 # operstate and SETs wifi on/off, so the shell's tray shows Wi-Fi
 # when the link is up. It runs AFTER statusd starts — the earlier

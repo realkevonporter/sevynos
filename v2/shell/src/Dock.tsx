@@ -105,6 +105,11 @@ export interface DockProps {
   mode?: ThemeMode;
   accent?: string | null;
   focusedAppId?: string | null;
+  // Game-controller focus (gamepad-nav.ts): the tile the dpad has
+  // selected. It wears the same static ring + tooltip as pointer
+  // hover (no magnification, neighbours never move); the pointer
+  // wins while it hovers a tile. Null/absent = no pad selection.
+  gamepadFocusId?: string | null;
 }
 
 // --- geometry (pure; exercised by the shell e2e test) ---
@@ -727,8 +732,15 @@ export function Dock(props: DockProps): React.ReactElement {
     !dragging && hoveredId !== null
       ? (props.apps.find((a) => a.id === hoveredId) ?? null)
       : null;
-  const hoveredIndex = hoveredApp
-    ? props.apps.findIndex((a) => a.id === hoveredApp.id)
+  // The highlighted tile: pointer hover first, then the gamepad
+  // selection. One ring, one tooltip, whichever input drove it.
+  const highlightedApp =
+    hoveredApp ??
+    (!dragging && props.gamepadFocusId
+      ? (props.apps.find((a) => a.id === props.gamepadFocusId) ?? null)
+      : null);
+  const hoveredIndex = highlightedApp
+    ? props.apps.findIndex((a) => a.id === highlightedApp.id)
     : -1;
   // The preview order: the others in order, with the dragged tile's
   // slot left open at the live insertion index. The pill keeps its
@@ -907,7 +919,7 @@ export function Dock(props: DockProps): React.ReactElement {
                 appIndex={appIndex}
                 index={i}
                 tile={tile}
-                hovered={hoveredApp?.id === app.id}
+                hovered={highlightedApp?.id === app.id}
                 accentFill={accentFill}
                 position={position}
                 mode={props.mode ?? "dark"}
@@ -1056,7 +1068,7 @@ export function Dock(props: DockProps): React.ReactElement {
       {/* Static hover tooltip: appears/disappears with the hovered
           tile only. It is outside the pill and never affects tile
           layout; the icons themselves do not move or resize. */}
-      {hoveredApp && hoveredIndex >= 0 ? (
+      {highlightedApp && hoveredIndex >= 0 ? (
         <View
           style={
             vertical
@@ -1113,7 +1125,7 @@ export function Dock(props: DockProps): React.ReactElement {
               textAlign: "center",
             }}
           >
-            {hoveredApp.name}
+            {highlightedApp.name}
           </Text>
         </View>
       ) : null}

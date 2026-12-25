@@ -67,6 +67,8 @@
  *                 display standalone|minimal-ui|browser, and a PWA
  *                 is always a user app (system/protected/native/
  *                 shell-component claims refuse install).
+ *                 (kKnownPermissions below) — unknown permissions
+ *                 refuse install
  *   bundleHash    sha256 hex of app.hbc; the loader verifies it
  *   signature     optional {algorithm:"ed25519", version:2, keyId,
  *                 publicKey, value, files:{<relpath>:<sha256hex>}}.
@@ -375,11 +377,14 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * notify`; the host gates notify on it, and the overlay only
  * delivers posts from apps whose manifest declares it.
  * Location: "location" — `sevyn location get` (S4); permission-gated
- * IP-based fix, Settings Privacy can revoke per app. */
+ * IP-based fix, Settings Privacy can revoke per app.
+ * Gamepad: "gamepad" — controller state/events via sevyn-gamepadd;
+ * the host gates Sevyn.gamepads/getGamepadState/subscribeGamepad on
+ * it (the shell is exempt, as with every permission). */
 static const char *kKnownPermissions[] = { "status.read", "cli.exec",
                                            "camera", "microphone",
                                            "browser", "notifications",
-                                           "location", NULL };
+                                           "location", "gamepad", NULL };
 
 static int permission_known(const char *p)
 {

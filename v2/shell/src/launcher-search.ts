@@ -81,8 +81,14 @@ export const SETTING_TARGETS: Array<{
   {
     id: "bluetooth",
     title: "Bluetooth",
-    keywords: ["pair", "headphones", "speaker", "keyboard"],
+    keywords: ["pair", "headphones", "speaker", "keyboard", "controller"],
     pane: "bluetooth",
+  },
+  {
+    id: "controllers",
+    title: "Controllers",
+    keywords: ["gamepad", "controller", "xbox", "playstation", "rumble"],
+    pane: "controllers",
   },
   {
     id: "software-update",

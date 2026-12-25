@@ -110,6 +110,11 @@ import {
 } from "./notifications";
 import { createLockTriggers, type LockTriggers } from "./lock-triggers";
 import {
+  moveIndex,
+  useGamepadNav,
+  type GamepadNavAction,
+} from "./gamepad-nav";
+import {
   PLACEMENT_POLICY,
   menuAppearancePayload,
   shellAnswersContextMenu,
@@ -631,6 +636,18 @@ export function Shell(): React.ReactElement {
     launcherRef.current = null;
     setLauncher(null);
   }
+  // Game-controller navigation (gamepad-nav.ts): the dock tile the
+  // dpad has selected, by app id (null = no pad selection — the
+  // ring only appears once a pad actually drives). The launcher
+  // registers its own handler in launcherGamepadRef while open;
+  // the shell handler below forwards to it first.
+  const [dockGamepadFocusId, setDockGamepadFocusId] = React.useState<
+    string | null
+  >(null);
+  const dockGamepadFocusRef = React.useRef<string | null>(null);
+  const launcherGamepadRef = React.useRef<
+    ((action: GamepadNavAction) => boolean) | null
+  >(null);
   // Onboarding gate (piece 2): the shell mounts the first-run
   // setup instead of the desktop until onboardingCompleted is "1"
   // — or the check skip flag is on the cmdline (every m-check
@@ -1605,6 +1622,86 @@ export function Shell(): React.ReactElement {
     };
   }, [controlCenter, launcher]);
 
+  // Game-controller navigation (gamepad-nav.ts): Guide toggles the
+  // Launcher grid (the pad-friendly mode) from anywhere the shell
+  // hears the pad; while the Launcher is open it owns dpad/A/B
+  // (its highlight is the keyboard highlight). Otherwise B closes
+  // the topmost shell panel, and on the bare desktop the dpad
+  // moves a focus ring along the dock (left/right on the bottom
+  // pill, up/down on a side pill), A launches/focuses the ringed
+  // app — the dock click, exactly — and B clears the ring. B never
+  // closes an app window: back means back out of shell UI, not
+  // quit. Onboarding and a live custom dock component opt out of
+  // dock driving (no invisible selection); Guide still works.
+  // With no controller API on the host this never fires.
+  useGamepadNav((action) => {
+    if (!onboardingDone) return;
+    if (action === "guide") {
+      if (launcherRef.current) closeLauncher();
+      else openLauncher("grid");
+      return;
+    }
+    if (launcherRef.current) {
+      launcherGamepadRef.current?.(action);
+      return;
+    }
+    if (wifiPasswordSsid) {
+      if (action === "back") {
+        setWifiPasswordSsid("");
+        setWifiMessage("");
+      }
+      return;
+    }
+    if (quickAsk) {
+      if (action === "back") setQuickAsk(false);
+      return;
+    }
+    if (controlCenter) {
+      if (action === "back") setControlCenter(false);
+      return;
+    }
+    if (customSlots.dock || apps.length === 0) return;
+    const vertical = dockPosition !== "bottom";
+    const delta =
+      action === (vertical ? "up" : "left")
+        ? -1
+        : action === (vertical ? "down" : "right")
+          ? 1
+          : 0;
+    if (delta !== 0) {
+      const current = apps.findIndex((a) => a.id === dockGamepadFocusRef.current);
+      // First dpad press rings the focused app (or the first tile)
+      // without moving — the ring has to appear somewhere visible
+      // before it can step.
+      const next =
+        current < 0
+          ? Math.max(
+              0,
+              apps.findIndex((a) => a.id === focused?.appId),
+            )
+          : moveIndex(current, delta, apps.length);
+      dockGamepadFocusRef.current = apps[next].id;
+      setDockGamepadFocusId(apps[next].id);
+      return;
+    }
+    if (action === "select") {
+      const id = dockGamepadFocusRef.current;
+      if (id && apps.some((a) => a.id === id)) {
+        onLaunch(id);
+      } else {
+        // A with nothing ringed rings the first tile instead of
+        // launching blind.
+        dockGamepadFocusRef.current = apps[0].id;
+        setDockGamepadFocusId(apps[0].id);
+      }
+      return;
+    }
+    if (action === "back" && dockGamepadFocusRef.current !== null) {
+      dockGamepadFocusRef.current = null;
+      setDockGamepadFocusId(null);
+    }
+  });
+
   // WiFi dropdown (wifi-menu.ts): the tray icon opens a Genesis
   // inline menu from a live scan — no manual scan step. While the
   // menu stays open it keeps re-scanning on the wifi-menu.ts
@@ -2069,6 +2166,7 @@ export function Shell(): React.ReactElement {
             mode={mode}
             accent={accent}
             focusedAppId={focused?.appId ?? null}
+            gamepadFocusId={dockGamepadFocusId}
             badges={dockBadges}
             minimized={minimized}
             onRestoreMinimized={(appId) => {
@@ -2150,6 +2248,7 @@ export function Shell(): React.ReactElement {
               onAction={dispatchSystemAction}
               onClose={closeLauncher}
               initialMode={launcher.mode}
+              gamepadNavRef={launcherGamepadRef}
             />
           ) : null}
           {/* About + Force Quit (M5) used to render here as last

@@ -23,6 +23,7 @@
  * DRM: no Widevine in WPE — status reports drm:"unavailable".
  */
 #define _GNU_SOURCE
+#include "gamepad_wpe.h"
 #include "json.h"
 #include "proto.h"
 #include "tab.h"
@@ -1438,6 +1439,12 @@ int tab_process_main(int argc, char **argv)
     }
     fprintf(stderr, "sevyn-webd tab %s: display connected\n", t->id);
     fflush(stderr);
+
+    /* Gamepads: install the sevyn-gamepadd-backed
+     * WPEGamepadManager factory before the WebView exists, so
+     * WebKit's GamepadProvider can never take the libmanette
+     * (evdev-in-tab) fallback. See gamepad_wpe.h. */
+    sevyn_gamepad_install(t->display);
 
     /* Network session: private = ephemeral (memory only). Shared
      * tabs use one profile directory. NOTE: each tab process has
