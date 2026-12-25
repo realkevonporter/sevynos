@@ -703,6 +703,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 qemu-utils
           qemu-system-x86_64 --version
+          # Runner /dev/kvm exists but is not writable by the
+          # job user; engine now requires R_OK|W_OK, so make
+          # it usable for a real KVM boot proof (else honest
+          # TCG fallback would mask the native-speed claim).
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; ls -l /dev/kvm; fi
       - name: Build + install the on-demand pack through the engine
         run: |
           python3 v2/arm/emulator/build-pack.py \

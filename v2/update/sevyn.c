@@ -32084,7 +32084,7 @@ static int emu_pack_status_native(void)
                    "\"hint\":\"Phone Simulator pack not installed "
                    "yet.\",\"perfLabel\":\"%s\"}\n",
                    pack,
-                   access("/dev/kvm", F_OK) == 0
+                   access("/dev/kvm", R_OK | W_OK) == 0
                        ? "Phone Simulator — native x86_64 guest, "
                          "KVM accelerated (near-native)"
                        : "Phone Simulator — native x86_64 guest, "
@@ -32161,7 +32161,7 @@ static int emu_pack_status_native(void)
 #endif
     if (emu_simulator)
         printf(",\"kind\":\"simulator\",\"perfLabel\":\"%s\"",
-               access("/dev/kvm", F_OK) == 0
+               access("/dev/kvm", R_OK | W_OK) == 0
                    ? "Phone Simulator — native x86_64 guest, "
                      "KVM accelerated (near-native)"
                    : "Phone Simulator — native x86_64 guest, "
@@ -32169,7 +32169,7 @@ static int emu_pack_status_native(void)
     else
 #if defined(__aarch64__)
     printf(",\"perfLabel\":\"%s\"",
-           access("/dev/kvm", F_OK) == 0
+           access("/dev/kvm", R_OK | W_OK) == 0
                ? "ARM emulation — KVM accelerated (near-native)"
                : "ARM emulation — TCG software emulation (no /dev/kvm); "
                  "slow, for boot verification");

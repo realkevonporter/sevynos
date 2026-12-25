@@ -173,7 +173,7 @@ def accel(kind="emulator", machine=None, kvm=None):
     """(accel, honest label) for this host + profile kind."""
     machine = machine or platform.machine()
     if kvm is None:
-        kvm = os.path.exists("/dev/kvm")
+        kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     guest = KINDS[kind]["guestArch"]
     native = machine == guest or (machine == "arm64" and guest == "aarch64")
     if kind == "simulator":
