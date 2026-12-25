@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the aarch64 SevynOS guest for the QEMU ARM emulator.
+"""Build the SevynOS phone guest (aarch64 emulator / x86_64 simulator).
 
 Output (a pack guest dir):
   Image                  arm64 kernel (copied from --kernel)
@@ -123,7 +123,7 @@ INIT = r"""#!/bin/sh
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # Staged libraries live in the Ubuntu multiarch dirs; the guest
 # has no ld.so.cache, so point the loader at them explicitly.
-export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:/usr/lib:/lib
+export LD_LIBRARY_PATH=/usr/lib/__TRIPLET__:/lib/__TRIPLET__:/usr/lib:/lib
 mkdir -p /proc /sys /dev
 mount -t proc proc /proc
 mount -t sysfs sys /sys
@@ -140,7 +140,10 @@ for tok in $(cat /proc/cmdline); do
   esac
 done
 echo "SEVYN_EMULATOR_INIT starting boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
-ls -la /usr/local/bin /lib/ld-linux-aarch64.so.1 /usr/sbin/seatd 2>&1 | head -20
+case " $(cat /proc/cmdline) " in
+  *" sevyn.simulator=1 "*) echo "SEVYN_SIMULATOR_INIT native-arch guest boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}" ;;
+esac
+ls -la /usr/local/bin /lib/ld-linux*.so.* /usr/sbin/seatd 2>&1 | head -20
 # Kernel modules in dependency order (build-guest-image.py wrote
 # modules.txt from modules.dep). Failures are loud on serial.
 if [ -f /lib/modules/modules.txt ]; then
@@ -798,6 +801,10 @@ def main():
                     help="v2/shell/icons (default: next to this "
                          "script's tree)")
     ap.add_argument("--busybox", required=True)
+    ap.add_argument("--arch", choices=("aarch64", "x86_64"),
+                    default="aarch64",
+                    help="guest arch: aarch64 = ARM Emulator guest, "
+                         "x86_64 = native Phone Simulator guest")
     ap.add_argument("--sysroot", default="/")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -812,6 +819,8 @@ def main():
         if not os.path.isfile(path):
             raise SystemExit(f"{label} not found: {path}")
 
+    triplet = ("aarch64-linux-gnu" if args.arch == "aarch64"
+               else "x86_64-linux-gnu")
     os.makedirs(args.out, exist_ok=True)
     root = os.path.join(args.out, "rootfs")
     shutil.rmtree(root, ignore_errors=True)
@@ -822,7 +831,7 @@ def main():
               "usr/share/sevyn/pristine", "usr/share/sevyn/trusted-keys",
               "var/lib/sevyn/apps"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
-    manifest = {"inputs": {}}
+    manifest = {"arch": args.arch, "inputs": {}}
     for label, path in [("kernel", args.kernel), ("genesis", args.genesis),
                         ("rn-host", args.rn_host),
                         ("sevyn-cli", args.sevyn_cli),
@@ -852,7 +861,7 @@ def main():
         os.makedirs(os.path.join(root, d), exist_ok=True)
     # /init must be the first thing the kernel runs.
     with open(os.path.join(root, "init"), "w") as f:
-        f.write(INIT)
+        f.write(INIT.replace("__TRIPLET__", triplet))
     os.chmod(os.path.join(root, "init"), 0o755)
 
     # Real stack: Genesis + RN host + phone bundle, with closures.
@@ -913,7 +922,7 @@ def main():
         stage_file(root, hwdb, "usr/lib/udev/hwdb.bin")
 
     # Mesa: dlopen'ed DRI drivers + EGL/GLES (host presenter).
-    dri_dirs = ["usr/lib/aarch64-linux-gnu/dri", "usr/lib/dri"]
+    dri_dirs = [f"usr/lib/{triplet}/dri", "usr/lib/dri"]
     staged_dri = []
     for rel in dri_dirs:
         src = os.path.join(sysroot, rel)
@@ -934,7 +943,7 @@ def main():
               "presenter may fall back to CPU painter", file=sys.stderr)
     for libname in ("libEGL.so.1", "libGLESv2.so.2", "libGL.so.1",
                     "libgbm.so.1"):
-        for libdir in ("usr/lib/aarch64-linux-gnu", "lib/aarch64-linux-gnu",
+        for libdir in (f"usr/lib/{triplet}", f"lib/{triplet}",
                        "usr/lib", "lib"):
             src = os.path.join(sysroot, libdir, libname)
             if os.path.isfile(src) or os.path.islink(src):
@@ -945,7 +954,7 @@ def main():
 
     # GBM backends (dlopen'ed by libgbm: dri_gbm.so for Genesis
     # DRM device creation on virtio-gpu).
-    for rel in ("usr/lib/aarch64-linux-gnu/gbm", "usr/lib/gbm"):
+    for rel in (f"usr/lib/{triplet}/gbm", "usr/lib/gbm"):
         src = os.path.join(sysroot, rel)
         if os.path.isdir(src):
             for name in sorted(os.listdir(src)):
@@ -966,7 +975,7 @@ def main():
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copytree(src, dst, symlinks=False)
     for libname in ("libEGL_mesa.so.0", "libGLX_mesa.so.0"):
-        for libdir in ("usr/lib/aarch64-linux-gnu", "lib/aarch64-linux-gnu"):
+        for libdir in (f"usr/lib/{triplet}", f"lib/{triplet}"):
             src = os.path.join(sysroot, libdir, libname)
             if os.path.exists(src):
                 stage_file(root, src, os.path.join(libdir, libname))

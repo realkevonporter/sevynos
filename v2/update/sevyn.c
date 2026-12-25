@@ -32003,6 +32003,15 @@ static int cmd_web(int argc, char **argv)
  * they match. Absent pack + any other verb => exit 3 + JSON
  * pack-not-installed, never a fake success. */
 #define EMU_PACK_DIR "/var/lib/sevyn/packs/arm-emulator"
+#define SIM_PACK_DIR "/var/lib/sevyn/packs/phone-simulator"
+/* --simulator on pack verbs selects the native-arch Phone
+ * Simulator pack (x86_64 guest, KVM; Kevon 2026-12-25 Apple
+ * Simulator model). No baked default simulator pack yet: it is
+ * baked in by the constants PR after CI builds + hosts the
+ * first pack, exactly as the ARM pack was. Until then
+ * install-pack --simulator needs a custom source + --sha256
+ * and says so honestly. */
+static int emu_simulator;
 #if defined(__x86_64__)
 #define EMU_DEFAULT_PACK_VERSION "1.0.6"
 #define EMU_DEFAULT_PACK_URL \
@@ -32013,7 +32022,15 @@ static int cmd_web(int argc, char **argv)
 
 static const char *emu_pack_dir(void)
 {
+    if (emu_simulator)
+        return env_or("SEVYN_SIMULATOR_PACK", SIM_PACK_DIR);
     return env_or("SEVYN_EMULATOR_PACK", EMU_PACK_DIR);
+}
+
+static const char *emu_qemu_name(void)
+{
+    return emu_simulator ? "qemu-system-x86_64"
+                         : "qemu-system-aarch64";
 }
 
 /* Dotted-version compare: -1/0/1. Non-numeric parts count 0. */
@@ -32060,6 +32077,20 @@ static int emu_pack_status_native(void)
     snprintf(manifest, sizeof(manifest), "%s/pack.json", pack);
     FILE *f = fopen(manifest, "r");
     if (!f) {
+        if (emu_simulator) {
+            printf("{\"packDir\":\"%s\",\"installed\":false,"
+                   "\"ready\":false,\"outdated\":false,\"kind\":"
+                   "\"simulator\",\"error\":\"pack-not-installed\","
+                   "\"hint\":\"Phone Simulator pack not installed "
+                   "yet.\",\"perfLabel\":\"%s\"}\n",
+                   pack,
+                   access("/dev/kvm", F_OK) == 0
+                       ? "Phone Simulator — native x86_64 guest, "
+                         "KVM accelerated (near-native)"
+                       : "Phone Simulator — native x86_64 guest, "
+                         "TCG (no /dev/kvm)");
+            return 0;
+        }
 #ifdef EMU_DEFAULT_PACK_URL
         printf("{\"packDir\":\"%s\",\"installed\":false,"
                "\"ready\":false,\"outdated\":false,"
@@ -32099,7 +32130,7 @@ static int emu_pack_status_native(void)
     }
     char path[1300];
     int missing = 0;
-    snprintf(path, sizeof(path), "%s/bin/qemu-system-aarch64", pack);
+    snprintf(path, sizeof(path), "%s/bin/%s", pack, emu_qemu_name());
     if (access(path, X_OK) != 0) missing = 1;
     snprintf(path, sizeof(path), "%s/guest/Image", pack);
     if (access(path, R_OK) != 0) missing = 1;
@@ -32114,7 +32145,7 @@ static int emu_pack_status_native(void)
     if (access(path, R_OK) != 0) missing = 1;
     int outdated = 0;
 #ifdef EMU_DEFAULT_PACK_URL
-    outdated = version[0] &&
+    outdated = !emu_simulator && version[0] &&
                emu_version_cmp(version, EMU_DEFAULT_PACK_VERSION) < 0;
 #endif
     printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":%s,"
@@ -32122,11 +32153,20 @@ static int emu_pack_status_native(void)
            pack, missing ? "false" : "true", version,
            outdated ? "true" : "false");
 #ifdef EMU_DEFAULT_PACK_URL
-    printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
-           "\"sha256\":\"%s\",\"sizeBytes\":%d}",
-           EMU_DEFAULT_PACK_VERSION, EMU_DEFAULT_PACK_URL,
-           EMU_DEFAULT_PACK_SHA256, EMU_DEFAULT_PACK_SIZE);
+    if (!emu_simulator)
+        printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+               "\"sha256\":\"%s\",\"sizeBytes\":%d}",
+               EMU_DEFAULT_PACK_VERSION, EMU_DEFAULT_PACK_URL,
+               EMU_DEFAULT_PACK_SHA256, EMU_DEFAULT_PACK_SIZE);
 #endif
+    if (emu_simulator)
+        printf(",\"kind\":\"simulator\",\"perfLabel\":\"%s\"",
+               access("/dev/kvm", F_OK) == 0
+                   ? "Phone Simulator — native x86_64 guest, "
+                     "KVM accelerated (near-native)"
+                   : "Phone Simulator — native x86_64 guest, "
+                     "TCG (no /dev/kvm)");
+    else
 #if defined(__aarch64__)
     printf(",\"perfLabel\":\"%s\"",
            access("/dev/kvm", F_OK) == 0
@@ -32188,7 +32228,7 @@ static const char *emu_running_guest(char *name, size_t name_len)
             for (size_t i = 0; i < cg; i++)
                 if (cmd[i] == '\0') cmd[i] = ' ';
         }
-        if (!cf || strstr(cmd, "qemu-system-aarch64")) {
+        if (!cf || strstr(cmd, "qemu-system-")) {
             snprintf(name, name_len, "%s", e->d_name);
             closedir(d);
             return name;
@@ -32239,7 +32279,9 @@ static int emu_install_pack_native(int argc, char **argv)
     const char *source = NULL;
     const char *sha = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--simulator") == 0)
+            emu_simulator = 1;
+        else if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc)
             sha = argv[++i];
         else if (argv[i][0] != '-' && !source)
             source = argv[i];
@@ -32251,6 +32293,12 @@ static int emu_install_pack_native(int argc, char **argv)
         }
     }
     if (!source) {
+        if (emu_simulator) {
+            printf("{\"error\":\"no default Phone Simulator pack "
+                   "hosted yet; pass a pack file-or-url plus "
+                   "--sha256\"}\n");
+            return 1;
+        }
 #ifdef EMU_DEFAULT_PACK_URL
         source = EMU_DEFAULT_PACK_URL;
         sha = EMU_DEFAULT_PACK_SHA256;
@@ -32329,8 +32377,8 @@ static int emu_install_pack_native(int argc, char **argv)
     if (access(probe, R_OK) == 0) {
         snprintf(root, sizeof(root), "%s", staging);
     } else {
-        snprintf(root, sizeof(root), "%s/arm-emulator-pack",
-                 staging);
+        snprintf(root, sizeof(root), "%s/%s-pack", staging,
+                 emu_simulator ? "phone-simulator" : "arm-emulator");
         snprintf(probe, sizeof(probe), "%s/pack.json", root);
         if (access(probe, R_OK) != 0) {
             b43_remove_tree(staging);
@@ -32354,7 +32402,8 @@ static int emu_install_pack_native(int argc, char **argv)
     b43_remove_tree(staging);
     b43_remove_tree(old);
     printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":true,"
-           "\"hint\":\"ARM Emulator pack installed\"}\n", pack);
+           "\"hint\":\"%s pack installed\"}\n", pack,
+           emu_simulator ? "Phone Simulator" : "ARM Emulator");
     return 0;
 }
 
@@ -32364,9 +32413,22 @@ static int cmd_emulator(int argc, char **argv)
         fprintf(stderr, "usage: sevyn emulator <verb> [args...] (see sevyn help)\n");
         return 2;
     }
+    for (int i = 0; i < argc; i++)
+        if (strcmp(argv[i], "--simulator") == 0)
+            emu_simulator = 1;
     char pack_engine[1200], pack_python[1200];
     snprintf(pack_engine, sizeof(pack_engine),
              "%s/engine/sevyn_emulator.py", emu_pack_dir());
+    if (!emu_simulator && access(pack_engine, R_OK) != 0) {
+        /* Engine may live in whichever pack is installed. */
+        char sim_engine[1200];
+        snprintf(sim_engine, sizeof(sim_engine),
+                 "%s/engine/sevyn_emulator.py", SIM_PACK_DIR);
+        if (access(sim_engine, R_OK) == 0)
+            emu_simulator = 1;
+        snprintf(pack_engine, sizeof(pack_engine),
+                 "%s/engine/sevyn_emulator.py", emu_pack_dir());
+    }
     snprintf(pack_python, sizeof(pack_python), "%s/bin/python3",
              emu_pack_dir());
     const char *candidates[] = {

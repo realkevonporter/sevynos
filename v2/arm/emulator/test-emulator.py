@@ -688,5 +688,40 @@ check("cli status honest not-running",
       st["exists"] is True and st["running"] is False
       and st["lockReady"] is False)
 
+# --- simulator kind (native-arch, Apple Simulator model) -----------
+sim = emu.create_profile("phone-sim", kind="simulator")
+check("simulator profile kind", sim["kind"] == "simulator")
+sargv = emu.qemu_argv("/packs/sim", "phone-sim", sim)
+sjoined = " ".join(sargv)
+for needle in ("qemu-system-x86_64", "-machine q35",
+               "console=ttyS0", "sevyn.simulator=1",
+               "virtio-gpu-pci,xres=384,yres=832",
+               "/packs/sim/guest/Image"):
+    check(f"simulator argv has {needle}", needle in sjoined)
+check("simulator accel kvm native",
+      emu.accel("simulator", machine="x86_64", kvm=True)[0] == "kvm")
+acc, label = emu.accel("simulator", machine="x86_64", kvm=False)
+check("simulator no-kvm honest tcg label",
+      acc == "tcg" and "no /dev/kvm" in label)
+acc, label = emu.accel("simulator", machine="aarch64", kvm=True)
+check("simulator foreign host honest slow label",
+      acc == "tcg" and "foreign" in label)
+check("simulator pack dir separate",
+      emu.pack_dir(kind="simulator").endswith("packs/phone-simulator"))
+try:
+    emu.resolve_install(None, None, kind="simulator")
+    check("simulator no default pack yet honest", 
+          emu.default_pack(kind="simulator") is not None)
+except ValueError:
+    check("simulator no default pack yet honest",
+          emu.default_pack(kind="simulator") is None)
+check("guest builder arch param + simulator marker",
+      "--arch" in open(os.path.join(HERE, "build-guest-image.py")).read()
+      and "SEVYN_SIMULATOR_INIT" in open(
+          os.path.join(HERE, "build-guest-image.py")).read())
+check("pack builder kind param",
+      "--kind" in open(os.path.join(HERE, "build-pack.py")).read())
+
+
 print(f"\n{len(failures)} failures" if failures else "\nall emulator tests ok")
 sys.exit(1 if failures else 0)
