@@ -546,7 +546,10 @@ function commsStyles(
       backgroundColor: "#00000080",
     },
     consentCard: {
-      width: 440,
+      // Capped card, not fixed: 440px overflowed a 384px phone
+      // surface (same bundle in the mobile guest).
+      width: "92%",
+      maxWidth: 440,
       backgroundColor: colors.elevated,
       borderRadius: 12,
       padding: 20,

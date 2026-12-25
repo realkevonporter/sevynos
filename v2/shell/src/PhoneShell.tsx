@@ -3,28 +3,44 @@
 // (icons.ts staged paths), BlurView glass dock, host verifyPasscode
 // (host enforces lockout). Telephony/battery honest-absent on
 // QEMU/Pi: no fake modem, no fake battery %.
+//
+// Home and dock render the INSTALLED registry (appd, via the
+// renderer's app store — the desktop shell's source), ordered by
+// the phone preference in phone-shell-model.js. A tap launches
+// the real app window through Sevyn.launchApp (focus when a
+// single-instance app is already running): the same .sevyn
+// bundles as the laptop, responsive at phone width, no mobile
+// forks and no in-shell placeholder screens. A refused launch
+// says so on the home screen instead of pretending to open.
 
 import * as React from "react";
-import { View, Text, Pressable, Image, BlurView } from "./host";
+import { View, Text, Pressable, Image, BlurView, ScrollView } from "./host";
 import { colorsFor, type ThemeMode } from "./theme";
 import { Wallpaper } from "./Wallpaper";
 import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
 import { appIconPath } from "./icons";
 import { VectorIcon, batteryIconName } from "./vector-icon";
 import { Onboarding } from "./Onboarding";
-import { getStatusSnapshot, subscribeStatus } from "../../rn/renderer/sevyn-renderer";
 import {
-  PHONE_APPS,
-  PHONE_DOCK_APPS,
+  getAppsSnapshot,
+  getStatusSnapshot,
+  subscribeApps,
+  subscribeStatus,
+} from "../../rn/renderer/sevyn-renderer";
+import {
   batteryLabel,
   createPasscodeEntry,
   createPhoneShell,
   createTelephony,
   formatPhoneClock,
   formatPhoneDate,
+  launchPhoneApp,
   lockTapAction,
   parsePasscodeStatus,
+  phoneDockApps,
+  phoneHomeApps,
   phoneLayout,
+  type InstalledPhoneApp,
   type PasscodeStatus,
 } from "./phone-shell-model";
 
@@ -86,6 +102,15 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
     string,
     string | undefined
   >;
+  // Installed apps + running set from appd (the renderer's app
+  // store re-LISTs until appd answers, so a first-boot registry
+  // seed fills the grid seconds after mount — and INSTALLED /
+  // UNINSTALLED events keep it current, e.g. a Store install).
+  const appsSnap = React.useSyncExternalStore(subscribeApps, getAppsSnapshot);
+  const homeApps = phoneHomeApps(appsSnap.apps);
+  const dockApps = phoneDockApps(appsSnap.apps);
+  const runningApps = new Set(appsSnap.running);
+  const [launchError, setLaunchError] = React.useState("");
   const battery = batteryLabel(status);
   const [wallpaperStyle] = React.useState(() =>
     normalizeWallpaperStyle(readSetting("wallpaperStyle")),
@@ -169,23 +194,107 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
     rerender();
   };
 
-  const appTile = (appId: string, size: number) => {
-    const app = PHONE_APPS.find((a) => a.id === appId);
-    if (!app) return null;
+  const tapApp = (app: InstalledPhoneApp) => {
+    const res = launchPhoneApp(
+      app,
+      appsSnap.running,
+      typeof Sevyn.launchApp === "function" ? (id) => Sevyn.launchApp(id) : null,
+      typeof Sevyn.focusApp === "function" ? (id) => Sevyn.focusApp(id) : null,
+    );
+    // Honest failure on the home screen; success clears any
+    // earlier failure (the app window covers the shell).
+    setLaunchError(
+      res.ok
+        ? ""
+        : res.action === "focus"
+          ? "Couldn't bring " + app.name + " to the front. Try again."
+          : "Couldn't open " +
+            app.name +
+            ". The app service refused the launch — try again, or restart if it keeps happening.",
+    );
+  };
+
+  const appTile = (
+    app: InstalledPhoneApp,
+    size: number,
+    showLabel: boolean,
+    marginRight = 0,
+  ) => {
+    const iconSize = size - 12;
+    // Installed bundle icon for the theme, over the staged stock
+    // icon, over the registry monogram (the desktop Dock's stack:
+    // a missing file draws nothing and the layer under shows).
+    const bundleIcon = mode === "light" ? app.iconLight : app.iconDark;
     return (
       <Pressable
         key={app.id}
-        onPress={() => {
-          shell.openApp(app.id);
-          rerender();
+        testID={"phone-app-" + app.id}
+        onPress={() => tapApp(app)}
+        style={{
+          width: size,
+          height: showLabel ? size + 26 : size + 8,
+          alignItems: "center",
+          justifyContent: "center",
+          marginRight,
         }}
-        style={{ width: size, height: size + 20, alignItems: "center", justifyContent: "center" }}
       >
-        <Image
-          source={appIconPath(app.iconId, mode)}
-          style={{ width: size - 12, height: size - 12, borderRadius: layout.radius }}
+        <View
+          style={{
+            width: iconSize,
+            height: iconSize,
+            backgroundColor: app.color,
+            borderRadius: layout.radius,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Text
+            style={{
+              color: "#ffffff",
+              fontSize: Math.max(16, iconSize * 0.44),
+              fontWeight: "bold",
+              textAlign: "center",
+            }}
+          >
+            {app.glyph}
+          </Text>
+          <Image
+            source={appIconPath(app.id, mode)}
+            style={{
+              position: "absolute",
+              left: -iconSize * 0.06,
+              top: -iconSize * 0.06,
+              width: iconSize * 1.12,
+              height: iconSize * 1.12,
+            }}
+          />
+          {bundleIcon && bundleIcon.startsWith("/") ? (
+            <Image
+              source={bundleIcon}
+              style={{
+                position: "absolute",
+                left: -iconSize * 0.06,
+                top: -iconSize * 0.06,
+                width: iconSize * 1.12,
+                height: iconSize * 1.12,
+              }}
+            />
+          ) : null}
+        </View>
+        {showLabel ? (
+          <Text style={{ color: colors.textPrimary, fontSize: 12, marginTop: 4 }}>
+            {app.name}
+          </Text>
+        ) : null}
+        <View
+          style={{
+            width: 5,
+            height: 5,
+            borderRadius: 3,
+            marginTop: 3,
+            backgroundColor: runningApps.has(app.id) ? colors.textPrimary : "transparent",
+          }}
         />
-        <Text style={{ color: colors.textPrimary, fontSize: 12 }}>{app.label}</Text>
       </Pressable>
     );
   };
@@ -365,56 +474,18 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
         />
       </View>
     );
-  } else if (shell.screen === "app" && shell.app) {
-    const app = PHONE_APPS.find((a) => a.id === shell.app);
-    const isTelephony = shell.app === "messages" || shell.app === "phone";
-    body = (
-      <View
-        style={{
-          position: "absolute",
-          left: 0,
-          top: layout.statusBarHeight,
-          width: layout.width,
-          height: layout.height - layout.statusBarHeight - layout.homeIndicatorHeight,
-          paddingLeft: layout.margin,
-          paddingRight: layout.margin,
-        }}
-      >
-        <Text style={{ color: colors.textPrimary, fontSize: layout.titleSize }}>
-          {app ? app.label : shell.app}
-        </Text>
-        <Text style={{ color: colors.textSecondary, fontSize: layout.bodySize }}>
-          {isTelephony && !telephonyRef.current.hasModem
-            ? "No modem on this device — texts and calls need telephony hardware (ModemManager/QMI on OnePlus 6T; VoLTE audio unproven)."
-            : "Coming with the phone app bundle."}
-        </Text>
-        <Pressable
-          onPress={() => {
-            shell.goHome();
-            rerender();
-          }}
-          style={{
-            height: layout.touchTarget,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: colors.surface,
-            borderRadius: layout.radius,
-          }}
-        >
-          <VectorIcon
-            name="home-outline"
-            size={18}
-            color={colors.textPrimary}
-            style={{ marginRight: 6 }}
-          />
-          <Text style={{ color: colors.textPrimary, fontSize: layout.bodySize }}>Home</Text>
-        </Pressable>
-      </View>
-    );
   } else {
+    // Home: the installed registry as a scrolling grid (rows of
+    // layout.columns, the Launcher's proven ScrollView pattern —
+    // more apps than fit must scroll, not clip). An empty
+    // registry is stated plainly; the app store keeps re-LISTing
+    // while appd seeds, so this fills in on its own at first boot.
+    const rows: InstalledPhoneApp[][] = [];
+    for (let i = 0; i < homeApps.length; i += layout.columns) {
+      rows.push(homeApps.slice(i, i + layout.columns));
+    }
     body = (
-      <View
+      <ScrollView
         style={{
           position: "absolute",
           left: 0,
@@ -422,19 +493,75 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
           width: layout.width,
           height:
             layout.height - layout.statusBarHeight - layout.homeIndicatorHeight - layout.dockHeight,
-          paddingLeft: layout.margin,
-          paddingRight: layout.margin,
-          flexDirection: "row",
-          flexWrap: "wrap",
         }}
       >
-        {PHONE_APPS.map((app) => appTile(app.id, layout.iconSize))}
-      </View>
+        {homeApps.length === 0 ? (
+          <View
+            style={{
+              alignItems: "center",
+              paddingLeft: 32,
+              paddingRight: 32,
+              marginTop: 120,
+            }}
+          >
+            <Text
+              style={{
+                color: colors.textPrimary,
+                fontSize: layout.titleSize,
+                textAlign: "center",
+              }}
+            >
+              No apps installed
+            </Text>
+            <Text
+              style={{
+                color: colors.textSecondary,
+                fontSize: layout.bodySize,
+                textAlign: "center",
+                marginTop: 12,
+              }}
+            >
+              Installed apps appear here. If this doesn&apos;t change, the app
+              service may not be running — restart the device.
+            </Text>
+          </View>
+        ) : (
+          rows.map((row, ri) => (
+            <View
+              key={ri}
+              style={{
+                flexDirection: "row",
+                width: layout.width,
+                paddingLeft: layout.margin,
+                paddingRight: layout.margin,
+                marginTop: ri === 0 ? 16 : 8,
+              }}
+            >
+              {row.map((app, i) =>
+                appTile(
+                  app,
+                  layout.iconSize,
+                  true,
+                  i === layout.columns - 1
+                    ? 0
+                    : Math.max(
+                        0,
+                        (layout.width -
+                          layout.margin * 2 -
+                          layout.columns * layout.iconSize) /
+                          (layout.columns - 1),
+                      ),
+                ),
+              )}
+            </View>
+          ))
+        )}
+      </ScrollView>
     );
   }
 
   const dock =
-    shell.screen === "home" ? (
+    shell.screen === "home" && dockApps.length > 0 ? (
       <BlurView
         style={{
           position: "absolute",
@@ -448,8 +575,45 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
           justifyContent: "space-around",
         }}
       >
-        {PHONE_DOCK_APPS.map((id) => appTile(id, 64))}
+        {dockApps.map((app) => appTile(app, 64, false))}
       </BlurView>
+    ) : null;
+
+  const launchErrorBanner =
+    shell.screen === "home" && launchError ? (
+      <Pressable
+        testID="phone-launch-error"
+        onPress={() => setLaunchError("")}
+        style={{
+          position: "absolute",
+          left: layout.margin,
+          top:
+            layout.height -
+            layout.homeIndicatorHeight -
+            layout.dockHeight -
+            76,
+          width: layout.width - layout.margin * 2,
+          minHeight: 64,
+          borderRadius: layout.radius,
+          backgroundColor: colors.surface,
+          alignItems: "center",
+          justifyContent: "center",
+          paddingLeft: 16,
+          paddingRight: 16,
+          paddingTop: 10,
+          paddingBottom: 10,
+        }}
+      >
+        <Text
+          style={{
+            color: colors.textPrimary,
+            fontSize: 14,
+            textAlign: "center",
+          }}
+        >
+          {launchError}
+        </Text>
+      </Pressable>
     ) : null;
 
   return (
@@ -467,6 +631,7 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
       {statusBar}
       {body}
       {dock}
+      {launchErrorBanner}
       <View
         style={{
           position: "absolute",

@@ -3,7 +3,8 @@
 
 Output (a pack guest dir):
   Image                  arm64 kernel (copied from --kernel)
-  initramfs.cpio.gz      rootfs: busybox init -> seatd -> Genesis
+  initramfs.cpio.gz      rootfs: busybox init -> appd (seeds the
+                         registry from pristine) -> seatd -> Genesis
                          (--standalone, GLES/llvmpipe software GL
                          forced before Genesis; Pixman never
                          activates virtio-gpu scanout) -> RN host
@@ -16,16 +17,46 @@ in Hermes, input arrives as virtio-tablet/keyboard via libinput.
 The profile disk (virtio-blk) mounts as /data and persists across
 runs; the rootfs itself is the initramfs.
 
+Apps (2026-12-25, GF65 "the mobile os has no app"): the guest is
+provisioned like the laptop image — the SAME pristine .sevyn
+bundles the desktop build packages with v2/apps/make-bundles.py
+(arch-neutral hbc; no mobile forks, apps lay out at phone width),
+the image trusted keys (+ the repo's official Store key), the
+shell icons, and arm64 sevyn-appd + sevyn-loader (appd forks the
+loader to seed/refresh the registry and to install/uninstall).
+Init bind-mounts /data/sevyn/apps onto /var/lib/sevyn/apps and
+starts appd before the shell, exactly as the desktop init does.
+Browser rides along as the same laptop bundle, but sevyn-webd/WPE
+is NOT staged in the guest (no arm64 WPE prefix yet): the Browser
+app shows its honest engine-down state and init says so on serial
+(SEVYN_EMULATOR_BROWSER unavailable=webd-absent) — never faked.
+
 Inputs are explicit files (CI builds Genesis + host natively on an
-arm64 runner, Hermes via build-deps.sh, phone.hbc via build-shell):
+arm64 runner, Hermes via build-deps.sh, phone.hbc via build-shell,
+pristine bundles via make-bundles.py, appd/loader via gcc):
   --kernel        arm64 Image (e.g. /boot/vmlinuz-* from linux-image)
   --modules-dir   /lib/modules/<ver> matching the kernel
   --genesis       sevyn-compositor (aarch64)
   --rn-host       sevyn-rn-host (aarch64)
+  --sevyn-cli     sevyn CLI (aarch64)
+  --sevyn-appd    sevyn-appd (aarch64, v2/loader/sevyn-appd.c)
+  --sevyn-loader  sevyn-loader (aarch64, v2/loader/sevyn-loader.c)
   --phone-hbc     phone.hbc
+  --pristine-dir  make-bundles.py --out dir (*.sevyn stock bundles)
+  --trusted-keys-dir
+                  make-bundles.py --trusted-keys-dir (image key)
+  --official-trusted-keys-dir
+                  repo official Store keys (default:
+                  v2/image/trusted-keys next to this script's tree)
+  --shell-icons-dir
+                  v2/shell/icons (default: next to this script's tree)
   --busybox       busybox (static preferred)
   --sysroot       / on the build host (library closure source)
   --out           guest output dir
+
+Pristine/trusted-keys/appd/loader are REQUIRED: a guest built
+without them is the no-apps lock-screen proof that shipped before,
+so the builder refuses instead of silently staging one.
 
 Library closure is resolved with ldd on the build host (native
 arm64 in CI) and staged at the same absolute paths, so the guest
@@ -42,6 +73,33 @@ import os
 import shutil
 import subprocess
 import sys
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# v2/arm/emulator -> v2/
+V2_DIR = os.path.dirname(os.path.dirname(HERE))
+
+# Core stock bundles the guest must carry (the laptop pristine set's
+# phone-relevant core). make-bundles.py also emits calendar/notes/
+# calculator/installer/music-mini-player (and tokrah when the image
+# build adds it) — everything in --pristine-dir is staged, but a
+# missing core bundle fails the build: that is exactly the
+# "mobile OS has no apps" guest (GF65 2026-12-25). Messages/Calls
+# are Store-only on the laptop too, so they are not required here;
+# they install through the Store like on desktop.
+CORE_PRISTINE_IDS = [
+    "settings", "store", "files", "terminal", "camera", "photos",
+    "music", "video", "browser",
+]
+
+# Shell icon ids staged by the desktop image (build-genesis-image.sh,
+# icons.ts APP_ICON_IDS): every id in light+dark, master + variants.
+SHELL_ICON_IDS = [
+    "browser", "calculator", "calendar", "calls", "camera", "code",
+    "files", "installer", "maps", "messages", "music", "notes",
+    "photos", "radio", "settings", "solitaire", "store", "studio",
+    "terminal", "tokrah", "video",
+]
 
 # Kernel modules the virt machine needs. Dependencies are resolved
 # from modules.dep; missing modules are a hard error (a guest that
@@ -103,6 +161,7 @@ if [ -x /usr/lib/systemd/systemd-udevd ]; then
 fi
 # Profile disk -> /data (passcode/apps/settings persist). Format
 # on first boot only; a disk with a filesystem is never reformatted.
+DATA_MOUNTED=""
 i=0
 while [ ! -b /dev/vda ] && [ "$i" -lt 50 ]; do sleep 0.2; i=$((i+1)); done
 if [ -b /dev/vda ]; then
@@ -110,8 +169,12 @@ if [ -b /dev/vda ]; then
     echo "SEVYN_EMULATOR_DATA formatting profile disk (first boot)"
     mkfs.ext4 -q -F -L SEVYNDATA /dev/vda || echo "SEVYN_EMULATOR_DATA mkfs failed"
   fi
-  mount -t ext4 /dev/vda /data && echo "SEVYN_EMULATOR_DATA mounted" || \
+  if mount -t ext4 /dev/vda /data; then
+    DATA_MOUNTED=1
+    echo "SEVYN_EMULATOR_DATA mounted"
+  else
     echo "SEVYN_EMULATOR_DATA mount failed (continuing on tmpfs /data)"
+  fi
 else
   echo "SEVYN_EMULATOR_DATA no profile disk (continuing on tmpfs /data)"
 fi
@@ -119,6 +182,91 @@ mkdir -p /data/home /data/logs
 export HOME=/data/home
 export XDG_RUNTIME_DIR=/run
 export WAYLAND_DISPLAY=wayland-0
+# Software GL for Genesis, the shell host AND every app host appd
+# spawns — exported BEFORE appd and Genesis start (pack 1.0.4 fix,
+# moved ahead of appd 2026-12-25): without it Genesis EGL can pick
+# the virtio_gpu DRI driver (expects virgl; the host QEMU has no
+# virglrenderer / virtio-gpu-gl), EGL init fails, and Genesis falls
+# back to Pixman — which claimed the output but never activated
+# scanout on virtio-gpu (QEMU "Display output is not active."
+# placeholder, GF65 2026-12-22 pack 1.0.3; boot CI 2026-12-22).
+# GLES on llvmpipe into virtio-gpu dumb scanout is the working path.
+export LIBGL_ALWAYS_SOFTWARE=1
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+# RN host present path: sevyn.genesis=0 forces CPU painter. Set
+# before appd so app hosts inherit it too, not just the shell host.
+case " $(cat /proc/cmdline) " in
+  *" sevyn.genesis=0 "*) export SEVYN_GENESIS=0 ;;
+esac
+# Apps registry (2026-12-25: the guest had no apps at all — no
+# pristine bundles, no appd, no registry). Mirror the desktop init:
+# bind /data/sevyn/apps onto /var/lib/sevyn/apps BEFORE appd, so
+# installed apps survive reboot on the profile disk; appd seeds the
+# registry from /usr/share/sevyn/pristine on first boot and runs
+# refresh-pristine on later boots. If the bind cannot be made
+# persistent, write the volatile marker the loader checks (user
+# installs refused instead of silently lost) and say so on serial.
+mkdir -p /data/sevyn/apps /var/lib/sevyn/apps
+APPS_VOLATILE=1
+if mount -o bind /data/sevyn/apps /var/lib/sevyn/apps 2>/dev/null; then
+  if [ -n "$DATA_MOUNTED" ]; then
+    APPS_VOLATILE=0
+    echo "SEVYN_EMULATOR_APPS dir persistent (/data/sevyn/apps)"
+  else
+    echo "SEVYN_EMULATOR_APPS WARNING no data disk - apps dir is volatile, installed apps will NOT survive a reboot"
+  fi
+else
+  echo "SEVYN_EMULATOR_APPS WARNING apps dir bind-mount failed - installed apps will NOT survive a reboot"
+fi
+if [ "$APPS_VOLATILE" = "1" ]; then
+  : > /run/sevyn-apps-volatile 2>/dev/null || \
+    echo "SEVYN_EMULATOR_APPS WARNING could not write /run/sevyn-apps-volatile"
+fi
+# Browser honesty: the same laptop browser.sevyn is staged, but
+# sevyn-webd/WPE is not in the guest (no arm64 WPE prefix yet), so
+# pages cannot load — the Browser app shows its engine-down state.
+# Say it on serial instead of letting it look like a broken app.
+echo "SEVYN_EMULATOR_BROWSER unavailable=webd-absent boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+# App daemon: seeds the registry from pristine (first boot) /
+# refresh-pristine (later boots), owns /run/sevyn-apps.sock for the
+# phone shell's listApps/launchApp, spawns one RN host per app.
+# Started before Genesis/shell like the desktop; seeding overlaps
+# the Genesis+host startup instead of delaying the lock screen.
+# The watcher emits the serial verdict once the socket is up (appd
+# binds it only after seeding) with the registry count, or fails
+# loud — a guest whose apps never seed must not look like a guest
+# with no apps installed on purpose.
+APPD_PID=""
+if [ -x /usr/local/bin/sevyn-appd ] && [ -x /usr/local/bin/sevyn-loader ]; then
+  /usr/local/bin/sevyn-appd >/data/logs/appd.log 2>&1 &
+  APPD_PID=$!
+  (
+    i=0
+    while [ "$i" -lt 9000 ]; do
+      if [ -S /run/sevyn-apps.sock ]; then
+        count=$(grep -o '"id":"' /var/lib/sevyn/apps/registry.json 2>/dev/null | wc -l)
+        count=$(echo "$count" | tr -d ' ')
+        if [ -n "$count" ] && [ "$count" -gt 0 ] 2>/dev/null; then
+          echo "SEVYN_EMULATOR_APPS_READY count=$count boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+        else
+          echo "SEVYN_EMULATOR_APPS_FAILED count=${count:-0} reason=empty-registry boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+          tail -n 30 /data/logs/appd.log 2>/dev/null
+        fi
+        exit 0
+      fi
+      if ! kill -0 "$APPD_PID" 2>/dev/null; then
+        echo "SEVYN_EMULATOR_APPS_FAILED reason=appd-exited boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+        tail -n 30 /data/logs/appd.log 2>/dev/null
+        exit 0
+      fi
+      sleep 0.1; i=$((i+1))
+    done
+    echo "SEVYN_EMULATOR_APPS_FAILED reason=seed-timeout boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+    tail -n 30 /data/logs/appd.log 2>/dev/null
+  ) &
+else
+  echo "SEVYN_EMULATOR_APPS_FAILED reason=appd-or-loader-missing boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+fi
 # Seat: Genesis opens DRM + input through libseat.
 if [ -x /usr/sbin/seatd ]; then
   /usr/sbin/seatd &
@@ -126,17 +274,6 @@ if [ -x /usr/sbin/seatd ]; then
   while [ ! -S /run/seatd.sock ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
   echo "SEVYN_EMULATOR_SEATD socket=$([ -S /run/seatd.sock ] && echo up || echo MISSING)"
 fi
-# Software GL for Genesis AND the RN host, exported BEFORE
-# Genesis starts (pack 1.0.4 fix): without it Genesis EGL can
-# pick the virtio_gpu DRI driver (expects virgl; the host QEMU
-# has no virglrenderer / virtio-gpu-gl), EGL init fails, and
-# Genesis falls back to Pixman — which claimed the output but
-# never activated scanout on virtio-gpu (QEMU "Display output
-# is not active." placeholder, GF65 2026-12-22 pack 1.0.3;
-# boot CI 2026-12-22). GLES on llvmpipe into virtio-gpu dumb
-# scanout is the working path.
-export LIBGL_ALWAYS_SOFTWARE=1
-export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 # Genesis + RN host, joint retry once (pack 1.0.5): LOCK_READY
 # requires ALL of Genesis renderer=gles, host bundle-ready, and
 # present proof — the host's first-frame file (written after
@@ -237,10 +374,6 @@ stop_stack() {
   [ -n "${GENESIS_PID:-}" ] && wait "$GENESIS_PID" 2>/dev/null
   HOST_PID=""; GENESIS_PID=""
 }
-# RN host present path: sevyn.genesis=0 forces CPU painter.
-case " $(cat /proc/cmdline) " in
-  *" sevyn.genesis=0 "*) export SEVYN_GENESIS=0 ;;
-esac
 GENESIS_PID=""; HOST_PID=""; GENESIS_RENDERER=""
 LOCK_OK=0; HOST_READY=0
 attempt=1
@@ -290,9 +423,18 @@ else
   diagnostics
 fi
 # Supervise: if Genesis or the host dies, say so on serial instead
-# of leaving a frozen frame that looks alive.
+# of leaving a frozen frame that looks alive. An appd death is
+# reported once but does not take the guest down with it (the lock
+# screen stays usable; launches fail honestly in the shell).
+APPD_REPORTED=0
 while [ -n "${GENESIS_PID:-}" ] && kill -0 "$GENESIS_PID" 2>/dev/null && \
       { [ -z "${HOST_PID:-}" ] || kill -0 "$HOST_PID" 2>/dev/null; }; do
+  if [ "$APPD_REPORTED" = "0" ] && [ -n "${APPD_PID:-}" ] && \
+     ! kill -0 "$APPD_PID" 2>/dev/null; then
+    APPD_REPORTED=1
+    echo "SEVYN_EMULATOR_APPD_EXITED boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+    tail -n 30 /data/logs/appd.log 2>/dev/null
+  fi
   sleep 2
 done
 echo "SEVYN_EMULATOR_GUEST_EXITED genesis=${GENESIS_PID:-none} host=${HOST_PID:-none} boot=${BOOT_ID:-unknown}"
@@ -363,6 +505,144 @@ def stage_binary(root, src, dst):
                     os.unlink(dst_path)
                 shutil.copy2(os.path.realpath(interp), dst_path)
             break
+
+
+def stage_pristine(root, pristine_dir):
+    """Stage the laptop pristine .sevyn bundles into the guest.
+
+    Every *.sevyn in pristine_dir (make-bundles.py --out) lands at
+    /usr/share/sevyn/pristine/<id>.sevyn, byte-identical to the
+    desktop image — same bundles, no mobile forks. Each bundle is
+    validated (zip, manifest.json, manifest id == filename, app.hbc
+    present) and the CORE_PRISTINE_IDS set must be complete, or the
+    build refuses: a partial set is how the guest shipped with no
+    apps (GF65 2026-12-25). Returns manifest entries per bundle.
+    """
+    if not os.path.isdir(pristine_dir):
+        raise SystemExit(f"pristine dir not found: {pristine_dir} "
+                         "(run v2/apps/make-bundles.py --out <dir> "
+                         "--trusted-keys-dir <dir> first)")
+    names = sorted(n for n in os.listdir(pristine_dir)
+                   if n.endswith(".sevyn"))
+    if not names:
+        raise SystemExit(f"no .sevyn bundles in {pristine_dir} — "
+                         "refusing to build a guest with no apps")
+    staged = []
+    for name in names:
+        src = os.path.join(pristine_dir, name)
+        app_id = name[: -len(".sevyn")]
+        try:
+            with zipfile.ZipFile(src) as z:
+                manifest = json.loads(z.read("manifest.json"))
+                entries = z.namelist()
+        except (zipfile.BadZipFile, KeyError, ValueError) as e:
+            raise SystemExit(f"pristine bundle {name} is not a valid "
+                             f".sevyn bundle: {e}")
+        if manifest.get("id") != app_id:
+            raise SystemExit(f"pristine bundle {name} manifest id "
+                             f"{manifest.get('id')!r} != {app_id!r}")
+        if "app.hbc" not in entries:
+            raise SystemExit(f"pristine bundle {name} has no app.hbc")
+        stage_file(root, src, f"usr/share/sevyn/pristine/{name}")
+        staged.append({
+            "id": app_id,
+            "version": manifest.get("version"),
+            "build": manifest.get("build"),
+            "renderer": manifest.get("renderer"),
+            "native": bool(manifest.get("native")),
+            "sha256": sha256(src),
+            "bytes": os.path.getsize(src),
+        })
+    missing = [i for i in CORE_PRISTINE_IDS
+               if i not in {s["id"] for s in staged}]
+    if missing:
+        raise SystemExit("pristine dir is missing core bundles "
+                         f"{missing} — refusing to build a guest "
+                         "without them (same laptop set, no forks)")
+    return staged
+
+
+def stage_trusted_keys(root, key_dirs):
+    """Stage trusted Ed25519 public keys at
+    /usr/share/sevyn/trusted-keys/<keyId>.pub.
+
+    key_dirs: the make-bundles image key dir first, then the repo
+    official Store key dir (desktop image stages both: the image
+    key trusts pristine/refresh, the official key trusts
+    Store-published system-app replacements). Each key must be 32
+    raw bytes with keyId == sha256 prefix, as the loader expects;
+    at least one key overall is required or pristine seeding would
+    refuse every signed stock bundle.
+    """
+    staged = []
+    for key_dir in key_dirs:
+        if not key_dir:
+            continue
+        if not os.path.isdir(key_dir):
+            raise SystemExit(f"trusted-keys dir not found: {key_dir}")
+        for name in sorted(os.listdir(key_dir)):
+            if not name.endswith(".pub"):
+                continue
+            src = os.path.join(key_dir, name)
+            raw = open(src, "rb").read()
+            key_id = name[: -len(".pub")]
+            if len(raw) != 32 or \
+                    hashlib.sha256(raw).hexdigest()[:len(key_id)] != key_id:
+                raise SystemExit(
+                    f"trusted key {src} is not valid (32 raw bytes, "
+                    "keyId = sha256 prefix)")
+            if key_id in staged:
+                continue
+            stage_file(root, src, f"usr/share/sevyn/trusted-keys/{name}")
+            staged.append(key_id)
+    if not staged:
+        raise SystemExit("no trusted keys staged — appd/loader would "
+                         "refuse the signed pristine bundles")
+    return staged
+
+
+def stage_shell_icons(root, icons_dir):
+    """Stage the shell icons exactly as the desktop image does:
+    light/ + dark/ (master + hero/large/small/title), symbols/,
+    symbols-dark/, file-icons/ under /usr/share/sevyn/shell/.
+    Every SHELL_ICON_IDS id must exist in both modes at every
+    variant or the build fails — a missing icon silently falls
+    back to the monogram and hides a broken asset. Returns the
+    staged file count.
+    """
+    if not os.path.isdir(icons_dir):
+        raise SystemExit(f"shell icons dir not found: {icons_dir} "
+                         "(expected v2/shell/icons)")
+    for app_id in SHELL_ICON_IDS:
+        for mode in ("light", "dark"):
+            for variant in ("", "hero/", "large/", "small/", "title/"):
+                rel = f"{mode}/{variant}{app_id}.png"
+                if not os.path.isfile(os.path.join(icons_dir, rel)):
+                    raise SystemExit(
+                        f"missing shell icon {icons_dir}/{rel} "
+                        "(run v2/shell/icons/build_icons.py)")
+    count = 0
+    for sub in ("light", "dark", "symbols", "symbols-dark"):
+        src_dir = os.path.join(icons_dir, sub)
+        if not os.path.isdir(src_dir):
+            raise SystemExit(f"shell icons subdir missing: {src_dir}")
+        for dirpath, _dirnames, filenames in os.walk(src_dir):
+            for name in sorted(filenames):
+                if not name.endswith(".png"):
+                    continue
+                src = os.path.join(dirpath, name)
+                rel = os.path.relpath(src, icons_dir)
+                stage_file(root, src,
+                           os.path.join("usr/share/sevyn/shell/icons", rel))
+                count += 1
+    file_icons = os.path.join(icons_dir, "file-icons")
+    if os.path.isdir(file_icons):
+        for name in sorted(os.listdir(file_icons)):
+            if name.endswith(".png"):
+                stage_file(root, os.path.join(file_icons, name),
+                           f"usr/share/sevyn/shell/file-icons/{name}")
+                count += 1
+    return count
 
 
 def resolve_modules(modules_dir):
@@ -493,7 +773,30 @@ def main():
                     help="arm64 sevyn CLI (v2/update/sevyn.c); staged at "
                          "/usr/local/bin/sevyn — the RN host execs only "
                          "that path (lock status/verify, settings)")
+    ap.add_argument("--sevyn-appd", required=True,
+                    help="arm64 sevyn-appd (v2/loader/sevyn-appd.c); "
+                         "seeds the registry from pristine and serves "
+                         "/run/sevyn-apps.sock for the phone shell")
+    ap.add_argument("--sevyn-loader", required=True,
+                    help="arm64 sevyn-loader (v2/loader/sevyn-loader.c, "
+                         "-lcrypto); appd forks it to seed/install — "
+                         "without it no app ever installs")
     ap.add_argument("--phone-hbc", required=True)
+    ap.add_argument("--pristine-dir", required=True,
+                    help="make-bundles.py --out dir: the same laptop "
+                         "pristine .sevyn bundles, staged at "
+                         "/usr/share/sevyn/pristine")
+    ap.add_argument("--trusted-keys-dir", required=True,
+                    help="make-bundles.py --trusted-keys-dir (image "
+                         "key), staged at /usr/share/sevyn/trusted-keys")
+    ap.add_argument("--official-trusted-keys-dir",
+                    default=os.path.join(V2_DIR, "image", "trusted-keys"),
+                    help="repo official Store keys, staged alongside "
+                         "the image key (default: v2/image/trusted-keys)")
+    ap.add_argument("--shell-icons-dir",
+                    default=os.path.join(V2_DIR, "shell", "icons"),
+                    help="v2/shell/icons (default: next to this "
+                         "script's tree)")
     ap.add_argument("--busybox", required=True)
     ap.add_argument("--sysroot", default="/")
     ap.add_argument("--out", required=True)
@@ -502,6 +805,8 @@ def main():
     for label, path in [("kernel", args.kernel), ("genesis", args.genesis),
                         ("rn-host", args.rn_host),
                         ("sevyn-cli", args.sevyn_cli),
+                        ("sevyn-appd", args.sevyn_appd),
+                        ("sevyn-loader", args.sevyn_loader),
                         ("phone-hbc", args.phone_hbc),
                         ("busybox", args.busybox)]:
         if not os.path.isfile(path):
@@ -513,12 +818,16 @@ def main():
     os.makedirs(root)
     # Base dirs the init mounts onto (cpio must carry them).
     for d in ("proc", "sys", "dev", "run", "tmp", "data", "etc",
-              "usr/local/bin", "usr/share/sevyn/shell"):
+              "usr/local/bin", "usr/share/sevyn/shell",
+              "usr/share/sevyn/pristine", "usr/share/sevyn/trusted-keys",
+              "var/lib/sevyn/apps"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     manifest = {"inputs": {}}
     for label, path in [("kernel", args.kernel), ("genesis", args.genesis),
                         ("rn-host", args.rn_host),
                         ("sevyn-cli", args.sevyn_cli),
+                        ("sevyn-appd", args.sevyn_appd),
+                        ("sevyn-loader", args.sevyn_loader),
                         ("phone-hbc", args.phone_hbc)]:
         manifest["inputs"][label] = {"path": path, "sha256": sha256(path)}
 
@@ -529,6 +838,12 @@ def main():
     if not applets:
         applets = ["sh", "mount", "mkdir", "cat", "grep", "sleep", "insmod",
                    "poweroff", "tail", "env", "rm", "readlink"]
+    # sevyn-loader extracts .sevyn bundles by forking
+    # /bin/busybox unzip — without the applet appd seeding fails
+    # for every bundle and the guest has no apps again.
+    if "unzip" not in applets:
+        raise SystemExit("busybox has no unzip applet — sevyn-loader "
+                         "cannot extract pristine bundles")
     for applet in applets:
         link = os.path.join(root, "bin", applet)
         if not os.path.lexists(link):
@@ -547,7 +862,29 @@ def main():
     # (lock status/verify, settings, onboarding writes) — the
     # no-passcode lock read "unknown" forever (GF65/KVM 2026-12-23).
     stage_binary(root, args.sevyn_cli, "usr/local/bin/sevyn")
+    # App daemon + loader (arm64): appd seeds the registry from
+    # pristine on first boot and serves listApps/launchApp to the
+    # phone shell; it forks the loader for seed/install/uninstall,
+    # so both binaries (with closures — loader links libcrypto)
+    # must be staged or no app ever installs.
+    stage_binary(root, args.sevyn_appd, "usr/local/bin/sevyn-appd")
+    stage_binary(root, args.sevyn_loader, "usr/local/bin/sevyn-loader")
     stage_file(root, args.phone_hbc, "usr/share/sevyn/shell/phone.hbc")
+    # The same laptop pristine bundles + trusted keys + shell icons
+    # the desktop image stages (2026-12-25 no-apps fix). Browser is
+    # the same bundle too; sevyn-webd/WPE is not staged in the guest,
+    # so it shows its honest engine-down state (init serial marker
+    # SEVYN_EMULATOR_BROWSER unavailable=webd-absent).
+    manifest["pristine"] = stage_pristine(root, args.pristine_dir)
+    manifest["trustedKeys"] = stage_trusted_keys(
+        root, [args.trusted_keys_dir, args.official_trusted_keys_dir])
+    manifest["shellIcons"] = stage_shell_icons(root, args.shell_icons_dir)
+    manifest["browserWebd"] = False
+    print(f"guest apps: {len(manifest['pristine'])} pristine bundles "
+          f"{[p['id'] for p in manifest['pristine']]}, "
+          f"{len(manifest['trustedKeys'])} trusted keys, "
+          f"{manifest['shellIcons']} shell icons, webd absent "
+          "(Browser honest engine-down)")
 
     # seatd + udev + disk tools from the sysroot (closure-staged).
     sysroot = args.sysroot.rstrip("/") or "/"  # "/" alone must not become "" (relative joins)
@@ -659,9 +996,24 @@ def main():
     # interpreter and every staged binary must exist in-rootfs.
     for rel in ("usr/local/bin/sevyn-compositor",
                 "usr/local/bin/sevyn-rn-host", "usr/local/bin/sevyn",
+                "usr/local/bin/sevyn-appd",
+                "usr/local/bin/sevyn-loader",
+                "usr/share/sevyn/shell/phone.hbc",
                 "bin/busybox", "init"):
         if not os.path.isfile(os.path.join(root, rel)):
             raise SystemExit(f"guest rootfs missing {rel}")
+    for app_id in CORE_PRISTINE_IDS:
+        rel = f"usr/share/sevyn/pristine/{app_id}.sevyn"
+        if not os.path.isfile(os.path.join(root, rel)):
+            raise SystemExit(f"guest rootfs missing {rel}")
+        for mode in ("light", "dark"):
+            icon = f"usr/share/sevyn/shell/icons/{mode}/{app_id}.png"
+            if app_id in SHELL_ICON_IDS and \
+                    not os.path.isfile(os.path.join(root, icon)):
+                raise SystemExit(f"guest rootfs missing {icon}")
+    if not any(n.endswith(".pub") for n in os.listdir(
+            os.path.join(root, "usr/share/sevyn/trusted-keys"))):
+        raise SystemExit("guest rootfs missing trusted keys")
     interp_found = [os.path.join(dp, f) for dp, _dn, fn in os.walk(root)
                     for f in fn if f.startswith("ld-linux")]
     print(f"guest rootfs interpreters: "
