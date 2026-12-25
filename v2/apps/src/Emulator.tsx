@@ -37,6 +37,8 @@ const GUEST_H = 832;
 // sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
 const LATEST_PACK_VERSION = "1.0.6";
 const LATEST_PACK_SIZE = 354565098;
+const LATEST_SIM_PACK_VERSION = "1.0.0";
+const LATEST_SIM_PACK_SIZE = 371374998;
 
 function versionOlder(a: string, b: string): boolean {
   const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
@@ -308,11 +310,15 @@ export function Emulator(): React.ReactElement {
     status?.lockReady === true &&
     frame?.placeholderLike === false;
   const packInstalled = !!(pack && (pack.installed || pack.version));
-  const latestVersion = LATEST_PACK_VERSION;
+  const latestVersion =
+    mode === "simulator" ? LATEST_SIM_PACK_VERSION : LATEST_PACK_VERSION;
   const latestSize =
-    pack?.defaultPack?.version === LATEST_PACK_VERSION
-      ? pack.defaultPack.sizeBytes || LATEST_PACK_SIZE
-      : LATEST_PACK_SIZE;
+    pack?.defaultPack?.version === latestVersion
+      ? pack.defaultPack.sizeBytes ||
+        (mode === "simulator" ? LATEST_SIM_PACK_SIZE : LATEST_PACK_SIZE)
+      : mode === "simulator"
+        ? LATEST_SIM_PACK_SIZE
+        : LATEST_PACK_SIZE;
   // The native installer in an older nightly still downloads its
   // own baked pack, so a newer app-baked pack cannot install
   // until that nightly is applied — say so instead of offering
@@ -324,7 +330,6 @@ export function Emulator(): React.ReactElement {
     versionOlder(pack.defaultPack.version, LATEST_PACK_VERSION)
   );
   const packOutdated =
-    mode === "emulator" &&
     !!(
       pack &&
       (pack.outdated || (pack.version && versionOlder(pack.version, latestVersion)))

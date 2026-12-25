@@ -708,13 +708,17 @@ check("simulator foreign host honest slow label",
       acc == "tcg" and "foreign" in label)
 check("simulator pack dir separate",
       emu.pack_dir(kind="simulator").endswith("packs/phone-simulator"))
-try:
-    emu.resolve_install(None, None, kind="simulator")
-    check("simulator no default pack yet honest", 
-          emu.default_pack(kind="simulator") is not None)
-except ValueError:
-    check("simulator no default pack yet honest",
-          emu.default_pack(kind="simulator") is None)
+sim_pack = emu.default_pack("x86_64", kind="simulator")
+check("simulator default pack baked",
+      sim_pack is not None and sim_pack["version"] == "1.0.0"
+      and emu.resolve_install(None, None, machine="x86_64",
+                              kind="simulator")
+      == (sim_pack["url"], sim_pack["sha256"])
+      and sim_pack["url"] in sevyn_c
+      and sim_pack["sha256"] in sevyn_c
+      and f'#define SIM_DEFAULT_PACK_SIZE {sim_pack["sizeBytes"]}'
+      in sevyn_c
+      and sim_pack["version"] in app_tsx)
 check("guest builder arch param + simulator marker",
       "--arch" in open(os.path.join(HERE, "build-guest-image.py")).read()
       and "SEVYN_SIMULATOR_INIT" in open(

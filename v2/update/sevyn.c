@@ -32006,11 +32006,8 @@ static int cmd_web(int argc, char **argv)
 #define SIM_PACK_DIR "/var/lib/sevyn/packs/phone-simulator"
 /* --simulator on pack verbs selects the native-arch Phone
  * Simulator pack (x86_64 guest, KVM; Kevon 2026-12-25 Apple
- * Simulator model). No baked default simulator pack yet: it is
- * baked in by the constants PR after CI builds + hosts the
- * first pack, exactly as the ARM pack was. Until then
- * install-pack --simulator needs a custom source + --sha256
- * and says so honestly. */
+ * Simulator model). Default simulator pack 1.0.0 hosted
+ * 2026-12-25 after CI boot-simulator green (PR #765). */
 static int emu_simulator;
 #if defined(__x86_64__)
 #define EMU_DEFAULT_PACK_VERSION "1.0.6"
@@ -32018,6 +32015,11 @@ static int emu_simulator;
     "https://api.sevynos.org/packs/arm-emulator-pack-1.0.6-x86_64.tar.gz"
 #define EMU_DEFAULT_PACK_SHA256 "1c71248a640fd2502135ed50eec52c53b7089840b80a59be2eb24d4019dab28b"
 #define EMU_DEFAULT_PACK_SIZE 354565098
+#define SIM_DEFAULT_PACK_VERSION "1.0.0"
+#define SIM_DEFAULT_PACK_URL \
+    "https://api.sevynos.org/packs/phone-simulator-pack-1.0.0-x86_64.tar.gz"
+#define SIM_DEFAULT_PACK_SHA256 "a166a70887d720c7c76d4214e13ef2c19e1b62cbdccccf19e4f230c8361f23b7"
+#define SIM_DEFAULT_PACK_SIZE 371374998
 #endif
 
 static const char *emu_pack_dir(void)
@@ -32081,9 +32083,20 @@ static int emu_pack_status_native(void)
             printf("{\"packDir\":\"%s\",\"installed\":false,"
                    "\"ready\":false,\"outdated\":false,\"kind\":"
                    "\"simulator\",\"error\":\"pack-not-installed\","
-                   "\"hint\":\"Phone Simulator pack not installed "
-                   "yet.\",\"perfLabel\":\"%s\"}\n",
+                   "\"hint\":\"Tap Install pack in the Emulator app, or "
+                   "run: sevyn emulator install-pack --simulator "
+                   "(downloads the default pack; on-demand, not in "
+                   "the base image).\","
+#ifdef SIM_DEFAULT_PACK_URL
+                   "\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+                   "\"sha256\":\"%s\",\"sizeBytes\":%d},"
+#endif
+                   "\"perfLabel\":\"%s\"}\n",
                    pack,
+#ifdef SIM_DEFAULT_PACK_URL
+                   SIM_DEFAULT_PACK_VERSION, SIM_DEFAULT_PACK_URL,
+                   SIM_DEFAULT_PACK_SHA256, SIM_DEFAULT_PACK_SIZE,
+#endif
                    access("/dev/kvm", R_OK | W_OK) == 0
                        ? "Phone Simulator — native x86_64 guest, "
                          "KVM accelerated (near-native)"
@@ -32145,15 +32158,22 @@ static int emu_pack_status_native(void)
     if (access(path, R_OK) != 0) missing = 1;
     int outdated = 0;
 #ifdef EMU_DEFAULT_PACK_URL
-    outdated = !emu_simulator && version[0] &&
-               emu_version_cmp(version, EMU_DEFAULT_PACK_VERSION) < 0;
+    outdated = version[0] &&
+               emu_version_cmp(version, emu_simulator
+                   ? SIM_DEFAULT_PACK_VERSION
+                   : EMU_DEFAULT_PACK_VERSION) < 0;
 #endif
     printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":%s,"
            "\"version\":\"%s\",\"outdated\":%s",
            pack, missing ? "false" : "true", version,
            outdated ? "true" : "false");
 #ifdef EMU_DEFAULT_PACK_URL
-    if (!emu_simulator)
+    if (emu_simulator)
+        printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+               "\"sha256\":\"%s\",\"sizeBytes\":%d}",
+               SIM_DEFAULT_PACK_VERSION, SIM_DEFAULT_PACK_URL,
+               SIM_DEFAULT_PACK_SHA256, SIM_DEFAULT_PACK_SIZE);
+    else
         printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
                "\"sha256\":\"%s\",\"sizeBytes\":%d}",
                EMU_DEFAULT_PACK_VERSION, EMU_DEFAULT_PACK_URL,
@@ -32182,7 +32202,8 @@ static int emu_pack_status_native(void)
 #ifdef EMU_DEFAULT_PACK_URL
         printf(",\"hint\":\"Pack %s is outdated; tap Update pack "
                "to install %s (replaces the old pack).\"",
-               version, EMU_DEFAULT_PACK_VERSION);
+               version, emu_simulator ? SIM_DEFAULT_PACK_VERSION
+                                      : EMU_DEFAULT_PACK_VERSION);
 #else
         printf(",\"hint\":\"Pack is outdated.\"");
 #endif
@@ -32294,11 +32315,16 @@ static int emu_install_pack_native(int argc, char **argv)
     }
     if (!source) {
         if (emu_simulator) {
+#ifdef SIM_DEFAULT_PACK_URL
+            source = SIM_DEFAULT_PACK_URL;
+            sha = SIM_DEFAULT_PACK_SHA256;
+#else
             printf("{\"error\":\"no default Phone Simulator pack "
-                   "hosted yet; pass a pack file-or-url plus "
-                   "--sha256\"}\n");
+                   "for this host arch; pass a pack file-or-url "
+                   "plus --sha256\"}\n");
             return 1;
-        }
+#endif
+        } else
 #ifdef EMU_DEFAULT_PACK_URL
         source = EMU_DEFAULT_PACK_URL;
         sha = EMU_DEFAULT_PACK_SHA256;
