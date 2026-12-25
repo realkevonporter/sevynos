@@ -865,7 +865,10 @@ def main():
                 "id": "emulator",
                 "name": "Emulator",
                 "version": "1.0.0",
-                "build": 7,
+                # build 8 (2026-12-25): refresh in-flight guard +
+                # post-tap/key refresh (stale-paint fix; the
+                # presenter half ships in the nightly).
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#0ea5e9",
                 "glyph": "E",

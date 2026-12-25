@@ -322,6 +322,26 @@ jobs:
           $(pkg-config --libs freetype2 libpng egl glesv2
           wayland-egl wayland-client) -ldl -lpthread &&
           LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-web-frame
+      # Presenter image revalidation (GF65 2026-12-25, emulator
+      # paint froze cycling its first 4 frames): an image file
+      # rewritten under the same path must paint the new pixels
+      # through the GPU presenter, not the first texture cached
+      # for that path. Same-path rewrite + unchanged cache hit +
+      # delete/recreate, on llvmpipe.
+      - name: Compile + run the presenter image-refresh test (GPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-image-refresh
+          v2/rn/host/test-presenter-image-refresh.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-image-refresh
+          /tmp/image-refresh-test
       - name: Compile + run the image decode test (PNG + JPEG + WebP + AVIF sniff)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

@@ -524,7 +524,8 @@ class GenesisPresenter {
                   int& bitmapTop, int& advance26, bool& color,
                   bool& lcd);
   void clearAtlas();
-  // GL texture for an image path (uploads on first use).
+  // GL texture for an image path (uploads on first use,
+  // revalidates mtime/size on a cache hit — see ImageTex).
   uint32_t imageTexture(const std::string& path, Painter& textSource,
                         int& w, int& h);
   void clearImageTextures();
@@ -632,11 +633,18 @@ class GenesisPresenter {
   // (AtlasEntry::family) so no hash collision can alias two
   // families' glyphs.
   std::vector<std::pair<uint64_t, AtlasEntry>> atlas_;
-  // Image textures, keyed by absolute path.
+  // Image textures, keyed by absolute path. The mtime/size let
+  // imageTexture revalidate (mirroring Painter::CachedImage): a
+  // file rewritten under the same path — the emulator's rotating
+  // frame PNGs, a remote re-fetch — must upload the new pixels,
+  // not serve the first texture cached for that path forever.
   struct ImageTex {
     std::string path;
     uint32_t tex = 0;
     int w = 0, h = 0;
+    long long mtimeSec = 0;
+    long long mtimeNsec = 0;
+    long long size = 0;
   };
   std::vector<ImageTex> images_;
   // Live frame texture (camera/video/map/web): one dedicated
