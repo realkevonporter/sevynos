@@ -120,6 +120,7 @@ const KNOWN_PERMISSIONS = new Set([
   "browser",
   "notifications",
   "location",
+  "gamepad",
 ]);
 
 // --- manifest validation (loader parity: sevyn-loader.c) --------------
