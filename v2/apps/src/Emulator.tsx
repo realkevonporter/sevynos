@@ -3,8 +3,10 @@
 // (qemu-system-aarch64, virt machine, virtio-gpu) in a phone
 // frame. The guest display arrives over RFB: `sevyn emulator
 // frame` pulls one framebuffer PNG from QEMU's VNC unix socket
-// and this app polls it (rotating filenames defeat the host
-// image cache). Controls go through `sevyn emulator` verbs
+// and this app polls it (rotating filenames mark the image rect
+// damaged each poll; the host presenter revalidates the file's
+// mtime/size, so a rewritten frame path paints the new pixels).
+// Controls go through `sevyn emulator` verbs
 // (QMP power/reset, RFB tap/key).
 //
 // Honest perf: on x86_64 the guest is TCG software emulation —
@@ -146,33 +148,69 @@ export function Emulator(): React.ReactElement {
   const [log, setLog] = React.useState<LogStatus | null>(null);
   const [showLog, setShowLog] = React.useState(false);
   const frameCounter = React.useRef(0);
+  const refreshInFlight = React.useRef(false);
+  const refreshQueued = React.useRef(false);
 
   const refresh = React.useCallback(async () => {
-    const [p, s] = await Promise.all([
-      emu<PackStatus>("pack-status"),
-      emu<EmuStatus>(`status ${PROFILE}`),
-    ]);
-    setPack(p);
-    setStatus(s);
-    if (s && s.running) {
-      // Rotate frame filenames: the host image cache is keyed by
-      // path, so a fresh path is a fresh frame. The frame verdict
-      // is consumed, never discarded (GF65 2026-12-23: serial
-      // claimed lock-ready, frame was QEMU's placeholder, and
-      // the app printed "phone lock screen up" from serial only).
-      const n = frameCounter.current++ % 4;
-      const out = `/var/lib/sevyn/emulators/${PROFILE}/frame-${n}.png`;
-      const f = await emu<FrameStatus>(`frame ${PROFILE} --out ${out}`);
-      if (f && f.path) {
-        setFramePath(f.path);
-        setFrame(f);
+    // In-flight guard: the 2 s poll plus a slow CLI under TCG
+    // can overlap, and overlapping polls race frameCounter /
+    // setFramePath out of order (an older frame landing after a
+    // newer one). A refresh requested mid-flight queues exactly
+    // one follow-up instead of running concurrently or being
+    // dropped, so post-action refreshes still land.
+    if (refreshInFlight.current) {
+      refreshQueued.current = true;
+      return;
+    }
+    refreshInFlight.current = true;
+    try {
+      const [p, s] = await Promise.all([
+        emu<PackStatus>("pack-status"),
+        emu<EmuStatus>(`status ${PROFILE}`),
+      ]);
+      setPack(p);
+      setStatus(s);
+      if (s && s.running) {
+        // Rotate frame filenames: the changing image source is
+        // what marks the frame rect damaged each poll (one fixed
+        // path would let damage-limited present skip the
+        // repaint), and the host presenter revalidates each
+        // path's mtime/size, so a rewritten frame paints the
+        // new pixels instead of the first texture cached for
+        // that path (GF65 2026-12-25: paint froze after ~8 s,
+        // cycling the first 4 frames until app restart). The
+        // frame verdict is consumed, never discarded (GF65
+        // 2026-12-23: serial claimed lock-ready, frame was
+        // QEMU's placeholder, and the app printed "phone lock
+        // screen up" from serial only).
+        const n = frameCounter.current++ % 4;
+        const out = `/var/lib/sevyn/emulators/${PROFILE}/frame-${n}.png`;
+        const f = await emu<FrameStatus>(`frame ${PROFILE} --out ${out}`);
+        if (f && f.path) {
+          setFramePath(f.path);
+          setFrame(f);
+        }
+        const l = await emu<LogStatus>(`log ${PROFILE} --lines 40`);
+        if (l && l.lines) setLog(l);
+      } else {
+        setFrame(null);
       }
-      const l = await emu<LogStatus>(`log ${PROFILE} --lines 40`);
-      if (l && l.lines) setLog(l);
-    } else {
-      setFrame(null);
+    } finally {
+      refreshInFlight.current = false;
+      if (refreshQueued.current) {
+        refreshQueued.current = false;
+        void refresh();
+      }
     }
   }, []);
+
+  // After a tap/key the guest needs a beat to repaint; refresh
+  // shortly after instead of waiting out the 2 s poll, so unlock
+  // feedback feels live. The in-flight guard queues it if a poll
+  // is already running.
+  const refreshSoon = React.useCallback(() => {
+    setTimeout(() => void refresh(), 700);
+  }, [refresh]);
 
   React.useEffect(() => {
     void refresh();
@@ -240,7 +278,11 @@ export function Emulator(): React.ReactElement {
   const tapCell = (col: number, row: number) => {
     const x = Math.round(((col + 0.5) / TAP_COLS) * GUEST_W);
     const y = Math.round(((row + 0.5) / TAP_ROWS) * GUEST_H);
-    void emu(`tap ${PROFILE} ${x} ${y}`);
+    void emu(`tap ${PROFILE} ${x} ${y}`).then(() => refreshSoon());
+  };
+
+  const pressKey = (key: string) => {
+    void emu(`key ${PROFILE} ${key}`).then(() => refreshSoon());
   };
 
   const running = !!(status && status.running);
@@ -524,7 +566,7 @@ export function Emulator(): React.ReactElement {
           {"1234567890".split("").map((d) => (
             <Pressable
               key={d}
-              onPress={() => running && void emu(`key ${PROFILE} ${d}`)}
+              onPress={() => running && pressKey(d)}
               style={{
                 backgroundColor: "#1f2937",
                 borderRadius: 10,
@@ -540,7 +582,7 @@ export function Emulator(): React.ReactElement {
             </Pressable>
           ))}
           <Pressable
-            onPress={() => running && void emu(`key ${PROFILE} return`)}
+            onPress={() => running && pressKey("return")}
             style={{
               backgroundColor: "#1f2937",
               borderRadius: 10,

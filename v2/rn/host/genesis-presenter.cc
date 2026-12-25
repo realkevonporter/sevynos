@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <sys/stat.h>
+#include <utility>
 
 #ifdef SEVYN_HAVE_EGL
 #include <EGL/egl.h>
@@ -977,12 +979,31 @@ void GenesisPresenter::clearImageTextures() {
 
 uint32_t GenesisPresenter::imageTexture(const std::string& path,
                                        Painter& textSource, int& w, int& h) {
-  for (auto& it : images_) {
-    if (it.path == path) {
-      w = it.w;
-      h = it.h;
-      return it.tex;
+  // Revalidate a cached entry against the file, mirroring
+  // Painter::loadImage: a file rewritten under the same path
+  // (the emulator's frame PNGs rotate 4 paths, a remote image
+  // re-fetch reuses its cache path) must upload the new pixels.
+  // Keyed by path alone, the first texture for a path was served
+  // forever — the emulator cycled its first 4 frames until the
+  // app restarted (GF65, 2026-12-25). A deleted file drops the
+  // entry (draws nothing); a miss is never cached, so a file
+  // that lands later is picked up on the next present.
+  struct stat st {};
+  bool haveStat = ::stat(path.c_str(), &st) == 0;
+  for (auto it = images_.begin(); it != images_.end(); ++it) {
+    if (it->path != path)
+      continue;
+    if (!haveStat ||
+        it->mtimeSec != static_cast<long long>(st.st_mtim.tv_sec) ||
+        it->mtimeNsec != static_cast<long long>(st.st_mtim.tv_nsec) ||
+        it->size != static_cast<long long>(st.st_size)) {
+      glDeleteTextures(1, &it->tex);
+      images_.erase(it);
+      break;
     }
+    w = it->w;
+    h = it->h;
+    return it->tex;
   }
   const Painter::ImagePixels* img = textSource.imagePixels(path);
   if (!img || img->w <= 0 || img->h <= 0)
@@ -1025,7 +1046,17 @@ uint32_t GenesisPresenter::imageTexture(const std::string& path,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   }
   glBindTexture(GL_TEXTURE_2D, 0);
-  images_.push_back({path, tex, img->w, img->h});
+  ImageTex entry;
+  entry.path = path;
+  entry.tex = tex;
+  entry.w = img->w;
+  entry.h = img->h;
+  if (haveStat) {
+    entry.mtimeSec = static_cast<long long>(st.st_mtim.tv_sec);
+    entry.mtimeNsec = static_cast<long long>(st.st_mtim.tv_nsec);
+    entry.size = static_cast<long long>(st.st_size);
+  }
+  images_.push_back(std::move(entry));
   w = img->w;
   h = img->h;
   return tex;
