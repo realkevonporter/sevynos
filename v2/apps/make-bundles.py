@@ -29,6 +29,12 @@ controller test game): not in apps.ts, built only when
 --runner-hbc is passed, permissions ["gamepad"] so the host lets
 it call Sevyn.gamepads. The image build never passes
 --runner-hbc, so no runner bundle is baked into the image.
+Sevyn Code is a standalone Store app too (source brought into
+the repo 2026-12-25, v2/apps/src/code/, Fabric): not in
+apps.ts, built only when --code-hbc is passed, permissions
+["cli.exec", "status.read", "browser"], renderer "fabric",
+version 0.3.0 build 6. The image build never passes
+--code-hbc, so no code bundle is baked into the image.
 Calls is Store-only too (Calls finish): it stays in apps.ts (the
 shell's appd-down fallback list + icon staging), but the stock loop
 below SKIPS it, so no calls.sevyn is baked into pristine. Its
@@ -539,6 +545,8 @@ def main():
                     help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
                     help="radio app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--code-hbc", default=None,
+                    help="code app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
     ap.add_argument("--messages-hbc", default=None,
@@ -639,6 +647,8 @@ def main():
                    if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
                   if args.radio_hbc else hbc),
+        "code": (Path(args.code_hbc).read_bytes()
+                 if args.code_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
                  if args.maps_hbc else hbc),
     }
@@ -925,6 +935,38 @@ def main():
                                                  icon_fonts_dir))
             print("  runner.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['gamepad'])")
+
+        if args.code_hbc:
+            # Standalone Store app (2026-12-25): Sevyn Code, the
+            # IDE (Fabric chrome + code-server workbench in a WPE
+            # surface + editable fallback). Source in
+            # v2/apps/src/code/; not in apps.ts; built only when
+            # --code-hbc is passed (the Store build), so no code
+            # bundle is baked into the image. Manifest mirrors
+            # v2/apps/src/code/manifest.json; catalog was 0.2.0
+            # build 5, this is 0.3.0 build 6.
+            manifest = {
+                "id": "code",
+                "name": "Sevyn Code",
+                "version": "0.3.0",
+                "build": 6,
+                "entry": "app.hbc",
+                "color": "#5B5BD6",
+                "glyph": "</>",
+                "renderer": "fabric",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec", "status.read", "browser"],
+                "bundleHash": sha256_hex(hbc_for["code"]),
+            }
+            write_bundle(out_dir / "code.sevyn", manifest,
+                         hbc_for["code"],
+                         assets=icon_font_assets(hbc_for["code"],
+                                                 icon_fonts_dir))
+            print("  code.sevyn (standalone Store app, unsigned, "
+                  "system=False, renderer=fabric, "
+                  "perms=['cli.exec', 'status.read', 'browser'])")
 
         if args.radio_hbc:
             # Standalone Store app: Sevyn Radio is not in apps.ts
