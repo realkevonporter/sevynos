@@ -17,4 +17,4 @@
 # executable-file list, and per-file sha256sums (NUL-safe paths),
 # run in the extracted tree root — see fetch-genesis.sh. v1 hashed
 # contents only, so a repack stripping +x would have passed.
-9a186226d296dffdf61895c87bfe47bd3da49827 a010e7fb42a380f886070f7cdf32ca2e30a06fc930ea1f37ffd8847391f0488f
+4dce01306a02d01b60978b07180a22969e122268 ffaa23bd2280de17a9f7dd3a7c970ac99b6c6db7e7b85bff419948d3680f02df
