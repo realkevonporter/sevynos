@@ -793,6 +793,46 @@ def main():
     rc, out = run_loader(env, "install", str(b29b))
     check("self-signed shell-component installs", rc == 0, out)
 
+    # 36. PWA (Add to Dock): unsigned user bundle with a valid pwa
+    # block installs + dedupes by id; http / cross-origin /
+    # out-of-scope / system-claiming PWAs refuse.
+    pwa = {"startUrl": "https://tokrah.app/app/home",
+           "scope": "https://tokrah.app/app/",
+           "display": "standalone"}
+    b30 = tmp / "pwa.sevyn"
+    make_bundle(b30, app_id="pwa-tokrah-app-abc123", name="Tokrah",
+                extra_manifest={"pwa": pwa, "build": 10,
+                                "permissions": ["cli.exec"],
+                                "renderer": "fabric"})
+    rc, out = run_loader(env, "install", str(b30))
+    check("pwa unsigned user bundle installs", rc == 0, out)
+    make_bundle(b30, app_id="pwa-tokrah-app-abc123", name="Tokrah",
+                extra_manifest={"pwa": pwa, "build": 11,
+                                "permissions": ["cli.exec"],
+                                "renderer": "fabric"})
+    rc, out = run_loader(env, "install", str(b30))
+    check("pwa re-add replaces in place", rc == 0, out)
+    rc, out = run_loader(env, "list")
+    check("pwa listed once", out.count("pwa-tokrah-app-abc123") == 1, out)
+    for label, bad in [
+        ("http", {**pwa, "startUrl": "http://tokrah.app/app/",
+                  "scope": "http://tokrah.app/app/"}),
+        ("cross-origin", {**pwa, "scope": "https://evil.app/"}),
+        ("out-of-scope", {**pwa,
+                          "startUrl": "https://tokrah.app/other"}),
+    ]:
+        bb = tmp / f"pwa-{label}.sevyn"
+        make_bundle(bb, app_id="pwa-bad", extra_manifest={"pwa": bad})
+        rc, out = run_loader(env, "install", str(bb))
+        check(f"pwa {label} refused", rc != 0 and "pwa" in out, out)
+    bb = tmp / "pwa-system.sevyn"
+    make_bundle(bb, app_id="pwa-sys",
+                extra_manifest={"pwa": pwa, "system": True})
+    rc, out = run_loader(env, "install", str(bb))
+    check("pwa system claim refused", rc != 0, out)
+    rc, out = run_loader(env, "uninstall", "pwa-tokrah-app-abc123")
+    check("pwa uninstall removes it", rc == 0, out)
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")

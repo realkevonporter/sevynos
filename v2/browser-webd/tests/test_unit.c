@@ -3,6 +3,7 @@
  * count > 0; prints one line per check group. */
 #define _GNU_SOURCE
 #include "json.h"
+#include "pwa.h"
 #include "store.h"
 #include "util.h"
 
@@ -163,11 +164,64 @@ static void test_store(void)
     printf("store: done\n");
 }
 
+static void test_pwa(void)
+{
+    char hash[65];
+    pwa_sha256_hex((const unsigned char *)"abc", 3, hash);
+    CHECK(strcmp(hash,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        == 0, "pwa sha256 vector");
+    pwa_sha256_hex((const unsigned char *)"", 0, hash);
+    CHECK(strcmp(hash,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        == 0, "pwa sha256 empty");
+
+    char err[256];
+    PwaApp app;
+    Json *m = json_parse("{\"name\":\"Tokrah / Social\","
+        "\"startUrl\":\"https://tokrah.app/app/home\","
+        "\"scope\":\"https://tokrah.app/app/\","
+        "\"themeColor\":\"#abc\",\"display\":\"standalone\"}");
+    CHECK(pwa_validate_manifest(m, &app, err, sizeof(err)) == 0,
+          "pwa validate ok");
+    CHECK(strncmp(app.id, "pwa-tokrah-app-", 15) == 0, "pwa id slug");
+    CHECK(strcmp(app.name, "Tokrah Social") == 0, "pwa name sanitized");
+    CHECK(strcmp(app.color, "#aabbcc") == 0, "pwa color expanded");
+    CHECK(strcmp(app.glyph, "T") == 0, "pwa glyph");
+    CHECK(app.icon == NULL, "pwa no icon fallback");
+    char *id1 = strdup(app.id);
+    pwa_app_free(&app);
+    /* Same scope -> same id (dedupe). */
+    CHECK(pwa_validate_manifest(m, &app, err, sizeof(err)) == 0,
+          "pwa revalidate");
+    CHECK(strcmp(app.id, id1) == 0, "pwa id stable");
+    free(id1);
+    pwa_app_free(&app);
+    json_free(m);
+
+    const char *bad[] = {
+        "{\"name\":\"X\",\"startUrl\":\"http://x.app/\",\"scope\":\"http://x.app/\"}",
+        "{\"name\":\"X\",\"startUrl\":\"https://x.app/\",\"scope\":\"https://y.app/\"}",
+        "{\"name\":\"X\",\"startUrl\":\"https://x.app/other\",\"scope\":\"https://x.app/app/\"}",
+        "{\"name\":\"X\",\"startUrl\":\"https://user@x.app/\",\"scope\":\"https://x.app/\"}",
+        "{\"startUrl\":\"https://x.app/\",\"scope\":\"https://x.app/\"}",
+        NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        Json *b = json_parse(bad[i]);
+        CHECK(pwa_validate_manifest(b, &app, err, sizeof(err)) != 0,
+              "pwa rejects bad manifest");
+        json_free(b);
+    }
+    printf("pwa: done\n");
+}
+
 int main(void)
 {
     test_json();
     test_util();
     test_store();
+    test_pwa();
     if (failures) {
         printf("test-unit: %d FAILURES\n", failures);
         return 1;

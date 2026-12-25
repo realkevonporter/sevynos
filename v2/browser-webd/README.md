@@ -52,12 +52,16 @@ All CONTRACT.md verbs are implemented. Real: `status`, `tabs`,
 `clear-history`, `bookmarks` / `bookmark add|remove`,
 `reading-list` / `reading add|remove`, `reader` (JS extraction),
 `privacy-report`, `downloads` / `download cancel|reveal`,
-`pwa-manifest` (fetched + normalized in-page), `permission`,
-`share`. Honest stubs, by design:
-
-- `pwa-install` → `not-implemented: … needs SevynOS app registry
-integration`. The manifest verb is real so the shell sheet works;
-  installing must create a real Dock app, which lives in the repo.
+`pwa-manifest` (fetched + normalized in-page), `pwa-install`
+(Add to Dock: validates the tab's real manifest — https start_url
+inside an https same-origin scope — and packages a real unsigned
+`.sevyn` user bundle under `<state>/pwa/`, Browser `app.hbc` +
+manifest `pwa` block + downloaded PNG icon when available; reply
+`{bundle:{id,name,path,startUrl}}`. The Browser app installs it
+through appd (`sevyn app install`), which owns the registry and
+EVENT INSTALLED; webd never writes the registry. Private tabs
+refuse. Re-adding the same scope replaces the same app id),
+`permission`, `share`. Honest stubs, by design:
 - `extensions` → `[]`; `extension …` → `no-such-extension`. WPE's
   GLib API has no WebExtensions engine; an empty list is the truth.
 - `downloads[].scanned` stays `false` — no scanner hook exists yet,

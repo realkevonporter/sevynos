@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "json.h"
+#include "pwa.h"
 #include "proto.h"
 #include "store.h"
 #include "tab.h"
@@ -24,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1077,12 +1079,65 @@ static Reply dispatch(const char *verb, Json *args)
         } else if (strcmp(verb, "pwa-manifest") == 0) {
             return tab_request(tab, "pwa-manifest", NULL, 5000);
         } else if (strcmp(verb, "pwa-install") == 0) {
-            /* Honest stub: installing needs the SevynOS app registry
-             * + Dock integration in the repo tree, which is Kevon's
-             * clearance to grant. The manifest verb above is real,
-             * so the shell sheet can state permissions plainly. */
-            return reply_err(1, "not-implemented: pwa-install needs "
-                                "SevynOS app registry integration");
+            /* Add to Dock: fetch the tab's real manifest (with the
+             * icon bytes), validate it, and package a real unsigned
+             * .sevyn user bundle under the state dir. The Browser
+             * app then installs it through appd (`sevyn app
+             * install`), which owns the registry, the signature
+             * policy and EVENT INSTALLED — webd runs as the
+             * unprivileged browser user and must never write the
+             * registry itself. Reply: {bundle:{id,name,path}}. */
+            if (tab->is_private)
+                return reply_err(1, "private-tab: open the site in a "
+                                    "normal tab to add it to the Dock");
+            Json *extra = json_new_obj();
+            json_obj_set(extra, "icon", json_new_bool(true));
+            Reply mr = tab_request(tab, "pwa-manifest", extra, 8000);
+            if (mr.code != 0)
+                return mr;
+            Json *manifest = json_obj_get(mr.result, "manifest");
+            PwaApp app;
+            char perr[256];
+            if (pwa_validate_manifest(manifest, &app, perr,
+                                      sizeof(perr)) != 0) {
+                json_free(mr.result);
+                return reply_err(1, perr);
+            }
+            json_free(mr.result);
+            const char *hbc = getenv("SEVYN_PWA_BROWSER_HBC");
+            char hbc_buf[4096];
+            if (!hbc || !*hbc) {
+                const char *apps = getenv("SEVYN_APPS_DIR");
+                snprintf(hbc_buf, sizeof(hbc_buf), "%s/browser/app.hbc",
+                         apps && *apps ? apps : "/var/lib/sevyn/apps");
+                hbc = hbc_buf;
+            }
+            char dir[2048], out_path[4096];
+            snprintf(dir, sizeof(dir), "%s/pwa", g_state_dir);
+            if (webd_mkdir_p(dir) != 0) {
+                pwa_app_free(&app);
+                return reply_err(1, "cannot write bundle");
+            }
+            snprintf(out_path, sizeof(out_path), "%s/%s.sevyn", dir,
+                     app.id);
+            long build = (long)(time(NULL) / 60);
+            if (pwa_write_bundle(&app, hbc, out_path, build, perr,
+                                 sizeof(perr)) != 0) {
+                pwa_app_free(&app);
+                return reply_err(1, perr);
+            }
+            Json *r = json_new_obj();
+            Json *bundle = json_new_obj();
+            json_obj_set(bundle, "id", json_new_str(app.id));
+            json_obj_set(bundle, "name", json_new_str(app.name));
+            json_obj_set(bundle, "path", json_new_str(out_path));
+            json_obj_set(bundle, "startUrl",
+                         json_new_str(app.start_url));
+            json_obj_set(r, "bundle", bundle);
+            log_msg("pwa bundle %s (%s) -> %s", app.id, app.start_url,
+                    out_path);
+            pwa_app_free(&app);
+            return reply_ok(r);
         }
         Json *r = json_new_obj();
         json_obj_set(r, "tab", tab_state_clone(tab));

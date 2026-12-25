@@ -582,8 +582,10 @@ def main():
             # Above Store catalog (2.0.3 build 7, 2026-12-20):
             # the stale Store Browser (fixture) shadowed nightly
             # Browser fixes on the GF65 until this stamp passed it.
+            # Build 10: PWA Add to Dock (real install + honest
+            # errors); refresh-pristine needs the bump to land it.
             "version": "2.1.0",
-            "build": 9,
+            "build": 10,
             "singleInstance": True,
         }
 

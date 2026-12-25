@@ -998,6 +998,35 @@ static int manifest_window(const char *id, int *w, int *h)
     return ok;
 }
 
+/* PWA start URL from the bundle manifest ("pwa": {"startUrl": …},
+ * Add to Dock). The loader validated https + scope at install;
+ * appd re-validates the https shape here so a hand-edited manifest
+ * can never make a launch open an arbitrary scheme. Returns 1 and
+ * fills out when usable. */
+static int manifest_pwa_start_url(const char *id, char *out, size_t cap)
+{
+    jval_t *root = read_manifest(id);
+    if (!root)
+        return 0;
+    int ok = 0;
+    const jval_t *pwa = json_obj_get(root, "pwa");
+    if (pwa && pwa->type == J_OBJ) {
+        const char *start = json_str(json_obj_get(pwa, "startUrl"));
+        if (start && strncmp(start, "https://", 8) == 0 &&
+            strlen(start) > 8 && strlen(start) < cap) {
+            ok = 1;
+            for (const char *q = start; *q; q++)
+                if ((unsigned char)*q <= ' ' || *q == '"' ||
+                    *q == '\\' || *q == 0x7f)
+                    ok = 0;
+            if (ok)
+                snprintf(out, cap, "%s", start);
+        }
+    }
+    json_free(root);
+    return ok;
+}
+
 /* Launch an app. On success returns 0 and the pid is recorded; on
  * failure returns -1 with err set. A single-instance app refuses a
  * second launch; a multi-instance app may launch again. With a
@@ -1025,6 +1054,14 @@ static int launch_app(const char *id, const char *path, int *opened,
         snprintf(err, errcap, "already-running");
         return -1;
     }
+    /* PWA (Add to Dock): a fresh launch with no explicit path
+     * opens the manifest startUrl in its own Browser window. An
+     * already-running PWA keeps the already-running reply above
+     * (the shell focuses it; no navigation reset). */
+    char pwa_url[2048] = "";
+    if ((!path || !path[0]) &&
+        manifest_pwa_start_url(id, pwa_url, sizeof(pwa_url)))
+        path = pwa_url;
     int first = find_app(id) == NULL;
     char perms[512];
     list_line_perms(line, perms, sizeof(perms));

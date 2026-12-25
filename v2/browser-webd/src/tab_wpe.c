@@ -467,24 +467,37 @@ static const char *READER_JS =
     "JSON.stringify({req:req,error:'no-article'}));}})(%ld)";
 
 static const char *PWA_JS =
-    "(async function(req){try{"
+    "(async function(req,wantIcon){try{"
     "var link=document.querySelector('link[rel=\"manifest\"]');"
     "if(!link||!link.href){throw 'not-installable';}"
     "var res=await fetch(link.href);var m=await res.json();"
     "if(!m.name&&!m.short_name){throw 'not-installable';}"
     "var start=new URL(m.start_url||'.',link.href).href;"
     "var scope=new URL(m.scope||'.',start).href;"
-    "var icon=null;"
-    "if(m.icons&&m.icons.length){var best=m.icons[m.icons.length-1];"
-    "icon=new URL(best.src,link.href).href;}"
-    "var display=['standalone','minimal-ui','browser'].indexOf(m.display)>=0"
-    "?m.display:'browser';"
+    "var icon=null,best=-1;"
+    "if(m.icons){for(var i=0;i<m.icons.length;i++){var ic=m.icons[i];"
+    "if(!ic.src)continue;"
+    "var sz=parseInt((ic.sizes||'0').split('x')[0])||0;"
+    "var png=!ic.type||ic.type.indexOf('png')>=0||/\\.png(\\?|$)/i.test(ic.src);"
+    "var score=sz+(png?100000:0);"
+    "if(score>best){best=score;icon=new URL(ic.src,link.href).href;}}}"
+    "var iconData=null;"
+    "if(wantIcon&&icon){try{var ir=await fetch(icon);"
+    "var buf=await ir.arrayBuffer();"
+    "if(buf.byteLength>0&&buf.byteLength<=1048576){"
+    "var bytes=new Uint8Array(buf);"
+    "if(bytes[0]===0x89&&bytes[1]===0x50){var bin='';"
+    "for(var j=0;j<bytes.length;j+=32768)"
+    "bin+=String.fromCharCode.apply(null,bytes.subarray(j,j+32768));"
+    "iconData='data:image/png;base64,'+btoa(bin);}}}catch(e){}}"
+    "var display=['standalone','minimal-ui','browser','fullscreen']"
+    ".indexOf(m.display)>=0?m.display:'browser';"
     "window.webkit.messageHandlers.sevyn.postMessage(JSON.stringify({req:req,"
     "result:{manifest:{name:m.name||m.short_name,shortName:m.short_name||null,"
     "startUrl:start,scope:scope,themeColor:m.theme_color||null,"
-    "iconUrl:icon,display:display}}}));"
+    "iconUrl:icon,iconDataUrl:iconData,display:display}}}));"
     "}catch(e){window.webkit.messageHandlers.sevyn.postMessage("
-    "JSON.stringify({req:req,error:'not-installable'}));}})(%ld)";
+    "JSON.stringify({req:req,error:'not-installable'}));}})(%ld,%s)";
 
 static const char *PROBE_JS =
     "(function(){try{"
@@ -1300,7 +1313,9 @@ static void handle_command(Json *cmd)
         eval_js("if(document.fullscreenElement)"
                 "document.exitFullscreen().catch(function(){});");
     } else if (strcmp(name, "pwa-manifest") == 0) {
-        char *script = g_strdup_printf(PWA_JS, req);
+        char *script = g_strdup_printf(
+            PWA_JS, req,
+            json_obj_get_bool(cmd, "icon", false) ? "true" : "false");
         eval_js(script);
         g_free(script);
     }

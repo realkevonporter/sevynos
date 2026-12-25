@@ -59,6 +59,14 @@
  *                 multi-instance (Files, Terminal, Notes, Browser)
  *   permissions   array of strings, each from the known set
  *                 {"status.read"} — unknown permissions refuse install
+ *   pwa           optional {startUrl, scope, display} — a web app
+ *                 added to the Dock (Browser Add to Dock). The
+ *                 bundle carries the Browser app.hbc; appd opens
+ *                 startUrl in its own window at launch. Validated:
+ *                 https startUrl inside an https same-origin scope,
+ *                 display standalone|minimal-ui|browser, and a PWA
+ *                 is always a user app (system/protected/native/
+ *                 shell-component claims refuse install).
  *   bundleHash    sha256 hex of app.hbc; the loader verifies it
  *   signature     optional {algorithm:"ed25519", version:2, keyId,
  *                 publicKey, value, files:{<relpath>:<sha256hex>}}.
@@ -128,6 +136,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -405,6 +414,9 @@ struct manifest {
      * NULL = absent = reconciler. The host reads it at launch; the
      * loader validates it here so a built bundle always installs. */
     char *renderer;
+    char *pwa_start_url; /* optional PWA block; NULL when absent */
+    char *pwa_scope;
+    char *pwa_display;
     char *kind; /* app (default) | shell-component */
     char *slot; /* dock|top-bar|launcher|control-center|notification-center|desktop-widget; never lock */
     /* Signature (optional). */
@@ -433,6 +445,9 @@ static void manifest_free(struct manifest *m)
     free(m->permissions);
     free(m->bundle_hash);
     free(m->renderer);
+    free(m->pwa_start_url);
+    free(m->pwa_scope);
+    free(m->pwa_display);
     free(m->kind);
     free(m->slot);
     free(m->sig_key_id);
@@ -931,6 +946,88 @@ static int parse_manifest(const jval_t *obj, const char *bundle_dir,
     } else if (v) {
         snprintf(err, errcap, "manifest: slot requires kind 'shell-component'");
         goto fail;
+    }
+    /* Optional PWA block (Add to Dock). A PWA bundle is a user app
+     * wrapping the Browser hbc; it may never claim system,
+     * protected, native or shell-component status, and its
+     * startUrl must be https inside an https same-origin scope —
+     * appd re-validates the https shape at launch. */
+    v = json_obj_get(obj, "pwa");
+    if (v) {
+        if (v->type != J_OBJ) {
+            snprintf(err, errcap, "manifest: pwa must be an object");
+            goto fail;
+        }
+        const char *start = json_str(json_obj_get(v, "startUrl"));
+        const char *scope = json_str(json_obj_get(v, "scope"));
+        const char *display = json_str(json_obj_get(v, "display"));
+        if (!start || !scope || !display) {
+            snprintf(err, errcap,
+                     "manifest: pwa needs startUrl, scope, display");
+            goto fail;
+        }
+        if (strcmp(display, "standalone") != 0 &&
+            strcmp(display, "minimal-ui") != 0 &&
+            strcmp(display, "browser") != 0) {
+            snprintf(err, errcap, "manifest: pwa display invalid");
+            goto fail;
+        }
+        /* https://host[:port]/path split, no userinfo/space/quote */
+        const char *urls[2] = { start, scope };
+        char origins[2][512];
+        const char *paths[2];
+        size_t path_lens[2];
+        int url_ok = 1;
+        for (int i = 0; i < 2 && url_ok; i++) {
+            const char *u = urls[i];
+            if (strncmp(u, "https://", 8) != 0)
+                url_ok = 0;
+            for (const char *q = u; *q && url_ok; q++)
+                if ((unsigned char)*q <= ' ' || *q == '"' ||
+                    *q == '\\' || *q == 0x7f)
+                    url_ok = 0;
+            const char *slash = url_ok ? strchr(u + 8, '/') : NULL;
+            size_t olen = slash ? (size_t)(slash - u) : strlen(u);
+            if (olen <= 8 || olen >= sizeof(origins[i]))
+                url_ok = 0;
+            else {
+                for (size_t k = 8; k < olen; k++)
+                    if (u[k] == '@')
+                        url_ok = 0;
+                memcpy(origins[i], u, olen);
+                origins[i][olen] = '\0';
+                paths[i] = slash ? slash : "/";
+                path_lens[i] = strcspn(paths[i], "?#");
+                if (path_lens[i] == 0)
+                    path_lens[i] = 1;
+            }
+        }
+        if (!url_ok || strcasecmp(origins[0], origins[1]) != 0) {
+            snprintf(err, errcap,
+                     "manifest: pwa startUrl/scope must be https "
+                     "same-origin");
+            goto fail;
+        }
+        size_t clen = path_lens[1];
+        int in_scope = path_lens[0] >= clen &&
+            strncmp(paths[0], paths[1], clen) == 0 &&
+            (paths[1][clen - 1] == '/' || paths[0][clen] == '\0' ||
+             paths[0][clen] == '/' || paths[0][clen] == '?' ||
+             paths[0][clen] == '#');
+        if (!in_scope) {
+            snprintf(err, errcap,
+                     "manifest: pwa startUrl outside scope");
+            goto fail;
+        }
+        if (m->system || m->protected_ || m->native_ ||
+            (m->kind && strcmp(m->kind, "app") != 0)) {
+            snprintf(err, errcap,
+                     "manifest: pwa must be a plain user app");
+            goto fail;
+        }
+        m->pwa_start_url = strdup(start);
+        m->pwa_scope = strdup(scope);
+        m->pwa_display = strdup(display);
     }
     if (!(s = req_str(obj, "bundleHash", err, errcap)))
         goto fail;

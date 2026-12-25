@@ -216,7 +216,7 @@ def main():
                     system=False, protected=False, permissions=None,
                     sign=False, single_instance=True, native=False,
                     binary=None, window=None, kind=None, slot=None,
-                    dock_position=None):
+                    dock_position=None, pwa=None):
         import hashlib
         entry = b"FAKE-HBC-" + app_id.encode()
         manifest = {
@@ -239,6 +239,8 @@ def main():
             manifest["slot"] = slot
         if dock_position is not None:
             manifest["dockPosition"] = dock_position
+        if pwa is not None:
+            manifest["pwa"] = pwa
         if sign:
             # Signature v2 (v2/app-build/SIGNING.md): canonical
             # manifest without signature + every file's hash. The
@@ -471,6 +473,48 @@ def main():
         c.send("REINSTALL files")
         check("socket REINSTALL ok",
               c.readline() == "OK reinstalled files")
+
+        # 7b. PWA (Add to Dock): install broadcasts EVENT INSTALLED,
+        # a fresh LAUNCH opens the manifest startUrl (--open), and
+        # UNINSTALL removes it like any user app.
+        fake_host.write_text(
+            "#!/bin/sh\n"
+            f"echo \"FAKE-HOST args: $@\" >> \"{fake_host_log}\"\n"
+            "echo \"HOST app running (SEVYNOS_M3_APP_READY) $@\"\n"
+            "exec sleep \"${FAKE_HOST_SLEEP:-300}\"\n")
+        fake_host.chmod(0o755)
+        pwa_bundle = tmp / "pwa-tokrah-app-abc.sevyn"
+        make_bundle(pwa_bundle, app_id="pwa-tokrah-app-abc", name="Tokrah",
+                    permissions=["cli.exec"],
+                    pwa={"startUrl": "https://tokrah.app/app/home",
+                         "scope": "https://tokrah.app/app/",
+                         "display": "standalone"})
+        sub.drain()
+        c.send(f"INSTALL {pwa_bundle}")
+        check("pwa socket INSTALL ok",
+              c.readline() == f"OK installed {pwa_bundle}")
+        check("EVENT INSTALLED pwa",
+              sub.read_until("EVENT INSTALLED")
+              == "EVENT INSTALLED pwa-tokrah-app-abc")
+        c.send("LAUNCH pwa-tokrah-app-abc")
+        check("pwa LAUNCH ok",
+              c.readline() == "OK launched pwa-tokrah-app-abc")
+        check("pwa launch opens startUrl", wait_for(
+            "pwa --open",
+            lambda: "--open https://tokrah.app/app/home"
+            in fake_host_log.read_text(errors="replace")))
+        c.send("CLOSE pwa-tokrah-app-abc")
+        check("pwa CLOSE ok",
+              c.readline() == "OK closed pwa-tokrah-app-abc")
+        check("pwa stopped", wait_for(
+            "pwa pid gone",
+            lambda: not (run / "pwa-tokrah-app-abc.pid").exists()))
+        c.send("UNINSTALL pwa-tokrah-app-abc")
+        check("pwa UNINSTALL ok",
+              c.readline() == "OK uninstalled pwa-tokrah-app-abc")
+        check("EVENT UNINSTALLED pwa",
+              sub.read_until("EVENT UNINSTALLED")
+              == "EVENT UNINSTALLED pwa-tokrah-app-abc")
 
         # 8. control serial: restore the fake host to ok mode first.
         fake_host.write_text(
