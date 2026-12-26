@@ -5129,10 +5129,26 @@ for _mod_path in $(cat "$STAGE/lib/modules/$kernel_version/sevyn-modules.txt"); 
       ;;
   esac
 done
-for _need in nvme ext4; do
-  grep -q "/$_need\.ko$" "$BOOT_MANIFEST" || { echo "error: boot module subset lacks $_need (storage staging changed?)" >&2; exit 1; }
+# A needed driver is satisfied staged in the boot subset OR
+# built into the kernel (modules.builtin): ext4 became =y in
+# Ubuntu 6.8.0-163-generic, so stage-modules.py rightly stages
+# no ext4.ko and the old manifest-only guard failed the whole
+# nightly (2026-12-26 Public build for 963028d4) even though
+# ext4 is present at boot. The guard still fails when a driver
+# is neither staged nor builtin.
+_boot_builtin="$SYSROOT/lib/modules/$kernel_version/modules.builtin"
+for _need in nvme ext4 virtio-blk; do
+  _need_re=$(printf '%s' "$_need" | sed 's/-/[-_]/g')
+  if grep -Eq "/${_need_re}\.ko$" "$BOOT_MANIFEST"; then
+    continue
+  fi
+  if [ -f "$_boot_builtin" ] && grep -Eq "/${_need_re}\.ko$" "$_boot_builtin"; then
+    echo "boot module $_need is built into the kernel, not staged"
+    continue
+  fi
+  echo "error: boot module subset lacks $_need and it is not built into the kernel (storage staging changed?)" >&2
+  exit 1
 done
-grep -Eq '/virtio[-_]blk\.ko$' "$BOOT_MANIFEST" || { echo "error: boot module subset lacks virtio-blk (QEMU data disk would be invisible)" >&2; exit 1; }
 cp "$ROOT/image/boot-init.sh" "$BOOT_STAGE/init"
 chmod 0755 "$BOOT_STAGE/init"
 grep -q "SEVYN BOOT init" "$BOOT_STAGE/init" || { echo "error: boot init missing marker" >&2; exit 1; }
