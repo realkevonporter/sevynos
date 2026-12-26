@@ -1,0 +1,4 @@
+{
+  "initramfs_mib": 474,
+  "note": "ESP slice 2 rootfs baseline (2026-12-26): transition publish A rootfs measured 496,554,577 bytes (473.6 MiB). Rootfs growth past baseline+5 MiB fails the build; a deliberate baseline bump in the same PR is the only way growth ships. While the kernel differs from transition.json, rootfs must also stay <=474 MiB or the feed cannot offer old updaters a transition image (make-v2-feed.py fails the publish)."
+}
