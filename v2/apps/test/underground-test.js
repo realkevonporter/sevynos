@@ -279,12 +279,16 @@ check("scene: car instances carry paint/neon slots + wheels", () => {
     car: game.carById("hatch"),
     setup,
   });
-  // body + 4 wheels + spoiler
-  assert.equal(instances.length, 6);
+  // body + 4 wheels + 4 glow cones (head/tail) + spoiler
+  assert.equal(instances.length, 10);
+  assert.ok(
+    instances.filter((i) => i.model.includes("glow-cone.glb")).length === 4,
+    "headlight/taillight glow cones",
+  );
   assert.deepEqual(instances[0].paint, game.PAINTS[3].rgb);
   assert.deepEqual(instances[0].neon, game.NEONS[1].rgb);
   assert.ok(instances[0].model.includes("car-hatch.glb"));
-  assert.ok(instances[5].model.includes("spoiler-1.glb"));
+  assert.ok(instances[9].model.includes("spoiler-1.glb"));
 });
 
 check("scene: night lights + sky quads", () => {
@@ -294,6 +298,40 @@ check("scene: night lights + sky quads", () => {
   assert.equal(lights.spots.length, 2);
   const quads = game.nightSkyQuads(1280, 720);
   assert.equal(quads[0].material, eng.Material.NightSky);
+});
+
+check("realism: wet atmosphere, props, rain + spray", () => {
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const wet = game.nightLights(city, vehicle, 12.3, 1);
+  assert.equal(wet.wetness, 0.92);
+  assert.equal(wet.bloom, 0.55);
+  assert.ok(wet.fog.density > 0 && wet.fog.density < 0.02);
+  assert.equal(wet.time, 12.3);
+  assert.ok(wet.points.length <= 8, "point budget respected");
+  const dry = game.nightLights(city, vehicle, 0, 0);
+  assert.equal(dry.wetness, 0);
+  assert.equal(dry.bloom, 0);
+  // Static scene carries the realism props + skyline.
+  const instances = game.buildStaticInstances(city, 0, 0);
+  const models = instances.map((i) => i.model);
+  for (const prop of [
+    "skyline.glb",
+    "traffic-light.glb",
+    "storefront.glb",
+    "bench.glb",
+    "planter.glb",
+  ]) {
+    assert.ok(models.some((m) => m.includes(prop)), `static scene has ${prop}`);
+  }
+  assert.ok(instances.length < 900, `static draw count sane: ${instances.length}`);
+  // Rain + spray honour the quality toggle.
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 1).length, 240);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 0).length, 0);
+  vehicle.vz = 24;
+  assert.ok(game.sprayQuads(vehicle, 1280, 720, 1.0, 1).length > 10);
+  assert.equal(game.sprayQuads(vehicle, 1280, 720, 1.0, 0).length, 0);
+  // Career default is wet quality on; old saves backfill it.
+  assert.equal(game.newCareer().wetQuality, 1);
 });
 
 // --- net ------------------------------------------------------------------

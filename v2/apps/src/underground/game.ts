@@ -209,6 +209,8 @@ export interface Career {
   bestDrift: number;
   manualShift: boolean;
   muted: boolean;
+  /** Realism quality: 0 dry/fast, 1 wet+rain+bloom (default). */
+  wetQuality: number;
 }
 
 export function newCareer(): Career {
@@ -226,6 +228,7 @@ export function newCareer(): Career {
     bestDrift: 0,
     manualShift: false,
     muted: false,
+    wetQuality: 1,
   };
 }
 
@@ -1184,6 +1187,8 @@ export function buildStaticInstances(
     return dx * dx + dz * dz < r * r;
   };
   out.push({ model: modelPath("ground.glb"), pos: [0, 0, 0], castShadow: false });
+  // Distant skyline backdrop ring (fog fades it into the haze).
+  out.push({ model: modelPath("skyline.glb"), pos: [0, 0, 0], castShadow: false });
   // Road segments + intersections.
   for (let i = 0; i <= 7; i++) {
     for (let j = 0; j < 7; j++) {
@@ -1250,6 +1255,63 @@ export function buildStaticInstances(
         rotY: rot,
         castShadow: false,
       });
+    }
+  }
+  // Traffic lights at intersections (one mast per corner pair,
+  // alternating orientation), storefronts + street props along
+  // the sidewalks. Deterministic placement by block hash so
+  // the static stream is stable between rebuilds; LOD radii
+  // keep the draw count GF65-friendly.
+  for (let i = 0; i <= 7; i++) {
+    for (let j = 0; j <= 7; j++) {
+      const ix = roadLine(i);
+      const iz = roadLine(j);
+      if (!near(ix, iz, 195)) continue;
+      const flip = (i + j) % 2 === 0;
+      out.push({
+        model: modelPath("traffic-light.glb"),
+        pos: [ix + (flip ? 9.4 : -9.4), 0.15, iz + (flip ? -9.4 : 9.4)],
+        rotY: flip ? Math.PI : 0,
+        castShadow: false,
+      });
+    }
+  }
+  for (const b of city.buildings) {
+    if (!near(b.x, b.z, 175)) continue;
+    // Storefront module on the sign wall face (ground floor).
+    if (b.sign >= 0) {
+      const spots: [number, number, number][] = [
+        [b.x, b.z - b.d / 2 - 0.4, Math.PI],
+        [b.x, b.z + b.d / 2 + 0.4, 0],
+        [b.x - b.w / 2 - 0.4, b.z, -Math.PI / 2],
+        [b.x + b.w / 2 + 0.4, b.z, Math.PI / 2],
+      ];
+      const [sx, sz, rot] = spots[b.signWall];
+      out.push({
+        model: modelPath("storefront.glb"),
+        pos: [sx, 0, sz],
+        rotY: rot,
+        castShadow: false,
+      });
+    }
+  }
+  const propModels = ["bench.glb", "planter.glb", "hydrant.glb", "bus-stop.glb", "dumpster.glb"];
+  for (let bz = 0; bz < 7; bz++) {
+    for (let bx = 0; bx < 7; bx++) {
+      const cx = roadLine(bx) + CITY_PITCH / 2;
+      const cz = roadLine(bz) + CITY_PITCH / 2;
+      if (!near(cx, cz, 150)) continue;
+      // Two props per block on the south sidewalk edge.
+      for (let k = 0; k < 2; k++) {
+        const hash = Math.abs(Math.sin(bx * 127.1 + bz * 311.7 + k * 74.7) * 43758.5453) % 1;
+        const model = propModels[Math.floor(hash * propModels.length)];
+        out.push({
+          model: modelPath(model),
+          pos: [cx - 22 + hash * 44, 0.15, cz - CITY_PITCH / 2 + 9.6],
+          rotY: model === "bus-stop.glb" || model === "bench.glb" ? 0 : hash * Math.PI,
+          castShadow: false,
+        });
+      }
     }
   }
   // Streetlights.
@@ -1357,6 +1419,35 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
       paint: rimRgb,
     });
   }
+  // Headlight beams + taillight glow (additive-look cones,
+  // neon slot colours them; wet road does the reflections).
+  for (const side of [-0.58, 0.58]) {
+    out.push({
+      model: modelPath("glow-cone.glb"),
+      pos: [
+        vehicle.x + fx * 2.25 + rx * side,
+        groundY + 0.68,
+        vehicle.z + fz * 2.25 + rz * side,
+      ],
+      rotY: vehicle.heading,
+      rotX: 0.045,
+      scale3: [0.85, 0.62, 1.0],
+      neon: [1.0, 0.92, 0.76],
+      castShadow: false,
+    });
+    out.push({
+      model: modelPath("glow-cone.glb"),
+      pos: [
+        vehicle.x - fx * 2.25 + rx * side,
+        groundY + 0.74,
+        vehicle.z - fz * 2.25 + rz * side,
+      ],
+      rotY: vehicle.heading + Math.PI,
+      scale3: [0.55, 0.34, 0.30],
+      neon: [1.0, 0.14, 0.18],
+      castShadow: false,
+    });
+  }
   if (visual.setup.spoiler > 0) {
     out.push({
       model: modelPath(`spoiler-${visual.setup.spoiler - 1}.glb`),
@@ -1370,15 +1461,37 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
   return out;
 }
 
-/** Night lighting rig: moon + nearest streetlights + headlights. */
-export function nightLights(city: City, vehicle: Vehicle): SceneLights {
+/** Night lighting rig (realism pass): moon + nearest
+ * streetlights + neon sign pools + headlights, exp2 fog,
+ * wet-road streaks and bloom. quality 0 = dry/fast (no
+ * wet/bloom), 1 = full wet night. */
+export function nightLights(
+  city: City,
+  vehicle: Vehicle,
+  time = 0,
+  quality = 1,
+): SceneLights {
   const lamps = [...city.streetlights]
     .sort(
       (a, b) =>
         Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
         Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
     )
-    .slice(0, 6);
+    .slice(0, 5);
+  const neonColors: [number, number, number][] = [
+    [1.0, 0.36, 0.66],
+    [0.36, 0.88, 1.0],
+    [1.0, 0.77, 0.25],
+    [0.65, 0.55, 1.0],
+  ];
+  const signs = city.buildings
+    .filter((b) => b.sign >= 0)
+    .sort(
+      (a, b) =>
+        Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+        Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
+    )
+    .slice(0, 2);
   const [fx, fz] = vehicleForward(vehicle);
   const [rx, rz] = vehicleRight(vehicle);
   const headlight = (side: number) => ({
@@ -1402,17 +1515,104 @@ export function nightLights(city: City, vehicle: Vehicle): SceneLights {
       shadow: true,
     },
     ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.9 },
-    points: lamps.map((l) => ({
-      pos: [l.x, 6.3, l.z] as [number, number, number],
-      color: [1.0, 0.72, 0.42] as [number, number, number],
-      intensity: 60,
-      range: 44,
-    })),
+    points: [
+      ...lamps.map((l) => ({
+        pos: [l.x, 6.3, l.z] as [number, number, number],
+        color: [1.0, 0.72, 0.42] as [number, number, number],
+        intensity: 60,
+        range: 44,
+      })),
+      // Neon sign pools: coloured light spilling onto wet asphalt.
+      ...signs.map((b) => ({
+        pos: [b.x, Math.min(14, b.height * 0.42), b.z] as [number, number, number],
+        color: neonColors[b.sign % neonColors.length],
+        intensity: 85,
+        range: 52,
+      })),
+      // Underglow pool under the player car.
+      {
+        pos: [vehicle.x, 0.5, vehicle.z] as [number, number, number],
+        color: [0.2, 0.75, 0.95] as [number, number, number],
+        intensity: 7,
+        range: 7,
+      },
+    ],
     spots: [headlight(-0.62), headlight(0.62)],
     shadowCenter: [vehicle.x, 0, vehicle.z],
     shadowRadius: 60,
     exposure: 1.15,
+    fog: { color: [0.030, 0.045, 0.095], density: 0.0055 },
+    wetness: quality > 0 ? 0.92 : 0,
+    bloom: quality > 0 ? 0.55 : 0,
+    time,
   };
+}
+
+/** Rain streaks: deterministic screen-space streaks falling
+ * with time, denser/longer with speed. Particle-material quads
+ * over the 3D frame (the daemon interleaves by z). */
+export function rainQuads(
+  width: number,
+  height: number,
+  time: number,
+  speed: number,
+  quality: number,
+): Quad[] {
+  if (quality <= 0 || width <= 0 || height <= 0) return [];
+  const count = 240;
+  const out: Quad[] = [];
+  for (let i = 0; i < count; i++) {
+    const seedA = Math.abs(Math.sin(i * 127.1) * 43758.5453) % 1;
+    const seedB = Math.abs(Math.sin(i * 311.7) * 12543.123) % 1;
+    const fall = (seedB + time * (0.55 + seedA * 0.5)) % 1;
+    const drift = (seedA + time * 0.03 + speed * 0.0006) % 1;
+    out.push({
+      x: drift * width,
+      y: fall * height,
+      w: 1.1,
+      h: 9 + seedA * 15 + speed * 0.12,
+      color: "#a8c8e87a",
+      radius: 0.5,
+      z: 900,
+      material: Material.Particle,
+      phase: 0.85,
+    });
+  }
+  return out;
+}
+
+/** Tire spray: mist fan behind the player car, stronger when
+ * drifting / at speed. Screen-space particles low in frame. */
+export function sprayQuads(
+  vehicle: Vehicle,
+  width: number,
+  height: number,
+  time: number,
+  quality: number,
+): Quad[] {
+  if (quality <= 0 || width <= 0 || height <= 0) return [];
+  const speed = vehicleSpeed(vehicle);
+  const strength = Math.min(1, speed / 26) * (vehicle.drifting ? 1.5 : 0.8);
+  if (strength < 0.12) return [];
+  const out: Quad[] = [];
+  const count = Math.floor(46 * strength);
+  for (let i = 0; i < count; i++) {
+    const seedA = Math.abs(Math.sin(i * 71.3 + Math.floor(time * 14) * 13.7) * 24634.63) % 1;
+    const seedB = Math.abs(Math.sin(i * 197.9 + Math.floor(time * 14) * 7.1) * 12543.12) % 1;
+    const side = i % 2 === 0 ? -1 : 1;
+    out.push({
+      x: width / 2 + side * (width * 0.055 + seedA * width * 0.16),
+      y: height * (0.80 + seedB * 0.13),
+      w: 7 + seedB * 22 * strength,
+      h: 5 + seedA * 13 * strength,
+      color: "#c4d6e855",
+      radius: 6,
+      z: 890,
+      material: Material.Particle,
+      phase: 0.55,
+    });
+  }
+  return out;
 }
 
 export function nightSkyQuads(width: number, height: number): Quad[] {
