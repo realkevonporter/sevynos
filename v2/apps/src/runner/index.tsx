@@ -1,4 +1,4 @@
-// Sevyn Runner — Fabric entry (1.3.0, 2026-12-25).
+// Sevyn Runner — Fabric entry (1.4.0, 2026-12-25).
 // Runner screen embeds the exact Three.js game from
 // games.sevynos.org in a WPE surface (SevynWebView, Fabric-only —
 // hence the Fabric conversion); Tester stays native RN over

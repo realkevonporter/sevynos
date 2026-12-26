@@ -253,7 +253,7 @@ check("bundle wiring: Fabric embed, manifest permissions, version", () => {
   assert.match(bundles, /--runner-hbc/);
   assert.match(bundles, /"id": "runner"/);
   assert.match(bundles, /"name": "Sevyn Runner"/);
-  assert.match(bundles, /"version": "1.3.0"/);
+  assert.match(bundles, /"version": "1.4.0"/);
   assert.match(bundles, /"permissions": \["gamepad", "game", "browser", "cli.exec"\]/);
   const manifest = JSON.parse(
     fs.readFileSync(path.join(__dirname, "..", "src", "runner", "manifest.json"), "utf8"),
@@ -378,7 +378,7 @@ check("native wiring: Native tab beside Embed + Tester", () => {
   assert.match(native, /runnerBest/);
 });
 
-check("slice2: drawListJson shape for sevyn-gamed", () => {
+check("slice3: drawListJson shape for sevyn-gamed (material+phase)", () => {
   const s = nativeRunning(3);
   const quads = eng.nativeDrawList(s, 800, 600);
   const parsed = JSON.parse(eng.drawListJson(quads, 800, 600));
@@ -386,9 +386,18 @@ check("slice2: drawListJson shape for sevyn-gamed", () => {
   assert.equal(parsed.h, 600);
   assert.equal(parsed.quads.length, quads.length);
   for (const q of parsed.quads) {
-    assert.equal(q.length, 7);
-    assert.match(q[4], /^#[0-9a-f]{6}$/);
+    assert.equal(q.length, 9);
+    assert.match(q[4], /^#[0-9a-f]{6}([0-9a-f]{2})?$/);
+    assert.ok(Number.isInteger(q[7]) && q[7] >= 0 && q[7] <= 13, "material id");
   }
+  const mats = new Set(parsed.quads.map((q) => q[7]));
+  for (const m of [
+    eng.Material.Asphalt,
+    eng.Material.Grass,
+    eng.Material.Sky,
+    eng.Material.Player,
+  ])
+    assert.ok(mats.has(m), "material " + m + " present");
 });
 check("slice2: arrow keys + WASD map, unused keys null", () => {
   assert.deepEqual(eng.keyToInput(105), { steer: -1 }); // Left
@@ -428,6 +437,113 @@ check("slice2 wiring: wgpu surface, rumble, arrows, no capture field", () => {
     "utf8",
   );
   assert.match(app, /Test rumble/);
+});
+
+// --- slice 3: materials / juice / physics-lite / audio ---------
+check("slice3: coin burst particles + landing squash + events", () => {
+  const s = nativeRunning(5);
+  s.entities.push({ id: 997, kind: "coin", x: 0, y: 0.9, z: -1 });
+  let burst = false;
+  for (let i = 0; i < 30; i++) {
+    eng.advanceNative(s, eng.FIXED_DT, eng.NO_INPUT);
+    if (s.coinEvent && s.entities.filter((e) => e.kind === "particle").length >= 8)
+      burst = true;
+  }
+  assert.ok(burst, "coin particle burst");
+  const j = nativeRunning(5);
+  eng.advanceNative(j, eng.FIXED_DT, { ...eng.NO_INPUT, jump: true });
+  assert.equal(j.jumpEvent, true);
+  let landed = false;
+  for (let i = 0; i < 90 && !landed; i++) {
+    eng.advanceNative(j, eng.FIXED_DT, eng.NO_INPUT);
+    if (j.landEvent) {
+      landed = true;
+      assert.ok(j.squashLeft > 0, "landing squash");
+    }
+  }
+  assert.ok(landed);
+});
+check("slice3: buffered jump + slam slide + spring lane", () => {
+  const j = nativeRunning(7);
+  eng.advanceNative(j, eng.FIXED_DT, { ...eng.NO_INPUT, jump: true });
+  let pressed = false;
+  let rejumped = false;
+  for (let i = 0; i < 90; i++) {
+    const press = !pressed && j.playerY > 0 && j.playerY < 0.55 && j.vy < 0;
+    if (press) pressed = true;
+    eng.advanceNative(j, eng.FIXED_DT, { ...eng.NO_INPUT, jump: press });
+    if (pressed && j.jumpEvent) {
+      rejumped = true;
+      break;
+    }
+  }
+  assert.ok(rejumped, "buffered jump fires on landing");
+  const r = nativeRunning(7);
+  eng.advanceNative(r, eng.FIXED_DT, { ...eng.NO_INPUT, steer: 1 });
+  for (let i = 0; i < 40; i++) {
+    eng.advanceNative(r, eng.FIXED_DT, eng.NO_INPUT);
+    assert.ok(r.playerX <= 2.2 + 1e-4, "spring no overshoot");
+  }
+  assert.equal(r.playerX, 2.2);
+});
+check("slice3: swept AABB cannot tunnel; FOV kicks with speed", () => {
+  const player = eng.aabbFromBase(0, 0, 0, 0.72, 1.64, 0.7);
+  const obstacle = eng.aabbFromBase(0, 0, -3, 1.9, 0.85, 0.6);
+  assert.ok(
+    eng.sweptToi(obstacle, [0, 0, 360], player, [0, 0, 0], eng.FIXED_DT) !== null,
+  );
+  const side = eng.aabbFromBase(2.2, 0, -3, 1.9, 0.85, 0.6);
+  assert.equal(eng.sweptToi(side, [0, 0, 360], player, [0, 0, 0], eng.FIXED_DT), null);
+  const s = nativeRunning(7);
+  assert.ok(Math.abs(eng.nativeFov(s) - 62) < 0.01);
+  s.speed = eng.MAX_SPEED;
+  assert.ok(eng.nativeFov(s) > 67);
+});
+check("slice3: procedural audio synth + honest states", () => {
+  for (const name of Object.keys(eng.SOUND_DURATIONS)) {
+    const pcm = eng.synthPcm(name, 1);
+    let peak = 0;
+    for (const v of pcm) peak = Math.max(peak, Math.abs(v));
+    assert.ok(peak > 0.25 && peak <= 1, name + " peak " + peak);
+    const wav = eng.synthWavBytes(name, 0.9);
+    assert.equal(String.fromCharCode(...wav.slice(0, 4)), "RIFF");
+    assert.equal(wav.length, 44 + pcm.length * 2);
+  }
+  const audio = eng.newGameAudio();
+  assert.equal(eng.planSound(audio, "coin").ok, true);
+  audio.muted = true;
+  assert.equal(eng.planSound(audio, "coin").ok, false);
+  assert.match(eng.audioLabel(audio), /Sound off/);
+  audio.muted = false;
+  audio.unavailable = "no audiod";
+  assert.match(eng.audioLabel(audio), /unavailable/);
+  assert.equal(eng.keyToAudioAction(50), "mute");
+  assert.equal(
+    eng.soundAssetPath("runner", "coin"),
+    "/var/lib/sevyn/apps/runner/assets/sounds/coin.wav",
+  );
+});
+check("slice3: bundled sound WAVs match synth durations", () => {
+  const dir = path.join(__dirname, "..", "assets", "runner");
+  for (const [name, file] of Object.entries(eng.SOUND_FILES)) {
+    const data = fs.readFileSync(path.join(dir, file));
+    assert.equal(data.subarray(0, 4).toString(), "RIFF", file);
+    const expected = 44 + Math.round(eng.SOUND_DURATIONS[name] * eng.SAMPLE_RATE) * 2;
+    assert.equal(data.length, expected, file + " size");
+  }
+});
+check("slice3 wiring: audio in NativeRunner, 1.4.0 bundle", () => {
+  const native = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "NativeRunner.tsx"),
+    "utf8",
+  );
+  assert.match(native, /audioPlay/);
+  assert.match(native, /soundAssetPath/);
+  assert.match(native, /toggleMute/);
+  assert.match(native, /engine slice 3/);
+  const bundles = fs.readFileSync(path.join(__dirname, "..", "make-bundles.py"), "utf8");
+  assert.match(bundles, /"build": 6/);
+  assert.match(bundles, /assets\/sounds/);
 });
 
 console.log(`\nrunner units: ${passed} checks passed`);
