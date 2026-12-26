@@ -454,6 +454,10 @@ static void print_usage(FILE *f)
             "                              exit 3 + log tail when absent)\n"
             "  sevyn web log [lines]       sevyn-webd log tail (JSON;\n"
             "                              works when daemon is down)\n"
+            "  sevyn web tabs              list WPE tabs (JSON)\n"
+            "  sevyn web open-tab [--private] <url>\n"
+            "                              open a WPE tab (JSON)\n"
+            "  sevyn web close-tab <id>    close a WPE tab\n"
             "  sevyn web <verb> [args...]  Sevyn Browser control plane\n"
             "                              (tabs/open-tab/navigate/reader/\n"
             "                              privacy-report/downloads/...;\n"
@@ -533,6 +537,19 @@ static void print_usage(FILE *f)
             "  sevyn comms sevynid exchange <code> <state>\n"
             "                              finish a Sevyn ID sign-in\n"
             "  sevyn comms sevynid refresh renew the Sevyn ID session\n"
+            "  sevyn comms crypto status   Matrix crypto state (JSON)\n"
+            "  sevyn comms crypto setup [recovery key...]\n"
+            "                              set up key backup/cross-signing\n"
+            "                              (recovery key words joined)\n"
+            "  sevyn comms crypto import-orphans\n"
+            "                              import orphaned sessions\n"
+            "  sevyn comms crypto verify-own\n"
+            "                              verify this device\n"
+            "  sevyn comms crypto verifications\n"
+            "                              list verifications (JSON)\n"
+            "  sevyn comms crypto verify-accept <id>\n"
+            "  sevyn comms crypto verify-confirm <id>\n"
+            "  sevyn comms crypto verify-cancel <id>\n"
             "  sevyn camera [--socket <path>] <verb>\n"
             "                              talk to a camd other than the\n"
             "                              system one (same pattern as\n"
@@ -7526,31 +7543,44 @@ static int cmd_id_exchange(const char *code, const char *state)
 }
 
 /* `sevyn id status`: read the record, fail-closed. Unreadable /
- * corrupt / expired / missing all print the same signed-out line —
- * the shell polls this, so the shape never changes and no secret
+ * corrupt / missing print the signed-out line. A readable record
+ * is signed in even when the ACCESS token has expired: the
+ * refresh token is the session, and expiry only means a refresh
+ * is due (needs_refresh=1, expires_in clamped at 0). Reporting
+ * signed-out on access expiry was the re-login-after-update bug:
+ * nothing called `sevyn id refresh`, so one access-token lifetime
+ * after sign-in (e.g. across an update/reboot) the account showed
+ * signed out forever. Field order is prefix-compatible with the
+ * old line (signed_in/handle/verified/expires_in, then the new
+ * needs_refresh) so existing parsers keep working, and no secret
  * material ever appears in it. */
 static int cmd_id_status(void)
 {
     sevyn_id_record_t rec;
     int rc = sevyn_id_read_record(&rec);
     if (rc != 0) {
-        printf("signed_in=0 handle= verified=0 expires_in=0\n");
+        printf("signed_in=0 handle= verified=0 expires_in=0 "
+               "needs_refresh=0\n");
         return 0;
     }
     long now = (long)time(NULL);
-    if (rec.expires_at <= now) {
-        sevyn_id_free_record(&rec);
-        printf("signed_in=0 handle= verified=0 expires_in=0\n");
-        return 0;
-    }
-    printf("signed_in=1 handle=%s verified=%d expires_in=%ld\n",
-           rec.handle, rec.email_verified, rec.expires_at - now);
+    long expires_in = rec.expires_at - now;
+    if (expires_in < 0)
+        expires_in = 0;
+    /* expires_at is already skew-adjusted at write time, so the
+     * same margin is the "near expiry" window here. */
+    int needs_refresh = expires_in <= SEVYN_ID_SKEW_MARGIN;
+    printf("signed_in=1 handle=%s verified=%d expires_in=%ld "
+           "needs_refresh=%d\n",
+           rec.handle, rec.email_verified, expires_in, needs_refresh);
     sevyn_id_free_record(&rec);
     return 0;
 }
 
 /* Sign out locally: delete the record and clear the display
- * handle. Used on every refresh failure path. */
+ * handle. Used when the refresh token is provably dead
+ * (invalid_grant) or the record is unreadable — never on a
+ * transport failure, which says nothing about the session. */
 static void sevyn_id_sign_out_local(void)
 {
     unlink(sevyn_id_record_path());
@@ -7560,9 +7590,17 @@ static void sevyn_id_sign_out_local(void)
 /* `sevyn id refresh`: refresh-token grant, atomic rewrite of the
  * record. The server may rotate the refresh token and may return
  * a new ID token — both replace the stored values when present,
- * otherwise the old ones are kept. On any failure the record is
- * deleted and the display handle cleared: the user is signed out
- * and re-signs in from Settings, never stuck in an error loop. */
+ * otherwise the old ones are kept. Failure handling splits on
+ * what the failure proves:
+ * - transport failure (offline at boot, DNS, TLS): proves
+ *   nothing about the session — the record is KEPT and the caller
+ *   retries later. (Deleting here signed the user out whenever
+ *   the first refresh after a reboot ran offline.)
+ * - HTTP 400/401 with invalid_grant: the refresh token itself is
+ *   dead (revoked/rotated away) — sign out locally so the user
+ *   re-signs in from Settings instead of looping.
+ * - any other HTTP status, or a malformed 200: the server (or a
+ *   proxy in front of it) is having a bad day — keep the record. */
 static int cmd_id_refresh(void)
 {
     sevyn_id_record_t rec;
@@ -7626,19 +7664,36 @@ static int cmd_id_refresh(void)
                                 &status, errbuf, sizeof(errbuf));
     free(body);
     if (post_rc != 0) {
-        fprintf(stderr, "error: refresh failed (%s); signed out\n",
+        /* Transport failure: the refresh token was never judged,
+         * so the session is kept — retry when back online. */
+        fprintf(stderr,
+                "error: refresh failed (%s); kept the existing "
+                "session, retry later\n",
                 errbuf);
         free(resp);
         sevyn_id_free_record(&rec);
-        sevyn_id_sign_out_local();
         return 1;
     }
     if (status != 200) {
-        fprintf(stderr, "error: refresh failed (HTTP %d); signed out\n",
+        if ((status == 400 || status == 401) &&
+            strstr(resp, "invalid_grant") != NULL) {
+            /* The refresh token itself is dead — the one failure
+             * that signs out locally. */
+            fprintf(stderr,
+                    "error: refresh failed (HTTP %d, invalid_grant); "
+                    "signed out\n",
+                    status);
+            free(resp);
+            sevyn_id_free_record(&rec);
+            sevyn_id_sign_out_local();
+            return 1;
+        }
+        fprintf(stderr,
+                "error: refresh failed (HTTP %d); kept the existing "
+                "session, retry later\n",
                 status);
         free(resp);
         sevyn_id_free_record(&rec);
-        sevyn_id_sign_out_local();
         return 1;
     }
     char *access = json_string_after(resp, NULL, "\"access_token\"");
@@ -7646,12 +7701,15 @@ static int cmd_id_refresh(void)
     if (!access || !*access ||
         sevyn_id_json_long(resp, "\"expires_in\"", &expires_in) != 0 ||
         expires_in <= 0) {
+        /* A malformed 200 does not prove the refresh token dead
+         * either; keep the record and let a later refresh judge
+         * it (invalid_grant then signs out cleanly). */
         fprintf(stderr,
-                "error: refresh response is missing fields; signed out\n");
+                "error: refresh response is missing fields; kept "
+                "the existing session, retry later\n");
         free(access);
         free(resp);
         sevyn_id_free_record(&rec);
-        sevyn_id_sign_out_local();
         return 1;
     }
     free(rec.access_token);
@@ -11009,6 +11067,55 @@ static int cmd_comms(int argc, char **argv)
         }
         if (strcmp(argv[3], "refresh") == 0 && argc == 4)
             return comms_roundtrip("SEVYNID REFRESH");
+        return usage();
+    }
+    /* Matrix crypto (key backup / cross-signing / verification):
+     * thin forwarders to the daemon's CRYPTO verbs, same shape as
+     * sevynid above. `setup` takes the optional recovery key as
+     * the rest of argv joined with spaces (recovery keys are
+     * space-separated word groups); the key rides argv like the
+     * comms password, and the host redacts the EXEC log line for
+     * `comms crypto setup`. */
+    if (strcmp(verb, "crypto") == 0 && argc >= 4) {
+        if (strcmp(argv[3], "status") == 0 && argc == 4)
+            return comms_roundtrip("CRYPTO STATUS");
+        if (strcmp(argv[3], "setup") == 0) {
+            char cmd[2048];
+            size_t n = (size_t)snprintf(cmd, sizeof(cmd), "CRYPTO SETUP");
+            for (int i = 4; i < argc && n < sizeof(cmd) - 1; i++)
+                n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " %s",
+                                      argv[i]);
+            if (n >= sizeof(cmd) - 1) {
+                fprintf(stderr, "error: recovery key too long\n");
+                return 1;
+            }
+            return comms_roundtrip(cmd);
+        }
+        if (strcmp(argv[3], "import-orphans") == 0 && argc == 4)
+            return comms_roundtrip("CRYPTO IMPORT-ORPHANS");
+        if (strcmp(argv[3], "verify-own") == 0 && argc == 4)
+            return comms_roundtrip("CRYPTO VERIFY-OWN");
+        if (strcmp(argv[3], "verifications") == 0 && argc == 4)
+            return comms_roundtrip("CRYPTO VERIFICATIONS");
+        if ((strcmp(argv[3], "verify-accept") == 0 ||
+             strcmp(argv[3], "verify-confirm") == 0 ||
+             strcmp(argv[3], "verify-cancel") == 0) &&
+            argc == 5) {
+            const char *daemon_verb =
+                strcmp(argv[3], "verify-accept") == 0
+                    ? "CRYPTO VERIFY-ACCEPT"
+                    : strcmp(argv[3], "verify-confirm") == 0
+                          ? "CRYPTO VERIFY-CONFIRM"
+                          : "CRYPTO VERIFY-CANCEL";
+            char cmd[512];
+            int n = snprintf(cmd, sizeof(cmd), "%s %s", daemon_verb,
+                             argv[4]);
+            if (n < 0 || (size_t)n >= sizeof(cmd)) {
+                fprintf(stderr, "error: verification id too long\n");
+                return 1;
+            }
+            return comms_roundtrip(cmd);
+        }
         return usage();
     }
     return usage();

@@ -45,6 +45,10 @@
 // route to the live call's media engine and only flip the call
 // record (muted/cameraOff, exposed in CALLS) once the engine
 // applied it; with no engine (NullBridge) they fail honestly.
+//   CRYPTO STATUS | CRYPTO SETUP [recovery key...] |
+//   CRYPTO IMPORT-ORPHANS | CRYPTO VERIFY-OWN | CRYPTO VERIFICATIONS |
+//   CRYPTO VERIFY-ACCEPT <id> | CRYPTO VERIFY-CONFIRM <id> |
+//   CRYPTO VERIFY-CANCEL <id> |
 //   LKJOIN <url> <token> [--video] [--no-audio] | LKLEAVE | LKSTATUS |
 //   LKMIC <on|off> | LKCAM <on|off> | LKDATA <base64> [--lossy] |
 //   PCOFFER <id> [--video] [iceServersBase64] | PCANSWER <id> <sdpBase64> |
@@ -107,7 +111,11 @@
 // Matrix identity (claims: iss/sub/aud/iat/exp only), so nothing is
 // parsed out of it. A password login (LOGIN) and a Sevyn ID login
 // are the same account record with different authMethod values;
-// LOGOUT forgets either. The MAS refresh token is renewed on demand
+// LOGOUT forgets the account record either way, but deliberately
+// KEEPS the device registry + crypto stores (see below) so the
+// next sign-in reuses the same Matrix device instead of minting a
+// fresh one whose empty crypto store cannot decrypt history.
+// The MAS refresh token is renewed on demand
 // (startup expiry check, sync auth-error, SEVYNID REFRESH) — there
 // is no background timer in the daemon.
 //
@@ -121,12 +129,37 @@
 // in-memory (rooms/timeline rebuild from sync each start); only
 // the CRYPTO store persists. (Was: in-memory crypto store,
 // identity regenerated on every restart — fixed by P7.)
+//
+// Stable device + cross-signing (2026-12-25): P7 persisted the
+// store per deviceId, but every Sevyn ID BEGIN minted a RANDOM
+// deviceId, so each re-login after an update was a brand-new
+// Matrix device with an empty store — old messages undecryptable
+// ("Couldn't decrypt — key unavailable"), old stores orphaned in
+// the IndexedDB, and Element X flagged SevynOS-sent messages
+// "Encrypted by a device not verified by its owner" because no
+// cross-signing / secret storage / key backup was ever set up.
+// Now: <data>/devices.json (0600, atomic) remembers every crypto
+// store + the last device; BEGIN reuses that deviceId (password
+// LOGIN passes device_id the same way); LOGOUT keeps registry +
+// stores; STATUS names orphan stores and CRYPTO IMPORT-ORPHANS
+// exports their room keys (child process on a copied snapshot —
+// the parent holds the LevelDB lock) into the current store;
+// CRYPTO SETUP bootstraps cross-signing + secret storage + key
+// backup (recovery key persisted 0600 on the same disk, same
+// posture as account.json, and returned ONCE when newly created
+// for the app to show the user); CRYPTO VERIFY-* drives own-device
+// SAS verification so a verified device gossips the secrets.
+// Cross-signing is NEVER auto-reset: if an identity exists but
+// its private keys are unreachable (no/wrong recovery key), SETUP
+// fails honestly instead of rotating the identity.
 
 import * as sdk from "matrix-js-sdk";
 import net from "node:net";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { randomBytes, createHash, createCipheriv, createDecipheriv } from "node:crypto";
 import { ChromiumBridge, NullBridge } from "./bridge.mjs";
 import { NativeMedia } from "./native-media.mjs";
@@ -185,9 +218,21 @@ const RTC_LIVEKIT_URL = arg(
 );
 const ACCOUNT_FILE = path.join(DATA_DIR, "account.json");
 const CALLS_STATE_FILE = path.join(DATA_DIR, "calls-state.json");
+const DEVICES_FILE = path.join(DATA_DIR, "devices.json");
+const RECOVERY_KEY_FILE = path.join(DATA_DIR, "recovery-key.json");
+// Hidden child mode (CRYPTO IMPORT-ORPHANS): export one orphan
+// store's room keys from a copied snapshot of the IndexedDB and
+// write them as JSON to fd 3 — the pipe back to the parent daemon
+// ONLY. Stdout/stderr carry logs, never keys; the parent never
+// logs the keys either. Args: --export-room-keys --data <snapshot
+// parent dir> --user <userId> --device <deviceId> --prefix <prefix>
+// --homeserver <url>. No token: opening the store needs none.
+const EXPORT_MODE = args.includes("--export-room-keys");
 
 function log(obj) {
-  console.log(`COMMS ${JSON.stringify(obj)}`);
+  const line = `COMMS ${JSON.stringify(obj)}`;
+  if (EXPORT_MODE) console.error(line);
+  else console.log(line);
 }
 
 // Mirror one JSON line to the serial console (fire-and-forget):
@@ -257,6 +302,233 @@ async function saveCallsState() {
 function isBlocked(userId) {
   return !!userId && callsState.blocked.includes(userId);
 }
+
+// ---------------------------------------------------------------------------
+// Stable device registry + recovery key (2026-12-25)
+// ---------------------------------------------------------------------------
+// <data>/devices.json remembers every crypto store this data dir
+// has ever opened plus the last device used, so a re-login (after
+// LOGOUT, after an OS update, after a dead refresh token) reuses
+// the SAME Matrix device and its existing crypto store instead of
+// minting a fresh device with an empty store. Shape:
+//   { stores: [{userId, deviceId, homeserver, prefix, lastUsedAt}],
+//     last:   {userId, deviceId, homeserver, prefix, lastUsedAt} }
+// `last.userId` is null between a first-ever BEGIN (which mints
+// and records the deviceId so a daemon restart mid-flow reuses
+// it) and the EXCHANGE that learns who signed in. LOGOUT keeps
+// this file and every store; only account.json is forgotten.
+//
+// Writes are atomic (tmp + rename, 0600) and serialised through a
+// promise chain: startMatrix, EXCHANGE and LOGIN can all register
+// a store, and a torn devices.json would lose the very mapping
+// this file exists to keep. A corrupt/missing file reads as empty
+// (the orphan scan still finds the stores on disk) and is
+// rewritten on the next registration.
+let registryChain = Promise.resolve();
+function withRegistryLock(fn) {
+  const run = registryChain.then(fn, fn);
+  registryChain = run.catch(() => {});
+  return run;
+}
+
+async function atomicWriteJson(file, obj) {
+  await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  await fs.writeFile(tmp, `${JSON.stringify(obj)}\n`, { mode: 0o600 });
+  await fs.chmod(tmp, 0o600).catch(() => {});
+  await fs.rename(tmp, file);
+  await fs.chmod(file, 0o600).catch(() => {});
+}
+
+function validStoreEntry(s) {
+  return (
+    s &&
+    typeof s.deviceId === "string" &&
+    s.deviceId.length > 0 &&
+    typeof s.prefix === "string" &&
+    s.prefix.length > 0
+  );
+}
+
+async function loadDeviceRegistry() {
+  try {
+    const data = JSON.parse(await fs.readFile(DEVICES_FILE, "utf8"));
+    return {
+      stores: (Array.isArray(data?.stores) ? data.stores : []).filter(validStoreEntry),
+      last: validStoreEntry(data?.last) ? data.last : null,
+    };
+  } catch {
+    return { stores: [], last: null };
+  }
+}
+
+// Record (or refresh) one crypto store and make it the last
+// device. Upserts by prefix — a prefix is one IndexedDB database,
+// hence one (user, device) identity.
+async function registerCryptoStore({ userId, deviceId, homeserver, prefix }) {
+  if (!deviceId || !prefix) return null;
+  return withRegistryLock(async () => {
+    const reg = await loadDeviceRegistry();
+    const entry = {
+      userId: userId || null,
+      deviceId,
+      homeserver: homeserver || null,
+      prefix,
+      lastUsedAt: now(),
+    };
+    const i = reg.stores.findIndex((s) => s.prefix === prefix);
+    if (i >= 0) reg.stores[i] = entry;
+    else reg.stores.push(entry);
+    reg.last = entry;
+    await atomicWriteJson(DEVICES_FILE, reg);
+    return entry;
+  });
+}
+
+// Record a freshly minted deviceId as `last` before any login has
+// claimed it (first-ever Sevyn ID BEGIN). Not added to `stores`:
+// no crypto store exists for it yet, so it must not claim the
+// legacy prefix against a later different user.
+async function rememberPendingDevice(deviceId, homeserver) {
+  return withRegistryLock(async () => {
+    const reg = await loadDeviceRegistry();
+    if (reg.last?.deviceId === deviceId) return reg.last;
+    reg.last = {
+      userId: null,
+      deviceId,
+      homeserver: homeserver || null,
+      prefix: `sevyn-comms-${deviceId}`,
+      lastUsedAt: now(),
+    };
+    await atomicWriteJson(DEVICES_FILE, reg);
+    return reg.last;
+  });
+}
+
+function legacyCryptoPrefix(deviceId) {
+  return `sevyn-comms-${deviceId}`;
+}
+
+// Which IndexedDB prefix a (user, device) opens:
+//   1. the store already registered for that pair — always;
+//   2. else the legacy sevyn-comms-<deviceId> name every pre-
+//      registry login used, unless another user has claimed it
+//      (the wasm store holds ONE identity and throws on a user
+//      mismatch, so reusing another user's store would brick the
+//      login);
+//   3. else a user-namespaced name that cannot collide.
+function chooseCryptoPrefix(reg, userId, deviceId) {
+  const existing = reg.stores.find((s) => s.userId === userId && s.deviceId === deviceId);
+  if (existing) return existing.prefix;
+  const legacy = legacyCryptoPrefix(deviceId);
+  const claimedByOther = reg.stores.some(
+    (s) => s.prefix === legacy && s.userId && s.userId !== userId,
+  );
+  if (!claimedByOther) return legacy;
+  const tag = createHash("sha256").update(userId).digest("hex").slice(0, 12);
+  return `sevyn-comms-${tag}-${deviceId}`;
+}
+
+// Split a store prefix back into its deviceId (for orphan
+// reporting / export). Namespaced names carry a 12-hex user tag;
+// legacy names are just the deviceId (which may itself contain
+// dashes on some servers, hence: strip only the known shapes).
+function deviceIdFromPrefix(prefix) {
+  const ns = /^sevyn-comms-[0-9a-f]{12}-(.+)$/.exec(prefix || "");
+  if (ns) return ns[1];
+  const legacy = /^sevyn-comms-(.+)$/.exec(prefix || "");
+  return legacy ? legacy[1] : null;
+}
+
+// The secret-storage recovery key, cached in memory and persisted
+// at <data>/recovery-key.json (0600, {keyId, encoded, userId}).
+// Same-disk posture, documented like account.json: the crypto
+// store and the account token already live unencrypted in this
+// 0700 data dir, so a key file beside them adds no new exposure
+// class — and without it, every daemon restart would need the
+// user to re-type the recovery key before cross-signing/backup
+// could heal. CRYPTO SETUP still returns a newly created key ONCE
+// so the app can show it for safekeeping off-device. The key is
+// never logged.
+let cachedSecretStorageKey = null; // { keyId, key: Uint8Array, userId }
+
+async function loadPersistedRecoveryKey() {
+  try {
+    const data = JSON.parse(await fs.readFile(RECOVERY_KEY_FILE, "utf8"));
+    if (typeof data?.keyId === "string" && typeof data?.encoded === "string") {
+      return data;
+    }
+  } catch {
+    /* none stored yet */
+  }
+  return null;
+}
+
+async function persistRecoveryKey(keyId, encoded, userId) {
+  await atomicWriteJson(RECOVERY_KEY_FILE, { keyId, encoded, userId: userId || null });
+}
+
+// matrix-js-sdk 45 does not export decode/encodeRecoveryKey from
+// the package root (verified); they live in the crypto-api
+// subpath, which the package's file layout exposes. Loaded lazily
+// so a future SDK reshuffle fails only the recovery-key paths,
+// honestly, not the whole daemon.
+let recoveryKeyCodec = null;
+async function getRecoveryKeyCodec() {
+  if (!recoveryKeyCodec) {
+    recoveryKeyCodec = await import("matrix-js-sdk/lib/crypto-api/recovery-key.js");
+  }
+  return recoveryKeyCodec;
+}
+
+// cryptoCallbacks for createClient: hand the SDK the cached /
+// persisted secret-storage key when it asks for that key id, and
+// cache+persist any newly created one. Returning null when we do
+// not hold the requested key is the honest answer — the SDK then
+// fails the operation that needed secret storage instead of
+// proceeding with a wrong key.
+const cryptoCallbacks = {
+  getSecretStorageKey: async ({ keys }) => {
+    const want = Object.keys(keys || {});
+    if (cachedSecretStorageKey && want.includes(cachedSecretStorageKey.keyId)) {
+      return [cachedSecretStorageKey.keyId, cachedSecretStorageKey.key];
+    }
+    const persisted = await loadPersistedRecoveryKey();
+    if (persisted && want.includes(persisted.keyId)) {
+      // A key persisted for a different user must not unlock (or
+      // be offered to) this session.
+      if (persisted.userId && account?.userId && persisted.userId !== account.userId) {
+        return null;
+      }
+      try {
+        const { decodeRecoveryKey } = await getRecoveryKeyCodec();
+        const key = decodeRecoveryKey(persisted.encoded);
+        cachedSecretStorageKey = {
+          keyId: persisted.keyId,
+          key,
+          userId: persisted.userId || account?.userId || null,
+        };
+        return [persisted.keyId, key];
+      } catch (e) {
+        log({ kind: "recovery-key-decode-failed", error: String(e?.message || e) });
+        return null;
+      }
+    }
+    return null;
+  },
+  cacheSecretStorageKey: (keyId, _keyInfo, key) => {
+    cachedSecretStorageKey = { keyId, key, userId: account?.userId || null };
+    void (async () => {
+      try {
+        const { encodeRecoveryKey } = await getRecoveryKeyCodec();
+        const encoded = encodeRecoveryKey(key);
+        if (encoded) await persistRecoveryKey(keyId, encoded, account?.userId);
+      } catch (e) {
+        log({ kind: "recovery-key-persist-failed", error: String(e?.message || e) });
+      }
+    })();
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Sevyn ID sign-in via MAS (P3)
@@ -334,7 +606,21 @@ function randomDeviceId() {
 async function sevynidBegin() {
   const { verifier, challenge } = pkcePair();
   const state = b64u(randomBytes(16));
-  const deviceId = randomDeviceId();
+  // Stable device (2026-12-25): reuse the last device this data
+  // dir signed in with (registry, else the saved account) instead
+  // of minting a random one — a fresh deviceId means a fresh
+  // empty crypto store, undecryptable history, and another
+  // unverified device in Element X. Only mint when none is known,
+  // and record the mint so a restart between BEGIN and EXCHANGE
+  // still reuses it. MAS binds the token to the requested device,
+  // so the same deviceId survives logout / update / re-sign-in.
+  const reg = await loadDeviceRegistry();
+  const saved = await readAccountFile();
+  let deviceId = reg.last?.deviceId || saved?.deviceId || null;
+  if (!deviceId) {
+    deviceId = randomDeviceId();
+    await rememberPendingDevice(deviceId, MOCK_MATRIX || MAS_HOMESERVER);
+  }
   sevynidPending = { verifier, state, deviceId, createdAt: Date.now() };
   // Scope (MSC2967): the token must carry the Matrix C-S API
   // scope, not just `openid` — Synapse introspects the token and
@@ -372,13 +658,14 @@ async function sevynidBegin() {
       code_challenge_method: "S256",
       state,
     }).toString();
-  log({ kind: "sevynid-begin", client: MAS_CLIENT_ID });
+  log({ kind: "sevynid-begin", client: MAS_CLIENT_ID, device: deviceId });
   return {
     ok: true,
     authorizeUrl,
     authorize_url: authorizeUrl,
     redirectUri: MAS_REDIRECT_URI,
     state,
+    deviceId,
   };
 }
 
@@ -414,10 +701,18 @@ async function sevynidExchange(code, state) {
   if (!who?.user_id || !who?.device_id) {
     throw new Error("MAS login succeeded but the homeserver gave no identity");
   }
+  // Crypto store for this (user, device): the registered store if
+  // one exists, else the legacy per-device name unless another
+  // user claimed it (see chooseCryptoPrefix). Saved on the
+  // account so restarts open the same store even if the registry
+  // is lost, and registered so the next BEGIN reuses this device.
+  const reg = await loadDeviceRegistry();
+  const cryptoPrefix = chooseCryptoPrefix(reg, who.user_id, who.device_id);
   const acc = {
     homeserver,
     userId: who.user_id,
     deviceId: who.device_id,
+    cryptoPrefix,
     accessToken: tokens.access_token,
     authMethod: "sevynid",
     masIssuer: MAS_ISSUER,
@@ -429,8 +724,14 @@ async function sevynidExchange(code, state) {
         : 0,
   };
   await saveAccount(acc);
+  await registerCryptoStore({
+    userId: acc.userId,
+    deviceId: acc.deviceId,
+    homeserver,
+    prefix: cryptoPrefix,
+  });
   await startMatrix(acc);
-  log({ kind: "sevynid-login", user: acc.userId, homeserver });
+  log({ kind: "sevynid-login", user: acc.userId, homeserver, device: acc.deviceId });
   return {
     ok: true,
     userId: acc.userId,
@@ -482,29 +783,75 @@ let starting = false;
 // token-refresh restart reuses the loaded polyfill.
 let cryptoStoreReady = false;
 
-async function loadAccount() {
+// Read account.json without touching the live `account` global
+// (SEVYNID BEGIN consults it for the last deviceId while logged
+// out; clobbering the global there would fake a session).
+async function readAccountFile() {
   try {
-    const raw = await fs.readFile(ACCOUNT_FILE, "utf8");
-    account = JSON.parse(raw);
-    return account;
+    return JSON.parse(await fs.readFile(ACCOUNT_FILE, "utf8"));
   } catch {
     return null;
   }
 }
 
+async function loadAccount() {
+  account = await readAccountFile();
+  return account;
+}
+
+// Atomic (tmp + rename, 0600): a crash mid-write must not leave a
+// torn account.json that signs the user out on next boot.
 async function saveAccount(acc) {
+  await atomicWriteJson(ACCOUNT_FILE, acc);
+}
+
+// Load the node-indexeddb polyfill once per process (see the P7
+// note in startMatrix). Extracted so orphan-store detection can
+// enumerate IndexedDB databases before any login in this process.
+async function ensureCryptoStorePolyfill() {
+  if (cryptoStoreReady) return;
   await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-  await fs.writeFile(ACCOUNT_FILE, JSON.stringify(acc), { mode: 0o600 });
+  const storeDir = path.join(DATA_DIR, "indexeddb");
+  await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(storeDir, 0o700).catch(() => {});
+  process.chdir(DATA_DIR);
+  const { default: dbManager } = await import("node-indexeddb/dbManager");
+  await dbManager.loadCache();
+  await import("node-indexeddb/auto");
+  cryptoStoreReady = true;
 }
 
 async function startMatrix(acc) {
   if (client) return client;
   starting = true;
+  // Crypto store prefix: the account's saved prefix, else chosen
+  // from the registry (pre-registry account.json files have none;
+  // chooseCryptoPrefix then lands on the legacy per-device name
+  // those logins actually used). Persist + register so every
+  // later start, BEGIN and orphan scan agree on the mapping.
+  if (!acc.cryptoPrefix) {
+    const reg = await loadDeviceRegistry();
+    acc.cryptoPrefix = chooseCryptoPrefix(reg, acc.userId, acc.deviceId);
+    await saveAccount(acc).catch(() => {});
+  }
+  await registerCryptoStore({
+    userId: acc.userId,
+    deviceId: acc.deviceId,
+    homeserver: acc.homeserver,
+    prefix: acc.cryptoPrefix,
+  }).catch((e) =>
+    log({ kind: "device-registry-failed", error: String(e?.message || e) }),
+  );
   const c = sdk.createClient({
     baseUrl: acc.homeserver,
     userId: acc.userId,
     deviceId: acc.deviceId,
     accessToken: acc.accessToken,
+    // Secret-storage key supply (cross-signing private keys, key
+    // backup decryption key): cached/persisted recovery key, see
+    // cryptoCallbacks above. Without this the SDK can never read
+    // SSSS, so a verified identity could never heal this device.
+    cryptoCallbacks,
     // Sevyn ID sessions self-heal through the SDK: on a 401
     // (M_UNKNOWN_TOKEN) the SDK refreshes the MAS access token
     // with the stored refresh token and retries the request, and
@@ -557,30 +904,25 @@ async function startMatrix(acc) {
   // the module file, not cwd). Writes are durable on transaction
   // commit (proven: identical identity keys across separate
   // processes with no explicit flush), so no flush is needed.
-  // The store is scoped per deviceId: the wasm store holds ONE
-  // identity and initFromStore throws when the stored account
-  // doesn't match the deviceId ("the account in the store doesn't
-  // match the account in the constructor"), so a fixed prefix
-  // would break logout -> re-login (the server allocates a new
-  // deviceId, and the old store would reject it). One IndexedDB
-  // database per device keeps re-login working; an old device's
-  // database is left orphaned on disk (small — the crypto store
-  // is keys + sessions only) rather than deleted mid-process.
-  if (!cryptoStoreReady) {
-    await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-    const storeDir = path.join(DATA_DIR, "indexeddb");
-    await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
-    await fs.chmod(storeDir, 0o700).catch(() => {});
-    process.chdir(DATA_DIR);
-    const { default: dbManager } = await import("node-indexeddb/dbManager");
-    await dbManager.loadCache();
-    await import("node-indexeddb/auto");
-    cryptoStoreReady = true;
-  }
+  // The store is scoped per (user, device): the wasm store holds
+  // ONE identity and initFromStore throws when the stored account
+  // doesn't match ("the account in the store doesn't match the
+  // account in the constructor"). The deviceId itself is now
+  // stable across re-logins (registry, above), so this prefix
+  // normally reopens the same store with the same identity; a
+  // genuinely different device/user gets its own database and the
+  // old one becomes a named orphan (STATUS crypto.orphanStores,
+  // CRYPTO IMPORT-ORPHANS) — never deleted.
+  await ensureCryptoStorePolyfill();
   await c.initRustCrypto({
     useIndexedDB: true,
-    cryptoDatabasePrefix: `sevyn-comms-${acc.deviceId}`,
+    cryptoDatabasePrefix: acc.cryptoPrefix,
   });
+  // Incoming verification requests (another own device asking to
+  // verify this one, or vice versa) are tracked for the CRYPTO
+  // VERIFY-* verbs. String literal: matrix-js-sdk 45 does not
+  // export the CryptoEvent enum from the package root.
+  c.on("crypto.verificationRequestReceived", (req) => trackVerificationRequest(req));
   c.on(sdk.RoomEvent.Timeline, (ev, room) => onTimeline(ev, room));
   // MatrixRTC membership (P5): a peer's msc3401 membership state
   // event rings us / connects us / ends the call. The client
@@ -601,6 +943,13 @@ async function startMatrix(acc) {
       // later expiry can refresh again instead of being stuck.
       refreshAfterSyncErrorTried = false;
     }
+    if (state === sdk.SyncState.Prepared) {
+      // Best-effort crypto heal once per client start: enable the
+      // key backup if one exists and cross-sign this device if
+      // the identity is ready and the recovery key is on disk.
+      // Guarded inside; failures log kind only, never keys.
+      void maybeAutoCrypto(c, acc);
+    }
     if (state === sdk.SyncState.Error) {
       log({
         kind: "sync-error",
@@ -619,6 +968,7 @@ async function startMatrix(acc) {
     const room = ev.getRoomId() ? c.getRoom(ev.getRoomId()) : null;
     if (room) onTimeline(ev, room);
   });
+  autoCryptoDone = false;
   await c.startClient({ initialSyncLimit: 20 });
   client = c;
   account = acc;
@@ -628,6 +978,7 @@ async function startMatrix(acc) {
     user: acc.userId,
     homeserver: acc.homeserver,
     device: acc.deviceId,
+    cryptoPrefix: acc.cryptoPrefix,
   });
   return c;
 }
@@ -641,6 +992,10 @@ async function stopMatrix() {
     }
     client = null;
   }
+  // Verification requests belong to the stopped client; a restart
+  // re-learns any still-pending ones from sync / to-device.
+  verificationRequests.clear();
+  autoCryptoDone = false;
 }
 
 // P7 — the own device Ed25519 fingerprint (PUBLIC key, base64 —
@@ -656,6 +1011,780 @@ async function ownDeviceEd25519() {
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Crypto: orphan stores, cross-signing, secret storage, backup,
+// verification (2026-12-25)
+// ---------------------------------------------------------------------------
+// Orphan = a sevyn-comms-* crypto store on this disk that is not
+// the current session's store. Pre-registry logins minted a new
+// device (hence a new store) on every re-sign-in, so a used box
+// can hold several; their Megolm sessions are the only copy of
+// some room keys. Orphans are NEVER deleted here — IMPORT copies
+// keys out, the store stays for a later retry / audit.
+async function listCryptoStorePrefixes() {
+  const prefixes = new Map(); // prefix -> knownUser | null
+  const reg = await loadDeviceRegistry();
+  for (const s of reg.stores) prefixes.set(s.prefix, s.userId || null);
+  // Scan the actual IndexedDB databases: the Rust store opens
+  // "<prefix>::matrix-sdk-crypto" (+ "-meta"). This finds
+  // pre-registry orphans the registry never knew about.
+  try {
+    await ensureCryptoStorePolyfill();
+    if (typeof globalThis.indexedDB?.databases === "function") {
+      const dbs = await globalThis.indexedDB.databases();
+      for (const db of dbs || []) {
+        const m = /^(sevyn-comms-.+)::matrix-sdk-crypto(?:-meta)?$/.exec(db?.name || "");
+        if (m && !prefixes.has(m[1])) prefixes.set(m[1], null);
+      }
+    }
+  } catch (e) {
+    log({ kind: "orphan-scan-failed", error: String(e?.message || e) });
+  }
+  return prefixes;
+}
+
+function currentCryptoPrefix() {
+  if (!account?.deviceId) return null;
+  return account.cryptoPrefix || legacyCryptoPrefix(account.deviceId);
+}
+
+async function orphanStores() {
+  // "Current" is the live session's store; while logged out it is
+  // the remembered last device's store — that one is not orphaned,
+  // it is exactly what the next sign-in will reopen.
+  let current = currentCryptoPrefix();
+  if (!current) {
+    const reg = await loadDeviceRegistry();
+    current = reg.last?.prefix || null;
+  }
+  const prefixes = await listCryptoStorePrefixes();
+  const orphans = [];
+  for (const [prefix, knownUser] of prefixes) {
+    if (prefix === current) continue;
+    orphans.push({ deviceId: deviceIdFromPrefix(prefix), prefix, knownUser });
+  }
+  orphans.sort((a, b) => a.prefix.localeCompare(b.prefix));
+  return orphans;
+}
+
+// Export one orphan store's room keys via a child process of this
+// same file (--export-room-keys) on a COPY of the IndexedDB.
+// Why a copy: the parent holds the LevelDB lock for its whole
+// life (node-indexeddb), so a child opening the live directory
+// fails; and a second MatrixClient in-process is what the SDK
+// explicitly warns corrupts the store. A file copy is a snapshot
+// — LevelDB recovery tolerates a torn log tail, and a compaction
+// race that makes the copy unopenable is retried once with a
+// fresh copy. The copy is deleted afterwards; the original
+// orphan store is never touched. Keys travel child -> parent on
+// fd 3 only and are never logged.
+async function exportOrphanRoomKeys(orphan) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const snapshot = await fs.mkdtemp(path.join(DATA_DIR, ".export-"));
+    try {
+      await fs.chmod(snapshot, 0o700).catch(() => {});
+      await fs.cp(path.join(DATA_DIR, "indexeddb"), path.join(snapshot, "indexeddb"), {
+        recursive: true,
+      });
+      return await runExportChild(snapshot, orphan);
+    } catch (e) {
+      lastError = e;
+      const msg = String(e?.message || e);
+      if (!/lock|corrupt|io error|level_|manifest/i.test(msg)) throw e;
+      log({ kind: "orphan-export-retry", prefix: orphan.prefix });
+    } finally {
+      await fs.rm(snapshot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  throw lastError || new Error("orphan export failed");
+}
+
+function runExportChild(snapshotDir, orphan) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(import.meta.url),
+        "--export-room-keys",
+        "--data",
+        snapshotDir,
+        "--user",
+        orphan.knownUser || account.userId,
+        "--device",
+        orphan.deviceId || "",
+        "--prefix",
+        orphan.prefix,
+        "--homeserver",
+        account.homeserver,
+      ],
+      { stdio: ["ignore", "pipe", "pipe", "pipe"] },
+    );
+    let keysJson = "";
+    let stderrTail = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("orphan export timed out"));
+    }, 60000);
+    child.stdio[3].on("data", (d) => {
+      keysJson += d.toString("utf8");
+      if (keysJson.length > 64 * 1024 * 1024) {
+        child.kill("SIGKILL");
+        reject(new Error("orphan export too large"));
+      }
+    });
+    child.stdout.on("data", () => {}); // SDK logs; never keys
+    child.stderr.on("data", (d) => {
+      stderrTail = (stderrTail + d.toString("utf8")).slice(-2000);
+    });
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      let parsed = null;
+      try {
+        parsed = JSON.parse(keysJson);
+      } catch {
+        /* fall through to the error below */
+      }
+      if (parsed?.ok && Array.isArray(parsed.keys)) return resolve(parsed.keys);
+      const detail =
+        parsed?.error ||
+        stderrTail.trim().split("\n").pop() ||
+        `export child exited ${code}`;
+      reject(new Error(detail));
+    });
+  });
+}
+
+// CRYPTO IMPORT-ORPHANS: export every orphan store's room keys
+// and import them into the current store. A store known to belong
+// to a different user is skipped (their keys are not ours to
+// import); an unknown-owner store is tried as the current user
+// and reported honestly if the store rejects that identity.
+// Per-store results always come back, success or failure.
+async function cryptoImportOrphans() {
+  if (!client) throw new Error("not logged in");
+  const crypto = client.getCrypto();
+  if (!crypto) throw new Error("crypto not initialised");
+  const orphans = await orphanStores();
+  const results = [];
+  let importedTotal = 0;
+  for (const orphan of orphans) {
+    if (orphan.knownUser && orphan.knownUser !== account.userId) {
+      results.push({
+        ...orphan,
+        ok: false,
+        skipped: true,
+        error: "store belongs to a different user; not importing",
+      });
+      continue;
+    }
+    try {
+      const keys = await exportOrphanRoomKeys(orphan);
+      if (keys.length > 0) await crypto.importRoomKeys(keys);
+      importedTotal += keys.length;
+      results.push({ ...orphan, ok: true, exported: keys.length, imported: keys.length });
+      log({
+        kind: "orphan-imported",
+        prefix: orphan.prefix,
+        device: orphan.deviceId,
+        keys: keys.length,
+      });
+    } catch (e) {
+      results.push({ ...orphan, ok: false, error: String(e?.message || e) });
+      log({
+        kind: "orphan-import-failed",
+        prefix: orphan.prefix,
+        error: String(e?.message || e),
+      });
+    }
+  }
+  const failed = results.filter((r) => !r.ok && !r.skipped).length;
+  return {
+    ok: failed === 0,
+    ...(failed > 0 ? { error: `${failed} orphan store(s) could not be imported` } : {}),
+    importedTotal,
+    results,
+  };
+}
+
+// Guarded SDK probe for CRYPTO STATUS: one failing call (backup
+// endpoint down, identity not yet queried) must not blank the
+// whole status — the field reads null/false and `errors` names it.
+async function probe(errors, field, fn, fallback) {
+  try {
+    return await fn();
+  } catch (e) {
+    errors[field] = String(e?.message || e);
+    return fallback;
+  }
+}
+
+async function cryptoStatus() {
+  const orphans = await orphanStores();
+  const persisted = await loadPersistedRecoveryKey();
+  const base = {
+    loggedIn: !!client,
+    userId: account?.userId || null,
+    deviceId: account?.deviceId || null,
+    cryptoPrefix: currentCryptoPrefix(),
+    crossSigningReady: false,
+    secretStorageReady: false,
+    defaultKeyId: null,
+    backupVersion: null,
+    backupTrusted: false,
+    ownDeviceVerified: false,
+    ownDeviceSignedByOwner: false,
+    recoveryKeyStored: !!(
+      persisted &&
+      (!persisted.userId || !account?.userId || persisted.userId === account.userId)
+    ),
+    orphanStores: orphans,
+    errors: {},
+  };
+  if (!client) return base;
+  const crypto = client.getCrypto();
+  if (!crypto) {
+    base.errors.crypto = "crypto not initialised";
+    return base;
+  }
+  const errors = base.errors;
+  base.crossSigningReady = await probe(
+    errors,
+    "crossSigningReady",
+    () => crypto.isCrossSigningReady(),
+    false,
+  );
+  const ssStatus = await probe(
+    errors,
+    "secretStorage",
+    () => crypto.getSecretStorageStatus(),
+    null,
+  );
+  if (ssStatus) {
+    base.secretStorageReady = ssStatus.ready === true;
+    base.defaultKeyId = ssStatus.defaultKeyId || null;
+  }
+  const csStatus = await probe(
+    errors,
+    "crossSigning",
+    () => crypto.getCrossSigningStatus(),
+    null,
+  );
+  if (csStatus) base.crossSigning = csStatus;
+  const backupInfo = await probe(
+    errors,
+    "keyBackup",
+    () => crypto.getKeyBackupInfo(),
+    null,
+  );
+  const activeVersion = await probe(
+    errors,
+    "activeBackupVersion",
+    () => crypto.getActiveSessionBackupVersion(),
+    null,
+  );
+  base.backupVersion = activeVersion || backupInfo?.version || null;
+  if (backupInfo) {
+    const trust = await probe(
+      errors,
+      "backupTrusted",
+      () => crypto.isKeyBackupTrusted(backupInfo),
+      null,
+    );
+    base.backupTrusted = trust?.trusted === true;
+    base.backupMatchesDecryptionKey = trust?.matchesDecryptionKey === true;
+  }
+  const own = await probe(
+    errors,
+    "ownDevice",
+    () => crypto.getDeviceVerificationStatus(account.userId, account.deviceId),
+    null,
+  );
+  if (own) {
+    base.ownDeviceSignedByOwner = own.signedByOwner === true;
+    base.ownDeviceVerified =
+      own.crossSigningVerified === true || own.signedByOwner === true;
+  }
+  return base;
+}
+
+// UIA callback for cross-signing upload: try with no auth first
+// (servers that don't gate device_signing/upload, and MAS
+// sessions whose token already proves the user, accept it). A
+// UIA challenge (401 + flows — MAS answers m.oauth) is captured
+// and rethrown as a typed error so SETUP can report needsUia
+// with the flows instead of a bare failure. Nothing is reset or
+// created in secret storage on that path (see the preflight).
+function uiaTryNullCallback(captured) {
+  return async (makeRequest) => {
+    try {
+      return await makeRequest(null);
+    } catch (e) {
+      const flows = e?.data?.flows || e?.flows || null;
+      if (flows || e?.httpStatus === 401 || e?.statusCode === 401) {
+        captured.flows = flows;
+        const err = new Error(
+          "homeserver requires interactive auth (UIA) to upload cross-signing keys",
+        );
+        err.needsUia = true;
+        err.flows = flows;
+        throw err;
+      }
+      throw e;
+    }
+  };
+}
+
+// Preflight: will device_signing/upload demand UIA? An empty
+// upload changes nothing (all fields optional) but a UIA-gated
+// server answers 401 + flows before validating the body. Probing
+// first matters because bootstrapCrossSigning creates the new
+// private keys LOCALLY before uploading — a UIA failure after
+// that leaves unpublished keys the SDK will not re-upload on a
+// retry. Probe first, fail clean, create nothing.
+async function probeDeviceSigningUia() {
+  try {
+    const res = await fetch(
+      `${account.homeserver.replace(/\/+$/, "")}/_matrix/client/v3/keys/device_signing/upload`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${account.accessToken}`,
+        },
+        body: "{}",
+      },
+    );
+    if (res.status !== 401) return null;
+    const data = await res.json().catch(() => null);
+    return data?.flows ? { flows: data.flows } : null;
+  } catch {
+    return null; // probe is best-effort; bootstrap surfaces real errors
+  }
+}
+
+function privateKeysCached(csStatus) {
+  const c = csStatus?.privateKeysCachedLocally;
+  return !!(c?.masterKey && c?.selfSigningKey && c?.userSigningKey);
+}
+
+// CRYPTO SETUP [recovery key...] — bootstrap cross-signing +
+// secret storage + key backup for this device, or unlock the
+// existing setup with the recovery key. Never resets an existing
+// identity: setupNewCrossSigning is never passed, and the paths
+// where the SDK would silently rotate (identity exists, private
+// keys unreachable) are refused up front with an honest error.
+async function cryptoSetup(recoveryKeyArg) {
+  if (!client) throw new Error("not logged in");
+  const crypto = client.getCrypto();
+  if (!crypto) throw new Error("crypto not initialised");
+  const errors = {};
+  const steps = {};
+  // Force a fresh /keys/query for our own identity first: the
+  // guards below (publicKeysOnDevice) and bootstrapCrossSigning's
+  // import of private keys from secret storage both need the
+  // public identity in the local store, and sync-driven queries
+  // may not have fetched it yet on a fresh device ("No public
+  // identity found while importing cross-signing keys").
+  steps.userHasCrossSigningKeys = await probe(
+    errors,
+    "userHasCrossSigningKeys",
+    () => crypto.userHasCrossSigningKeys(account.userId, true),
+    false,
+  );
+  const ssStatus = await probe(errors, "secretStorage", () =>
+    crypto.getSecretStorageStatus(),
+  );
+  const csStatus = await probe(errors, "crossSigning", () =>
+    crypto.getCrossSigningStatus(),
+  );
+  const defaultKeyId = ssStatus?.defaultKeyId || null;
+  const captured = { flows: null };
+  const authUploadDeviceSigningKeys = uiaTryNullCallback(captured);
+
+  const finish = async (extra = {}) => {
+    // Cross-sign this device so Element X stops flagging its
+    // messages "not verified by its owner". Guarded: the device
+    // may not be in the local store until a keys/query lands.
+    steps.crossSignDevice = await probe(
+      errors,
+      "crossSignDevice",
+      async () => {
+        await crypto.crossSignDevice(account.deviceId);
+        return true;
+      },
+      false,
+    );
+    const status = await cryptoStatus();
+    return {
+      ok: steps.crossSignDevice === true,
+      ...(steps.crossSignDevice === true
+        ? {}
+        : {
+            error: `cross-signing this device failed: ${errors.crossSignDevice || "unknown"}`,
+          }),
+      steps,
+      ...extra,
+      crypto: status,
+    };
+  };
+
+  if (defaultKeyId) {
+    // Secret storage already exists: the recovery key (argument,
+    // else the persisted one) must unlock it. Verify by actually
+    // decrypting the master key BEFORE persisting/bootstrapping —
+    // a wrong key must fail here, because bootstrapCrossSigning
+    // with unreachable private keys would rotate the identity.
+    let encoded = (recoveryKeyArg || "").trim();
+    if (!encoded) {
+      const persisted = await loadPersistedRecoveryKey();
+      if (persisted && persisted.keyId === defaultKeyId) encoded = persisted.encoded;
+    }
+    if (!encoded) {
+      return {
+        ok: false,
+        error:
+          "secret storage already exists; a recovery key is required (CRYPTO SETUP <recovery key>)",
+        needsRecoveryKey: true,
+        crypto: await cryptoStatus(),
+      };
+    }
+    let keyBytes;
+    try {
+      const { decodeRecoveryKey } = await getRecoveryKeyCodec();
+      keyBytes = decodeRecoveryKey(encoded);
+    } catch (e) {
+      return {
+        ok: false,
+        error: `recovery key did not decode: ${String(e?.message || e)}`,
+        needsRecoveryKey: true,
+        crypto: await cryptoStatus(),
+      };
+    }
+    cachedSecretStorageKey = {
+      keyId: defaultKeyId,
+      key: keyBytes,
+      userId: account.userId,
+    };
+    const master = await probe(errors, "secretStorageMaster", () =>
+      client.secretStorage.get("m.cross_signing.master"),
+    );
+    if (!master && !privateKeysCached(csStatus)) {
+      cachedSecretStorageKey = null;
+      return {
+        ok: false,
+        error:
+          "recovery key did not unlock cross-signing keys in secret storage; not resetting the identity",
+        needsRecoveryKey: true,
+        crypto: await cryptoStatus(),
+      };
+    }
+    await persistRecoveryKey(defaultKeyId, encoded, account.userId);
+    steps.recoveryKey = "unlocked secret storage";
+    try {
+      await crypto.bootstrapCrossSigning({ authUploadDeviceSigningKeys });
+      steps.bootstrapCrossSigning = true;
+    } catch (e) {
+      if (e?.needsUia) {
+        return {
+          ok: false,
+          error: String(e.message),
+          needsUia: true,
+          flows: e.flows || captured.flows,
+          steps,
+          crypto: await cryptoStatus(),
+        };
+      }
+      throw e;
+    }
+    // Store any locally-held private keys into the existing SSSS
+    // and create a key backup if none exists yet (never clobber
+    // an existing backup version).
+    const backupInfo = await probe(errors, "keyBackup", () => crypto.getKeyBackupInfo());
+    steps.bootstrapSecretStorage = await probe(
+      errors,
+      "bootstrapSecretStorage",
+      async () => {
+        await crypto.bootstrapSecretStorage({ setupNewKeyBackup: !backupInfo });
+        return true;
+      },
+      false,
+    );
+    steps.loadBackupKey = await probe(
+      errors,
+      "loadSessionBackupPrivateKeyFromSecretStorage",
+      async () => {
+        await crypto.loadSessionBackupPrivateKeyFromSecretStorage();
+        return true;
+      },
+      false,
+    );
+    steps.checkKeyBackup = await probe(errors, "checkKeyBackupAndEnable", async () => {
+      const check = await crypto.checkKeyBackupAndEnable();
+      return check ? check.backupInfo?.version || true : null;
+    });
+    steps.restoreKeyBackup = await probe(errors, "restoreKeyBackup", async () => {
+      const r = await crypto.restoreKeyBackup();
+      return { total: r.total, imported: r.imported };
+    });
+    log({ kind: "crypto-setup", mode: "existing-secret-storage", user: account.userId });
+    return finish();
+  }
+
+  // No secret storage yet. If a cross-signing identity already
+  // exists (e.g. set up in Element X) but its private keys are
+  // not on this device, creating SSSS here cannot recover them
+  // and bootstrapCrossSigning would rotate the identity — refuse
+  // and point at verification / the recovery key instead.
+  if (csStatus?.publicKeysOnDevice && !privateKeysCached(csStatus)) {
+    return {
+      ok: false,
+      error:
+        "a cross-signing identity exists but its private keys are not on this device and no secret storage is set up; verify this device from another session (CRYPTO VERIFY-OWN) instead of resetting",
+      needsVerification: true,
+      crypto: await cryptoStatus(),
+    };
+  }
+  if (!privateKeysCached(csStatus)) {
+    const uia = await probeDeviceSigningUia();
+    if (uia) {
+      return {
+        ok: false,
+        error:
+          "homeserver requires interactive auth (UIA) to upload cross-signing keys; nothing was created or reset",
+        needsUia: true,
+        flows: uia.flows,
+        crypto: await cryptoStatus(),
+      };
+    }
+  }
+  const generated = await crypto.createRecoveryKeyFromPassphrase();
+  try {
+    await crypto.bootstrapCrossSigning({ authUploadDeviceSigningKeys });
+    steps.bootstrapCrossSigning = true;
+  } catch (e) {
+    if (e?.needsUia) {
+      return {
+        ok: false,
+        error: String(e.message),
+        needsUia: true,
+        flows: e.flows || captured.flows,
+        steps,
+        crypto: await cryptoStatus(),
+      };
+    }
+    throw e;
+  }
+  const backupInfo = await probe(errors, "keyBackup", () => crypto.getKeyBackupInfo());
+  await crypto.bootstrapSecretStorage({
+    createSecretStorageKey: async () => generated,
+    // Create the backup unless one already exists — an existing
+    // backup (from another client) is never clobbered here.
+    setupNewKeyBackup: !backupInfo,
+  });
+  steps.bootstrapSecretStorage = true;
+  steps.setupNewKeyBackup = !backupInfo;
+  // cacheSecretStorageKey already persisted the key; make sure the
+  // encoded form on disk matches what we return once, below.
+  const after = await crypto.getSecretStorageStatus().catch(() => null);
+  if (after?.defaultKeyId && generated.encodedPrivateKey) {
+    cachedSecretStorageKey = {
+      keyId: after.defaultKeyId,
+      key: generated.privateKey,
+      userId: account.userId,
+    };
+    await persistRecoveryKey(
+      after.defaultKeyId,
+      generated.encodedPrivateKey,
+      account.userId,
+    );
+  }
+  steps.checkKeyBackup = await probe(errors, "checkKeyBackupAndEnable", async () => {
+    const check = await crypto.checkKeyBackupAndEnable();
+    return check ? check.backupInfo?.version || true : null;
+  });
+  log({ kind: "crypto-setup", mode: "new-secret-storage", user: account.userId });
+  // recoveryKey is returned ONCE, in this reply only, for the app
+  // to show the user for safekeeping. It is also persisted 0600
+  // on this disk (see recovery-key.json posture note).
+  return finish({ recoveryKey: generated.encodedPrivateKey || null });
+}
+
+// Best-effort heal after the first prepared sync of a client
+// start: enable an existing trusted key backup, and cross-sign
+// this device when the identity is ready and the recovery key is
+// available on disk. No setup, no reset, no prompts — CRYPTO
+// SETUP is the explicit path when this cannot heal.
+let autoCryptoDone = false;
+async function maybeAutoCrypto(c, acc) {
+  if (autoCryptoDone || client !== c) return;
+  autoCryptoDone = true;
+  try {
+    const crypto = c.getCrypto();
+    if (!crypto) return;
+    const check = await crypto.checkKeyBackupAndEnable().catch((e) => {
+      log({ kind: "auto-crypto-backup-failed", error: String(e?.message || e) });
+      return null;
+    });
+    if (check) {
+      log({
+        kind: "auto-crypto-backup",
+        version: check.backupInfo?.version || null,
+        trusted: check.trustInfo?.trusted === true,
+      });
+    }
+    const persisted = await loadPersistedRecoveryKey();
+    const keyAvailable =
+      !!cachedSecretStorageKey ||
+      !!(persisted && (!persisted.userId || persisted.userId === acc.userId));
+    if (!keyAvailable) return;
+    // Make sure the public identity is actually downloaded before
+    // judging readiness (fresh device, sync query may lag).
+    await crypto.userHasCrossSigningKeys(acc.userId, true).catch(() => false);
+    if (!(await crypto.isCrossSigningReady().catch(() => false))) return;
+    const own = await crypto
+      .getDeviceVerificationStatus(acc.userId, acc.deviceId)
+      .catch(() => null);
+    if (own?.signedByOwner || own?.crossSigningVerified) return;
+    await crypto.crossSignDevice(acc.deviceId);
+    log({ kind: "auto-crypto-cross-signed", device: acc.deviceId });
+  } catch (e) {
+    log({ kind: "auto-crypto-failed", error: String(e?.message || e) });
+  }
+}
+
+// Verification tracking for CRYPTO VERIFY-*. Requests arrive via
+// crypto.verificationRequestReceived (incoming) or
+// requestOwnUserVerification (outgoing); both are tracked by
+// transaction id when known, else a local id. The verifier's
+// ShowSas event is captured so VERIFICATIONS can show the emoji
+// and VERIFY-CONFIRM can confirm the exact callbacks object.
+// On done, the SDK gossips the secrets (cross-signing private
+// keys + backup key) to the newly verified device — that is the
+// re-share path for a device that missed secret storage.
+const verificationRequests = new Map(); // id -> { req, sas }
+let verificationSeq = 0;
+const wiredVerifiers = new WeakSet();
+
+function wireVerifier(entry, verifierOverride) {
+  const verifier = verifierOverride || entry.req.verifier;
+  if (!verifier || wiredVerifiers.has(verifier)) return;
+  wiredVerifiers.add(verifier);
+  verifier.on("show_sas", (sas) => {
+    entry.sas = sas;
+    log({ kind: "verification-sas", id: entry.id });
+  });
+  // verify() drives the accept/mac/done exchange; it resolves on
+  // completion and rejects on cancel/timeout. Fire-and-forget
+  // with the outcome logged (kind only, no key material).
+  verifier
+    .verify()
+    .then(() => log({ kind: "verification-done", id: entry.id }))
+    .catch((e) =>
+      log({ kind: "verification-failed", id: entry.id, error: String(e?.message || e) }),
+    );
+}
+
+function trackVerificationRequest(req) {
+  if (!req) return null;
+  for (const entry of verificationRequests.values()) {
+    if (entry.req === req) return entry;
+    if (req.transactionId && entry.req.transactionId === req.transactionId) {
+      entry.req = req;
+      wireVerifier(entry);
+      return entry;
+    }
+  }
+  const entry = {
+    id: req.transactionId || `v${++verificationSeq}`,
+    req,
+    sas: null,
+  };
+  verificationRequests.set(entry.id, entry);
+  req.on("change", () => {
+    // The transaction id may only appear once the first message
+    // is sent; re-key so VERIFY-* can address it by that id.
+    if (req.transactionId && entry.id !== req.transactionId) {
+      verificationRequests.delete(entry.id);
+      entry.id = req.transactionId;
+      verificationRequests.set(entry.id, entry);
+    }
+    wireVerifier(entry);
+  });
+  wireVerifier(entry);
+  log({
+    kind: "verification-tracked",
+    id: entry.id,
+    otherUserId: req.otherUserId,
+    otherDeviceId: req.otherDeviceId || null,
+    isSelf: req.isSelfVerification === true,
+  });
+  return entry;
+}
+
+const VERIFICATION_PHASES = {
+  1: "unsent",
+  2: "requested",
+  3: "ready",
+  4: "started",
+  5: "cancelled",
+  6: "done",
+};
+
+function verificationView(entry) {
+  const req = entry.req;
+  wireVerifier(entry);
+  const sasCallbacks = entry.sas || req.verifier?.getShowSasCallbacks?.() || null;
+  const emoji = sasCallbacks?.sas?.emoji;
+  return {
+    id: entry.id,
+    transactionId: req.transactionId || null,
+    phase: VERIFICATION_PHASES[req.phase] || String(req.phase),
+    phaseCode: req.phase,
+    otherUserId: req.otherUserId,
+    otherDeviceId: req.otherDeviceId || null,
+    isSelf: req.isSelfVerification === true,
+    initiatedByMe: req.initiatedByMe === true,
+    sas: emoji
+      ? {
+          emoji: emoji.map(([e, description]) => ({ emoji: e, description })),
+          ...(sasCallbacks.sas.decimal ? { decimal: sasCallbacks.sas.decimal } : {}),
+        }
+      : null,
+  };
+}
+
+function refreshVerificationRequests() {
+  // Merge anything the SDK knows about that we have not tracked
+  // (e.g. a request that arrived before the listener was wired).
+  try {
+    const crypto = client?.getCrypto();
+    if (crypto && account?.userId) {
+      for (const req of crypto.getVerificationRequestsToDeviceInProgress(
+        account.userId,
+      )) {
+        trackVerificationRequest(req);
+      }
+    }
+  } catch {
+    /* listing what we have is still honest */
+  }
+  return [...verificationRequests.values()];
+}
+
+function findVerification(id) {
+  refreshVerificationRequests();
+  const entry =
+    verificationRequests.get(id) ||
+    [...verificationRequests.values()].find((e) => e.req.transactionId === id);
+  if (!entry) throw new Error(`no such verification ${id}`);
+  return entry;
 }
 
 // One refresh + restart per sync-auth-error episode: the flag
@@ -2413,6 +3542,13 @@ async function handleLine(line) {
           // prove a subscription registered, and an operator sees
           // at a glance whether the app is listening or polling.
           subscribers: subscribers.size,
+          // Crypto persistence readout (no network: orphan scan is
+          // local). Full cross-signing/backup state is CRYPTO
+          // STATUS; STATUS stays cheap enough for polling.
+          crypto: {
+            cryptoPrefix: currentCryptoPrefix(),
+            orphanStores: await orphanStores(),
+          },
           bridge: BRIDGE_MODE,
           // Bridge warm state ("ready" | "starting" | "failed"):
           // the app can say "media engine not ready" instead of
@@ -2445,15 +3581,40 @@ async function handleLine(line) {
         const password = tail;
         if (!user || !password)
           throw new Error("usage: LOGIN <user> <password> [homeserver]");
+        // Stable device: if the registry knows a device for this
+        // user on this homeserver, pass device_id so the server
+        // reuses it (and its crypto store) instead of allocating
+        // a fresh device with an empty store. The user arg may be
+        // a bare localpart; match on the full id or the localpart.
+        const reg = await loadDeviceRegistry();
+        const known = [...reg.stores].reverse().find((s) => {
+          if (!s.userId || !s.deviceId) return false;
+          if (s.homeserver && s.homeserver !== homeserver) return false;
+          return (
+            s.userId === user || s.userId.split(":")[0] === `@${user.replace(/^@/, "")}`
+          );
+        });
         const tmp = sdk.createClient({ baseUrl: homeserver });
-        const login = await tmp.login("m.login.password", { user, password });
+        const login = await tmp.login("m.login.password", {
+          user,
+          password,
+          ...(known ? { device_id: known.deviceId } : {}),
+        });
+        const cryptoPrefix = chooseCryptoPrefix(reg, login.user_id, login.device_id);
         const acc = {
           homeserver,
           userId: login.user_id,
           deviceId: login.device_id,
+          cryptoPrefix,
           accessToken: login.access_token,
         };
         await saveAccount(acc);
+        await registerCryptoStore({
+          userId: acc.userId,
+          deviceId: acc.deviceId,
+          homeserver,
+          prefix: cryptoPrefix,
+        });
         await startMatrix(acc);
         return { ok: true, userId: acc.userId, deviceId: acc.deviceId };
       }
@@ -2493,6 +3654,7 @@ async function handleLine(line) {
         );
       }
       case "LOGOUT": {
+        const previousDeviceId = account?.deviceId || null;
         await stopMatrix();
         try {
           await fs.unlink(ACCOUNT_FILE);
@@ -2500,11 +3662,95 @@ async function handleLine(line) {
           /* no account file */
         }
         account = null;
+        // The in-memory recovery key goes; the persisted key file,
+        // the device registry and every crypto store stay, so the
+        // next sign-in reuses this device and can still decrypt
+        // history. Forgetting them here was the re-login bug.
+        cachedSecretStorageKey = null;
         // A leaked RTC refresh timer would re-send a membership
         // after logout (against a stopped client) — clear them.
         for (const c of calls.values()) clearRtcTimers(c);
         calls.clear();
-        return { ok: true, loggedOut: true };
+        return {
+          ok: true,
+          loggedOut: true,
+          deviceId: previousDeviceId,
+          keptDeviceRegistry: true,
+          keptCryptoStores: true,
+          message:
+            "signed out; device registry and crypto stores kept so the next sign-in reuses this device",
+        };
+      }
+      case "CRYPTO": {
+        const sub = (parts[1] || "").toUpperCase();
+        if (sub === "STATUS") {
+          return { ok: true, ...(await cryptoStatus()) };
+        }
+        if (sub === "SETUP") {
+          // Recovery key is the rest of the line (it contains
+          // spaces). Never logged — cryptoSetup logs kind only,
+          // and the error handler below only sees our fixed
+          // error strings, never the key.
+          const keyArg = line
+            .trim()
+            .replace(/^CRYPTO\s+SETUP\s*/i, "")
+            .trim();
+          return await cryptoSetup(keyArg || null);
+        }
+        if (sub === "IMPORT-ORPHANS") {
+          return await cryptoImportOrphans();
+        }
+        if (sub === "VERIFY-OWN") {
+          if (!client) throw new Error("not logged in");
+          const crypto = client.getCrypto();
+          if (!crypto) throw new Error("crypto not initialised");
+          const req = await crypto.requestOwnUserVerification();
+          const entry = trackVerificationRequest(req);
+          return { ok: true, verification: verificationView(entry) };
+        }
+        if (sub === "VERIFICATIONS") {
+          return {
+            ok: true,
+            verifications: refreshVerificationRequests().map(verificationView),
+          };
+        }
+        if (
+          sub === "VERIFY-ACCEPT" ||
+          sub === "VERIFY-CONFIRM" ||
+          sub === "VERIFY-CANCEL"
+        ) {
+          const id = parts[2] || "";
+          if (!id) throw new Error(`usage: CRYPTO ${sub} <id>`);
+          const entry = findVerification(id);
+          const req = entry.req;
+          if (sub === "VERIFY-CANCEL") {
+            await req.cancel();
+          } else if (sub === "VERIFY-CONFIRM") {
+            const sas = entry.sas || req.verifier?.getShowSasCallbacks?.() || null;
+            if (!sas) {
+              throw new Error(
+                "no SAS to confirm yet (verification has not reached the emoji step)",
+              );
+            }
+            await sas.confirm();
+          } else if (req.phase === 3) {
+            // Ready: we are (or can be) the SAS initiator.
+            const verifier = await req.startVerification("m.sas.v1");
+            wireVerifier(entry, verifier);
+          } else if (req.initiatedByMe) {
+            throw new Error(
+              "verification request sent; waiting for the other device to accept (then CRYPTO VERIFY-ACCEPT starts SAS)",
+            );
+          } else {
+            await req.accept();
+          }
+          return { ok: true, verification: verificationView(entry) };
+        }
+        throw new Error(
+          "usage: CRYPTO STATUS | CRYPTO SETUP [recovery key...] | " +
+            "CRYPTO IMPORT-ORPHANS | CRYPTO VERIFY-OWN | CRYPTO VERIFICATIONS | " +
+            "CRYPTO VERIFY-ACCEPT <id> | CRYPTO VERIFY-CONFIRM <id> | CRYPTO VERIFY-CANCEL <id>",
+        );
       }
       case "ROOMS": {
         if (!client) throw new Error("not logged in");
@@ -3132,7 +4378,53 @@ async function main() {
   process.on("SIGINT", shutdown);
 }
 
-main().catch((e) => {
-  console.error(`COMMS fatal ${e?.stack || e}`);
-  process.exit(1);
-});
+// Hidden child mode for CRYPTO IMPORT-ORPHANS (see EXPORT_MODE):
+// open ONE orphan store from the copied snapshot at --data and
+// write its room keys as JSON to fd 3, the pipe back to the
+// parent. No token, no sync, no network need: initRustCrypto +
+// exportRoomKeys are local. If the store's identity does not
+// match --user/--device, init throws and the error (never keys)
+// goes back on fd 3 for the parent's per-store report.
+async function exportRoomKeysChild() {
+  const { writeSync } = await import("node:fs");
+  const send = (obj) => {
+    try {
+      writeSync(3, JSON.stringify(obj));
+    } catch {
+      // No fd 3 (manual run): stdout is the only channel left.
+      process.stdout.write(`${JSON.stringify(obj)}\n`);
+    }
+  };
+  try {
+    const userId = arg("--user", "");
+    const deviceId = arg("--device", "");
+    const prefix = arg("--prefix", "");
+    if (!userId || !deviceId || !prefix) {
+      throw new Error(
+        "usage: --export-room-keys --data <dir> --user <id> --device <id> --prefix <prefix>",
+      );
+    }
+    await ensureCryptoStorePolyfill();
+    const c = sdk.createClient({
+      baseUrl: arg("--homeserver", HOMESERVER),
+      userId,
+      deviceId,
+    });
+    await c.initRustCrypto({ useIndexedDB: true, cryptoDatabasePrefix: prefix });
+    const keys = await c.getCrypto().exportRoomKeys();
+    send({ ok: true, keys });
+    process.exit(0);
+  } catch (e) {
+    send({ ok: false, error: String(e?.message || e) });
+    process.exit(1);
+  }
+}
+
+if (EXPORT_MODE) {
+  exportRoomKeysChild();
+} else {
+  main().catch((e) => {
+    console.error(`COMMS fatal ${e?.stack || e}`);
+    process.exit(1);
+  });
+}

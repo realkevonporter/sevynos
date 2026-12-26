@@ -998,6 +998,35 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+// Hand-rolled query parsing for the Sevyn ID sign-in flow (the
+// sevyn-id-flow.ts pattern): decodeURIComponent only, never
+// `new URL` / URLSearchParams — Hermes here does not guarantee
+// them, and the authorize/callback URLs are fixed-shape.
+function parseQueryParams(query: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const pair of query.split("&")) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    const rawKey = eq < 0 ? pair : pair.slice(0, eq);
+    const rawVal = eq < 0 ? "" : pair.slice(eq + 1);
+    try {
+      out[decodeURIComponent(rawKey)] = decodeURIComponent(
+        rawVal.replace(/\+/g, " "),
+      );
+    } catch {
+      out[rawKey] = rawVal;
+    }
+  }
+  return out;
+}
+
+function queryParamsOf(url: string): Record<string, string> {
+  const hash = url.indexOf("#");
+  const noHash = hash < 0 ? url : url.slice(0, hash);
+  const mark = noHash.indexOf("?");
+  return mark < 0 ? {} : parseQueryParams(noHash.slice(mark + 1));
+}
+
 // The connect failure line to show: the CLI may print a
 // "note: ... retrying once ..." line before the final verdict
 // (Jamaica M3 stall, 2026-12-15 — showing the first line hid why
@@ -1902,14 +1931,27 @@ export function Settings(): React.ReactElement {
   const [soundMessage, setSoundMessage] = React.useState<string>("");
   // Accounts (gap unit 45): the Sevyn ID record, read through
   // `sevyn id status` (handle/verified/expiry only — never a
-  // token). Re-read on pane open and after sign-out.
+  // token). Re-read on pane open and after sign-out. An expired
+  // access token still reads signed-in with needsRefresh (the
+  // refresh token is the session); refreshAccount renews it.
   const [account, setAccount] = React.useState<{
     signedIn: boolean;
     handle: string;
     verified: boolean;
     expiresIn: number;
+    needsRefresh: boolean;
   } | null>(null);
   const [accountMessage, setAccountMessage] = React.useState<string>("");
+  const [accountSigningIn, setAccountSigningIn] =
+    React.useState<boolean>(false);
+  // Guards: one renewal at a time; one sign-in flow at a time
+  // (its private Browser tab, poll timer, and cancel flag).
+  const accountRefreshingRef = React.useRef<boolean>(false);
+  const accountSignInRef = React.useRef<{
+    tabId: string;
+    timer: ReturnType<typeof setTimeout> | undefined;
+    cancelled: boolean;
+  } | null>(null);
   // Storage (gap unit 47): disk usage from `sevyn storage status`,
   // re-read on pane open. Unknown volumes say so.
   const [storage, setStorage] = React.useState<{
@@ -1940,21 +1982,74 @@ export function Settings(): React.ReactElement {
       systemFree: num("system.freeBytes"),
     });
   }
-  function refreshAccount(): void {
+  function readAccount(): {
+    signedIn: boolean;
+    handle: string;
+    verified: boolean;
+    expiresIn: number;
+    needsRefresh: boolean;
+  } | null {
     const { code, out } = runCli("sevyn id status");
-    if (code !== 0) {
-      setAccount(null);
-      setAccountMessage("Could not read the Sevyn ID record.");
-      return;
-    }
+    if (code !== 0) return null;
     const signedIn = parseField(out, "signed_in") === "1";
-    setAccount({
+    return {
       signedIn,
       handle: signedIn ? (parseField(out, "handle") ?? "") : "",
       verified: parseField(out, "verified") === "1",
       expiresIn: parseInt(parseField(out, "expires_in") ?? "0", 10) || 0,
-    });
+      needsRefresh: parseField(out, "needs_refresh") === "1",
+    };
+  }
+  function refreshAccount(): void {
+    const current = readAccount();
+    if (current === null) {
+      setAccount(null);
+      setAccountMessage("Could not read the Sevyn ID record.");
+      return;
+    }
+    setAccount(current);
     setAccountMessage("");
+    // Access token expired/near expiry: renew once through
+    // `sevyn id refresh`, then re-read. This is the renewal
+    // nothing used to run, so the account showed signed out
+    // after every update/reboot past one token lifetime. The
+    // CLI keeps the session on transport failure (offline) and
+    // signs out only on a dead refresh token — the re-read
+    // tells the two apart for the message.
+    if (
+      current.signedIn &&
+      current.needsRefresh &&
+      !accountRefreshingRef.current
+    ) {
+      accountRefreshingRef.current = true;
+      void runCliAsync("sevyn id refresh")
+        .then(({ code }) => {
+          accountRefreshingRef.current = false;
+          const after = readAccount();
+          if (after === null) {
+            setAccount(null);
+            setAccountMessage("Could not read the Sevyn ID record.");
+            return;
+          }
+          setAccount(after);
+          if (code !== 0 && after.signedIn) {
+            setAccountMessage(
+              "Session renewal didn't go through — you're still " +
+                "signed in. Check your connection and tap Refresh " +
+                "to retry.",
+            );
+          } else if (code !== 0 && !after.signedIn) {
+            setAccountMessage(
+              "Your Sevyn ID session expired. Sign in again below.",
+            );
+          } else {
+            setAccountMessage("");
+          }
+        })
+        .catch(() => {
+          accountRefreshingRef.current = false;
+        });
+    }
   }
   function signOutAccount(): void {
     const { code } = runCli("sevyn id signout");
@@ -1965,6 +2060,237 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS account signed-out");
     refreshAccount();
   }
+  // Sign in (or create) a Sevyn ID from Settings: `sevyn id
+  // begin` mints the authorize URL (PKCE pending record in the
+  // CLI), the hosted page opens in a PRIVATE WPE Browser tab
+  // (`sevyn web open-tab --private` — never Chromium), and this
+  // pane polls `sevyn web tabs` for that tab reaching the
+  // redirect URI, then closes the tab and exchanges the code.
+  // The password is only ever typed into the hosted page; the
+  // code/state are never logged or shown. A webd-down or
+  // open-tab failure is an honest message — no fallback engine.
+  function stopAccountSignIn(closeTab: boolean): void {
+    const flow = accountSignInRef.current;
+    if (!flow) return;
+    flow.cancelled = true;
+    if (flow.timer !== undefined) clearTimeout(flow.timer);
+    accountSignInRef.current = null;
+    setAccountSigningIn(false);
+    if (closeTab && flow.tabId) {
+      void runCliAsync("sevyn web close-tab " + q(flow.tabId)).catch(
+        () => undefined,
+      );
+    }
+  }
+  function cancelAccountSignIn(): void {
+    stopAccountSignIn(true);
+    setAccountMessage("Sign-in cancelled.");
+  }
+  async function startAccountSignIn(create: boolean): Promise<void> {
+    if (accountSignInRef.current) return;
+    setAccountSigningIn(true);
+    setAccountMessage(
+      create
+        ? "Opening the Sevyn ID create-account page in the Browser…"
+        : "Opening the Sevyn ID sign-in page in the Browser…",
+    );
+    const flow: {
+      tabId: string;
+      timer: ReturnType<typeof setTimeout> | undefined;
+      cancelled: boolean;
+    } = { tabId: "", timer: undefined, cancelled: false };
+    accountSignInRef.current = flow;
+    const fail = (message: string): void => {
+      if (accountSignInRef.current === flow) stopAccountSignIn(true);
+      setAccountMessage(message);
+    };
+    let authorizeUrl = "";
+    try {
+      const begin = await runCliAsync(
+        create ? "sevyn id begin --create" : "sevyn id begin",
+      );
+      if (flow.cancelled) return;
+      if (begin.code === 0) {
+        for (const line of begin.out.split("\n")) {
+          if (line.indexOf("authorize_url=") === 0) {
+            authorizeUrl = line.slice("authorize_url=".length).trim();
+            break;
+          }
+        }
+      }
+    } catch {
+      authorizeUrl = "";
+    }
+    if (!authorizeUrl) {
+      fail(
+        "Couldn't start Sevyn ID sign-in. Check your connection " +
+          "and try again.",
+      );
+      return;
+    }
+    const authorizeParams = queryParamsOf(authorizeUrl);
+    const redirectUri = authorizeParams["redirect_uri"] ?? "";
+    const expectedState = authorizeParams["state"] ?? "";
+    if (!redirectUri || !expectedState) {
+      fail("Couldn't start Sevyn ID sign-in. Try again.");
+      return;
+    }
+    let tabId = "";
+    try {
+      const opened = await runCliAsync(
+        "sevyn web open-tab --private " + q(authorizeUrl),
+      );
+      if (opened.code === 0) {
+        const parsed = JSON.parse(opened.out) as {
+          tab?: { id?: unknown };
+        };
+        if (parsed.tab && typeof parsed.tab.id === "string")
+          tabId = parsed.tab.id;
+      }
+    } catch {
+      tabId = "";
+    }
+    if (flow.cancelled) {
+      // Cancelled while the tab was opening: close the tab we
+      // just learned about so it never lingers.
+      if (tabId)
+        void runCliAsync("sevyn web close-tab " + q(tabId)).catch(
+          () => undefined,
+        );
+      return;
+    }
+    if (!tabId) {
+      fail(
+        "Couldn't open the sign-in page — the Browser's web " +
+          "engine may be down. Try again in a moment.",
+      );
+      return;
+    }
+    flow.tabId = tabId;
+    let browserOpened = false;
+    if (typeof Sevyn.launchApp === "function") {
+      try {
+        browserOpened = Sevyn.launchApp("browser") === true;
+      } catch {
+        browserOpened = false;
+      }
+    }
+    setAccountMessage(
+      browserOpened
+        ? "Finish signing in in the Browser tab, then come back " +
+            "here — this pane completes the sign-in for you."
+        : "The sign-in page is open in a private Browser tab — " +
+            "open the Browser to finish signing in.",
+    );
+    const deadline = Date.now() + 5 * 60 * 1000;
+    let pollFailures = 0;
+    const poll = async (): Promise<void> => {
+      if (flow.cancelled || accountSignInRef.current !== flow) return;
+      if (Date.now() > deadline) {
+        fail(
+          "Sign-in timed out after 5 minutes. Tap Sign In to " +
+            "try again.",
+        );
+        return;
+      }
+      let tabUrl: string | null = null;
+      let tabSeen = false;
+      try {
+        const tabs = await runCliAsync("sevyn web tabs");
+        if (tabs.code !== 0) throw new Error("tabs failed");
+        const parsed = JSON.parse(tabs.out) as {
+          tabs?: { id?: unknown; url?: unknown }[];
+        };
+        for (const tab of parsed.tabs ?? []) {
+          if (tab.id === flow.tabId) {
+            tabSeen = true;
+            tabUrl = typeof tab.url === "string" ? tab.url : "";
+            break;
+          }
+        }
+        pollFailures = 0;
+      } catch {
+        pollFailures += 1;
+        if (pollFailures >= 5) {
+          fail(
+            "Lost contact with the Browser's web engine during " +
+              "sign-in. Try again in a moment.",
+          );
+          return;
+        }
+      }
+      if (flow.cancelled || accountSignInRef.current !== flow) return;
+      if (pollFailures === 0 && !tabSeen) {
+        fail(
+          "The sign-in tab was closed before sign-in finished. " +
+            "Tap Sign In to try again.",
+        );
+        return;
+      }
+      if (tabUrl !== null && tabUrl.indexOf(redirectUri) === 0) {
+        const callback = queryParamsOf(tabUrl);
+        // The code is single-use: close the tab first so it can
+        // never be re-read, then exchange.
+        stopAccountSignIn(true);
+        if (callback["error"]) {
+          setAccountMessage(
+            "Sevyn ID sign-in didn't complete. Tap Sign In to " +
+              "try again.",
+          );
+          return;
+        }
+        const code = callback["code"] ?? "";
+        const state = callback["state"] ?? "";
+        if (!code || !state || state !== expectedState) {
+          setAccountMessage(
+            "Sevyn ID sign-in didn't complete (the reply didn't " +
+              "match this attempt). Tap Sign In to try again.",
+          );
+          return;
+        }
+        setAccountMessage("Finishing sign-in…");
+        try {
+          const exchanged = await runCliAsync(
+            "sevyn id exchange " + q(code) + " " + q(state),
+          );
+          if (exchanged.code !== 0) {
+            refreshAccount();
+            setAccountMessage(
+              "Sevyn ID sign-in didn't complete. Check your " +
+                "connection and tap Sign In to try again.",
+            );
+            return;
+          }
+        } catch {
+          refreshAccount();
+          setAccountMessage(
+            "Sevyn ID sign-in didn't complete. Check your " +
+              "connection and tap Sign In to try again.",
+          );
+          return;
+        }
+        Sevyn.log("SETTINGS account signed-in");
+        refreshAccount();
+        return;
+      }
+      flow.timer = setTimeout(() => void poll(), 1000);
+    };
+    flow.timer = setTimeout(() => void poll(), 1000);
+  }
+  // Closing Settings mid-sign-in cancels the flow and its tab —
+  // a private tab left polling behind the user's back is worse
+  // than an honest restart.
+  React.useEffect(() => {
+    return () => {
+      const flow = accountSignInRef.current;
+      if (flow) {
+        flow.cancelled = true;
+        if (flow.timer !== undefined) clearTimeout(flow.timer);
+        if (flow.tabId) runCli("sevyn web close-tab " + q(flow.tabId));
+        accountSignInRef.current = null;
+      }
+    };
+  }, []);
   // Passcode (P4): the device lock code. The fields hold the codes
   // only until the attempt returns, then they are cleared — the
   // code is never left sitting in state, never logged (the audit
@@ -7680,8 +8006,13 @@ export function Settings(): React.ReactElement {
                   ? (account.verified
                       ? "Verified account."
                       : "Account not verified yet.") +
-                    (expiry ? " Session renews within " + expiry + "." : "")
-                  : "Sign in during setup or from Messages to use your Sevyn ID on this device. There are no local user accounts yet — SevynOS is single-user."}
+                    (expiry
+                      ? " Session renews within " + expiry + "."
+                      : account.needsRefresh
+                        ? " Session renewal is due — it renews " +
+                          "automatically, or tap Refresh."
+                        : "")
+                  : "Sign in with your Sevyn ID to use it on this device, or create one. There are no local user accounts yet — SevynOS is single-user."}
             </Text>
             {accountMessage ? (
               <Text
@@ -7695,11 +8026,29 @@ export function Settings(): React.ReactElement {
                 {accountMessage}
               </Text>
             ) : null}
-            <View style={{ flexDirection: "row", marginTop: 14 }}>
-              {secondaryButton("Refresh", () => refreshAccount(), !account?.signedIn)}
-              {account?.signedIn
-                ? secondaryButton("Sign Out", () => signOutAccount(), true)
-                : null}
+            <View
+              style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 14 }}
+            >
+              {accountSigningIn ? (
+                secondaryButton("Cancel Sign-In", () =>
+                  cancelAccountSignIn(),
+                )
+              ) : account?.signedIn ? (
+                <>
+                  {secondaryButton("Refresh", () => refreshAccount())}
+                  {secondaryButton("Sign Out", () => signOutAccount(), true)}
+                </>
+              ) : (
+                <>
+                  {primaryButton("Sign In", () =>
+                    void startAccountSignIn(false),
+                  )}
+                  {secondaryButton("Create Account", () =>
+                    void startAccountSignIn(true),
+                  )}
+                  {secondaryButton("Refresh", () => refreshAccount(), true)}
+                </>
+              )}
             </View>
           </>,
         )}

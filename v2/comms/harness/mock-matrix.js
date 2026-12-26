@@ -34,6 +34,15 @@
 // encrypted attachments arrive as ciphertext, exactly as against
 // a real homeserver.
 //
+// Cross-signing / secret storage / key backup (2026-12-25): the
+// mock stores and relays, opaquely like device keys —
+// keys/device_signing/upload (no UIA in the mock; the real MAS
+// UIA path is untestable here and commsd reports needsUia),
+// keys/signatures/upload, cross_signing_keys in keys/query,
+// user account_data (PUT/GET + sync delivery, which
+// setAccountData waits on for its remote echo), and
+// room_keys/version + room_keys/keys CRUD for the backup.
+//
 // MatrixRTC (P5): the mock also serves the MSC4143 transports
 // endpoint (advertising the mock lk-jwt-service), the OpenID
 // request_token endpoint (the token getLiveKitJwt presents to the
@@ -85,17 +94,26 @@ const users = {
     password: PASSWORD,
     displayname: "Alice",
     devices: {}, // deviceId -> { device_keys, one_time_keys: { keyId: keyObj } }
+    crossSigning: {}, // master_key/self_signing_key/user_signing_key objects
+    accountData: new Map(), // type -> { content, seq }
+    keyBackup: { counter: 0, versions: new Map() }, // version -> {algorithm, auth_data, rooms:Map, etag}
   },
   "@bob:test.local": {
     password: PASSWORD,
     displayname: "Bob",
     devices: {},
+    crossSigning: {},
+    accountData: new Map(),
+    keyBackup: { counter: 0, versions: new Map() },
   },
   // Carol has no seeded DM — the DM-verb test creates one with her.
   "@carol:test.local": {
     password: PASSWORD,
     displayname: "Carol",
     devices: {},
+    crossSigning: {},
+    accountData: new Map(),
+    keyBackup: { counter: 0, versions: new Map() },
   },
 };
 const tokens = new Map(); // accessToken -> { userId, deviceId }
@@ -251,6 +269,8 @@ async function handleSync(req, res, me, url) {
       (r) => r.members.has(me.userId) && r.timeline.some((t) => t.seq > since),
     ) ||
     (toDevice[me.userId]?.[me.deviceId]?.length ?? 0) > 0 ||
+    (toDevice[me.userId]?.["*"]?.length ?? 0) > 0 ||
+    [...users[me.userId].accountData.values()].some((a) => a.seq > since) ||
     deviceChanges.some((d) => d.seq > since);
   if (timeoutMs > 0 && !hasNew()) {
     await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 2000)));
@@ -272,9 +292,15 @@ async function handleSync(req, res, me, url) {
     };
     join[room.id] = entry;
   }
-  const td = toDevice[me.userId]?.[me.deviceId] || [];
+  // Exact-device queue plus the "*" wildcard queue (verification
+  // requests / secret gossip addressed to all own devices).
+  const td = [
+    ...(toDevice[me.userId]?.[me.deviceId] || []),
+    ...(toDevice[me.userId]?.["*"] || []),
+  ];
   toDevice[me.userId] ??= {};
   toDevice[me.userId][me.deviceId] = [];
+  toDevice[me.userId]["*"] = [];
   if (LOG && td.length > 0) {
     console.log(
       `MOCK ${JSON.stringify({ kind: "todevice-deliver", user: me.userId, device: me.deviceId, count: td.length, types: td.map((e) => e.type) })}`,
@@ -284,12 +310,12 @@ async function handleSync(req, res, me, url) {
   // /sync. Without it, a client never re-queries keys and never shares
   // Megolm room keys with a peer that uploaded keys after the first
   // sync — the exact failure the E2EE smoke test hit.
+  // Includes the syncing user themself, like Synapse: a client
+  // must learn its own cross-signing keys / other own devices
+  // changed, or a fresh device can never import the identity
+  // from secret storage.
   const changedUsers = [
-    ...new Set(
-      deviceChanges
-        .filter((d) => d.seq > since && d.userId !== me.userId)
-        .map((d) => d.userId),
-    ),
+    ...new Set(deviceChanges.filter((d) => d.seq > since).map((d) => d.userId)),
   ];
   const otkCount = {};
   for (const dev of Object.values(users[me.userId].devices)) {
@@ -298,11 +324,17 @@ async function handleSync(req, res, me, url) {
       otkCount[alg] = (otkCount[alg] || 0) + 1;
     }
   }
+  // Account data (secret storage lives here): initial sync gets
+  // everything, deltas get what changed since. setAccountData in
+  // the SDK waits for this remote echo, so it must be delivered.
+  const accountDataEvents = [...users[me.userId].accountData.entries()]
+    .filter(([, a]) => since === 0 || a.seq > since)
+    .map(([type, a]) => ({ type, content: a.content }));
   send(res, 200, {
     next_batch: `s${seq}`,
     rooms: { join, invite: {}, leave: {} },
     presence: { events: [] },
-    account_data: { events: [] },
+    account_data: { events: accountDataEvents },
     to_device: { events: td },
     device_lists: { changed: changedUsers, left: [] },
     device_one_time_keys_count: otkCount,
@@ -472,11 +504,153 @@ const server = http.createServer(async (req, res) => {
         is_guest: false,
       });
     }
-    if (req.method === "POST" && path === "/_matrix/client/v3/room_keys/version") {
-      return send(res, 404, { errcode: "M_NOT_FOUND", error: "no backup" });
+    // Account data (secret storage): own user only, stored
+    // opaquely, delivered via sync (above) for the remote echo.
+    if (
+      (req.method === "PUT" || req.method === "GET") &&
+      path.match(/^\/_matrix\/client\/v3\/user\/[^/]+\/account_data\/[^/]+$/)
+    ) {
+      const parts = path.split("/");
+      const userId = decodeURIComponent(parts[5]);
+      const type = decodeURIComponent(parts[7]);
+      if (userId !== me.userId) {
+        return send(res, 403, { errcode: "M_FORBIDDEN", error: "not your account data" });
+      }
+      if (req.method === "PUT") {
+        const body = await readBody(req);
+        users[me.userId].accountData.set(type, { content: body, seq: nextSeq() });
+        return send(res, 200, {});
+      }
+      const entry = users[me.userId].accountData.get(type);
+      if (!entry)
+        return send(res, 404, { errcode: "M_NOT_FOUND", error: "no account data" });
+      return send(res, 200, entry.content);
     }
-    if (req.method === "GET" && path === "/_matrix/client/v3/room_keys/version") {
-      return send(res, 404, { errcode: "M_NOT_FOUND", error: "no backup" });
+    // Cross-signing public keys upload. No UIA in the mock (the
+    // real MAS m.oauth challenge is commsd's needsUia path,
+    // untestable here). An empty body is a no-op — commsd's UIA
+    // preflight probe relies on that.
+    if (
+      req.method === "POST" &&
+      path === "/_matrix/client/v3/keys/device_signing/upload"
+    ) {
+      const body = await readBody(req);
+      for (const kind of ["master_key", "self_signing_key", "user_signing_key"]) {
+        if (body[kind]) users[me.userId].crossSigning[kind] = body[kind];
+      }
+      deviceChanges.push({ seq: nextSeq(), userId: me.userId });
+      return send(res, 200, {});
+    }
+    // Signature upload: merge signatures into the named device
+    // keys / cross-signing keys, opaquely.
+    if (req.method === "POST" && path === "/_matrix/client/v3/keys/signatures/upload") {
+      const body = await readBody(req);
+      const failures = {};
+      for (const [userId, targets] of Object.entries(body || {})) {
+        const user = users[userId];
+        if (!user) continue;
+        for (const [targetId, signed] of Object.entries(targets || {})) {
+          const dev = user.devices[targetId];
+          const csKey = Object.values(user.crossSigning).find(
+            (k) => k && Object.values(k.keys || {}).includes(targetId),
+          );
+          const holder = dev?.device_keys || csKey;
+          if (!holder) continue;
+          holder.signatures ??= {};
+          for (const [signer, sigs] of Object.entries(signed?.signatures || {})) {
+            holder.signatures[signer] = { ...(holder.signatures[signer] || {}), ...sigs };
+          }
+        }
+      }
+      deviceChanges.push({ seq: nextSeq(), userId: me.userId });
+      return send(res, 200, { failures });
+    }
+    // Key backup: version CRUD + session upload/download, stored
+    // opaquely (ciphertext sessions, like a real homeserver).
+    const backupOf = () => users[me.userId].keyBackup;
+    const backupInfo = (version, b) => {
+      let count = 0;
+      for (const sessions of b.rooms.values()) count += sessions.size;
+      return {
+        version,
+        algorithm: b.algorithm,
+        auth_data: b.auth_data,
+        count,
+        etag: String(b.etag),
+      };
+    };
+    if (req.method === "POST" && path === "/_matrix/client/v3/room_keys/version") {
+      const body = await readBody(req);
+      const kb = backupOf();
+      const version = String(++kb.counter);
+      kb.versions.set(version, {
+        algorithm: body.algorithm,
+        auth_data: body.auth_data,
+        rooms: new Map(),
+        etag: 0,
+      });
+      return send(res, 200, { version });
+    }
+    if (
+      (req.method === "GET" || req.method === "PUT" || req.method === "DELETE") &&
+      path.match(/^\/_matrix\/client\/v3\/room_keys\/version(\/[^/]+)?$/)
+    ) {
+      const kb = backupOf();
+      const wanted = path.split("/")[6]
+        ? decodeURIComponent(path.split("/")[6])
+        : [...kb.versions.keys()].pop();
+      const b = wanted ? kb.versions.get(wanted) : null;
+      if (!b) return send(res, 404, { errcode: "M_NOT_FOUND", error: "no backup" });
+      if (req.method === "GET") return send(res, 200, backupInfo(wanted, b));
+      if (req.method === "DELETE") {
+        kb.versions.delete(wanted);
+        return send(res, 200, {});
+      }
+      const body = await readBody(req);
+      if (body.algorithm) b.algorithm = body.algorithm;
+      if (body.auth_data) b.auth_data = body.auth_data;
+      return send(res, 200, {});
+    }
+    if (
+      (req.method === "PUT" || req.method === "GET") &&
+      path === "/_matrix/client/v3/room_keys/keys"
+    ) {
+      const kb = backupOf();
+      const version = url.searchParams.get("version") || [...kb.versions.keys()].pop();
+      const b = version ? kb.versions.get(version) : null;
+      if (!b) return send(res, 404, { errcode: "M_NOT_FOUND", error: "no backup" });
+      if (req.method === "PUT") {
+        const body = await readBody(req);
+        for (const [roomId, room] of Object.entries(body.rooms || {})) {
+          if (!b.rooms.has(roomId)) b.rooms.set(roomId, new Map());
+          for (const [sessionId, session] of Object.entries(room.sessions || {})) {
+            b.rooms.get(roomId).set(sessionId, session);
+          }
+        }
+        b.etag++;
+        const info = backupInfo(version, b);
+        return send(res, 200, { count: info.count, etag: info.etag });
+      }
+      const rooms = {};
+      for (const [roomId, sessions] of b.rooms) {
+        rooms[roomId] = { sessions: Object.fromEntries(sessions) };
+      }
+      return send(res, 200, { rooms });
+    }
+    if (
+      req.method === "GET" &&
+      path.match(/^\/_matrix\/client\/v3\/room_keys\/keys\/[^/]+\/[^/]+$/)
+    ) {
+      const kb = backupOf();
+      const version = url.searchParams.get("version") || [...kb.versions.keys()].pop();
+      const b = version ? kb.versions.get(version) : null;
+      const parts = path.split("/");
+      const session = b?.rooms
+        .get(decodeURIComponent(parts[6]))
+        ?.get(decodeURIComponent(parts[7]));
+      if (!session)
+        return send(res, 404, { errcode: "M_NOT_FOUND", error: "no such key" });
+      return send(res, 200, session);
     }
     if (req.method === "GET" && path === "/_matrix/client/v3/pushrules/") {
       return send(res, 200, {
@@ -720,6 +894,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && path === "/_matrix/client/v3/keys/query") {
       const body = await readBody(req);
       const device_keys = {};
+      // Spec shape: three separate maps, not a nested
+      // cross_signing_keys object.
+      const master_keys = {};
+      const self_signing_keys = {};
+      const user_signing_keys = {};
       for (const userId of Object.keys(body.device_keys || {})) {
         const user = users[userId];
         if (!user) continue;
@@ -727,8 +906,20 @@ const server = http.createServer(async (req, res) => {
         for (const [deviceId, dev] of Object.entries(user.devices)) {
           if (dev.device_keys) device_keys[userId][deviceId] = dev.device_keys;
         }
+        if (user.crossSigning.master_key)
+          master_keys[userId] = user.crossSigning.master_key;
+        if (user.crossSigning.self_signing_key)
+          self_signing_keys[userId] = user.crossSigning.self_signing_key;
+        if (user.crossSigning.user_signing_key)
+          user_signing_keys[userId] = user.crossSigning.user_signing_key;
       }
-      return send(res, 200, { device_keys, failures: {} });
+      return send(res, 200, {
+        device_keys,
+        master_keys,
+        self_signing_keys,
+        user_signing_keys,
+        failures: {},
+      });
     }
     if (req.method === "POST" && path === "/_matrix/client/v3/keys/claim") {
       const body = await readBody(req);
