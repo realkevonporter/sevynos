@@ -7,6 +7,9 @@
 // unit-tested in v2/apps/test/underground-test.js.
 
 import {
+  buildingAuthoredHeight,
+  buildingModelName,
+  buildingTierForHeight,
   CITY_HALF,
   CITY_PITCH,
   LANE_OFFSET,
@@ -1179,7 +1182,13 @@ export function buildStaticInstances(
   city: City,
   centerX: number,
   centerZ: number,
+  quality = 1,
 ): MeshInstance[] {
+  // Quality 0 (dry/fast): buildings stay (they are the city),
+  // but street-prop/storefront/sign LOD radii shrink so the
+  // static stream and draw count drop on weaker GPUs.
+  const propRadius = quality > 0 ? 175 : 110;
+  const signRadius = quality > 0 ? 190 : 120;
   const out: MeshInstance[] = [];
   const near = (x: number, z: number, r: number): boolean => {
     const dx = x - centerX;
@@ -1232,16 +1241,25 @@ export function buildStaticInstances(
       });
     }
   }
-  // Buildings + signs.
+  // Buildings + signs. Facade style x height tier authored at
+  // real floor heights (engine v0.8.0 building realism pass):
+  // Y-scale stays near 1 so windows never smear. Alternate
+  // 180-degree facing varies fire escapes / balconies / sign
+  // boxes along the street at zero extra cost.
   for (const b of city.buildings) {
     if (!near(b.x, b.z, STATIC_RADIUS + 30)) continue;
+    const tier = buildingTierForHeight(b.height);
     out.push({
-      model: modelPath(`building-${b.variant}.glb`),
+      model: modelPath(buildingModelName(b.variant, tier)),
       pos: [b.x, 0, b.z],
-      scale3: [b.w / 24, b.height / 36, b.d / 24],
+      rotY:
+        Math.abs(Math.sin(b.x * 12.9898 + b.z * 78.233) * 43758.5453) % 1 > 0.5
+          ? Math.PI
+          : 0,
+      scale3: [b.w / 24, b.height / buildingAuthoredHeight(tier), b.d / 24],
       castShadow: near(b.x, b.z, 110),
     });
-    if (b.sign >= 0 && near(b.x, b.z, 190)) {
+    if (b.sign >= 0 && near(b.x, b.z, signRadius)) {
       const spots: [number, number, number][] = [
         [b.x, b.z - b.d / 2 - 0.15, Math.PI],
         [b.x, b.z + b.d / 2 + 0.15, 0],
@@ -1277,7 +1295,7 @@ export function buildStaticInstances(
     }
   }
   for (const b of city.buildings) {
-    if (!near(b.x, b.z, 175)) continue;
+    if (!near(b.x, b.z, propRadius)) continue;
     // Storefront module on the sign wall face (ground floor).
     if (b.sign >= 0) {
       const spots: [number, number, number][] = [
@@ -1300,7 +1318,7 @@ export function buildStaticInstances(
     for (let bx = 0; bx < 7; bx++) {
       const cx = roadLine(bx) + CITY_PITCH / 2;
       const cz = roadLine(bz) + CITY_PITCH / 2;
-      if (!near(cx, cz, 150)) continue;
+      if (!near(cx, cz, quality > 0 ? 150 : 100)) continue;
       // Two props per block on the south sidewalk edge.
       for (let k = 0; k < 2; k++) {
         const hash = Math.abs(Math.sin(bx * 127.1 + bz * 311.7 + k * 74.7) * 43758.5453) % 1;
@@ -1316,7 +1334,7 @@ export function buildStaticInstances(
   }
   // Streetlights.
   for (const lamp of city.streetlights) {
-    if (!near(lamp.x, lamp.z, 175)) continue;
+    if (!near(lamp.x, lamp.z, propRadius)) continue;
     out.push({
       model: modelPath("streetlight.glb"),
       pos: [lamp.x, 0, lamp.z],
