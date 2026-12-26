@@ -1,1 +1,10 @@
-{"color":"#f97316","glyph":"R","id":"runner","name":"Sevyn Runner","permissions":["gamepad","browser","cli.exec"],"renderer":"fabric","singleInstance":true,"version":"1.2.0"}
+{
+  "color": "#f97316",
+  "glyph": "R",
+  "id": "runner",
+  "name": "Sevyn Runner",
+  "permissions": ["gamepad", "game", "browser", "cli.exec"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "1.3.0"
+}

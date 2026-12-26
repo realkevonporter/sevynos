@@ -71,6 +71,7 @@ struct FakeGamepadd {
   std::thread thread;
   std::atomic<bool> stopping{false};
   std::atomic<int> watchers{0};
+  std::string lastRumble;
 
   bool start(const std::string& path) {
     sockPath = path;
@@ -138,6 +139,12 @@ struct FakeGamepadd {
         } else if (line.rfind("STATE ", 0) == 0) {
           const char* reply =
               "{\"ok\":false,\"error\":\"no gamepad at index 3\"}\n";
+          (void)!write(fd, reply, strlen(reply));
+          done = true;
+        } else if (line.rfind("RUMBLE ", 0) == 0) {
+          // Record + echo ok (the real daemon plays FF_RUMBLE).
+          lastRumble = line;
+          const char* reply = "{\"ok\":true,\"rumble\":true}\n";
           (void)!write(fd, reply, strlen(reply));
           done = true;
         } else if (line == "WATCH") {
@@ -261,6 +268,22 @@ int main() {
   check(client.state(1000).find("\"code\":\"bad-argument\"") !=
             std::string::npos,
         "STATE 1000 is bad-argument, no I/O");
+
+  // --- RUMBLE (engine slice 2) ---
+  std::string rumble = client.rumble(0, 1.0, 0.6, 350);
+  check(rumble.find("\"ok\":true") != std::string::npos,
+        "RUMBLE returns daemon ok");
+  check(fake.lastRumble == "RUMBLE 0 1.000 0.600 350",
+        "RUMBLE wire shape exact");
+  check(client.rumble(-1, 0.5, 0.5, 100)
+                .find("\"code\":\"bad-argument\"") != std::string::npos,
+        "RUMBLE bad index is bad-argument, no I/O");
+  check(client.rumble(0, 1.5, 0.5, 100)
+                .find("\"code\":\"bad-argument\"") != std::string::npos,
+        "RUMBLE magnitude >1 is bad-argument, no I/O");
+  check(client.rumble(0, 0.5, 0.5, 99999)
+                .find("\"code\":\"bad-argument\"") != std::string::npos,
+        "RUMBLE duration >5000 is bad-argument, no I/O");
 
   // --- WATCH stream ---
   std::mutex mu;

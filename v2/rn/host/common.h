@@ -102,6 +102,7 @@ struct DrawOp {
     LiveVideoImage,
     MapFrame,
     WebFrame,
+    GameFrame,
     BackdropBlur
   };
   Kind kind = Kind::Rect;
@@ -232,6 +233,16 @@ struct DrawOp {
   // re-presents whenever a web frame advances, so page damage
   // lands without a JS re-render. Web frames may be odd-sized
   // (a browser viewport is whatever Yoga laid out).
+  // GameFrame: the same again for a native game frame (engine
+  // slice 2) — the asset is the SHM name /sevyn-game-<id> (id
+  // 1..4, v2/game/game-frame.h, magic SEVYNGAM), published by
+  // sevyn-gamed rendering the app's draw-list with wgpu. The
+  // Fabric SevynGameView mount emits the op; the painter/
+  // presenter open ONLY /sevyn-game-<id> with id 1..4 and read
+  // the segment at paint time, radius masking the corners. The
+  // host re-presents whenever a game frame advances, so 60 fps
+  // play lands without a JS re-render per frame (the app still
+  // sends each draw-list; the present follows the segment).
   // Hit-test id: the renderer tags pressable rects/texts so a pointer
   // event can be routed back to the JS node. -1 = not pressable.
   // BackdropBlur: blur what is already painted under the rect

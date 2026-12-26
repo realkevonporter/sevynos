@@ -94,3 +94,17 @@ export function onGamepadButton(
 ): () => void {
   return Sevyn.onGamepadButton(onButton);
 }
+
+/** Play force-feedback rumble on one pad (FF_RUMBLE via
+ * sevyn-gamepadd): strong/weak magnitudes 0..1, duration ms.
+ * Returns {ok:true} when the effect played, {ok:false,error}
+ * when the pad has no rumble or the daemon refused — never a
+ * fake success. Throws only on missing "gamepad" permission. */
+export function rumbleGamepad(
+  index: number,
+  strong: number,
+  weak: number,
+  ms: number,
+): { ok: boolean; error?: string } {
+  return Sevyn.gamepadRumble(index, strong, weak, ms);
+}

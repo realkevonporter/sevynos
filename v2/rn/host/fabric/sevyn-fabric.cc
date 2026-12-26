@@ -80,6 +80,7 @@
 #include "sevyn-frame-clock.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
+#include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
 #include "sevyn-scheduler-delegate.h"
@@ -136,6 +137,9 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   // Sevyn Browser: the native WebView descriptor (name
   // "SevynWebView" — JS uiViewClassName == registry name).
   providerRegistry.add(concreteComponentDescriptorProvider<SevynWebComponentDescriptor>());
+  // Engine slice 2: the native game surface descriptor (name
+  // "SevynGameView" — JS uiViewClassName == registry name).
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynGameComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -2667,10 +2671,10 @@ void FabricRuntime::resizeSurface(int width, int height) {
   }
 }
 
-void FabricRuntime::dispatchKey(
+bool FabricRuntime::dispatchKey(
     uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta) {
   if (!impl_ || !impl_->scheduler)
-    return;
+    return false;
   impl_->lastShift = shift;
   impl_->lastCtrl = ctrl;
   impl_->lastAlt = alt;
@@ -2679,7 +2683,7 @@ void FabricRuntime::dispatchKey(
   // onRequestClose and consumes the key.
   if (pressed && key == 1 && impl_->delegate &&
       impl_->delegate->requestCloseTopModal())
-    return;
+    return true;
   // Sevyn Browser: a focused web view owns the keyboard — both
   // key-down and key-up forward to the page (keycode = evdev + 8,
   // the XKB hardware code; keyval = the keysym). A focused
@@ -2697,10 +2701,14 @@ void FabricRuntime::dispatchKey(
       impl_->webSessions->key(
           impl_->webFocusedTag, pressed, key + 8,
           keysymForEvdev(key, shift), shift, ctrl, alt, meta);
-      return;
+      return true;
     }
   }
   handleTextInputKey(*impl_, key, pressed, shift, ctrl, alt, meta);
+  // Consumed iff a TextInput holds focus (it owns arrows/typing;
+  // key-up too, so releases never leak to the app mid-type).
+  // Otherwise the host delivers to Sevyn.onKey (arrow keys).
+  return textInputFocused;
 }
 
 void FabricRuntime::startSurface(facebook::jsi::Runtime& runtime) {

@@ -243,13 +243,13 @@ check("bundle wiring: Fabric embed, manifest permissions, version", () => {
   assert.match(bundles, /--runner-hbc/);
   assert.match(bundles, /"id": "runner"/);
   assert.match(bundles, /"name": "Sevyn Runner"/);
-  assert.match(bundles, /"version": "1.2.0"/);
-  assert.match(bundles, /"permissions": \["gamepad", "browser", "cli.exec"\]/);
+  assert.match(bundles, /"version": "1.3.0"/);
+  assert.match(bundles, /"permissions": \["gamepad", "game", "browser", "cli.exec"\]/);
   const manifest = JSON.parse(
     fs.readFileSync(path.join(__dirname, "..", "src", "runner", "manifest.json"), "utf8"),
   );
   assert.equal(manifest.renderer, "fabric");
-  assert.deepEqual(manifest.permissions, ["gamepad", "browser", "cli.exec"]);
+  assert.deepEqual(manifest.permissions, ["gamepad", "game", "browser", "cli.exec"]);
   const ui = fs.readFileSync(
     path.join(__dirname, "..", "src", "runner", "RunnerApp.tsx"),
     "utf8",
@@ -366,6 +366,58 @@ check("native wiring: Native tab beside Embed + Tester", () => {
   assert.match(native, /getGamepads/);
   assert.match(native, /GamepadButton\.A/);
   assert.match(native, /runnerBest/);
+});
+
+check("slice2: drawListJson shape for sevyn-gamed", () => {
+  const s = nativeRunning(3);
+  const quads = eng.nativeDrawList(s, 800, 600);
+  const parsed = JSON.parse(eng.drawListJson(quads, 800, 600));
+  assert.equal(parsed.w, 800);
+  assert.equal(parsed.h, 600);
+  assert.equal(parsed.quads.length, quads.length);
+  for (const q of parsed.quads) {
+    assert.equal(q.length, 7);
+    assert.match(q[4], /^#[0-9a-f]{6}$/);
+  }
+});
+check("slice2: arrow keys + WASD map, unused keys null", () => {
+  assert.deepEqual(eng.keyToInput(105), { steer: -1 }); // Left
+  assert.deepEqual(eng.keyToInput(106), { steer: 1 }); // Right
+  assert.deepEqual(eng.keyToInput(103), { jump: true, start: true }); // Up
+  assert.deepEqual(eng.keyToInput(108), { slide: true }); // Down
+  assert.deepEqual(eng.keyToInput(30), { steer: -1 }); // A
+  assert.deepEqual(eng.keyToInput(57), { jump: true, start: true }); // Space
+  assert.equal(eng.keyToInput(48), null); // B unused
+});
+check("slice2: surface label honest (software + fallback)", () => {
+  assert.match(
+    eng.surfaceLabel({ ok: true, backend: "Gl", device: "llvmpipe", software: true }),
+    /wgpu Gl.*llvmpipe.*software/,
+  );
+  assert.match(
+    eng.surfaceLabel({ ok: true, backend: "Vulkan", device: "RTX", software: false }),
+    /GPU/,
+  );
+  assert.match(
+    eng.surfaceLabel({ ok: false, error: "no adapter" }),
+    /RN Views fallback.*no adapter/,
+  );
+});
+check("slice2 wiring: wgpu surface, rumble, arrows, no capture field", () => {
+  const native = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "NativeRunner.tsx"),
+    "utf8",
+  );
+  assert.match(native, /SevynGameView/);
+  assert.match(native, /gameRender/);
+  assert.match(native, /rumbleGamepad/);
+  assert.match(native, /Sevyn\.onKey/);
+  assert.doesNotMatch(native, /tap for WASD/);
+  const app = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "RunnerApp.tsx"),
+    "utf8",
+  );
+  assert.match(app, /Test rumble/);
 });
 
 console.log(`\nrunner units: ${passed} checks passed`);

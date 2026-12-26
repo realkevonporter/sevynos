@@ -379,12 +379,16 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * Location: "location" — `sevyn location get` (S4); permission-gated
  * IP-based fix, Settings Privacy can revoke per app.
  * Gamepad: "gamepad" — controller state/events via sevyn-gamepadd;
- * the host gates Sevyn.gamepads/getGamepadState/subscribeGamepad on
- * it (the shell is exempt, as with every permission). */
+ * the host gates Sevyn.gamepads/getGamepadState/subscribeGamepad/
+ * gamepadRumble on it (the shell is exempt, as with every
+ * permission). Game: "game" — the wgpu game surface via
+ * sevyn-gamed; the host gates Sevyn.gameRender/gameSurfaceStatus
+ * on it. */
 static const char *kKnownPermissions[] = { "status.read", "cli.exec",
                                            "camera", "microphone",
                                            "browser", "notifications",
-                                           "location", "gamepad", NULL };
+                                           "location", "gamepad", "game",
+                                           NULL };
 
 static int permission_known(const char *p)
 {

@@ -97,6 +97,7 @@
 #include "common.h"
 #include "compositor-bridge.h"
 #include "fabric/sevyn-fabric.h"
+#include "game-client.h"
 #include "gamepad-client.h"
 #include "media-ownership.h"
 #include "menu-json.h"
@@ -1601,6 +1602,11 @@ class RnHost {
   // connection per call). Copied — never shared — into the worker
   // threads that run the calls.
   GamepadClient gamepad_;
+  // The game client for Sevyn.gameRender/gameSurfaceStatus
+  // (engine slice 2): sevyn-gamed renders the app's draw-list
+  // with wgpu into /sevyn-game-<id> SHM. Stateless, one
+  // short-lived socket per call, like gamepad_ above.
+  GameClient game_;
   std::unique_ptr<jsi::Runtime> runtime_;
   // The Fabric runtime (B1b), for fabric-marked bundles. Declared
   // after runtime_ so it is destroyed BEFORE the runtime (the
@@ -3276,6 +3282,67 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
          [subscribeGamepadImpl](jsi::Runtime& rt, const jsi::Value&,
                                 const jsi::Value* args, size_t count) {
            return subscribeGamepadImpl(rt, args, count, true);
+         });
+  // Sevyn.gamepadRumble(index, strong, weak, ms): force-feedback
+  // rumble through sevyn-gamepadd (FF_RUMBLE). Gated by the
+  // "gamepad" permission like the snapshot verbs. Synchronous
+  // (local-socket roundtrip, 500 ms bound). Returns the daemon's
+  // reply as an object {ok, ...} — a pad without FF_RUMBLE is
+  // {ok:false, error}, never a fake success; throws only on
+  // permission denied (the gamepads() contract).
+  hostFn("gamepadRumble", 4,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("gamepad"))
+             throw jsi::JSError(
+                 rt, "gamepadRumble: permission denied: gamepad");
+           if (count < 4 || !args[0].isNumber() || !args[1].isNumber() ||
+               !args[2].isNumber() || !args[3].isNumber())
+             return parseJsonLine(
+                 rt, GamepadClient::errorJson(
+                         "bad-argument",
+                         "gamepadRumble(index, strong, weak, ms) "
+                         "needs four numbers."));
+           return parseJsonLine(
+               rt, gamepad_.rumble((int)args[0].asNumber(),
+                                   args[1].asNumber(), args[2].asNumber(),
+                                   (int)args[3].asNumber()));
+         });
+  // Sevyn.gameRender(surfaceId, drawListJson) /
+  // Sevyn.gameSurfaceStatus(): the wgpu game surface (engine
+  // slice 2). Gated by the "game" manifest permission (shell
+  // exempt). gameRender forwards the app's painter-ordered
+  // draw-list ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,
+  // z],...]}) to sevyn-gamed, which renders it with wgpu into
+  // /sevyn-game-<id> SHM for the SevynGameView surface to
+  // composite. Both return the daemon's reply object {ok,
+  // backend, device, deviceType, software, ...} — software:true
+  // means a CPU adapter (llvmpipe class), labeled honestly;
+  // {ok:false,error} means no adapter/daemon and the app falls
+  // back to RN Views. Synchronous; the client timeout (1 s)
+  // bounds a wedged daemon, a real frame is a few ms.
+  hostFn("gameSurfaceStatus", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(
+                 rt, "gameSurfaceStatus: permission denied: game");
+           return parseJsonLine(rt, game_.status());
+         });
+  hostFn("gameRender", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(rt, "gameRender: permission denied: game");
+           if (count < 2 || !args[0].isNumber() || !args[1].isString())
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument",
+                         "gameRender(surfaceId, drawListJson) needs "
+                         "a number and a JSON string."));
+           return parseJsonLine(
+               rt, game_.render((int)args[0].asNumber(),
+                                jsString(rt, args[1])));
          });
   // Sevyn.audio*: the RN audio module (port of PR #129) — async audiod
   // calls, off the JS thread via makeAsyncPromise (a dead daemon must
@@ -5509,12 +5576,40 @@ void RnHost::dispatchKey(uint32_t key, bool pressed,
   // no-op). Mirrors the dispatchPointer fabric branch above. A
   // Fabric dispatch failure is logged, never fatal.
   if (fabric_) {
+    bool consumed = true;
     try {
-      fabric_->dispatchKey(
+      consumed = fabric_->dispatchKey(
           key, pressed, modifiers.shift(), modifiers.ctrl(), modifiers.alt(),
           modifiers.meta() || modifiers.super());
     } catch (const std::exception& e) {
       logLine("HOST Fabric key dispatch failed: %s", e.what());
+    }
+    if (consumed)
+      return;
+    // Engine slice 2 (arrow keys): a key Fabric did not consume
+    // (no focused TextInput, no focused web view, no modal) is
+    // delivered to the app's Sevyn.onKey handler with the same
+    // event shape the reconciler path below sends — evdev key
+    // code + pressed + modifiers. Before this, Fabric apps got
+    // no arrow keys at all (games used a WASD capture field).
+    // A focused field still owns every key, arrows included
+    // (caret movement), so typing never leaks to the app.
+    if (!hasKeyHandler_ || !runtime_)
+      return;
+    jsi::Runtime& rt = *runtime_;
+    try {
+      jsi::Object ev(rt);
+      ev.setProperty(rt, "key", (double)key);
+      ev.setProperty(rt, "pressed", pressed);
+      ev.setProperty(rt, "shift", modifiers.shift());
+      ev.setProperty(rt, "ctrl", modifiers.ctrl());
+      ev.setProperty(rt, "alt", modifiers.alt());
+      ev.setProperty(rt, "super", modifiers.super());
+      ev.setProperty(rt, "meta", modifiers.meta());
+      keyHandler_->call(rt, ev);
+      rt.drainMicrotasks();
+    } catch (const jsi::JSError& e) {
+      logLine("JS key handler failed: %s", e.getMessage().c_str());
     }
     return;
   }
@@ -6226,6 +6321,8 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
       kind = "mapFrame";
     else if (op.kind == DrawOp::Kind::WebFrame)
       kind = "webFrame";
+    else if (op.kind == DrawOp::Kind::GameFrame)
+      kind = "gameFrame";
     j << "{\"type\":\"" << kind << "\",\"x\":" << op.x << ",\"y\":" << op.y
       << ",\"w\":" << op.w << ",\"h\":" << op.h << ",\"nodeId\":" << op.nodeId;
     if (op.kind == DrawOp::Kind::Rect || op.kind == DrawOp::Kind::Text) {
@@ -6244,7 +6341,8 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
     }
     if (op.kind == DrawOp::Kind::Image ||
         op.kind == DrawOp::Kind::MapFrame ||
-        op.kind == DrawOp::Kind::WebFrame)
+        op.kind == DrawOp::Kind::WebFrame ||
+        op.kind == DrawOp::Kind::GameFrame)
       j << ",\"asset\":\"" << jsonEscape(op.asset) << "\"";
     if (!op.gradientStops.empty()) {
       j << ",\"gradient\":{\"angle\":" << op.gradientAngleDeg

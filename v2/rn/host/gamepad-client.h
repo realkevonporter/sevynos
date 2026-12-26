@@ -102,6 +102,12 @@ class GamepadClient {
   // synthesized error line. Never throws.
   std::string list() const;
   std::string state(int index) const;
+  // Play force-feedback rumble (daemon RUMBLE verb, FF_RUMBLE):
+  // strong/weak magnitudes 0..1, duration 0..5000 ms. Returns
+  // the daemon's reply line ({ok:true} or {ok:false,error} —
+  // e.g. a pad with no FF_RUMBLE is an honest error, never a
+  // fake success), or a synthesized error line.
+  std::string rumble(int index, double strong, double weak, int ms) const;
 
  private:
   // One line out, one reply line back (or a synthesized error line).

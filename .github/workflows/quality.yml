@@ -42,11 +42,14 @@ jobs:
           gcc libjpeg-turbo8-dev libpng-dev zlib1g-dev
       - run: node v2/camera/camd-check.mjs
 
-  # game-engine: native Rust ECS core (v2/game-engine). Zero deps;
-  # cargo test proves sim determinism/collision/coin/free-lane.
+  # game-engine: native Rust ECS core (v2/game-engine). Core is
+  # zero-dep; cargo test proves sim determinism/collision/coin/
+  # free-lane + draw-list->instance parity. The wgpu feature
+  # test renders a real frame when an adapter exists (llvmpipe
+  # GL on the runner) and skips honestly when none does.
   game-engine:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - name: Install Rust (pinned, same as host builds)
@@ -55,6 +58,11 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Test the engine core
         run: cargo test --manifest-path v2/game-engine/Cargo.toml
+      - name: Test the wgpu backend + build sevyn-gamed
+        run: |
+          cargo test --manifest-path v2/game-engine/Cargo.toml --features wgpu
+          cargo build --release --locked --manifest-path v2/game-engine/Cargo.toml --features wgpu --bin sevyn-gamed
+          ls -l v2/game-engine/target/release/sevyn-gamed
 
   # audiod: the native audio service (v2/audio). Compiles the daemon
   # against the runner's libasound headers and proves it against the
@@ -336,6 +344,25 @@ jobs:
           $(pkg-config --libs freetype2 libpng egl glesv2
           wayland-egl wayland-client) -ldl -lpthread &&
           LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-web-frame
+      # Engine slice 2: GameFrame paint path — fake SEVYNGAM
+      # segments through BOTH paint paths (CPU painter + Genesis
+      # presenter on llvmpipe), radius mask, allow-list,
+      # frame-advance repaint, static-stall segment adoption.
+      # The wgpu renderer itself is proven by the game-engine
+      # job; this gates the composite half.
+      - name: Compile + run the game-frame test (CPU + GPU presenter)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-game-frame
+          v2/rn/host/test-presenter-game-frame.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-game-frame
       # Presenter image revalidation (GF65 2026-12-25, emulator
       # paint froze cycling its first 4 frames): an image file
       # rewritten under the same path must paint the new pixels

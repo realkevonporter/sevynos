@@ -14,8 +14,11 @@
 //! v2/apps/src/runner/engine.ts implements the identical sim so the
 //! RN Native screen plays the same game today.
 
+pub mod instance;
 pub mod render;
 pub mod runner;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_backend;
 
 /// Entity handle: index into the component stores.
 pub type Entity = u32;

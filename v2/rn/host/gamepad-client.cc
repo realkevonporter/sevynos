@@ -372,6 +372,24 @@ std::string GamepadClient::state(int index) const {
   return roundtrip("STATE " + std::to_string(index));
 }
 
+std::string GamepadClient::rumble(int index, double strong, double weak,
+                                  int ms) const {
+  if (index < 0 || index > 63)
+    return errorJson("bad-argument",
+                     "Gamepad index must be an integer 0..63.");
+  if (!std::isfinite(strong) || !std::isfinite(weak) || strong < 0 ||
+      strong > 1 || weak < 0 || weak > 1)
+    return errorJson("bad-argument",
+                     "Rumble magnitudes must be numbers 0..1.");
+  if (ms < 0 || ms > 5000)
+    return errorJson("bad-argument",
+                     "Rumble duration must be 0..5000 ms.");
+  char buf[96];
+  snprintf(buf, sizeof(buf), "RUMBLE %d %.3f %.3f %d", index, strong, weak,
+           ms);
+  return roundtrip(buf);
+}
+
 std::string GamepadClient::roundtrip(const std::string& line) const {
   struct timespec deadline = deadlineFromMs(timeoutMs_);
   int fd = connectDaemon(socketPath_, timeoutMs_);

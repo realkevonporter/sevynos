@@ -121,6 +121,7 @@ const KNOWN_PERMISSIONS = new Set([
   "notifications",
   "location",
   "gamepad",
+  "game",
 ]);
 
 // --- manifest validation (loader parity: sevyn-loader.c) --------------
@@ -189,7 +190,8 @@ function validateAgentParam(actionName, pname, spec) {
     out.describe = spec.describe;
   }
   if (spec.sensitive !== undefined) {
-    if (typeof spec.sensitive !== "boolean") fail(`${where}: sensitive must be a boolean`);
+    if (typeof spec.sensitive !== "boolean")
+      fail(`${where}: sensitive must be a boolean`);
     out.sensitive = spec.sensitive;
   }
   if (spec.type === "secret") out.sensitive = true;
@@ -262,16 +264,21 @@ function validateAgentBlock(agent, manifestId) {
     fail("manifest.json: agent must be an object");
   for (const k of Object.keys(agent))
     if (!["sdk", "description", "actions"].includes(k))
-      fail(`manifest.json: agent: unknown field '${k}' (allowed: sdk, description, actions)`);
-  if (agent.sdk !== 1)
-    fail(`manifest.json: agent.sdk must be 1 (got '${agent.sdk}')`);
+      fail(
+        `manifest.json: agent: unknown field '${k}' (allowed: sdk, description, actions)`,
+      );
+  if (agent.sdk !== 1) fail(`manifest.json: agent.sdk must be 1 (got '${agent.sdk}')`);
   if (
     typeof agent.description !== "string" ||
     agent.description.length < 1 ||
     agent.description.length > 500
   )
     fail("manifest.json: agent.description must be a string (1..500 chars)");
-  if (!Array.isArray(agent.actions) || agent.actions.length < 1 || agent.actions.length > 64)
+  if (
+    !Array.isArray(agent.actions) ||
+    agent.actions.length < 1 ||
+    agent.actions.length > 64
+  )
     fail("manifest.json: agent.actions must be an array of 1..64 actions");
   const names = new Set();
   const actions = agent.actions.map((a) => {
@@ -283,7 +290,9 @@ function validateAgentBlock(agent, manifestId) {
     if (typeof a.name !== "string" || !/^[a-z][a-z0-9_]*$/.test(a.name))
       fail(`manifest.json: agent action name '${a.name}' must be snake_case`);
     if (a.name.startsWith("system_"))
-      fail(`manifest.json: agent action '${a.name}' is in the reserved system_ namespace`);
+      fail(
+        `manifest.json: agent action '${a.name}' is in the reserved system_ namespace`,
+      );
     if (names.has(a.name)) fail(`manifest.json: duplicate agent action '${a.name}'`);
     names.add(a.name);
     if (
@@ -563,8 +572,7 @@ function collectAssets(assetsDir) {
 // keeps code and catalog from drifting apart.)
 function collectSourceFiles(dir, rel, out) {
   for (const name of readdirSync(dir).sort()) {
-    if (name === "node_modules" || name === "assets" || name.startsWith("."))
-      continue;
+    if (name === "node_modules" || name === "assets" || name.startsWith(".")) continue;
     const p = join(dir, name);
     const r = rel ? rel + "/" + name : name;
     const st = lstatSync(p);
@@ -580,9 +588,7 @@ function scanAgentSource(srcAbs) {
   let declares = false;
   const actions = new Map(); // name -> risk
   for (const { rel, text } of files) {
-    if (
-      /(?:from\s+|require\(\s*|import\s+)["']@sevynos\/agent["']/.test(text)
-    )
+    if (/(?:from\s+|require\(\s*|import\s+)["']@sevynos\/agent["']/.test(text))
       importsAgent = true;
     if (/\bdeclareActions\s*\(/.test(text)) declares = true;
     const re = /\baction\s*\(\s*["'`]([a-z][a-z0-9_]*)["'`]\s*,/g;
@@ -604,7 +610,9 @@ function scanAgentSource(srcAbs) {
             `("routine"|"sensitive"|"destructive") so the signed catalog can be verified`,
         );
       if (actions.has(hits[i].name) && actions.get(hits[i].name) !== risk)
-        fail(`${rel}: agent action '${hits[i].name}' declared twice with different risks`);
+        fail(
+          `${rel}: agent action '${hits[i].name}' declared twice with different risks`,
+        );
       actions.set(hits[i].name, risk);
     }
   }
@@ -712,7 +720,10 @@ for (const [label, p] of [
   ["gesture-handler stub", join(toolchain, "stubs", "stub-gesture-handler.js")],
   ["safe-area stub", join(toolchain, "stubs", "stub-safe-area.js")],
   ["screens stub", join(toolchain, "stubs", "stub-screens.js")],
-  ["@expo/vector-icons package", join(nodeModules, "@expo", "vector-icons", "package.json")],
+  [
+    "@expo/vector-icons package",
+    join(nodeModules, "@expo", "vector-icons", "package.json"),
+  ],
 ]) {
   if (!existsSync(p))
     fail(`toolchain incomplete: ${label} not found at ${p} (pass --toolchain <dir>)`);
@@ -856,6 +867,7 @@ if (bundler === "metro") {
       "@sevynos/agent": join(toolchain, "agent-sdk.js"),
       "sevyn-map-view": join(rendererDir, "sevyn-map-view.tsx"),
       "sevyn-web-view": join(rendererDir, "sevyn-web-view.tsx"),
+      "sevyn-game-view": join(rendererDir, "sevyn-game-view.tsx"),
       // One map platform slice 1: RN MapLibre API over the
       // native SevynMapView engine (either import name).
       "@sevynos/react-native-maplibre": join(rendererDir, "maplibre", "index.tsx"),
@@ -941,11 +953,19 @@ for (const [family, file] of ICON_FONTS) {
     family instanceof RegExp ? family.test(bundleJs) : bundleJs.includes(family);
   if (!referenced) continue;
   const fontPath = join(
-    nodeModules, "@expo", "vector-icons", "build", "vendor",
-    "react-native-vector-icons", "Fonts", file,
+    nodeModules,
+    "@expo",
+    "vector-icons",
+    "build",
+    "vendor",
+    "react-native-vector-icons",
+    "Fonts",
+    file,
   );
   if (!existsSync(fontPath))
-    fail(`bundle references icon font '${file}' but ${fontPath} is missing from the toolchain`);
+    fail(
+      `bundle references icon font '${file}' but ${fontPath} is missing from the toolchain`,
+    );
   iconFontAssets.push({
     name: "assets/fonts/" + file,
     data: readFileSync(fontPath),
@@ -976,9 +996,7 @@ const outManifest = {
   ...(manifest.agent ? { agent: manifest.agent } : {}),
   // S4: deep-link schemes ride in the output manifest (signing v2
   // covers them); absent when the app declares none.
-  ...(manifest.schemes && manifest.schemes.length
-    ? { schemes: manifest.schemes }
-    : {}),
+  ...(manifest.schemes && manifest.schemes.length ? { schemes: manifest.schemes } : {}),
 };
 const entries = [
   {
