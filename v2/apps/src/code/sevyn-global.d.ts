@@ -39,6 +39,24 @@ declare global {
       error?: string;
       models?: unknown[];
     };
+    // Multiplayer + direct swapchain (engine completion):
+    // gameNet forwards NET verbs to sevyn-gamed (host/join/
+    // start/snapshot/poll/leave; LAN/direct only, labeled in
+    // replies). gamePresent start/move/stop/status adopts the
+    // daemon swapchain surface into the game-view rect via
+    // Genesis (kind=game); failure keeps SHM, labeled.
+    gameNet(json: string): {
+      ok: boolean;
+      error?: string;
+      [key: string]: unknown;
+    };
+    gamePresent(json: string): {
+      ok: boolean;
+      present?: string;
+      pid?: number;
+      error?: string;
+      [key: string]: unknown;
+    };
     log(msg: string): void;
   };
 }

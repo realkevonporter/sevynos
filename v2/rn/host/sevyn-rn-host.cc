@@ -3344,6 +3344,99 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                rt, game_.render((int)args[0].asNumber(),
                                 jsString(rt, args[1])));
          });
+  // Sevyn.gameNet(json): multiplayer session verbs forwarded
+  // to sevyn-gamed (host/join/start/snapshot/poll/leave).
+  // LAN/direct only — the daemon reply labels no-NAT/no-
+  // matchmaking. Same "game" permission as gameRender.
+  hostFn("gameNet", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(rt, "gameNet: permission denied: game");
+           if (count < 1 || !args[0].isString())
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument", "gameNet(json) needs a JSON string."));
+           return parseJsonLine(rt, game_.net(jsString(rt, args[0])));
+         });
+  // Sevyn.gamePresent(json): direct swapchain. json is
+  // {"action":"start","rect":{"x":..,"y":..,"w":..,"h":..}} /
+  // {"action":"move","rect":{...},"sizeChanged":bool} /
+  // {"action":"stop"} / {"action":"status"}. Start asks the
+  // daemon to create its Wayland toplevel, then adopts it into
+  // this window's game-view rect via Genesis (kind=game,
+  // pixels only). Any failure returns the daemon/bridge error
+  // and the app keeps the SHM path, labeled — never a fake
+  // direct-present claim.
+  hostFn("gamePresent", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(rt, "gamePresent: permission denied: game");
+           if (count < 1 || !args[0].isString())
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument",
+                         "gamePresent(json) needs a JSON string."));
+           std::string json = jsString(rt, args[0]);
+           std::string action = menuEventField(json, "action");
+           if (action == "status" || action == "stop") {
+             if (action == "stop" && runtimeControl_) {
+               std::string error;
+               runtimeControl_->gameRelease(error);
+             }
+             return parseJsonLine(
+                 rt, game_.present("{\"op\":\"" + action + "\"}"));
+           }
+           ContentRect rect{menuEventInt(json, "x"), menuEventInt(json, "y"),
+                            menuEventInt(json, "w"), menuEventInt(json, "h")};
+           if (rect.w <= 0 || rect.h <= 0)
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument",
+                         "gamePresent rect needs positive w/h."));
+           if (action == "move") {
+             if (!runtimeControl_)
+               return parseJsonLine(
+                   rt, GameClient::errorJson(
+                           "game-unavailable", "No compositor bridge."));
+             std::string error;
+             bool sizeChanged = menuEventBool(json, "sizeChanged");
+             if (!runtimeControl_->gameMove(rect, sizeChanged, error))
+               return parseJsonLine(
+                   rt, GameClient::errorJson("adopt-failed", error));
+             return parseJsonLine(rt, "{\"ok\":true,\"present\":\"direct\"}");
+           }
+           if (action != "start")
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument", "gamePresent action must be "
+                                         "start/move/stop/status."));
+           std::string startJson = "{\"op\":\"start\",\"width\":" +
+                                   std::to_string(rect.w) + ",\"height\":" +
+                                   std::to_string(rect.h) + "}";
+           std::string reply = game_.present(startJson);
+           if (reply.find("\"ok\":true") == std::string::npos)
+             return parseJsonLine(rt, reply);
+           int pid = menuEventInt(reply, "pid");
+           if (pid <= 0 || !runtimeControl_) {
+             game_.present("{\"op\":\"stop\"}");
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "game-unavailable",
+                         "Daemon present started but no compositor "
+                         "bridge to adopt it; SHM fallback."));
+           }
+           std::string error;
+           if (!runtimeControl_->gameAdopt(pid, rect, error)) {
+             game_.present("{\"op\":\"stop\"}");
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "adopt-failed",
+                         error + " (SHM fallback)"));
+           }
+           return parseJsonLine(rt, reply);
+         });
   // Sevyn.audio*: the RN audio module (port of PR #129) — async audiod
   // calls, off the JS thread via makeAsyncPromise (a dead daemon must
   // never block the UI). Each returns a Promise<string> resolving to

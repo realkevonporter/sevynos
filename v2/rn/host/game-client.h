@@ -64,6 +64,27 @@ class GameClient {
 
   std::string status() const { return roundtrip("STATUS"); }
 
+  // Multiplayer (engine completion): NET <json> — host/join/
+  // start/snapshot/poll/leave against sevyn-gamed's session.
+  // LAN/direct only; the daemon reply labels that.
+  std::string net(const std::string& json) const {
+    if (json.empty() || json.size() > 64 * 1024 ||
+        json.find('\n') != std::string::npos)
+      return errorJson("bad-argument", "Bad net payload.");
+    return roundtrip("NET " + json);
+  }
+
+  // Direct swapchain: PRESENT <json> — start/stop/status.
+  // Start asks the daemon to create its Wayland toplevel; the
+  // host then adopts it into the game-view rect via Genesis
+  // (kind=game). Failure keeps the SHM path, labeled.
+  std::string present(const std::string& json) const {
+    if (json.empty() || json.size() > 4096 ||
+        json.find('\n') != std::string::npos)
+      return errorJson("bad-argument", "Bad present payload.");
+    return roundtrip("PRESENT " + json);
+  }
+
   // Render one draw-list frame onto surface `id` (1..4). `json`
   // is {"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z],...]}.
   std::string render(int id, const std::string& json) const {

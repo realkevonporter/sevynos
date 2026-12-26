@@ -1,4 +1,8 @@
-// Sevyn Runner — Native screen (engine slice 4, 2026-12-25).
+// Sevyn Runner — Native screen (engine completion, 2026-12-25).
+// Animated rigged player (glTF skin/morph, run/idle/jump/slide
+// clips) + PBR shadow-mapped lighting + LAN ghost multiplayer
+// (host/join code, entity replication) + direct swapchain
+// present via Genesis game adoption, SHM labeled fallback.
 // Same track/look as the Three.js embed, played on the native
 // engine sim (@sevynos/game-engine ts/engine.ts mirror of the Rust core in realkevonporter/sevyn-game-engine) and
 // rendered by the wgpu backend: each frame's projection
@@ -29,7 +33,7 @@
 // capture field), touch buttons.
 
 import * as React from "react";
-import { Pressable, Text, useWindowDimensions, View } from "react-native";
+import { Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
 import { SevynGameView } from "sevyn-game-view";
 import {
   GamepadButton,
@@ -48,8 +52,16 @@ import {
   coinModelPath,
   drawListJson,
   frameJson,
+  ghostMeshInstance,
   meshLabel,
+  mixerUpdate,
+  newAnimationMixer,
+  parseSessionCode,
+  playerMeshInstance,
+  playerNetEntity,
   runnerCamera3d,
+  runnerLights,
+  runnerModelPath,
   withoutCoinQuads,
   keyToAudioAction,
   keyToInput,
@@ -60,8 +72,10 @@ import {
   planSound,
   soundAssetPath,
   surfaceLabel,
+  type AnimationMixer,
   type GameAudioState,
   type ModelStats,
+  type NetEntity,
   type NativeInput,
   type NativeRunner as NativeState,
   type Quad,
@@ -170,6 +184,22 @@ export function NativeRunner(): React.ReactElement {
   const prevDaemonVolumeRef = React.useRef<number | null>(null);
   const volumeChangedRef = React.useRef(false);
   const prevStatusRef = React.useRef<string>("ready");
+  const mixerRef = React.useRef<AnimationMixer>(newAnimationMixer());
+  const ghostsRef = React.useRef<NetEntity[]>([]);
+  const netRef = React.useRef<{ mode: string; peerId: number }>({
+    mode: "off",
+    peerId: 0,
+  });
+  const [netText, setNetText] = React.useState<string>(
+    "Ghost mode off — host or join on your LAN (no internet matchmaking).",
+  );
+  const [joinCode, setJoinCode] = React.useState<string>("");
+  const [presentText, setPresentText] = React.useState<string>(
+    "Present: SHM readback (direct swapchain not started).",
+  );
+  const presentRef = React.useRef<string>("shm");
+  const presentRectRef = React.useRef<string>("");
+  const layoutRef = React.useRef<{ x: number; y: number } | null>(null);
 
   const refreshAudioLabel = React.useCallback(() => {
     setAudioText(audioLabel(audioRef.current));
@@ -321,6 +351,70 @@ export function NativeRunner(): React.ReactElement {
     pendingRef.current = { ...pendingRef.current, ...patch };
   }, []);
 
+  // Ghost multiplayer (LAN/direct only): host shows a session
+  // code, join takes one. Snapshots/poll ride the game loop.
+  const netCall = React.useCallback((payload: object) => {
+    try {
+      return Sevyn.gameNet(JSON.stringify(payload)) as {
+        ok: boolean;
+        error?: string;
+        code?: string | null;
+        lanIp?: string | null;
+        port?: number;
+        peerId?: number;
+        remote?: number[][];
+        peers?: { peerId: number; name: string; rttMs: number }[];
+        events?: { event?: string; name?: string }[];
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }, []);
+  const hostGhost = React.useCallback(() => {
+    const reply = netCall({ op: "host", name: "Runner", seed: 7 });
+    if (reply.ok) {
+      netRef.current = { mode: "host", peerId: 0 };
+      setNetText(
+        reply.code
+          ? "Hosting ghost race — code " +
+              reply.code +
+              " (same LAN). Press Start when they join."
+          : "Hosting on port " +
+              String(reply.port ?? 47921) +
+              " but no LAN address found — join by IP:port on this network.",
+      );
+    } else {
+      setNetText("Host failed: " + (reply.error ?? "daemon unavailable"));
+    }
+  }, [netCall]);
+  const joinGhost = React.useCallback(() => {
+    const code = joinCode.trim();
+    if (!parseSessionCode(code) && !/^\d+\.\d+\.\d+\.\d+:\d+$/.test(code)) {
+      setNetText("That code does not decode — check it and try again.");
+      return;
+    }
+    const reply = netCall(
+      parseSessionCode(code)
+        ? { op: "join", name: "Runner", code }
+        : { op: "join", name: "Runner", addr: code },
+    );
+    if (reply.ok) {
+      netRef.current = { mode: "guest", peerId: 1 };
+      setNetText("Joined ghost race — waiting for host to start.");
+    } else {
+      setNetText("Join failed: " + (reply.error ?? "daemon unavailable"));
+    }
+  }, [joinCode, netCall]);
+  const leaveGhost = React.useCallback(() => {
+    netCall({ op: "leave" });
+    netRef.current = { mode: "off", peerId: 0 };
+    ghostsRef.current = [];
+    setNetText("Ghost mode off — host or join on your LAN (no internet matchmaking).");
+  }, [netCall]);
+
   // Arrow keys / WASD / Space: Fabric delivers keys no focused
   // field consumed to Sevyn.onKey as evdev codes (slice 2).
   React.useEffect(() => {
@@ -445,20 +539,121 @@ export function NativeRunner(): React.ReactElement {
       // wgpu frame: send this frame's draw-list to sevyn-gamed.
       // A failed render flips to the labeled RN Views fallback;
       // a periodic re-probe (~5 s) recovers if the daemon came up.
+      mixerUpdate(mixerRef.current, dt);
+      // Ghost net at ~20 Hz: send our entity, poll remotes.
+      if (netRef.current.mode !== "off" && tickCount % 3 === 0) {
+        try {
+          const entity = playerNetEntity(s, netRef.current.peerId);
+          Sevyn.gameNet(
+            JSON.stringify({
+              op: "snapshot",
+              entities: [
+                [
+                  entity.id,
+                  entity.kind,
+                  entity.pos[0],
+                  entity.pos[1],
+                  entity.pos[2],
+                  entity.rotY,
+                  entity.custom[0],
+                  entity.custom[1],
+                  entity.custom[2],
+                  entity.custom[3],
+                ],
+              ],
+            }),
+          );
+          const poll = Sevyn.gameNet(JSON.stringify({ op: "poll" })) as {
+            ok: boolean;
+            peerId?: number;
+            remote?: number[][];
+            peers?: { name: string; rttMs: number }[];
+          };
+          if (poll.ok) {
+            if (typeof poll.peerId === "number") netRef.current.peerId = poll.peerId;
+            ghostsRef.current = (poll.remote ?? []).map((a) => ({
+              id: a[0],
+              kind: a[1],
+              pos: [a[2], a[3], a[4]] as [number, number, number],
+              rotY: a[5],
+              custom: [a[6], a[7], a[8], a[9]] as [number, number, number, number],
+            }));
+          }
+        } catch {
+          // Daemon hiccup: ghost freezes, local game continues.
+        }
+      }
       const { width: w, height: h } = sizeRef.current;
       const quads = nativeDrawList(s, w, h);
       quadsRef.current = quads;
       if (surfaceRef.current.wgpu) {
         try {
-          // Slice 4: glTF coin meshes replace coin quads when
-          // the daemon mesh path works; on a model error we
-          // keep the wgpu surface and fall back to coin quads.
+          // Direct swapchain: adopt daemon surface into the
+          // game-view rect once layout is known; move on resize.
+          // Failure labels SHM fallback, never fake direct.
+          const layout = layoutRef.current;
+          if (layout) {
+            const rect = {
+              x: Math.round(layout.x),
+              y: Math.round(layout.y),
+              w: Math.round(w),
+              h: Math.round(h),
+            };
+            const rectKey = JSON.stringify(rect);
+            if (rectKey !== presentRectRef.current) {
+              const first = presentRectRef.current === "";
+              presentRectRef.current = rectKey;
+              try {
+                const reply = Sevyn.gamePresent(
+                  JSON.stringify(
+                    first || presentRef.current !== "direct"
+                      ? { action: "start", rect }
+                      : { action: "move", rect, sizeChanged: true },
+                  ),
+                );
+                if (reply.ok) {
+                  presentRef.current = "direct";
+                  setPresentText(
+                    "Present: direct swapchain (Genesis game adoption, vsync).",
+                  );
+                } else {
+                  presentRef.current = "shm";
+                  setPresentText(
+                    "Present: SHM readback fallback — " +
+                      (reply.error ?? "direct present unavailable"),
+                  );
+                }
+              } catch (e) {
+                presentRef.current = "shm";
+                setPresentText(
+                  "Present: SHM readback fallback — " +
+                    (e instanceof Error ? e.message : String(e)),
+                );
+              }
+            }
+          }
+          // Animated player + glTF coins + ghosts, PBR lights
+          // with shadow map. Player/coin quads filtered out.
           let reply;
           if (meshErrorRef.current === null) {
-            const meshes = coinMeshInstances(s, coinModelPath("runner"));
+            const meshes = [
+              playerMeshInstance(s, mixerRef.current, runnerModelPath("runner")),
+              ...coinMeshInstances(s, coinModelPath("runner")),
+              ...ghostsRef.current
+                .map((g) => ghostMeshInstance(g, s.distance, runnerModelPath("runner")))
+                .filter((m) => m !== null),
+            ];
+            const sceneQuads = withoutCoinQuads(quads).filter(
+              (q) =>
+                q.material !== Material.Player &&
+                !(
+                  q.material === Material.Flat &&
+                  (q.color === "#f2c79b" || q.color === "#f97316")
+                ),
+            );
             reply = Sevyn.gameRender(
               SURFACE_ID,
-              frameJson(withoutCoinQuads(quads), w, h, meshes, runnerCamera3d(s)),
+              frameJson(sceneQuads, w, h, meshes, runnerCamera3d(s), runnerLights(s)),
             );
             if (!reply.ok && (reply.error ?? "").includes("model")) {
               meshErrorRef.current = reply.error ?? "model load failed";
@@ -497,7 +692,15 @@ export function NativeRunner(): React.ReactElement {
       timer = setTimeout(tick, 16);
     };
     timer = setTimeout(tick, 16);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      try {
+        Sevyn.gamePresent(JSON.stringify({ action: "stop" }));
+        Sevyn.gameNet(JSON.stringify({ op: "leave" }));
+      } catch {
+        // Older host: nothing to stop.
+      }
+    };
   }, [playSound, scheduleLoop, stopLoopTimer]);
 
   const s = stateRef.current;
@@ -581,7 +784,15 @@ export function NativeRunner(): React.ReactElement {
   );
 
   return (
-    <View style={{ flex: 1 }}>
+    <View
+      style={{ flex: 1 }}
+      onLayout={(e) => {
+        layoutRef.current = {
+          x: e.nativeEvent.layout.x,
+          y: e.nativeEvent.layout.y,
+        };
+      }}
+    >
       {surface.wgpu ? (
         <SevynGameView
           surfaceId={SURFACE_ID}
@@ -683,8 +894,76 @@ export function NativeRunner(): React.ReactElement {
         </Pressable>
         <Text style={{ fontSize: 12, color: MUTED }}>{audioText}</Text>
       </View>
+      <View style={{ flexDirection: "row", alignItems: "center", marginTop: 8 }}>
+        <Pressable
+          onPress={hostGhost}
+          style={{
+            backgroundColor: "rgba(17,24,39,0.72)",
+            borderRadius: 10,
+            paddingLeft: 14,
+            paddingRight: 14,
+            paddingTop: 9,
+            paddingBottom: 9,
+            marginRight: 8,
+          }}
+        >
+          <Text style={{ color: TEXT, fontWeight: "bold", fontSize: 14 }}>
+            Host ghost
+          </Text>
+        </Pressable>
+        <TextInput
+          value={joinCode}
+          onChangeText={setJoinCode}
+          placeholder="CODE or IP:port"
+          placeholderTextColor={MUTED}
+          style={{
+            color: TEXT,
+            backgroundColor: "rgba(17,24,39,0.72)",
+            borderRadius: 10,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 8,
+            paddingBottom: 8,
+            marginRight: 8,
+            minWidth: 150,
+          }}
+        />
+        <Pressable
+          onPress={joinGhost}
+          style={{
+            backgroundColor: "rgba(17,24,39,0.72)",
+            borderRadius: 10,
+            paddingLeft: 14,
+            paddingRight: 14,
+            paddingTop: 9,
+            paddingBottom: 9,
+            marginRight: 8,
+          }}
+        >
+          <Text style={{ color: TEXT, fontWeight: "bold", fontSize: 14 }}>Join</Text>
+        </Pressable>
+        <Pressable
+          onPress={leaveGhost}
+          style={{
+            backgroundColor: "rgba(17,24,39,0.72)",
+            borderRadius: 10,
+            paddingLeft: 14,
+            paddingRight: 14,
+            paddingTop: 9,
+            paddingBottom: 9,
+          }}
+        >
+          <Text style={{ color: TEXT, fontWeight: "bold", fontSize: 14 }}>Leave</Text>
+        </Pressable>
+      </View>
+      <Text style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>{netText}</Text>
+      <Text style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{presentText}</Text>
       <Text style={{ fontSize: 12, color: MUTED, marginTop: 8, marginBottom: 12 }}>
-        {"Native engine slice 4 — " + surface.label + ". " + meshText + ". "}
+        {"Native engine completion — animated player, PBR shadows, ghost LAN. " +
+          surface.label +
+          ". " +
+          meshText +
+          ". "}
         Stick/D-pad steer · A jump · B slide · Start pause · arrows/WASD/Space steer,
         jump, slide · M mute, +/− volume. Rumble + procedural sound on coin, jump, slide,
         land, crash. Compare with the Embed tab.

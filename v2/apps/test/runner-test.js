@@ -540,9 +540,9 @@ check("slice3 wiring: audio in NativeRunner, bundle", () => {
   assert.match(native, /audioPlay/);
   assert.match(native, /soundAssetPath/);
   assert.match(native, /toggleMute/);
-  assert.match(native, /engine slice 4/);
+  assert.match(native, /engine completion/);
   const bundles = fs.readFileSync(path.join(__dirname, "..", "make-bundles.py"), "utf8");
-  assert.match(bundles, /"build": 7/);
+  assert.match(bundles, /"build": 8/);
   assert.match(bundles, /assets\/sounds/);
 });
 
@@ -620,7 +620,59 @@ check("slice4: bundled coin.glb + cooked manifest hash match", () => {
   assert.match(native, /meshLabel/);
   const bundles = fs.readFileSync(path.join(__dirname, "..", "make-bundles.py"), "utf8");
   assert.match(bundles, /assets\/models\/coin\.glb/);
-  assert.match(bundles, /"version": "1\.5\.0"/);
+  assert.match(bundles, /"version": "1\.6\.0"/);
+});
+
+check("completion: animated player, lights, ghost net, session code", () => {
+  const s = nativeRunning(7);
+  for (let i = 0; i < 120; i++) eng.advanceNative(s, eng.FIXED_DT, eng.NO_INPUT);
+  const mixer = eng.newAnimationMixer();
+  eng.mixerUpdate(mixer, 0.25);
+  const player = eng.playerMeshInstance(s, mixer, eng.runnerModelPath("runner"));
+  assert.equal(player.model, "/var/lib/sevyn/apps/runner/assets/models/runner.glb");
+  assert.ok(["run", "jump", "slide", "idle"].includes(player.anim.clip));
+  assert.equal(player.castShadow, true);
+  const lights = eng.runnerLights(s);
+  assert.equal(lights.sun.shadow, true);
+  const frame = JSON.parse(
+    eng.frameJson([], 960, 640, [player], eng.runnerCamera3d(s), lights),
+  );
+  assert.equal(frame.lights.sun.shadow, true);
+  assert.equal(frame.meshes[0].anim.clip, player.anim.clip);
+  const code = eng.sessionCode("192.168.1.42:47921");
+  assert.equal(eng.parseSessionCode(code), "192.168.1.42:47921");
+  const entity = eng.playerNetEntity(s, 1);
+  const ghost = eng.ghostMeshInstance(
+    { ...entity, custom: [s.distance + 5, 10, 0, 1] },
+    s.distance,
+    eng.runnerModelPath("runner"),
+  );
+  assert.ok(Math.abs(ghost.pos[2] + 5) < 1e-6);
+  assert.equal(ghost.tint[3], 0.55);
+  const glb = fs.readFileSync(
+    path.join(__dirname, "..", "assets", "runner", "runner.glb"),
+  );
+  assert.equal(glb.subarray(0, 4).toString(), "glTF");
+  const manifest = JSON.parse(
+    fs.readFileSync(
+      path.join(__dirname, "..", "assets", "runner", "asset-manifest.json"),
+      "utf8",
+    ),
+  );
+  const entry = manifest.assets.find((a) => a.path === "assets/models/runner.glb");
+  assert.equal(
+    entry.sha256,
+    require("node:crypto").createHash("sha256").update(glb).digest("hex"),
+  );
+  const native = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "NativeRunner.tsx"),
+    "utf8",
+  );
+  assert.match(native, /playerMeshInstance/);
+  assert.match(native, /runnerLights/);
+  assert.match(native, /gameNet/);
+  assert.match(native, /gamePresent/);
+  assert.match(native, /Host ghost/);
 });
 
 console.log(`\nrunner units: ${passed} checks passed`);

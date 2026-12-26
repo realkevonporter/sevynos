@@ -55,7 +55,8 @@ export const TEMPLATES: TemplateDef[] = [
   {
     id: "game",
     name: "Game (glTF)",
-    blurb: "Native engine scene: glTF models on the wgpu surface, asset cook, play-in-editor.",
+    blurb:
+      "Native engine scene: glTF models on the wgpu surface, asset cook, play-in-editor.",
   },
 ];
 
@@ -126,8 +127,7 @@ function manifestJson(id: string, name: string, template?: TemplateId): string {
         glyph: name.charAt(0).toUpperCase() || "A",
         id,
         name,
-        permissions:
-          template === "game" ? ["game", "gamepad", "cli.exec"] : [],
+        permissions: template === "game" ? ["game", "gamepad", "cli.exec"] : [],
         renderer: "fabric",
         singleInstance: false,
         version: "0.1.0",
@@ -145,8 +145,7 @@ function entryTsx(template: TemplateId, id: string, name: string): string {
     " — built with Sevyn Code.\n" +
     "// Edit this file, then Build / Run from the Sevyn Code toolbar.\n\n" +
     'import * as React from "react";\n';
-  const register =
-    '\nAppRegistry.registerComponent("' + id + '", () => App);\n';
+  const register = '\nAppRegistry.registerComponent("' + id + '", () => App);\n';
   if (template === "counter") {
     return (
       head +
@@ -226,7 +225,7 @@ function entryTsx(template: TemplateId, id: string, name: string): string {
       "// depth; a missing model is labeled, never faked.\n" +
       "function App(): React.ReactElement {\n" +
       "  const dims = useWindowDimensions();\n" +
-      "  const [label, setLabel] = React.useState(\"glTF scene\");\n" +
+      '  const [label, setLabel] = React.useState("glTF scene");\n' +
       "  const width = Math.max(320, dims.width - 48);\n" +
       "  const height = Math.max(320, dims.height - 160);\n" +
       "  React.useEffect(() => {\n" +
@@ -234,26 +233,30 @@ function entryTsx(template: TemplateId, id: string, name: string): string {
       "    const timer = setInterval(() => {\n" +
       "      tick += 1;\n" +
       "      const spin = tick / 24;\n" +
-      "      const coin = modelAssetPath(\"" + id + "\", \"coin.glb\");\n" +
+      '      const coin = modelAssetPath("' +
+      id +
+      '", "coin.glb");\n' +
       "      try {\n" +
       "        const reply = Sevyn.gameRender(1, frameJson(\n" +
-      "          [{ x: 0, y: 0, w: width, h: height, color: \"#87ceeb\", radius: 0, z: -100, material: 4, phase: 0 }],\n" +
+      '          [{ x: 0, y: 0, w: width, h: height, color: "#87ceeb", radius: 0, z: -100, material: 4, phase: 0 }],\n' +
       "          width, height,\n" +
       "          [{ model: coin, pos: [0, 0.9, -8], rotY: spin },\n" +
       "           { model: coin, pos: [2.2, 0.9, -14], rotY: spin + 1.2 }],\n" +
       "          { eye: [0, 3.2, 9], target: [0, 0.8, -6], fov: 55 }));\n" +
-      "        if (!reply.ok) setLabel(\"Model not rendered: \" + (reply.error ?? \"unknown\"));\n" +
+      '        if (!reply.ok) setLabel("Model not rendered: " + (reply.error ?? "unknown"));\n' +
       "      } catch (e) {\n" +
-      "        setLabel(\"wgpu surface unavailable: \" + String(e));\n" +
+      '        setLabel("wgpu surface unavailable: " + String(e));\n' +
       "      }\n" +
       "    }, 42);\n" +
       "    return () => clearInterval(timer);\n" +
       "  }, [width, height]);\n" +
       "  return (\n" +
-      '    <View style={{ flex: 1, padding: 24 }}>\n' +
-      '      <Text style={{ fontSize: 24, fontWeight: "bold" }}>' + name + "</Text>\n" +
-      '      <Text style={{ fontSize: 14, marginTop: 4, marginBottom: 12 }}>{label}</Text>\n' +
-      "      <SevynGameView surfaceId={1} style={{ width, height, borderRadius: 12, overflow: \"hidden\" }} />\n" +
+      "    <View style={{ flex: 1, padding: 24 }}>\n" +
+      '      <Text style={{ fontSize: 24, fontWeight: "bold" }}>' +
+      name +
+      "</Text>\n" +
+      "      <Text style={{ fontSize: 14, marginTop: 4, marginBottom: 12 }}>{label}</Text>\n" +
+      '      <SevynGameView surfaceId={1} style={{ width, height, borderRadius: 12, overflow: "hidden" }} />\n' +
       "    </View>\n" +
       "  );\n" +
       "}\n" +
@@ -397,9 +400,7 @@ export function aiPromptFor(
   if (action === "explain")
     return "Explain this SevynOS React Native code simply: " + ctx;
   if (action === "fix")
-    return (
-      "Fix this SevynOS app build problem and show the corrected code: " + ctx
-    );
+    return "Fix this SevynOS app build problem and show the corrected code: " + ctx;
   return "Generate a small SevynOS React Native app: " + ctx;
 }
 
@@ -422,8 +423,7 @@ export function terminalCommand(raw: string): TerminalResult {
   if (line === "") return { error: "Type a sevyn command, e.g. app run hello" };
   if (SHELL_META.test(line))
     return {
-      error:
-        "Shell syntax is not available — this terminal runs sevyn commands only.",
+      error: "Shell syntax is not available — this terminal runs sevyn commands only.",
     };
   const body = line.startsWith("sevyn ") ? line.slice(6).trim() : line;
   if (body === "" || body === "sevyn")
@@ -445,8 +445,7 @@ export interface Problem {
   message: string;
 }
 
-const LOCATED =
-  /^(.+?\.(?:tsx?|jsx?|json|md)):(\d+)(?::(\d+))?\s*[-:]?\s*(.*)$/;
+const LOCATED = /^(.+?\.(?:tsx?|jsx?|json|md)):(\d+)(?::(\d+))?\s*[-:]?\s*(.*)$/;
 const SEVERITY = /\b(error|warning|warn|failed|failure)\b/i;
 
 /**
@@ -512,9 +511,7 @@ export const MAX_LOG_ENTRIES = 200;
 /** Append, keeping the newest MAX_LOG_ENTRIES (oldest drop first). */
 export function appendLog(entries: LogEntry[], entry: LogEntry): LogEntry[] {
   const next = [...entries, entry];
-  return next.length > MAX_LOG_ENTRIES
-    ? next.slice(next.length - MAX_LOG_ENTRIES)
-    : next;
+  return next.length > MAX_LOG_ENTRIES ? next.slice(next.length - MAX_LOG_ENTRIES) : next;
 }
 
 /** One-line status for the toolbar after a Build/Run/Publish step. */
@@ -530,9 +527,7 @@ export function stepStatus(
         : step === "run"
           ? "Run"
           : "Publish";
-  return code === 0
-    ? label + " succeeded"
-    : label + " failed (exit " + code + ")";
+  return code === 0 ? label + " succeeded" : label + " failed (exit " + code + ")";
 }
 
 // --- 0.2.0 additions -------------------------------------------------------
@@ -572,7 +567,9 @@ export function parseTabId(out: string): string | null {
   try {
     const d = JSON.parse(out) as { tab?: { id?: string }; id?: string };
     return d.tab?.id ?? d.id ?? null;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 /** UTF-8 -> base64 without btoa (Hermes-safe). */
@@ -583,12 +580,21 @@ export function utf8ToBase64(text: string): string {
     if (cp > 0xffff) i++;
     if (cp < 0x80) bytes.push(cp);
     else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
-    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    else if (cp < 0x10000)
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    else
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 63),
+        0x80 | ((cp >> 6) & 63),
+        0x80 | (cp & 63),
+      );
   }
   let out = "";
   for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i], b = bytes[i + 1], c = bytes[i + 2];
+    const a = bytes[i],
+      b = bytes[i + 1],
+      c = bytes[i + 2];
     out += B64[a >> 2] + B64[((a & 3) << 4) | ((b ?? 0) >> 4)];
     out += b === undefined ? "=" : B64[((b & 15) << 2) | ((c ?? 0) >> 6)];
     out += c === undefined ? "=" : B64[c & 63];
@@ -609,7 +615,9 @@ export function writeFileCommands(path: string, content: string): string[] {
 }
 /** Parse `sevyn files list` output into entry names. */
 export function parseFileList(out: string): string[] {
-  return out.split("\n").map((l) => l.trim().split(/\s+/).pop() ?? "")
+  return out
+    .split("\n")
+    .map((l) => l.trim().split(/\s+/).pop() ?? "")
     .filter((n) => n !== "" && n !== "." && n !== "..");
 }
 
@@ -663,9 +671,7 @@ export function validateAssetPath(project: Project, path: string): string | null
  * for real, packs + writes the hashed manifest into the
  * project so Build bundles it). */
 export function cookCommand(project: Project, assetPaths: string[]): string {
-  return (
-    "sevyn game cook " + assetPaths.join(" ") + " --out " + project.dir
-  );
+  return "sevyn game cook " + assetPaths.join(" ") + " --out " + project.dir;
 }
 
 /** Import = copy a picked file into assets/<kind-dir>/ via the
@@ -704,6 +710,25 @@ export interface SceneEntity {
   rotationY?: number;
   scale?: number;
   color?: string;
+  /** Hierarchy: parent entity name (absent = scene root). */
+  parent?: string;
+  /** Component: animation clip played in editor/game. */
+  animation?: { clip: string; time?: number; loop?: boolean };
+  /** Component: material overrides (PBR). */
+  material?: {
+    tint?: [number, number, number, number];
+    metallic?: number;
+    roughness?: number;
+    emissive?: [number, number, number];
+  };
+  /** Component: punctual light at this entity. */
+  light?: {
+    kind: "point" | "spot";
+    color?: [number, number, number];
+    intensity?: number;
+    range?: number;
+  };
+  castShadow?: boolean;
 }
 
 export interface SceneFile {
@@ -711,23 +736,19 @@ export interface SceneFile {
   entities: SceneEntity[];
 }
 
-export function parseSceneJson(
-  text: string,
-): { scene: SceneFile } | { error: string } {
+export function parseSceneJson(text: string): { scene: SceneFile } | { error: string } {
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch (e) {
     return {
-      error:
-        "scene is not valid JSON: " + (e instanceof Error ? e.message : String(e)),
+      error: "scene is not valid JSON: " + (e instanceof Error ? e.message : String(e)),
     };
   }
   if (typeof data !== "object" || data === null)
     return { error: "scene must be a JSON object" };
   const root = data as Record<string, unknown>;
-  if (!Array.isArray(root.entities))
-    return { error: "scene missing entities array" };
+  if (!Array.isArray(root.entities)) return { error: "scene missing entities array" };
   const entities: SceneEntity[] = [];
   for (let i = 0; i < root.entities.length; i++) {
     const raw = root.entities[i] as Record<string, unknown>;
@@ -742,10 +763,7 @@ export function parseSceneJson(
       pos.some((v) => typeof v !== "number" || !isFinite(v))
     )
       return { error: "entity " + i + " position must be [x,y,z] numbers" };
-    if (
-      raw.scale !== undefined &&
-      (typeof raw.scale !== "number" || raw.scale <= 0)
-    )
+    if (raw.scale !== undefined && (typeof raw.scale !== "number" || raw.scale <= 0))
       return { error: "entity " + i + " scale must be a positive number" };
     entities.push({
       name: raw.name,
@@ -754,6 +772,24 @@ export function parseSceneJson(
       rotationY: typeof raw.rotationY === "number" ? raw.rotationY : undefined,
       scale: typeof raw.scale === "number" ? raw.scale : undefined,
       color: typeof raw.color === "string" ? raw.color : undefined,
+      parent: typeof raw.parent === "string" ? raw.parent : undefined,
+      animation:
+        typeof raw.animation === "object" &&
+        raw.animation !== null &&
+        typeof (raw.animation as Record<string, unknown>).clip === "string"
+          ? {
+              clip: (raw.animation as Record<string, unknown>).clip as string,
+              time:
+                typeof (raw.animation as Record<string, unknown>).time === "number"
+                  ? ((raw.animation as Record<string, unknown>).time as number)
+                  : undefined,
+              loop:
+                typeof (raw.animation as Record<string, unknown>).loop === "boolean"
+                  ? ((raw.animation as Record<string, unknown>).loop as boolean)
+                  : undefined,
+            }
+          : undefined,
+      castShadow: typeof raw.castShadow === "boolean" ? raw.castShadow : undefined,
     });
   }
   return {
@@ -834,9 +870,7 @@ export function viewerFrameJson(
   return JSON.stringify({
     w: Math.round(width),
     h: Math.round(height),
-    quads: [
-      [0, 0, Math.round(width), Math.round(height), "#87ceeb", 0, -100, 4, 0],
-    ],
+    quads: [[0, 0, Math.round(width), Math.round(height), "#87ceeb", 0, -100, 4, 0]],
     camera3d: { eye: eye.map(r3), target: viewer.center.map(r3), fov: 50 },
     meshes: [
       {
@@ -869,6 +903,23 @@ export function sceneFrameJson(
       rotY: e.rotationY ?? 0,
       rotX: 0,
       scale: e.scale ?? 1,
+      tint: e.material?.tint,
+      anim: e.animation
+        ? {
+            clip: e.animation.clip,
+            time: e.animation.time ?? 0,
+            loop: e.animation.loop ?? true,
+          }
+        : undefined,
+      castShadow: e.castShadow ?? true,
+    }));
+  const points = scene.entities
+    .filter((e) => e.light?.kind === "point")
+    .map((e) => ({
+      pos: e.position,
+      color: e.light?.color ?? [1, 0.9, 0.75],
+      intensity: e.light?.intensity ?? 12,
+      range: e.light?.range ?? 18,
     }));
   return JSON.stringify({
     w: Math.round(width),
@@ -889,6 +940,18 @@ export function sceneFrameJson(
     ],
     camera3d: { eye: [0, 3.2, 9], target: [0, 0.8, -6], fov: 55 },
     meshes,
+    lights: {
+      sun: { dir: [0.45, 0.85, 0.55], intensity: 2.6, shadow: true },
+      ambient: {
+        sky: [0.55, 0.7, 0.95],
+        ground: [0.35, 0.42, 0.3],
+        intensity: 0.55,
+      },
+      points,
+      shadowCenter: [0, 0, -8],
+      shadowRadius: 26,
+      exposure: 1,
+    },
   });
 }
 
@@ -913,4 +976,229 @@ export function defaultSceneJson(): string {
       },
     ],
   });
+}
+
+// --- Full editor (engine completion): hierarchy, gizmos,
+// component inspector helpers, undo/redo, animation preview,
+// one-click export. Pure functions; GamePanel drives them. ---
+
+export interface HierarchyRow {
+  index: number;
+  depth: number;
+  name: string;
+}
+
+/** Flatten the entity hierarchy depth-first (roots first,
+ * children under parents). Orphans/cycles surface as roots so
+ * nothing disappears from the tree. */
+export function hierarchyRows(scene: SceneFile): HierarchyRow[] {
+  const byName = new Map<string, number>();
+  scene.entities.forEach((e, i) => byName.set(e.name, i));
+  const children = new Map<number, number[]>();
+  const roots: number[] = [];
+  scene.entities.forEach((e, i) => {
+    const parent = e.parent !== undefined ? byName.get(e.parent) : undefined;
+    if (parent === undefined || parent === i) roots.push(i);
+    else {
+      const list = children.get(parent) ?? [];
+      list.push(i);
+      children.set(parent, list);
+    }
+  });
+  const rows: HierarchyRow[] = [];
+  const seen = new Set<number>();
+  const walk = (index: number, depth: number): void => {
+    if (seen.has(index)) return;
+    seen.add(index);
+    rows.push({ index, depth, name: scene.entities[index].name });
+    for (const child of children.get(index) ?? []) walk(child, depth + 1);
+  };
+  for (const root of roots) walk(root, 0);
+  scene.entities.forEach((_, i) => {
+    if (!seen.has(i)) walk(i, 0);
+  });
+  return rows;
+}
+
+/** Reparent an entity (null = root). Refuses cycles. */
+export function reparentEntity(
+  scene: SceneFile,
+  index: number,
+  parentName: string | null,
+): { scene: SceneFile } | { error: string } {
+  const entity = scene.entities[index];
+  if (!entity) return { error: "no such entity" };
+  if (parentName !== null) {
+    if (parentName === entity.name) return { error: "an entity cannot parent itself" };
+    // Walk up from the new parent; meeting `entity` is a cycle.
+    let cursor: string | undefined = parentName;
+    const guard = new Set<string>();
+    while (cursor !== undefined && !guard.has(cursor)) {
+      if (cursor === entity.name) return { error: "that would create a hierarchy cycle" };
+      guard.add(cursor);
+      cursor = scene.entities.find((e) => e.name === cursor)?.parent;
+    }
+    if (!scene.entities.some((e) => e.name === parentName))
+      return { error: "parent entity not found" };
+  }
+  const entities = scene.entities.map((e, i) =>
+    i === index ? { ...e, parent: parentName ?? undefined } : e,
+  );
+  return { scene: { ...scene, entities } };
+}
+
+export function addEntity(
+  scene: SceneFile,
+  partial: Partial<SceneEntity> = {},
+): SceneFile {
+  let n = scene.entities.length + 1;
+  let name = partial.name ?? "entity-" + n;
+  while (scene.entities.some((e) => e.name === name)) {
+    n++;
+    name = "entity-" + n;
+  }
+  return {
+    ...scene,
+    entities: [
+      ...scene.entities,
+      {
+        name,
+        model: partial.model,
+        position: partial.position ?? [0, 0, -8],
+        rotationY: partial.rotationY ?? 0,
+        scale: partial.scale ?? 1,
+        parent: partial.parent,
+      },
+    ],
+  };
+}
+
+/** Remove an entity; its children move to its parent. */
+export function removeEntity(scene: SceneFile, index: number): SceneFile {
+  const removed = scene.entities[index];
+  if (!removed) return scene;
+  return {
+    ...scene,
+    entities: scene.entities
+      .filter((_, i) => i !== index)
+      .map((e) => (e.parent === removed.name ? { ...e, parent: removed.parent } : e)),
+  };
+}
+
+export function duplicateEntity(scene: SceneFile, index: number): SceneFile {
+  const source = scene.entities[index];
+  if (!source) return scene;
+  let name = source.name + "-copy";
+  let n = 2;
+  while (scene.entities.some((e) => e.name === name)) {
+    name = source.name + "-copy-" + n;
+    n++;
+  }
+  const copy: SceneEntity = {
+    ...source,
+    name,
+    position: [source.position[0] + 0.5, source.position[1], source.position[2]],
+  };
+  const entities = scene.entities.slice();
+  entities.splice(index + 1, 0, copy);
+  return { ...scene, entities };
+}
+
+export type GizmoMode = "move" | "rotate" | "scale";
+export type GizmoAxis = "x" | "y" | "z";
+
+/** Transform gizmo step: move along an axis, rotate around Y
+ * (the scene's rotation axis), or uniform-scale. Snapping is
+ * the caller's delta choice (0.5 move / 0.2 rotate / 0.1 scale
+ * defaults in the panel). */
+export function gizmoApply(
+  scene: SceneFile,
+  index: number,
+  mode: GizmoMode,
+  axis: GizmoAxis,
+  delta: number,
+): SceneFile {
+  const entity = scene.entities[index];
+  if (!entity) return scene;
+  if (mode === "move")
+    return editSceneEntity(
+      scene,
+      index,
+      axis,
+      entity.position[axis === "x" ? 0 : axis === "y" ? 1 : 2] + delta,
+    );
+  if (mode === "rotate")
+    return editSceneEntity(scene, index, "rotationY", (entity.rotationY ?? 0) + delta);
+  return editSceneEntity(scene, index, "scale", (entity.scale ?? 1) + delta);
+}
+
+// Undo/redo history over scene snapshots.
+export interface EditorHistory {
+  past: SceneFile[];
+  present: SceneFile;
+  future: SceneFile[];
+}
+export function newHistory(scene: SceneFile): EditorHistory {
+  return { past: [], present: scene, future: [] };
+}
+export function historyPush(history: EditorHistory, scene: SceneFile): EditorHistory {
+  return {
+    past: [...history.past.slice(-99), history.present],
+    present: scene,
+    future: [],
+  };
+}
+export function historyUndo(history: EditorHistory): EditorHistory {
+  const previous = history.past[history.past.length - 1];
+  if (!previous) return history;
+  return {
+    past: history.past.slice(0, -1),
+    present: previous,
+    future: [history.present, ...history.future],
+  };
+}
+export function historyRedo(history: EditorHistory): EditorHistory {
+  const next = history.future[0];
+  if (!next) return history;
+  return {
+    past: [...history.past, history.present],
+    present: next,
+    future: history.future.slice(1),
+  };
+}
+
+/** Animation preview frame: viewer orbit + clip at time t. */
+export function animationPreviewFrameJson(
+  viewer: ViewerState,
+  clip: string,
+  time: number,
+  width: number,
+  height: number,
+): string {
+  const frame = JSON.parse(viewerFrameJson(viewer, width, height)) as {
+    meshes: Record<string, unknown>[];
+    lights?: unknown;
+  };
+  if (frame.meshes[0]) {
+    frame.meshes[0].anim = { clip, time, loop: true };
+    frame.meshes[0].castShadow = true;
+  }
+  frame.lights = {
+    sun: { dir: [0.45, 0.85, 0.55], intensity: 2.6, shadow: true },
+    ambient: { sky: [0.55, 0.7, 0.95], ground: [0.35, 0.42, 0.3], intensity: 0.55 },
+    shadowCenter: [0, 0, 0],
+    shadowRadius: 6,
+    exposure: 1,
+  };
+  return JSON.stringify(frame);
+}
+
+/** One-click .sevyn export: cook assets, build bundle, verify.
+ * Returns the exact command sequence; the panel runs them in
+ * order and stops on the first failure (honest, no fake done). */
+export function exportCommands(project: Project, assetPaths: string[]): string[] {
+  const commands: string[] = [];
+  if (assetPaths.length > 0) commands.push(cookCommand(project, assetPaths));
+  commands.push(buildCommand(project), verifyCommand(project));
+  return commands;
 }
