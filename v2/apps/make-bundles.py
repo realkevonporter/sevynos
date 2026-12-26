@@ -909,7 +909,9 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner 1.1.0 build 2 — Fabric (src/runner/):
+            # Runner 1.2.0 build 3 — Fabric (src/runner/): Native engine
+            # slice 1 (engine.ts mirror of v2/game-engine Rust ECS
+            # core) beside the embed + Tester.
             # native Tester over Sevyn.gamepads + Runner screen
             # embedding the exact Three.js game from
             # games.sevynos.org in a WPE surface (SevynWebView +
@@ -921,8 +923,8 @@ def main():
             manifest = {
                 "id": "runner",
                 "name": "Sevyn Runner",
-                "version": "1.1.0",
-                "build": 2,
+                "version": "1.2.0",
+                "build": 3,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",

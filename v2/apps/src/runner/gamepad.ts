@@ -83,9 +83,7 @@ export function getGamepadState(index: number): SevynGamepad | null {
  * fall back to polling getGamepads(). Events sent while the
  * daemon restarts are missed; re-snapshot on reconnect-critical
  * paths. */
-export function subscribeGamepad(
-  onEvent: (ev: SevynGamepadEvent) => void,
-): () => void {
+export function subscribeGamepad(onEvent: (ev: SevynGamepadEvent) => void): () => void {
   return Sevyn.subscribeGamepad(onEvent);
 }
 

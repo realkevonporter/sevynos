@@ -139,6 +139,7 @@ declare module "react-native" {
     autoCorrect?: boolean;
     multiline?: boolean;
     onChangeText?: (text: string) => void;
+    onKeyPress?: (e: { nativeEvent: { key: string } }) => void;
     onSubmitEditing?: () => void;
     placeholder?: string;
     returnKeyType?: "done" | "go" | "next" | "search" | "send";

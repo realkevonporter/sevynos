@@ -1,4 +1,6 @@
-// Sevyn Runner 1.1.0 — Tester (native RN, Sevyn.gamepads) +
+// Sevyn Runner 1.2.0 — Native (engine slice 1: Rust ECS core
+// mirror in engine.ts, draw-list as RN Views) + Tester (native
+// RN, Sevyn.gamepads) +
 // Runner (the exact Three.js game from games.sevynos.org embedded
 // in a WPE surface via SevynWebView + `sevyn web open-tab`, the
 // Sevyn Code workbench pattern). Kevon 2026-12-25: Store runner
@@ -11,6 +13,7 @@
 import * as React from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { SevynWebView } from "sevyn-web-view";
+import { NativeRunner } from "./NativeRunner";
 import { getGamepads, hasGamepadPermission, subscribeGamepad } from "./gamepad";
 import {
   AXIS_LABELS,
@@ -29,7 +32,7 @@ const GOOD = "#22c55e";
 const TEXT = "#f9fafb";
 const MUTED = "#9ca3af";
 
-type Screen = "tester" | "runner";
+type Screen = "native" | "tester" | "runner";
 
 interface PadSnapshot {
   permission: boolean;
@@ -64,7 +67,11 @@ export function parseTabId(raw: string): string | null {
   }
 }
 
-function TabButton(props: { label: string; active: boolean; onPress: () => void }): React.ReactElement {
+function TabButton(props: {
+  label: string;
+  active: boolean;
+  onPress: () => void;
+}): React.ReactElement {
   return (
     <Pressable onPress={props.onPress}>
       <View
@@ -78,7 +85,13 @@ function TabButton(props: { label: string; active: boolean; onPress: () => void 
           marginRight: 8,
         }}
       >
-        <Text style={{ fontSize: 15, fontWeight: "bold", color: props.active ? "#ffffff" : MUTED }}>
+        <Text
+          style={{
+            fontSize: 15,
+            fontWeight: "bold",
+            color: props.active ? "#ffffff" : MUTED,
+          }}
+        >
           {props.label}
         </Text>
       </View>
@@ -89,11 +102,16 @@ function TabButton(props: { label: string; active: boolean; onPress: () => void 
 function PadCard(props: { pad: SevynGamepad }): React.ReactElement {
   const pad = props.pad;
   return (
-    <View style={{ backgroundColor: PANEL, borderRadius: 12, padding: 16, marginBottom: 12 }}>
+    <View
+      style={{ backgroundColor: PANEL, borderRadius: 12, padding: 16, marginBottom: 12 }}
+    >
       <Text style={{ fontSize: 17, fontWeight: "bold", color: TEXT }}>
         {(pad.name || pad.id || "Controller " + pad.index) + "  #" + pad.index}
         {pad.battery !== null && pad.battery !== undefined
-          ? "  ·  battery " + Math.round(pad.battery) + "%" + (pad.batteryCharging ? " (charging)" : "")
+          ? "  ·  battery " +
+            Math.round(pad.battery) +
+            "%" +
+            (pad.batteryCharging ? " (charging)" : "")
           : ""}
         {pad.rumble ? "  ·  rumble" : ""}
       </Text>
@@ -112,7 +130,13 @@ function PadCard(props: { pad: SevynGamepad }): React.ReactElement {
               marginBottom: 6,
             }}
           >
-            <Text style={{ fontSize: 13, fontWeight: "bold", color: pad.buttons[i] ? "#052e16" : MUTED }}>
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: "bold",
+                color: pad.buttons[i] ? "#052e16" : MUTED,
+              }}
+            >
               {label}
             </Text>
           </View>
@@ -128,7 +152,7 @@ function PadCard(props: { pad: SevynGamepad }): React.ReactElement {
 }
 
 export function RunnerApp(): React.ReactElement {
-  const [screen, setScreen] = React.useState<Screen>("runner");
+  const [screen, setScreen] = React.useState<Screen>("native");
   const [snap, setSnap] = React.useState<PadSnapshot>(() => snapshot());
   const [tabId, setTabId] = React.useState<string | null>(null);
   const [embedError, setEmbedError] = React.useState<string | null>(null);
@@ -140,7 +164,11 @@ export function RunnerApp(): React.ReactElement {
     try {
       if (hasGamepadPermission()) {
         off = subscribeGamepad((ev) => {
-          setSnap((prev) => ({ permission: true, error: null, pads: applyPadEvent(prev.pads, ev) }));
+          setSnap((prev) => ({
+            permission: true,
+            error: null,
+            pads: applyPadEvent(prev.pads, ev),
+          }));
         });
       }
     } catch {
@@ -161,7 +189,9 @@ export function RunnerApp(): React.ReactElement {
   const openRunner = React.useCallback(async (): Promise<void> => {
     setEmbedError(null);
     if (tabRef.current !== null) {
-      await Sevyn.execAsync('sevyn web close-tab "' + tabRef.current.replace(/"/g, "") + '"').catch(() => "");
+      await Sevyn.execAsync(
+        'sevyn web close-tab "' + tabRef.current.replace(/"/g, "") + '"',
+      ).catch(() => "");
       tabRef.current = null;
       setTabId(null);
     }
@@ -175,18 +205,23 @@ export function RunnerApp(): React.ReactElement {
         setEmbedError("Runner failed to open — webd did not answer. " + raw.trim());
       }
     } catch (e) {
-      setEmbedError("Runner failed to open — " + (e instanceof Error ? e.message : String(e)));
+      setEmbedError(
+        "Runner failed to open — " + (e instanceof Error ? e.message : String(e)),
+      );
     }
   }, []);
 
-  // Auto-open the game on launch; close our tab on unmount.
+  // Open the embed only when its tab is first shown (Native is
+  // the default screen now and needs no network); close on unmount.
   React.useEffect(() => {
-    void openRunner();
-  }, [openRunner]);
+    if (screen === "runner" && tabRef.current === null) void openRunner();
+  }, [screen, openRunner]);
   React.useEffect(
     () => () => {
       if (tabRef.current !== null) {
-        void Sevyn.execAsync('sevyn web close-tab "' + tabRef.current.replace(/"/g, "") + '"').catch(() => "");
+        void Sevyn.execAsync(
+          'sevyn web close-tab "' + tabRef.current.replace(/"/g, "") + '"',
+        ).catch(() => "");
       }
     },
     [],
@@ -195,11 +230,34 @@ export function RunnerApp(): React.ReactElement {
   const status = testerStatus(snap.permission, snap.error, snap.pads);
 
   return (
-    <View style={{ flex: 1, backgroundColor: BG, paddingLeft: 24, paddingRight: 24, paddingTop: 18 }}>
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: BG,
+        paddingLeft: 24,
+        paddingRight: 24,
+        paddingTop: 18,
+      }}
+    >
       <View style={{ flexDirection: "row", alignItems: "center", marginBottom: 14 }}>
-        <Text style={{ fontSize: 22, fontWeight: "bold", color: TEXT, marginRight: 20 }}>Sevyn Runner</Text>
-        <TabButton label="Runner" active={screen === "runner"} onPress={() => setScreen("runner")} />
-        <TabButton label="Tester" active={screen === "tester"} onPress={() => setScreen("tester")} />
+        <Text style={{ fontSize: 22, fontWeight: "bold", color: TEXT, marginRight: 20 }}>
+          Sevyn Runner
+        </Text>
+        <TabButton
+          label="Native"
+          active={screen === "native"}
+          onPress={() => setScreen("native")}
+        />
+        <TabButton
+          label="Embed"
+          active={screen === "runner"}
+          onPress={() => setScreen("runner")}
+        />
+        <TabButton
+          label="Tester"
+          active={screen === "tester"}
+          onPress={() => setScreen("tester")}
+        />
         <View style={{ flex: 1 }} />
         <Text style={{ fontSize: 13, color: status.kind === "connected" ? GOOD : MUTED }}>
           {status.kind === "connected"
@@ -212,23 +270,27 @@ export function RunnerApp(): React.ReactElement {
         </Text>
       </View>
 
-      {screen === "tester" ? (
+      {screen === "native" ? (
+        <NativeRunner />
+      ) : screen === "tester" ? (
         <ScrollView style={{ flex: 1 }}>
-          <Text style={{ fontSize: 15, color: MUTED, marginBottom: 14 }}>{status.message}</Text>
+          <Text style={{ fontSize: 15, color: MUTED, marginBottom: 14 }}>
+            {status.message}
+          </Text>
           {snap.pads.map((pad) => (
             <PadCard key={pad.index} pad={pad} />
           ))}
           <Text style={{ fontSize: 13, color: MUTED, marginTop: 4, marginBottom: 18 }}>
-            Buttons and axes above are the live standard mapping from sevyn-gamepadd, through the
-            native Sevyn.gamepads API.
+            Buttons and axes above are the live standard mapping from sevyn-gamepadd,
+            through the native Sevyn.gamepads API.
           </Text>
         </ScrollView>
       ) : tabId !== null ? (
         <View style={{ flex: 1 }}>
           <SevynWebView tabId={tabId} style={{ flex: 1 }} />
           <Text style={{ fontSize: 12, color: MUTED, marginTop: 8, marginBottom: 12 }}>
-            Three.js runner from games.sevynos.org (needs network). Stick/D-pad steer · A jump ·
-            B slide · Start pause.
+            Three.js runner from games.sevynos.org (needs network). Stick/D-pad steer · A
+            jump · B slide · Start pause.
           </Text>
         </View>
       ) : (
@@ -238,10 +300,22 @@ export function RunnerApp(): React.ReactElement {
           </Text>
           {embedError !== null ? (
             <>
-              <Text style={{ fontSize: 14, color: MUTED, marginTop: 8, textAlign: "center" }}>{embedError}</Text>
+              <Text
+                style={{ fontSize: 14, color: MUTED, marginTop: 8, textAlign: "center" }}
+              >
+                {embedError}
+              </Text>
               <Pressable
                 onPress={() => void openRunner()}
-                style={{ marginTop: 16, backgroundColor: ACCENT, borderRadius: 8, paddingLeft: 18, paddingRight: 18, paddingTop: 9, paddingBottom: 9 }}
+                style={{
+                  marginTop: 16,
+                  backgroundColor: ACCENT,
+                  borderRadius: 8,
+                  paddingLeft: 18,
+                  paddingRight: 18,
+                  paddingTop: 9,
+                  paddingBottom: 9,
+                }}
               >
                 <Text style={{ color: "#ffffff", fontWeight: "bold" }}>Retry</Text>
               </Pressable>

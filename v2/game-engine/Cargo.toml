@@ -1,0 +1,14 @@
+[package]
+name = "sevyn-game-engine"
+version = "0.1.0"
+edition = "2021"
+description = "SevynOS native game engine core — hand-rolled ECS, fixed-timestep sim, projection draw-list (wgpu backend lands behind the same draw-list)"
+license = "GPL-3.0-or-later"
+
+# Zero dependencies by design (2026-12-25 slice): Bevy is pre-1.0
+# with a large wgpu/naga dependency tree, and there is no Fabric
+# native-surface path to present a wgpu swapchain into yet. The
+# engine core (ECS + sim + draw-list) is real and tested today;
+# the wgpu renderer consumes the same draw-list when the surface
+# plumbing lands. See README.md.
+[dependencies]

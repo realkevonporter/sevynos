@@ -42,6 +42,20 @@ jobs:
           gcc libjpeg-turbo8-dev libpng-dev zlib1g-dev
       - run: node v2/camera/camd-check.mjs
 
+  # game-engine: native Rust ECS core (v2/game-engine). Zero deps;
+  # cargo test proves sim determinism/collision/coin/free-lane.
+  game-engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust (pinned, same as host builds)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Test the engine core
+        run: cargo test --manifest-path v2/game-engine/Cargo.toml
+
   # audiod: the native audio service (v2/audio). Compiles the daemon
   # against the runner's libasound headers and proves it against the
   # ALSA null PCM device — decodes all six formats (wav/mp3/flac/ogg
