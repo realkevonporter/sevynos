@@ -1,5 +1,6 @@
-// Sevyn Runner 1.3.0 — Native (engine slice 2: wgpu surface
-// via sevyn-gamed, rumble, arrow keys; RN Views fallback
+// Sevyn Runner 1.4.0 — Native (engine slice 3: procedural
+// materials/particles/juice/physics-lite/audio on the wgpu
+// surface via sevyn-gamed, rumble, arrow keys; RN Views fallback
 // labeled) + Tester (native
 // RN, Sevyn.gamepads) +
 // Runner (the exact Three.js game from games.sevynos.org embedded

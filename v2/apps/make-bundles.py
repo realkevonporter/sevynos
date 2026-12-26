@@ -909,10 +909,15 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner 1.3.0 build 5 — Fabric (src/runner/): Native
-            # engine slice 2 (wgpu surface via sevyn-gamed +
-            # SevynGameView, rumble, arrow keys; RN Views fallback
-            # labeled) beside the embed + Tester.
+            # Runner 1.4.0 build 6 — Fabric (src/runner/): Native
+            # engine slice 3 (procedural materials/particles/
+            # camera juice/physics-lite/procedural audio on the
+            # wgpu surface via sevyn-gamed + SevynGameView,
+            # rumble, arrow keys; RN Views fallback labeled)
+            # beside the embed + Tester. Sound WAVs are generated
+            # by the engine synth (sevyn-game-engine
+            # examples/gen_sounds.rs) into v2/apps/assets/runner/
+            # and staged under assets/sounds/ for audiod.
             # native Tester over Sevyn.gamepads + Runner screen
             # embedding the exact Three.js game from
             # games.sevynos.org in a WPE surface (SevynWebView +
@@ -924,8 +929,8 @@ def main():
             manifest = {
                 "id": "runner",
                 "name": "Sevyn Runner",
-                "version": "1.3.0",
-                "build": 5,
+                "version": "1.4.0",
+                "build": 6,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",
@@ -936,10 +941,29 @@ def main():
                 "permissions": ["gamepad", "game", "browser", "cli.exec"],
                 "bundleHash": sha256_hex(hbc_for["runner"]),
             }
+            sounds_dir = Path(__file__).parent / "assets" / "runner"
+            expected_sounds = {"coin.wav", "jump.wav", "slide.wav",
+                               "land.wav", "crash.wav", "ui.wav",
+                               "start.wav", "loop.wav"}
+            sound_assets = {
+                f"assets/sounds/{wav.name}": wav.read_bytes()
+                for wav in sorted(sounds_dir.glob("*.wav"))
+            }
+            found_sounds = {Path(k).name for k in sound_assets}
+            if found_sounds != expected_sounds:
+                raise SystemExit(
+                    f"runner sounds in {sounds_dir}: expected "
+                    f"{sorted(expected_sounds)}, found "
+                    f"{sorted(found_sounds)} (regenerate with the "
+                    f"engine gen_sounds example)")
+            for name, data in sound_assets.items():
+                if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+                    raise SystemExit(f"runner sound {name} is not a WAV")
             write_bundle(out_dir / "runner.sevyn", manifest,
                          hbc_for["runner"],
-                         assets=icon_font_assets(hbc_for["runner"],
-                                                 icon_fonts_dir))
+                         assets={**sound_assets,
+                                 **icon_font_assets(hbc_for["runner"],
+                                                    icon_fonts_dir)})
             print("  runner.sevyn (standalone Store app, unsigned, "
                   "system=False, renderer=fabric, "
                   "perms=['gamepad', 'game', 'browser', 'cli.exec'])")

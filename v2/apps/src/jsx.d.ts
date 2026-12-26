@@ -238,7 +238,7 @@ declare global {
     // the "game" permission. gameSurfaceStatus reports the real
     // adapter {ok, backend, device, deviceType, software};
     // gameRender forwards one painter-ordered draw-list
-    // ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z],...]})
+    // ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z,material,phase],...]})
     // to be rendered into /sevyn-game-<surfaceId> for the
     // SevynGameView surface. {ok:false,error} = no adapter/daemon
     // (fall back to RN Views, labeled); software:true = CPU
