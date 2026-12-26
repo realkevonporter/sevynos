@@ -334,6 +334,41 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   assert.equal(game.newCareer().wetQuality, 1);
 });
 
+check("buildings: facade styles x height tiers, no window smear", () => {
+  // City uses all six facade styles.
+  const styles = new Set(city.buildings.map((b) => b.variant));
+  assert.equal(styles.size, 6, `facade styles placed: ${[...styles]}`);
+  // Tier scale stays near 1 across the city height range.
+  for (let h = 11; h <= 68; h += 0.5) {
+    const tier = eng.buildingTierForHeight(h);
+    const scale = h / eng.buildingAuthoredHeight(tier);
+    assert.ok(scale > 0.7 && scale < 1.32, `height ${h} scale ${scale}`);
+  }
+  // Static scene references style/tier building models only,
+  // with Y-scale near 1 and both facings present.
+  const instances = game.buildStaticInstances(city, 0, 0);
+  const buildings = instances.filter((i) => i.model.includes("building-"));
+  assert.ok(buildings.length > 40, `buildings streamed: ${buildings.length}`);
+  for (const b of buildings) {
+    assert.ok(/building-[0-5]-[0-3]\.glb$/.test(b.model), b.model);
+    assert.ok(b.scale3[1] > 0.7 && b.scale3[1] < 1.32, `scaleY ${b.scale3[1]}`);
+  }
+  const facings = new Set(buildings.map((b) => Math.round((b.rotY || 0) * 10)));
+  assert.ok(facings.size >= 2, "both building facings present");
+  const tierModels = new Set(buildings.map((b) => b.model));
+  assert.ok(tierModels.size >= 10, `style/tier variety: ${tierModels.size}`);
+  // Quality 0 shrinks the prop stream but keeps buildings.
+  const fast = game.buildStaticInstances(city, 0, 0, 0);
+  assert.ok(fast.length < instances.length, "quality 0 fewer instances");
+  assert.equal(
+    fast.filter((i) => i.model.includes("building-")).length,
+    buildings.length,
+    "quality 0 keeps every building",
+  );
+  // Engine model list covers every streamed model file.
+  assert.equal(eng.UNDERGROUND_MODELS.length, 58);
+});
+
 // --- net ------------------------------------------------------------------
 check("net: pack/unpack roundtrip + ghost instances", () => {
   const career = game.newCareer();

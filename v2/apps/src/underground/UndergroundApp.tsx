@@ -750,7 +750,7 @@ export function UndergroundApp(): React.ReactElement {
             needStatic
               ? {
                   id: STATIC_ID,
-                  meshes: buildStaticInstances(city, focusVehicle.x, focusVehicle.z),
+                  meshes: buildStaticInstances(city, focusVehicle.x, focusVehicle.z, quality),
                 }
               : undefined,
             STATIC_ID,
@@ -987,7 +987,7 @@ export function UndergroundApp(): React.ReactElement {
             },
           },
           {
-            label: `Wet night realism: ${(career.wetQuality ?? 1) > 0 ? "On (rain, wet reflections, bloom)" : "Off (dry, faster)"}`,
+            label: `Wet night realism: ${(career.wetQuality ?? 1) > 0 ? "On (rain, wet reflections, bloom, full street detail)" : "Off (dry, faster, nearer props only)"}`,
             action: () => {
               career.wetQuality = (career.wetQuality ?? 1) > 0 ? 0 : 1;
               saveCareer();
