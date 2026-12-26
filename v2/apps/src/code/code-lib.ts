@@ -729,11 +729,76 @@ export interface SceneEntity {
     range?: number;
   };
   castShadow?: boolean;
+  /** Component: rigid body (engine physics pass). */
+  rigidBody?: RigidBodyComponent;
+  /** Component: collision shape (engine physics pass). */
+  collider?: ColliderComponent;
+  /** Component: joint to another entity by name. */
+  joint?: JointComponent;
+  /** Component: distance LOD (streaming pass). */
+  lod?: LodComponent;
+  /** Streaming cell id override; absent = derived from position
+   * and the scene's streaming.cellSize. */
+  cell?: string;
+}
+
+export type RigidBodyKind = "static" | "dynamic" | "kinematic";
+
+export interface RigidBodyComponent {
+  kind: RigidBodyKind;
+  mass?: number;
+  gravityScale?: number;
+  linearDamping?: number;
+  angularDamping?: number;
+  /** Start asleep; wakes on contact/impulse. */
+  sleeping?: boolean;
+}
+
+export type ColliderShape = "box" | "sphere" | "capsule";
+
+export interface ColliderComponent {
+  shape: ColliderShape;
+  /** Box: half extents [x,y,z]. Sphere: [radius,0,0].
+   * Capsule: [radius, halfHeight, 0] (Y axis). World units,
+   * multiplied by entity scale in the editor overlay. */
+  size?: [number, number, number];
+  /** Offset from the entity position (world units). */
+  offset?: [number, number, number];
+  friction?: number;
+  restitution?: number;
+  /** Sensor only: overlap events, no solver response. */
+  trigger?: boolean;
+}
+
+export type JointKind = "distance" | "ball" | "hinge";
+
+export interface JointComponent {
+  kind: JointKind;
+  /** Other entity's name. */
+  target: string;
+  /** Anchor offset from this entity's position. */
+  anchor?: [number, number, number];
+  /** Hinge/distance limits (radians / world units). */
+  limitMin?: number;
+  limitMax?: number;
+  /** Hinge motor target speed (rad/s); absent = no motor. */
+  motorSpeed?: number;
+}
+
+export interface LodComponent {
+  /** Full-detail model shown within `near` world units. */
+  near?: number;
+  /** Beyond `far` the entity is culled (or swaps to `model`). */
+  far?: number;
+  /** Optional low-detail model path swapped in past `near`. */
+  model?: string;
 }
 
 export interface SceneFile {
   name: string;
   entities: SceneEntity[];
+  /** Streaming world settings (cell grid over XZ). */
+  streaming?: { cellSize: number; budgetCells?: number };
 }
 
 export function parseSceneJson(text: string): { scene: SceneFile } | { error: string } {
@@ -765,6 +830,38 @@ export function parseSceneJson(text: string): { scene: SceneFile } | { error: st
       return { error: "entity " + i + " position must be [x,y,z] numbers" };
     if (raw.scale !== undefined && (typeof raw.scale !== "number" || raw.scale <= 0))
       return { error: "entity " + i + " scale must be a positive number" };
+    const num = (v: unknown): number | undefined =>
+      typeof v === "number" && isFinite(v) ? v : undefined;
+    const vec3 = (v: unknown): [number, number, number] | undefined =>
+      Array.isArray(v) &&
+      v.length === 3 &&
+      v.every((n) => typeof n === "number" && isFinite(n))
+        ? [v[0] as number, v[1] as number, v[2] as number]
+        : undefined;
+    const obj = (v: unknown): Record<string, unknown> | null =>
+      typeof v === "object" && v !== null ? (v as Record<string, unknown>) : null;
+    const rb = obj(raw.rigidBody);
+    if (rb !== null && !["static", "dynamic", "kinematic"].includes(String(rb.kind)))
+      return { error: "entity " + i + " rigidBody.kind must be static|dynamic|kinematic" };
+    if (
+      rb !== null &&
+      rb.mass !== undefined &&
+      (num(rb.mass) === undefined || (rb.mass as number) < 0)
+    )
+      return { error: "entity " + i + " rigidBody.mass must be a non-negative number" };
+    const col = obj(raw.collider);
+    if (col !== null && !["box", "sphere", "capsule"].includes(String(col.shape)))
+      return { error: "entity " + i + " collider.shape must be box|sphere|capsule" };
+    if (col !== null && col.size !== undefined && vec3(col.size) === undefined)
+      return { error: "entity " + i + " collider.size must be [x,y,z] numbers" };
+    const joint = obj(raw.joint);
+    if (joint !== null && !["distance", "ball", "hinge"].includes(String(joint.kind)))
+      return { error: "entity " + i + " joint.kind must be distance|ball|hinge" };
+    if (joint !== null && (typeof joint.target !== "string" || joint.target === ""))
+      return { error: "entity " + i + " joint.target must name another entity" };
+    const lod = obj(raw.lod);
+    const mat = obj(raw.material);
+    const light = obj(raw.light);
     entities.push({
       name: raw.name,
       model: typeof raw.model === "string" ? raw.model : undefined,
@@ -789,13 +886,94 @@ export function parseSceneJson(text: string): { scene: SceneFile } | { error: st
                   : undefined,
             }
           : undefined,
+      // material/light were dropped on load before the physics
+      // pass (load→save lost them); keep them round-tripping.
+      material:
+        mat === null
+          ? undefined
+          : {
+              tint:
+                Array.isArray(mat.tint) && mat.tint.length === 4
+                  ? (mat.tint as [number, number, number, number])
+                  : undefined,
+              metallic: num(mat.metallic),
+              roughness: num(mat.roughness),
+              emissive: vec3(mat.emissive),
+            },
+      light:
+        light === null || (light.kind !== "point" && light.kind !== "spot")
+          ? undefined
+          : {
+              kind: light.kind,
+              color: vec3(light.color),
+              intensity: num(light.intensity),
+              range: num(light.range),
+            },
       castShadow: typeof raw.castShadow === "boolean" ? raw.castShadow : undefined,
+      rigidBody:
+        rb === null
+          ? undefined
+          : {
+              kind: rb.kind as RigidBodyKind,
+              mass: num(rb.mass),
+              gravityScale: num(rb.gravityScale),
+              linearDamping: num(rb.linearDamping),
+              angularDamping: num(rb.angularDamping),
+              sleeping: typeof rb.sleeping === "boolean" ? rb.sleeping : undefined,
+            },
+      collider:
+        col === null
+          ? undefined
+          : {
+              shape: col.shape as ColliderShape,
+              size: vec3(col.size),
+              offset: vec3(col.offset),
+              friction: num(col.friction),
+              restitution: num(col.restitution),
+              trigger: typeof col.trigger === "boolean" ? col.trigger : undefined,
+            },
+      joint:
+        joint === null
+          ? undefined
+          : {
+              kind: joint.kind as JointKind,
+              target: joint.target as string,
+              anchor: vec3(joint.anchor),
+              limitMin: num(joint.limitMin),
+              limitMax: num(joint.limitMax),
+              motorSpeed: num(joint.motorSpeed),
+            },
+      lod:
+        lod === null
+          ? undefined
+          : {
+              near: num(lod.near),
+              far: num(lod.far),
+              model: typeof lod.model === "string" ? lod.model : undefined,
+            },
+      cell: typeof raw.cell === "string" ? raw.cell : undefined,
     });
   }
+  const streaming = ((): SceneFile["streaming"] => {
+    const s =
+      typeof root.streaming === "object" && root.streaming !== null
+        ? (root.streaming as Record<string, unknown>)
+        : null;
+    if (s === null || typeof s.cellSize !== "number" || !(s.cellSize > 0))
+      return undefined;
+    return {
+      cellSize: s.cellSize,
+      budgetCells:
+        typeof s.budgetCells === "number" && s.budgetCells > 0
+          ? Math.round(s.budgetCells)
+          : undefined,
+    };
+  })();
   return {
     scene: {
       name: typeof root.name === "string" ? root.name : "scene",
       entities,
+      streaming,
     },
   };
 }
@@ -885,13 +1063,38 @@ export function viewerFrameJson(
   });
 }
 
+/** Play-in-editor camera (shared by the frame and the JS-side
+ * debug overlay projection so they line up). */
+export const PLAY_CAMERA = {
+  eye: [0, 3.2, 9] as [number, number, number],
+  target: [0, 0.8, -6] as [number, number, number],
+  fov: 55,
+};
+
+export interface DebugToggles {
+  colliders: boolean;
+  joints: boolean;
+  cells: boolean;
+}
+
+export const NO_DEBUG: DebugToggles = {
+  colliders: false,
+  joints: false,
+  cells: false,
+};
+
 /** Scene play-in-editor frame: sky + ground quads + every
- * entity model at its inspector transform. */
+ * entity model at its inspector transform. Physics/LOD
+ * components ride each mesh entry for the daemon's physics +
+ * streaming pass (older daemons ignore unknown fields — the
+ * frame parser is lookup-based); debug toggles add projected
+ * overlay quads (see debugOverlayQuads). */
 export function sceneFrameJson(
   project: Project,
   scene: SceneFile,
   width: number,
   height: number,
+  debug: DebugToggles = NO_DEBUG,
 ): string {
   const meshes = scene.entities
     .filter((e) => e.model)
@@ -912,6 +1115,12 @@ export function sceneFrameJson(
           }
         : undefined,
       castShadow: e.castShadow ?? true,
+      name: e.name,
+      rigidBody: e.rigidBody,
+      collider: e.collider,
+      joint: e.joint,
+      lod: e.lod,
+      cell: e.cell ?? cellIdFor(scene, e),
     }));
   const points = scene.entities
     .filter((e) => e.light?.kind === "point")
@@ -937,9 +1146,11 @@ export function sceneFrameJson(
         2,
         0,
       ],
+      ...debugOverlayQuads(scene, debug, width, height),
     ],
-    camera3d: { eye: [0, 3.2, 9], target: [0, 0.8, -6], fov: 55 },
+    camera3d: PLAY_CAMERA,
     meshes,
+    streaming: scene.streaming,
     lights: {
       sun: { dir: [0.45, 0.85, 0.55], intensity: 2.6, shadow: true },
       ambient: {
@@ -955,10 +1166,14 @@ export function sceneFrameJson(
   });
 }
 
-/** Default scene shipped by the game template. */
+/** Default scene shipped by the game template. Coins carry
+ * rigidBody+collider+lod and the scene a streaming grid so the
+ * inspector, profiler and visual-debug toggles have real data
+ * on first open. */
 export function defaultSceneJson(): string {
   return sceneToJson({
     name: "main",
+    streaming: { cellSize: 16, budgetCells: 25 },
     entities: [
       {
         name: "coin",
@@ -966,6 +1181,9 @@ export function defaultSceneJson(): string {
         position: [0, 0.9, -8],
         rotationY: 0.5,
         scale: 1,
+        rigidBody: { kind: "dynamic", mass: 1 },
+        collider: { shape: "sphere", size: [0.5, 0, 0], friction: 0.4, restitution: 0.3 },
+        lod: { near: 30, far: 90 },
       },
       {
         name: "coin-2",
@@ -973,6 +1191,15 @@ export function defaultSceneJson(): string {
         position: [2.2, 0.9, -14],
         rotationY: 1.2,
         scale: 1,
+        rigidBody: { kind: "dynamic", mass: 1 },
+        collider: { shape: "sphere", size: [0.5, 0, 0], friction: 0.4, restitution: 0.3 },
+        lod: { near: 30, far: 90 },
+      },
+      {
+        name: "ground",
+        position: [0, -0.5, -10],
+        rigidBody: { kind: "static" },
+        collider: { shape: "box", size: [20, 0.5, 20], friction: 0.8 },
       },
     ],
   });
@@ -1201,4 +1428,672 @@ export function exportCommands(project: Project, assetPaths: string[]): string[]
   if (assetPaths.length > 0) commands.push(cookCommand(project, assetPaths));
   commands.push(buildCommand(project), verifyCommand(project));
   return commands;
+}
+
+// --- Editor upgrades (physics/streaming pass): component
+// inspector, hot reload, profiler, visual debugging, daemon
+// log. Pure functions; GamePanel drives them. Honest labels:
+// the daemon reply carries per-model stats today and may carry
+// a `stats` object from the physics/streaming pass — anything
+// not in the reply is measured JS-side or counted from the
+// scene, and the panel says which. ---
+
+export type ComponentName = "rigidBody" | "collider" | "joint" | "lod";
+
+/** Default component the inspector's Add buttons create. Joint
+ * defaults its target to the first other entity ("" when the
+ * scene has one entity — the inspector then asks for a target
+ * before saving; parseSceneJson refuses an empty target). */
+export function defaultComponent(
+  scene: SceneFile,
+  index: number,
+  component: ComponentName,
+): RigidBodyComponent | ColliderComponent | JointComponent | LodComponent {
+  if (component === "rigidBody") return { kind: "dynamic", mass: 1 };
+  if (component === "collider")
+    return { shape: "box", size: [0.5, 0.5, 0.5], friction: 0.5, restitution: 0 };
+  if (component === "lod") return { near: 30, far: 90 };
+  const other = scene.entities.find((_, i) => i !== index);
+  return { kind: "ball", target: other?.name ?? "" };
+}
+
+/** Add/replace (value) or remove (null) one component. */
+export function setComponent(
+  scene: SceneFile,
+  index: number,
+  component: ComponentName,
+  value:
+    | RigidBodyComponent
+    | ColliderComponent
+    | JointComponent
+    | LodComponent
+    | null,
+): SceneFile {
+  if (!scene.entities[index]) return scene;
+  const entities = scene.entities.map((e, i) => {
+    if (i !== index) return e;
+    const next: SceneEntity = { ...e };
+    if (component === "rigidBody")
+      next.rigidBody = (value as RigidBodyComponent | null) ?? undefined;
+    else if (component === "collider")
+      next.collider = (value as ColliderComponent | null) ?? undefined;
+    else if (component === "joint")
+      next.joint = (value as JointComponent | null) ?? undefined;
+    else next.lod = (value as LodComponent | null) ?? undefined;
+    return next;
+  });
+  return { ...scene, entities };
+}
+
+const COMPONENT_RANGES: Record<string, [number, number]> = {
+  mass: [0, 100000],
+  gravityScale: [-4, 4],
+  linearDamping: [0, 10],
+  angularDamping: [0, 10],
+  friction: [0, 4],
+  restitution: [0, 1],
+  limitMin: [-100, 100],
+  limitMax: [-100, 100],
+  motorSpeed: [-100, 100],
+  near: [0, 10000],
+  far: [0, 10000],
+};
+
+/** Inspector field edit on a component: numeric fields clamp to
+ * sane ranges, enum/boolean/string fields pass through only
+ * when the type matches. No component -> scene unchanged. */
+export function editComponentField(
+  scene: SceneFile,
+  index: number,
+  component: ComponentName,
+  field: string,
+  value: number | string | boolean,
+): SceneFile {
+  const entity = scene.entities[index];
+  const current = entity?.[component];
+  if (!entity || current === undefined) return scene;
+  const next: Record<string, unknown> = { ...current };
+  if (typeof value === "number") {
+    if (!isFinite(value)) return scene;
+    const range = COMPONENT_RANGES[field];
+    next[field] =
+      range === undefined
+        ? value
+        : Math.max(range[0], Math.min(range[1], value));
+  } else {
+    next[field] = value;
+  }
+  return setComponent(
+    scene,
+    index,
+    component,
+    next as RigidBodyComponent & ColliderComponent & JointComponent & LodComponent,
+  );
+}
+
+/** Collider size axis edit (size[axis], clamped positive). */
+export function editColliderSize(
+  scene: SceneFile,
+  index: number,
+  axis: 0 | 1 | 2,
+  value: number,
+): SceneFile {
+  const entity = scene.entities[index];
+  if (!entity?.collider || !isFinite(value)) return scene;
+  const size: [number, number, number] = [
+    ...(entity.collider.size ?? [0.5, 0.5, 0.5]),
+  ];
+  size[axis] = Math.max(0, Math.min(1000, value));
+  return setComponent(scene, index, "collider", { ...entity.collider, size });
+}
+
+/** Streaming cell id for an entity: explicit override, else the
+ * XZ grid cell at scene.streaming.cellSize, else null when the
+ * scene has no streaming grid. */
+export function cellIdFor(scene: SceneFile, entity: SceneEntity): string | null {
+  if (entity.cell !== undefined) return entity.cell;
+  const cellSize = scene.streaming?.cellSize;
+  if (cellSize === undefined || !(cellSize > 0)) return null;
+  const cx = Math.floor(entity.position[0] / cellSize);
+  const cz = Math.floor(entity.position[2] / cellSize);
+  return cx + "," + cz;
+}
+
+export interface SceneStats {
+  entities: number;
+  models: number;
+  bodies: number;
+  dynamicBodies: number;
+  colliders: number;
+  joints: number;
+  lodEntities: number;
+  /** Distinct streaming cells the scene's entities occupy. */
+  cells: number;
+}
+
+/** Counts from the scene itself — the profiler's honest
+ * fallback when the daemon reply has no stats object. */
+export function sceneStats(scene: SceneFile): SceneStats {
+  const cells = new Set<string>();
+  let models = 0,
+    bodies = 0,
+    dynamicBodies = 0,
+    colliders = 0,
+    joints = 0,
+    lodEntities = 0;
+  for (const e of scene.entities) {
+    if (e.model) models++;
+    if (e.rigidBody) {
+      bodies++;
+      if (e.rigidBody.kind === "dynamic") dynamicBodies++;
+    }
+    if (e.collider) colliders++;
+    if (e.joint) joints++;
+    if (e.lod) lodEntities++;
+    const cell = cellIdFor(scene, e);
+    if (cell !== null) cells.add(cell);
+  }
+  return {
+    entities: scene.entities.length,
+    models,
+    bodies,
+    dynamicBodies,
+    colliders,
+    joints,
+    lodEntities,
+    cells: cells.size,
+  };
+}
+
+// --- Visual debugging overlay ---
+// The daemon frame has no line primitive, so debug geometry is
+// projected JS-side with the play camera and drawn as dotted
+// screen-space quads in the same frame. Quads render under the
+// mesh pass, so overlay parts behind a model are occluded by
+// it (depth-honest, labeled in the panel).
+
+type Vec3 = [number, number, number];
+
+const sub3 = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot3 = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a: Vec3, b: Vec3): Vec3 => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+const norm3 = (a: Vec3): Vec3 => {
+  const len = Math.sqrt(dot3(a, a)) || 1;
+  return [a[0] / len, a[1] / len, a[2] / len];
+};
+
+/** Project a world point with the play camera. Returns screen
+ * [x, y] or null when behind the camera. fov is vertical. */
+export function projectPoint(
+  point: Vec3,
+  width: number,
+  height: number,
+  camera: { eye: Vec3; target: Vec3; fov: number } = PLAY_CAMERA,
+): [number, number] | null {
+  const forward = norm3(sub3(camera.target, camera.eye));
+  const right = norm3(cross3(forward, [0, 1, 0]));
+  const up = cross3(right, forward);
+  const rel = sub3(point, camera.eye);
+  const depth = dot3(rel, forward);
+  if (depth <= 0.05) return null;
+  const tanHalf = Math.tan(((camera.fov / 2) * Math.PI) / 180);
+  const aspect = width / Math.max(1, height);
+  const ndcX = dot3(rel, right) / (depth * tanHalf * aspect);
+  const ndcY = dot3(rel, up) / (depth * tanHalf);
+  return [((ndcX + 1) / 2) * width, ((1 - ndcY) / 2) * height];
+}
+
+export type OverlayQuad = [
+  number,
+  number,
+  number,
+  number,
+  string,
+  number,
+  number,
+  number,
+  number,
+];
+
+const MAX_DEBUG_QUADS = 3000; // daemon MAX_QUADS is 4096
+
+function segmentQuads(
+  a: Vec3,
+  b: Vec3,
+  color: string,
+  width: number,
+  height: number,
+  out: OverlayQuad[],
+): void {
+  const pa = projectPoint(a, width, height);
+  const pb = projectPoint(b, width, height);
+  if (pa === null || pb === null) return;
+  const dist = Math.hypot(pb[0] - pa[0], pb[1] - pa[1]);
+  const steps = Math.max(1, Math.min(120, Math.round(dist / 5)));
+  for (let i = 0; i <= steps && out.length < MAX_DEBUG_QUADS; i++) {
+    const t = i / steps;
+    const x = pa[0] + (pb[0] - pa[0]) * t;
+    const y = pa[1] + (pb[1] - pa[1]) * t;
+    if (x < -4 || y < -4 || x > width + 4 || y > height + 4) continue;
+    out.push([Math.round(x) - 1, Math.round(y) - 1, 3, 3, color, 0, 50, 4, 0]);
+  }
+}
+
+function colliderSegments(entity: SceneEntity): [Vec3, Vec3][] {
+  const col = entity.collider;
+  if (!col) return [];
+  const s = entity.scale ?? 1;
+  const off = col.offset ?? [0, 0, 0];
+  const center: Vec3 = [
+    entity.position[0] + off[0],
+    entity.position[1] + off[1],
+    entity.position[2] + off[2],
+  ];
+  const size = col.size ?? [0.5, 0.5, 0.5];
+  const segments: [Vec3, Vec3][] = [];
+  if (col.shape === "box") {
+    const hx = size[0] * s,
+      hy = size[1] * s,
+      hz = size[2] * s;
+    const corners: Vec3[] = [];
+    for (const sx of [-1, 1])
+      for (const sy of [-1, 1])
+        for (const sz of [-1, 1])
+          corners.push([center[0] + sx * hx, center[1] + sy * hy, center[2] + sz * hz]);
+    const edges: [number, number][] = [
+      [0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3],
+      [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7],
+    ];
+    for (const [a, b] of edges) segments.push([corners[a], corners[b]]);
+    return segments;
+  }
+  // Sphere: 3 great circles. Capsule: side lines + end circles
+  // (radius size[0], half-height size[1] along Y).
+  const radius = Math.max(0.01, size[0] * s);
+  const halfHeight = col.shape === "capsule" ? Math.max(0, size[1] * s) : 0;
+  const circle = (cy: number, plane: "xz" | "xy" | "zy"): void => {
+    const n = 20;
+    let prev: Vec3 | null = null;
+    for (let i = 0; i <= n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const p: Vec3 =
+        plane === "xz"
+          ? [center[0] + Math.cos(a) * radius, cy, center[2] + Math.sin(a) * radius]
+          : plane === "xy"
+            ? [center[0] + Math.cos(a) * radius, cy + Math.sin(a) * radius, center[2]]
+            : [center[0], cy + Math.sin(a) * radius, center[2] + Math.cos(a) * radius];
+      if (prev !== null) segments.push([prev, p]);
+      prev = p;
+    }
+  };
+  if (col.shape === "sphere") {
+    circle(center[1], "xz");
+    circle(center[1], "xy");
+    circle(center[1], "zy");
+  } else {
+    circle(center[1] + halfHeight, "xz");
+    circle(center[1] - halfHeight, "xz");
+    circle(center[1] + halfHeight, "xy");
+    circle(center[1] - halfHeight, "xy");
+    for (const sx of [-1, 1]) {
+      segments.push([
+        [center[0] + sx * radius, center[1] - halfHeight, center[2]],
+        [center[0] + sx * radius, center[1] + halfHeight, center[2]],
+      ]);
+      segments.push([
+        [center[0], center[1] - halfHeight, center[2] + sx * radius],
+        [center[0], center[1] + halfHeight, center[2] + sx * radius],
+      ]);
+    }
+  }
+  return segments;
+}
+
+/** Debug overlay quads for the play frame: collider wireframes
+ * (green; trigger = yellow), joint anchors + link lines
+ * (magenta), streaming cell bounds on the ground plane (cyan).
+ * Empty when every toggle is off. */
+export function debugOverlayQuads(
+  scene: SceneFile,
+  debug: DebugToggles,
+  width: number,
+  height: number,
+): OverlayQuad[] {
+  if (!debug.colliders && !debug.joints && !debug.cells) return [];
+  const out: OverlayQuad[] = [];
+  if (debug.colliders) {
+    for (const e of scene.entities) {
+      const color = e.collider?.trigger ? "#ffd43b" : "#51cf66";
+      for (const [a, b] of colliderSegments(e))
+        segmentQuads(a, b, color, width, height, out);
+    }
+  }
+  if (debug.joints) {
+    const byName = new Map(scene.entities.map((e) => [e.name, e]));
+    for (const e of scene.entities) {
+      if (!e.joint) continue;
+      const anchor: Vec3 = [
+        e.position[0] + (e.joint.anchor?.[0] ?? 0),
+        e.position[1] + (e.joint.anchor?.[1] ?? 0),
+        e.position[2] + (e.joint.anchor?.[2] ?? 0),
+      ];
+      const r = 0.18;
+      const cross: [Vec3, Vec3][] = [
+        [
+          [anchor[0] - r, anchor[1], anchor[2]],
+          [anchor[0] + r, anchor[1], anchor[2]],
+        ],
+        [
+          [anchor[0], anchor[1] - r, anchor[2]],
+          [anchor[0], anchor[1] + r, anchor[2]],
+        ],
+        [
+          [anchor[0], anchor[1], anchor[2] - r],
+          [anchor[0], anchor[1], anchor[2] + r],
+        ],
+      ];
+      for (const [a, b] of cross)
+        segmentQuads(a, b, "#f06595", width, height, out);
+      const target = byName.get(e.joint.target);
+      if (target) segmentQuads(anchor, target.position, "#f06595", width, height, out);
+    }
+  }
+  if (debug.cells && scene.streaming) {
+    const cellSize = scene.streaming.cellSize;
+    const seen = new Set<string>();
+    for (const e of scene.entities) {
+      const cell = cellIdFor(scene, e);
+      if (cell === null || seen.has(cell)) continue;
+      seen.add(cell);
+      const [cx, cz] = cell.split(",").map((v) => parseInt(v, 10));
+      if (!isFinite(cx) || !isFinite(cz)) continue; // explicit ids need not be grid coords
+      const x0 = cx * cellSize,
+        z0 = cz * cellSize,
+        x1 = x0 + cellSize,
+        z1 = z0 + cellSize;
+      const corners: Vec3[] = [
+        [x0, 0.02, z0],
+        [x1, 0.02, z0],
+        [x1, 0.02, z1],
+        [x0, 0.02, z1],
+      ];
+      for (let i = 0; i < 4; i++)
+        segmentQuads(corners[i], corners[(i + 1) % 4], "#22b8cf", width, height, out);
+    }
+  }
+  return out;
+}
+
+/** Raycast probe against scene colliders (JS-side, editor
+ * only): nearest hit along origin+dir. Box = AABB slab test,
+ * sphere/capsule = bounding sphere. Labeled approximate in
+ * the panel — the daemon owns real physics queries. */
+export function raycastColliders(
+  scene: SceneFile,
+  origin: Vec3,
+  dir: Vec3,
+): { entity: string; distance: number; point: Vec3 } | null {
+  const d = norm3(dir);
+  let best: { entity: string; distance: number; point: Vec3 } | null = null;
+  for (const e of scene.entities) {
+    const col = e.collider;
+    if (!col) continue;
+    const s = e.scale ?? 1;
+    const off = col.offset ?? [0, 0, 0];
+    const center: Vec3 = [
+      e.position[0] + off[0],
+      e.position[1] + off[1],
+      e.position[2] + off[2],
+    ];
+    const size = col.size ?? [0.5, 0.5, 0.5];
+    let t: number | null = null;
+    if (col.shape === "box") {
+      let tMin = 0,
+        tMax = Infinity;
+      for (let axis = 0; axis < 3; axis++) {
+        const half = size[axis] * s;
+        const lo = center[axis] - half,
+          hi = center[axis] + half;
+        if (Math.abs(d[axis]) < 1e-9) {
+          if (origin[axis] < lo || origin[axis] > hi) {
+            tMin = Infinity;
+            break;
+          }
+        } else {
+          let t1 = (lo - origin[axis]) / d[axis];
+          let t2 = (hi - origin[axis]) / d[axis];
+          if (t1 > t2) [t1, t2] = [t2, t1];
+          tMin = Math.max(tMin, t1);
+          tMax = Math.min(tMax, t2);
+          if (tMin > tMax) break;
+        }
+      }
+      if (tMin !== Infinity && tMin <= tMax) t = tMin;
+    } else {
+      const radius =
+        col.shape === "capsule"
+          ? Math.max(size[0], size[1] + size[0]) * s
+          : Math.max(0.01, size[0] * s);
+      const rel = sub3(origin, center);
+      const b = dot3(rel, d);
+      const c = dot3(rel, rel) - radius * radius;
+      const disc = b * b - c;
+      if (disc >= 0) {
+        const hit = -b - Math.sqrt(disc);
+        if (hit >= 0) t = hit;
+      }
+    }
+    if (t !== null && (best === null || t < best.distance)) {
+      best = {
+        entity: e.name,
+        distance: Math.round(t * 100) / 100,
+        point: [
+          origin[0] + d[0] * t,
+          origin[1] + d[1] * t,
+          origin[2] + d[2] * t,
+        ],
+      };
+    }
+  }
+  return best;
+}
+
+// --- Profiler ---
+
+export interface DaemonStats {
+  frameMs?: number;
+  drawCalls?: number;
+  residentCells?: number;
+  residentModels?: number;
+  physicsBodies?: number;
+  physicsStepMs?: number;
+}
+
+/** Read the optional `stats` object from a gameRender reply
+ * (physics/streaming daemon pass). Null when absent — the
+ * profiler then shows JS-measured + scene-counted numbers,
+ * labeled as such, never dressed as daemon numbers. */
+export function parseDaemonStats(reply: unknown): DaemonStats | null {
+  if (typeof reply !== "object" || reply === null) return null;
+  const stats = (reply as Record<string, unknown>).stats;
+  if (typeof stats !== "object" || stats === null) return null;
+  const raw = stats as Record<string, unknown>;
+  const pick = (key: string): number | undefined =>
+    typeof raw[key] === "number" && isFinite(raw[key] as number)
+      ? (raw[key] as number)
+      : undefined;
+  const out: DaemonStats = {
+    frameMs: pick("frameMs"),
+    drawCalls: pick("drawCalls"),
+    residentCells: pick("residentCells"),
+    residentModels: pick("residentModels"),
+    physicsBodies: pick("physicsBodies"),
+    physicsStepMs: pick("physicsStepMs"),
+  };
+  return Object.values(out).some((v) => v !== undefined) ? out : null;
+}
+
+/** Rolling JS frame-time samples (gameRender call duration). */
+export function pushFrameSample(samples: number[], ms: number, cap = 60): number[] {
+  const next = [...samples, ms];
+  return next.length > cap ? next.slice(next.length - cap) : next;
+}
+
+export function frameSampleSummary(samples: number[]): {
+  avgMs: number;
+  maxMs: number;
+  fps: number;
+} | null {
+  if (samples.length === 0) return null;
+  const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
+  return {
+    avgMs: Math.round(avg * 10) / 10,
+    maxMs: Math.round(Math.max(...samples) * 10) / 10,
+    fps: avg > 0 ? Math.round(1000 / avg) : 0,
+  };
+}
+
+/** Profiler lines with provenance on every number. */
+export function profilerLines(input: {
+  daemon: DaemonStats | null;
+  jsSamples: number[];
+  scene: SceneStats | null;
+  modelTris: number | null;
+}): string[] {
+  const lines: string[] = [];
+  const js = frameSampleSummary(input.jsSamples);
+  if (input.daemon?.frameMs !== undefined)
+    lines.push("Frame " + input.daemon.frameMs.toFixed(2) + " ms (daemon)");
+  else if (js !== null)
+    lines.push(
+      "Frame " + js.avgMs + " ms avg / " + js.maxMs + " max · ~" + js.fps +
+        " fps (JS-measured gameRender call; daemon stats not in reply)",
+    );
+  else lines.push("Frame — (play the scene to measure)");
+  if (input.daemon?.drawCalls !== undefined)
+    lines.push("Draw calls " + input.daemon.drawCalls + " (daemon)");
+  else if (input.scene !== null)
+    lines.push(
+      "Draw calls ~" + input.scene.models +
+        " mesh instances (scene count; daemon draw calls not in reply)",
+    );
+  if (input.modelTris !== null)
+    lines.push("Triangles " + input.modelTris + " (daemon model stats, selected/first model)");
+  if (input.daemon?.residentCells !== undefined)
+    lines.push("Resident cells " + input.daemon.residentCells + " (daemon)");
+  else if (input.scene !== null)
+    lines.push("Streaming cells " + input.scene.cells + " occupied (scene count)");
+  if (input.daemon?.residentModels !== undefined)
+    lines.push("Resident models " + input.daemon.residentModels + " (daemon)");
+  if (input.daemon?.physicsBodies !== undefined)
+    lines.push(
+      "Physics bodies " + input.daemon.physicsBodies + " (daemon)" +
+        (input.daemon.physicsStepMs !== undefined
+          ? " · step " + input.daemon.physicsStepMs.toFixed(2) + " ms (daemon)"
+          : ""),
+    );
+  else if (input.scene !== null)
+    lines.push(
+      "Physics bodies " + input.scene.bodies + " (" + input.scene.dynamicBodies +
+        " dynamic, " + input.scene.colliders + " colliders, " + input.scene.joints +
+        " joints — scene count; step ms needs daemon stats)",
+    );
+  return lines;
+}
+
+// --- Hot reload + file stat ---
+
+export function scenePath(project: Project): string {
+  return project.dir + "/assets/scenes/main.scene.json";
+}
+
+export interface FileStat {
+  size: number;
+  mtime: number;
+  type: string;
+  path: string;
+}
+
+/** Parse `sevyn files stat` output: size TAB mtime TAB type
+ * TAB path per line (size -1 = missing). */
+export function parseStatOutput(out: string): FileStat[] {
+  const stats: FileStat[] = [];
+  for (const line of out.split("\n")) {
+    const parts = line.split("\t");
+    if (parts.length < 4) continue;
+    const size = parseInt(parts[0], 10);
+    const mtime = parseInt(parts[1], 10);
+    if (!isFinite(size) || !isFinite(mtime)) continue;
+    stats.push({ size, mtime, type: parts[2], path: parts.slice(3).join("\t") });
+  }
+  return stats;
+}
+
+/** One stat call for many paths (asset sizes + scene watch). */
+export function statManyCommand(paths: string[]): string {
+  return "sevyn files stat " + paths.join(" ");
+}
+
+/** Hot-reload change key: size+mtime (mtime is seconds, so a
+ * same-second same-size edit can slip — the manual Reload
+ * button covers that, labeled in the panel). */
+export function statKey(stat: FileStat | undefined): string {
+  return stat === undefined ? "" : stat.size + ":" + stat.mtime;
+}
+
+/** Apply a reloaded scene preserving the selection by entity
+ * name (camera is the fixed play camera, so it never moves). */
+export function mergeHotReload(
+  reloaded: SceneFile,
+  selectedName: string | null,
+): { scene: SceneFile; entityIndex: number } {
+  const found =
+    selectedName === null
+      ? -1
+      : reloaded.entities.findIndex((e) => e.name === selectedName);
+  return { scene: reloaded, entityIndex: found >= 0 ? found : 0 };
+}
+
+// --- Daemon crash/log panel ---
+
+/** sevyn-gamed supervisor log (init redirects daemon stdout/
+ * stderr here; survives reboot). */
+export const GAMED_LOG_PATH = "/data/logs/sevyn-gamed.log";
+
+export function gamedLogLinesCommand(): string {
+  return "sevyn files lines " + GAMED_LOG_PATH;
+}
+
+/** Ranged cat for the log tail (plain cat caps at 64 KB from
+ * the start, which would hide the newest lines). */
+export function gamedLogTailCommand(totalLines: number, tail = 40): string {
+  const start = Math.max(1, totalLines - tail + 1);
+  return "sevyn files cat " + GAMED_LOG_PATH + " " + start + " " + tail;
+}
+
+export function tailLines(text: string, count: number): string[] {
+  const lines = text.split("\n").filter((l) => l.trim() !== "");
+  return lines.slice(Math.max(0, lines.length - count));
+}
+
+/** Last line that looks like a failure, or null. */
+export function lastErrorLine(text: string): string | null {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/error|panic|failed|exited rc=[1-9]|respawn/i.test(lines[i]))
+      return lines[i].trim();
+  }
+  return null;
+}
+
+/** Asset-row size label from a stat entry. */
+export function formatBytes(size: number): string {
+  if (size < 0) return "missing";
+  if (size < 1024) return size + " B";
+  if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+  return (size / (1024 * 1024)).toFixed(1) + " MB";
 }

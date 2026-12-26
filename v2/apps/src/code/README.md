@@ -82,3 +82,29 @@ renders and wires `cli.exec`.
 - `manifest.json` — bundle identity.
 - Copied support: `tokens.js/.d.ts`, `theme.ts`, `icons.ts`,
   `cli.ts`, `react-native.d.ts`, `sevyn-global.d.ts`.
+
+## 0.6.0 — physics/streaming editor upgrades
+
+Game panel (`GamePanel.tsx`, logic in `code-lib.ts`, tested by
+`v2/apps/test/code-lib-test.mjs`):
+
+- Scene components: `rigidBody` (static/dynamic/kinematic, mass,
+  gravity scale, damping, sleeping), `collider`
+  (box/sphere/capsule, size, friction, restitution, trigger),
+  `joint` (distance/ball/hinge, target, limits, motor), `lod`
+  (near/far), scene `streaming` grid (cellSize/budgetCells).
+  Inspector edits them; components ride the play frame to
+  sevyn-gamed (older daemons ignore unknown fields).
+- Hot reload: while playing, polls `main.scene.json`
+  size+mtime every 1s and re-reads on change, preserving the
+  selection; manual Reload button covers same-second edits.
+- Profiler: daemon `stats` object when the gameRender reply
+  carries one; otherwise JS-measured frame time + scene counts,
+  labeled per line.
+- Visual debug: collider wireframes, joint anchors, streaming
+  cell bounds projected into the play frame (quad pass, so
+  occluded behind models), plus a JS raycast probe.
+- Daemon log panel: tail of `/data/logs/sevyn-gamed.log` via
+  `sevyn files lines` + ranged `cat`, last error surfaced.
+- Asset browser shows kind + size; model preview is the viewer
+  (no fake texture thumbnails).

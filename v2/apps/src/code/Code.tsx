@@ -142,7 +142,7 @@ export function Code(): React.ReactElement {
   const [logs, setLogs] = React.useState<LogEntry[]>([
     {
       kind: "note",
-      text: "Sevyn Code 0.4.0 — editor-first workbench, game tools (glTF viewer/assets/scene/play), Dev watch + Logs.",
+      text: "Sevyn Code 0.6.0 — editor-first workbench, game tools (glTF viewer/assets/scene/play, physics/streaming inspector, hot reload, profiler, visual debug), Dev watch + Logs.",
     },
   ]);
   const [problems, setProblems] = React.useState<Problem[]>([]);
@@ -547,8 +547,9 @@ export function Code(): React.ReactElement {
         }}
       >
         <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
-          0.4.0 — Editor-first workbench + Game panel: glTF model viewer,
-          asset browser/cook, scene inspector, play-in-editor on the wgpu
+          0.6.0 — Editor-first workbench + Game panel: glTF model viewer,
+          asset browser/cook, scene + physics/streaming inspector, hot
+          reload, profiler, visual debug, play-in-editor on the wgpu
           surface. Fallback editor stays one tap away.
         </Text>
       </View>
