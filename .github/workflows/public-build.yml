@@ -228,9 +228,23 @@ jobs:
             grep -qx "$f" /tmp/boot-list.txt || { echo "error: missing $f in boot initramfs" >&2; exit 1; }
           done
           grep -q "sevyn-boot-modules.txt" /tmp/boot-list.txt || { echo "error: boot initramfs lacks storage module manifest" >&2; exit 1; }
-          grep -Eq 'nvme\.ko$' /tmp/boot-list.txt || { echo "error: boot initramfs lacks nvme module" >&2; exit 1; }
-          # ext4/virtio-blk are built into the Ubuntu generic
-          # kernel, not modules; nvme above is the module canary.
+          # The whole NVMe chain, not just nvme.ko: the 2026-12-26
+          # GF65 hang was nvme.ko present, nvme-auth missing, so
+          # nvme-core failed unknown-symbol and no NVMe device
+          # appeared. ext4/virtio-blk are built into the Ubuntu
+          # generic kernel, not modules.
+          for m in nvme-auth nvme-core nvme; do
+            grep -Eq "/$m\.ko$" /tmp/boot-list.txt || { echo "error: boot initramfs lacks $m module (NVMe chain broken)" >&2; exit 1; }
+          done
+          # Dependency closure of the packed subset, re-proven here
+          # on the exact artifact that publishes (modinfo depends
+          # vs the runner's kernel tree; manifest extracted from
+          # the packed initramfs, every entry asserted present).
+          mkdir -p /tmp/boot-manifest
+          (cd /tmp/boot-manifest && zstd -dc "$GITHUB_WORKSPACE/v2/image/build/boot-initramfs.cpio.gz" | cpio -idm --quiet 'lib/modules/*/sevyn-boot-modules.txt')
+          BOOT_MANIFEST="$(find /tmp/boot-manifest -name sevyn-boot-modules.txt | head -n 1)"
+          KVER="$(basename "$(dirname "$BOOT_MANIFEST")")"
+          python3 v2/image/check-boot-modules.py --sysroot / --kver "$KVER" --manifest "$BOOT_MANIFEST" --cpio-list /tmp/boot-list.txt
           if grep -q "usr/share/sevyn/shell" /tmp/boot-list.txt; then
             echo "error: boot initramfs carries shell payload (rootfs leaked into boot image)" >&2; exit 1
           fi
@@ -242,6 +256,16 @@ jobs:
               print("error: boot initramfs at/over 100 MiB hard gate", file=sys.stderr)
               sys.exit(1)
           EOF
+      - name: NVMe-only boot assert (no virtio fallback)
+        run: |
+          # Boot the packed boot-initramfs with the data disk on
+          # NVMe ONLY and assert boot-init loads the NVMe modules,
+          # mounts the data partition from /dev/nvme*, unpacks the
+          # rootfs and reaches switch_root. CI previously booted
+          # data over virtio, which hid the missing nvme-auth that
+          # hung the GF65 (2026-12-26). Fail-closed: a nightly that
+          # cannot boot from NVMe never publishes.
+          sh v2/image/nvme-boot-check.sh v2/image/build
       - name: Prepare v2 nightly artifacts
         run: |
           cd v2/image/build
