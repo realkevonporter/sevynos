@@ -1,0 +1,1561 @@
+// Sevyn Underground — pure game logic (2026-12-26).
+// Original street racer: no EA IP, names, cars, tracks, music
+// or assets. Physics/city come from the Sevyn game engine
+// (@sevynos/game-engine vehicle + city mirrors); this file owns
+// career/economy, race modes, AI racers, traffic, scene
+// instance building and net packing. No React Native imports —
+// unit-tested in v2/apps/test/underground-test.js.
+
+import {
+  CITY_HALF,
+  CITY_PITCH,
+  LANE_OFFSET,
+  Material,
+  STOCK_VEHICLE_SPEC,
+  VEHICLE_FIXED_DT,
+  circuitRoute,
+  cityCollisionBoxes,
+  cityGroundHeight,
+  collideVehicleAabbs,
+  collideVehicles,
+  dragRoute,
+  driftRoute,
+  generateCity,
+  isNearMiss,
+  modelAssetPath,
+  nearestLine,
+  newVehicle,
+  roadLine,
+  sprintRoute,
+  stepVehicle,
+  vehicleForward,
+  vehicleLocalVelocity,
+  vehicleRight,
+  vehicleSpeed,
+  type Camera3d,
+  type Checkpoint,
+  type City,
+  type MeshInstance,
+  type Quad,
+  type SceneLights,
+  type Vehicle,
+  type VehicleInput,
+  type VehicleSpec,
+} from "@sevynos/game-engine";
+
+export const APP_ID = "underground";
+
+// ------------------------------------------------------------------
+// Cars, paint, parts (all original names/designs)
+// ------------------------------------------------------------------
+
+export interface CarDef {
+  id: string;
+  name: string;
+  model: string;
+  price: number;
+  blurb: string;
+  spec: VehicleSpec;
+}
+
+export const CARS: CarDef[] = [
+  {
+    id: "hatch",
+    name: "Kite Hatch",
+    model: "car-hatch.glb",
+    price: 0,
+    blurb: "Light, eager, forgiving. The car you start with.",
+    spec: { ...STOCK_VEHICLE_SPEC, engineAccel: 15.5, grip: 7.8, mass: 0.92 },
+  },
+  {
+    id: "coupe",
+    name: "Vandal Coupe",
+    model: "car-coupe.glb",
+    price: 8500,
+    blurb: "Low and loose. Drifts if you look at it wrong.",
+    spec: {
+      ...STOCK_VEHICLE_SPEC,
+      engineAccel: 17.5,
+      grip: 7.1,
+      topSpeedScale: 1.04,
+      mass: 1.0,
+    },
+  },
+  {
+    id: "sedan",
+    name: "Regal Sedan",
+    model: "car-sedan.glb",
+    price: 16000,
+    blurb: "Heavy, planted, fast in a straight line.",
+    spec: {
+      ...STOCK_VEHICLE_SPEC,
+      engineAccel: 18.5,
+      grip: 8.2,
+      topSpeedScale: 1.08,
+      brakeAccel: 26,
+      mass: 1.18,
+    },
+  },
+];
+
+export interface PaintDef {
+  name: string;
+  hex: string;
+  rgb: [number, number, number];
+}
+
+const paint = (name: string, hex: string): PaintDef => ({
+  name,
+  hex,
+  rgb: [
+    parseInt(hex.slice(1, 3), 16) / 255,
+    parseInt(hex.slice(3, 5), 16) / 255,
+    parseInt(hex.slice(5, 7), 16) / 255,
+  ],
+});
+
+export const PAINTS: PaintDef[] = [
+  paint("Midnight Blue", "#1d4ed8"),
+  paint("Signal Red", "#dc2626"),
+  paint("Taxi Yellow", "#facc15"),
+  paint("Mint", "#34d399"),
+  paint("Ultraviolet", "#7c3aed"),
+  paint("Hot Pink", "#ec4899"),
+  paint("Tangerine", "#f97316"),
+  paint("Pearl White", "#f8fafc"),
+  paint("Graphite", "#334155"),
+  paint("British Green", "#166534"),
+  paint("Cyan Pop", "#06b6d4"),
+  paint("Wine", "#881337"),
+];
+
+export const NEONS: PaintDef[] = [
+  paint("Ice Cyan", "#22d3ee"),
+  paint("Magenta", "#e879f9"),
+  paint("Lime", "#a3e635"),
+  paint("Amber", "#fbbf24"),
+  paint("Violet", "#8b5cf6"),
+  paint("Redline", "#ef4444"),
+  paint("Ice White", "#e0f2fe"),
+  paint("Off", "#000000"),
+];
+
+export const WHEEL_STYLES = ["Five-Spoke", "Mesh", "Dish"] as const;
+export const SPOILERS = ["None", "Lip", "GT Wing"] as const;
+
+export type UpgradeKind = "engine" | "tires" | "nitro" | "weight";
+export const UPGRADE_KINDS: UpgradeKind[] = ["engine", "tires", "nitro", "weight"];
+export const UPGRADE_NAMES: Record<UpgradeKind, string> = {
+  engine: "Engine",
+  tires: "Tires",
+  nitro: "Nitro",
+  weight: "Weight Reduction",
+};
+export const UPGRADE_PRICES = [0, 1200, 3200, 7000];
+export const MAX_UPGRADE_TIER = 3;
+
+export interface CarSetup {
+  paint: number;
+  neon: number;
+  wheel: number;
+  rim: number;
+  spoiler: number;
+  upgrades: Record<UpgradeKind, number>;
+}
+
+export function defaultSetup(): CarSetup {
+  return {
+    paint: 0,
+    neon: 0,
+    wheel: 0,
+    rim: 7,
+    spoiler: 0,
+    upgrades: { engine: 0, tires: 0, nitro: 0, weight: 0 },
+  };
+}
+
+/** Apply garage upgrades to a car's stock spec. */
+export function applyUpgrades(car: CarDef, setup: CarSetup): VehicleSpec {
+  const u = setup.upgrades;
+  return {
+    ...car.spec,
+    engineAccel: car.spec.engineAccel * (1 + u.engine * 0.09),
+    topSpeedScale: car.spec.topSpeedScale * (1 + u.engine * 0.025),
+    grip: car.spec.grip * (1 + u.tires * 0.08),
+    brakeAccel: car.spec.brakeAccel * (1 + u.tires * 0.06),
+    nitroAccel: car.spec.nitroAccel * (1 + u.nitro * 0.18),
+    nitroCapacity: car.spec.nitroCapacity * (1 + u.nitro * 0.35),
+    mass: car.spec.mass * (1 - u.weight * 0.05),
+  };
+}
+
+// ------------------------------------------------------------------
+// Career / economy (in-game credits only, local save — no real
+// money, no payments, no network economy)
+// ------------------------------------------------------------------
+
+export interface Career {
+  version: 1;
+  cash: number;
+  rep: number;
+  ownedCars: string[];
+  currentCar: string;
+  setups: Record<string, CarSetup>;
+  /** event id -> best finishing position (1 = won) or drift score. */
+  eventBest: Record<string, number>;
+  shards: number[];
+  wins: number;
+  races: number;
+  bestDrift: number;
+  manualShift: boolean;
+  muted: boolean;
+}
+
+export function newCareer(): Career {
+  return {
+    version: 1,
+    cash: 1500,
+    rep: 0,
+    ownedCars: ["hatch"],
+    currentCar: "hatch",
+    setups: { hatch: defaultSetup() },
+    eventBest: {},
+    shards: [],
+    wins: 0,
+    races: 0,
+    bestDrift: 0,
+    manualShift: false,
+    muted: false,
+  };
+}
+
+export function careerLevel(career: Career): number {
+  return 1 + Math.floor(Math.sqrt(career.rep / 120));
+}
+
+export function setupFor(career: Career, carId: string): CarSetup {
+  if (!career.setups[carId]) career.setups[carId] = defaultSetup();
+  return career.setups[carId];
+}
+
+export function carById(id: string): CarDef {
+  return CARS.find((c) => c.id === id) ?? CARS[0];
+}
+
+/** Buy/equip helpers return an error string or null on success. */
+export function buyCar(career: Career, carId: string): string | null {
+  const car = carById(carId);
+  if (career.ownedCars.includes(carId)) {
+    career.currentCar = carId;
+    setupFor(career, carId);
+    return null;
+  }
+  if (career.cash < car.price) return "Not enough credits";
+  career.cash -= car.price;
+  career.ownedCars.push(carId);
+  career.currentCar = carId;
+  setupFor(career, carId);
+  return null;
+}
+
+export function buyUpgrade(career: Career, kind: UpgradeKind): string | null {
+  const setup = setupFor(career, career.currentCar);
+  const tier = setup.upgrades[kind];
+  if (tier >= MAX_UPGRADE_TIER) return "Already max tier";
+  const price = UPGRADE_PRICES[tier + 1];
+  if (career.cash < price) return "Not enough credits";
+  career.cash -= price;
+  setup.upgrades[kind] = tier + 1;
+  return null;
+}
+
+export const PAINT_PRICE = 250;
+export const NEON_PRICE = 400;
+export const WHEEL_PRICE = 600;
+export const SPOILER_PRICE = 900;
+
+export function serializeCareer(career: Career): string {
+  const json = JSON.stringify(career);
+  // base64url so the value survives `sevyn settings set` intact.
+  let binary = "";
+  for (let i = 0; i < json.length; i++) binary += String.fromCharCode(json.charCodeAt(i) & 0xff);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function deserializeCareer(encoded: string): Career | null {
+  try {
+    const b64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+    const binary = atob(b64);
+    const parsed = JSON.parse(binary) as Career;
+    if (parsed.version !== 1 || typeof parsed.cash !== "number") return null;
+    const career = { ...newCareer(), ...parsed };
+    if (!career.ownedCars.includes(career.currentCar)) career.currentCar = "hatch";
+    setupFor(career, career.currentCar);
+    return career;
+  } catch {
+    return null;
+  }
+}
+
+// btoa/atob exist in Hermes; declare for the type checker.
+declare function btoa(data: string): string;
+declare function atob(data: string): string;
+
+// ------------------------------------------------------------------
+// Events
+// ------------------------------------------------------------------
+
+export type RaceMode = "circuit" | "sprint" | "drift" | "drag";
+
+export interface RaceEvent {
+  id: string;
+  name: string;
+  mode: RaceMode;
+  laps: number;
+  aiCount: number;
+  /** AI skill 0..1 (throttle/line quality + car spec scale). */
+  aiSkill: number;
+  /** Base payout for winning; positions scale down from it. */
+  reward: number;
+  repReward: number;
+  /** Career level required. */
+  levelReq: number;
+  /** Drift target score (drift mode). */
+  targetScore?: number;
+  blurb: string;
+}
+
+export const EVENTS: RaceEvent[] = [
+  {
+    id: "neon-circuit",
+    name: "Neon Circuit",
+    mode: "circuit",
+    laps: 2,
+    aiCount: 5,
+    aiSkill: 0.62,
+    reward: 2200,
+    repReward: 90,
+    levelReq: 1,
+    blurb: "Two laps of the inner ring. Learn the city.",
+  },
+  {
+    id: "boulevard-sprint",
+    name: "Boulevard Sprint",
+    mode: "sprint",
+    laps: 1,
+    aiCount: 5,
+    aiSkill: 0.66,
+    reward: 2600,
+    repReward: 110,
+    levelReq: 1,
+    blurb: "South-west to north-east, through the centre.",
+  },
+  {
+    id: "plaza-drift",
+    name: "Plaza Drift",
+    mode: "drift",
+    laps: 1,
+    aiCount: 0,
+    aiSkill: 0,
+    reward: 2400,
+    repReward: 100,
+    levelReq: 1,
+    targetScore: 8000,
+    blurb: "120 seconds sideways in the drift plaza.",
+  },
+  {
+    id: "south-drag",
+    name: "South Drag",
+    mode: "drag",
+    laps: 1,
+    aiCount: 1,
+    aiSkill: 0.7,
+    reward: 1800,
+    repReward: 80,
+    levelReq: 1,
+    blurb: "400 m on the south boulevard. Nail the launch and shifts.",
+  },
+  {
+    id: "ring-pro",
+    name: "Ring Circuit Pro",
+    mode: "circuit",
+    laps: 3,
+    aiCount: 5,
+    aiSkill: 0.82,
+    reward: 5200,
+    repReward: 220,
+    levelReq: 2,
+    blurb: "Three laps, faster field, traffic stays home.",
+  },
+  {
+    id: "crosstown-2",
+    name: "Cross Town Sprint II",
+    mode: "sprint",
+    laps: 1,
+    aiCount: 5,
+    aiSkill: 0.86,
+    reward: 5800,
+    repReward: 240,
+    levelReq: 2,
+    blurb: "The sprint again — they brought better cars.",
+  },
+  {
+    id: "drift-kings",
+    name: "Drift Kings",
+    mode: "drift",
+    laps: 1,
+    aiCount: 0,
+    aiSkill: 0,
+    reward: 6000,
+    repReward: 260,
+    levelReq: 3,
+    targetScore: 18000,
+    blurb: "Chain it or lose it. 18000 points.",
+  },
+  {
+    id: "midnight-drag",
+    name: "Midnight Drag Final",
+    mode: "drag",
+    laps: 1,
+    aiCount: 1,
+    aiSkill: 0.94,
+    reward: 7500,
+    repReward: 320,
+    levelReq: 3,
+    blurb: "One rival, one strip, no excuses.",
+  },
+];
+
+export function routeForMode(mode: RaceMode): Checkpoint[] {
+  switch (mode) {
+    case "circuit":
+      return circuitRoute();
+    case "sprint":
+      return sprintRoute();
+    case "drift":
+      return driftRoute();
+    case "drag":
+      return dragRoute();
+  }
+}
+
+// ------------------------------------------------------------------
+// Racers, AI, traffic, race state
+// ------------------------------------------------------------------
+
+const AI_NAMES = ["Mika", "Dre", "Sable", "Rook", "Vega", "Onyx", "Juno", "Kaito"];
+const AI_PAINTS = [1, 3, 4, 5, 6, 8, 9, 10];
+
+export interface Racer {
+  name: string;
+  isPlayer: boolean;
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  /** Next checkpoint index + completed laps. */
+  gate: number;
+  lap: number;
+  finished: boolean;
+  finishTime: number;
+  /** Lateral line offset for AI variety (-3..3). */
+  lineOffset: number;
+  skill: number;
+  nearMissCooldown: number;
+}
+
+export interface TrafficCar {
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  /** Current travel heading (cardinal) + lane line index. */
+  heading: number;
+  speedTarget: number;
+  honkCooldown: number;
+}
+
+export type RacePhase = "countdown" | "racing" | "finished";
+
+export interface RaceState {
+  event: RaceEvent;
+  phase: RacePhase;
+  countdown: number;
+  time: number;
+  racers: Racer[];
+  traffic: TrafficCar[];
+  route: Checkpoint[];
+  /** Player drift scoring. */
+  driftScore: number;
+  driftChain: number;
+  driftChainTimer: number;
+  driftBestChain: number;
+  nearMisses: number;
+  /** Transient HUD message + expiry time. */
+  message: string;
+  messageUntil: number;
+  /** Drag launch quality for the player. */
+  launchQuality: string;
+  accumulator: number;
+  rngState: number;
+}
+
+function rngNext(state: RaceState): number {
+  state.rngState = (Math.imul(state.rngState, 1103515245) + 12345) & 0x7fffffff;
+  return state.rngState / 0x7fffffff;
+}
+
+const angleDiff = (a: number, b: number): number => {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d <= -Math.PI) d += Math.PI * 2;
+  return d;
+};
+
+/** Grid slot behind the start gate, staggered two-wide. */
+function gridSlot(route: Checkpoint[], index: number): { x: number; z: number; heading: number } {
+  const start = route[0];
+  const fx = Math.sin(start.heading);
+  const fz = Math.cos(start.heading);
+  const rx = Math.cos(start.heading);
+  const rz = -Math.sin(start.heading);
+  const row = Math.floor(index / 2);
+  const side = index % 2 === 0 ? -3.2 : 3.2;
+  const back = 10 + row * 9;
+  return {
+    x: start.x - fx * back + rx * side,
+    z: start.z - fz * back + rz * side,
+    heading: start.heading,
+  };
+}
+
+export function createRace(
+  event: RaceEvent,
+  career: Career,
+  seed = 1234567,
+): RaceState {
+  const route = routeForMode(event.mode);
+  const racers: Racer[] = [];
+  const playerCar = carById(career.currentCar);
+  const playerSetup = setupFor(career, career.currentCar);
+  const total = 1 + event.aiCount;
+  // Player starts mid-grid (drag: side by side).
+  const playerSlot = event.mode === "drag" ? 0 : Math.min(3, total - 1);
+  let aiIndex = 0;
+  for (let slot = 0; slot < total; slot++) {
+    const pos = gridSlot(route, slot);
+    if (slot === playerSlot) {
+      const vehicle = newVehicle(pos.x, pos.z, pos.heading, applyUpgrades(playerCar, playerSetup));
+      vehicle.manualShift = career.manualShift || event.mode === "drag";
+      racers.push({
+        name: "You",
+        isPlayer: true,
+        vehicle,
+        spec: applyUpgrades(playerCar, playerSetup),
+        car: playerCar,
+        setup: playerSetup,
+        gate: 1 % route.length,
+        lap: 0,
+        finished: false,
+        finishTime: 0,
+        lineOffset: 0,
+        skill: 1,
+        nearMissCooldown: 0,
+      });
+    } else {
+      const skill = event.aiSkill * (0.9 + ((aiIndex * 37) % 20) / 100);
+      const car = CARS[aiIndex % CARS.length];
+      const setup = defaultSetup();
+      setup.paint = AI_PAINTS[aiIndex % AI_PAINTS.length];
+      setup.neon = aiIndex % (NEONS.length - 1);
+      setup.wheel = aiIndex % 3;
+      setup.spoiler = aiIndex % 3;
+      const spec = applyUpgrades(car, {
+        ...setup,
+        upgrades: {
+          engine: Math.round(skill * 3),
+          tires: Math.round(skill * 2),
+          nitro: Math.round(skill * 2),
+          weight: Math.round(skill * 2),
+        },
+      });
+      racers.push({
+        name: AI_NAMES[aiIndex % AI_NAMES.length],
+        isPlayer: false,
+        vehicle: newVehicle(pos.x, pos.z, pos.heading, spec),
+        spec,
+        car,
+        setup,
+        gate: 1 % route.length,
+        lap: 0,
+        finished: false,
+        finishTime: 0,
+        lineOffset: ((aiIndex * 53) % 7) - 3,
+        skill,
+        nearMissCooldown: 0,
+      });
+      aiIndex++;
+    }
+  }
+  const state: RaceState = {
+    event,
+    phase: "countdown",
+    countdown: 3.2,
+    time: 0,
+    racers,
+    traffic: [],
+    route,
+    driftScore: 0,
+    driftChain: 0,
+    driftChainTimer: 0,
+    driftBestChain: 0,
+    nearMisses: 0,
+    message: "",
+    messageUntil: 0,
+    launchQuality: "",
+    accumulator: 0,
+    rngState: seed,
+  };
+  if (event.mode === "circuit" || event.mode === "sprint") {
+    state.traffic = createTraffic(state, 8);
+  } else if (event.mode === "drift") {
+    state.traffic = createTraffic(state, 4);
+  }
+  return state;
+}
+
+export function createTraffic(state: RaceState, count: number): TrafficCar[] {
+  const traffic: TrafficCar[] = [];
+  for (let i = 0; i < count; i++) {
+    const vertical = rngNext(state) < 0.5;
+    const line = 1 + Math.floor(rngNext(state) * 6);
+    const along = -220 + rngNext(state) * 440;
+    const dir = rngNext(state) < 0.5 ? 0 : Math.PI;
+    const heading = vertical ? dir : dir + Math.PI / 2;
+    const rx = Math.cos(heading);
+    const rz = -Math.sin(heading);
+    const x = vertical ? roadLine(line) + rx * LANE_OFFSET : along;
+    const z = vertical ? along : roadLine(line) + rz * LANE_OFFSET;
+    const car = CARS[i % CARS.length];
+    const setup = defaultSetup();
+    setup.paint = [8, 7, 9, 2][i % 4];
+    setup.neon = NEONS.length - 1; // off
+    const spec = { ...car.spec, engineAccel: 8, topSpeedScale: 0.5 };
+    traffic.push({
+      vehicle: newVehicle(x, z, heading, spec),
+      spec,
+      car,
+      setup,
+      heading,
+      speedTarget: 9 + rngNext(state) * 5,
+      honkCooldown: 0,
+    });
+  }
+  return traffic;
+}
+
+/** AI driver input: pure-pursuit toward the next gate with a
+ * lateral line offset, curvature braking, traffic avoidance and
+ * honest mild rubber-banding (±8% pace by gap to the player). */
+export function aiInput(
+  state: RaceState,
+  racer: Racer,
+  playerProgress: number,
+  racerProgress: number,
+): VehicleInput {
+  const v = racer.vehicle;
+  const gate = state.route[racer.gate];
+  const rx = Math.cos(gate.heading);
+  const rz = -Math.sin(gate.heading);
+  let tx = gate.x + rx * racer.lineOffset;
+  let tz = gate.z + rz * racer.lineOffset;
+  // Avoid a car directly ahead: shift the target sideways.
+  for (const other of state.racers) {
+    if (other === racer) continue;
+    const dx = other.vehicle.x - v.x;
+    const dz = other.vehicle.z - v.z;
+    const dist = Math.hypot(dx, dz);
+    const [fx, fz] = vehicleForward(v);
+    if (dist < 11 && dx * fx + dz * fz > 4) {
+      const [orx, orz] = vehicleRight(v);
+      const side = dx * orx + dz * orz > 0 ? -3.4 : 3.4;
+      tx += rx * side;
+      tz += rz * side;
+    }
+  }
+  const desired = Math.atan2(tx - v.x, tz - v.z);
+  const diff = angleDiff(desired, v.heading);
+  const steer = Math.max(-1, Math.min(1, diff * 1.7));
+  const speed = vehicleSpeed(v);
+  // Target speed by how sharp the turn at the gate is.
+  const nextGate = state.route[(racer.gate + 1) % state.route.length];
+  const turn = Math.abs(angleDiff(nextGate.heading, gate.heading));
+  const distGate = Math.hypot(gate.x - v.x, gate.z - v.z);
+  let targetSpeed = 62 * (0.72 + racer.skill * 0.38);
+  if (turn > 0.6 && distGate < 70) {
+    targetSpeed = Math.min(targetSpeed, 17 + racer.skill * 9 + distGate * 0.35);
+  }
+  if (Math.abs(diff) > 0.55) targetSpeed = Math.min(targetSpeed, 15);
+  // Rubber-band: honest, capped, and named in the help screen.
+  const gap = playerProgress - racerProgress;
+  targetSpeed *= 1 + Math.max(-0.08, Math.min(0.08, gap / 900));
+  const throttle = speed < targetSpeed ? 1 : 0.15;
+  const brake = speed > targetSpeed + 6 ? 0.85 : 0;
+  const nitro =
+    Math.abs(diff) < 0.12 && speed > 24 && v.nitro > 1.2 && gap > 30;
+  return {
+    steer,
+    throttle,
+    brake,
+    handbrake: false,
+    nitro,
+    shiftUp: false,
+    shiftDown: false,
+  };
+}
+
+/** Traffic driver: lane following with intersection turns and
+ * braking for anything ahead in the lane. */
+export function trafficInput(
+  state: RaceState,
+  car: TrafficCar,
+  obstacles: Vehicle[],
+): VehicleInput {
+  const v = car.vehicle;
+  const fx = Math.sin(car.heading);
+  const fz = Math.cos(car.heading);
+  // Turn at intersections (deterministic per car via rng).
+  const nearX = Math.abs(v.x - roadLine(nearestLine(v.x))) < 3;
+  const nearZ = Math.abs(v.z - roadLine(nearestLine(v.z))) < 3;
+  if (nearX && nearZ && rngNext(state) < 0.006) {
+    car.heading += (rngNext(state) < 0.5 ? 1 : -1) * (Math.PI / 2);
+    // Snap back into the correct lane after the turn.
+    const rx = Math.cos(car.heading);
+    const rz = -Math.sin(car.heading);
+    if (Math.abs(Math.sin(car.heading)) < 0.5) {
+      v.x = roadLine(nearestLine(v.x)) + rx * LANE_OFFSET;
+    } else {
+      v.z = roadLine(nearestLine(v.z)) + rz * LANE_OFFSET;
+    }
+  }
+  // Keep to the lane centre.
+  const rx = Math.cos(car.heading);
+  const rz = -Math.sin(car.heading);
+  const laneX =
+    Math.abs(Math.sin(car.heading)) < 0.5
+      ? roadLine(nearestLine(v.x)) + rx * LANE_OFFSET
+      : v.x + fx * 30;
+  const laneZ =
+    Math.abs(Math.sin(car.heading)) < 0.5
+      ? v.z + fz * 30
+      : roadLine(nearestLine(v.z)) + rz * LANE_OFFSET;
+  const desired = Math.atan2(laneX - v.x, laneZ - v.z);
+  const steer = Math.max(-1, Math.min(1, angleDiff(desired, v.heading) * 2.2));
+  let target = car.speedTarget;
+  for (const other of obstacles) {
+    const dx = other.x - v.x;
+    const dz = other.z - v.z;
+    const ahead = dx * fx + dz * fz;
+    const side = Math.abs(dx * rx + dz * rz);
+    if (ahead > 0 && ahead < 15 && side < 2.6) {
+      target = Math.min(target, Math.max(0, (ahead - 6) * 0.9));
+    }
+  }
+  const speed = vehicleSpeed(v);
+  return {
+    steer,
+    throttle: speed < target ? 0.75 : 0,
+    brake: speed > target + 2 ? 0.8 : 0,
+    handbrake: false,
+    nitro: false,
+    shiftUp: false,
+    shiftDown: false,
+  };
+}
+
+/** Race progress in metres-equivalent for position ordering. */
+export function racerProgress(state: RaceState, racer: Racer): number {
+  const gate = state.route[racer.gate];
+  const dist = Math.hypot(gate.x - racer.vehicle.x, gate.z - racer.vehicle.z);
+  const gatesDone = racer.lap * state.route.length + racer.gate;
+  return gatesDone * 1000 - dist;
+}
+
+export function racePositions(state: RaceState): Racer[] {
+  return [...state.racers].sort((a, b) => {
+    if (a.finished && b.finished) return a.finishTime - b.finishTime;
+    if (a.finished) return -1;
+    if (b.finished) return 1;
+    return racerProgress(state, b) - racerProgress(state, a);
+  });
+}
+
+export function playerRacer(state: RaceState): Racer {
+  return state.racers.find((r) => r.isPlayer) ?? state.racers[0];
+}
+
+export interface StepEvents {
+  impact: number;
+  checkpoint: boolean;
+  lapDone: boolean;
+  nearMiss: boolean;
+  horn: boolean;
+  finished: boolean;
+}
+
+/** Advance the race by real dt (fixed-step accumulator inside).
+ * `boxesNear(x,z)` supplies collision boxes from the caller's
+ * spatial index. */
+export function stepRace(
+  state: RaceState,
+  city: City,
+  playerInput: VehicleInput,
+  dt: number,
+  boxesNear: (x: number, z: number) => [number, number, number, number][],
+): StepEvents {
+  const events: StepEvents = {
+    impact: 0,
+    checkpoint: false,
+    lapDone: false,
+    nearMiss: false,
+    horn: false,
+    finished: false,
+  };
+  state.accumulator = Math.min(state.accumulator + dt, 0.12);
+  const ground = (x: number, z: number): number => cityGroundHeight(city, x, z);
+  while (state.accumulator >= VEHICLE_FIXED_DT) {
+    state.accumulator -= VEHICLE_FIXED_DT;
+    const step = VEHICLE_FIXED_DT;
+    if (state.phase === "countdown") {
+      state.countdown -= step;
+      // Revving on the grid; launch quality judged at GO.
+      const player = playerRacer(state);
+      player.vehicle.rpm = 900 + playerInput.throttle * 5200;
+      if (state.countdown <= 0) {
+        state.phase = "racing";
+        if (state.event.mode === "drag") {
+          const rpm = player.vehicle.rpm;
+          state.launchQuality =
+            rpm > 4200 && rpm < 5600
+              ? "Perfect launch!"
+              : rpm >= 5600
+                ? "Wheelspin — too much rev"
+                : "Bogged down — more rev";
+          if (state.launchQuality.startsWith("Perfect")) {
+            player.vehicle.nitro = Math.min(
+              player.spec.nitroCapacity,
+              player.vehicle.nitro + 1.5,
+            );
+          }
+        }
+        state.message = "GO!";
+        state.messageUntil = state.time + 1.2;
+      }
+      continue;
+    }
+    if (state.phase === "finished") break;
+    state.time += step;
+    const player = playerRacer(state);
+    const playerProgress = racerProgress(state, player);
+    // Drift timer for drift mode: 120 s.
+    if (state.event.mode === "drift" && state.time >= 120 && !player.finished) {
+      player.finished = true;
+      player.finishTime = state.time;
+      state.phase = "finished";
+      events.finished = true;
+    }
+    for (const racer of state.racers) {
+      if (racer.finished && !racer.isPlayer) {
+        // Finished AI keeps cruising slowly.
+        stepVehicle(
+          racer.vehicle,
+          racer.spec,
+          { ...playerInput, steer: 0, throttle: 0.25, brake: 0, handbrake: false, nitro: false },
+          ground,
+          step,
+        );
+        continue;
+      }
+      const input = racer.isPlayer
+        ? playerInput
+        : aiInput(state, racer, playerProgress, racerProgress(state, racer));
+      stepVehicle(racer.vehicle, racer.spec, input, ground, step);
+      const hit = collideVehicleAabbs(
+        racer.vehicle,
+        racer.spec,
+        boxesNear(racer.vehicle.x, racer.vehicle.z),
+      );
+      if (racer.isPlayer && hit.strength > events.impact) events.impact = hit.strength;
+      // Checkpoint progress.
+      const gate = state.route[racer.gate];
+      const dist = Math.hypot(gate.x - racer.vehicle.x, gate.z - racer.vehicle.z);
+      if (dist < 17 && !racer.finished) {
+        racer.gate += 1;
+        if (racer.isPlayer) events.checkpoint = true;
+        if (racer.gate >= state.route.length) {
+          racer.gate = 0;
+          racer.lap += 1;
+          if (racer.isPlayer) events.lapDone = true;
+          if (
+            state.event.mode === "circuit" &&
+            racer.lap >= state.event.laps
+          ) {
+            racer.finished = true;
+            racer.finishTime = state.time;
+          }
+        }
+        if (
+          (state.event.mode === "sprint" || state.event.mode === "drag") &&
+          racer.lap >= 1
+        ) {
+          racer.finished = true;
+          racer.finishTime = state.time;
+        }
+        if (racer.isPlayer && racer.finished) {
+          state.phase = "finished";
+          events.finished = true;
+        }
+      }
+    }
+    // Car-vs-car contact.
+    for (let i = 0; i < state.racers.length; i++) {
+      for (let j = i + 1; j < state.racers.length; j++) {
+        const a = state.racers[i];
+        const b = state.racers[j];
+        const hit = collideVehicles(a.vehicle, a.spec, b.vehicle, b.spec);
+        if ((a.isPlayer || b.isPlayer) && hit.strength > events.impact) {
+          events.impact = hit.strength;
+        }
+      }
+    }
+    // Traffic.
+    const obstacles = state.racers.map((r) => r.vehicle);
+    for (const car of state.traffic) {
+      const input = trafficInput(state, car, obstacles);
+      stepVehicle(car.vehicle, car.spec, input, ground, step);
+      collideVehicleAabbs(car.vehicle, car.spec, boxesNear(car.vehicle.x, car.vehicle.z));
+      car.honkCooldown = Math.max(0, car.honkCooldown - step);
+      const hit = collideVehicles(player.vehicle, player.spec, car.vehicle, car.spec);
+      if (hit.strength > events.impact) events.impact = hit.strength;
+      if (
+        player.nearMissCooldown <= 0 &&
+        isNearMiss(player.vehicle, car.vehicle.x, car.vehicle.z, car.vehicle.vx, car.vehicle.vz)
+      ) {
+        state.nearMisses += 1;
+        player.nearMissCooldown = 2.5;
+        player.vehicle.nitro = Math.min(
+          player.spec.nitroCapacity,
+          player.vehicle.nitro + 0.7,
+        );
+        events.nearMiss = true;
+        state.message = "Near miss +nitro";
+        state.messageUntil = state.time + 1.4;
+        if (car.honkCooldown <= 0) {
+          events.horn = true;
+          car.honkCooldown = 4;
+        }
+      }
+    }
+    player.nearMissCooldown = Math.max(0, player.nearMissCooldown - step);
+    // Drift scoring (all modes feed the chain; drift mode banks it).
+    const pv = player.vehicle;
+    if (pv.drifting) {
+      const gain = Math.abs(pv.slipAngle) * vehicleSpeed(pv) * step * 14;
+      state.driftChain += gain;
+      state.driftChainTimer = 2.2;
+    } else if (state.driftChain > 0) {
+      state.driftChainTimer -= step;
+      if (state.driftChainTimer <= 0 || events.impact > 7) {
+        if (events.impact <= 7) {
+          state.driftScore += Math.round(state.driftChain);
+          state.driftBestChain = Math.max(state.driftBestChain, Math.round(state.driftChain));
+          if (state.driftChain > 400) {
+            state.message = `Drift banked +${Math.round(state.driftChain)}`;
+            state.messageUntil = state.time + 1.6;
+          }
+        } else if (state.driftChain > 400) {
+          state.message = "Chain lost — crash";
+          state.messageUntil = state.time + 1.6;
+        }
+        state.driftChain = 0;
+      }
+    }
+    // AI finishing ends nothing for the player; player finish or
+    // drift timer ends the race (handled above).
+  }
+  return events;
+}
+
+export interface RaceResult {
+  position: number;
+  cash: number;
+  rep: number;
+  won: boolean;
+}
+
+/** Payout + career update at race end. Drift pays by score
+ * fraction of target; position modes pay down the field. */
+export function applyRaceResult(state: RaceState, career: Career): RaceResult {
+  const positions = racePositions(state);
+  const player = playerRacer(state);
+  const position = positions.indexOf(player) + 1;
+  let cash = 0;
+  let rep = 0;
+  let won = false;
+  if (state.event.mode === "drift") {
+    const target = state.event.targetScore ?? 8000;
+    const frac = Math.min(1.4, state.driftScore / target);
+    cash = Math.round(state.event.reward * frac);
+    rep = Math.round(state.event.repReward * Math.min(1, frac));
+    won = state.driftScore >= target;
+    const prev = career.eventBest[state.event.id] ?? 0;
+    career.eventBest[state.event.id] = Math.max(prev, state.driftScore);
+    career.bestDrift = Math.max(career.bestDrift, state.driftScore);
+  } else {
+    const scale = [1, 0.62, 0.45, 0.32, 0.24, 0.18][Math.min(5, position - 1)];
+    cash = Math.round(state.event.reward * scale);
+    rep = Math.round(state.event.repReward * scale);
+    won = position === 1;
+    const prev = career.eventBest[state.event.id] ?? 99;
+    career.eventBest[state.event.id] = Math.min(prev, position);
+  }
+  cash += state.nearMisses * 60;
+  career.cash += cash;
+  career.rep += rep;
+  career.races += 1;
+  if (won) career.wins += 1;
+  return { position, cash, rep, won };
+}
+
+// ------------------------------------------------------------------
+// Free roam
+// ------------------------------------------------------------------
+
+export interface RoamState {
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  traffic: TrafficCar[];
+  accumulator: number;
+  rngState: number;
+  nearMissCooldown: number;
+}
+
+export function createRoam(career: Career, city: City): RoamState {
+  const car = carById(career.currentCar);
+  const setup = setupFor(career, career.currentCar);
+  const spec = applyUpgrades(car, setup);
+  const state: RoamState = {
+    vehicle: newVehicle(city.garage[0], city.garage[1] + 24, Math.PI, spec),
+    spec,
+    car,
+    setup,
+    traffic: [],
+    accumulator: 0,
+    rngState: 987654,
+    nearMissCooldown: 0,
+  };
+  const fakeRace = { rngState: state.rngState } as RaceState;
+  state.traffic = createTraffic(fakeRace, 10);
+  state.rngState = fakeRace.rngState;
+  return state;
+}
+
+export function stepRoam(
+  state: RoamState,
+  city: City,
+  input: VehicleInput,
+  dt: number,
+  boxesNear: (x: number, z: number) => [number, number, number, number][],
+): { impact: number; nearMiss: boolean; horn: boolean; shard: number } {
+  const out = { impact: 0, nearMiss: false, horn: false, shard: -1 };
+  state.accumulator = Math.min(state.accumulator + dt, 0.12);
+  const ground = (x: number, z: number): number => cityGroundHeight(city, x, z);
+  const fakeRace = { rngState: state.rngState } as RaceState;
+  while (state.accumulator >= VEHICLE_FIXED_DT) {
+    state.accumulator -= VEHICLE_FIXED_DT;
+    stepVehicle(state.vehicle, state.spec, input, ground, VEHICLE_FIXED_DT);
+    const hit = collideVehicleAabbs(
+      state.vehicle,
+      state.spec,
+      boxesNear(state.vehicle.x, state.vehicle.z),
+    );
+    out.impact = Math.max(out.impact, hit.strength);
+    for (const car of state.traffic) {
+      const tInput = trafficInput(fakeRace, car, [state.vehicle]);
+      stepVehicle(car.vehicle, car.spec, tInput, ground, VEHICLE_FIXED_DT);
+      collideVehicleAabbs(car.vehicle, car.spec, boxesNear(car.vehicle.x, car.vehicle.z));
+      car.honkCooldown = Math.max(0, car.honkCooldown - VEHICLE_FIXED_DT);
+      const contact = collideVehicles(state.vehicle, state.spec, car.vehicle, car.spec);
+      out.impact = Math.max(out.impact, contact.strength);
+      if (
+        state.nearMissCooldown <= 0 &&
+        isNearMiss(state.vehicle, car.vehicle.x, car.vehicle.z, car.vehicle.vx, car.vehicle.vz)
+      ) {
+        state.nearMissCooldown = 2.5;
+        state.vehicle.nitro = Math.min(state.spec.nitroCapacity, state.vehicle.nitro + 0.7);
+        out.nearMiss = true;
+        if (car.honkCooldown <= 0) {
+          out.horn = true;
+          car.honkCooldown = 4;
+        }
+      }
+    }
+    state.nearMissCooldown = Math.max(0, state.nearMissCooldown - VEHICLE_FIXED_DT);
+  }
+  state.rngState = fakeRace.rngState;
+  return out;
+}
+
+/** Reset a car to the nearest road centre, aligned with it. */
+export function resetToRoad(vehicle: Vehicle): void {
+  const lineX = roadLine(nearestLine(vehicle.x));
+  const lineZ = roadLine(nearestLine(vehicle.z));
+  if (Math.abs(vehicle.x - lineX) < Math.abs(vehicle.z - lineZ)) {
+    vehicle.x = lineX;
+    vehicle.heading = vehicleLocalVelocity(vehicle)[0] < 0 ? Math.PI : 0;
+  } else {
+    vehicle.z = lineZ;
+    vehicle.heading = Math.PI / 2;
+  }
+  vehicle.vx = 0;
+  vehicle.vz = 0;
+  vehicle.y = 0.42;
+  vehicle.vy = 0;
+  vehicle.grounded = true;
+}
+
+// ------------------------------------------------------------------
+// Spatial index for collision boxes
+// ------------------------------------------------------------------
+
+export class BoxIndex {
+  private cells = new Map<string, [number, number, number, number][]>();
+  constructor(boxes: [number, number, number, number][]) {
+    for (const box of boxes) {
+      const x0 = Math.floor(box[0] / CITY_PITCH);
+      const x1 = Math.floor(box[2] / CITY_PITCH);
+      const z0 = Math.floor(box[1] / CITY_PITCH);
+      const z1 = Math.floor(box[3] / CITY_PITCH);
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const key = cx + "," + cz;
+          const list = this.cells.get(key) ?? [];
+          list.push(box);
+          this.cells.set(key, list);
+        }
+      }
+    }
+  }
+  near(x: number, z: number): [number, number, number, number][] {
+    const cx = Math.floor(x / CITY_PITCH);
+    const cz = Math.floor(z / CITY_PITCH);
+    const out: [number, number, number, number][] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.cells.get(cx + dx + "," + (cz + dz));
+        if (list) out.push(...list);
+      }
+    }
+    return out;
+  }
+}
+
+// ------------------------------------------------------------------
+// Scene building (static city stream + dynamic cars)
+// ------------------------------------------------------------------
+
+export function modelPath(file: string): string {
+  return modelAssetPath(APP_ID, file);
+}
+
+const STATIC_RADIUS = 235;
+
+export function buildStaticInstances(
+  city: City,
+  centerX: number,
+  centerZ: number,
+): MeshInstance[] {
+  const out: MeshInstance[] = [];
+  const near = (x: number, z: number, r: number): boolean => {
+    const dx = x - centerX;
+    const dz = z - centerZ;
+    return dx * dx + dz * dz < r * r;
+  };
+  out.push({ model: modelPath("ground.glb"), pos: [0, 0, 0], castShadow: false });
+  // Road segments + intersections.
+  for (let i = 0; i <= 7; i++) {
+    for (let j = 0; j < 7; j++) {
+      const vx = roadLine(i);
+      const vz = roadLine(j) + CITY_PITCH / 2;
+      if (near(vx, vz, STATIC_RADIUS)) {
+        out.push({ model: modelPath("road.glb"), pos: [vx, 0, vz], castShadow: false });
+      }
+      const hx = roadLine(j) + CITY_PITCH / 2;
+      const hz = roadLine(i);
+      if (near(hx, hz, STATIC_RADIUS)) {
+        out.push({
+          model: modelPath("road.glb"),
+          pos: [hx, 0, hz],
+          rotY: Math.PI / 2,
+          castShadow: false,
+        });
+      }
+    }
+    for (let j = 0; j <= 7; j++) {
+      if (near(roadLine(i), roadLine(j), STATIC_RADIUS)) {
+        out.push({
+          model: modelPath("intersection.glb"),
+          pos: [roadLine(i), 0.01, roadLine(j)],
+          castShadow: false,
+        });
+      }
+    }
+  }
+  // Block bases + plaza.
+  for (let bz = 0; bz < 7; bz++) {
+    for (let bx = 0; bx < 7; bx++) {
+      const cx = roadLine(bx) + CITY_PITCH / 2;
+      const cz = roadLine(bz) + CITY_PITCH / 2;
+      if (!near(cx, cz, STATIC_RADIUS)) continue;
+      const isPlaza = Math.abs(cx - city.plaza[0]) < 1 && Math.abs(cz - city.plaza[1]) < 1;
+      out.push({
+        model: modelPath(isPlaza ? "plaza.glb" : "block-base.glb"),
+        pos: [cx, 0, cz],
+        castShadow: false,
+      });
+    }
+  }
+  // Buildings + signs.
+  for (const b of city.buildings) {
+    if (!near(b.x, b.z, STATIC_RADIUS + 30)) continue;
+    out.push({
+      model: modelPath(`building-${b.variant}.glb`),
+      pos: [b.x, 0, b.z],
+      scale3: [b.w / 24, b.height / 36, b.d / 24],
+      castShadow: near(b.x, b.z, 110),
+    });
+    if (b.sign >= 0 && near(b.x, b.z, 190)) {
+      const spots: [number, number, number][] = [
+        [b.x, b.z - b.d / 2 - 0.15, Math.PI],
+        [b.x, b.z + b.d / 2 + 0.15, 0],
+        [b.x - b.w / 2 - 0.15, b.z, -Math.PI / 2],
+        [b.x + b.w / 2 + 0.15, b.z, Math.PI / 2],
+      ];
+      const [sx, sz, rot] = spots[b.signWall];
+      out.push({
+        model: modelPath(`sign-${b.sign}.glb`),
+        pos: [sx, Math.min(16, b.height * 0.45), sz],
+        rotY: rot,
+        castShadow: false,
+      });
+    }
+  }
+  // Streetlights.
+  for (const lamp of city.streetlights) {
+    if (!near(lamp.x, lamp.z, 175)) continue;
+    out.push({
+      model: modelPath("streetlight.glb"),
+      pos: [lamp.x, 0, lamp.z],
+      rotY: lamp.heading,
+      castShadow: false,
+    });
+  }
+  // Plaza ramps + cones.
+  for (const ramp of city.ramps) {
+    out.push({
+      model: modelPath("ramp.glb"),
+      pos: [ramp.x, 0, ramp.z],
+      rotY: ramp.heading,
+      castShadow: false,
+    });
+  }
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    out.push({
+      model: modelPath("cone.glb"),
+      pos: [city.plaza[0] + Math.cos(a) * 20, 0, city.plaza[1] + Math.sin(a) * 20],
+      castShadow: false,
+    });
+  }
+  // Billboards at two fixed corners.
+  out.push({
+    model: modelPath("billboard.glb"),
+    pos: [roadLine(2) - 14, 0, roadLine(2) - 14],
+    rotY: Math.PI / 4,
+    castShadow: false,
+  });
+  out.push({
+    model: modelPath("billboard.glb"),
+    pos: [roadLine(5) + 14, 0, roadLine(5) + 14],
+    rotY: Math.PI + Math.PI / 4,
+    castShadow: false,
+  });
+  // Perimeter wall segments (neon cap in cyan).
+  for (let i = 0; i < 15; i++) {
+    const t = -CITY_HALF + 19 + i * 38;
+    const walls: [number, number, number][] = [
+      [t, -CITY_HALF - 0.6, 0],
+      [t, CITY_HALF + 0.6, 0],
+      [-CITY_HALF - 0.6, t, Math.PI / 2],
+      [CITY_HALF + 0.6, t, Math.PI / 2],
+    ];
+    for (const [x, z, rot] of walls) {
+      if (!near(x, z, STATIC_RADIUS)) continue;
+      out.push({
+        model: modelPath("wall.glb"),
+        pos: [x, 0, z],
+        rotY: rot,
+        neon: [0.1, 0.75, 0.95],
+        castShadow: false,
+      });
+    }
+  }
+  return out;
+}
+
+export interface CarVisual {
+  car: CarDef;
+  setup: CarSetup;
+}
+
+/** Body + wheels + spoiler instances for one car. */
+export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[] {
+  const paintRgb = PAINTS[visual.setup.paint % PAINTS.length].rgb;
+  const neonRgb = NEONS[visual.setup.neon % NEONS.length].rgb;
+  const rimRgb = PAINTS[visual.setup.rim % PAINTS.length].rgb;
+  const groundY = vehicle.y - 0.42;
+  const out: MeshInstance[] = [
+    {
+      model: modelPath(visual.car.model),
+      pos: [vehicle.x, groundY, vehicle.z],
+      rotY: vehicle.heading,
+      rotX: -vehicle.pitch,
+      rotZ: -vehicle.roll,
+      paint: paintRgb,
+      neon: neonRgb,
+    },
+  ];
+  const [fx, fz] = vehicleForward(vehicle);
+  const [rx, rz] = vehicleRight(vehicle);
+  for (const [along, side, front] of [
+    [1.325, -0.82, true],
+    [1.325, 0.82, true],
+    [-1.325, -0.82, false],
+    [-1.325, 0.82, false],
+  ] as [number, number, boolean][]) {
+    out.push({
+      model: modelPath(`wheel-${visual.setup.wheel % 3}.glb`),
+      pos: [
+        vehicle.x + fx * along + rx * side,
+        groundY + 0.34,
+        vehicle.z + fz * along + rz * side,
+      ],
+      rotY: vehicle.heading + (front ? vehicle.steerAngle : 0),
+      rotX: vehicle.wheelSpin,
+      paint: rimRgb,
+    });
+  }
+  if (visual.setup.spoiler > 0) {
+    out.push({
+      model: modelPath(`spoiler-${visual.setup.spoiler - 1}.glb`),
+      pos: [vehicle.x - fx * 2.0, groundY + 0.98, vehicle.z - fz * 2.0],
+      rotY: vehicle.heading,
+      rotX: -vehicle.pitch,
+      rotZ: -vehicle.roll,
+      paint: paintRgb,
+    });
+  }
+  return out;
+}
+
+/** Night lighting rig: moon + nearest streetlights + headlights. */
+export function nightLights(city: City, vehicle: Vehicle): SceneLights {
+  const lamps = [...city.streetlights]
+    .sort(
+      (a, b) =>
+        Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+        Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
+    )
+    .slice(0, 6);
+  const [fx, fz] = vehicleForward(vehicle);
+  const [rx, rz] = vehicleRight(vehicle);
+  const headlight = (side: number) => ({
+    pos: [
+      vehicle.x + fx * 2.1 + rx * side,
+      vehicle.y + 0.35,
+      vehicle.z + fz * 2.1 + rz * side,
+    ] as [number, number, number],
+    dir: [fx, -0.14, fz] as [number, number, number],
+    color: [1.0, 0.95, 0.85] as [number, number, number],
+    intensity: 150,
+    range: 75,
+    inner: 17,
+    outer: 32,
+  });
+  return {
+    sun: {
+      dir: [0.35, 0.8, 0.45],
+      color: [0.45, 0.55, 0.85],
+      intensity: 0.55,
+      shadow: true,
+    },
+    ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.9 },
+    points: lamps.map((l) => ({
+      pos: [l.x, 6.3, l.z] as [number, number, number],
+      color: [1.0, 0.72, 0.42] as [number, number, number],
+      intensity: 60,
+      range: 44,
+    })),
+    spots: [headlight(-0.62), headlight(0.62)],
+    shadowCenter: [vehicle.x, 0, vehicle.z],
+    shadowRadius: 60,
+    exposure: 1.15,
+  };
+}
+
+export function nightSkyQuads(width: number, height: number): Quad[] {
+  return [
+    {
+      x: 0,
+      y: 0,
+      w: width,
+      h: height,
+      color: "#0a1026",
+      radius: 0,
+      z: -1000,
+      material: Material.NightSky,
+      phase: 0,
+    },
+  ];
+}
+
+/** Smoothed chase camera rig. */
+export interface CameraRig {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+}
+
+export function chaseCamera(
+  rig: CameraRig,
+  vehicle: Vehicle,
+  dt: number,
+  mode: number,
+): Camera3d {
+  const speed = vehicleSpeed(vehicle);
+  // Heading follows the car with lag (drift shows the slide).
+  const diff = angleDiff(vehicle.heading, rig.heading);
+  rig.heading += diff * Math.min(1, dt * 4.2);
+  const back = mode === 1 ? 6.2 : 8.6 + speed * 0.055;
+  const height = mode === 1 ? 2.1 : 3.1 + speed * 0.012;
+  const fx = Math.sin(rig.heading);
+  const fz = Math.cos(rig.heading);
+  const targetX = vehicle.x - fx * back;
+  const targetZ = vehicle.z - fz * back;
+  const targetY = vehicle.y + height;
+  const blend = Math.min(1, dt * 7);
+  rig.x += (targetX - rig.x) * blend;
+  rig.z += (targetZ - rig.z) * blend;
+  rig.y += (targetY - rig.y) * blend;
+  const fov = 62 + Math.min(10, speed * 0.14) + (vehicle.nitroActive ? 7 : 0);
+  return {
+    eye: [rig.x, rig.y, rig.z],
+    target: [vehicle.x + fx * 9, vehicle.y + 1.1, vehicle.z + fz * 9],
+    fov,
+  };
+}
+
+export function orbitCameraFor(
+  centerX: number,
+  centerZ: number,
+  time: number,
+  radius = 13,
+  height = 4.5,
+): Camera3d {
+  const a = time * 0.22;
+  return {
+    eye: [centerX + Math.sin(a) * radius, height, centerZ + Math.cos(a) * radius],
+    target: [centerX, 1.0, centerZ],
+    fov: 55,
+  };
+}
+
+// ------------------------------------------------------------------
+// LAN net packing (engine net entity custom[4])
+// ------------------------------------------------------------------
+
+export interface NetCarState {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  speed: number;
+  carIndex: number;
+  paint: number;
+  neon: number;
+  progress: number;
+}
+
+export function packNetCar(
+  vehicle: Vehicle,
+  car: CarDef,
+  setup: CarSetup,
+  progress: number,
+): [number, number, number, number] {
+  const carIndex = Math.max(0, CARS.findIndex((c) => c.id === car.id));
+  return [
+    vehicleSpeed(vehicle),
+    carIndex + setup.paint / 100,
+    progress,
+    setup.neon,
+  ];
+}
+
+export function unpackNetCar(entity: {
+  pos: [number, number, number];
+  rotY: number;
+  custom: [number, number, number, number];
+}): NetCarState {
+  const carIndex = Math.floor(entity.custom[1]);
+  return {
+    x: entity.pos[0],
+    y: entity.pos[1],
+    z: entity.pos[2],
+    heading: entity.rotY,
+    speed: entity.custom[0],
+    carIndex,
+    paint: Math.round((entity.custom[1] - carIndex) * 100),
+    neon: Math.round(entity.custom[3]),
+    progress: entity.custom[2],
+  };
+}
+
+export function netCarInstances(remote: NetCarState): MeshInstance[] {
+  const car = CARS[remote.carIndex % CARS.length];
+  const setup = defaultSetup();
+  setup.paint = remote.paint % PAINTS.length;
+  setup.neon = remote.neon % NEONS.length;
+  const vehicle = newVehicle(remote.x, remote.z, remote.heading);
+  vehicle.y = remote.y;
+  return carInstances(vehicle, { car, setup });
+}
+
+// ------------------------------------------------------------------
+// Minimap projection
+// ------------------------------------------------------------------
+
+export function minimapPoint(
+  x: number,
+  z: number,
+  size: number,
+): { left: number; top: number } {
+  const frac = (v: number): number =>
+    Math.max(0, Math.min(1, (v + CITY_HALF) / (CITY_HALF * 2)));
+  return { left: frac(x) * size, top: frac(z) * size };
+}
+
+export { generateCity, cityCollisionBoxes };
+export type { City, Vehicle, VehicleInput };
