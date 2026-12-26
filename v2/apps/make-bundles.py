@@ -547,6 +547,8 @@ def main():
                     help="radio app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--code-hbc", default=None,
                     help="code app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--underground-hbc", default=None,
+                    help="underground app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
     ap.add_argument("--messages-hbc", default=None,
@@ -649,6 +651,8 @@ def main():
                   if args.radio_hbc else hbc),
         "code": (Path(args.code_hbc).read_bytes()
                  if args.code_hbc else hbc),
+        "underground": (Path(args.underground_hbc).read_bytes()
+                        if args.underground_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
                  if args.maps_hbc else hbc),
     }
@@ -1036,6 +1040,97 @@ def main():
             print("  code.sevyn (standalone Store app, unsigned, "
                   "system=False, renderer=fabric, "
                   "perms=['cli.exec', 'status.read', 'browser', 'game'])")
+
+        if args.underground_hbc:
+            # Standalone Store app (2026-12-26): Sevyn
+            # Underground 1.0.0 build 1 — original night street
+            # racer (Fabric src/underground/): free-roam
+            # procedural city, circuit/sprint/drift/drag with AI
+            # + traffic, garage customization, career economy
+            # (in-game credits, local save via sevyn settings),
+            # LAN versus/ghost, DualSense + keyboard + touch.
+            # Rendered by sevyn-gamed (wgpu direct swapchain /
+            # labeled SHM fallback). Models are procedural glTF
+            # from the engine (assets/underground/*.glb there,
+            # staged here under assets/underground/models/);
+            # sounds are engine synth WAVs (gen_sounds) staged
+            # under assets/underground/sounds/. Not in apps.ts;
+            # built only when --underground-hbc is passed (the
+            # Store build), so no bundle is baked into the
+            # image. Manifest mirrors
+            # v2/apps/src/underground/manifest.json.
+            manifest = {
+                "id": "underground",
+                "name": "Sevyn Underground",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#22d3ee",
+                "glyph": "U",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "renderer": "fabric",
+                "permissions": ["gamepad", "game", "cli.exec"],
+                "bundleHash": sha256_hex(hbc_for["underground"]),
+            }
+            assets_dir = Path(__file__).parent / "assets" / "underground"
+            expected_sounds = {
+                "cash.wav", "checkpoint.wav", "countdown-go.wav",
+                "countdown.wav", "crash.wav", "engine-high.wav",
+                "engine-idle.wav", "engine-low.wav",
+                "engine-mid.wav", "finish.wav", "horn.wav",
+                "night-loop.wav", "nitro.wav", "skid.wav",
+                "start.wav", "ui.wav",
+            }
+            sound_assets = {
+                f"assets/sounds/{wav.name}": wav.read_bytes()
+                for wav in sorted((assets_dir / "sounds").glob("*.wav"))
+            }
+            found_sounds = {Path(k).name for k in sound_assets}
+            if found_sounds != expected_sounds:
+                raise SystemExit(
+                    f"underground sounds in {assets_dir / 'sounds'}: "
+                    f"expected {sorted(expected_sounds)}, found "
+                    f"{sorted(found_sounds)} (regenerate with the "
+                    f"engine gen_sounds example)")
+            for name, data in sound_assets.items():
+                if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+                    raise SystemExit(
+                        f"underground sound {name} is not a WAV")
+            # Procedural glTF models + cooked asset manifest
+            # (engine sevyn-cook output; every staged model hash
+            # must match the manifest or the build fails loudly).
+            asset_manifest = (assets_dir
+                              / "asset-manifest.json").read_bytes()
+            manifest_doc = json.loads(asset_manifest)
+            model_assets = {
+                "assets/asset-manifest.json": asset_manifest,
+            }
+            for entry in manifest_doc["assets"]:
+                name = Path(entry["path"]).name
+                data = (assets_dir / "models" / name).read_bytes()
+                if data[:4] != b"glTF":
+                    raise SystemExit(
+                        f"underground model {name} is not a GLB")
+                if entry["sha256"] != sha256_hex(data):
+                    raise SystemExit(
+                        f"underground asset-manifest {name} hash "
+                        f"mismatch (re-cook with sevyn-cook)")
+                model_assets[entry["path"]] = data
+            if len(model_assets) != 30:
+                raise SystemExit(
+                    f"underground models: expected 29 + manifest, "
+                    f"found {len(model_assets) - 1} models")
+            write_bundle(out_dir / "underground.sevyn", manifest,
+                         hbc_for["underground"],
+                         assets={**sound_assets, **model_assets,
+                                 **icon_font_assets(
+                                     hbc_for["underground"],
+                                     icon_fonts_dir)})
+            print("  underground.sevyn (standalone Store app, "
+                  "unsigned, system=False, renderer=fabric, "
+                  "perms=['gamepad', 'game', 'cli.exec'])")
 
         if args.radio_hbc:
             # Standalone Store app: Sevyn Radio is not in apps.ts

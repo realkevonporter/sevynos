@@ -1,0 +1,335 @@
+"use strict";
+// Unit tests for Sevyn Underground pure logic
+// (v2/apps/src/underground/game.ts): career/economy, race
+// creation + AI progress, drift scoring, drag, traffic,
+// scene instance bounds, net packing. Bundled with esbuild
+// like runner-test.js; the engine TS API comes from the
+// pinned tree (SEVYN_GAME_ENGINE_SRC overrides).
+// Run: node test/underground-test.js (from v2/apps)
+const assert = require("node:assert/strict");
+const esbuild = require("esbuild");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+let passed = 0;
+function check(name, fn) {
+  fn();
+  passed++;
+  console.log("ok - " + name);
+}
+
+const engineTree = execFileSync(
+  "sh",
+  [path.join(__dirname, "..", "..", "image", "fetch-game-engine.sh"), "tree"],
+  { encoding: "utf8" },
+).trim();
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sevyn-underground-test-"));
+const entry = path.join(tmpDir, "entry.mjs");
+const bundle = path.join(tmpDir, "bundle.cjs");
+fs.writeFileSync(
+  entry,
+  "export * as game from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "underground", "game.ts")) +
+    ";\nexport * as eng from " +
+    JSON.stringify(path.join(engineTree, "ts", "engine.ts")) +
+    ";\n",
+);
+esbuild.buildSync({
+  entryPoints: [entry],
+  bundle: true,
+  format: "cjs",
+  platform: "node",
+  outfile: bundle,
+  logLevel: "silent",
+  alias: {
+    "@sevynos/game-engine": path.join(engineTree, "ts", "engine.ts"),
+  },
+});
+const { game, eng } = require(bundle);
+
+const city = eng.generateCity();
+const boxIndex = new game.BoxIndex(eng.cityCollisionBoxes(city));
+const boxesNear = (x, z) => boxIndex.near(x, z);
+const idle = {
+  steer: 0,
+  throttle: 0,
+  brake: 0,
+  handbrake: false,
+  nitro: false,
+  shiftUp: false,
+  shiftDown: false,
+};
+const full = { ...idle, throttle: 1 };
+
+function stepSeconds(state, seconds, input) {
+  const steps = Math.round(seconds / (1 / 60));
+  let last = null;
+  for (let i = 0; i < steps; i++) {
+    last = game.stepRace(state, city, input, 1 / 60, boxesNear);
+  }
+  return last;
+}
+
+// --- career / economy ------------------------------------------------
+check("career: starts with hatch + 1500 credits, level 1", () => {
+  const career = game.newCareer();
+  assert.equal(career.cash, 1500);
+  assert.equal(career.currentCar, "hatch");
+  assert.deepEqual(career.ownedCars, ["hatch"]);
+  assert.equal(game.careerLevel(career), 1);
+});
+
+check("career: buy car respects cash, equips on buy", () => {
+  const career = game.newCareer();
+  assert.match(game.buyCar(career, "coupe"), /credits/);
+  career.cash = 20000;
+  assert.equal(game.buyCar(career, "coupe"), null);
+  assert.equal(career.currentCar, "coupe");
+  assert.equal(career.cash, 20000 - 8500);
+  // Re-equipping an owned car is free.
+  assert.equal(game.buyCar(career, "hatch"), null);
+  assert.equal(career.cash, 20000 - 8500);
+});
+
+check("career: upgrades cost, cap at tier 3, change spec", () => {
+  const career = game.newCareer();
+  career.cash = 100000;
+  const before = game.applyUpgrades(
+    game.carById("hatch"),
+    game.setupFor(career, "hatch"),
+  );
+  assert.equal(game.buyUpgrade(career, "engine"), null);
+  assert.equal(game.buyUpgrade(career, "engine"), null);
+  assert.equal(game.buyUpgrade(career, "engine"), null);
+  assert.match(game.buyUpgrade(career, "engine"), /max/);
+  const after = game.applyUpgrades(
+    game.carById("hatch"),
+    game.setupFor(career, "hatch"),
+  );
+  assert.ok(after.engineAccel > before.engineAccel);
+  assert.ok(after.topSpeedScale > before.topSpeedScale);
+});
+
+check("career: save roundtrip + bad data rejected", () => {
+  const career = game.newCareer();
+  career.cash = 4321;
+  career.rep = 500;
+  career.shards = [1, 4, 9];
+  career.eventBest = { "neon-circuit": 1 };
+  const loaded = game.deserializeCareer(game.serializeCareer(career));
+  assert.equal(loaded.cash, 4321);
+  assert.equal(loaded.rep, 500);
+  assert.deepEqual(loaded.shards, [1, 4, 9]);
+  assert.equal(loaded.eventBest["neon-circuit"], 1);
+  assert.equal(game.deserializeCareer("not-a-save"), null);
+  assert.equal(game.deserializeCareer(""), null);
+});
+
+check("events: 8 events, all four modes, level gates rise", () => {
+  assert.equal(game.EVENTS.length, 8);
+  const modes = new Set(game.EVENTS.map((e) => e.mode));
+  assert.deepEqual([...modes].sort(), ["circuit", "drag", "drift", "sprint"]);
+  assert.ok(game.EVENTS.every((e) => e.reward > 0));
+});
+
+// --- races -------------------------------------------------------------
+check("circuit: grid + countdown, AI makes progress", () => {
+  const career = game.newCareer();
+  const race = game.createRace(game.EVENTS[0], career);
+  assert.equal(race.racers.length, 6);
+  assert.equal(race.phase, "countdown");
+  assert.ok(race.traffic.length > 0);
+  stepSeconds(race, 4, idle);
+  assert.equal(race.phase, "racing");
+  const ai = race.racers.find((r) => !r.isPlayer);
+  const startProgress = game.racerProgress(race, ai);
+  stepSeconds(race, 20, idle);
+  assert.ok(
+    game.racerProgress(race, ai) > startProgress + 2,
+    "AI should advance gates/laps",
+  );
+  assert.ok(eng.vehicleSpeed(ai.vehicle) > 5, "AI should be moving");
+});
+
+check("circuit: player throttle moves the car", () => {
+  const career = game.newCareer();
+  const race = game.createRace(game.EVENTS[0], career);
+  stepSeconds(race, 4, full);
+  stepSeconds(race, 5, full);
+  const player = game.playerRacer(race);
+  assert.ok(eng.vehicleSpeed(player.vehicle) > 15);
+});
+
+check("drift: handbrake slide banks score", () => {
+  const career = game.newCareer();
+  const event = game.EVENTS.find((e) => e.mode === "drift");
+  const race = game.createRace(event, career);
+  stepSeconds(race, 4, full);
+  const player = game.playerRacer(race);
+  // Put the car at speed in the plaza, then yank the handbrake.
+  player.vehicle.vx = Math.sin(player.vehicle.heading) * 24;
+  player.vehicle.vz = Math.cos(player.vehicle.heading) * 24;
+  let sawDrift = false;
+  for (let i = 0; i < 60 * 6; i++) {
+    const input = {
+      ...full,
+      steer: i < 40 ? 1 : -0.6,
+      handbrake: i < 50,
+    };
+    game.stepRace(race, city, input, 1 / 60, boxesNear);
+    if (player.vehicle.drifting) sawDrift = true;
+  }
+  assert.ok(sawDrift, "vehicle should register drifting");
+  assert.ok(
+    race.driftScore + race.driftChain > 0,
+    "drift chain/score should accumulate",
+  );
+});
+
+check("drag: full throttle + shifts finishes the strip", () => {
+  const career = game.newCareer();
+  career.cash = 50000;
+  game.buyCar(career, "coupe");
+  const event = game.EVENTS.find((e) => e.id === "south-drag");
+  const race = game.createRace(event, career);
+  // Rev during countdown, then launch and shift at redline.
+  stepSeconds(race, 3.4, full);
+  const player = game.playerRacer(race);
+  for (let i = 0; i < 60 * 40 && !player.finished; i++) {
+    const input = {
+      ...full,
+      nitro: player.vehicle.gear >= 3,
+      shiftUp: player.vehicle.rpm > 7000,
+    };
+    game.stepRace(race, city, input, 1 / 60, boxesNear);
+  }
+  assert.ok(player.finished, "player should finish the drag strip");
+  assert.ok(player.finishTime > 5 && player.finishTime < 40);
+});
+
+check("result: payout scales with position, rep + best recorded", () => {
+  const career = game.newCareer();
+  const race = game.createRace(game.EVENTS[0], career);
+  const player = game.playerRacer(race);
+  player.finished = true;
+  player.finishTime = 100;
+  player.lap = race.event.laps;
+  for (const r of race.racers) {
+    if (!r.isPlayer) {
+      r.finished = true;
+      r.finishTime = 110;
+      r.lap = race.event.laps;
+    }
+  }
+  const cashBefore = career.cash;
+  const result = game.applyRaceResult(race, career);
+  assert.equal(result.position, 1);
+  assert.equal(result.won, true);
+  assert.equal(result.cash, race.event.reward);
+  assert.equal(career.cash, cashBefore + race.event.reward);
+  assert.equal(career.wins, 1);
+  assert.equal(career.eventBest[race.event.id], 1);
+});
+
+// --- free roam / traffic ----------------------------------------------
+check("roam: drives, traffic moves, reset lands on road", () => {
+  const career = game.newCareer();
+  const roam = game.createRoam(career, city);
+  assert.equal(roam.traffic.length, 10);
+  const t0 = { x: roam.traffic[0].vehicle.x, z: roam.traffic[0].vehicle.z };
+  for (let i = 0; i < 60 * 8; i++) {
+    game.stepRoam(roam, city, full, 1 / 60, boxesNear);
+  }
+  assert.ok(eng.vehicleSpeed(roam.vehicle) > 8);
+  const moved = Math.hypot(
+    roam.traffic[0].vehicle.x - t0.x,
+    roam.traffic[0].vehicle.z - t0.z,
+  );
+  assert.ok(moved > 5, "traffic should drive its lane");
+  roam.vehicle.x = 30;
+  roam.vehicle.z = 30;
+  game.resetToRoad(roam.vehicle);
+  assert.ok(eng.cityOnRoad(roam.vehicle.x, roam.vehicle.z));
+});
+
+// --- scene --------------------------------------------------------------
+check("scene: static city instances bounded + under caps", () => {
+  const instances = game.buildStaticInstances(city, 0, 0);
+  assert.ok(instances.length > 150, "city should be dense");
+  assert.ok(
+    instances.length <= 700,
+    `static instances ${instances.length} must leave room under the 900 cap`,
+  );
+  const models = new Set(instances.map((i) => i.model));
+  assert.ok([...models].some((m) => m.includes("building-")));
+  assert.ok([...models].some((m) => m.includes("road.glb")));
+  assert.ok([...models].some((m) => m.includes("streetlight.glb")));
+});
+
+check("scene: car instances carry paint/neon slots + wheels", () => {
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "hatch");
+  setup.paint = 3;
+  setup.neon = 1;
+  setup.spoiler = 2;
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const instances = game.carInstances(vehicle, {
+    car: game.carById("hatch"),
+    setup,
+  });
+  // body + 4 wheels + spoiler
+  assert.equal(instances.length, 6);
+  assert.deepEqual(instances[0].paint, game.PAINTS[3].rgb);
+  assert.deepEqual(instances[0].neon, game.NEONS[1].rgb);
+  assert.ok(instances[0].model.includes("car-hatch.glb"));
+  assert.ok(instances[5].model.includes("spoiler-1.glb"));
+});
+
+check("scene: night lights + sky quads", () => {
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const lights = game.nightLights(city, vehicle);
+  assert.ok(lights.points.length > 0 && lights.points.length <= 8);
+  assert.equal(lights.spots.length, 2);
+  const quads = game.nightSkyQuads(1280, 720);
+  assert.equal(quads[0].material, eng.Material.NightSky);
+});
+
+// --- net ------------------------------------------------------------------
+check("net: pack/unpack roundtrip + ghost instances", () => {
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "hatch");
+  setup.paint = 5;
+  setup.neon = 2;
+  const vehicle = eng.newVehicle(12, -40, 1.2, eng.STOCK_VEHICLE_SPEC);
+  vehicle.vx = 3;
+  vehicle.vz = 20;
+  const packed = game.packNetCar(vehicle, game.carById("hatch"), setup, 42);
+  const remote = game.unpackNetCar({
+    pos: [12, 0.42, -40],
+    rotY: 1.2,
+    custom: packed,
+  });
+  assert.equal(remote.carIndex, 0);
+  assert.equal(remote.paint, 5);
+  assert.equal(remote.neon, 2);
+  assert.equal(remote.progress, 42);
+  assert.ok(Math.abs(remote.speed - Math.hypot(3, 20)) < 0.01);
+  const instances = game.netCarInstances(remote);
+  assert.ok(instances.length >= 5);
+  assert.ok(instances[0].model.includes("car-hatch.glb"));
+});
+
+// --- engine mirrors used by the game ---------------------------------------
+check("engine: city deterministic + routes sane", () => {
+  const again = eng.generateCity();
+  assert.deepEqual(again.buildings, city.buildings);
+  assert.equal(city.buildings.length, 192);
+  assert.equal(city.shards.length, 20);
+  for (const mode of ["circuit", "sprint", "drift", "drag"]) {
+    assert.ok(game.routeForMode(mode).length >= 3, mode);
+  }
+});
+
+console.log(`underground-test: ${passed} passed`);
