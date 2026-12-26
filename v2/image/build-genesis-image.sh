@@ -3003,6 +3003,15 @@ fi
 # whole staged manifest (dependencies first, so ff-memless and
 # friends come along via dep closure)
 # before sevyn-gamepadd starts; gamepadd itself only speaks evdev.
+# KVM host: kvm + kvm-intel + kvm-amd — without them /dev/kvm
+# never appears on bare metal and the Phone Simulator falls
+# back to TCG on the GF65 (2026-12-26 perfLabel "TCG (no
+# /dev/kvm)") even though the CPU supports VT-x. Both vendor
+# modules are staged; the init tolerates insmod failure, so
+# the wrong-vendor module (and a BIOS with VT-x/SVM disabled)
+# fails harmlessly and the honest TCG label remains. They live
+# in linux-modules-extra like nouveau; stage-modules.py fails
+# loudly if absent — that is the verification.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
   i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
@@ -3015,6 +3024,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   usb-storage uas sd_mod \
   bluetooth btusb btintel btrtl btbcm \
   wireguard \
+  kvm kvm-intel kvm-amd \
   ath9k ath10k_pci ath11k_pci ath12k \
   rtw88_8822ce rtw88_8822be rtw88_8821ce rtw88_8723de rtw88_8822cu rtw88_8821cu \
   rtw89_8852be rtw89_8852ae rtw89_8851be \
