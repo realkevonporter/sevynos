@@ -24,6 +24,8 @@ fs.writeFileSync(
   entry,
   "export * as run from " +
     JSON.stringify(path.join(__dirname, "..", "src", "runner", "runner.ts")) +
+    ";\nexport * as eng from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "runner", "engine.ts")) +
     ";\n",
 );
 esbuild.buildSync({
@@ -34,7 +36,7 @@ esbuild.buildSync({
   outfile: bundle,
   logLevel: "silent",
 });
-const { run } = require(bundle);
+const { run, eng } = require(bundle);
 
 function pad(over = {}) {
   return {
@@ -241,7 +243,7 @@ check("bundle wiring: Fabric embed, manifest permissions, version", () => {
   assert.match(bundles, /--runner-hbc/);
   assert.match(bundles, /"id": "runner"/);
   assert.match(bundles, /"name": "Sevyn Runner"/);
-  assert.match(bundles, /"version": "1.1.0"/);
+  assert.match(bundles, /"version": "1.2.0"/);
   assert.match(bundles, /"permissions": \["gamepad", "browser", "cli.exec"\]/);
   const manifest = JSON.parse(
     fs.readFileSync(path.join(__dirname, "..", "src", "runner", "manifest.json"), "utf8"),
@@ -249,13 +251,121 @@ check("bundle wiring: Fabric embed, manifest permissions, version", () => {
   assert.equal(manifest.renderer, "fabric");
   assert.deepEqual(manifest.permissions, ["gamepad", "browser", "cli.exec"]);
   const ui = fs.readFileSync(
-    path.join(__dirname, "..", "src", "runner", "RunnerApp.tsx"), "utf8");
+    path.join(__dirname, "..", "src", "runner", "RunnerApp.tsx"),
+    "utf8",
+  );
   assert.match(ui, /getGamepads/);
   assert.match(ui, /subscribeGamepad/);
   assert.match(ui, /SevynWebView/);
   assert.match(ui, /games\.sevynos\.org\/runner/);
   assert.match(ui, /sevyn web open-tab/);
   assert.doesNotMatch(ui, /Sevyn\.onKey\(/);
+});
+
+// --- native engine slice (engine.ts mirror of v2/game-engine) -----
+function nativeRunning(seed = 7) {
+  const s = eng.newNativeRunner(seed, 0);
+  eng.advanceNative(s, 0, { ...eng.NO_INPUT, start: true });
+  return s;
+}
+check("native: determinism — same seed, same track and score", () => {
+  const a = nativeRunning(42);
+  const b = nativeRunning(42);
+  for (let i = 0; i < 360; i++) {
+    eng.advanceNative(a, eng.FIXED_DT, eng.NO_INPUT);
+    eng.advanceNative(b, eng.FIXED_DT, eng.NO_INPUT);
+  }
+  assert.equal(a.status, b.status);
+  assert.equal(eng.nativeScore(a), eng.nativeScore(b));
+  assert.deepEqual(
+    a.entities.map((e) => [e.kind, e.z.toFixed(4)]),
+    b.entities.map((e) => [e.kind, e.z.toFixed(4)]),
+  );
+});
+check("native: every row leaves a free lane; long run survives", () => {
+  const s = nativeRunning(7);
+  for (let i = 0; i < 60 * 30 && s.status === "running"; i++) {
+    const rows = new Map();
+    for (const e of s.entities) {
+      if (e.kind.startsWith("obstacle")) {
+        const key = Math.round(e.z * 10);
+        rows.set(key, (rows.get(key) || 0) + 1);
+      }
+    }
+    for (const n of rows.values()) assert.ok(n < 3, "row blocked all lanes");
+    const blocked = new Set(
+      s.entities
+        .filter((e) => e.kind.startsWith("obstacle") && e.z > -16 && e.z < 2)
+        .map((e) => eng.LANE_X.indexOf(e.x)),
+    );
+    const free = [0, 1, 2].find((l) => !blocked.has(l));
+    const steer = free === undefined || free === s.lane ? 0 : free < s.lane ? -1 : 1;
+    eng.advanceNative(s, eng.FIXED_DT, {
+      ...eng.NO_INPUT,
+      steer,
+      jump: true,
+      slide: true,
+    });
+  }
+  assert.ok(s.distance > 100, "distance " + s.distance);
+});
+check("native: low=jump, high=slide, full=crash", () => {
+  const cases = [
+    ["obstacle-low", { jump: true }, true],
+    ["obstacle-low", {}, false],
+    ["obstacle-high", { slide: true }, true],
+    ["obstacle-high", {}, false],
+    ["obstacle-full", { jump: true }, false],
+  ];
+  for (const [kind, act, survives] of cases) {
+    const s = nativeRunning(3);
+    s.entities.push({ id: 999, kind, x: 0, y: 0, z: -6 });
+    let acted = false;
+    for (let i = 0; i < 120 && s.status === "running"; i++) {
+      const near = s.entities.some((e) => e.kind === kind && e.z > -5.2);
+      const input = near && !acted ? { ...eng.NO_INPUT, ...act } : eng.NO_INPUT;
+      if (near) acted = true;
+      eng.advanceNative(s, eng.FIXED_DT, input);
+    }
+    assert.equal(s.status !== "over", survives, kind + " survives=" + survives);
+  }
+});
+check("native: coin +25, score = floor(distance) + coins*25, speed 14 ramps", () => {
+  const s = nativeRunning(5);
+  assert.equal(s.speed, 14);
+  s.entities.push({ id: 998, kind: "coin", x: 0, y: 0.9, z: -3 });
+  for (let i = 0; i < 30; i++) eng.advanceNative(s, eng.FIXED_DT, eng.NO_INPUT);
+  assert.equal(s.coins, 1);
+  assert.equal(eng.nativeScore(s), Math.floor(s.distance) + 25);
+  assert.ok(s.speed > 14);
+});
+check("native: draw-list painter-sorted with player; pause holds distance", () => {
+  const s = nativeRunning(11);
+  for (let i = 0; i < 120; i++) eng.advanceNative(s, eng.FIXED_DT, eng.NO_INPUT);
+  const quads = eng.nativeDrawList(s, 960, 640);
+  assert.ok(quads.length > 40);
+  for (let i = 1; i < quads.length; i++) assert.ok(quads[i - 1].z <= quads[i].z);
+  assert.ok(quads.some((q) => q.color === "#2563eb"));
+  eng.advanceNative(s, 0, { ...eng.NO_INPUT, pause: true });
+  const d = s.distance;
+  for (let i = 0; i < 60; i++) eng.advanceNative(s, eng.FIXED_DT, eng.NO_INPUT);
+  assert.equal(s.distance, d);
+});
+check("native wiring: Native tab beside Embed + Tester", () => {
+  const ui = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "RunnerApp.tsx"),
+    "utf8",
+  );
+  assert.match(ui, /label="Native"/);
+  assert.match(ui, /label="Embed"/);
+  assert.match(ui, /label="Tester"/);
+  const native = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "NativeRunner.tsx"),
+    "utf8",
+  );
+  assert.match(native, /getGamepads/);
+  assert.match(native, /GamepadButton\.A/);
+  assert.match(native, /runnerBest/);
 });
 
 console.log(`\nrunner units: ${passed} checks passed`);

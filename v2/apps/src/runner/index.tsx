@@ -1,4 +1,4 @@
-// Sevyn Runner — Fabric entry (1.1.0, 2026-12-25).
+// Sevyn Runner — Fabric entry (1.2.0, 2026-12-25).
 // Runner screen embeds the exact Three.js game from
 // games.sevynos.org in a WPE surface (SevynWebView, Fabric-only —
 // hence the Fabric conversion); Tester stays native RN over
@@ -20,14 +20,29 @@ class RunnerErrorBoundary extends React.Component<
   render(): React.ReactNode {
     if (this.state.message === "") return this.props.children;
     return (
-      <View style={{ flex: 1, backgroundColor: "#111827", padding: 24, justifyContent: "center" }}>
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: "#111827",
+          padding: 24,
+          justifyContent: "center",
+        }}
+      >
         <Text style={{ fontSize: 20, fontWeight: "bold", color: "#f9fafb" }}>
           Sevyn Runner hit an error
         </Text>
-        <Text style={{ fontSize: 14, color: "#9ca3af", marginTop: 8 }}>{this.state.message}</Text>
+        <Text style={{ fontSize: 14, color: "#9ca3af", marginTop: 8 }}>
+          {this.state.message}
+        </Text>
         <Pressable
           onPress={() => this.setState({ message: "" })}
-          style={{ marginTop: 18, backgroundColor: "#f97316", borderRadius: 8, padding: 12, alignItems: "center" }}
+          style={{
+            marginTop: 18,
+            backgroundColor: "#f97316",
+            borderRadius: 8,
+            padding: 12,
+            alignItems: "center",
+          }}
         >
           <Text style={{ color: "#ffffff", fontWeight: "bold" }}>Try again</Text>
         </Pressable>
