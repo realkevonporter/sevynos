@@ -3,13 +3,8 @@
   "glyph": "</>",
   "id": "code",
   "name": "Sevyn Code",
-  "permissions": [
-    "cli.exec",
-    "status.read",
-    "browser",
-    "game"
-  ],
+  "permissions": ["cli.exec", "status.read", "browser", "game"],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "0.4.0"
+  "version": "0.5.0"
 }

@@ -138,6 +138,16 @@ class RuntimeControlServer {
                       std::string& error);
   bool menuClose(std::string& error);
 
+  // Game adoption (engine completion): adopt sevyn-gamed's
+  // direct-swapchain surface (kind=game) into this host window's
+  // game-view rect, move/resize it with the view, release it on
+  // stop. Same bridgeMutex_ serialisation as the menu ops.
+  bool gameAdopt(int daemonPid, const ContentRect& rect,
+                 std::string& error);
+  bool gameMove(const ContentRect& rect, bool sizeChanged,
+                std::string& error);
+  bool gameRelease(std::string& error);
+
   // Displays (P5, design §6.1): the bridge display ops. The
   // status op returns the reply JSON itself (mode + outputs +
   // modes); the mode/output ops keep the true/false + `error`

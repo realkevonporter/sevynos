@@ -1,4 +1,7 @@
-// Sevyn Code — Game panel (engine slice 4, 2026-12-25).
+// Sevyn Code — Game panel (engine completion, 2026-12-25).
+// Full editor: hierarchy tree, transform gizmos, component
+// inspector, undo/redo, animation preview, play-in-editor
+// live reload, one-click .sevyn export.
 //
 // Asset browser (list/import/validate/cook via `sevyn game
 // cook`), glTF model viewer (orbit/zoom/wireframe on the wgpu
@@ -15,7 +18,18 @@ import { typeStyle } from "./theme";
 import type { ModeColors } from "./theme";
 import {
   GAME_ASSET_DIRS,
+  addEntity,
+  animationPreviewFrameJson,
   assetKind,
+  duplicateEntity,
+  exportCommands,
+  gizmoApply,
+  hierarchyRows,
+  historyPush,
+  historyRedo,
+  historyUndo,
+  newHistory,
+  removeEntity,
   catCommand,
   cookCommand,
   editSceneEntity,
@@ -32,7 +46,13 @@ import {
   viewerFrameJson,
   writeFileCommands,
 } from "./code-lib";
-import type { Project, SceneFile, ViewerState } from "./code-lib";
+import type {
+  EditorHistory,
+  GizmoMode,
+  Project,
+  SceneFile,
+  ViewerState,
+} from "./code-lib";
 
 interface ModelStats {
   path: string;
@@ -45,6 +65,10 @@ interface ModelStats {
   boundsMin: [number, number, number];
   boundsMax: [number, number, number];
   warnings: string[];
+  clips?: string[];
+  skins?: number;
+  joints?: number;
+  hasLights?: boolean;
 }
 
 const SURFACE_ID = 2;
@@ -110,6 +134,15 @@ export function GamePanel(props: {
   const [sceneError, setSceneError] = React.useState<string | null>(null);
   const [entityIndex, setEntityIndex] = React.useState(0);
   const [playing, setPlaying] = React.useState(false);
+  const [history, setHistory] = React.useState<EditorHistory | null>(null);
+  const [gizmoMode, setGizmoMode] = React.useState<GizmoMode>("move");
+  const [animClip, setAnimClip] = React.useState<string>("");
+  const [animTime, setAnimTime] = React.useState(0);
+  const [animPlaying, setAnimPlaying] = React.useState(false);
+  const applyScene = React.useCallback((next: SceneFile) => {
+    setScene(next);
+    setHistory((h) => (h === null ? newHistory(next) : historyPush(h, next)));
+  }, []);
   const framedModelRef = React.useRef<string>("");
 
   const refreshAssets = React.useCallback(async (): Promise<void> => {
@@ -154,7 +187,9 @@ export function GamePanel(props: {
             ? sceneFrameJson(project, scene, VIEW_W, VIEW_H)
             : null
           : viewer !== null
-            ? viewerFrameJson(viewer, VIEW_W, VIEW_H)
+            ? animClip !== ""
+              ? animationPreviewFrameJson(viewer, animClip, animTime, VIEW_W, VIEW_H)
+              : viewerFrameJson(viewer, VIEW_W, VIEW_H)
             : null;
         if (json === null) return;
         const reply = Sevyn.gameRender(SURFACE_ID, json);
@@ -203,10 +238,13 @@ export function GamePanel(props: {
       }
     };
     render();
-    if (!playing) return;
-    const timer = setInterval(render, 100);
+    if (!playing && !animPlaying) return;
+    const timer = setInterval(() => {
+      if (animPlaying) setAnimTime((v) => v + 0.1);
+      render();
+    }, 100);
     return () => clearInterval(timer);
-  }, [viewer, playing, scene, project]);
+  }, [viewer, playing, scene, project, animClip, animTime, animPlaying]);
 
   const doImport = async (): Promise<void> => {
     const r = importAssetCommand(project, importPath.trim());
@@ -244,6 +282,19 @@ export function GamePanel(props: {
     );
   };
 
+  const doExport = async (): Promise<void> => {
+    if (scene !== null) await saveScene();
+    for (const cmd of exportCommands(project, assets)) {
+      const r = await props.exec(cmd);
+      props.log(r.code === 0 ? "note" : "err", cmd + " -> exit " + r.code);
+      if (r.code !== 0) {
+        props.log("err", "Export stopped — fix the failing step above.");
+        return;
+      }
+    }
+    props.log("note", "Exported " + project.bundlePath + " (cooked, built, verified).");
+  };
+
   const loadScene = async (): Promise<void> => {
     const path = project.dir + "/assets/scenes/main.scene.json";
     const r = await props.exec(catCommand(path));
@@ -260,6 +311,7 @@ export function GamePanel(props: {
     }
     setSceneError(null);
     setScene(parsed.scene);
+    setHistory(newHistory(parsed.scene));
     setEntityIndex(0);
     props.log(
       "note",
@@ -507,6 +559,46 @@ export function GamePanel(props: {
             }
           />
         </View>
+        {stats !== null && (stats.clips?.length ?? 0) > 0 ? (
+          <View>
+            <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+              {"Animation: " +
+                (stats.clips ?? []).join(", ") +
+                " · skins " +
+                String(stats.skins ?? 0) +
+                " · joints " +
+                String(stats.joints ?? 0)}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 4 }}>
+              {(stats.clips ?? []).map((clip) => (
+                <SmallButton
+                  key={clip}
+                  label={clip}
+                  colors={c}
+                  accentFill={props.accentFill}
+                  active={animClip === clip}
+                  onPress={() => {
+                    setAnimClip(clip);
+                    setAnimTime(0);
+                    setAnimPlaying(true);
+                  }}
+                />
+              ))}
+              <SmallButton
+                label={animPlaying ? "Pause clip" : "Play clip"}
+                colors={c}
+                accentFill={props.accentFill}
+                onPress={() => setAnimPlaying(!animPlaying)}
+              />
+              <SmallButton
+                label="Scrub +0.1s"
+                colors={c}
+                accentFill={props.accentFill}
+                onPress={() => setAnimTime((v) => v + 0.1)}
+              />
+            </View>
+          </View>
+        ) : null}
         {stats !== null ? (
           <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
             {stats.materials
@@ -565,46 +657,160 @@ export function GamePanel(props: {
             }}
           />
         </View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <SmallButton
+            label="Undo"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => {
+              if (history !== null) {
+                const next = historyUndo(history);
+                setHistory(next);
+                setScene(next.present);
+              }
+            }}
+          />
+          <SmallButton
+            label="Redo"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => {
+              if (history !== null) {
+                const next = historyRedo(history);
+                setHistory(next);
+                setScene(next.present);
+              }
+            }}
+          />
+          <SmallButton
+            label="Add entity"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => scene !== null && applyScene(addEntity(scene))}
+          />
+          <SmallButton
+            label="Duplicate"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() =>
+              scene !== null && applyScene(duplicateEntity(scene, entityIndex))
+            }
+          />
+          <SmallButton
+            label="Remove"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => scene !== null && applyScene(removeEntity(scene, entityIndex))}
+          />
+          <SmallButton
+            label="Export .sevyn"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => void doExport()}
+          />
+        </View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {(["move", "rotate", "scale"] as GizmoMode[]).map((mode) => (
+            <SmallButton
+              key={mode}
+              label={"Gizmo: " + mode}
+              colors={c}
+              accentFill={props.accentFill}
+              active={gizmoMode === mode}
+              onPress={() => setGizmoMode(mode)}
+            />
+          ))}
+          {scene !== null && entity !== null
+            ? (["x", "y", "z"] as const).map((axis) => (
+                <View key={axis} style={{ flexDirection: "row" }}>
+                  <SmallButton
+                    label={axis + "−"}
+                    colors={c}
+                    accentFill={props.accentFill}
+                    onPress={() =>
+                      applyScene(
+                        gizmoApply(
+                          scene,
+                          entityIndex,
+                          gizmoMode,
+                          axis,
+                          gizmoMode === "move"
+                            ? -0.5
+                            : gizmoMode === "rotate"
+                              ? -0.2
+                              : -0.1,
+                        ),
+                      )
+                    }
+                  />
+                  <SmallButton
+                    label={axis + "+"}
+                    colors={c}
+                    accentFill={props.accentFill}
+                    onPress={() =>
+                      applyScene(
+                        gizmoApply(
+                          scene,
+                          entityIndex,
+                          gizmoMode,
+                          axis,
+                          gizmoMode === "move" ? 0.5 : gizmoMode === "rotate" ? 0.2 : 0.1,
+                        ),
+                      )
+                    }
+                  />
+                </View>
+              ))
+            : null}
+        </View>
         {sceneError !== null ? (
           <Text style={{ ...typeStyle("caption"), color: "#E5484D" }}>{sceneError}</Text>
         ) : null}
         {scene !== null ? (
           <ScrollView style={{ flex: 1 }}>
-            {scene.entities.map((e, i) => (
-              <Pressable
-                key={e.name + i}
-                accessibilityLabel={"Entity " + e.name}
-                onPress={() => setEntityIndex(i)}
-                style={{
-                  padding: 6,
-                  borderRadius: 6,
-                  marginBottom: 4,
-                  backgroundColor: i === entityIndex ? c.elevated : c.sunken,
-                  borderWidth: 1,
-                  borderColor: i === entityIndex ? props.accentFill : c.border,
-                }}
-              >
-                <Text style={{ ...typeStyle("caption"), color: c.textPrimary }}>
-                  {e.name + (e.model ? "  ·  " + e.model : "  ·  no model")}
-                </Text>
-              </Pressable>
-            ))}
+            {hierarchyRows(scene).map((row) => {
+              const e = scene.entities[row.index];
+              const i = row.index;
+              return (
+                <Pressable
+                  key={e.name + i}
+                  accessibilityLabel={"Entity " + e.name}
+                  onPress={() => setEntityIndex(i)}
+                  style={{
+                    padding: 6,
+                    borderRadius: 6,
+                    marginBottom: 4,
+                    backgroundColor: i === entityIndex ? c.elevated : c.sunken,
+                    borderWidth: 1,
+                    borderColor: i === entityIndex ? props.accentFill : c.border,
+                  }}
+                >
+                  <Text style={{ ...typeStyle("caption"), color: c.textPrimary }}>
+                    {"  ".repeat(row.depth) +
+                      e.name +
+                      (e.model ? "  ·  " + e.model : "  ·  no model") +
+                      (e.animation ? "  ·  clip " + e.animation.clip : "") +
+                      (e.light ? "  ·  " + e.light.kind + " light" : "")}
+                  </Text>
+                </Pressable>
+              );
+            })}
             {entity !== null ? (
               <View style={{ marginTop: 8 }}>
                 {stepper("x", entity.position[0], 0.5, (v) =>
-                  setScene(editSceneEntity(scene, entityIndex, "x", v)),
+                  applyScene(editSceneEntity(scene, entityIndex, "x", v)),
                 )}
                 {stepper("y", entity.position[1], 0.25, (v) =>
-                  setScene(editSceneEntity(scene, entityIndex, "y", v)),
+                  applyScene(editSceneEntity(scene, entityIndex, "y", v)),
                 )}
                 {stepper("z", entity.position[2], 0.5, (v) =>
-                  setScene(editSceneEntity(scene, entityIndex, "z", v)),
+                  applyScene(editSceneEntity(scene, entityIndex, "z", v)),
                 )}
                 {stepper("rotationY", entity.rotationY ?? 0, 0.2, (v) =>
-                  setScene(editSceneEntity(scene, entityIndex, "rotationY", v)),
+                  applyScene(editSceneEntity(scene, entityIndex, "rotationY", v)),
                 )}
                 {stepper("scale", entity.scale ?? 1, 0.1, (v) =>
-                  setScene(editSceneEntity(scene, entityIndex, "scale", v)),
+                  applyScene(editSceneEntity(scene, entityIndex, "scale", v)),
                 )}
               </View>
             ) : null}

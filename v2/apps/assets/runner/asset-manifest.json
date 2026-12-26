@@ -1,1 +1,24 @@
-{"assets":[{"bytes":22804,"kind":"model","path":"assets/models/coin.glb","sha256":"acdf463d2f96e92a4c02e36611c75d6f3695711c3bd025958011dc69b6111534","textures":1,"triangles":112,"vertices":116}],"totalBytes":22804,"version":1}
+{
+  "assets": [
+    {
+      "bytes": 22804,
+      "kind": "model",
+      "path": "assets/models/coin.glb",
+      "sha256": "acdf463d2f96e92a4c02e36611c75d6f3695711c3bd025958011dc69b6111534",
+      "textures": 1,
+      "triangles": 112,
+      "vertices": 116
+    },
+    {
+      "bytes": 48236,
+      "kind": "model",
+      "path": "assets/models/runner.glb",
+      "sha256": "dc9af75771ea131d52118fb29986bd37e9fa29af1b0d8fcad78e6a67d28a6602",
+      "textures": 0,
+      "triangles": 180,
+      "vertices": 360
+    }
+  ],
+  "totalBytes": 71040,
+  "version": 1
+}

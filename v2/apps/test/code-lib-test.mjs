@@ -86,19 +86,13 @@ test("CLI command lines are exact", () => {
     buildCommand(p),
     "sevyn app build /data/Projects/hello --out /data/Projects/hello.sevyn",
   );
-  assert.equal(
-    installCommand(p),
-    "sevyn app install /data/Projects/hello.sevyn",
-  );
+  assert.equal(installCommand(p), "sevyn app install /data/Projects/hello.sevyn");
   assert.equal(runCommand(p), "sevyn app run hello");
   assert.equal(mkdirCommand(p.dir), "sevyn files mkdir /data/Projects/hello");
 });
 
 test("sanitizePrompt strips shell metacharacters and flattens", () => {
-  assert.equal(
-    sanitizePrompt('a; rm -rf / "x" $(y)\nnext'),
-    "a rm -rf / x y next",
-  );
+  assert.equal(sanitizePrompt('a; rm -rf / "x" $(y)\nnext'), "a rm -rf / x y next");
   assert.equal(aiAskCommand("  "), null);
   assert.equal(aiAskCommand("explain hooks"), "sevyn ai ask explain hooks");
   assert.match(aiPromptFor("fix", "index.tsx:3 error"), /Fix this/);
@@ -160,10 +154,7 @@ test("appendLog caps at MAX_LOG_ENTRIES, newest kept", () => {
   }
   assert.equal(entries.length, MAX_LOG_ENTRIES);
   assert.equal(entries[0].text, "line 5");
-  assert.equal(
-    entries[entries.length - 1].text,
-    "line " + (MAX_LOG_ENTRIES + 4),
-  );
+  assert.equal(entries[entries.length - 1].text, "line " + (MAX_LOG_ENTRIES + 4));
 });
 
 test("stepStatus wording", () => {
@@ -172,7 +163,15 @@ test("stepStatus wording", () => {
   assert.equal(stepStatus("publish", 0), "Publish succeeded");
 });
 
-import { utf8ToBase64, writeFileCommands, parseTabId, workbenchUrl, launchCommand, logsCommand, parseFileList } from "../src/code/code-lib.ts";
+import {
+  utf8ToBase64,
+  writeFileCommands,
+  parseTabId,
+  workbenchUrl,
+  launchCommand,
+  logsCommand,
+  parseFileList,
+} from "../src/code/code-lib.ts";
 test("0.2.0 base64 + write commands", () => {
   assert.equal(utf8ToBase64("hello"), "aGVsbG8=");
   assert.equal(Buffer.from(utf8ToBase64("héllo </>"), "base64").toString(), "héllo </>");
@@ -182,7 +181,10 @@ test("0.2.0 base64 + write commands", () => {
 });
 test("0.2.0 workbench/launch/logs", () => {
   const p = makeProject("hello", "Demo").project;
-  assert.equal(workbenchUrl(p), "http://127.0.0.1:8080/?folder=%2Fdata%2FProjects%2Fdemo");
+  assert.equal(
+    workbenchUrl(p),
+    "http://127.0.0.1:8080/?folder=%2Fdata%2FProjects%2Fdemo",
+  );
   assert.equal(parseTabId('{"tab":{"id":"tab-3"}}'), "tab-3");
   assert.equal(parseTabId("nope"), null);
   assert.equal(launchCommand(p), "sevyn app launch demo");
@@ -193,24 +195,39 @@ test("0.2.0 workbench/launch/logs", () => {
 import { closeWorkbenchCommand, openWorkbenchCommand } from "../src/code/code-lib.ts";
 test("0.3.0 single reused workbench tab", () => {
   const p = makeProject("hello", "Demo").project;
-  assert.equal(openWorkbenchCommand(p),
-    'sevyn web open-tab "http://127.0.0.1:8080/?folder=%2Fdata%2FProjects%2Fdemo"');
+  assert.equal(
+    openWorkbenchCommand(p),
+    'sevyn web open-tab "http://127.0.0.1:8080/?folder=%2Fdata%2FProjects%2Fdemo"',
+  );
   assert.equal(closeWorkbenchCommand("tab-3"), 'sevyn web close-tab "tab-3"');
   assert.equal(closeWorkbenchCommand('tab-"x'), 'sevyn web close-tab "tab-x"');
 });
 test("0.3.0 fallback editor save writes real file", () => {
-  const cmds = writeFileCommands("/data/Projects/demo/index.tsx", "export const x = 1;\n");
+  const cmds = writeFileCommands(
+    "/data/Projects/demo/index.tsx",
+    "export const x = 1;\n",
+  );
   assert.equal(cmds.length, 1);
   const b64 = cmds[0].split(" ").pop();
   assert.equal(Buffer.from(b64, "base64").toString(), "export const x = 1;\n");
   const empty = writeFileCommands("/data/Projects/demo/index.tsx", "");
-  assert.match(empty[0], /^sevyn files write-base64 \/data\/Projects\/demo\/index\.tsx ?$/);
+  assert.match(
+    empty[0],
+    /^sevyn files write-base64 \/data\/Projects\/demo\/index\.tsx ?$/,
+  );
 });
 
 import {
-  assetKind, cookCommand, editSceneEntity, importAssetCommand,
-  newViewer, parseSceneJson, sceneFrameJson, sceneToJson,
-  validateAssetPath, viewerFrameJson,
+  assetKind,
+  cookCommand,
+  editSceneEntity,
+  importAssetCommand,
+  newViewer,
+  parseSceneJson,
+  sceneFrameJson,
+  sceneToJson,
+  validateAssetPath,
+  viewerFrameJson,
 } from "../src/code/code-lib.ts";
 
 test("0.4.0 game template: permissions, scene, engine entry", () => {
@@ -250,14 +267,14 @@ test("0.4.0 model viewer + scene inspector + play frame", () => {
   const frame = JSON.parse(viewerFrameJson(viewer, 520, 300));
   assert.equal(frame.meshes[0].model, p.dir + "/assets/models/coin.glb");
   assert.equal(frame.camera3d.fov, 50);
-  const wire = JSON.parse(
-    viewerFrameJson({ ...viewer, wireframe: true }, 520, 300),
-  );
+  const wire = JSON.parse(viewerFrameJson({ ...viewer, wireframe: true }, 520, 300));
   assert.equal(wire.meshes[0].wireframe, true);
   const scene = parseSceneJson(
     JSON.stringify({
       name: "main",
-      entities: [{ name: "coin", model: "assets/models/coin.glb", position: [0, 0.9, -8] }],
+      entities: [
+        { name: "coin", model: "assets/models/coin.glb", position: [0, 0.9, -8] },
+      ],
     }),
   ).scene;
   const edited = editSceneEntity(scene, 0, "x", 2.2);
@@ -269,4 +286,79 @@ test("0.4.0 model viewer + scene inspector + play frame", () => {
   assert.deepEqual(play.meshes[0].pos, [2.2, 0.9, -8]);
   assert.ok("scene" in parseSceneJson(sceneToJson(edited)));
   assert.ok("error" in parseSceneJson('{"entities":[{"name":"x","scale":-1}]}'));
+});
+
+import {
+  addEntity,
+  animationPreviewFrameJson,
+  duplicateEntity,
+  exportCommands,
+  gizmoApply,
+  hierarchyRows,
+  historyPush,
+  historyRedo,
+  historyUndo,
+  newHistory,
+  removeEntity,
+  reparentEntity,
+} from "../src/code/code-lib.ts";
+
+test("0.5.0 full editor: hierarchy, gizmos, undo/redo, export", () => {
+  const p = makeProject("game", "Coin Quest").project;
+  let scene = parseSceneJson(
+    JSON.stringify({
+      name: "main",
+      entities: [
+        { name: "root", position: [0, 0, -8] },
+        {
+          name: "coin",
+          model: "assets/models/coin.glb",
+          position: [0, 1, -8],
+          parent: "root",
+          animation: { clip: "run" },
+        },
+        { name: "lamp", position: [2, 3, -8], light: { kind: "point" } },
+      ],
+    }),
+  ).scene;
+  assert.deepEqual(
+    hierarchyRows(scene).map((r) => [r.name, r.depth]),
+    [
+      ["root", 0],
+      ["coin", 1],
+      ["lamp", 0],
+    ],
+  );
+  assert.ok("error" in reparentEntity(scene, 0, "coin"), "cycle refused");
+  scene = reparentEntity(scene, 2, "root").scene;
+  assert.equal(hierarchyRows(scene).length, 3);
+  scene = gizmoApply(scene, 1, "move", "x", 0.5);
+  assert.equal(scene.entities[1].position[0], 0.5);
+  scene = gizmoApply(scene, 1, "rotate", "y", 0.2);
+  assert.equal(scene.entities[1].rotationY, 0.2);
+  scene = gizmoApply(scene, 1, "scale", "x", 0.1);
+  assert.ok(Math.abs(scene.entities[1].scale - 1.1) < 1e-9);
+  let history = newHistory(scene);
+  const added = addEntity(scene, { model: "assets/models/coin.glb" });
+  history = historyPush(history, added);
+  assert.equal(history.present.entities.length, 4);
+  history = historyUndo(history);
+  assert.equal(history.present.entities.length, 3);
+  history = historyRedo(history);
+  assert.equal(history.present.entities.length, 4);
+  const dup = duplicateEntity(scene, 1);
+  assert.equal(dup.entities[2].name, "coin-copy");
+  const removed = removeEntity(scene, 0);
+  assert.equal(removed.entities.find((e) => e.name === "coin").parent, undefined);
+  const viewer = newViewer(p.dir + "/assets/models/runner.glb");
+  const preview = JSON.parse(animationPreviewFrameJson(viewer, "run", 0.3, 520, 300));
+  assert.equal(preview.meshes[0].anim.clip, "run");
+  assert.equal(preview.lights.sun.shadow, true);
+  const play = JSON.parse(sceneFrameJson(p, scene, 520, 300));
+  assert.equal(play.lights.sun.shadow, true);
+  assert.deepEqual(exportCommands(p, [p.dir + "/assets/models/coin.glb"]), [
+    "sevyn game cook " + p.dir + "/assets/models/coin.glb --out " + p.dir,
+    "sevyn app build " + p.dir + " --out " + p.bundlePath,
+    "sevyn app verify " + p.bundlePath,
+  ]);
 });

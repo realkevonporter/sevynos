@@ -285,6 +285,44 @@ bool RuntimeControlServer::menuClose(std::string& error) {
   return bridge_->menuClose(sessionId_, error);
 }
 
+// Game adoption (engine completion): kind=game bridge ops for
+// sevyn-gamed's swapchain surface. adopt+resize mirrors the
+// Browser embed (resize is the configure that sizes the surface
+// to the rect); already-adopted recovers via move+resize.
+bool RuntimeControlServer::gameAdopt(int daemonPid,
+                                     const ContentRect& rect,
+                                     std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  if (!bridge_->adoptGame(sessionId_, daemonPid, rect, error)) {
+    if (error != "already adopted")
+      return false;
+    std::string moveError;
+    if (!bridge_->moveGameAdoption(sessionId_, rect, moveError)) {
+      error = moveError;
+      return false;
+    }
+  }
+  if (!bridge_->resizeGameAdoption(sessionId_, rect, error)) {
+    std::string releaseError;
+    bridge_->releaseGameAdoption(sessionId_, releaseError);
+    return false;
+  }
+  return true;
+}
+
+bool RuntimeControlServer::gameMove(const ContentRect& rect,
+                                    bool sizeChanged,
+                                    std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return sizeChanged ? bridge_->resizeGameAdoption(sessionId_, rect, error)
+                     : bridge_->moveGameAdoption(sessionId_, rect, error);
+}
+
+bool RuntimeControlServer::gameRelease(std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->releaseGameAdoption(sessionId_, error);
+}
+
 // Displays (P5, design §6.1): one bridge op each. Called from the
 // JS thread (Sevyn.getDisplayStatus / setDisplayMode /
 // setDisplayOutput); the bridge mutex serialises them with the

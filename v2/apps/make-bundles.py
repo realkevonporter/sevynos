@@ -909,8 +909,9 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner 1.5.0 build 7 — Fabric (src/runner/): Native
-            # engine slice 4 (glTF coin model textured-mesh
+            # Runner 1.6.0 build 8 — Fabric (src/runner/): Native
+            # engine completion (animated rigged player, PBR
+            # shadows, ghost LAN, direct swapchain; glTF coin
             # rendering + slice-3 procedural materials/particles/
             # camera juice/physics-lite/procedural audio on the
             # wgpu surface via sevyn-gamed + SevynGameView,
@@ -930,8 +931,8 @@ def main():
             manifest = {
                 "id": "runner",
                 "name": "Sevyn Runner",
-                "version": "1.5.0",
-                "build": 7,
+                "version": "1.6.0",
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",
@@ -976,8 +977,20 @@ def main():
                 raise SystemExit(
                     "runner asset-manifest coin hash mismatch "
                     "(re-cook with sevyn-cook)")
+            runner_glb = (sounds_dir / "runner.glb").read_bytes()
+            if runner_glb[:4] != b"glTF":
+                raise SystemExit("runner runner.glb is not a GLB")
+            runner_entry = next(
+                (a for a in manifest_doc["assets"]
+                 if a["path"] == "assets/models/runner.glb"), None)
+            if runner_entry is None or \
+                    runner_entry["sha256"] != sha256_hex(runner_glb):
+                raise SystemExit(
+                    "runner asset-manifest runner hash mismatch "
+                    "(re-cook with sevyn-cook)")
             model_assets = {
                 "assets/models/coin.glb": coin_glb,
+                "assets/models/runner.glb": runner_glb,
                 "assets/asset-manifest.json": asset_manifest,
             }
             write_bundle(out_dir / "runner.sevyn", manifest,
@@ -1000,12 +1013,12 @@ def main():
             # passed (the Store build), so no code bundle is
             # baked into the image. Manifest mirrors
             # v2/apps/src/code/manifest.json; catalog was 0.3.0
-            # build 6, this is 0.4.0 build 7.
+            # build 7, this is 0.5.0 build 8 (full editor).
             manifest = {
                 "id": "code",
                 "name": "Sevyn Code",
-                "version": "0.4.0",
-                "build": 7,
+                "version": "0.5.0",
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#5B5BD6",
                 "glyph": "</>",
