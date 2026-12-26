@@ -2184,6 +2184,11 @@ for _wasm in tree-sitter-c-sharp tree-sitter-ruby tree-sitter-java tree-sitter-g
   rm -f "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/tree-sitter-wasm/wasm/$_wasm.wasm"
 done
 strip --strip-all "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/ripgrep/bin/rg" 2>/dev/null || true
+# Microsoft telemetry SDKs (1ds + Application Insights, ~26 MB
+# raw): dead weight in Sevyn Code and not something SevynOS
+# ships. Removing them also bought back the transition-ceiling
+# headroom the Underground assets spent (475.5 -> under 474 MiB).
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@microsoft"
 # Tuned Sevyn Code defaults (IDE Slice D). The integrated terminal
 # stays the `sevyn` CLI (no Linux shell for users/developers — the
 # locked rule; git runs through the SCM panel / `sevyn` verbs, not a
