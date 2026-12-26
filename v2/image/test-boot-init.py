@@ -49,6 +49,10 @@ for needle, name in [
     ("SEVYN BOOT RECOVERY", "loud recovery banner"),
     ("SevynOS (previous)", "previous-slot guidance"),
     ("cttyhack /bin/busybox sh", "recovery shell"),
+    ("/dev/tty0", "banner/recovery on visible tty0"),
+    ("say()", "dual-write banner helper"),
+    ("nvme modules present", "NVMe module presence evidence"),
+    ("nvme_auth nvme_core nvme", "NVMe chain checked in order"),
 ]:
     check(f"boot init: {name}", needle in text, needle)
 
@@ -63,6 +67,57 @@ check("build hard-gates transition full <=474 MiB",
 check("build disk image carries boot + rootfs",
       '--initramfs "$OUT/boot-initramfs.cpio.gz"' in build
       and '--rootfs "$OUT/rootfs.cpio.zst"' in build)
+
+# NVMe boot fix (2026-12-26 GF65 hang): the boot subset must be
+# dependency-closed. BOOT_MODS names the whole NVMe chain plus the
+# other deps the closure check found filtered out (xhci-pci-renesas,
+# cqhci), matching normalizes hyphens (sdhci_pci vs sdhci-pci.ko),
+# and the build runs the modinfo closure guard before packing.
+for needle, name in [
+    ("nvme-auth", "BOOT_MODS includes nvme-auth"),
+    ("xhci-pci-renesas", "BOOT_MODS includes xhci-pci-renesas"),
+    ("cqhci", "BOOT_MODS includes cqhci"),
+    ("BOOT_MODS_NORM", "hyphen/underscore-normalized module matching"),
+    ("check-boot-modules.py", "build runs boot closure guard"),
+    ("--boot-stage", "closure guard asserts staged files"),
+]:
+    check(f"build: {name}", needle in build, needle)
+boot_mods_line = next(
+    (ln for ln in build.splitlines() if ln.startswith("BOOT_MODS=")), "")
+check("BOOT_MODS order: nvme-auth before nvme-core before nvme",
+      -1 < boot_mods_line.find("nvme-auth")
+      < boot_mods_line.find("nvme-core")
+      < boot_mods_line.find(" nvme "),
+      boot_mods_line)
+
+# The closure guard itself: self-test proves the exact GF65
+# breakage (missing nvme-auth) fails and a closed subset passes.
+r = subprocess.run(
+    [sys.executable, str(HERE / "check-boot-modules.py"), "--self-test"],
+    capture_output=True, text=True)
+check("check-boot-modules self-test passes", r.returncode == 0,
+      r.stdout + r.stderr)
+
+# CI NVMe-only boot assert: data disk on NVMe, no virtio fallback,
+# modules-loaded + data-device + switch_root markers asserted.
+nvme_check = HERE / "nvme-boot-check.sh"
+check("nvme-boot-check.sh exists", nvme_check.exists())
+ntext = nvme_check.read_text() if nvme_check.exists() else ""
+r = subprocess.run(["sh", "-n", str(nvme_check)],
+                   capture_output=True, text=True)
+check("nvme-boot-check.sh parses as sh", r.returncode == 0, r.stderr)
+for needle, name in [
+    ("-device nvme,drive=nvme0", "data disk attached as NVMe"),
+    ("boot-initramfs.cpio.gz", "boots the packed boot initramfs"),
+    ("nvme modules present", "asserts NVMe modules loaded"),
+    ("data device /dev/nvme", "asserts data resolved on NVMe"),
+    ("switch_root to full init", "asserts rootfs unpack + switch_root"),
+    ("SEVYN BOOT RECOVERY", "fails on recovery drop"),
+    ("Unknown symbol", "fails on unknown-symbol insmod"),
+]:
+    check(f"nvme-boot-check: {name}", needle in ntext, needle)
+check("nvme-boot-check: no virtio drive fallback",
+      "if=virtio" not in ntext and "virtio-blk" not in ntext)
 
 if failures:
     print(f"FAIL: {len(failures)} check(s)")

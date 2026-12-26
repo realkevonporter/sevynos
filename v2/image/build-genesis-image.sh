@@ -5170,13 +5170,22 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$BOOT_STAGE" \
 # (NVMe, AHCI/SATA, USB storage, MMC/SD, virtio-blk for QEMU,
 # Thunderbolt storage) and mount ext4. The full driver set loads
 # again from the real rootfs after switch_root.
-BOOT_MODS="nvme nvme-core nvme_core ahci libahci libata ata_piix sd_mod scsi_mod scsi_common usb-storage uas usbcore xhci-pci xhci-hcd ehci-pci ehci-hcd ohci-pci ohci-hcd mmc_block mmc_core sdhci sdhci_pci sdhci_acpi ext4 jbd2 mbcache crc32c crc32c-intel libcrc32c crc16 crc-t10dif virtio-blk virtio_blk virtio virtio_ring virtio-pci nls_iso8859-1 nls_utf8 sr_mod cdrom thunderbolt"
+# Dependency-closed or the build fails (check-boot-modules.py below).
+# The 2026-12-26 GF65 hang: this list had nvme + nvme-core but not
+# nvme-auth (nvme-core's dependency), so insmod failed unknown-symbol
+# and no NVMe device ever appeared. Same class, found by the closure
+# check against 6.8.0-163: xhci-pci -> xhci-pci-renesas and
+# sdhci-pci -> cqhci were also filtered out. Matching normalizes
+# hyphens to underscores: sdhci_pci in this list never matched the
+# staged sdhci-pci.ko basename, silently dropping the SDHCI driver.
+BOOT_MODS="nvme-auth nvme-core nvme ahci libahci libata ata_piix sd_mod scsi_mod scsi_common usb-storage uas usbcore xhci-pci xhci-pci-renesas xhci-hcd ehci-pci ehci-hcd ohci-pci ohci-hcd mmc_block mmc_core sdhci sdhci_pci sdhci_acpi cqhci ext4 jbd2 mbcache crc32c crc32c-intel libcrc32c crc16 crc-t10dif virtio-blk virtio virtio_ring virtio-pci nls_iso8859-1 nls_utf8 sr_mod cdrom thunderbolt"
+BOOT_MODS_NORM=$(printf '%s' "$BOOT_MODS" | tr '-' '_')
 BOOT_MANIFEST="$BOOT_STAGE/lib/modules/$kernel_version/sevyn-boot-modules.txt"
 mkdir -p "$(dirname "$BOOT_MANIFEST")"
 : >"$BOOT_MANIFEST"
 for _mod_path in $(cat "$STAGE/lib/modules/$kernel_version/sevyn-modules.txt"); do
-  _mod_base="$(basename "$_mod_path" .ko)"
-  case " $BOOT_MODS " in
+  _mod_base="$(basename "$_mod_path" .ko | tr '-' '_')"
+  case " $BOOT_MODS_NORM " in
     *" $_mod_base "*)
       mkdir -p "$BOOT_STAGE$(dirname "$_mod_path")"
       cp "$STAGE$_mod_path" "$BOOT_STAGE$_mod_path"
@@ -5192,7 +5201,7 @@ done
 # ext4 is present at boot. The guard still fails when a driver
 # is neither staged nor builtin.
 _boot_builtin="$SYSROOT/lib/modules/$kernel_version/modules.builtin"
-for _need in nvme ext4 virtio-blk; do
+for _need in nvme-auth nvme-core nvme ext4 virtio-blk; do
   _need_re=$(printf '%s' "$_need" | sed 's/-/[-_]/g')
   if grep -Eq "/${_need_re}\.ko$" "$BOOT_MANIFEST"; then
     continue
@@ -5204,11 +5213,22 @@ for _need in nvme ext4 virtio-blk; do
   echo "error: boot module subset lacks $_need and it is not built into the kernel (storage staging changed?)" >&2
   exit 1
 done
+# Dependency closure of the subset, from modinfo depends against the
+# sysroot tree: every staged module's dependencies must be staged
+# earlier in the boot manifest or built into the kernel, and the
+# nvme-auth -> nvme-core -> nvme chain must be whole. Presence of
+# nvme.ko alone proved nothing on the GF65 (2026-12-26).
+python3 "$ROOT/image/check-boot-modules.py" \
+  --sysroot "$SYSROOT" --kver "$kernel_version" \
+  --manifest "$BOOT_MANIFEST" --boot-stage "$BOOT_STAGE" \
+  || { echo "error: boot module subset is not dependency-closed (see above) — refusing to pack a boot initramfs that cannot load its storage drivers" >&2; exit 1; }
 cp "$ROOT/image/boot-init.sh" "$BOOT_STAGE/init"
 chmod 0755 "$BOOT_STAGE/init"
 grep -q "SEVYN BOOT init" "$BOOT_STAGE/init" || { echo "error: boot init missing marker" >&2; exit 1; }
 grep -q "switch_root /newroot /init" "$BOOT_STAGE/init" || { echo "error: boot init lacks switch_root" >&2; exit 1; }
 grep -q "SEVYN BOOT RECOVERY" "$BOOT_STAGE/init" || { echo "error: boot init lacks loud recovery" >&2; exit 1; }
+grep -q "/dev/tty0" "$BOOT_STAGE/init" || { echo "error: boot init banner/recovery not on tty0 (invisible on real hardware when console=ttyS0 is last)" >&2; exit 1; }
+grep -q "nvme modules present" "$BOOT_STAGE/init" || { echo "error: boot init lacks NVMe module presence evidence" >&2; exit 1; }
 (cd "$BOOT_STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/boot-initramfs.cpio.gz")
 BOOT_BYTES=$(stat -c %s "$OUT/boot-initramfs.cpio.gz")
 echo "boot-initramfs.cpio.gz: $BOOT_BYTES bytes ($(wc -l <"$BOOT_MANIFEST") storage modules)"

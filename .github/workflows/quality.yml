@@ -963,6 +963,7 @@ jobs:
           python3 v2/image/stage-size.py --self-test
           python3 v2/image/stage-wpe-closure.py --self-test
           python3 v2/image/test-make-v2-feed.py
+          python3 v2/image/check-boot-modules.py --self-test
           python3 v2/image/test-boot-init.py
 
   # lock record (P2): the passcode record + `sevyn lock` verbs.
