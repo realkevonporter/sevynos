@@ -2189,6 +2189,23 @@ strip --strip-all "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@v
 # ships. Removing them also bought back the transition-ceiling
 # headroom the Underground assets spent (475.5 -> under 474 MiB).
 rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@microsoft"
+# Dead source trees inside code-server node_modules (native
+# module sources/deps, katex sources) + the js-debug extension
+# (VS Code's JS debugger, not wired to any SevynOS target).
+# Measured ~2.7 MB compressed — the margin that puts the
+# transition image under the 474 MiB ceiling (498.6 MB before).
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/node-pty/third_party" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/node-pty/deps" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/node-pty/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/spdlog/deps" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/spdlog/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/contrib" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/contrib" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/katex.mjs" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@xterm/addon-webgl/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/markdown-language-features/notebook-out" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug"
 # Tuned Sevyn Code defaults (IDE Slice D). The integrated terminal
 # stays the `sevyn` CLI (no Linux shell for users/developers — the
 # locked rule; git runs through the SCM panel / `sevyn` verbs, not a
