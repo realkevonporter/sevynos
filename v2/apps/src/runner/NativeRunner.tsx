@@ -120,6 +120,7 @@ function probeSurface(): SurfaceState {
       wgpu: false,
       label: surfaceLabel({
         ok: false,
+        code: "game-unavailable",
         error: e instanceof Error ? e.message : String(e),
       }),
     };
@@ -674,19 +675,33 @@ export function NativeRunner(): React.ReactElement {
             meshTextRef.current = label;
             setMeshText(label);
           }
-          if (!reply.ok) setSurface({ wgpu: false, label: surfaceLabel(reply) });
+          if (!reply.ok) {
+            const label = surfaceLabel(reply);
+            setSurface({ wgpu: false, label });
+            setPresentText("Present: unavailable — " + label);
+            presentRectRef.current = "";
+          }
         } catch (e) {
-          setSurface({
-            wgpu: false,
-            label: surfaceLabel({
-              ok: false,
-              error: e instanceof Error ? e.message : String(e),
-            }),
+          const label = surfaceLabel({
+            ok: false,
+            code: "game-unavailable",
+            error: e instanceof Error ? e.message : String(e),
           });
+          setSurface({ wgpu: false, label });
+          setPresentText("Present: unavailable — " + label);
+          presentRectRef.current = "";
         }
       } else if (tickCount % 300 === 0) {
+        // Periodic re-probe while down (~5s): daemon late /
+        // restarted / probe finished heals without app restart.
         const probed = probeSurface();
-        if (probed.wgpu) setSurface(probed);
+        setSurface(probed);
+        if (probed.wgpu) {
+          presentRectRef.current = "";
+          setPresentText("Present: SHM readback (direct swapchain not started).");
+        } else {
+          setPresentText("Present: unavailable — " + probed.label);
+        }
       }
       setFrame((f) => f + 1);
       timer = setTimeout(tick, 16);

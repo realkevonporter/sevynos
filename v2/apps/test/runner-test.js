@@ -419,7 +419,19 @@ check("slice2: surface label honest (software + fallback)", () => {
   );
   assert.match(
     eng.surfaceLabel({ ok: false, error: "no adapter" }),
-    /RN Views fallback.*no adapter/,
+    /no wgpu adapter: no adapter/,
+  );
+  assert.match(
+    eng.surfaceLabel({
+      ok: false,
+      code: "game-unavailable",
+      error: "Cannot reach the game service.",
+    }),
+    /game service unreachable — retrying/,
+  );
+  assert.match(
+    eng.surfaceLabel({ ok: false, code: "probing", error: "probing" }),
+    /probing GPU adapter — retrying/,
   );
 });
 check("slice2 wiring: wgpu surface, rumble, arrows, no capture field", () => {
