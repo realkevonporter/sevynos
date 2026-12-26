@@ -172,22 +172,25 @@ jobs:
           # (the flash + update flows and the release history all
           # use that name).
           mv v2/image/build/sevynos-genesis.img v2/image/build/sevynos.img
-      - name: Guard v2 shell icons in initramfs
+      - name: Guard v2 shell icons in rootfs
         run: |
-          zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          # ESP slice 2: app content lives in rootfs.cpio.zst (the
+          # boot-only initramfs carries only boot bits, guarded
+          # separately below).
+          zstd -dc v2/image/build/rootfs.cpio.zst | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
           for f in browser calculator calendar calls camera code files installer maps messages music notes photos radio settings solitaire store studio terminal tokrah video; do
             for m in light dark; do
-              grep -qx "usr/share/sevyn/shell/icons/$m/$f.png" /tmp/initramfs-list.txt || { echo "error: missing icon usr/share/sevyn/shell/icons/$m/$f.png in initramfs" >&2; exit 1; }
+              grep -qx "usr/share/sevyn/shell/icons/$m/$f.png" /tmp/initramfs-list.txt || { echo "error: missing icon usr/share/sevyn/shell/icons/$m/$f.png in rootfs" >&2; exit 1; }
             done
           done
-      - name: Guard v2 commsd + mock comms servers in initramfs
+      - name: Guard v2 commsd + mock comms servers in rootfs
         run: |
-          zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
-          grep -qx "usr/share/sevyn/comms/commsd.mjs" /tmp/initramfs-list.txt || { echo "error: missing commsd usr/share/sevyn/comms/commsd.mjs in initramfs" >&2; exit 1; }
-          grep -qx "usr/share/sevyn/comms/livekit-client.umd.js" /tmp/initramfs-list.txt || { echo "error: missing LiveKit UMD usr/share/sevyn/comms/livekit-client.umd.js in initramfs" >&2; exit 1; }
-          grep -qx "usr/share/sevyn/comms-mock/mock-matrix.js" /tmp/initramfs-list.txt || { echo "error: missing mock homeserver usr/share/sevyn/comms-mock/mock-matrix.js in initramfs" >&2; exit 1; }
-          grep -qx "usr/share/sevyn/comms-mock/mock-acs.js" /tmp/initramfs-list.txt || { echo "error: missing mock ACS usr/share/sevyn/comms-mock/mock-acs.js in initramfs" >&2; exit 1; }
-      - name: Guard v2 zoneinfo in initramfs
+          zstd -dc v2/image/build/rootfs.cpio.zst | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          grep -qx "usr/share/sevyn/comms/commsd.mjs" /tmp/initramfs-list.txt || { echo "error: missing commsd usr/share/sevyn/comms/commsd.mjs in rootfs" >&2; exit 1; }
+          grep -qx "usr/share/sevyn/comms/livekit-client.umd.js" /tmp/initramfs-list.txt || { echo "error: missing LiveKit UMD usr/share/sevyn/comms/livekit-client.umd.js in rootfs" >&2; exit 1; }
+          grep -qx "usr/share/sevyn/comms-mock/mock-matrix.js" /tmp/initramfs-list.txt || { echo "error: missing mock homeserver usr/share/sevyn/comms-mock/mock-matrix.js in rootfs" >&2; exit 1; }
+          grep -qx "usr/share/sevyn/comms-mock/mock-acs.js" /tmp/initramfs-list.txt || { echo "error: missing mock ACS usr/share/sevyn/comms-mock/mock-acs.js in rootfs" >&2; exit 1; }
+      - name: Guard v2 zoneinfo in rootfs
         run: |
           # statusd SET_TIMEZONE validates against
           # /usr/share/zoneinfo/<zone> in the image; the tree was
@@ -196,24 +199,48 @@ jobs:
           # has zoneinfo) stayed green. Assert the built image
           # actually carries it — fail-closed, previous nightly
           # stays published.
-          zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          zstd -dc v2/image/build/rootfs.cpio.zst | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
           grep -qx "usr/share/zoneinfo/America/New_York" /tmp/initramfs-list.txt || { echo "error: missing usr/share/zoneinfo/America/New_York in initramfs (tzdata not staged)" >&2; exit 1; }
-      - name: Guard BCM4360 relink kit in initramfs
+      - name: Guard BCM4360 relink kit in rootfs
         run: |
           # MacBook Air 2013-2017 Wi-Fi: open objects + transform
           # script ship, Broadcom's core never does (the device
           # downloads + relinks it on-device). Fail closed so a
           # nightly without the kit never publishes.
-          zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          zstd -dc v2/image/build/rootfs.cpio.zst | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
           for f in bcm4360-c.o bcm4360.mod.o mkhybrid.sh takeover.txt VERSION LICENSE; do
-            grep -qx "usr/share/sevyn/bcm4360/$f" /tmp/initramfs-list.txt || { echo "error: missing BCM4360 kit file usr/share/sevyn/bcm4360/$f in initramfs" >&2; exit 1; }
+            grep -qx "usr/share/sevyn/bcm4360/$f" /tmp/initramfs-list.txt || { echo "error: missing BCM4360 kit file usr/share/sevyn/bcm4360/$f in rootfs" >&2; exit 1; }
           done
           for f in usr/bin/ld usr/bin/objcopy usr/bin/nm; do
-            grep -qx "$f" /tmp/initramfs-list.txt || { echo "error: missing $f in initramfs (on-device relink needs binutils)" >&2; exit 1; }
+            grep -qx "$f" /tmp/initramfs-list.txt || { echo "error: missing $f in rootfs (on-device relink needs binutils)" >&2; exit 1; }
           done
           if grep -q "wlc_hybrid" /tmp/initramfs-list.txt; then
-            echo "error: Broadcom core object in initramfs - it must never ship" >&2; exit 1
+            echo "error: Broadcom core object in rootfs - it must never ship" >&2; exit 1
           fi
+      - name: Guard boot-only initramfs (boot bits + <100 MiB)
+        run: |
+          # ESP slice 2: the boot image must carry the boot init,
+          # busybox, zstd, blkid, and storage modules — and stay
+          # under the 100 MiB hard gate. It must NOT carry the
+          # system rootfs payload (that is rootfs.cpio.zst).
+          zstd -dc v2/image/build/boot-initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/boot-list.txt
+          for f in init bin/busybox usr/bin/zstd usr/sbin/blkid; do
+            grep -qx "$f" /tmp/boot-list.txt || { echo "error: missing $f in boot initramfs" >&2; exit 1; }
+          done
+          grep -q "sevyn-boot-modules.txt" /tmp/boot-list.txt || { echo "error: boot initramfs lacks storage module manifest" >&2; exit 1; }
+          grep -Eq 'nvme\.ko$' /tmp/boot-list.txt || { echo "error: boot initramfs lacks nvme module" >&2; exit 1; }
+          grep -Eq 'ext4\.ko$' /tmp/boot-list.txt || { echo "error: boot initramfs lacks ext4 module" >&2; exit 1; }
+          if grep -q "usr/share/sevyn/shell" /tmp/boot-list.txt; then
+            echo "error: boot initramfs carries shell payload (rootfs leaked into boot image)" >&2; exit 1
+          fi
+          python3 - <<'EOF'
+          import os, sys
+          size = os.path.getsize("v2/image/build/boot-initramfs.cpio.gz")
+          print(f"boot-initramfs.cpio.gz: {size} bytes ({size/1048576:.1f} MiB)")
+          if size >= 100 * 1024 * 1024:
+              print("error: boot initramfs at/over 100 MiB hard gate", file=sys.stderr)
+              sys.exit(1)
+          EOF
       - name: Prepare v2 nightly artifacts
         run: |
           cd v2/image/build
@@ -226,7 +253,7 @@ jobs:
           # initramfs), and the manual flash flow already works from
           # the .gz (Etcher writes it directly; with dd, gunzip first).
           gzip -9 -k sevynos.img
-          sha256sum vmlinuz initramfs.cpio.gz sevynos.img.gz > v2-SHA256SUMS
+          sha256sum vmlinuz initramfs.cpio.gz boot-initramfs.cpio.gz rootfs.cpio.zst sevynos.img.gz > v2-SHA256SUMS
           cat > v2-BOOT-NOTES.txt <<'EOF'
           SevynOS v2 (Genesis standalone compositor) — bootable image
           ==============================================
@@ -318,7 +345,7 @@ jobs:
           Verify the download with v2-SHA256SUMS.
           This is a development snapshot, not a stable release.
           EOF
-          ls -l vmlinuz initramfs.cpio.gz sevynos.img sevynos.img.gz v2-SHA256SUMS v2-BOOT-NOTES.txt
+          ls -l vmlinuz initramfs.cpio.gz boot-initramfs.cpio.gz rootfs.cpio.zst sevynos.img sevynos.img.gz v2-SHA256SUMS v2-BOOT-NOTES.txt
       - name: Generate the v2 update feed
         env:
           SEVYN_NIGHTLY_UPDATE_SIGNING_KEY: ${{ secrets.SEVYN_NIGHTLY_UPDATE_SIGNING_KEY }}
@@ -383,7 +410,7 @@ jobs:
           import os, sys
           CAP = 2147483648
           bad = []
-          for name in ("vmlinuz", "initramfs.cpio.gz", "sevynos.img.gz"):
+          for name in ("vmlinuz", "initramfs.cpio.gz", "boot-initramfs.cpio.gz", "rootfs.cpio.zst", "sevynos.img.gz"):
               p = os.path.join("v2/image/build", name)
               size = os.path.getsize(p)
               print(f"{name}: {size} bytes")
@@ -408,6 +435,71 @@ jobs:
           python3 v2/image/check-esp-budget.py \
             --kernel v2/image/build/vmlinuz \
             --initramfs v2/image/build/initramfs.cpio.gz
+      - name: Ensure retained transition release (ESP slice 2)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Boot-only publishes point the feed's initramfs kind at
+          # the retained transition full image so pre-slice-2
+          # updaters install the transition system first. The
+          # retained asset lives on its own release tag (the
+          # nightly publish replaces nightly assets). Create it
+          # from the still-served transition nightly on the first
+          # boot-only publish; verify the recorded sha either way.
+          if [ ! -f v2/image/transition.json ]; then
+            echo "transition publish: no transition.json yet, nothing to retain"
+            exit 0
+          fi
+          python3 - <<'PYEOF'
+          import json, subprocess, sys, urllib.request, hashlib
+          t = json.load(open("v2/image/transition.json"))
+          tag = t["releaseTag"]
+          want_sha = t["initramfsSha256"]
+          def gh(*args, check=True):
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if check and r.returncode != 0:
+                  print(r.stdout, r.stderr, file=sys.stderr)
+                  sys.exit(1)
+              return r
+          r = gh("release", "view", tag, "--json", "assets", check=False)
+          assets = []
+          if r.returncode == 0:
+              assets = json.loads(r.stdout).get("assets", [])
+          have = [a for a in assets if a["name"] == "initramfs.cpio.gz"]
+          if have:
+              digest = have[0].get("digest", "")
+              print(f"retained transition asset present on {tag}: {digest}")
+              if digest and digest != f"sha256:{want_sha}":
+                  print("error: retained transition asset digest "
+                        f"{digest} != recorded sha256:{want_sha}",
+                        file=sys.stderr)
+                  sys.exit(1)
+              sys.exit(0)
+          print(f"retaining transition image onto {tag} from the "
+                "currently served nightly")
+          url = ("https://github.com/realkevonporter/sevynos/"
+                 "releases/download/nightly/initramfs.cpio.gz")
+          urllib.request.urlretrieve(url, "/tmp/transition-initramfs.cpio.gz")
+          h = hashlib.sha256(open("/tmp/transition-initramfs.cpio.gz","rb").read()).hexdigest()
+          if h != want_sha:
+              print(f"error: served nightly initramfs sha {h} != "
+                    f"recorded transition sha {want_sha} — the "
+                    "transition image is no longer the served "
+                    "nightly; retain it manually before publishing "
+                    "boot-only", file=sys.stderr)
+              sys.exit(1)
+          if r.returncode != 0:
+              gh("release", "create", tag, "--title",
+                 f"ESP slice 2 transition image {t['version']}",
+                 "--notes",
+                 "Retained full transition initramfs for "
+                 "pre-slice-2 updaters. Do not delete: the update "
+                 "feed's initramfs kind points here.")
+          subprocess.run(["cp", "/tmp/transition-initramfs.cpio.gz",
+                          "/tmp/initramfs.cpio.gz"], check=True)
+          gh("release", "upload", tag, "/tmp/initramfs.cpio.gz")
+          print(f"transition image retained on {tag}")
+          PYEOF
       - name: Publish nightly release
         uses: ncipollo/release-action@v1
         with:
@@ -461,4 +553,4 @@ jobs:
           # fail the build loudly instead.
           artifactErrorsFailBuild: true
           # The v2-* files are the Genesis image (kernel + initramfs + GPT disk image).
-          artifacts: "v2/image/build/vmlinuz,v2/image/build/initramfs.cpio.gz,v2/image/build/sevynos.img.gz,v2/image/build/v2-SHA256SUMS,v2/image/build/v2-BOOT-NOTES.txt,v2/image/build/updates-v2.json"
+          artifacts: "v2/image/build/vmlinuz,v2/image/build/initramfs.cpio.gz,v2/image/build/boot-initramfs.cpio.gz,v2/image/build/rootfs.cpio.zst,v2/image/build/sevynos.img.gz,v2/image/build/v2-SHA256SUMS,v2/image/build/v2-BOOT-NOTES.txt,v2/image/build/updates-v2.json"

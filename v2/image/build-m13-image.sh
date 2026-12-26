@@ -997,17 +997,17 @@ cp "$ROOT/shell/icons/file-icons/"*.png "$STAGE/usr/share/sevyn/shell/file-icons
 # the shell. A missing file must fail the build — the wallpaper
 # would silently fall back to its base color and hide a broken
 # asset, the same failure mode as the icons above.
-if [ ! -f "$ROOT/shell/wallpapers/frost.png" ]; then
-  echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.png" >&2
+if [ ! -f "$ROOT/shell/wallpapers/frost.jpg" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.jpg" >&2
   exit 1
 fi
-if [ ! -f "$ROOT/shell/wallpapers/glow.png" ]; then
-  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.png" >&2
+if [ ! -f "$ROOT/shell/wallpapers/glow.jpg" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.jpg" >&2
   exit 1
 fi
 mkdir -p "$STAGE/usr/share/sevyn/shell/wallpapers"
-cp "$ROOT/shell/wallpapers/frost.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
-cp "$ROOT/shell/wallpapers/glow.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/frost.jpg" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/glow.jpg" "$STAGE/usr/share/sevyn/shell/wallpapers/"
 # --- commsd (M10) ---------------------------------------------------------
 # The Matrix daemon + its node_modules (npm ci --omit=dev; the SDK
 # has no runtime dev deps), the Chromium media-bridge page, and the

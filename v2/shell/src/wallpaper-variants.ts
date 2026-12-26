@@ -114,8 +114,8 @@ export interface WallpaperVariantSpec {
 
 // Bundled image wallpapers: staged into the image under
 // /usr/share/sevyn/shell/wallpapers/ (see build-m13-image.sh).
-export const FROST_WALLPAPER_PATH = "/usr/share/sevyn/shell/wallpapers/frost.png";
-export const GLOW_WALLPAPER_PATH = "/usr/share/sevyn/shell/wallpapers/glow.png";
+export const FROST_WALLPAPER_PATH = "/usr/share/sevyn/shell/wallpapers/frost.jpg";
+export const GLOW_WALLPAPER_PATH = "/usr/share/sevyn/shell/wallpapers/glow.jpg";
 
 export function wallpaperVariantFor(
   style: WallpaperStyle | undefined,
