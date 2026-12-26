@@ -909,7 +909,7 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner 1.3.0 build 4 — Fabric (src/runner/): Native
+            # Runner 1.3.0 build 5 — Fabric (src/runner/): Native
             # engine slice 2 (wgpu surface via sevyn-gamed +
             # SevynGameView, rumble, arrow keys; RN Views fallback
             # labeled) beside the embed + Tester.
@@ -925,7 +925,7 @@ def main():
                 "id": "runner",
                 "name": "Sevyn Runner",
                 "version": "1.3.0",
-                "build": 4,
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",

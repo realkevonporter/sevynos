@@ -1,6 +1,6 @@
 // SevynOS v2 — game surface client for the RN host (slice 2).
 //
-// The host's side of sevyn-gamed (v2/game-engine/src/bin/
+// The host's side of sevyn-gamed (sevyn-game-engine src/bin/
 // sevyn-gamed.rs): a Unix socket (/run/sevyn-game.sock, override
 // with SEVYN_GAME_SOCK) speaking one verb per line —
 //   STATUS            -> {"ok":true,"backend":"Vulkan"|"Gl",

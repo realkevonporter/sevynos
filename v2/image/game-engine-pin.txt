@@ -1,0 +1,20 @@
+# Sevyn game engine (realkevonporter/sevyn-game-engine) pinned
+# commit, consumed by pinned-commit fetch (see
+# v2/image/fetch-game-engine.sh). Not a submodule, not a vendored
+# copy: consumers fetch the tarball below, extract it, verify the
+# extracted tree digest, and build sevyn-gamed / bundle the TS API
+# from the fetched tree. Extracted from sevynos@ec6534ab
+# (#774/#775) on 2026-12-25; platform integration (Fabric
+# SevynGameView, host game client, gamepad/rumble, Runner app,
+# image staging) stays in sevynos.
+#
+# The digest is over the EXTRACTED CONTENT, not the archive bytes
+# (codeload archive bytes are not stable across fetch paths for
+# the same commit; the extracted contents are — see
+# genesis-pin.txt for the proof).
+#
+# Format: <commit sha> <tree digest> (one line; comment lines start #).
+# Tree digest v2: sha256 over symlink targets, the executable-file
+# list, and per-file sha256sums (NUL-safe paths), run in the
+# extracted tree root — see fetch-game-engine.sh.
+fc63328f6964f23e295803ea7ba3099d4d9ba636 a9d752ada3b1c8781585235f943456d28876ed75ebeaf4d7e9e05c0193ac4e52

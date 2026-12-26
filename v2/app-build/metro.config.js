@@ -229,6 +229,11 @@ const config = getDefaultConfig(TOOLCHAIN);
 config.serializer.getModulesRunBeforeMainModule = () => [];
 config.serializer.getPolyfills = () => [ENV_JS];
 config.watchFolders = [SRC_DIR, TOOLCHAIN, VENDOR];
+if (process.env.SEVYN_GAME_ENGINE_SRC) {
+  // @sevynos/game-engine resolves into the pinned fetched tree
+  // (see resolveRequest); Metro must watch it to bundle it.
+  config.watchFolders.push(path.resolve(process.env.SEVYN_GAME_ENGINE_SRC));
+}
 config.resolver = config.resolver || {};
 config.resolver.platforms = ["sevyn", "native"];
 // Files outside the app source (the vendor tree, the toolchain)
@@ -304,6 +309,23 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       type: "sourceFile",
       filePath: path.join(TOOLCHAIN, "renderer", "maplibre", "index.tsx"),
     };
+  }
+  if (moduleName === "@sevynos/game-engine") {
+    // Sevyn game engine TS API (realkevonporter/sevyn-game-engine,
+    // split from sevynos 2026-12-25): resolved from the pinned
+    // fetched tree, never a vendored copy. The bundle builder
+    // fetches it first (v2/image/fetch-game-engine.sh) and points
+    // SEVYN_GAME_ENGINE_SRC at the tree; without it this import
+    // fails loudly instead of bundling a stale copy.
+    const engineTs = process.env.SEVYN_GAME_ENGINE_SRC
+      ? path.join(process.env.SEVYN_GAME_ENGINE_SRC, "ts", "engine.ts")
+      : null;
+    if (!engineTs || !fs.existsSync(engineTs)) {
+      throw new Error(
+        "@sevynos/game-engine: SEVYN_GAME_ENGINE_SRC must point at the pinned sevyn-game-engine tree (fetch it with v2/image/fetch-game-engine.sh tree)",
+      );
+    }
+    return { type: "sourceFile", filePath: engineTs };
   }
   if (moduleName === "sevyn-game-view") {
     // Engine slice 2: the typed SevynGameView wrapper over the

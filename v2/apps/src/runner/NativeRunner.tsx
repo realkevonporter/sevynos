@@ -1,6 +1,6 @@
 // Sevyn Runner — Native screen (engine slice 2, 2026-12-25).
 // Same track/look as the Three.js embed, played on the native
-// engine sim (engine.ts mirror of v2/game-engine Rust core) and
+// engine sim (@sevynos/game-engine ts/engine.ts mirror of the Rust core in realkevonporter/sevyn-game-engine) and
 // rendered by the wgpu backend: each frame's projection
 // draw-list goes to sevyn-gamed via Sevyn.gameRender and the
 // SevynGameView surface composites the wgpu frame. When no
@@ -35,7 +35,7 @@ import {
   type NativeInput,
   type NativeRunner as NativeState,
   type Quad,
-} from "./engine";
+} from "@sevynos/game-engine";
 
 const ACCENT = "#f97316";
 const TEXT = "#f9fafb";

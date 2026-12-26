@@ -473,8 +473,16 @@ cp "$BUILD_TMP/cargo-target/release/sevyn-relay" "$BUILD_TMP/sevyn-relay"
 # root-owned reason as the relay). Binary is ~4.6 MB stripped,
 # libc-only closure (EGL is dlopened by wgpu-hal) — inside the
 # ESP/initramfs budget; the size gate below still decides.
+# The crate lives in realkevonporter/sevyn-game-engine since
+# 2026-12-25 (split from v2/game-engine); fetched by pin below,
+# SEVYN_GAME_ENGINE_SRC overrides with a local checkout.
+GAME_ENGINE_TREE="$(sh "$ROOT/image/fetch-game-engine.sh" tree "$BUILD_TMP/game-engine")" \
+  || { echo "error: game engine fetch failed (see fetch-game-engine.sh)" >&2; exit 1; }
+[ -f "$GAME_ENGINE_TREE/Cargo.toml" ] || { echo "error: fetched game engine tree has no Cargo.toml ($GAME_ENGINE_TREE)" >&2; exit 1; }
+GAME_ENGINE_PIN="$(grep -v '^[[:space:]]*#' "$ROOT/image/game-engine-pin.txt" | grep -v '^[[:space:]]*$' | head -n 1)"
+echo "Game engine pin: $GAME_ENGINE_PIN"
 (
-  cd "$ROOT/game-engine" || { echo "error: cannot cd to $ROOT/game-engine" >&2; exit 1; }
+  cd "$GAME_ENGINE_TREE" || { echo "error: cannot cd to $GAME_ENGINE_TREE" >&2; exit 1; }
   CARGO_TARGET_DIR="$BUILD_TMP/cargo-target-game" \
     cargo build --release --locked --features wgpu --bin sevyn-gamed \
     || { echo "error: sevyn-gamed cargo build failed" >&2; exit 1; }
