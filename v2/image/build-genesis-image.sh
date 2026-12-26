@@ -5120,7 +5120,9 @@ BOOT_MANIFEST="$BOOT_STAGE/lib/modules/$kernel_version/sevyn-boot-modules.txt"
 mkdir -p "$(dirname "$BOOT_MANIFEST")"
 : >"$BOOT_MANIFEST"
 for _mod_path in $(cat "$STAGE/lib/modules/$kernel_version/sevyn-modules.txt"); do
-  _mod_base="$(basename "$_mod_path" .ko)"
+  _mod_base="$(basename "$_mod_path")"
+  _mod_base="${_mod_base%.ko.zst}"
+  _mod_base="${_mod_base%.ko}"
   case " $BOOT_MODS " in
     *" $_mod_base "*)
       mkdir -p "$BOOT_STAGE$(dirname "$_mod_path")"
@@ -5130,9 +5132,9 @@ for _mod_path in $(cat "$STAGE/lib/modules/$kernel_version/sevyn-modules.txt"); 
   esac
 done
 for _need in nvme ext4; do
-  grep -q "/$_need\.ko$" "$BOOT_MANIFEST" || { echo "error: boot module subset lacks $_need (storage staging changed?)" >&2; exit 1; }
+  grep -Eq "/$_need\.ko(\.zst)?$" "$BOOT_MANIFEST" || { echo "error: boot module subset lacks $_need (storage staging changed?)" >&2; exit 1; }
 done
-grep -Eq '/virtio[-_]blk\.ko$' "$BOOT_MANIFEST" || { echo "error: boot module subset lacks virtio-blk (QEMU data disk would be invisible)" >&2; exit 1; }
+grep -Eq '/virtio[-_]blk\.ko(\.zst)?$' "$BOOT_MANIFEST" || { echo "error: boot module subset lacks virtio-blk (QEMU data disk would be invisible)" >&2; exit 1; }
 cp "$ROOT/image/boot-init.sh" "$BOOT_STAGE/init"
 chmod 0755 "$BOOT_STAGE/init"
 grep -q "SEVYN BOOT init" "$BOOT_STAGE/init" || { echo "error: boot init missing marker" >&2; exit 1; }
