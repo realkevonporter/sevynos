@@ -1,5 +1,6 @@
-// Sevyn Runner 1.2.0 — Native (engine slice 1: Rust ECS core
-// mirror in engine.ts, draw-list as RN Views) + Tester (native
+// Sevyn Runner 1.3.0 — Native (engine slice 2: wgpu surface
+// via sevyn-gamed, rumble, arrow keys; RN Views fallback
+// labeled) + Tester (native
 // RN, Sevyn.gamepads) +
 // Runner (the exact Three.js game from games.sevynos.org embedded
 // in a WPE surface via SevynWebView + `sevyn web open-tab`, the
@@ -14,7 +15,12 @@ import * as React from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { SevynWebView } from "sevyn-web-view";
 import { NativeRunner } from "./NativeRunner";
-import { getGamepads, hasGamepadPermission, subscribeGamepad } from "./gamepad";
+import {
+  getGamepads,
+  hasGamepadPermission,
+  rumbleGamepad,
+  subscribeGamepad,
+} from "./gamepad";
 import {
   AXIS_LABELS,
   BUTTON_LABELS,
@@ -101,6 +107,19 @@ function TabButton(props: {
 
 function PadCard(props: { pad: SevynGamepad }): React.ReactElement {
   const pad = props.pad;
+  const [rumbleMsg, setRumbleMsg] = React.useState<string | null>(null);
+  const testRumble = (): void => {
+    try {
+      const reply = rumbleGamepad(pad.index, 0.8, 0.8, 400);
+      setRumbleMsg(
+        reply.ok
+          ? "Rumble sent — pad should buzz."
+          : "Rumble not supported on this pad: " + (reply.error ?? "daemon refused"),
+      );
+    } catch (e) {
+      setRumbleMsg("Rumble unavailable: " + (e instanceof Error ? e.message : String(e)));
+    }
+  };
   return (
     <View
       style={{ backgroundColor: PANEL, borderRadius: 12, padding: 16, marginBottom: 12 }}
@@ -147,6 +166,30 @@ function PadCard(props: { pad: SevynGamepad }): React.ReactElement {
           {label + "  " + formatAxis(pad.axes[i] ?? 0)}
         </Text>
       ))}
+      <View style={{ flexDirection: "row", alignItems: "center", marginTop: 12 }}>
+        <Pressable
+          onPress={testRumble}
+          style={{
+            backgroundColor: ACCENT,
+            borderRadius: 8,
+            paddingLeft: 14,
+            paddingRight: 14,
+            paddingTop: 8,
+            paddingBottom: 8,
+            marginRight: 12,
+          }}
+        >
+          <Text style={{ color: "#ffffff", fontWeight: "bold", fontSize: 14 }}>
+            Test rumble
+          </Text>
+        </Pressable>
+        <Text style={{ fontSize: 13, color: MUTED, flex: 1 }}>
+          {rumbleMsg ??
+            (pad.rumble
+              ? "Pad reports force feedback."
+              : "Pad does not report force feedback — test anyway, the daemon answers honestly.")}
+        </Text>
+      </View>
     </View>
   );
 }

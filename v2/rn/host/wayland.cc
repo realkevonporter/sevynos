@@ -3164,7 +3164,8 @@ void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
     if (op.kind == DrawOp::Kind::LiveImage ||
         op.kind == DrawOp::Kind::LiveVideoImage ||
         op.kind == DrawOp::Kind::MapFrame ||
-        op.kind == DrawOp::Kind::WebFrame) {
+        op.kind == DrawOp::Kind::WebFrame ||
+        op.kind == DrawOp::Kind::GameFrame) {
       liveImagePresent_ = true;
       break;
     }
@@ -3224,6 +3225,17 @@ void Wayland::maybeRepaintLiveImage() {
     auto it = liveWebSeqs_.find(kv.first);
     if (it == liveWebSeqs_.end() || it->second != kv.second) {
       liveWebSeqs_[kv.first] = kv.second;
+      if (kv.second != 0)
+        advanced = true;
+    }
+  }
+  // Every live game surface: any sequence advance re-presents
+  // (sevyn-gamed published a new wgpu frame). A surface that has
+  // not rendered yet reports 0, which never counts.
+  for (const auto& kv : painter().liveGameSeqs()) {
+    auto it = liveGameSeqs_.find(kv.first);
+    if (it == liveGameSeqs_.end() || it->second != kv.second) {
+      liveGameSeqs_[kv.first] = kv.second;
       if (kv.second != 0)
         advanced = true;
     }

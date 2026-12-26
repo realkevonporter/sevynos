@@ -1,18 +1,16 @@
-# Sevyn game engine (native core, first slice 2026-12-25)
+# Sevyn game engine (native core + wgpu backend, slice 2 2026-12-25)
 
 Rust + ECS core for native SevynOS games, exposed to developers
-through an RN/TypeScript API (`v2/apps/src/runner/engine.ts` is the
-first consumer). Three.js stays the web/embed layer.
+through an RN/TypeScript API (`v2/apps/src/runner/engine.ts` is
+the first consumer). Three.js stays the web/embed layer.
 
-## Why hand-rolled ECS, not Bevy (this slice)
+## Why hand-rolled ECS, not Bevy
 
 Bevy is pre-1.0 (API breaks roughly every release) and pulls a
-large wgpu/naga dependency tree into CI and the image. There is
-also no Fabric native-surface path yet to present a wgpu
-swapchain into an app window (SevynWebView/WPE and
-GenesisPresenter are the existing surface patterns; neither hosts
-an arbitrary wgpu surface today). So slice 1 is the real core with
-zero dependencies:
+large dependency tree into CI and the image. The core is
+hand-rolled and zero-dependency; wgpu itself is the one real
+dependency, behind the optional `wgpu` feature so the core
+still builds/tests alone.
 
 - `src/lib.rs` — ECS world (entities, component stores, systems
   as plain deterministic functions).
@@ -20,13 +18,34 @@ zero dependencies:
   (3 lanes, low/high/full rows, coin line in the free lane,
   +25/coin, speed 14 ramping, score = floor(distance)+coins*25).
 - `src/render.rs` — FOV-62 camera projection to a painter-ordered
-  draw-list. Today the RN Native screen draws it as native Views;
-  the wgpu backend consumes the same list once surface plumbing
-  lands. That is the honest limit of this slice — no WebView or
-  canvas disguise.
+  draw-list: the render contract every backend consumes.
+- `src/instance.rs` — draw-list -> GPU instances (colour parse,
+  distance fog to sky, directional shade), pure + unit-tested
+  for 1:1 parity with the draw-list.
+- `src/wgpu_backend.rs` (feature `wgpu`) — instanced-quad wgpu
+  renderer: rounded-corner SDF, top-light gradient, painter
+  order. Adapter selection is Vulkan where an ICD exists, GL
+  (Mesa EGL/GLES — what the image stages today) otherwise,
+  software adapter last and reported as software, never dressed
+  as GPU.
+- `src/bin/sevyn-gamed.rs` — the surface host daemon the image
+  stages (`/usr/local/bin/sevyn-gamed`, socket
+  `/run/sevyn-game.sock`). Apps with the `game` permission send
+  a draw-list via `Sevyn.gameRender`; the daemon renders it
+  with wgpu into `/sevyn-game-<id>` SHM
+  (`v2/game/game-frame.h`) and the Fabric `SevynGameView`
+  composites it — the MapFrame/WebFrame pattern. Honest limit:
+  the frame renders to an offscreen wgpu texture published via
+  SHM, not a direct wl_subsurface swapchain (Genesis does not
+  expose subsurface placement to app windows yet); no WebView
+  or canvas anywhere. `sevyn-gamed --selftest` renders one
+  Runner frame and prints the adapter + checksum.
 
 The TypeScript mirror (`engine.ts`) implements the identical
-constants/rules so the Store app plays the same game now; the
-Rust crate is the canonical core the wgpu host will embed.
+sim; the Runner Native screen sends its draw-list to the wgpu
+surface each frame and falls back to drawing the same list as
+RN Views — labeled with the reason — when no adapter answers.
 
-Run: `cargo test` in this directory (also a quality.yml job).
+Run: `cargo test` (core) and `cargo test --features wgpu`
+(backend; renders a real frame when an adapter exists, skips
+honestly when none does). Both are quality.yml jobs.

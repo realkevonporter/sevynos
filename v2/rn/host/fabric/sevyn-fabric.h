@@ -260,14 +260,18 @@ class FabricRuntime {
 
   // Feed one raw Genesis keyboard event to Fabric (W6 TextInput).
   // `key` is the Linux evdev keycode (linux/input-event-codes.h);
-  // `pressed` is key-down (key-up carries no text and is ignored);
-  // the booleans are the modifier state at the event. Only the
-  // focused TextInput consumes the key (typing, Backspace/Delete,
-  // arrows/Home/End, Enter to submit, Ctrl/Cmd+A/C/X/V clipboard,
-  // Shift-selection, Ctrl word-jump); with no field focused the
-  // call is a no-op. Alt suppresses typing. Runs on the JS thread; throws
-  // nothing the host does not catch.
-  __attribute__((weak)) void dispatchKey(
+  // `pressed` is key-down; the booleans are the modifier state at
+  // the event. Returns true when Fabric consumed the key: a
+  // focused TextInput (typing, Backspace/Delete, arrows/Home/End
+  // caret movement, Enter, clipboard chords — key-up included,
+  // so a held key never leaks mid-type), a focused web view, or
+  // a modal taking Escape. Returns false when nothing consumed
+  // it (no field/page/modal focused) — the host then delivers
+  // the key to the app's Sevyn.onKey handler (engine slice 2:
+  // arrow keys reach Fabric apps; before this they were dropped
+  // and games used a WASD capture field). Alt suppresses typing.
+  // Runs on the JS thread; throws nothing the host does not catch.
+  __attribute__((weak)) bool dispatchKey(
       uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta);
 
   // W6 TextInput: the anonymous-namespace helpers in sevyn-fabric.cc

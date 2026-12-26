@@ -383,3 +383,80 @@ export function nativeDrawList(s: NativeRunner, width: number, height: number): 
   out.sort((a, b) => a.z - b.z);
   return out;
 }
+
+// ------------------------------------------------------------------
+// Slice 2: wgpu surface payload + keyboard map (pure, tested)
+// ------------------------------------------------------------------
+
+/** Serialize a draw-list for Sevyn.gameRender (sevyn-gamed):
+ * {"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z],...]} in
+ * painter order. Coordinates rounded to 0.1px — the payload is
+ * per-frame, precision past that is invisible. */
+export function drawListJson(quads: Quad[], width: number, height: number): string {
+  const r1 = (v: number): number => Math.round(v * 10) / 10;
+  return JSON.stringify({
+    w: Math.round(width),
+    h: Math.round(height),
+    quads: quads.map((q) => [
+      r1(q.x),
+      r1(q.y),
+      r1(q.w),
+      r1(q.h),
+      q.color,
+      r1(q.radius),
+      r1(q.z),
+    ]),
+  });
+}
+
+/** Evdev keycode -> Runner input (Sevyn.onKey delivery, engine
+ * slice 2: Fabric delivers unconsumed keys to the app — arrows
+ * included, no capture field). Left/Right or A/D steer, Up/W/
+ * Space/Enter jump+start, Down/S slide, P/Esc pause. Null for
+ * keys the game does not use. */
+export function keyToInput(key: number): Partial<NativeInput> | null {
+  switch (key) {
+    case 105: // KEY_LEFT
+    case 30: // KEY_A
+      return { steer: -1 };
+    case 106: // KEY_RIGHT
+    case 32: // KEY_D
+      return { steer: 1 };
+    case 103: // KEY_UP
+    case 17: // KEY_W
+    case 57: // KEY_SPACE
+    case 28: // KEY_ENTER
+      return { jump: true, start: true };
+    case 108: // KEY_DOWN
+    case 31: // KEY_S
+      return { slide: true };
+    case 25: // KEY_P
+    case 1: // KEY_ESC
+      return { pause: true };
+    default:
+      return null;
+  }
+}
+
+/** Honest surface label from a gameSurfaceStatus/gameRender
+ * reply: wgpu backend + device, software called software. */
+export function surfaceLabel(reply: {
+  ok: boolean;
+  backend?: string;
+  device?: string;
+  software?: boolean;
+  error?: string;
+}): string {
+  if (!reply.ok)
+    return "RN Views fallback (wgpu unavailable: " + (reply.error ?? "unknown") + ")";
+  const kind = reply.software ? "software" : "GPU";
+  return (
+    "wgpu " +
+    (reply.backend ?? "?") +
+    " · " +
+    (reply.device ?? "unknown device") +
+    " (" +
+    kind +
+    ")"
+  );
+}

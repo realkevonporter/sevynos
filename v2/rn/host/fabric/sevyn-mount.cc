@@ -26,6 +26,7 @@
 #include "common.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
+#include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
 #include "sevyn-web-view.h"
@@ -2016,6 +2017,35 @@ void SevynMount::emitNode(
             (double)op.w, (double)op.h);
         ops.push_back(op);
       }
+    }
+    // Engine slice 2: a SevynGameView emits one GameFrame op
+    // naming its /sevyn-game-<id> SHM segment — the WebFrame
+    // shape. sevyn-gamed publishes wgpu-rendered frames there
+    // (fed by Sevyn.gameRender); the painter/presenter read the
+    // segment at paint time and the Wayland live-image repaint
+    // re-presents on sequence advance. No frame yet emits the
+    // op anyway — the painters draw nothing for an empty segment
+    // and the background rect above is the placeholder. Children
+    // still recurse below, so HUD chrome paints over the game.
+    if (isGameViewComponentName(view.componentName) &&
+        frame.size.width > 0 && frame.size.height > 0) {
+      auto* gameProps =
+          dynamic_cast<const SevynGameProps*>(view.props.get());
+      int surfaceId = gameProps != nullptr ? (int)gameProps->surfaceId : 1;
+      if (surfaceId < 1)
+        surfaceId = 1;
+      if (surfaceId > 4)
+        surfaceId = 4;
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::GameFrame;
+      op.x = absX;
+      op.y = absY;
+      op.w = (float)frame.size.width;
+      op.h = (float)frame.size.height;
+      op.radius = radius;
+      op.asset = "/sevyn-game-" + std::to_string(surfaceId);
+      op.nodeId = isPressable(view) ? (int)view.tag : -1;
+      ops.push_back(op);
     }
     // expo-blur BlurView: one BackdropBlur op over everything
     // painted so far under this rect; children recurse below and

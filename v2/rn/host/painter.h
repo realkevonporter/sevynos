@@ -188,6 +188,21 @@ class Painter {
   uint64_t liveWebSeq(const std::string& name);
   const ImagePixels* liveWebPixels(const std::string& name);
   std::unordered_map<std::string, uint64_t> liveWebSeqs();
+  // Live game frames (engine slice 2: sevyn-gamed's wgpu SHM
+  // framebuffers, same 64-byte header + RGBA layout, magic
+  // SEVYNGAM — see v2/game/game-frame.h): one surface per SHM
+  // name, at most 4. liveGameSeq(name) / liveGamePixels(name)
+  // mirror the web pair; an unknown name (anything but
+  // /sevyn-game-<id> with id 1..4) returns 0 / nullptr and opens
+  // nothing. Frames advance at play rate, so the surface takes
+  // the static-frame inode check (a paused game is a still
+  // frame, not a stall); dims may be odd (a game viewport is
+  // whatever Yoga laid out). liveGameSeqs() reports every game
+  // surface opened so far — the Wayland client polls it to
+  // re-present when a game frame advances.
+  uint64_t liveGameSeq(const std::string& name);
+  const ImagePixels* liveGamePixels(const std::string& name);
+  std::unordered_map<std::string, uint64_t> liveGameSeqs();
 
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
@@ -208,6 +223,7 @@ class Painter {
   void drawLiveVideoImage(const DrawOp& op);
   void drawMapFrame(const DrawOp& op);
   void drawWebFrame(const DrawOp& op);
+  void drawGameFrame(const DrawOp& op);
   void drawBackdropBlur(const DrawOp& op);
   // Bilinear blit of an in-memory RGBA buffer into the op's box
   // (premultiplied-alpha interpolation, same as drawImage). Shared
@@ -433,6 +449,9 @@ class Painter {
   // SevynWebView sessions serve ids 1..4; a 5th distinct name
   // never opens).
   std::unordered_map<std::string, LiveSurface> liveWebs_;
+  // Game surfaces, keyed by SHM name (at most 4 — sevyn-gamed
+  // serves ids 1..4; a 5th distinct name never opens).
+  std::unordered_map<std::string, LiveSurface> liveGames_;
   mutable ImagePixels liveImageScratch_;
   bool liveSurfaceOpen(LiveSurface& s);
   void liveSurfaceClose(LiveSurface& s);
@@ -455,6 +474,10 @@ class Painter {
   // is a legal web segment and the map has room; nullptr when the
   // name is not a web segment or the map is full (max 4).
   LiveSurface* liveWebSurface(const std::string& name);
+  // Look up a game surface by SHM name, creating it when the name
+  // is a legal game segment and the map has room; nullptr when
+  // the name is not a game segment or the map is full (max 4).
+  LiveSurface* liveGameSurface(const std::string& name);
 };
 
 } // namespace sevyn

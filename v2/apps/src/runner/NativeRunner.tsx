@@ -1,30 +1,46 @@
-// Sevyn Runner — Native screen (2026-12-25, engine slice 1).
+// Sevyn Runner — Native screen (engine slice 2, 2026-12-25).
 // Same track/look as the Three.js embed, played on the native
 // engine sim (engine.ts mirror of v2/game-engine Rust core) and
-// drawn from its projection draw-list as native RN Views. Honest
-// limits, labeled in-app: the wgpu surface backend is not in this
-// slice, and Fabric delivers no arrow keys to apps yet (WASD +
-// Space work through the key-capture field; gamepad + touch are
-// primary). Input: Sevyn.gamepads (dpad/stick steer, A jump,
-// B slide, Start pause/start), touch buttons, WASD/Space.
+// rendered by the wgpu backend: each frame's projection
+// draw-list goes to sevyn-gamed via Sevyn.gameRender and the
+// SevynGameView surface composites the wgpu frame. When no
+// wgpu adapter/daemon answers, the same draw-list draws as
+// native RN Views — labeled honestly in-app with the reason,
+// and the surface label always names the real adapter
+// (software adapters are called software). Input:
+// Sevyn.gamepads (dpad/stick steer, A jump, B slide, Start
+// pause/start, rumble on coin/crash), arrow keys/WASD/Space
+// via Sevyn.onKey (Fabric delivers unconsumed keys — no capture
+// field anymore), touch buttons.
 
 import * as React from "react";
-import { Pressable, Text, TextInput, useWindowDimensions, View } from "react-native";
-import { GamepadButton, getGamepads, hasGamepadPermission } from "./gamepad";
+import { Pressable, Text, useWindowDimensions, View } from "react-native";
+import { SevynGameView } from "sevyn-game-view";
+import {
+  GamepadButton,
+  getGamepads,
+  hasGamepadPermission,
+  rumbleGamepad,
+} from "./gamepad";
 import {
   NO_INPUT,
   SKY,
   advanceNative,
+  drawListJson,
+  keyToInput,
   nativeDrawList,
   nativeScore,
   newNativeRunner,
+  surfaceLabel,
   type NativeInput,
   type NativeRunner as NativeState,
+  type Quad,
 } from "./engine";
 
 const ACCENT = "#f97316";
 const TEXT = "#f9fafb";
 const MUTED = "#9ca3af";
+const SURFACE_ID = 1;
 
 function loadBest(): Promise<number> {
   return Sevyn.execAsync("sevyn settings get runnerBest")
@@ -40,6 +56,31 @@ function saveBest(best: number): void {
   void Sevyn.execAsync("sevyn settings set runnerBest " + String(best)).catch(() => "");
 }
 
+interface SurfaceState {
+  wgpu: boolean;
+  label: string;
+}
+
+function probeSurface(): SurfaceState {
+  try {
+    if (!Sevyn.hasPermission("game"))
+      return {
+        wgpu: false,
+        label: surfaceLabel({ ok: false, error: "no game permission" }),
+      };
+    const reply = Sevyn.gameSurfaceStatus();
+    return { wgpu: reply.ok, label: surfaceLabel(reply) };
+  } catch (e) {
+    return {
+      wgpu: false,
+      label: surfaceLabel({
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+      }),
+    };
+  }
+}
+
 export function NativeRunner(): React.ReactElement {
   const dims = useWindowDimensions();
   const width = Math.max(320, dims.width - 48);
@@ -50,6 +91,13 @@ export function NativeRunner(): React.ReactElement {
   const prevButtonsRef = React.useRef<boolean[]>([]);
   const prevSteerRef = React.useRef(0);
   const savedBestRef = React.useRef(0);
+  const padIndexRef = React.useRef<number | null>(null);
+  const quadsRef = React.useRef<Quad[]>([]);
+  const sizeRef = React.useRef({ width, height });
+  sizeRef.current = { width, height };
+  const [surface, setSurface] = React.useState<SurfaceState>(() => probeSurface());
+  const surfaceRef = React.useRef(surface);
+  surfaceRef.current = surface;
 
   React.useEffect(() => {
     let live = true;
@@ -69,21 +117,45 @@ export function NativeRunner(): React.ReactElement {
     pendingRef.current = { ...pendingRef.current, ...patch };
   }, []);
 
+  // Arrow keys / WASD / Space: Fabric delivers keys no focused
+  // field consumed to Sevyn.onKey as evdev codes (slice 2).
+  React.useEffect(() => {
+    try {
+      Sevyn.onKey((ev: { key: number; pressed: boolean }) => {
+        if (!ev.pressed) return;
+        const patch = keyToInput(ev.key);
+        if (patch) queue(patch);
+      });
+    } catch {
+      // Older host without onKey: gamepad + touch still play.
+    }
+    return () => {
+      try {
+        Sevyn.onKey(() => undefined);
+      } catch {
+        // Nothing to unregister on an older host.
+      }
+    };
+  }, [queue]);
+
   // Game loop: self-rescheduling timeout (no setInterval/rAF
   // guarantee in this runtime), fixed-step sim inside advanceNative.
   React.useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
     let last = Date.now();
+    let tickCount = 0;
     const tick = () => {
       const now = Date.now();
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
+      tickCount++;
       const input: NativeInput = { ...pendingRef.current };
       pendingRef.current = { ...NO_INPUT };
       // Gamepad: poll the real Sevyn.gamepads snapshot, edge-detect.
       try {
         if (hasGamepadPermission()) {
           const pad = getGamepads()[0];
+          padIndexRef.current = pad ? pad.index : null;
           if (pad) {
             const prev = prevButtonsRef.current;
             const edge = (i: number) => !!pad.buttons[i] && !prev[i];
@@ -112,9 +184,43 @@ export function NativeRunner(): React.ReactElement {
       }
       stateRef.current = advanceNative(stateRef.current, dt, input);
       const s = stateRef.current;
+      // Rumble: coin = short weak buzz, crash = strong thump.
+      // An unsupported pad answers {ok:false} — ignored here,
+      // the Tester button reports it honestly.
+      if ((s.coinEvent || s.crashEvent) && padIndexRef.current !== null) {
+        try {
+          if (s.crashEvent) rumbleGamepad(padIndexRef.current, 1, 0.6, 350);
+          else rumbleGamepad(padIndexRef.current, 0.15, 0.45, 80);
+        } catch {
+          // No permission/daemon: play on without rumble.
+        }
+      }
       if (s.status === "over" && s.best > savedBestRef.current) {
         savedBestRef.current = s.best;
         saveBest(s.best);
+      }
+      // wgpu frame: send this frame's draw-list to sevyn-gamed.
+      // A failed render flips to the labeled RN Views fallback;
+      // a periodic re-probe (~5 s) recovers if the daemon came up.
+      const { width: w, height: h } = sizeRef.current;
+      const quads = nativeDrawList(s, w, h);
+      quadsRef.current = quads;
+      if (surfaceRef.current.wgpu) {
+        try {
+          const reply = Sevyn.gameRender(SURFACE_ID, drawListJson(quads, w, h));
+          if (!reply.ok) setSurface({ wgpu: false, label: surfaceLabel(reply) });
+        } catch (e) {
+          setSurface({
+            wgpu: false,
+            label: surfaceLabel({
+              ok: false,
+              error: e instanceof Error ? e.message : String(e),
+            }),
+          });
+        }
+      } else if (tickCount % 300 === 0) {
+        const probed = probeSurface();
+        if (probed.wgpu) setSurface(probed);
       }
       setFrame((f) => f + 1);
       timer = setTimeout(tick, 16);
@@ -124,17 +230,9 @@ export function NativeRunner(): React.ReactElement {
   }, []);
 
   const s = stateRef.current;
-  const quads = nativeDrawList(s, width, height);
+  const quads =
+    quadsRef.current.length > 0 ? quadsRef.current : nativeDrawList(s, width, height);
   const score = nativeScore(s);
-
-  const onKey = (key: string): void => {
-    const k = key.toLowerCase();
-    if (k === "a") queue({ steer: -1 });
-    else if (k === "d") queue({ steer: 1 });
-    else if (k === "w" || k === " " || k === "enter") queue({ jump: true, start: true });
-    else if (k === "s") queue({ slide: true });
-    else if (k === "p") queue({ pause: true });
-  };
 
   const touchBtn = (label: string, patch: Partial<NativeInput>): React.ReactElement => (
     <Pressable
@@ -153,86 +251,108 @@ export function NativeRunner(): React.ReactElement {
     </Pressable>
   );
 
-  return (
-    <View style={{ flex: 1 }}>
-      <View
-        style={{
-          width,
-          height,
-          backgroundColor: SKY,
-          borderRadius: 12,
-          overflow: "hidden",
-          position: "relative",
-        }}
-      >
-        {quads.map((q, i) => (
-          <View
-            key={i}
-            style={{
-              position: "absolute",
-              left: q.x,
-              top: q.y,
-              width: Math.max(1, q.w),
-              height: Math.max(1, q.h),
-              backgroundColor: q.color,
-              borderRadius: Math.min(q.radius, Math.max(1, q.w) / 2),
-            }}
-          />
-        ))}
-        <View style={{ position: "absolute", left: 14, top: 10 }}>
-          <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827" }}>
-            {score}
+  const hud = (
+    <>
+      <View style={{ position: "absolute", left: 14, top: 10 }}>
+        <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827" }}>
+          {score}
+        </Text>
+        <Text style={{ fontSize: 13, color: "#374151" }}>
+          {"coins " +
+            s.coins +
+            " · best " +
+            Math.max(s.best, score) +
+            " · speed " +
+            s.speed.toFixed(0)}
+        </Text>
+      </View>
+      {s.status !== "running" ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: height * 0.34,
+            alignItems: "center",
+          }}
+        >
+          <Text style={{ fontSize: 30, fontWeight: "bold", color: "#111827" }}>
+            {s.status === "ready"
+              ? "Sevyn Runner — Native"
+              : s.status === "paused"
+                ? "Paused"
+                : "Crash! Score " + score}
           </Text>
-          <Text style={{ fontSize: 13, color: "#374151" }}>
-            {"coins " +
-              s.coins +
-              " · best " +
-              Math.max(s.best, score) +
-              " · speed " +
-              s.speed.toFixed(0)}
+          <Text style={{ fontSize: 15, color: "#374151", marginTop: 6 }}>
+            {s.status === "over"
+              ? "Best " + s.best + " — press Start / A / Space to run again"
+              : "Press Start / A / Space to run"}
           </Text>
-        </View>
-        {s.status !== "running" ? (
-          <View
+          <Pressable
+            onPress={() => queue({ start: true })}
             style={{
-              position: "absolute",
-              left: 0,
-              right: 0,
-              top: height * 0.34,
-              alignItems: "center",
+              marginTop: 14,
+              backgroundColor: ACCENT,
+              borderRadius: 10,
+              paddingLeft: 22,
+              paddingRight: 22,
+              paddingTop: 10,
+              paddingBottom: 10,
             }}
           >
-            <Text style={{ fontSize: 30, fontWeight: "bold", color: "#111827" }}>
-              {s.status === "ready"
-                ? "Sevyn Runner — Native"
-                : s.status === "paused"
-                  ? "Paused"
-                  : "Crash! Score " + score}
+            <Text style={{ color: "#ffffff", fontWeight: "bold", fontSize: 16 }}>
+              {s.status === "over" ? "Run again" : "Start"}
             </Text>
-            <Text style={{ fontSize: 15, color: "#374151", marginTop: 6 }}>
-              {s.status === "over"
-                ? "Best " + s.best + " — press Start / A / Space to run again"
-                : "Press Start / A / Space to run"}
-            </Text>
-            <Pressable
-              onPress={() => queue({ start: true })}
+          </Pressable>
+        </View>
+      ) : null}
+    </>
+  );
+
+  return (
+    <View style={{ flex: 1 }}>
+      {surface.wgpu ? (
+        <SevynGameView
+          surfaceId={SURFACE_ID}
+          style={{
+            width,
+            height,
+            backgroundColor: SKY,
+            borderRadius: 12,
+            overflow: "hidden",
+            position: "relative",
+          }}
+        >
+          {hud}
+        </SevynGameView>
+      ) : (
+        <View
+          style={{
+            width,
+            height,
+            backgroundColor: SKY,
+            borderRadius: 12,
+            overflow: "hidden",
+            position: "relative",
+          }}
+        >
+          {quads.map((q, i) => (
+            <View
+              key={i}
               style={{
-                marginTop: 14,
-                backgroundColor: ACCENT,
-                borderRadius: 10,
-                paddingLeft: 22,
-                paddingRight: 22,
-                paddingTop: 10,
-                paddingBottom: 10,
+                position: "absolute",
+                left: q.x,
+                top: q.y,
+                width: Math.max(1, q.w),
+                height: Math.max(1, q.h),
+                backgroundColor: q.color,
+                borderRadius: Math.min(q.radius, Math.max(1, q.w) / 2),
               }}
-            >
-              <Text style={{ color: "#ffffff", fontWeight: "bold", fontSize: 16 }}>
-                {s.status === "over" ? "Run again" : "Start"}
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-      </View>
+            />
+          ))}
+          {hud}
+        </View>
+      )}
 
       <View style={{ flexDirection: "row", alignItems: "center", marginTop: 10 }}>
         {touchBtn("◀", { steer: -1 })}
@@ -240,27 +360,11 @@ export function NativeRunner(): React.ReactElement {
         {touchBtn("Jump", { jump: true, start: true })}
         {touchBtn("Slide", { slide: true })}
         {touchBtn(s.status === "paused" ? "Resume" : "Pause", { pause: true })}
-        <TextInput
-          value=""
-          placeholder="tap for WASD/Space"
-          onChangeText={() => undefined}
-          onKeyPress={(e) => onKey(e.nativeEvent.key)}
-          style={{
-            flex: 1,
-            color: TEXT,
-            backgroundColor: "#1f2937",
-            borderRadius: 10,
-            paddingLeft: 12,
-            paddingTop: 9,
-            paddingBottom: 9,
-            fontSize: 13,
-          }}
-        />
       </View>
       <Text style={{ fontSize: 12, color: MUTED, marginTop: 8, marginBottom: 12 }}>
-        Native engine slice 1 (Rust ECS core, RN draw-list — wgpu surface next).
-        Stick/D-pad steer · A jump · B slide · Start pause. Arrow keys don't reach Fabric
-        apps yet; WASD/Space work in the field above. Compare with the Embed tab.
+        {"Native engine slice 2 — " + surface.label + ". "}
+        Stick/D-pad steer · A jump · B slide · Start pause · arrows/WASD/Space steer,
+        jump, slide. Rumble on coin + crash. Compare with the Embed tab.
       </Text>
     </View>
   );

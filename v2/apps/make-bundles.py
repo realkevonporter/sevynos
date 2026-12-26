@@ -909,9 +909,10 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner 1.2.0 build 3 — Fabric (src/runner/): Native engine
-            # slice 1 (engine.ts mirror of v2/game-engine Rust ECS
-            # core) beside the embed + Tester.
+            # Runner 1.3.0 build 4 — Fabric (src/runner/): Native
+            # engine slice 2 (wgpu surface via sevyn-gamed +
+            # SevynGameView, rumble, arrow keys; RN Views fallback
+            # labeled) beside the embed + Tester.
             # native Tester over Sevyn.gamepads + Runner screen
             # embedding the exact Three.js game from
             # games.sevynos.org in a WPE surface (SevynWebView +
@@ -923,8 +924,8 @@ def main():
             manifest = {
                 "id": "runner",
                 "name": "Sevyn Runner",
-                "version": "1.2.0",
-                "build": 3,
+                "version": "1.3.0",
+                "build": 4,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",
@@ -932,7 +933,7 @@ def main():
                 "protected": False,
                 "singleInstance": True,
                 "renderer": "fabric",
-                "permissions": ["gamepad", "browser", "cli.exec"],
+                "permissions": ["gamepad", "game", "browser", "cli.exec"],
                 "bundleHash": sha256_hex(hbc_for["runner"]),
             }
             write_bundle(out_dir / "runner.sevyn", manifest,
@@ -941,7 +942,7 @@ def main():
                                                  icon_fonts_dir))
             print("  runner.sevyn (standalone Store app, unsigned, "
                   "system=False, renderer=fabric, "
-                  "perms=['gamepad', 'browser', 'cli.exec'])")
+                  "perms=['gamepad', 'game', 'browser', 'cli.exec'])")
 
         if args.code_hbc:
             # Standalone Store app (2026-12-25): Sevyn Code, the

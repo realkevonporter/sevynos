@@ -305,6 +305,14 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       filePath: path.join(TOOLCHAIN, "renderer", "maplibre", "index.tsx"),
     };
   }
+  if (moduleName === "sevyn-game-view") {
+    // Engine slice 2: the typed SevynGameView wrapper over the
+    // host's native game surface component (same staging).
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "renderer", "sevyn-game-view.tsx"),
+    };
+  }
   if (moduleName === "sevyn-web-view") {
     // Sevyn Browser: the typed SevynWebView wrapper over the
     // host's native SevynWebView component (same staging).

@@ -973,6 +973,10 @@ class Wayland {
   // frame advances (page damage), same as map. A still page never
   // advances, so it costs one seq read per tick and no repaints.
   std::unordered_map<std::string, uint64_t> liveWebSeqs_;
+  // Live game surfaces (engine slice 2): the last sequence seen
+  // per SHM name. maybeRepaintLiveImage() re-presents when any
+  // game frame advances (sevyn-gamed wgpu frame), same as web.
+  std::unordered_map<std::string, uint64_t> liveGameSeqs_;
 
   bool framePending_ = false;
   // The pending frame callback (owned here so remap() can destroy

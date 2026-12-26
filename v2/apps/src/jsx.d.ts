@@ -178,10 +178,7 @@ declare global {
     execAsync(cmdline: string): Promise<string>;
     // execAsync with live output chunks (wifi connect ladder
     // notes); resolves the same "<exit-code>\n<output>" shape.
-    execStream(
-      cmdline: string,
-      onChunk: (chunk: string) => void,
-    ): Promise<string>;
+    execStream(cmdline: string, onChunk: (chunk: string) => void): Promise<string>;
     // RN audio module (port of PR #129): async audiod calls. Each
     // returns a Promise of ONE JSON line — the daemon's reply, or a
     // synthesized {ok:false, code, error} line. The JS adapter
@@ -225,12 +222,48 @@ declare global {
     // function. Prefer the wrapper in gamepad.ts.
     gamepads(): SevynGamepad[];
     getGamepadState(index: number): SevynGamepad | null;
-    subscribeGamepad(
-      fn: (ev: SevynGamepadEvent) => void,
-    ): () => void;
-    onGamepadButton(
-      fn: (ev: SevynGamepadButtonEvent) => void,
-    ): () => void;
+    subscribeGamepad(fn: (ev: SevynGamepadEvent) => void): () => void;
+    onGamepadButton(fn: (ev: SevynGamepadButtonEvent) => void): () => void;
+    // Force-feedback rumble (FF_RUMBLE via sevyn-gamepadd):
+    // strong/weak 0..1, ms 0..5000. Returns {ok:true} or
+    // {ok:false, error} (a pad without rumble is an honest
+    // error); throws only on missing "gamepad" permission.
+    gamepadRumble(
+      index: number,
+      strong: number,
+      weak: number,
+      ms: number,
+    ): { ok: boolean; error?: string };
+    // wgpu game surface (engine slice 2, sevyn-gamed): gated by
+    // the "game" permission. gameSurfaceStatus reports the real
+    // adapter {ok, backend, device, deviceType, software};
+    // gameRender forwards one painter-ordered draw-list
+    // ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z],...]})
+    // to be rendered into /sevyn-game-<surfaceId> for the
+    // SevynGameView surface. {ok:false,error} = no adapter/daemon
+    // (fall back to RN Views, labeled); software:true = CPU
+    // adapter, never dressed as GPU.
+    gameSurfaceStatus(): {
+      ok: boolean;
+      backend?: string;
+      device?: string;
+      deviceType?: string;
+      software?: boolean;
+      frames?: number;
+      error?: string;
+    };
+    gameRender(
+      surfaceId: number,
+      drawListJson: string,
+    ): {
+      ok: boolean;
+      frame?: number;
+      backend?: string;
+      device?: string;
+      deviceType?: string;
+      software?: boolean;
+      error?: string;
+    };
     // Surface resize (M9): the renderer subscribes in render().
     onWindowResize(fn: (ev: { width: number; height: number }) => void): void;
     listApps(): SevynAppInfo[];

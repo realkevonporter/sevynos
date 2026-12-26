@@ -663,6 +663,7 @@ add_library(sevyn_fabric STATIC
   sevyn-http-fetch.cc
   sevyn-map-backend.cc
   sevyn-blur-view.cc
+  sevyn-game-view.cc
   sevyn-map-view.cc
   sevyn-web-view.cc
 )

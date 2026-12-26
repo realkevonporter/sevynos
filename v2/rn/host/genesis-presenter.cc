@@ -1595,6 +1595,14 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         drawLiveQuad(op, textSource.liveWebPixels(op.asset), proj);
         break;
       }
+      case DrawOp::Kind::GameFrame: {
+        // Engine slice 2: native wgpu game frame selected by the
+        // op's asset (/sevyn-game-<id>, id 1..4 — the painter's
+        // allow-list); an illegal name or no frame yet draws
+        // nothing, like the CPU painter.
+        drawLiveQuad(op, textSource.liveGamePixels(op.asset), proj);
+        break;
+      }
       case DrawOp::Kind::BackdropBlur: {
         // expo-blur BlurView: copy the frame so far and redraw
         // the rect sampling it blurred (tex mode 4). Only the

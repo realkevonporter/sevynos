@@ -150,7 +150,8 @@ inline bool isLive(DrawOp::Kind kind) {
   return kind == DrawOp::Kind::LiveImage ||
          kind == DrawOp::Kind::LiveVideoImage ||
          kind == DrawOp::Kind::MapFrame ||
-         kind == DrawOp::Kind::WebFrame;
+         kind == DrawOp::Kind::WebFrame ||
+         kind == DrawOp::Kind::GameFrame;
 }
 
 inline bool isClip(DrawOp::Kind kind) {
