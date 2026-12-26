@@ -42,11 +42,12 @@ jobs:
           gcc libjpeg-turbo8-dev libpng-dev zlib1g-dev
       - run: node v2/camera/camd-check.mjs
 
-  # game-engine: native Rust ECS core (v2/game-engine). Core is
-  # zero-dep; cargo test proves sim determinism/collision/coin/
-  # free-lane + draw-list->instance parity. The wgpu feature
-  # test renders a real frame when an adapter exists (llvmpipe
-  # GL on the runner) and skips honestly when none does.
+  # game-engine: the Rust ECS core + wgpu backend + TS API live
+  # in realkevonporter/sevyn-game-engine since 2026-12-25 (split
+  # from v2/game-engine); cargo tests run in that repo's CI.
+  # Here: verify the pin/fetch (extracted-tree digest) and build
+  # sevyn-gamed from the fetched pinned tree, the same path the
+  # image build takes, so a bad pin fails here, not in the image.
   game-engine:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -56,13 +57,15 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Test the engine core
-        run: cargo test --manifest-path v2/game-engine/Cargo.toml
-      - name: Test the wgpu backend + build sevyn-gamed
+      - name: Fetch the pinned engine tree (digest-verified)
         run: |
-          cargo test --manifest-path v2/game-engine/Cargo.toml --features wgpu
-          cargo build --release --locked --manifest-path v2/game-engine/Cargo.toml --features wgpu --bin sevyn-gamed
-          ls -l v2/game-engine/target/release/sevyn-gamed
+          TREE="$(sh v2/image/fetch-game-engine.sh tree "$RUNNER_TEMP/game-engine")"
+          echo "GAME_ENGINE_TREE=$TREE" >> "$GITHUB_ENV"
+          ls "$TREE" "$TREE/ts"
+      - name: Build sevyn-gamed from the pinned tree
+        run: |
+          cargo build --release --locked --manifest-path "$GAME_ENGINE_TREE/Cargo.toml" --features wgpu --bin sevyn-gamed
+          ls -l "$GAME_ENGINE_TREE/target/release/sevyn-gamed"
 
   # audiod: the native audio service (v2/audio). Compiles the daemon
   # against the runner's libasound headers and proves it against the

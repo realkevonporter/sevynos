@@ -6,6 +6,7 @@
 // Run: node test/runner-test.js   (from v2/apps, after install)
 const assert = require("node:assert/strict");
 const esbuild = require("esbuild");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -17,6 +18,15 @@ function check(name, fn) {
   console.log("ok - " + name);
 }
 
+// The engine TS API lives in realkevonporter/sevyn-game-engine
+// (split 2026-12-25); fetch the pinned tree (digest-verified,
+// SEVYN_GAME_ENGINE_SRC overrides with a local checkout) instead
+// of importing a vendored copy.
+const engineTree = execFileSync(
+  "sh",
+  [path.join(__dirname, "..", "..", "image", "fetch-game-engine.sh"), "tree"],
+  { encoding: "utf8" },
+).trim();
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sevyn-runner-test-"));
 const entry = path.join(tmpDir, "entry.mjs");
 const bundle = path.join(tmpDir, "bundle.cjs");
@@ -25,7 +35,7 @@ fs.writeFileSync(
   "export * as run from " +
     JSON.stringify(path.join(__dirname, "..", "src", "runner", "runner.ts")) +
     ";\nexport * as eng from " +
-    JSON.stringify(path.join(__dirname, "..", "src", "runner", "engine.ts")) +
+    JSON.stringify(path.join(engineTree, "ts", "engine.ts")) +
     ";\n",
 );
 esbuild.buildSync({
@@ -262,7 +272,7 @@ check("bundle wiring: Fabric embed, manifest permissions, version", () => {
   assert.doesNotMatch(ui, /Sevyn\.onKey\(/);
 });
 
-// --- native engine slice (engine.ts mirror of v2/game-engine) -----
+// --- native engine slice (@sevynos/game-engine ts/engine.ts) -----
 function nativeRunning(seed = 7) {
   const s = eng.newNativeRunner(seed, 0);
   eng.advanceNative(s, 0, { ...eng.NO_INPUT, start: true });

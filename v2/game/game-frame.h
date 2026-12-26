@@ -1,6 +1,6 @@
 /* SevynOS v2 — shared-memory game frame (engine slice 2).
  *
- * sevyn-gamed (v2/game-engine, wgpu backend) renders a game's
+ * sevyn-gamed (realkevonporter/sevyn-game-engine, wgpu backend) renders a game's
  * draw-list into an offscreen wgpu texture and publishes each
  * frame into one segment per surface (/sevyn-game-<id>); the
  * Fabric SevynGameView emits a GameFrame DrawOp naming the
