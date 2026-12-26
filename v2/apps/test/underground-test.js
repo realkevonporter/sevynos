@@ -32,6 +32,8 @@ fs.writeFileSync(
   entry,
   "export * as game from " +
     JSON.stringify(path.join(__dirname, "..", "src", "underground", "game.ts")) +
+    ";\nexport * as hartford from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "underground", "hartford.ts")) +
     ";\nexport * as eng from " +
     JSON.stringify(path.join(engineTree, "ts", "engine.ts")) +
     ";\n",
@@ -47,7 +49,7 @@ esbuild.buildSync({
     "@sevynos/game-engine": path.join(engineTree, "ts", "engine.ts"),
   },
 });
-const { game, eng } = require(bundle);
+const { game, hartford, eng } = require(bundle);
 
 const city = eng.generateCity();
 const boxIndex = new game.BoxIndex(eng.cityCollisionBoxes(city));
@@ -403,6 +405,107 @@ check("engine: city deterministic + routes sane", () => {
   for (const mode of ["circuit", "sprint", "drift", "drag"]) {
     assert.ok(game.routeForMode(mode).length >= 3, mode);
   }
+});
+
+
+// --- Hartford real-map free-roam ------------------------------------------
+check("hartford: real OSM data, attribution, landmarks", () => {
+  assert.ok(hartford.HARTFORD_ATTRIBUTION.includes("OpenStreetMap"));
+  assert.ok(hartford.HARTFORD_ATTRIBUTION.includes("ODbL"));
+  assert.equal(hartford.HARTFORD_COUNTS.roads, 4135);
+  assert.equal(hartford.HARTFORD_COUNTS.buildings, 1142);
+  const names = hartford.HARTFORD_LANDMARKS.map((l) => l.n);
+  for (const name of [
+    "Connecticut State Capitol",
+    "Soldiers and Sailors Memorial Arch",
+    "Old State House",
+    "Travelers Tower",
+    "Bushnell Park",
+  ]) {
+    assert.ok(names.includes(name), name);
+  }
+  assert.ok(hartford.HARTFORD_LANDMARKS.length >= 160);
+});
+
+check("hartford: elevation is real SRTM shape (river low, Capitol high)", () => {
+  const river = hartford.hartfordGroundY(650, 60); // Connecticut River
+  const capitol = hartford.hartfordGroundY(-739, 185);
+  assert.ok(river < 8, `river y ${river}`);
+  assert.ok(capitol > river + 6, `capitol ${capitol} vs river ${river}`);
+});
+
+check("hartford: spawn on Main St, drives, streaming resident set sane", () => {
+  const career = game.newCareer();
+  const state = hartford.createHartford(career);
+  const road = hartford.nearestHartfordRoad(state.vehicle.x, state.vehicle.z);
+  assert.ok(road.dist < 2, `spawn dist to road ${road.dist}`);
+  const stats = state.streaming.stats();
+  assert.ok(stats.registeredCells >= 100, `cells ${stats.registeredCells}`);
+  assert.ok(stats.residentCells > 3 && stats.residentCells <= 30,
+    `resident ${stats.residentCells}`);
+  assert.ok(stats.residentBytes <= 26 * 1024 * 1024, "budget");
+  const instances = hartford.hartfordStaticInstances(state);
+  assert.equal(instances.length, stats.residentCells);
+  for (const i of instances) assert.ok(i.model.includes("hartford-cell-"));
+  // Drive 6 s full throttle: car moves and stays finite/in bounds-ish.
+  const x0 = state.vehicle.x;
+  const z0 = state.vehicle.z;
+  for (let i = 0; i < 360; i++) hartford.stepHartford(state, full, 1 / 60);
+  assert.ok(Math.hypot(state.vehicle.x - x0, state.vehicle.z - z0) > 40,
+    "car travelled");
+  assert.ok(Number.isFinite(state.vehicle.y));
+  // Teleport to the Capitol: streaming follows, landmark visits.
+  state.vehicle.x = -739;
+  state.vehicle.z = 185;
+  state.vehicle.vx = 0;
+  state.vehicle.vz = 0;
+  const out = hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(state.visited.includes("Connecticut State Capitol") || out.landmark);
+  assert.ok(hartford.hartfordStatsLabel(state).includes("Streaming:"));
+});
+
+check("hartford: reset to nearest real road", () => {
+  const state = hartford.createHartford(game.newCareer());
+  state.vehicle.x += 55;
+  state.vehicle.z += 40;
+  hartford.resetHartfordToRoad(state);
+  const road = hartford.nearestHartfordRoad(state.vehicle.x, state.vehicle.z);
+  assert.ok(road.dist < 0.5, `reset dist ${road.dist}`);
+  assert.equal(state.vehicle.vx, 0);
+});
+
+check("hartford: rigid props knock, fly, settle (TS bodies)", () => {
+  const state = hartford.createHartford(game.newCareer());
+  const cone = state.props[0];
+  assert.equal(cone.body.kind, "dynamic");
+  assert.ok(cone.body.sleeping);
+  // Drive the car into the cone.
+  state.vehicle.x = cone.body.position.x;
+  state.vehicle.z = cone.body.position.z - 1.2;
+  state.vehicle.vx = 0;
+  state.vehicle.vz = 14;
+  hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(!cone.body.sleeping || Math.hypot(cone.body.velocity.x, cone.body.velocity.z) > 0,
+    "cone woke/moved");
+  const startX = cone.body.position.x;
+  const startZ = cone.body.position.z;
+  for (let i = 0; i < 600; i++) hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(Math.hypot(cone.body.position.x - startX, cone.body.position.z - startZ) > 0.5
+    || cone.body.sleeping, "cone travelled or settled");
+  assert.ok(Number.isFinite(cone.body.position.y));
+  const ground = hartford.hartfordGroundY(cone.body.position.x, cone.body.position.z);
+  assert.ok(cone.body.position.y >= ground, "cone not under terrain");
+});
+
+check("hartford: ground probe + minimap + lights", () => {
+  const state = hartford.createHartford(game.newCareer());
+  const probe = hartford.hartfordGroundProbe(state);
+  assert.ok(Math.abs(probe - hartford.hartfordGroundY(state.vehicle.x, state.vehicle.z)) < 1.5);
+  const p = hartford.hartfordMinimapPoint(state.vehicle.x, state.vehicle.z, 148);
+  assert.ok(p.left >= 0 && p.left <= 148 && p.top >= 0 && p.top <= 148);
+  const lights = hartford.hartfordLights(state, 1, 1);
+  assert.equal(lights.spots.length, 2);
+  assert.ok(lights.fog.density > 0);
 });
 
 console.log(`underground-test: ${passed} passed`);

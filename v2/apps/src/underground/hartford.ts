@@ -1,0 +1,623 @@
+// Sevyn Underground — "Hartford" free-roam (2026-12-26).
+// Real downtown Hartford from OpenStreetMap (roads, building
+// footprints, landmarks, parks, Connecticut River) + SRTM
+// elevation, generated into streaming GLB cells by
+// v2/apps/assets/underground/generate-hartford.py from the
+// committed hartford.json. Attribution is shown in-game:
+// HARTFORD_ATTRIBUTION (ODbL 1.0).
+//
+// Honest limits, labelled in the HUD/help:
+// - Building heights are real only where OSM tags them
+//   (94/1142); the rest are estimates from the source data.
+// - Capitol dome / Memorial Arch / Old State House cupola are
+//   simple original silhouettes at the real OSM positions.
+// - Bridge decks sit a flat +7 m over local terrain.
+// - Elevation is coarse SRTM 30 m (river ~0 m game y, Capitol
+//   terrace ~+20 m), bilinear-interpolated; it drives the car
+//   ground height, so hills are real but smooth.
+// - Physics props (cones/barriers) are RigidBody-shaped TS
+//   bodies stepped here: the engine Rust rigid solver exists
+//   (v0.9.0) but sevyn-gamed has no physics frame verb yet, so
+//   props are NOT daemon-simulated. Labelled in-game.
+
+import {
+  PHYSICS_GRAVITY,
+  StreamingWorld,
+  VEHICLE_FIXED_DT,
+  collideVehicleAabbs,
+  newVehicle,
+  raycastBox,
+  stepVehicle,
+  vehicleForward,
+  vehicleSpeed,
+  type MeshInstance,
+  type RigidBody,
+  type SceneLights,
+  type Vehicle,
+  type VehicleInput,
+  type VehicleSpec,
+} from "@sevynos/game-engine";
+import {
+  BoxIndex,
+  applyUpgrades,
+  carById,
+  modelPath,
+  setupFor,
+  type CarDef,
+  type CarSetup,
+  type Career,
+} from "./game";
+import { HARTFORD_DATA } from "./hartford-data";
+
+export const HARTFORD_ATTRIBUTION: string = HARTFORD_DATA.attribution;
+export const HARTFORD_COUNTS = HARTFORD_DATA.counts;
+export const HARTFORD_CELL_SIZE: number = HARTFORD_DATA.cellSize;
+
+interface HartfordRoad {
+  n: string | null;
+  c: string;
+  w: number;
+  p: readonly (readonly [number, number])[];
+  bridge?: boolean;
+}
+export interface HartfordLandmark {
+  n: string;
+  k: string;
+  x: number;
+  z: number;
+}
+const ROADS = HARTFORD_DATA.roads as unknown as HartfordRoad[];
+export const HARTFORD_LANDMARKS =
+  HARTFORD_DATA.landmarks as unknown as HartfordLandmark[];
+const CELLS = HARTFORD_DATA.cells as unknown as {
+  cx: number;
+  cz: number;
+  file: string;
+  bytes: number;
+}[];
+const CLIP = HARTFORD_DATA.clip as unknown as [number, number, number, number];
+
+/** Bilinear SRTM elevation as game y (river level = 0). */
+export function hartfordGroundY(x: number, z: number): number {
+  const g = HARTFORD_DATA.elevation;
+  const fx = Math.min(
+    Math.max(((x - g.x_min) / (g.x_max - g.x_min)) * (g.nx - 1), 0),
+    g.nx - 1.001,
+  );
+  const fz = Math.min(
+    Math.max(((z - g.z_min) / (g.z_max - g.z_min)) * (g.ny - 1), 0),
+    g.ny - 1.001,
+  );
+  const ix = Math.floor(fx);
+  const iz = Math.floor(fz);
+  const tx = fx - ix;
+  const tz = fz - iz;
+  const v = g.values_m;
+  const a = v[iz][ix] * (1 - tx) + v[iz][ix + 1] * tx;
+  const b = v[iz + 1][ix] * (1 - tx) + v[iz + 1][ix + 1] * tx;
+  return a * (1 - tz) + b * tz - HARTFORD_DATA.y0;
+}
+
+export function hartfordInBounds(x: number, z: number): boolean {
+  return x >= CLIP[0] && z >= CLIP[1] && x <= CLIP[2] && z <= CLIP[3];
+}
+
+// Building collision AABBs [minX, minZ, maxX, maxZ] from real
+// footprints (axis-aligned approximation of the footprint).
+// Inset 12% (min 0.6 m): an axis-aligned box around a rotated
+// footprint otherwise swallows the street beside it.
+const boxIndex = new BoxIndex(
+  (HARTFORD_DATA.buildingBoxes as unknown as number[][]).map((b) => {
+    const ix = Math.max(0.6, (b[2] - b[0]) * 0.12);
+    const iz = Math.max(0.6, (b[3] - b[1]) * 0.12);
+    return [b[0] + ix, b[1] + iz, b[2] - ix, b[3] - iz] as [
+      number,
+      number,
+      number,
+      number,
+    ];
+  }),
+);
+
+/** Nearest drivable road point + heading (spawn / reset / HUD). */
+export function nearestHartfordRoad(
+  x: number,
+  z: number,
+): { x: number; z: number; heading: number; name: string | null; dist: number } {
+  let best = { x, z, heading: 0, name: null as string | null, dist: Infinity };
+  for (const road of ROADS) {
+    const pts = road.p;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x0, z0] = pts[i];
+      const [x1, z1] = pts[i + 1];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq < 0.25) continue;
+      const t = Math.min(
+        1,
+        Math.max(0, ((x - x0) * dx + (z - z0) * dz) / lenSq),
+      );
+      const px = x0 + dx * t;
+      const pz = z0 + dz * t;
+      const dist = Math.hypot(x - px, z - pz);
+      if (dist < best.dist) {
+        best = {
+          x: px,
+          z: pz,
+          heading: Math.atan2(dx, dz),
+          name: road.n,
+          dist,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+export function nearestHartfordLandmark(
+  x: number,
+  z: number,
+): { landmark: HartfordLandmark; dist: number } | null {
+  let best: HartfordLandmark | null = null;
+  let bestDist = Infinity;
+  for (const lm of HARTFORD_LANDMARKS) {
+    const d = Math.hypot(lm.x - x, lm.z - z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = lm;
+    }
+  }
+  return best ? { landmark: best, dist: bestDist } : null;
+}
+
+// ------------------------------------------------------------------
+// Physics props: RigidBody-shaped dynamic bodies (cones and
+// barriers) stepped in TS. Gravity/friction/restitution come
+// from the engine TS rigid API types; the daemon has no
+// physics verb yet (labelled in-game, see header).
+// ------------------------------------------------------------------
+
+export interface HartfordProp {
+  body: RigidBody;
+  model: string;
+  /** Visual tumble from angular velocity (radians). */
+  rotX: number;
+  rotZ: number;
+  home: [number, number, number];
+}
+
+let nextPropId = 1;
+function makeProp(
+  model: string,
+  x: number,
+  z: number,
+  mass: number,
+  radius: number,
+): HartfordProp {
+  const y = hartfordGroundY(x, z) + radius;
+  return {
+    model,
+    rotX: 0,
+    rotZ: 0,
+    home: [x, y, z],
+    body: {
+      id: nextPropId++,
+      kind: "dynamic",
+      position: { x, y, z },
+      orientation: [0, 0, 0, 1],
+      velocity: { x: 0, y: 0, z: 0 },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      mass,
+      collider: {
+        shape: { kind: "sphere", radius },
+        friction: 0.65,
+        restitution: 0.32,
+      },
+      linearDamping: 0.12,
+      angularDamping: 0.4,
+      canSleep: true,
+      sleeping: true,
+    },
+  };
+}
+
+/** Prop placement: a cone slalom on Main St by the Old State
+ * House and barriers by the Memorial Arch / Capitol Ave, so the
+ * physics is findable from spawn. Positions snap to the nearest
+ * real road point. */
+function placeProps(): HartfordProp[] {
+  const props: HartfordProp[] = [];
+  const spawn = nearestHartfordRoad(10, -10); // Old State House
+  const [fx, fz] = [Math.sin(spawn.heading), Math.cos(spawn.heading)];
+  const [rx, rz] = [Math.cos(spawn.heading), -Math.sin(spawn.heading)];
+  for (let i = 0; i < 8; i++) {
+    const along = 14 + i * 11;
+    const side = i % 2 === 0 ? -2.6 : 2.6;
+    props.push(
+      makeProp(
+        "cone.glb",
+        spawn.x + fx * along + rx * side,
+        spawn.z + fz * along + rz * side,
+        2.5,
+        0.42,
+      ),
+    );
+  }
+  for (const [lx, lz] of [
+    [-546, 14], // Memorial Arch
+    [-700, 185], // Capitol
+    [457, 61], // Riverfront Plaza
+  ] as [number, number][]) {
+    const road = nearestHartfordRoad(lx, lz);
+    const [bx, bz] = [Math.sin(road.heading), Math.cos(road.heading)];
+    for (let i = -1; i <= 1; i++) {
+      props.push(
+        makeProp(
+          "barrier.glb",
+          road.x + bx * i * 7,
+          road.z + bz * i * 7,
+          18,
+          0.85,
+        ),
+      );
+    }
+  }
+  return props;
+}
+
+function stepProps(props: HartfordProp[], vehicle: Vehicle, dt: number): void {
+  for (const prop of props) {
+    const b = prop.body;
+    const radius =
+      b.collider.shape.kind === "sphere" ? b.collider.shape.radius : 0.5;
+    // Car contact: sphere vs car centre, impulse along normal.
+    const dx = b.position.x - vehicle.x;
+    const dz = b.position.z - vehicle.z;
+    const dist = Math.hypot(dx, dz);
+    const reach = radius + 1.55;
+    if (dist < reach && dist > 1e-6) {
+      const nx = dx / dist;
+      const nz = dz / dist;
+      const carSpeed = vehicleSpeed(vehicle);
+      const push = Math.max(2.2, carSpeed * 0.85);
+      b.velocity.x = vehicle.vx * 0.72 + nx * push;
+      b.velocity.z = vehicle.vz * 0.72 + nz * push;
+      b.velocity.y = Math.max(b.velocity.y, Math.min(4.5, carSpeed * 0.16));
+      b.angularVelocity.x = nz * push * 1.4;
+      b.angularVelocity.z = -nx * push * 1.4;
+      b.sleeping = false;
+      b.position.x = vehicle.x + nx * reach;
+      b.position.z = vehicle.z + nz * reach;
+    }
+    if (b.sleeping) continue;
+    b.velocity.y += PHYSICS_GRAVITY.y * dt;
+    const damp = Math.max(0, 1 - (b.linearDamping ?? 0) * dt);
+    b.velocity.x *= damp;
+    b.velocity.z *= damp;
+    b.position.x += b.velocity.x * dt;
+    b.position.y += b.velocity.y * dt;
+    b.position.z += b.velocity.z * dt;
+    prop.rotX += b.angularVelocity.x * dt;
+    prop.rotZ += b.angularVelocity.z * dt;
+    const ground = hartfordGroundY(b.position.x, b.position.z) + radius;
+    if (b.position.y <= ground) {
+      b.position.y = ground;
+      if (b.velocity.y < -1.2) {
+        b.velocity.y = -b.velocity.y * b.collider.restitution;
+      } else {
+        b.velocity.y = 0;
+      }
+      const friction = Math.max(0, 1 - b.collider.friction * 3.2 * dt);
+      b.velocity.x *= friction;
+      b.velocity.z *= friction;
+      b.angularVelocity.x *= friction;
+      b.angularVelocity.z *= friction;
+      if (
+        Math.hypot(b.velocity.x, b.velocity.z) < 0.25 &&
+        b.velocity.y === 0
+      ) {
+        b.velocity.x = 0;
+        b.velocity.z = 0;
+        b.sleeping = true;
+      }
+    }
+    // Building AABB push-out (props do not enter buildings).
+    for (const [minX, minZ, maxX, maxZ] of boxIndex.near(
+      b.position.x,
+      b.position.z,
+    )) {
+      const nearX = Math.min(Math.max(b.position.x, minX), maxX);
+      const nearZ = Math.min(Math.max(b.position.z, minZ), maxZ);
+      const ox = b.position.x - nearX;
+      const oz = b.position.z - nearZ;
+      const od = Math.hypot(ox, oz);
+      if (od > 1e-6 && od < radius) {
+        b.position.x = nearX + (ox / od) * radius;
+        b.position.z = nearZ + (oz / od) * radius;
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Hartford state
+// ------------------------------------------------------------------
+
+export interface HartfordState {
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  streaming: StreamingWorld;
+  residentKey: string;
+  props: HartfordProp[];
+  accumulator: number;
+  time: number;
+  visited: string[];
+}
+
+export function createHartford(career: Career): HartfordState {
+  const car = carById(career.currentCar);
+  const setup = setupFor(career, career.currentCar);
+  const spec = applyUpgrades(car, setup);
+  // Spawn on Main Street by the Old State House, facing along
+  // the real road.
+  const spawn = nearestHartfordRoad(10, -10);
+  const vehicle = newVehicle(spawn.x, spawn.z, spawn.heading, spec);
+  vehicle.y = hartfordGroundY(spawn.x, spawn.z) + 0.42;
+  vehicle.prevGroundY = hartfordGroundY(spawn.x, spawn.z);
+  const streaming = new StreamingWorld({
+    cellSize: HARTFORD_CELL_SIZE,
+    budgetBytes: 26 * 1024 * 1024,
+    maxResidentCells: 30,
+    loadRadius: 430,
+    unloadRadius: 580,
+    prefetchTime: 2.5,
+    prefetchRadius: 520,
+    maxConcurrentLoads: 6,
+    maxLoadsPerUpdate: 6,
+    maxUnloadsPerUpdate: 8,
+    // Cells are bundled GLBs the daemon loads on demand; the
+    // policy (budget/priority/hysteresis) is the engine's, the
+    // residency bookkeeping completes immediately.
+    autoComplete: true,
+    lodDistances: [300, 600],
+    lodHysteresis: 0.12,
+  });
+  for (const cell of CELLS) {
+    streaming.register({
+      coord: { x: cell.cx, z: cell.cz },
+      bytes: cell.bytes,
+      itemCount: 1,
+    });
+  }
+  const state: HartfordState = {
+    vehicle,
+    spec,
+    car,
+    setup,
+    streaming,
+    residentKey: "",
+    props: placeProps(),
+    accumulator: 0,
+    time: 0,
+    visited: [],
+  };
+  // Prime residency: autoComplete finishes loads on the next
+  // update tick, so run a few ticks before first render.
+  for (let i = 0; i < 4; i++) updateStreaming(state);
+  return state;
+}
+
+function updateStreaming(state: HartfordState): boolean {
+  const v = state.vehicle;
+  const update = state.streaming.update(
+    { x: v.x, y: v.y, z: v.z },
+    { x: v.vx, y: 0, z: v.vz },
+  );
+  const key = update.resident
+    .map((c) => c.x + "," + c.z)
+    .sort()
+    .join(";");
+  const changed = key !== state.residentKey;
+  state.residentKey = key;
+  return changed;
+}
+
+export function stepHartford(
+  state: HartfordState,
+  input: VehicleInput,
+  dt: number,
+): { impact: number; streamingChanged: boolean; landmark: string | null } {
+  const out = { impact: 0, streamingChanged: false, landmark: null as string | null };
+  state.accumulator = Math.min(state.accumulator + dt, 0.12);
+  state.time += dt;
+  while (state.accumulator >= VEHICLE_FIXED_DT) {
+    state.accumulator -= VEHICLE_FIXED_DT;
+    stepVehicle(
+      state.vehicle,
+      state.spec,
+      input,
+      hartfordGroundY,
+      VEHICLE_FIXED_DT,
+    );
+    const hit = collideVehicleAabbs(
+      state.vehicle,
+      state.spec,
+      boxIndex.near(state.vehicle.x, state.vehicle.z),
+    );
+    out.impact = Math.max(out.impact, hit.strength);
+    stepProps(state.props, state.vehicle, VEHICLE_FIXED_DT);
+  }
+  out.streamingChanged = updateStreaming(state);
+  const near = nearestHartfordLandmark(state.vehicle.x, state.vehicle.z);
+  if (near && near.dist < 42 && !state.visited.includes(near.landmark.n)) {
+    state.visited.push(near.landmark.n);
+    out.landmark = near.landmark.n;
+  }
+  return out;
+}
+
+/** Reset to the nearest real road, aligned with it (R key). */
+export function resetHartfordToRoad(state: HartfordState): void {
+  const v = state.vehicle;
+  const road = nearestHartfordRoad(v.x, v.z);
+  v.x = road.x;
+  v.z = road.z;
+  // Keep the closer of the two road directions.
+  const [fx, fz] = vehicleForward(v);
+  const dot = fx * Math.sin(road.heading) + fz * Math.cos(road.heading);
+  v.heading = dot >= 0 ? road.heading : road.heading + Math.PI;
+  v.vx = 0;
+  v.vz = 0;
+  v.vy = 0;
+  v.y = hartfordGroundY(v.x, v.z) + 0.42;
+  v.prevGroundY = hartfordGroundY(v.x, v.z);
+  v.grounded = true;
+  updateStreaming(state);
+}
+
+/** Resident streaming cells as static-scene instances. Chunk
+ * geometry is authored in world coordinates, so instances sit
+ * at the origin; the daemon frustum-culls per model bounds. */
+export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
+  const resident = new Set(state.residentKey.split(";").filter(Boolean));
+  const out: MeshInstance[] = [];
+  for (const cell of CELLS) {
+    if (!resident.has(cell.cx + "," + cell.cz)) continue;
+    out.push({
+      model: modelPath(cell.file),
+      pos: [0, 0, 0],
+      castShadow: false,
+    });
+  }
+  return out;
+}
+
+export function hartfordPropInstances(state: HartfordState): MeshInstance[] {
+  return state.props
+    .filter(
+      (p) =>
+        Math.hypot(
+          p.body.position.x - state.vehicle.x,
+          p.body.position.z - state.vehicle.z,
+        ) < 260,
+    )
+    .map((p) => ({
+      model: modelPath(p.model),
+      pos: [
+        p.body.position.x,
+        p.body.position.y -
+          (p.body.collider.shape.kind === "sphere"
+            ? p.body.collider.shape.radius
+            : 0.5),
+        p.body.position.z,
+      ] as [number, number, number],
+      rotX: p.rotX,
+      rotZ: p.rotZ,
+      castShadow: false,
+    }));
+}
+
+export function hartfordStatsLabel(state: HartfordState): string {
+  const s = state.streaming.stats();
+  return (
+    `Streaming: ${s.residentCells}/${s.registeredCells} cells resident · ` +
+    `${(s.residentBytes / 1048576).toFixed(1)} MiB · ` +
+    `loads ${s.loadsCompleted} · evictions ${s.evictions}`
+  );
+}
+
+/** Ground probe via the engine rigid raycast (editor-style
+ * debug readout; also proves the TS raycast path). */
+export function hartfordGroundProbe(state: HartfordState): number {
+  const v = state.vehicle;
+  const hit = raycastBox(
+    { x: v.x, y: v.y + 30, z: v.z },
+    { x: 0, y: -1, z: 0 },
+    { x: v.x, y: hartfordGroundY(v.x, v.z) - 0.5, z: v.z },
+    { x: 1, y: 0.5, z: 1 },
+    60,
+  );
+  return hit ? v.y + 30 - hit.distance : hartfordGroundY(v.x, v.z);
+}
+
+/** Night rig for Hartford: moon + headlights + underglow +
+ * landmark gold pools near the car. */
+export function hartfordLights(
+  state: HartfordState,
+  time: number,
+  quality = 1,
+): SceneLights {
+  const vehicle = state.vehicle;
+  const [fx, fz] = vehicleForward(vehicle);
+  const [rx, rz] = [Math.cos(vehicle.heading), -Math.sin(vehicle.heading)];
+  const headlight = (side: number) => ({
+    pos: [
+      vehicle.x + fx * 2.1 + rx * side,
+      vehicle.y + 0.35,
+      vehicle.z + fz * 2.1 + rz * side,
+    ] as [number, number, number],
+    dir: [fx, -0.14, fz] as [number, number, number],
+    color: [1.0, 0.95, 0.85] as [number, number, number],
+    intensity: 150,
+    range: 78,
+    inner: 17,
+    outer: 32,
+  });
+  const pools = HARTFORD_LANDMARKS.filter(
+    (lm) => Math.hypot(lm.x - vehicle.x, lm.z - vehicle.z) < 150,
+  )
+    .slice(0, 4)
+    .map((lm) => ({
+      pos: [lm.x, hartfordGroundY(lm.x, lm.z) + 15, lm.z] as [
+        number,
+        number,
+        number,
+      ],
+      color: [1.0, 0.78, 0.35] as [number, number, number],
+      intensity: 70,
+      range: 60,
+    }));
+  return {
+    sun: {
+      dir: [0.35, 0.8, 0.45],
+      color: [0.45, 0.55, 0.85],
+      intensity: 0.55,
+      shadow: true,
+    },
+    ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.95 },
+    points: [
+      ...pools,
+      {
+        pos: [vehicle.x, vehicle.y + 0.1, vehicle.z] as [number, number, number],
+        color: [0.2, 0.75, 0.95] as [number, number, number],
+        intensity: 7,
+        range: 7,
+      },
+    ],
+    spots: [headlight(-0.62), headlight(0.62)],
+    shadowCenter: [vehicle.x, vehicle.y - 0.42, vehicle.z],
+    shadowRadius: 60,
+    exposure: 1.15,
+    fog: { color: [0.03, 0.045, 0.095], density: 0.0042 },
+    wetness: quality > 0 ? 0.92 : 0,
+    bloom: quality > 0 ? 0.55 : 0,
+    time,
+  };
+}
+
+/** Minimap projection over the Hartford clip rect. */
+export function hartfordMinimapPoint(
+  x: number,
+  z: number,
+  size: number,
+): { left: number; top: number } {
+  const fx = (x - CLIP[0]) / (CLIP[2] - CLIP[0]);
+  const fz = (z - CLIP[1]) / (CLIP[3] - CLIP[1]);
+  return {
+    left: Math.max(0, Math.min(1, fx)) * size,
+    top: Math.max(0, Math.min(1, fz)) * size,
+  };
+}

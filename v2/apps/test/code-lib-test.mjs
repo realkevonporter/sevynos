@@ -239,8 +239,11 @@ test("0.4.0 game template: permissions, scene, engine entry", () => {
   assert.match(p.files[1].content, /modelAssetPath\("coin-quest", "coin\.glb"\)/);
   const scene = parseSceneJson(p.files[2].content);
   assert.ok("scene" in scene);
-  assert.equal(scene.scene.entities.length, 2);
+  assert.equal(scene.scene.entities.length, 3);
   assert.equal(scene.scene.entities[0].model, "assets/models/coin.glb");
+  assert.equal(scene.scene.entities[0].rigidBody.kind, "dynamic");
+  assert.equal(scene.scene.entities[2].rigidBody.kind, "static");
+  assert.equal(scene.scene.streaming.cellSize, 16);
 });
 
 test("0.4.0 asset browser: kinds, validation, import, cook", () => {
@@ -361,4 +364,168 @@ test("0.5.0 full editor: hierarchy, gizmos, undo/redo, export", () => {
     "sevyn app build " + p.dir + " --out " + p.bundlePath,
     "sevyn app verify " + p.bundlePath,
   ]);
+});
+
+import {
+  GAMED_LOG_PATH,
+  cellIdFor,
+  debugOverlayQuads,
+  defaultComponent,
+  editColliderSize,
+  editComponentField,
+  formatBytes,
+  frameSampleSummary,
+  gamedLogTailCommand,
+  lastErrorLine,
+  mergeHotReload,
+  parseDaemonStats,
+  parseStatOutput,
+  profilerLines,
+  projectPoint,
+  pushFrameSample,
+  raycastColliders,
+  sceneStats,
+  setComponent,
+  statKey,
+  tailLines,
+} from "../src/code/code-lib.ts";
+
+const physicsScene = () =>
+  parseSceneJson(
+    JSON.stringify({
+      name: "main",
+      streaming: { cellSize: 16, budgetCells: 25 },
+      entities: [
+        {
+          name: "crate",
+          model: "assets/models/crate.glb",
+          position: [0, 1, -8],
+          material: { metallic: 0.2, roughness: 0.7 },
+          rigidBody: { kind: "dynamic", mass: 5 },
+          collider: { shape: "box", size: [0.5, 0.5, 0.5], friction: 0.6 },
+          joint: { kind: "hinge", target: "post", limitMin: -1, limitMax: 1 },
+          lod: { near: 20, far: 60 },
+        },
+        {
+          name: "post",
+          position: [2, 1, -8],
+          rigidBody: { kind: "static" },
+          collider: { shape: "capsule", size: [0.3, 1, 0] },
+        },
+        { name: "lamp", position: [40, 3, -40], light: { kind: "point", intensity: 9 } },
+      ],
+    }),
+  ).scene;
+
+test("editor upgrades: components parse, round-trip, validate", () => {
+  const scene = physicsScene();
+  assert.equal(scene.entities[0].rigidBody.mass, 5);
+  assert.equal(scene.entities[0].joint.target, "post");
+  assert.equal(scene.entities[0].material.metallic, 0.2, "material no longer dropped");
+  assert.equal(scene.entities[2].light.intensity, 9, "light no longer dropped");
+  const round = parseSceneJson(sceneToJson(scene));
+  assert.ok("scene" in round);
+  assert.deepEqual(round.scene.entities[0].collider.size, [0.5, 0.5, 0.5]);
+  assert.equal(round.scene.streaming.budgetCells, 25);
+  assert.ok("error" in parseSceneJson('{"entities":[{"name":"x","position":[0,0,0],"rigidBody":{"kind":"floaty"}}]}'));
+  assert.ok("error" in parseSceneJson('{"entities":[{"name":"x","position":[0,0,0],"collider":{"shape":"cone"}}]}'));
+  assert.ok("error" in parseSceneJson('{"entities":[{"name":"x","position":[0,0,0],"joint":{"kind":"ball"}}]}'));
+  assert.ok("error" in parseSceneJson('{"entities":[{"name":"x","position":[0,0,0],"rigidBody":{"kind":"dynamic","mass":-1}}]}'));
+});
+
+test("editor upgrades: component inspector edits clamp + add/remove", () => {
+  let scene = physicsScene();
+  scene = editComponentField(scene, 0, "rigidBody", "mass", 12);
+  assert.equal(scene.entities[0].rigidBody.mass, 12);
+  scene = editComponentField(scene, 0, "collider", "restitution", 7);
+  assert.equal(scene.entities[0].collider.restitution, 1, "clamped");
+  scene = editComponentField(scene, 0, "rigidBody", "kind", "kinematic");
+  assert.equal(scene.entities[0].rigidBody.kind, "kinematic");
+  scene = editColliderSize(scene, 0, 1, -3);
+  assert.equal(scene.entities[0].collider.size[1], 0, "size clamped at 0");
+  scene = setComponent(scene, 2, "lod", defaultComponent(scene, 2, "lod"));
+  assert.equal(scene.entities[2].lod.far, 90);
+  scene = setComponent(scene, 0, "joint", null);
+  assert.equal(scene.entities[0].joint, undefined);
+  assert.equal(defaultComponent(scene, 0, "joint").target, "post");
+  // Editing a missing component is a no-op, not a crash.
+  assert.equal(editComponentField(scene, 2, "rigidBody", "mass", 2), scene);
+});
+
+test("editor upgrades: cells, scene stats, frame forwarding", () => {
+  const p = makeProject("game", "Coin Quest").project;
+  const scene = physicsScene();
+  assert.equal(cellIdFor(scene, scene.entities[0]), "0,-1");
+  assert.equal(cellIdFor(scene, scene.entities[2]), "2,-3");
+  const stats = sceneStats(scene);
+  assert.deepEqual(
+    [stats.entities, stats.models, stats.bodies, stats.dynamicBodies, stats.colliders, stats.joints, stats.cells],
+    [3, 1, 2, 1, 2, 1, 2],
+  );
+  const frame = JSON.parse(
+    sceneFrameJson(p, scene, 520, 300, { colliders: true, joints: true, cells: true }),
+  );
+  assert.equal(frame.meshes[0].rigidBody.kind, "dynamic");
+  assert.equal(frame.meshes[0].cell, "0,-1");
+  assert.equal(frame.streaming.cellSize, 16);
+  assert.ok(frame.quads.length > 2, "debug overlay quads present");
+  assert.ok(frame.quads.length <= 4096, "under daemon MAX_QUADS");
+  const plain = JSON.parse(sceneFrameJson(p, scene, 520, 300));
+  assert.equal(plain.quads.length, 2, "no overlay when toggles off");
+});
+
+test("editor upgrades: projection, overlay, raycast probe", () => {
+  const center = projectPoint([0, 0.8, -6], 520, 300);
+  assert.ok(Math.abs(center[0] - 260) < 2 && Math.abs(center[1] - 150) < 2);
+  assert.equal(projectPoint([0, 3, 30], 520, 300), null, "behind camera");
+  const scene = physicsScene();
+  const quads = debugOverlayQuads(scene, { colliders: true, joints: false, cells: false }, 520, 300);
+  assert.ok(quads.length > 20);
+  assert.ok(quads.every((q) => q[4] === "#51cf66"));
+  const hit = raycastColliders(scene, [0, 1, 9], [0, 0, -1]);
+  assert.equal(hit.entity, "crate");
+  assert.ok(Math.abs(hit.distance - 16.5) < 0.01);
+  assert.equal(raycastColliders(scene, [0, 20, 9], [0, 0, -1]), null);
+});
+
+test("editor upgrades: profiler provenance labels", () => {
+  assert.equal(parseDaemonStats({ ok: true, models: [] }), null);
+  const daemon = parseDaemonStats({
+    ok: true,
+    stats: { frameMs: 8.25, drawCalls: 42, physicsBodies: 7, physicsStepMs: 1.5, junk: "x" },
+  });
+  assert.equal(daemon.drawCalls, 42);
+  assert.equal(daemon.residentCells, undefined);
+  let samples = [];
+  for (const ms of [10, 20, 30]) samples = pushFrameSample(samples, ms);
+  assert.deepEqual(frameSampleSummary(samples), { avgMs: 20, maxMs: 30, fps: 50 });
+  const daemonLines = profilerLines({ daemon, jsSamples: samples, scene: sceneStats(physicsScene()), modelTris: 1200 });
+  assert.match(daemonLines[0], /8\.25 ms \(daemon\)/);
+  assert.match(daemonLines.join("\n"), /step 1\.50 ms \(daemon\)/);
+  const jsLines = profilerLines({ daemon: null, jsSamples: samples, scene: sceneStats(physicsScene()), modelTris: null });
+  assert.match(jsLines[0], /JS-measured/);
+  assert.match(jsLines.join("\n"), /scene count; step ms needs daemon stats/);
+});
+
+test("editor upgrades: stat parse, hot reload merge, daemon log", () => {
+  const stats = parseStatOutput("1234\t1700000000\tf\t/data/Projects/x/assets/scenes/main.scene.json\n-1\t0\t?\t/nope\n");
+  assert.equal(stats.length, 2);
+  assert.equal(statKey(stats[0]), "1234:1700000000");
+  assert.equal(statKey(undefined), "");
+  const scene = physicsScene();
+  assert.equal(mergeHotReload(scene, "post").entityIndex, 1);
+  assert.equal(mergeHotReload(scene, "gone").entityIndex, 0);
+  assert.equal(GAMED_LOG_PATH, "/data/logs/sevyn-gamed.log");
+  assert.equal(
+    gamedLogTailCommand(100, 40),
+    "sevyn files cat /data/logs/sevyn-gamed.log 61 40",
+  );
+  assert.equal(gamedLogTailCommand(3, 40), "sevyn files cat /data/logs/sevyn-gamed.log 1 40");
+  const log = "GAMED supervisor starting\nframe ok\nsevyn-gamed exited rc=1 after 3s; respawn in 2s\n";
+  assert.match(lastErrorLine(log), /exited rc=1/);
+  assert.equal(lastErrorLine("all good\n"), null);
+  assert.deepEqual(tailLines("a\n\nb\nc\n", 2), ["b", "c"]);
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(2048), "2.0 KB");
+  assert.equal(formatBytes(-1), "missing");
 });

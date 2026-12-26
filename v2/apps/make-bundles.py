@@ -1000,6 +1000,7 @@ def main():
             write_bundle(out_dir / "runner.sevyn", manifest,
                          hbc_for["runner"],
                          assets={**sound_assets, **model_assets,
+                        "assets/hartford.json": hartford_json,
                                  **icon_font_assets(hbc_for["runner"],
                                                     icon_fonts_dir)})
             print("  runner.sevyn (standalone Store app, unsigned, "
@@ -1016,13 +1017,15 @@ def main():
             # not in apps.ts; built only when --code-hbc is
             # passed (the Store build), so no code bundle is
             # baked into the image. Manifest mirrors
-            # v2/apps/src/code/manifest.json; catalog was 0.3.0
-            # build 7, this is 0.5.0 build 8 (full editor).
+            # v2/apps/src/code/manifest.json; catalog was 0.5.0
+            # build 8, this is 0.6.0 build 9 (physics/streaming
+            # editor: rigid/collider/joint/LOD components, hot
+            # reload, profiler, visual debug, daemon log).
             manifest = {
                 "id": "code",
                 "name": "Sevyn Code",
-                "version": "0.5.0",
-                "build": 8,
+                "version": "0.6.0",
+                "build": 9,
                 "entry": "app.hbc",
                 "color": "#5B5BD6",
                 "glyph": "</>",
@@ -1043,7 +1046,10 @@ def main():
 
         if args.underground_hbc:
             # Standalone Store app (2026-12-26): Sevyn
-            # Underground 1.1.0 build 2 — original night street
+            # Underground 1.3.0 build 5 — original night street
+            # racer + Hartford real-map free-roam (OSM/SRTM,
+            # streaming GLB cells, engine pin 9fc3ee85 v0.9.0
+            # physics/streaming) —
             # racer (Fabric src/underground/): building realism
             # pass (6 facade styles x 4 height tiers, storefronts,
             # depth geometry; engine v0.8.0), free-roam
@@ -1064,8 +1070,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.2.1",
-                "build": 4,
+                "version": "1.3.0",
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1120,10 +1126,17 @@ def main():
                         f"underground asset-manifest {name} hash "
                         f"mismatch (re-cook with sevyn-cook)")
                 model_assets[entry["path"]] = data
-            if len(model_assets) != 59:
+            # 58 procedural city models + 131 Hartford streaming
+            # cells (generate-hartford.py) + asset manifest.
+            if len(model_assets) != 190:
                 raise SystemExit(
-                    f"underground models: expected 58 + manifest, "
+                    f"underground models: expected 189 + manifest, "
                     f"found {len(model_assets) - 1} models")
+            hartford_json = (assets_dir / "hartford.json").read_bytes()
+            hartford_doc = json.loads(hartford_json)
+            if "OpenStreetMap" not in hartford_doc["meta"]["attribution"]:
+                raise SystemExit(
+                    "underground hartford.json missing OSM attribution")
             write_bundle(out_dir / "underground.sevyn", manifest,
                          hbc_for["underground"],
                          assets={**sound_assets, **model_assets,

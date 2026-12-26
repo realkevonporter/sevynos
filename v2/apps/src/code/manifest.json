@@ -6,5 +6,5 @@
   "permissions": ["cli.exec", "status.read", "browser", "game"],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "0.5.0"
+  "version": "0.6.0"
 }

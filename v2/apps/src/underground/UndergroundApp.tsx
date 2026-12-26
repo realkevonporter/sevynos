@@ -83,6 +83,21 @@ import {
   type RaceState,
   type RoamState,
 } from "./game";
+import {
+  HARTFORD_ATTRIBUTION,
+  HARTFORD_LANDMARKS,
+  createHartford,
+  hartfordLights,
+  hartfordMinimapPoint,
+  hartfordPropInstances,
+  hartfordStaticInstances,
+  hartfordStatsLabel,
+  nearestHartfordLandmark,
+  nearestHartfordRoad,
+  resetHartfordToRoad,
+  stepHartford,
+  type HartfordState,
+} from "./hartford";
 
 const ACCENT = "#22d3ee";
 const PINK = "#e879f9";
@@ -91,6 +106,7 @@ const MUTED = "#94a3b8";
 const PANEL = "rgba(8,12,24,0.82)";
 const SURFACE_ID = 1;
 const STATIC_ID = "underground-city";
+const HARTFORD_STATIC_ID = "underground-hartford";
 
 type Screen =
   | "menu"
@@ -100,6 +116,7 @@ type Screen =
   | "lan"
   | "help"
   | "roam"
+  | "hartford"
   | "race"
   | "results";
 
@@ -150,6 +167,8 @@ export function UndergroundApp(): React.ReactElement {
   const layoutRef = React.useRef<{ x: number; y: number } | null>(null);
 
   const roamRef = React.useRef<RoamState | null>(null);
+  const hartfordRef = React.useRef<HartfordState | null>(null);
+  const staticIdRef = React.useRef(STATIC_ID);
   const raceRef = React.useRef<RaceState | null>(null);
   const resultRef = React.useRef<{ position: number; cash: number; rep: number; won: boolean } | null>(null);
   const cameraRigRef = React.useRef<CameraRig>({ x: 0, y: 4, z: 0, heading: Math.PI });
@@ -229,6 +248,15 @@ export function UndergroundApp(): React.ReactElement {
     return roamRef.current;
   }, []);
 
+  const ensureHartford = React.useCallback((): HartfordState => {
+    if (!hartfordRef.current) {
+      hartfordRef.current = createHartford(careerRef.current);
+      const v = hartfordRef.current.vehicle;
+      cameraRigRef.current = { x: v.x, y: v.y + 3.4, z: v.z + 10, heading: v.heading };
+    }
+    return hartfordRef.current;
+  }, []);
+
   const goto = React.useCallback(
     (next: Screen) => {
       setScreen(next);
@@ -237,9 +265,16 @@ export function UndergroundApp(): React.ReactElement {
       pausedRef.current = false;
       setPaused(false);
       if (next === "roam") ensureRoam();
+      if (next === "hartford") {
+        const h = ensureHartford();
+        h.car = carById(careerRef.current.currentCar);
+        h.setup = setupFor(careerRef.current, careerRef.current.currentCar);
+        h.spec = applyUpgrades(h.car, h.setup);
+        staticDirtyRef.current = true;
+      }
       playSound("ui");
     },
-    [ensureRoam, playSound],
+    [ensureRoam, ensureHartford, playSound],
   );
 
   const startRace = React.useCallback(
@@ -421,7 +456,7 @@ export function UndergroundApp(): React.ReactElement {
       if (padEdges.has(GamepadButton.Start)) menuActionRef.current("pause");
       if (padEdges.has(GamepadButton.Back)) menuActionRef.current("reset");
       if (padEdges.has(GamepadButton.Y)) menuActionRef.current("camera");
-      if (currentScreen !== "race" && currentScreen !== "roam") {
+      if (currentScreen !== "race" && currentScreen !== "roam" && currentScreen !== "hartford") {
         if (padEdges.has(GamepadButton.DpadUp)) menuActionRef.current("up");
         if (padEdges.has(GamepadButton.DpadDown)) menuActionRef.current("down");
         if (padEdges.has(GamepadButton.A)) menuActionRef.current("confirm");
@@ -506,6 +541,28 @@ export function UndergroundApp(): React.ReactElement {
             castShadow: false,
           });
         });
+      } else if (currentScreen === "hartford" && !pausedRef.current) {
+        const h = ensureHartford();
+        h.car = carById(career.currentCar);
+        h.setup = setupFor(career, career.currentCar);
+        h.spec = applyUpgrades(h.car, h.setup);
+        h.vehicle.manualShift = career.manualShift;
+        const out = stepHartford(h, input, dt);
+        if (out.impact > 4) {
+          playSound("crash");
+          rumble(Math.min(1, out.impact / 18), 0.5, 260);
+        }
+        if (out.landmark) {
+          setNotice(`Landmark: ${out.landmark} (${h.visited.length}/${HARTFORD_LANDMARKS.length})`);
+          playSound("checkpoint");
+        }
+        if (out.streamingChanged) staticDirtyRef.current = true;
+        focusVehicle = h.vehicle;
+        camera = chaseCamera(cameraRigRef.current, h.vehicle, dt, cameraModeRef.current);
+        dynamic = [
+          ...carInstances(h.vehicle, { car: h.car, setup: h.setup }),
+          ...hartfordPropInstances(h),
+        ];
       } else if (currentScreen === "race" && raceRef.current && !pausedRef.current) {
         const race = raceRef.current;
         const prevCountdown = Math.ceil(race.countdown);
@@ -650,13 +707,13 @@ export function UndergroundApp(): React.ReactElement {
           // Daemon hiccup: ghost freezes, local game continues.
         }
       }
-      if (remoteRef.current && (currentScreen === "race" || currentScreen === "roam")) {
+      if (remoteRef.current && (currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford")) {
         dynamic = [...dynamic, ...netCarInstances(remoteRef.current)];
       }
 
       // Audio bed: music in menus, engine bands while driving.
       if (!career.muted && timeRef.current >= audio.endsAt - 0.06) {
-        if (currentScreen === "race" || currentScreen === "roam") {
+        if (currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford") {
           const rpm = focusVehicle.rpm;
           const band: SoundName =
             rpm < 1800
@@ -672,7 +729,7 @@ export function UndergroundApp(): React.ReactElement {
         }
       } else if (
         !career.muted &&
-        (currentScreen === "race" || currentScreen === "roam") &&
+        (currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford") &&
         audio.current?.startsWith("engine-")
       ) {
         const rpm = focusVehicle.rpm;
@@ -730,12 +787,16 @@ export function UndergroundApp(): React.ReactElement {
             }
           }
           const center = staticCenterRef.current;
+          const staticId =
+            currentScreen === "hartford" ? HARTFORD_STATIC_ID : STATIC_ID;
           const needStatic =
             staticDirtyRef.current ||
+            staticIdRef.current !== staticId ||
             !center ||
-            Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38;
+            (currentScreen !== "hartford" &&
+              Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38);
           const quality = career.wetQuality ?? 1;
-          const driving = currentScreen === "race" || currentScreen === "roam";
+          const driving = currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford";
           const payload = frameJson(
             [
               ...nightSkyQuads(w, h),
@@ -754,18 +815,24 @@ export function UndergroundApp(): React.ReactElement {
             h,
             dynamic,
             camera,
-            nightLights(city, focusVehicle, timeRef.current, quality),
+            currentScreen === "hartford"
+              ? hartfordLights(ensureHartford(), timeRef.current, quality)
+              : nightLights(city, focusVehicle, timeRef.current, quality),
             needStatic
               ? {
-                  id: STATIC_ID,
-                  meshes: buildStaticInstances(city, focusVehicle.x, focusVehicle.z, quality),
+                  id: staticId,
+                  meshes:
+                    currentScreen === "hartford"
+                      ? hartfordStaticInstances(ensureHartford())
+                      : buildStaticInstances(city, focusVehicle.x, focusVehicle.z, quality),
                 }
               : undefined,
-            STATIC_ID,
+            staticId,
           );
           const reply = Sevyn.gameRender(SURFACE_ID, payload);
           if (reply.ok) {
             staticDirtyRef.current = false;
+            staticIdRef.current = staticId;
             staticCenterRef.current = { x: focusVehicle.x, z: focusVehicle.z };
           } else if ((reply.error ?? "").includes("static scene")) {
             staticDirtyRef.current = true;
@@ -851,6 +918,7 @@ export function UndergroundApp(): React.ReactElement {
       case "menu":
         return [
           { label: "Free Roam", detail: "Drive the district, find shards + events", action: () => goto("roam") },
+          { label: "Hartford", detail: "Real downtown Hartford free-roam — Main St, Capitol, riverfront (OSM)", action: () => goto("hartford") },
           { label: "Events", detail: "Circuit · Sprint · Drift · Drag", action: () => goto("events") },
           { label: "Garage", detail: "Cars, paint, neon, wheels, upgrades", action: () => goto("garage") },
           { label: "Career", detail: `Level ${level} · ${career.cash} credits · ${career.wins} wins`, action: () => goto("career") },
@@ -1136,12 +1204,17 @@ export function UndergroundApp(): React.ReactElement {
       setFrame((f) => f + 1);
       return;
     }
-    if (key === "camera" && (current === "race" || current === "roam")) {
+    if (key === "camera" && (current === "race" || current === "roam" || current === "hartford")) {
       cameraModeRef.current = (cameraModeRef.current + 1) % 2;
       return;
     }
     if (key === "reset" && current === "roam" && roamRef.current) {
       resetToRoad(roamRef.current.vehicle);
+      return;
+    }
+    if (key === "reset" && current === "hartford" && hartfordRef.current) {
+      resetHartfordToRoad(hartfordRef.current);
+      staticDirtyRef.current = true;
       return;
     }
     if (key === "reset" && current === "race" && raceRef.current) {
@@ -1154,7 +1227,7 @@ export function UndergroundApp(): React.ReactElement {
       player.vehicle.vz = 0;
       return;
     }
-    if (key === "pause" && (current === "race" || current === "roam")) {
+    if (key === "pause" && (current === "race" || current === "roam" || current === "hartford")) {
       pausedRef.current = !pausedRef.current;
       setPaused(pausedRef.current);
       return;
@@ -1163,7 +1236,7 @@ export function UndergroundApp(): React.ReactElement {
       nearestMarker()?.action();
       return;
     }
-    if (current === "race" || current === "roam") {
+    if (current === "race" || current === "roam" || current === "hartford") {
       if (key === "back") goto("menu");
       return;
     }
@@ -1185,8 +1258,13 @@ export function UndergroundApp(): React.ReactElement {
   };
 
   const items = menuItems();
+  const hartford = hartfordRef.current;
   const playerVehicle =
-    screen === "race" && race ? playerRacer(race).vehicle : roam?.vehicle;
+    screen === "race" && race
+      ? playerRacer(race).vehicle
+      : screen === "hartford"
+        ? hartford?.vehicle
+        : roam?.vehicle;
   const speedKmh = playerVehicle ? Math.round(vehicleSpeed(playerVehicle) * 3.6) : 0;
   const marker = screen === "roam" ? nearestMarker() : null;
 
@@ -1202,6 +1280,13 @@ export function UndergroundApp(): React.ReactElement {
           color: r.isPlayer ? ACCENT : "#f472b6",
           big: r.isPlayer,
         });
+      }
+    } else if (screen === "hartford" && hartford) {
+      dots.push({ x: hartford.vehicle.x, z: hartford.vehicle.z, color: ACCENT, big: true });
+      for (const lm of HARTFORD_LANDMARKS) {
+        if (Math.hypot(lm.x - hartford.vehicle.x, lm.z - hartford.vehicle.z) < 700) {
+          dots.push({ x: lm.x, z: lm.z, color: "#fbbf24" });
+        }
       }
     } else if (roam) {
       dots.push({ x: roam.vehicle.x, z: roam.vehicle.z, color: ACCENT, big: true });
@@ -1253,7 +1338,10 @@ export function UndergroundApp(): React.ReactElement {
           );
         })}
         {dots.map((d, i) => {
-          const p = minimapPoint(d.x, d.z, size);
+          const p =
+            screen === "hartford"
+              ? hartfordMinimapPoint(d.x, d.z, size)
+              : minimapPoint(d.x, d.z, size);
           const s = d.big ? 9 : 6;
           return (
             <View
@@ -1299,7 +1387,7 @@ export function UndergroundApp(): React.ReactElement {
         ) : null}
       </View>
 
-      {(screen === "race" || screen === "roam") && playerVehicle ? (
+      {(screen === "race" || screen === "roam" || screen === "hartford") && playerVehicle ? (
         <>
           <View style={{ position: "absolute", right: 16, top: 12 }}>{minimap(148)}</View>
           {/* Speedo */}
@@ -1501,6 +1589,47 @@ export function UndergroundApp(): React.ReactElement {
         </View>
       ) : null}
 
+      {screen === "hartford" && hartford ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 16,
+            top: 96,
+            backgroundColor: PANEL,
+            borderRadius: 12,
+            padding: 12,
+            maxWidth: 430,
+          }}
+        >
+          <Text style={{ fontSize: 15, fontWeight: "bold", color: TEXT }}>
+            Hartford — real downtown free-roam
+          </Text>
+          <Text style={{ fontSize: 12, color: MUTED }}>
+            {(() => {
+              const road = nearestHartfordRoad(hartford.vehicle.x, hartford.vehicle.z);
+              const near = nearestHartfordLandmark(hartford.vehicle.x, hartford.vehicle.z);
+              return (
+                (road.name ? `${road.name} · ` : "") +
+                `elev ${(hartford.vehicle.y - 0.42).toFixed(0)} m` +
+                (near ? ` · ${near.landmark.n} ${Math.round(near.dist)} m` : "")
+              );
+            })()}
+          </Text>
+          <Text style={{ fontSize: 11, color: MUTED }}>
+            {hartfordStatsLabel(hartford)}
+          </Text>
+          <Text style={{ fontSize: 11, color: MUTED }}>
+            {`Landmarks visited ${hartford.visited.length}/${HARTFORD_LANDMARKS.length} · gold markers · R resets to road`}
+          </Text>
+          {notice ? (
+            <Text style={{ fontSize: 13, color: "#4ade80", marginTop: 4 }}>{notice}</Text>
+          ) : null}
+          <Text style={{ fontSize: 10, color: MUTED, marginTop: 4 }}>
+            {HARTFORD_ATTRIBUTION}
+          </Text>
+        </View>
+      ) : null}
+
       {paused ? (
         <View
           style={{
@@ -1532,7 +1661,7 @@ export function UndergroundApp(): React.ReactElement {
         </View>
       ) : null}
 
-      {screen !== "race" && screen !== "roam" ? (
+      {screen !== "race" && screen !== "roam" && screen !== "hartford" ? (
         <View
           style={{
             position: "absolute",
@@ -1612,7 +1741,15 @@ export function UndergroundApp(): React.ReactElement {
                 "RPM bands, not continuous pitch, and audiod is single-channel so " +
                 "effects briefly interrupt the engine/music loop. Wet reflections are " +
                 "streak/env approximations (not planar mirrors); turn Wet night realism " +
-                "off in Career if the frame rate suffers."
+                "off in Career if the frame rate suffers.\n\n" +
+                "Hartford: real downtown roads/buildings/landmarks from " +
+                "OpenStreetMap + smoothed SRTM elevation (© OpenStreetMap contributors, " +
+                "ODbL). Most building heights are estimates (only 94/1142 are " +
+                "OSM-tagged); Capitol dome/Memorial Arch are simple silhouettes " +
+                "at the real spots; bridge decks are +7 m approximations. " +
+                "Cone/barrier physics props are TS rigid bodies — the daemon " +
+                "has no physics verb yet. Map edge is downtown + Colt; " +
+                "streaming cells load/unload around you (stats in the HUD)."
               }
             </Text>
           ) : null}

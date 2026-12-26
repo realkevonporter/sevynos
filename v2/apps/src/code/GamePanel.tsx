@@ -10,6 +10,17 @@
 // JSON), and play-in-editor (scene rendered live on the same
 // surface). Honest errors throughout: no wgpu adapter, missing
 // model, or failed cook all say so — nothing is faked.
+//
+// Physics/streaming pass: hot reload (scene file stat poll +
+// manual reload, selection preserved), profiler panel (daemon
+// `stats` when the reply carries it, else JS-measured frame
+// time + scene counts, labeled), visual debugging toggles
+// (collider wireframes / joint anchors / streaming cell bounds
+// projected into the play frame + a JS raycast probe), daemon
+// crash/log panel (/data/logs/sevyn-gamed.log tail + last
+// error), RigidBody/Collider/Joint/LOD inspector fields, and
+// asset sizes in the browser (model preview is the viewer;
+// texture/sound rows show kind + size, no fake thumbnails).
 
 import * as React from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
@@ -18,28 +29,51 @@ import { typeStyle } from "./theme";
 import type { ModeColors } from "./theme";
 import {
   GAME_ASSET_DIRS,
+  GAMED_LOG_PATH,
+  NO_DEBUG,
+  PLAY_CAMERA,
   addEntity,
   animationPreviewFrameJson,
   assetKind,
+  cellIdFor,
+  defaultComponent,
   duplicateEntity,
+  editColliderSize,
+  editComponentField,
   exportCommands,
+  formatBytes,
   gizmoApply,
   hierarchyRows,
   historyPush,
   historyRedo,
   historyUndo,
+  mergeHotReload,
   newHistory,
+  parseDaemonStats,
+  profilerLines,
+  pushFrameSample,
+  raycastColliders,
   removeEntity,
+  scenePath,
+  sceneStats,
+  setComponent,
+  statKey,
+  statManyCommand,
+  tailLines,
   catCommand,
   cookCommand,
   editSceneEntity,
+  gamedLogLinesCommand,
+  gamedLogTailCommand,
   importAssetCommand,
   isModelPath,
+  lastErrorLine,
   listCommand,
   mkdirCommand,
   newViewer,
   parseFileList,
   parseSceneJson,
+  parseStatOutput,
   sceneFrameJson,
   sceneToJson,
   validateAssetPath,
@@ -47,6 +81,9 @@ import {
   writeFileCommands,
 } from "./code-lib";
 import type {
+  ComponentName,
+  DaemonStats,
+  DebugToggles,
   EditorHistory,
   GizmoMode,
   Project,
@@ -139,6 +176,17 @@ export function GamePanel(props: {
   const [animClip, setAnimClip] = React.useState<string>("");
   const [animTime, setAnimTime] = React.useState(0);
   const [animPlaying, setAnimPlaying] = React.useState(false);
+  const [debug, setDebug] = React.useState<DebugToggles>(NO_DEBUG);
+  const [hotReload, setHotReload] = React.useState(true);
+  const [reloadNote, setReloadNote] = React.useState<string>("");
+  const [jsSamples, setJsSamples] = React.useState<number[]>([]);
+  const [daemonStats, setDaemonStats] = React.useState<DaemonStats | null>(null);
+  const [lastRenderError, setLastRenderError] = React.useState<string | null>(null);
+  const [gamedLog, setGamedLog] = React.useState<string[]>([]);
+  const [gamedLogError, setGamedLogError] = React.useState<string | null>(null);
+  const [assetSizes, setAssetSizes] = React.useState<Record<string, number>>({});
+  const sceneStatKeyRef = React.useRef<string>("");
+  const entityNameRef = React.useRef<string | null>(null);
   const applyScene = React.useCallback((next: SceneFile) => {
     setScene(next);
     setHistory((h) => (h === null ? newHistory(next) : historyPush(h, next)));
@@ -156,6 +204,14 @@ export function GamePanel(props: {
       }
     }
     setAssets(found);
+    if (found.length > 0) {
+      const sized = await props.exec(statManyCommand(found));
+      if (sized.code === 0) {
+        const sizes: Record<string, number> = {};
+        for (const entry of parseStatOutput(sized.out)) sizes[entry.path] = entry.size;
+        setAssetSizes(sizes);
+      }
+    }
     props.log(
       "note",
       found.length > 0
@@ -184,7 +240,7 @@ export function GamePanel(props: {
       try {
         const json = playing
           ? scene !== null
-            ? sceneFrameJson(project, scene, VIEW_W, VIEW_H)
+            ? sceneFrameJson(project, scene, VIEW_W, VIEW_H, debug)
             : null
           : viewer !== null
             ? animClip !== ""
@@ -192,11 +248,19 @@ export function GamePanel(props: {
               : viewerFrameJson(viewer, VIEW_W, VIEW_H)
             : null;
         if (json === null) return;
+        const started = Date.now();
         const reply = Sevyn.gameRender(SURFACE_ID, json);
+        setJsSamples((samples: number[]) =>
+          pushFrameSample(samples, Date.now() - started),
+        );
+        setDaemonStats(parseDaemonStats(reply));
         if (!reply.ok) {
-          setSurfaceLabel("Not rendered: " + (reply.error ?? "daemon refused the frame"));
+          const message = reply.error ?? "daemon refused the frame";
+          setLastRenderError(message);
+          setSurfaceLabel("Not rendered: " + message);
           return;
         }
+        setLastRenderError(null);
         const models = (reply.models ?? []) as ModelStats[];
         if (models.length > 0) {
           const m = models[0];
@@ -232,9 +296,9 @@ export function GamePanel(props: {
           }
         }
       } catch (e) {
-        setSurfaceLabel(
-          "wgpu surface unavailable: " + (e instanceof Error ? e.message : String(e)),
-        );
+        const message = e instanceof Error ? e.message : String(e);
+        setLastRenderError(message);
+        setSurfaceLabel("wgpu surface unavailable: " + message);
       }
     };
     render();
@@ -244,7 +308,7 @@ export function GamePanel(props: {
       render();
     }, 100);
     return () => clearInterval(timer);
-  }, [viewer, playing, scene, project, animClip, animTime, animPlaying]);
+  }, [viewer, playing, scene, project, animClip, animTime, animPlaying, debug]);
 
   const doImport = async (): Promise<void> => {
     const r = importAssetCommand(project, importPath.trim());
@@ -296,7 +360,7 @@ export function GamePanel(props: {
   };
 
   const loadScene = async (): Promise<void> => {
-    const path = project.dir + "/assets/scenes/main.scene.json";
+    const path = scenePath(project);
     const r = await props.exec(catCommand(path));
     if (r.code !== 0) {
       setSceneError("No scene at " + path + " (create a Game project first).");
@@ -321,14 +385,99 @@ export function GamePanel(props: {
 
   const saveScene = async (): Promise<void> => {
     if (scene === null) return;
-    const path = project.dir + "/assets/scenes/main.scene.json";
+    const check = parseSceneJson(sceneToJson(scene));
+    if ("error" in check) {
+      props.log("err", "Scene not saved: " + check.error);
+      setSceneError(check.error);
+      return;
+    }
+    const path = scenePath(project);
     await props.exec(mkdirCommand(project.dir + "/assets/scenes"));
     let ok = true;
     for (const cmd of writeFileCommands(path, sceneToJson(scene))) {
       const r = await props.exec(cmd);
       if (r.code !== 0) ok = false;
     }
+    if (ok) {
+      // Our own save must not bounce back as a hot reload.
+      const r = await props.exec(statManyCommand([path]));
+      if (r.code === 0)
+        sceneStatKeyRef.current = statKey(parseStatOutput(r.out)[0]);
+    }
     props.log(ok ? "note" : "err", ok ? "Scene saved to " + path : "Scene save failed");
+  };
+
+  // Hot reload: re-read the scene file without restarting play,
+  // preserving the selection by name (play camera is fixed).
+  const reloadScene = React.useCallback(async (): Promise<boolean> => {
+    const path = scenePath(project);
+    const r = await props.exec(catCommand(path));
+    if (r.code !== 0) {
+      setReloadNote("Reload failed: no scene at " + path);
+      return false;
+    }
+    const parsed = parseSceneJson(r.out);
+    if ("error" in parsed) {
+      setReloadNote("Reload refused (keeping current scene): " + parsed.error);
+      return false;
+    }
+    const merged = mergeHotReload(parsed.scene, entityNameRef.current);
+    setScene(merged.scene);
+    setEntityIndex(merged.entityIndex);
+    setHistory((h: EditorHistory | null) =>
+      h === null ? newHistory(merged.scene) : historyPush(h, merged.scene),
+    );
+    setSceneError(null);
+    setReloadNote(
+      "Hot reloaded " + parsed.scene.name + " (" + parsed.scene.entities.length +
+        " entities) — selection preserved, play kept running.",
+    );
+    return true;
+  }, [project, props.exec]);
+
+  React.useEffect(() => {
+    entityNameRef.current =
+      scene !== null && scene.entities.length > 0
+        ? scene.entities[Math.min(entityIndex, scene.entities.length - 1)].name
+        : null;
+  }, [scene, entityIndex]);
+
+  // Poll the scene file's size+mtime while playing. mtime is
+  // whole seconds, so a same-second same-size edit can slip
+  // past the poll — the Reload button covers that.
+  React.useEffect(() => {
+    if (!playing || !hotReload) return;
+    sceneStatKeyRef.current = "";
+    const timer = setInterval(() => {
+      void (async () => {
+        const r = await props.exec(statManyCommand([scenePath(project)]));
+        if (r.code !== 0) return;
+        const key = statKey(parseStatOutput(r.out)[0]);
+        if (key === "" || key === sceneStatKeyRef.current) return;
+        const first = sceneStatKeyRef.current === "";
+        sceneStatKeyRef.current = key;
+        if (!first) await reloadScene();
+      })();
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [playing, hotReload, project, props.exec, reloadScene]);
+
+  const loadGamedLog = async (): Promise<void> => {
+    const counted = await props.exec(gamedLogLinesCommand());
+    const total = parseInt(counted.out.trim(), 10);
+    if (counted.code !== 0 || !isFinite(total)) {
+      setGamedLog([]);
+      setGamedLogError("No daemon log at " + GAMED_LOG_PATH + " yet.");
+      return;
+    }
+    const r = await props.exec(gamedLogTailCommand(total, 40));
+    if (r.code !== 0) {
+      setGamedLog([]);
+      setGamedLogError("Could not read " + GAMED_LOG_PATH + ".");
+      return;
+    }
+    setGamedLog(tailLines(r.out, 40));
+    setGamedLogError(lastErrorLine(r.out));
   };
 
   const orbit = (dyaw: number, dpitch: number, dzoom: number): void => {
@@ -390,6 +539,87 @@ export function GamePanel(props: {
     </View>
   );
 
+  const sectionTitle = (label: string): React.ReactElement => (
+    <Text
+      style={{
+        ...typeStyle("caption"),
+        color: c.textMuted,
+        fontWeight: "bold",
+        letterSpacing: 1,
+        marginTop: 12,
+        marginBottom: 6,
+      }}
+    >
+      {label}
+    </Text>
+  );
+
+  // Cycle-button for enum component fields (kind/shape/target).
+  const cycleButton = (
+    label: string,
+    options: string[],
+    current: string,
+    apply: (v: string) => void,
+  ): React.ReactElement => (
+    <View
+      key={label}
+      style={{ flexDirection: "row", alignItems: "center", marginBottom: 4 }}
+    >
+      <Text style={{ ...typeStyle("caption"), color: c.textSecondary, width: 74 }}>
+        {label}
+      </Text>
+      <SmallButton
+        label={current + " ▸"}
+        colors={c}
+        accentFill={props.accentFill}
+        onPress={() => {
+          const next = options[(options.indexOf(current) + 1) % options.length];
+          if (next !== undefined) apply(next);
+        }}
+      />
+    </View>
+  );
+
+  const componentSection = (
+    title: string,
+    component: ComponentName,
+    present: boolean,
+    fields: React.ReactElement | null,
+  ): React.ReactElement => (
+    <View key={component}>
+      {sectionTitle(title)}
+      {scene !== null && entity !== null ? (
+        present ? (
+          <View>
+            {fields}
+            <SmallButton
+              label={"Remove " + title.toLowerCase()}
+              colors={c}
+              accentFill={props.accentFill}
+              onPress={() => applyScene(setComponent(scene, entityIndex, component, null))}
+            />
+          </View>
+        ) : (
+          <SmallButton
+            label={"Add " + title.toLowerCase()}
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() =>
+              applyScene(
+                setComponent(
+                  scene,
+                  entityIndex,
+                  component,
+                  defaultComponent(scene, entityIndex, component),
+                ),
+              )
+            }
+          />
+        )
+      ) : null}
+    </View>
+  );
+
   return (
     <View style={{ flex: 1, flexDirection: "row" }}>
       {/* Asset browser */}
@@ -444,7 +674,22 @@ export function GamePanel(props: {
                 }}
               >
                 <Text style={{ ...typeStyle("caption"), color: c.textPrimary }}>
-                  {path.split("/").pop() + "  ·  " + assetKind(path)}
+                  {(assetKind(path) === "model"
+                    ? "◆ "
+                    : assetKind(path) === "texture"
+                      ? "▦ "
+                      : assetKind(path) === "sound"
+                        ? "♪ "
+                        : assetKind(path) === "scene"
+                          ? "▤ "
+                          : "• ") +
+                    path.split("/").pop() +
+                    "  ·  " +
+                    assetKind(path) +
+                    (assetSizes[path] !== undefined
+                      ? "  ·  " + formatBytes(assetSizes[path])
+                      : "") +
+                    (isModelPath(path) ? "  ·  tap to preview" : "")}
                 </Text>
               </Pressable>
             ))
@@ -477,7 +722,8 @@ export function GamePanel(props: {
       </View>
 
       {/* Model viewer / play-in-editor */}
-      <View style={{ width: VIEW_W + 12 }}>
+      <ScrollView style={{ width: VIEW_W + 12 }}>
+        <View style={{ width: VIEW_W }}>
         <Text
           style={{
             ...typeStyle("caption"),
@@ -615,7 +861,129 @@ export function GamePanel(props: {
               .join("\n")}
           </Text>
         ) : null}
-      </View>
+
+        {/* Profiler: daemon stats when the reply carries them,
+            else JS-measured + scene-counted, labeled per line. */}
+        <Text
+          style={{
+            ...typeStyle("caption"),
+            color: c.textMuted,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            marginTop: 14,
+            marginBottom: 6,
+          }}
+        >
+          PROFILER
+        </Text>
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {profilerLines({
+            daemon: daemonStats,
+            jsSamples,
+            scene: scene !== null ? sceneStats(scene) : null,
+            modelTris: stats?.tris ?? null,
+          }).join("\n")}
+        </Text>
+
+        {/* Visual debugging overlays in the play frame. */}
+        <Text
+          style={{
+            ...typeStyle("caption"),
+            color: c.textMuted,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            marginTop: 14,
+            marginBottom: 6,
+          }}
+        >
+          VISUAL DEBUG
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <SmallButton
+            label="Colliders"
+            colors={c}
+            accentFill={props.accentFill}
+            active={debug.colliders}
+            onPress={() => setDebug({ ...debug, colliders: !debug.colliders })}
+          />
+          <SmallButton
+            label="Joint anchors"
+            colors={c}
+            accentFill={props.accentFill}
+            active={debug.joints}
+            onPress={() => setDebug({ ...debug, joints: !debug.joints })}
+          />
+          <SmallButton
+            label="Streaming cells"
+            colors={c}
+            accentFill={props.accentFill}
+            active={debug.cells}
+            onPress={() => setDebug({ ...debug, cells: !debug.cells })}
+          />
+        </View>
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {scene === null
+            ? "Load a scene to overlay colliders (green, trigger yellow), joint anchors (pink) and cell bounds (cyan). Overlay quads draw under the mesh pass, so parts behind a model are occluded."
+            : (() => {
+                const hit = raycastColliders(scene, PLAY_CAMERA.eye, [
+                  PLAY_CAMERA.target[0] - PLAY_CAMERA.eye[0],
+                  PLAY_CAMERA.target[1] - PLAY_CAMERA.eye[1],
+                  PLAY_CAMERA.target[2] - PLAY_CAMERA.eye[2],
+                ]);
+                return (
+                  "Raycast probe (camera centre, JS-side approx): " +
+                  (hit === null
+                    ? "no collider hit"
+                    : hit.entity + " at " + hit.distance + " units")
+                );
+              })()}
+        </Text>
+
+        {/* Daemon crash/log panel. */}
+        <Text
+          style={{
+            ...typeStyle("caption"),
+            color: c.textMuted,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            marginTop: 14,
+            marginBottom: 6,
+          }}
+        >
+          DAEMON LOG
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <SmallButton
+            label="Load sevyn-gamed log"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => void loadGamedLog()}
+          />
+        </View>
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {GAMED_LOG_PATH}
+          {lastRenderError !== null ? "\nLast render error: " + lastRenderError : ""}
+          {gamedLogError !== null ? "\nLast log error: " + gamedLogError : ""}
+        </Text>
+        {gamedLog.length > 0 ? (
+          <ScrollView
+            style={{
+              maxHeight: 160,
+              backgroundColor: c.sunken,
+              borderWidth: 1,
+              borderColor: c.border,
+              borderRadius: 7,
+              padding: 7,
+              marginTop: 6,
+            }}
+          >
+            <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+              {gamedLog.join("\n")}
+            </Text>
+          </ScrollView>
+        ) : null}
+        </View>
+      </ScrollView>
 
       {/* Scene inspector */}
       <View style={{ flex: 1, paddingLeft: 12 }}>
@@ -656,7 +1024,28 @@ export function GamePanel(props: {
               }
             }}
           />
+          <SmallButton
+            label="Reload scene"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => void reloadScene()}
+          />
+          <SmallButton
+            label="Hot reload"
+            colors={c}
+            accentFill={props.accentFill}
+            active={hotReload}
+            onPress={() => setHotReload(!hotReload)}
+          />
         </View>
+        {reloadNote !== "" ? (
+          <Text style={{ ...typeStyle("caption"), color: c.textSecondary, marginBottom: 6 }}>
+            {reloadNote}
+            {hotReload && playing
+              ? " Watching main.scene.json (1s poll; same-second same-size edits need Reload)."
+              : ""}
+          </Text>
+        ) : null}
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
           <SmallButton
             label="Undo"
@@ -790,7 +1179,14 @@ export function GamePanel(props: {
                       e.name +
                       (e.model ? "  ·  " + e.model : "  ·  no model") +
                       (e.animation ? "  ·  clip " + e.animation.clip : "") +
-                      (e.light ? "  ·  " + e.light.kind + " light" : "")}
+                      (e.light ? "  ·  " + e.light.kind + " light" : "") +
+                      (e.rigidBody ? "  ·  body:" + e.rigidBody.kind : "") +
+                      (e.collider ? "  ·  collider:" + e.collider.shape : "") +
+                      (e.joint ? "  ·  joint:" + e.joint.kind + "→" + e.joint.target : "") +
+                      (e.lod ? "  ·  LOD" : "") +
+                      (cellIdFor(scene, e) !== null
+                        ? "  ·  cell " + cellIdFor(scene, e)
+                        : "")}
                   </Text>
                 </Pressable>
               );
@@ -811,6 +1207,211 @@ export function GamePanel(props: {
                 )}
                 {stepper("scale", entity.scale ?? 1, 0.1, (v) =>
                   applyScene(editSceneEntity(scene, entityIndex, "scale", v)),
+                )}
+                {componentSection(
+                  "RIGID BODY",
+                  "rigidBody",
+                  entity.rigidBody !== undefined,
+                  entity.rigidBody !== undefined ? (
+                    <View>
+                      {cycleButton(
+                        "kind",
+                        ["static", "dynamic", "kinematic"],
+                        entity.rigidBody.kind,
+                        (v) =>
+                          applyScene(
+                            editComponentField(scene, entityIndex, "rigidBody", "kind", v),
+                          ),
+                      )}
+                      {stepper("mass", entity.rigidBody.mass ?? 1, 0.5, (v) =>
+                        applyScene(
+                          editComponentField(scene, entityIndex, "rigidBody", "mass", v),
+                        ),
+                      )}
+                      {stepper("gravity", entity.rigidBody.gravityScale ?? 1, 0.1, (v) =>
+                        applyScene(
+                          editComponentField(
+                            scene,
+                            entityIndex,
+                            "rigidBody",
+                            "gravityScale",
+                            v,
+                          ),
+                        ),
+                      )}
+                      {stepper("lin damp", entity.rigidBody.linearDamping ?? 0, 0.05, (v) =>
+                        applyScene(
+                          editComponentField(
+                            scene,
+                            entityIndex,
+                            "rigidBody",
+                            "linearDamping",
+                            v,
+                          ),
+                        ),
+                      )}
+                      {stepper("ang damp", entity.rigidBody.angularDamping ?? 0, 0.05, (v) =>
+                        applyScene(
+                          editComponentField(
+                            scene,
+                            entityIndex,
+                            "rigidBody",
+                            "angularDamping",
+                            v,
+                          ),
+                        ),
+                      )}
+                      <SmallButton
+                        label={
+                          "Starts asleep: " + (entity.rigidBody.sleeping ? "yes" : "no")
+                        }
+                        colors={c}
+                        accentFill={props.accentFill}
+                        active={entity.rigidBody.sleeping === true}
+                        onPress={() =>
+                          applyScene(
+                            editComponentField(
+                              scene,
+                              entityIndex,
+                              "rigidBody",
+                              "sleeping",
+                              !(entity.rigidBody?.sleeping ?? false),
+                            ),
+                          )
+                        }
+                      />
+                    </View>
+                  ) : null,
+                )}
+                {componentSection(
+                  "COLLIDER",
+                  "collider",
+                  entity.collider !== undefined,
+                  entity.collider !== undefined ? (
+                    <View>
+                      {cycleButton(
+                        "shape",
+                        ["box", "sphere", "capsule"],
+                        entity.collider.shape,
+                        (v) =>
+                          applyScene(
+                            editComponentField(scene, entityIndex, "collider", "shape", v),
+                          ),
+                      )}
+                      {stepper("size x/r", entity.collider.size?.[0] ?? 0.5, 0.1, (v) =>
+                        applyScene(editColliderSize(scene, entityIndex, 0, v)),
+                      )}
+                      {stepper("size y/h", entity.collider.size?.[1] ?? 0.5, 0.1, (v) =>
+                        applyScene(editColliderSize(scene, entityIndex, 1, v)),
+                      )}
+                      {stepper("size z", entity.collider.size?.[2] ?? 0.5, 0.1, (v) =>
+                        applyScene(editColliderSize(scene, entityIndex, 2, v)),
+                      )}
+                      {stepper("friction", entity.collider.friction ?? 0.5, 0.1, (v) =>
+                        applyScene(
+                          editComponentField(scene, entityIndex, "collider", "friction", v),
+                        ),
+                      )}
+                      {stepper("bounce", entity.collider.restitution ?? 0, 0.1, (v) =>
+                        applyScene(
+                          editComponentField(
+                            scene,
+                            entityIndex,
+                            "collider",
+                            "restitution",
+                            v,
+                          ),
+                        ),
+                      )}
+                      <SmallButton
+                        label={"Trigger sensor: " + (entity.collider.trigger ? "yes" : "no")}
+                        colors={c}
+                        accentFill={props.accentFill}
+                        active={entity.collider.trigger === true}
+                        onPress={() =>
+                          applyScene(
+                            editComponentField(
+                              scene,
+                              entityIndex,
+                              "collider",
+                              "trigger",
+                              !(entity.collider?.trigger ?? false),
+                            ),
+                          )
+                        }
+                      />
+                    </View>
+                  ) : null,
+                )}
+                {componentSection(
+                  "JOINT",
+                  "joint",
+                  entity.joint !== undefined,
+                  entity.joint !== undefined ? (
+                    <View>
+                      {cycleButton(
+                        "kind",
+                        ["distance", "ball", "hinge"],
+                        entity.joint.kind,
+                        (v) =>
+                          applyScene(
+                            editComponentField(scene, entityIndex, "joint", "kind", v),
+                          ),
+                      )}
+                      {cycleButton(
+                        "target",
+                        scene.entities
+                          .filter((_: unknown, i: number) => i !== entityIndex)
+                          .map((e: { name: string }) => e.name),
+                        entity.joint.target,
+                        (v) =>
+                          applyScene(
+                            editComponentField(scene, entityIndex, "joint", "target", v),
+                          ),
+                      )}
+                      {stepper("limit min", entity.joint.limitMin ?? 0, 0.1, (v) =>
+                        applyScene(
+                          editComponentField(scene, entityIndex, "joint", "limitMin", v),
+                        ),
+                      )}
+                      {stepper("limit max", entity.joint.limitMax ?? 0, 0.1, (v) =>
+                        applyScene(
+                          editComponentField(scene, entityIndex, "joint", "limitMax", v),
+                        ),
+                      )}
+                      {stepper("motor", entity.joint.motorSpeed ?? 0, 0.5, (v) =>
+                        applyScene(
+                          editComponentField(scene, entityIndex, "joint", "motorSpeed", v),
+                        ),
+                      )}
+                    </View>
+                  ) : null,
+                )}
+                {componentSection(
+                  "LOD / STREAMING",
+                  "lod",
+                  entity.lod !== undefined,
+                  entity.lod !== undefined ? (
+                    <View>
+                      {stepper("near", entity.lod.near ?? 30, 5, (v) =>
+                        applyScene(editComponentField(scene, entityIndex, "lod", "near", v)),
+                      )}
+                      {stepper("far", entity.lod.far ?? 90, 10, (v) =>
+                        applyScene(editComponentField(scene, entityIndex, "lod", "far", v)),
+                      )}
+                      <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+                        {"Cell " +
+                          (cellIdFor(scene, entity) ?? "— (no streaming grid)") +
+                          (scene.streaming
+                            ? " · cell size " +
+                              scene.streaming.cellSize +
+                              (scene.streaming.budgetCells !== undefined
+                                ? " · budget " + scene.streaming.budgetCells + " cells"
+                                : "")
+                            : "")}
+                      </Text>
+                    </View>
+                  ) : null,
                 )}
               </View>
             ) : null}

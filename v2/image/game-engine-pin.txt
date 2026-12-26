@@ -17,4 +17,4 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-aaa31054345c6c8c53019c434835ce733dc8d001 7d9151de1f99e3e864b16d9a8020e0b993be4a102bca7234fcfd55f72af358c9
+9fc3ee856a10a56dfa582da88818dc799225e202 77bfe62236aa7531cbb5f25b6d130e02417d62e1d44e587621cd19b7d4dc07ce
