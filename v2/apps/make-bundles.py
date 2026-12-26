@@ -1000,7 +1000,6 @@ def main():
             write_bundle(out_dir / "runner.sevyn", manifest,
                          hbc_for["runner"],
                          assets={**sound_assets, **model_assets,
-                        "assets/hartford.json": hartford_json,
                                  **icon_font_assets(hbc_for["runner"],
                                                     icon_fonts_dir)})
             print("  runner.sevyn (standalone Store app, unsigned, "
@@ -1140,6 +1139,7 @@ def main():
             write_bundle(out_dir / "underground.sevyn", manifest,
                          hbc_for["underground"],
                          assets={**sound_assets, **model_assets,
+                                 "assets/hartford.json": hartford_json,
                                  **icon_font_assets(
                                      hbc_for["underground"],
                                      icon_fonts_dir)})
