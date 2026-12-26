@@ -229,7 +229,8 @@ jobs:
           done
           grep -q "sevyn-boot-modules.txt" /tmp/boot-list.txt || { echo "error: boot initramfs lacks storage module manifest" >&2; exit 1; }
           grep -Eq 'nvme\.ko$' /tmp/boot-list.txt || { echo "error: boot initramfs lacks nvme module" >&2; exit 1; }
-          grep -Eq 'ext4\.ko$' /tmp/boot-list.txt || { echo "error: boot initramfs lacks ext4 module" >&2; exit 1; }
+          # ext4/virtio-blk are built into the Ubuntu generic
+          # kernel, not modules; nvme above is the module canary.
           if grep -q "usr/share/sevyn/shell" /tmp/boot-list.txt; then
             echo "error: boot initramfs carries shell payload (rootfs leaked into boot image)" >&2; exit 1
           fi
