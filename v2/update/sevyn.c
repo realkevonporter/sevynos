@@ -32604,16 +32604,24 @@ static int emu_install_pack_native(int argc, char **argv)
                    "plus --sha256\"}\n");
             return 1;
 #endif
-        } else
+        } else {
+            /* Braces are load-bearing: without them the sha
+             * assignment below binds outside the else and
+             * overwrites the simulator sha with the ARM pack
+             * sha, so every Phone Simulator install failed
+             * verification against the wrong pack (GF65
+             * 2026-12-26: downloaded a166a708..., compared
+             * against 1c71248a...). */
 #ifdef EMU_DEFAULT_PACK_URL
-        source = EMU_DEFAULT_PACK_URL;
-        sha = EMU_DEFAULT_PACK_SHA256;
+            source = EMU_DEFAULT_PACK_URL;
+            sha = EMU_DEFAULT_PACK_SHA256;
 #else
-        printf("{\"error\":\"no default ARM Emulator pack for "
-               "this host arch; pass a pack file-or-url plus "
-               "--sha256\"}\n");
-        return 1;
+            printf("{\"error\":\"no default ARM Emulator pack for "
+                   "this host arch; pass a pack file-or-url plus "
+                   "--sha256\"}\n");
+            return 1;
 #endif
+        }
     }
     if (!sha || strlen(sha) != 64) {
         printf("{\"error\":\"install-pack with a custom source "
@@ -32653,7 +32661,8 @@ static int emu_install_pack_native(int argc, char **argv)
         if (is_url)
             unlink(tarball);
         printf("{\"error\":\"pack sha256 mismatch; refusing to "
-               "extract\"}\n");
+               "extract (expected %s, got %s)\"}\n",
+               sha, hex[0] ? hex : "unreadable");
         return 1;
     }
     if (b43_remove_tree(staging) != 0 || ai_mkdir_p(staging) != 0) {

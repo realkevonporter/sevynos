@@ -719,6 +719,34 @@ check("simulator default pack baked",
       and f'#define SIM_DEFAULT_PACK_SIZE {sim_pack["sizeBytes"]}'
       in sevyn_c
       and sim_pack["version"] in app_tsx)
+# Regression (GF65 2026-12-26): the native install-pack default
+# selection in sevyn.c had an unbraced else, so
+# `sha = EMU_DEFAULT_PACK_SHA256;` ran unconditionally and
+# overwrote the simulator sha with the ARM pack sha — the
+# downloaded simulator pack (correct bytes/sha) then failed
+# verification against the wrong pack. Constants agreeing is
+# not enough; the selection must stay braced per kind.
+_install = sevyn_c.split("emu_install_pack_native", 1)[1]
+check("native install-pack sha selection braced per kind",
+      "} else {" in _install
+      and "source = EMU_DEFAULT_PACK_URL;\n"
+          "            sha = EMU_DEFAULT_PACK_SHA256;" in _install
+      and "} else\n#ifdef EMU_DEFAULT_PACK_URL\n"
+          "        source = EMU_DEFAULT_PACK_URL;" not in _install
+      and "expected %s, got %s" in _install)
+check("simulator pack size in sync with app",
+      str(sim_pack["sizeBytes"]) in app_tsx)
+# KVM host modules must be staged or /dev/kvm never appears on
+# bare metal and the simulator silently falls back to TCG
+# (GF65 2026-12-26 perfLabel). Init tolerates insmod failure,
+# so staging both vendor modules is safe on either CPU.
+_image_sh = open(os.path.join(
+    HERE, "..", "..", "image", "build-genesis-image.sh")).read()
+_stage = _image_sh.split(
+    'python3 "$ROOT/image/stage-modules.py"', 1)[1].split("\n\n", 1)[0]
+check("image stages kvm host modules",
+      all(f" {m} " in f" {_stage} " or f" {m}\\" in _stage
+          for m in ("kvm", "kvm-intel", "kvm-amd")))
 check("guest builder arch param + simulator marker",
       "--arch" in open(os.path.join(HERE, "build-guest-image.py")).read()
       and "SEVYN_SIMULATOR_INIT" in open(
