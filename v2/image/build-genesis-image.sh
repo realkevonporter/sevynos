@@ -484,7 +484,7 @@ echo "Game engine pin: $GAME_ENGINE_PIN"
 (
   cd "$GAME_ENGINE_TREE" || { echo "error: cannot cd to $GAME_ENGINE_TREE" >&2; exit 1; }
   CARGO_TARGET_DIR="$BUILD_TMP/cargo-target-game" \
-    cargo build --release --locked --features wgpu --bin sevyn-gamed --bin sevyn-cook \
+    cargo build --release --locked --features wgpu --bin sevyn-gamed \
     || { echo "error: sevyn-gamed cargo build failed" >&2; exit 1; }
 )
 cp "$BUILD_TMP/cargo-target-game/release/sevyn-gamed" "$BUILD_TMP/sevyn-gamed"
@@ -492,9 +492,11 @@ cp "$BUILD_TMP/cargo-target-game/release/sevyn-gamed" "$BUILD_TMP/sevyn-gamed"
 echo "sevyn-gamed built: $(ls -l "$BUILD_TMP/sevyn-gamed" | awk '{print $5}') bytes"
 # Slice 4: asset cook CLI (sevyn game cook -> sevyn-cook) for
 # Sevyn Code's asset browser; same pinned tree, textures feature.
-cp "$BUILD_TMP/cargo-target-game/release/sevyn-cook" "$BUILD_TMP/sevyn-cook"
-[ -x "$BUILD_TMP/sevyn-cook" ] || { echo "error: sevyn-cook binary not built" >&2; exit 1; }
-echo "sevyn-cook built: $(ls -l "$BUILD_TMP/sevyn-cook" | awk '{print $5}') bytes"
+# ESP: sevyn-cook is not staged as its own binary —
+# `sevyn game cook` forwards to `sevyn-gamed cook`
+# (shared cook::run_cli; a second copy of the
+# glTF/texture code cost ~0.45 MiB compressed and
+# pushed the nightly over the legacy ESP peak).
 
 # --- Genesis compositor (Stage 3) ---------------------------------------
 # Fetch the pinned Genesis tree (fetch-genesis.sh verifies the
@@ -1301,7 +1303,6 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-gamepadd:/usr/local/bin/sevyn-gamepadd" \
   "$BUILD_TMP/sevyn-gamed:/usr/local/bin/sevyn-gamed" \
-  "$BUILD_TMP/sevyn-cook:/usr/local/bin/sevyn-cook" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
   "$BUILD_TMP/sevyn-mountd:/usr/local/bin/sevyn-mountd" \
@@ -1337,7 +1338,7 @@ python3 "$ROOT/image/copy-closure.py" \
 # Measured on the 5e875cf nightly: rn-host 408,413,024 B raw /
 # 142,360,119 B gz -> 29,855,048 B raw / 11,313,776 B gz.
 for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
-    sevyn-statusd sevyn-status-client sevyn-gamepadd sevyn-gamed sevyn-cook sevyn-loader sevyn-appd \
+    sevyn-statusd sevyn-status-client sevyn-gamepadd sevyn-gamed sevyn-loader sevyn-appd \
     sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
     sevyn-audiod sevyn-videod; do
   strip --strip-all "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true

@@ -31455,7 +31455,7 @@ static int cmd_time(int argc, char **argv)
 /* ------------------------------------------------------------------ */
 
 /* game — `sevyn game cook <asset...> [--out <dir>]` (engine
- * slice 4). Thin forwarder to /usr/local/bin/sevyn-cook (built
+ * slice 4). Thin forwarder to `sevyn-gamed cook` (built
  * from the pinned sevyn-game-engine tree): validates glTF
  * models/textures/sounds/scenes for real and packs them under
  * assets/ with a content-hashed asset-manifest.json. Sevyn
@@ -31467,11 +31467,12 @@ static int cmd_game(int argc, char **argv)
         fprintf(stderr, "usage: sevyn game cook <asset...> [--out <dir>]\n");
         return 1;
     }
-    char **cook_argv = calloc((size_t)argc, sizeof(char *));
+    char **cook_argv = calloc((size_t)argc + 1, sizeof(char *));
     if (!cook_argv)
         return 1;
-    cook_argv[0] = (char *)"/usr/local/bin/sevyn-cook";
-    int n = 1;
+    cook_argv[0] = (char *)"/usr/local/bin/sevyn-gamed";
+    cook_argv[1] = (char *)"cook";
+    int n = 2;
     for (int i = 3; i < argc; i++)
         cook_argv[n++] = argv[i];
     cook_argv[n] = NULL;
@@ -31482,9 +31483,9 @@ static int cmd_game(int argc, char **argv)
         return 1;
     }
     if (pid == 0) {
-        execv("/usr/local/bin/sevyn-cook", cook_argv);
+        execv("/usr/local/bin/sevyn-gamed", cook_argv);
         fprintf(stderr,
-                "error: cannot run /usr/local/bin/sevyn-cook — "
+                "error: cannot run /usr/local/bin/sevyn-gamed — "
                 "is the game engine staged in this image?\n");
         _exit(127);
     }
