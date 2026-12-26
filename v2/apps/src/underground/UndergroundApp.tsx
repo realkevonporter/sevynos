@@ -61,6 +61,8 @@ import {
   newCareer,
   nightLights,
   nightSkyQuads,
+  rainQuads,
+  sprayQuads,
   orbitCameraFor,
   packNetCar,
   playerRacer,
@@ -724,13 +726,27 @@ export function UndergroundApp(): React.ReactElement {
             staticDirtyRef.current ||
             !center ||
             Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38;
+          const quality = career.wetQuality ?? 1;
+          const driving = currentScreen === "race" || currentScreen === "roam";
           const payload = frameJson(
-            nightSkyQuads(w, h),
+            [
+              ...nightSkyQuads(w, h),
+              ...rainQuads(
+                w,
+                h,
+                timeRef.current,
+                driving ? vehicleSpeed(focusVehicle) : 0,
+                quality,
+              ),
+              ...(driving
+                ? sprayQuads(focusVehicle, w, h, timeRef.current, quality)
+                : []),
+            ],
             w,
             h,
             dynamic,
             camera,
-            nightLights(city, focusVehicle),
+            nightLights(city, focusVehicle, timeRef.current, quality),
             needStatic
               ? {
                   id: STATIC_ID,
@@ -966,6 +982,14 @@ export function UndergroundApp(): React.ReactElement {
             action: () => {
               career.muted = !career.muted;
               if (career.muted) void Sevyn.audioStop().catch(() => "");
+              saveCareer();
+              setFrame((f) => f + 1);
+            },
+          },
+          {
+            label: `Wet night realism: ${(career.wetQuality ?? 1) > 0 ? "On (rain, wet reflections, bloom)" : "Off (dry, faster)"}`,
+            action: () => {
+              career.wetQuality = (career.wetQuality ?? 1) > 0 ? 0 : 1;
               saveCareer();
               setFrame((f) => f + 1);
             },
@@ -1560,7 +1584,9 @@ export function UndergroundApp(): React.ReactElement {
                 "LAN is same-network only (no NAT traversal/matchmaking) and versus " +
                 "contact is ghost (no collision with the rival). Engine sound is " +
                 "RPM bands, not continuous pitch, and audiod is single-channel so " +
-                "effects briefly interrupt the engine/music loop."
+                "effects briefly interrupt the engine/music loop. Wet reflections are " +
+                "streak/env approximations (not planar mirrors); turn Wet night realism " +
+                "off in Career if the frame rate suffers."
               }
             </Text>
           ) : null}

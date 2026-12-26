@@ -1043,7 +1043,7 @@ def main():
 
         if args.underground_hbc:
             # Standalone Store app (2026-12-26): Sevyn
-            # Underground 1.0.0 build 1 — original night street
+            # Underground 1.1.0 build 2 — original night street
             # racer (Fabric src/underground/): free-roam
             # procedural city, circuit/sprint/drift/drag with AI
             # + traffic, garage customization, career economy
@@ -1062,8 +1062,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.0.0",
-                "build": 1,
+                "version": "1.1.0",
+                "build": 2,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1118,9 +1118,9 @@ def main():
                         f"underground asset-manifest {name} hash "
                         f"mismatch (re-cook with sevyn-cook)")
                 model_assets[entry["path"]] = data
-            if len(model_assets) != 30:
+            if len(model_assets) != 39:
                 raise SystemExit(
-                    f"underground models: expected 29 + manifest, "
+                    f"underground models: expected 38 + manifest, "
                     f"found {len(model_assets) - 1} models")
             write_bundle(out_dir / "underground.sevyn", manifest,
                          hbc_for["underground"],
