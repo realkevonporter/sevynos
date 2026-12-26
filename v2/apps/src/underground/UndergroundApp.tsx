@@ -24,6 +24,7 @@ import {
   generateCity,
   parseSessionCode,
   soundAssetPath,
+  surfaceLabel,
   vehicleSpeed,
   type MeshInstance,
   type SoundName,
@@ -141,7 +142,9 @@ export function UndergroundApp(): React.ReactElement {
   });
   const surfaceRef = React.useRef(surface);
   surfaceRef.current = surface;
-  const [presentText, setPresentText] = React.useState("Present: probing…");
+  const [presentText, setPresentText] = React.useState(
+    "Present: SHM fallback (direct swapchain starts in race/roam)",
+  );
   const presentRef = React.useRef("shm");
   const presentRectRef = React.useRef("");
   const layoutRef = React.useRef<{ x: number; y: number } | null>(null);
@@ -268,23 +271,28 @@ export function UndergroundApp(): React.ReactElement {
       ensureRoam();
       setFrame((f) => f + 1);
     });
+    // Probe now; the tick loop re-probes every ~5s while the
+    // surface is down (daemon unreachable / still probing / no
+    // adapter are labeled distinctly by surfaceLabel, and the
+    // first two heal without an app restart).
     try {
       if (!Sevyn.hasPermission("game")) {
         setSurface({ wgpu: false, label: "No game permission — 3D surface unavailable" });
+        setPresentText("Present: unavailable — no game permission");
       } else {
         const reply = Sevyn.gameSurfaceStatus();
-        setSurface({
-          wgpu: reply.ok,
-          label: reply.ok
-            ? `wgpu ${reply.backend ?? ""} ${reply.device ?? ""}${reply.software ? " (software)" : ""}`
-            : `wgpu unavailable: ${reply.error ?? "no adapter"}`,
-        });
+        setSurface({ wgpu: reply.ok, label: surfaceLabel(reply) });
+        if (!reply.ok)
+          setPresentText("Present: unavailable — " + surfaceLabel(reply));
       }
     } catch (e) {
-      setSurface({
-        wgpu: false,
-        label: "wgpu unavailable: " + (e instanceof Error ? e.message : String(e)),
+      const label = surfaceLabel({
+        ok: false,
+        code: "game-unavailable",
+        error: e instanceof Error ? e.message : String(e),
       });
+      setSurface({ wgpu: false, label });
+      setPresentText("Present: unavailable — " + label);
     }
     return () => {
       live = false;
@@ -762,29 +770,47 @@ export function UndergroundApp(): React.ReactElement {
           } else if ((reply.error ?? "").includes("static scene")) {
             staticDirtyRef.current = true;
           } else if (!reply.ok) {
-            setSurface({
-              wgpu: false,
-              label: "wgpu unavailable: " + (reply.error ?? "render failed"),
-            });
+            const label = surfaceLabel(reply);
+            setSurface({ wgpu: false, label });
+            setPresentText("Present: unavailable — " + label);
+            presentRectRef.current = "";
           }
         } catch (e) {
-          setSurface({
-            wgpu: false,
-            label: "wgpu unavailable: " + (e instanceof Error ? e.message : String(e)),
+          const label = surfaceLabel({
+            ok: false,
+            code: "game-unavailable",
+            error: e instanceof Error ? e.message : String(e),
           });
+          setSurface({ wgpu: false, label });
+          setPresentText("Present: unavailable — " + label);
+          presentRectRef.current = "";
         }
       } else if (tickCount % 300 === 0) {
+        // Periodic re-probe while down (~5s): a daemon that
+        // comes up late, restarts, or finishes its GPU probe
+        // heals the surface without an app restart; the label
+        // tracks unreachable vs probing vs no-adapter.
         try {
           const reply = Sevyn.gameSurfaceStatus();
+          const label = surfaceLabel(reply);
+          setSurface({ wgpu: reply.ok, label });
           if (reply.ok) {
-            setSurface({
-              wgpu: true,
-              label: `wgpu ${reply.backend ?? ""} ${reply.device ?? ""}${reply.software ? " (software)" : ""}`,
-            });
             staticDirtyRef.current = true;
+            presentRectRef.current = "";
+            setPresentText(
+              "Present: SHM fallback (direct swapchain starts in race/roam)",
+            );
+          } else {
+            setPresentText("Present: unavailable — " + label);
           }
-        } catch {
-          // Still unavailable; label stands.
+        } catch (e) {
+          const label = surfaceLabel({
+            ok: false,
+            code: "game-unavailable",
+            error: e instanceof Error ? e.message : String(e),
+          });
+          setSurface({ wgpu: false, label });
+          setPresentText("Present: unavailable — " + label);
         }
       }
       setFrame((f) => f + 1);

@@ -4086,8 +4086,33 @@ echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
 # Sevyn.gameRender ("game" permission) into /sevyn-game-<id> SHM.
 # No adapter is not fatal: STATUS/RENDER report it and apps fall
 # back to RN Views, labeled.
-/usr/local/bin/sevyn-gamed &
-echo "M4 init: sevyn-gamed started @ $(cut -d" " -f1 /proc/uptime)s"
+# Supervised (2026-12-26 GF65: "Cannot reach the game service" —
+# a one-shot gamed that died at startup stayed dead all session
+# with no log): respawn with backoff (2s doubling to 30s, reset
+# after a >60s run, the webd_supervisor shape), stderr+stdout to
+# /data/logs/sevyn-gamed.log so the death reason survives reboot.
+# Env: XDG_RUNTIME_DIR/WAYLAND_DISPLAY are already exported above
+# (Genesis socket wayland-0, direct-present path); deliberately
+# NO LIBGL_ALWAYS_SOFTWARE here — gamed probes hardware first in
+# a child process and falls back to software GL itself, labeled.
+mkdir -p /data/logs
+gamed_supervisor() {
+  _backoff=2
+  while true; do
+    echo "GAMED supervisor starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-gamed.log
+    _start=$(date +%s)
+    /usr/local/bin/sevyn-gamed >>/data/logs/sevyn-gamed.log 2>&1
+    _rc=$?
+    _ran=$(( $(date +%s) - _start ))
+    echo "GAMED supervisor: sevyn-gamed exited rc=$_rc after ${_ran}s; respawn in ${_backoff}s" >>/data/logs/sevyn-gamed.log
+    if [ "$_ran" -gt 60 ]; then _backoff=2; fi
+    sleep "$_backoff"
+    _backoff=$(( _backoff * 2 ))
+    if [ "$_backoff" -gt 30 ]; then _backoff=30; fi
+  done
+}
+gamed_supervisor &
+echo "M4 init: sevyn-gamed supervisor started @ $(cut -d" " -f1 /proc/uptime)s (log /data/logs/sevyn-gamed.log)"
 # Tell statusd the link state (M5): `net announce` reads eth0's
 # operstate and SETs wifi on/off, so the shell's tray shows Wi-Fi
 # when the link is up. It runs AFTER statusd starts — the earlier
