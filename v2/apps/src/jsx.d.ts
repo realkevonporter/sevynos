@@ -239,6 +239,8 @@ declare global {
     // adapter {ok, backend, device, deviceType, software};
     // gameRender forwards one painter-ordered draw-list
     // ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z,material,phase],...]})
+    // plus optional slice-4 "camera3d" + "meshes" glTF instances
+    // (daemon loads allowlisted model paths, textured/depth)
     // to be rendered into /sevyn-game-<surfaceId> for the
     // SevynGameView surface. {ok:false,error} = no adapter/daemon
     // (fall back to RN Views, labeled); software:true = CPU
@@ -263,6 +265,9 @@ declare global {
       deviceType?: string;
       software?: boolean;
       error?: string;
+      // Slice 4: per-model stats when the frame carried glTF
+      // mesh instances (engine ts/engine.ts ModelStats).
+      models?: unknown[];
     };
     // Surface resize (M9): the renderer subscribes in render().
     onWindowResize(fn: (ev: { width: number; height: number }) => void): void;

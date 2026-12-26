@@ -909,8 +909,9 @@ def main():
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
-            # Runner 1.4.0 build 6 — Fabric (src/runner/): Native
-            # engine slice 3 (procedural materials/particles/
+            # Runner 1.5.0 build 7 — Fabric (src/runner/): Native
+            # engine slice 4 (glTF coin model textured-mesh
+            # rendering + slice-3 procedural materials/particles/
             # camera juice/physics-lite/procedural audio on the
             # wgpu surface via sevyn-gamed + SevynGameView,
             # rumble, arrow keys; RN Views fallback labeled)
@@ -929,8 +930,8 @@ def main():
             manifest = {
                 "id": "runner",
                 "name": "Sevyn Runner",
-                "version": "1.4.0",
-                "build": 6,
+                "version": "1.5.0",
+                "build": 7,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",
@@ -959,9 +960,29 @@ def main():
             for name, data in sound_assets.items():
                 if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
                     raise SystemExit(f"runner sound {name} is not a WAV")
+            # Slice 4: glTF coin model + cooked asset manifest
+            # (engine sevyn-cook output; hash must match the
+            # staged model or the bundle build fails loudly).
+            coin_glb = (sounds_dir / "coin.glb").read_bytes()
+            if coin_glb[:4] != b"glTF":
+                raise SystemExit("runner coin.glb is not a GLB")
+            asset_manifest = (sounds_dir / "asset-manifest.json").read_bytes()
+            manifest_doc = json.loads(asset_manifest)
+            coin_entry = next(
+                (a for a in manifest_doc["assets"]
+                 if a["path"] == "assets/models/coin.glb"), None)
+            if coin_entry is None or \
+                    coin_entry["sha256"] != sha256_hex(coin_glb):
+                raise SystemExit(
+                    "runner asset-manifest coin hash mismatch "
+                    "(re-cook with sevyn-cook)")
+            model_assets = {
+                "assets/models/coin.glb": coin_glb,
+                "assets/asset-manifest.json": asset_manifest,
+            }
             write_bundle(out_dir / "runner.sevyn", manifest,
                          hbc_for["runner"],
-                         assets={**sound_assets,
+                         assets={**sound_assets, **model_assets,
                                  **icon_font_assets(hbc_for["runner"],
                                                     icon_fonts_dir)})
             print("  runner.sevyn (standalone Store app, unsigned, "
@@ -971,17 +992,20 @@ def main():
         if args.code_hbc:
             # Standalone Store app (2026-12-25): Sevyn Code, the
             # IDE (Fabric chrome + code-server workbench in a WPE
-            # surface + editable fallback). Source in
-            # v2/apps/src/code/; not in apps.ts; built only when
-            # --code-hbc is passed (the Store build), so no code
-            # bundle is baked into the image. Manifest mirrors
-            # v2/apps/src/code/manifest.json; catalog was 0.2.0
-            # build 5, this is 0.3.0 build 6.
+            # surface + editable fallback + slice-4 game tools:
+            # glTF model viewer, asset browser/cook, scene
+            # inspector, play-in-editor; "game" permission for
+            # the wgpu surface). Source in v2/apps/src/code/;
+            # not in apps.ts; built only when --code-hbc is
+            # passed (the Store build), so no code bundle is
+            # baked into the image. Manifest mirrors
+            # v2/apps/src/code/manifest.json; catalog was 0.3.0
+            # build 6, this is 0.4.0 build 7.
             manifest = {
                 "id": "code",
                 "name": "Sevyn Code",
-                "version": "0.3.0",
-                "build": 6,
+                "version": "0.4.0",
+                "build": 7,
                 "entry": "app.hbc",
                 "color": "#5B5BD6",
                 "glyph": "</>",
@@ -989,7 +1013,7 @@ def main():
                 "system": False,
                 "protected": False,
                 "singleInstance": True,
-                "permissions": ["cli.exec", "status.read", "browser"],
+                "permissions": ["cli.exec", "status.read", "browser", "game"],
                 "bundleHash": sha256_hex(hbc_for["code"]),
             }
             write_bundle(out_dir / "code.sevyn", manifest,
@@ -998,7 +1022,7 @@ def main():
                                                  icon_fonts_dir))
             print("  code.sevyn (standalone Store app, unsigned, "
                   "system=False, renderer=fabric, "
-                  "perms=['cli.exec', 'status.read', 'browser'])")
+                  "perms=['cli.exec', 'status.read', 'browser', 'game'])")
 
         if args.radio_hbc:
             # Standalone Store app: Sevyn Radio is not in apps.ts

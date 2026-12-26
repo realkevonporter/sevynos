@@ -532,7 +532,7 @@ check("slice3: bundled sound WAVs match synth durations", () => {
     assert.equal(data.length, expected, file + " size");
   }
 });
-check("slice3 wiring: audio in NativeRunner, 1.4.0 bundle", () => {
+check("slice3 wiring: audio in NativeRunner, bundle", () => {
   const native = fs.readFileSync(
     path.join(__dirname, "..", "src", "runner", "NativeRunner.tsx"),
     "utf8",
@@ -540,10 +540,87 @@ check("slice3 wiring: audio in NativeRunner, 1.4.0 bundle", () => {
   assert.match(native, /audioPlay/);
   assert.match(native, /soundAssetPath/);
   assert.match(native, /toggleMute/);
-  assert.match(native, /engine slice 3/);
+  assert.match(native, /engine slice 4/);
   const bundles = fs.readFileSync(path.join(__dirname, "..", "make-bundles.py"), "utf8");
-  assert.match(bundles, /"build": 6/);
+  assert.match(bundles, /"build": 7/);
   assert.match(bundles, /assets\/sounds/);
+});
+
+check("slice4: glTF coin mesh instances + frame JSON", () => {
+  const s = nativeRunning(7);
+  for (let i = 0; i < 240; i++) eng.advanceNative(s, eng.FIXED_DT, eng.NO_INPUT);
+  const meshes = eng.coinMeshInstances(s, eng.coinModelPath("runner"));
+  assert.ok(meshes.length > 0, "coins on track");
+  assert.equal(meshes[0].model, "/var/lib/sevyn/apps/runner/assets/models/coin.glb");
+  const quads = eng.nativeDrawList(s, 960, 640);
+  assert.ok(quads.some((q) => q.material === eng.Material.Coin));
+  const filtered = eng.withoutCoinQuads(quads);
+  assert.ok(!filtered.some((q) => q.material === eng.Material.Coin));
+  assert.ok(filtered.length < quads.length);
+  const frame = JSON.parse(
+    eng.frameJson(filtered, 960, 640, meshes, eng.runnerCamera3d(s)),
+  );
+  assert.equal(frame.meshes.length, meshes.length);
+  assert.equal(frame.camera3d.fov > 60, true);
+  assert.throws(() => eng.frameJson(filtered, 960, 640, meshes));
+  // Quads-only form stays slice-3 compatible.
+  const legacy = JSON.parse(eng.drawListJson(quads, 960, 640));
+  assert.equal(legacy.meshes, undefined);
+});
+check("slice4: scene + manifest contracts, mesh label honesty", () => {
+  const parsed = eng.parseSceneJson(
+    JSON.stringify({
+      name: "main",
+      entities: [
+        { name: "coin", model: "assets/models/coin.glb", position: [0, 0.9, -8] },
+      ],
+    }),
+  );
+  assert.ok("scene" in parsed);
+  const instances = eng.sceneMeshInstances(
+    parsed.scene,
+    (m) => "/data/Projects/game/" + m,
+  );
+  assert.equal(instances[0].model, "/data/Projects/game/assets/models/coin.glb");
+  assert.ok("error" in eng.parseSceneJson('{"entities":[{"position":[0,0]}]}'));
+  assert.ok("error" in eng.parseSceneJson("not json"));
+  const manifest = eng.parseAssetManifest(
+    JSON.stringify({ version: 1, totalBytes: 10, assets: [] }),
+  );
+  assert.ok("manifest" in manifest);
+  assert.match(eng.meshLabel({ ok: false, error: "no model" }, null), /coin quads/);
+  assert.match(
+    eng.meshLabel(
+      { ok: true, models: [{ path: "/x/coin.glb", tris: 112, warnings: [] }] },
+      null,
+    ),
+    /112 tris/,
+  );
+  const orbit = eng.orbitCamera([0, 0, 0], 0, 0, 5);
+  assert.deepEqual(orbit.eye, [0, 0, 5]);
+});
+check("slice4: bundled coin.glb + cooked manifest hash match", () => {
+  const crypto = require("node:crypto");
+  const dir = path.join(__dirname, "..", "assets", "runner");
+  const glb = fs.readFileSync(path.join(dir, "coin.glb"));
+  assert.equal(glb.subarray(0, 4).toString(), "glTF");
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(dir, "asset-manifest.json"), "utf8"),
+  );
+  const entry = manifest.assets.find((a) => a.path === "assets/models/coin.glb");
+  assert.ok(entry, "coin in manifest");
+  assert.equal(entry.sha256, crypto.createHash("sha256").update(glb).digest("hex"));
+  assert.equal(entry.triangles, 112);
+  const native = fs.readFileSync(
+    path.join(__dirname, "..", "src", "runner", "NativeRunner.tsx"),
+    "utf8",
+  );
+  assert.match(native, /coinMeshInstances/);
+  assert.match(native, /frameJson/);
+  assert.match(native, /meshLabel/);
+  const bundles = fs.readFileSync(path.join(__dirname, "..", "make-bundles.py"), "utf8");
+  assert.match(bundles, /assets\/models\/coin\.glb/);
+  assert.match(bundles, /"version": "1\.5\.0"/);
 });
 
 console.log(`\nrunner units: ${passed} checks passed`);
