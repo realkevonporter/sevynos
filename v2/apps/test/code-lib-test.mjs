@@ -50,7 +50,9 @@ test("every template generates manifest + RN entry + README", () => {
     assert.equal(p.bundlePath, "/data/Projects/demo-app.sevyn");
     assert.deepEqual(
       p.files.map((f) => f.path),
-      ["manifest.json", "index.tsx", "README.md"],
+      t.id === "game"
+        ? ["manifest.json", "index.tsx", "assets/scenes/main.scene.json", "README.md"]
+        : ["manifest.json", "index.tsx", "README.md"],
     );
     const manifest = JSON.parse(p.files[0].content);
     assert.equal(manifest.id, "demo-app");
@@ -59,7 +61,7 @@ test("every template generates manifest + RN entry + README", () => {
     assert.equal(manifest.version, "0.1.0");
     assert.match(p.files[1].content, /registerComponent\("demo-app"/);
     assert.match(p.files[1].content, /from "react-native"/);
-    assert.match(p.files[2].content, /sevyn app build/);
+    assert.match(p.files[p.files.length - 1].content, /sevyn app build/);
   }
 });
 
@@ -203,4 +205,68 @@ test("0.3.0 fallback editor save writes real file", () => {
   assert.equal(Buffer.from(b64, "base64").toString(), "export const x = 1;\n");
   const empty = writeFileCommands("/data/Projects/demo/index.tsx", "");
   assert.match(empty[0], /^sevyn files write-base64 \/data\/Projects\/demo\/index\.tsx ?$/);
+});
+
+import {
+  assetKind, cookCommand, editSceneEntity, importAssetCommand,
+  newViewer, parseSceneJson, sceneFrameJson, sceneToJson,
+  validateAssetPath, viewerFrameJson,
+} from "../src/code/code-lib.ts";
+
+test("0.4.0 game template: permissions, scene, engine entry", () => {
+  const p = makeProject("game", "Coin Quest").project;
+  const manifest = JSON.parse(p.files[0].content);
+  assert.deepEqual(manifest.permissions, ["game", "gamepad", "cli.exec"]);
+  assert.match(p.files[1].content, /SevynGameView/);
+  assert.match(p.files[1].content, /@sevynos\/game-engine/);
+  assert.match(p.files[1].content, /modelAssetPath\("coin-quest", "coin\.glb"\)/);
+  const scene = parseSceneJson(p.files[2].content);
+  assert.ok("scene" in scene);
+  assert.equal(scene.scene.entities.length, 2);
+  assert.equal(scene.scene.entities[0].model, "assets/models/coin.glb");
+});
+
+test("0.4.0 asset browser: kinds, validation, import, cook", () => {
+  const p = makeProject("game", "Coin Quest").project;
+  assert.equal(assetKind("a/b.glb"), "model");
+  assert.equal(assetKind("a/b.PNG"), "texture");
+  assert.equal(assetKind("a/main.scene.json"), "scene");
+  assert.equal(validateAssetPath(p, p.dir + "/assets/models/coin.glb"), null);
+  assert.match(validateAssetPath(p, "/etc/passwd.glb"), /inside the project/);
+  assert.match(validateAssetPath(p, p.dir + "/../secret.glb"), /\.\./);
+  const imp = importAssetCommand(p, "/data/Downloads/rock.glb");
+  assert.equal(imp.dest, p.dir + "/assets/models/rock.glb");
+  assert.equal(imp.command, "sevyn files copy /data/Downloads/rock.glb " + imp.dest);
+  assert.ok("error" in importAssetCommand(p, "relative.glb"));
+  assert.equal(
+    cookCommand(p, [p.dir + "/assets/models/coin.glb"]),
+    "sevyn game cook " + p.dir + "/assets/models/coin.glb --out " + p.dir,
+  );
+});
+
+test("0.4.0 model viewer + scene inspector + play frame", () => {
+  const p = makeProject("game", "Coin Quest").project;
+  const viewer = newViewer(p.dir + "/assets/models/coin.glb");
+  const frame = JSON.parse(viewerFrameJson(viewer, 520, 300));
+  assert.equal(frame.meshes[0].model, p.dir + "/assets/models/coin.glb");
+  assert.equal(frame.camera3d.fov, 50);
+  const wire = JSON.parse(
+    viewerFrameJson({ ...viewer, wireframe: true }, 520, 300),
+  );
+  assert.equal(wire.meshes[0].wireframe, true);
+  const scene = parseSceneJson(
+    JSON.stringify({
+      name: "main",
+      entities: [{ name: "coin", model: "assets/models/coin.glb", position: [0, 0.9, -8] }],
+    }),
+  ).scene;
+  const edited = editSceneEntity(scene, 0, "x", 2.2);
+  assert.equal(edited.entities[0].position[0], 2.2);
+  assert.equal(scene.entities[0].position[0], 0, "immutable edit");
+  assert.equal(editSceneEntity(scene, 0, "scale", 0).entities[0].scale, 0.01);
+  const play = JSON.parse(sceneFrameJson(p, edited, 520, 300));
+  assert.equal(play.meshes[0].model, p.dir + "/assets/models/coin.glb");
+  assert.deepEqual(play.meshes[0].pos, [2.2, 0.9, -8]);
+  assert.ok("scene" in parseSceneJson(sceneToJson(edited)));
+  assert.ok("error" in parseSceneJson('{"entities":[{"name":"x","scale":-1}]}'));
 });

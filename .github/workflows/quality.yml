@@ -62,10 +62,12 @@ jobs:
           TREE="$(sh v2/image/fetch-game-engine.sh tree "$RUNNER_TEMP/game-engine")"
           echo "GAME_ENGINE_TREE=$TREE" >> "$GITHUB_ENV"
           ls "$TREE" "$TREE/ts"
-      - name: Build sevyn-gamed from the pinned tree
+      - name: Build sevyn-gamed + sevyn-cook from the pinned tree
         run: |
-          cargo build --release --locked --manifest-path "$GAME_ENGINE_TREE/Cargo.toml" --features wgpu --bin sevyn-gamed
-          ls -l "$GAME_ENGINE_TREE/target/release/sevyn-gamed"
+          cargo build --release --locked --manifest-path "$GAME_ENGINE_TREE/Cargo.toml" --features wgpu --bin sevyn-gamed --bin sevyn-cook
+          ls -l "$GAME_ENGINE_TREE/target/release/sevyn-gamed" "$GAME_ENGINE_TREE/target/release/sevyn-cook"
+          "$GAME_ENGINE_TREE/target/release/sevyn-cook" "$GAME_ENGINE_TREE/assets/coin.glb" --out "$RUNNER_TEMP/cooked"
+          cat "$RUNNER_TEMP/cooked/assets/asset-manifest.json"
 
   # audiod: the native audio service (v2/audio). Compiles the daemon
   # against the runner's libasound headers and proves it against the

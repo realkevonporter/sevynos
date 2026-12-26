@@ -21,6 +21,7 @@
 import * as React from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { SevynWebView } from "sevyn-web-view";
+import { GamePanel } from "./GamePanel";
 import { parseField, runCliAsync } from "./cli";
 import { typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
@@ -48,7 +49,7 @@ import {
 } from "./code-lib";
 import type { LogEntry, Problem, Project, TemplateId } from "./code-lib";
 
-type BottomTab = "problems" | "terminal" | "output";
+type BottomTab = "problems" | "terminal" | "output" | "game";
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -141,7 +142,7 @@ export function Code(): React.ReactElement {
   const [logs, setLogs] = React.useState<LogEntry[]>([
     {
       kind: "note",
-      text: "Sevyn Code 0.3.0 — editor-first workbench, editable fallback, Dev watch + Logs.",
+      text: "Sevyn Code 0.4.0 — editor-first workbench, game tools (glTF viewer/assets/scene/play), Dev watch + Logs.",
     },
   ]);
   const [problems, setProblems] = React.useState<Problem[]>([]);
@@ -219,6 +220,20 @@ export function Code(): React.ReactElement {
     const made = await exec(mkdirCommand(r.project.dir));
     let wrote = made.code === 0;
     if (wrote) {
+      // Nested template files (game scene) need their dirs first.
+      const dirs = new Set<string>();
+      for (const f of r.project.files) {
+        const slash = f.path.lastIndexOf("/");
+        if (slash > 0) dirs.add(r.project.dir + "/" + f.path.slice(0, slash));
+      }
+      if (r.project.template === "game") {
+        dirs.add(r.project.dir + "/assets");
+        dirs.add(r.project.dir + "/assets/models");
+        dirs.add(r.project.dir + "/assets/textures");
+        dirs.add(r.project.dir + "/assets/sounds");
+        dirs.add(r.project.dir + "/assets/scenes");
+      }
+      for (const dir of dirs) await exec(mkdirCommand(dir));
       for (const f of r.project.files) {
         for (const cmd of writeFileCommands(r.project.dir + "/" + f.path, f.content)) {
           const w = await exec(cmd);
@@ -532,9 +547,9 @@ export function Code(): React.ReactElement {
         }}
       >
         <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
-          0.3.0 — Editor-first: the code-server workbench auto-opens in a WPE
-          surface. If it cannot load, Retry or switch to the fallback editor
-          (editable, Save writes the real file).
+          0.4.0 — Editor-first workbench + Game panel: glTF model viewer,
+          asset browser/cook, scene inspector, play-in-editor on the wgpu
+          surface. Fallback editor stays one tap away.
         </Text>
       </View>
 
@@ -943,7 +958,7 @@ export function Code(): React.ReactElement {
       {/* Bottom panel: Problems / Terminal / Output */}
       <View
         style={{
-          height: 190,
+          height: bottomTab === "game" ? 470 : 190,
           backgroundColor: c.surface,
           borderTopWidth: 1,
           borderColor: c.border,
@@ -971,6 +986,7 @@ export function Code(): React.ReactElement {
                   " warnings)"
                 : ""),
           )}
+          {bottomTabButton("game", "Game")}
           {bottomTabButton("terminal", "Terminal")}
           {bottomTabButton("output", "Output")}
           <View style={{ flex: 1 }} />
@@ -980,7 +996,15 @@ export function Code(): React.ReactElement {
           </Text>
         </View>
 
-        {bottomTab === "problems" ? (
+        {bottomTab === "game" ? (
+          <GamePanel
+            project={project}
+            colors={c}
+            accentFill={accent}
+            exec={exec}
+            log={log}
+          />
+        ) : bottomTab === "problems" ? (
           <ScrollView style={{ flex: 1 }}>
             {problems.length === 0 ? (
               <Text style={{ ...typeStyle("body"), color: c.textSecondary }}>

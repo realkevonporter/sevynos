@@ -706,6 +706,10 @@ static void print_usage(FILE *f)
             "  sevyn gamepad rumble [index] [ms]\n"
             "                              rumble a controller (default\n"
             "                              index 0, 300 ms)\n"
+            "  sevyn game cook <asset...> [--out <dir>]\n"
+            "                              validate + pack game assets\n"
+            "                              (glTF/texture/sound/scene) with\n"
+            "                              a content-hashed manifest\n"
             "  sevyn install probe [--disk <disk>]\n"
             "                              list disks, partitions, and\n"
             "                              detected OSes (read-only)\n"
@@ -31449,6 +31453,54 @@ static int cmd_time(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+
+/* game — `sevyn game cook <asset...> [--out <dir>]` (engine
+ * slice 4). Thin forwarder to /usr/local/bin/sevyn-cook (built
+ * from the pinned sevyn-game-engine tree): validates glTF
+ * models/textures/sounds/scenes for real and packs them under
+ * assets/ with a content-hashed asset-manifest.json. Sevyn
+ * Code's asset browser runs exactly this verb. A missing
+ * sevyn-cook is an honest error, never fake success. */
+static int cmd_game(int argc, char **argv)
+{
+    if (argc < 4 || strcmp(argv[2], "cook") != 0) {
+        fprintf(stderr, "usage: sevyn game cook <asset...> [--out <dir>]\n");
+        return 1;
+    }
+    char **cook_argv = calloc((size_t)argc, sizeof(char *));
+    if (!cook_argv)
+        return 1;
+    cook_argv[0] = (char *)"/usr/local/bin/sevyn-cook";
+    int n = 1;
+    for (int i = 3; i < argc; i++)
+        cook_argv[n++] = argv[i];
+    cook_argv[n] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(cook_argv);
+        fprintf(stderr, "error: cannot start sevyn-cook\n");
+        return 1;
+    }
+    if (pid == 0) {
+        execv("/usr/local/bin/sevyn-cook", cook_argv);
+        fprintf(stderr,
+                "error: cannot run /usr/local/bin/sevyn-cook — "
+                "is the game engine staged in this image?\n");
+        _exit(127);
+    }
+    free(cook_argv);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    fprintf(stderr, "error: sevyn-cook died on signal %d\n",
+            WTERMSIG(status));
+    return 1;
+}
+
 /* gamepad — `sevyn gamepad list|test|rumble`                          */
 /* sevyn-gamepadd owns the evdev nodes (classification, W3C standard   */
 /* mapping, rumble, battery); the CLI only talks to its socket        */
@@ -31913,6 +31965,8 @@ static int dispatch(int argc, char **argv)
         return cmd_time(argc, argv);
     if (strcmp(argv[1], "gamepad") == 0)
         return cmd_gamepad(argc, argv);
+    if (strcmp(argv[1], "game") == 0)
+        return cmd_game(argc, argv);
     if (strcmp(argv[1], "tokrah") == 0)
         return cmd_tokrah(argc, argv);
     if (strcmp(argv[1], "app") == 0)

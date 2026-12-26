@@ -28,7 +28,7 @@
 export const PROJECTS_ROOT = "/data/Projects";
 export const CODE_SERVER_URL = "http://127.0.0.1:8080";
 
-export type TemplateId = "hello" | "counter" | "list";
+export type TemplateId = "hello" | "counter" | "list" | "game";
 
 export interface TemplateDef {
   id: TemplateId;
@@ -51,6 +51,11 @@ export const TEMPLATES: TemplateDef[] = [
     id: "list",
     name: "List",
     blurb: "Text input plus a growing list — forms in miniature.",
+  },
+  {
+    id: "game",
+    name: "Game (glTF)",
+    blurb: "Native engine scene: glTF models on the wgpu surface, asset cook, play-in-editor.",
   },
 ];
 
@@ -113,15 +118,16 @@ export function bundlePathFor(id: string): string {
   return PROJECTS_ROOT + "/" + id + ".sevyn";
 }
 
-function manifestJson(id: string, name: string): string {
+function manifestJson(id: string, name: string, template?: TemplateId): string {
   return (
     JSON.stringify(
       {
-        color: "#5B5BD6",
+        color: template === "game" ? "#f97316" : "#5B5BD6",
         glyph: name.charAt(0).toUpperCase() || "A",
         id,
         name,
-        permissions: [],
+        permissions:
+          template === "game" ? ["game", "gamepad", "cli.exec"] : [],
         renderer: "fabric",
         singleInstance: false,
         version: "0.1.0",
@@ -207,6 +213,53 @@ function entryTsx(template: TemplateId, id: string, name: string): string {
       register
     );
   }
+  if (template === "game") {
+    return (
+      head +
+      'import { AppRegistry, Text, View, useWindowDimensions } from "react-native";\n' +
+      'import { SevynGameView } from "sevyn-game-view";\n' +
+      'import { frameJson, modelAssetPath } from "@sevynos/game-engine";\n\n' +
+      "// Scene: assets/scenes/main.scene.json places the coin\n" +
+      "// model; drop a real .glb at assets/models/coin.glb (or\n" +
+      "// edit the scene), cook from Sevyn Code's Game panel,\n" +
+      "// then Build. The daemon renders glTF textured with\n" +
+      "// depth; a missing model is labeled, never faked.\n" +
+      "function App(): React.ReactElement {\n" +
+      "  const dims = useWindowDimensions();\n" +
+      "  const [label, setLabel] = React.useState(\"glTF scene\");\n" +
+      "  const width = Math.max(320, dims.width - 48);\n" +
+      "  const height = Math.max(320, dims.height - 160);\n" +
+      "  React.useEffect(() => {\n" +
+      "    let tick = 0;\n" +
+      "    const timer = setInterval(() => {\n" +
+      "      tick += 1;\n" +
+      "      const spin = tick / 24;\n" +
+      "      const coin = modelAssetPath(\"" + id + "\", \"coin.glb\");\n" +
+      "      try {\n" +
+      "        const reply = Sevyn.gameRender(1, frameJson(\n" +
+      "          [{ x: 0, y: 0, w: width, h: height, color: \"#87ceeb\", radius: 0, z: -100, material: 4, phase: 0 }],\n" +
+      "          width, height,\n" +
+      "          [{ model: coin, pos: [0, 0.9, -8], rotY: spin },\n" +
+      "           { model: coin, pos: [2.2, 0.9, -14], rotY: spin + 1.2 }],\n" +
+      "          { eye: [0, 3.2, 9], target: [0, 0.8, -6], fov: 55 }));\n" +
+      "        if (!reply.ok) setLabel(\"Model not rendered: \" + (reply.error ?? \"unknown\"));\n" +
+      "      } catch (e) {\n" +
+      "        setLabel(\"wgpu surface unavailable: \" + String(e));\n" +
+      "      }\n" +
+      "    }, 42);\n" +
+      "    return () => clearInterval(timer);\n" +
+      "  }, [width, height]);\n" +
+      "  return (\n" +
+      '    <View style={{ flex: 1, padding: 24 }}>\n' +
+      '      <Text style={{ fontSize: 24, fontWeight: "bold" }}>' + name + "</Text>\n" +
+      '      <Text style={{ fontSize: 14, marginTop: 4, marginBottom: 12 }}>{label}</Text>\n' +
+      "      <SevynGameView surfaceId={1} style={{ width, height, borderRadius: 12, overflow: \"hidden\" }} />\n" +
+      "    </View>\n" +
+      "  );\n" +
+      "}\n" +
+      register
+    );
+  }
   return (
     head +
     'import { AppRegistry, Text, View } from "react-native";\n\n' +
@@ -270,11 +323,19 @@ export function makeProject(
       template,
       dir: projectDir(id),
       bundlePath: bundlePathFor(id),
-      files: [
-        { path: "manifest.json", content: manifestJson(id, name) },
-        { path: "index.tsx", content: entryTsx(template, id, name) },
-        { path: "README.md", content: readmeMd(name, id) },
-      ],
+      files:
+        template === "game"
+          ? [
+              { path: "manifest.json", content: manifestJson(id, name, template) },
+              { path: "index.tsx", content: entryTsx(template, id, name) },
+              { path: "assets/scenes/main.scene.json", content: defaultSceneJson() },
+              { path: "README.md", content: readmeMd(name, id) },
+            ]
+          : [
+              { path: "manifest.json", content: manifestJson(id, name, template) },
+              { path: "index.tsx", content: entryTsx(template, id, name) },
+              { path: "README.md", content: readmeMd(name, id) },
+            ],
     },
   };
 }
@@ -550,4 +611,306 @@ export function writeFileCommands(path: string, content: string): string[] {
 export function parseFileList(out: string): string[] {
   return out.split("\n").map((l) => l.trim().split(/\s+/).pop() ?? "")
     .filter((n) => n !== "" && n !== "." && n !== "..");
+}
+
+// ---------------------------------------------------------------------------
+// Game tools (engine slice 4): game template, asset browser,
+// model viewer, scene inspector, play-in-editor. Pure logic —
+// Code.tsx renders and wires cli.exec + Sevyn.gameRender.
+// ---------------------------------------------------------------------------
+
+export const GAME_ASSET_DIRS = [
+  "assets/models",
+  "assets/textures",
+  "assets/sounds",
+  "assets/scenes",
+] as const;
+
+export function gameAssetsDir(project: Project): string {
+  return project.dir + "/assets";
+}
+
+/** Asset kinds the cook step understands (engine cook.rs). */
+export function assetKind(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".glb") || lower.endsWith(".gltf")) return "model";
+  if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg"))
+    return "texture";
+  if (lower.endsWith(".wav") || lower.endsWith(".ogg") || lower.endsWith(".mp3"))
+    return "sound";
+  if (lower.endsWith(".scene.json")) return "scene";
+  return "data";
+}
+
+export function isModelPath(path: string): boolean {
+  return assetKind(path) === "model";
+}
+
+/** Validate an asset path typed/picked in the browser: must
+ * live under the project (daemon allowlist root) with a known
+ * extension, no traversal. Returns error or null. */
+export function validateAssetPath(project: Project, path: string): string | null {
+  if (path === "") return "Pick an asset first.";
+  if (path.includes("..")) return "Asset path cannot contain ..";
+  if (!path.startsWith(project.dir + "/"))
+    return "Asset must live inside the project (" + project.dir + ").";
+  if (!/^[A-Za-z0-9_.\-/]+$/.test(path))
+    return "Asset path has characters the CLI cannot carry.";
+  return null;
+}
+
+/** sevyn game cook for the project's assets (validates glTF
+ * for real, packs + writes the hashed manifest into the
+ * project so Build bundles it). */
+export function cookCommand(project: Project, assetPaths: string[]): string {
+  return (
+    "sevyn game cook " + assetPaths.join(" ") + " --out " + project.dir
+  );
+}
+
+/** Import = copy a picked file into assets/<kind-dir>/ via the
+ * files verbs (honest: the source must already be on device). */
+export function importAssetCommand(
+  project: Project,
+  sourcePath: string,
+): { command: string; dest: string } | { error: string } {
+  if (sourcePath.includes("..") || !sourcePath.startsWith("/"))
+    return { error: "Import source must be an absolute on-device path." };
+  if (!/^[A-Za-z0-9_.\-/]+$/.test(sourcePath))
+    return { error: "Import source has characters the CLI cannot carry." };
+  const name = sourcePath.split("/").pop() ?? "";
+  if (name === "") return { error: "Import source has no file name." };
+  const kind = assetKind(name);
+  const dir =
+    kind === "model"
+      ? "assets/models"
+      : kind === "texture"
+        ? "assets/textures"
+        : kind === "sound"
+          ? "assets/sounds"
+          : kind === "scene"
+            ? "assets/scenes"
+            : "assets/data";
+  const dest = project.dir + "/" + dir + "/" + name;
+  return { command: "sevyn files copy " + sourcePath + " " + dest, dest };
+}
+
+// --- Scene inspector (scene JSON contract, engine cook.rs) ---
+
+export interface SceneEntity {
+  name: string;
+  model?: string;
+  position: [number, number, number];
+  rotationY?: number;
+  scale?: number;
+  color?: string;
+}
+
+export interface SceneFile {
+  name: string;
+  entities: SceneEntity[];
+}
+
+export function parseSceneJson(
+  text: string,
+): { scene: SceneFile } | { error: string } {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    return {
+      error:
+        "scene is not valid JSON: " + (e instanceof Error ? e.message : String(e)),
+    };
+  }
+  if (typeof data !== "object" || data === null)
+    return { error: "scene must be a JSON object" };
+  const root = data as Record<string, unknown>;
+  if (!Array.isArray(root.entities))
+    return { error: "scene missing entities array" };
+  const entities: SceneEntity[] = [];
+  for (let i = 0; i < root.entities.length; i++) {
+    const raw = root.entities[i] as Record<string, unknown>;
+    if (typeof raw !== "object" || raw === null)
+      return { error: "entity " + i + " must be an object" };
+    if (typeof raw.name !== "string" || raw.name === "")
+      return { error: "entity " + i + " missing name" };
+    const pos = raw.position ?? [0, 0, 0];
+    if (
+      !Array.isArray(pos) ||
+      pos.length !== 3 ||
+      pos.some((v) => typeof v !== "number" || !isFinite(v))
+    )
+      return { error: "entity " + i + " position must be [x,y,z] numbers" };
+    if (
+      raw.scale !== undefined &&
+      (typeof raw.scale !== "number" || raw.scale <= 0)
+    )
+      return { error: "entity " + i + " scale must be a positive number" };
+    entities.push({
+      name: raw.name,
+      model: typeof raw.model === "string" ? raw.model : undefined,
+      position: [pos[0] as number, pos[1] as number, pos[2] as number],
+      rotationY: typeof raw.rotationY === "number" ? raw.rotationY : undefined,
+      scale: typeof raw.scale === "number" ? raw.scale : undefined,
+      color: typeof raw.color === "string" ? raw.color : undefined,
+    });
+  }
+  return {
+    scene: {
+      name: typeof root.name === "string" ? root.name : "scene",
+      entities,
+    },
+  };
+}
+
+export function sceneToJson(scene: SceneFile): string {
+  return JSON.stringify(scene, null, 2) + "\n";
+}
+
+/** Inspector edit: set one numeric field on an entity, clamped
+ * to sane ranges; returns a new scene (immutable update). */
+export function editSceneEntity(
+  scene: SceneFile,
+  index: number,
+  field: "x" | "y" | "z" | "rotationY" | "scale",
+  value: number,
+): SceneFile {
+  const entities = scene.entities.map((e, i) => {
+    if (i !== index) return e;
+    const next: SceneEntity = { ...e, position: [...e.position] };
+    if (field === "x") next.position[0] = value;
+    else if (field === "y") next.position[1] = value;
+    else if (field === "z") next.position[2] = value;
+    else if (field === "rotationY") next.rotationY = value;
+    else next.scale = Math.max(0.01, Math.min(100, value));
+    return next;
+  });
+  return { ...scene, entities };
+}
+
+// --- Model viewer frame (daemon mesh protocol) ---
+
+export interface ViewerState {
+  modelPath: string;
+  yaw: number;
+  pitch: number;
+  distance: number;
+  wireframe: boolean;
+  /** Model bounds centre/radius from the daemon reply, once
+   * known; defaults frame a unit model at the origin. */
+  center: [number, number, number];
+  radius: number;
+}
+
+export function newViewer(modelPath: string): ViewerState {
+  return {
+    modelPath,
+    yaw: 0.6,
+    pitch: 0.35,
+    distance: 3.2,
+    wireframe: false,
+    center: [0, 0, 0],
+    radius: 0.5,
+  };
+}
+
+/** Frame JSON for Sevyn.gameRender: sky quad + one mesh
+ * instance orbited by the viewer state. Distance is in
+ * bounding-radius units so any model frames the same. */
+export function viewerFrameJson(
+  viewer: ViewerState,
+  width: number,
+  height: number,
+): string {
+  const dist = Math.max(0.1, viewer.distance * viewer.radius);
+  const pitch = Math.max(-1.45, Math.min(1.45, viewer.pitch));
+  const eye: [number, number, number] = [
+    viewer.center[0] + dist * Math.cos(pitch) * Math.sin(viewer.yaw),
+    viewer.center[1] + dist * Math.sin(pitch),
+    viewer.center[2] + dist * Math.cos(pitch) * Math.cos(viewer.yaw),
+  ];
+  const r3 = (v: number): number => Math.round(v * 1000) / 1000;
+  return JSON.stringify({
+    w: Math.round(width),
+    h: Math.round(height),
+    quads: [
+      [0, 0, Math.round(width), Math.round(height), "#87ceeb", 0, -100, 4, 0],
+    ],
+    camera3d: { eye: eye.map(r3), target: viewer.center.map(r3), fov: 50 },
+    meshes: [
+      {
+        model: viewer.modelPath,
+        pos: [0, 0, 0],
+        rotY: 0,
+        rotX: 0,
+        scale: 1,
+        wireframe: viewer.wireframe,
+      },
+    ],
+  });
+}
+
+/** Scene play-in-editor frame: sky + ground quads + every
+ * entity model at its inspector transform. */
+export function sceneFrameJson(
+  project: Project,
+  scene: SceneFile,
+  width: number,
+  height: number,
+): string {
+  const meshes = scene.entities
+    .filter((e) => e.model)
+    .map((e) => ({
+      model: (e.model as string).startsWith("/")
+        ? (e.model as string)
+        : project.dir + "/" + e.model,
+      pos: e.position,
+      rotY: e.rotationY ?? 0,
+      rotX: 0,
+      scale: e.scale ?? 1,
+    }));
+  return JSON.stringify({
+    w: Math.round(width),
+    h: Math.round(height),
+    quads: [
+      [0, 0, Math.round(width), Math.round(height * 0.62), "#87ceeb", 0, -100, 4, 0],
+      [
+        0,
+        Math.round(height * 0.62),
+        Math.round(width),
+        Math.round(height * 0.38),
+        "#2f9e44",
+        0,
+        -90,
+        2,
+        0,
+      ],
+    ],
+    camera3d: { eye: [0, 3.2, 9], target: [0, 0.8, -6], fov: 55 },
+    meshes,
+  });
+}
+
+/** Default scene shipped by the game template. */
+export function defaultSceneJson(): string {
+  return sceneToJson({
+    name: "main",
+    entities: [
+      {
+        name: "coin",
+        model: "assets/models/coin.glb",
+        position: [0, 0.9, -8],
+        rotationY: 0.5,
+        scale: 1,
+      },
+      {
+        name: "coin-2",
+        model: "assets/models/coin.glb",
+        position: [2.2, 0.9, -14],
+        rotationY: 1.2,
+        scale: 1,
+      },
+    ],
+  });
 }

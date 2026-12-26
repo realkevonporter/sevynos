@@ -14,6 +14,31 @@ declare global {
     execAsync(cmdline: string): Promise<string>;
     // Status push subscription (settings.changed etc.).
     onStatus(fn: (ev: unknown) => void): void;
+    // wgpu game surface (engine slice 4 model viewer / play in
+    // editor): gated by the "game" permission. Signatures match
+    // v2/apps/src/jsx.d.ts.
+    gameSurfaceStatus(): {
+      ok: boolean;
+      backend?: string;
+      device?: string;
+      deviceType?: string;
+      software?: boolean;
+      frames?: number;
+      error?: string;
+    };
+    gameRender(
+      surfaceId: number,
+      drawListJson: string,
+    ): {
+      ok: boolean;
+      frame?: number;
+      backend?: string;
+      device?: string;
+      deviceType?: string;
+      software?: boolean;
+      error?: string;
+      models?: unknown[];
+    };
     log(msg: string): void;
   };
 }
