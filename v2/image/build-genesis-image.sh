@@ -2154,7 +2154,15 @@ find "$STAGE/usr/share/sevyn/code-server" -name '*.md' -type f -delete
 # Chat/debug built-in extensions (~2.41 MB gz): Sevyn Code has its
 # own AI panel; JS debug/profile/mermaid-chat are not the editor.
 rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/mermaid-chat-features" \
-  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug"
+# KaTeX ships ttf+woff+woff2 of every font; Chromium renders
+# woff2, the other two formats are dead (~876 KB raw). Plus
+# opentype.js test/example trees. Public 51932090911 measured
+# 497,096,129 bytes — 71 KB over the ceiling; this is the margin.
+rm -f "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/fonts/"*.ttf \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/fonts/"*.woff
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/opentype.js/test" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/opentype.js/examples" \
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.vscode-js-profile-table"
 echo "code-server: dropped $MAP_COUNT *.map files (devtools-only) + *.md"
 # ESP slice-1 trim: native-module prebuilds for other platforms
