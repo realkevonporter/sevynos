@@ -28790,6 +28790,10 @@ typedef struct {
     char version[128];
     char kern_sha256[65];
     char initrd_sha256[65];
+    /* ESP slice 2: optional rootfs_sha256 line binding the slot
+     * rootfs the boot-only initramfs unpacks. Empty when the pair
+     * is a full initramfs with no slot rootfs. */
+    char rootfs_sha256[65];
 } inst_esp_marker;
 
 typedef struct {
@@ -28797,6 +28801,8 @@ typedef struct {
     char version[128];      /* marker version of the copied pair */
     char kern_sha256[65];
     char initrd_sha256[65];
+    char rootfs_sha256[65]; /* empty when no rootfs in the source */
+    int has_rootfs;         /* rootfs.cpio.zst sits in dir */
     char source[512];       /* one token: device or directory */
     char source_label[64];  /* ESP label, or "-" */
 } inst_live_source;
@@ -28833,6 +28839,9 @@ static int inst_parse_esp_marker(const char *text, inst_esp_marker *out)
         else if (strcmp(line, "initramfs_sha256") == 0)
             snprintf(out->initrd_sha256, sizeof(out->initrd_sha256),
                      "%s", value);
+        else if (strcmp(line, "rootfs_sha256") == 0)
+            snprintf(out->rootfs_sha256, sizeof(out->rootfs_sha256),
+                     "%s", value);
         else
             return -1;
     }
@@ -28845,8 +28854,11 @@ static int inst_parse_esp_marker(const char *text, inst_esp_marker *out)
             c != '+' && c != '-')
             return -1;
     }
-    const char *hashes[2] = {out->kern_sha256, out->initrd_sha256};
-    for (int h = 0; h < 2; h++) {
+    const char *hashes[3] = {out->kern_sha256, out->initrd_sha256,
+                             out->rootfs_sha256};
+    for (int h = 0; h < 3; h++) {
+        if (h == 2 && !hashes[h][0])
+            continue; /* rootfs line is optional */
         if (strlen(hashes[h]) != 64)
             return -1;
         for (int i = 0; i < 64; i++)
@@ -28906,6 +28918,167 @@ static int inst_verify_pair_hashes(const char *dir,
     if (inst_file_sha256_hex(path, hex) != 0 ||
         strcasecmp(hex, marker->initrd_sha256) != 0)
         return -1;
+    if (marker->rootfs_sha256[0]) {
+        snprintf(path, sizeof(path), "%s/rootfs.cpio.zst", dir);
+        if (inst_file_sha256_hex(path, hex) != 0 ||
+            strcasecmp(hex, marker->rootfs_sha256) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* ESP slice 2: locate the install source's rootfs and copy it
+ * into the source dir as rootfs.cpio.zst. Candidates, in order:
+ * already in the source dir (host-test env dir), the running
+ * system's own slot rootfs under /data/slots/<booted|A|B>/, and
+ * the boot stick's data partition (boot-mode marker data_dev,
+ * mounted read-only; slots/A on the stick). When the marker binds
+ * a rootfs hash, only a hash-matching candidate counts and a
+ * missing match refuses the install (a boot-only pair without
+ * its rootfs would install an unbootable system). Without a
+ * marker line, a found rootfs is still copied and its hash
+ * recorded so the new ESP marker binds it. Returns 0 when the
+ * source is consistent (rootfs copied or genuinely absent with
+ * no marker line), -1 on refusal. */
+static int inst_resolve_rootfs(inst_live_source *src,
+                               const inst_esp_marker *marker)
+{
+    char dst[PATH_MAX];
+    snprintf(dst, sizeof(dst), "%s/rootfs.cpio.zst", src->dir);
+    char candidates[4][PATH_MAX];
+    int ncand = 0;
+    snprintf(candidates[ncand++], PATH_MAX, "%s", dst);
+    const char *data_root = env_or("SEVYN_INSTALL_DATA_ROOT", "/data");
+    char booted = 'A';
+    {
+        char *cmdline = read_file_cap("/proc/cmdline", 4096);
+        if (cmdline) {
+            char *p = strstr(cmdline, "sevyn.slot=");
+            if (p && (p[11] == 'A' || p[11] == 'B'))
+                booted = p[11];
+            free(cmdline);
+        }
+    }
+    snprintf(candidates[ncand++], PATH_MAX,
+             "%s/slots/%c/rootfs.cpio.zst", data_root, booted);
+    snprintf(candidates[ncand++], PATH_MAX,
+             "%s/slots/A/rootfs.cpio.zst", data_root);
+    snprintf(candidates[ncand++], PATH_MAX,
+             "%s/slots/B/rootfs.cpio.zst", data_root);
+    for (int i = 0; i < ncand; i++) {
+        if (!inst_is_file(candidates[i]))
+            continue;
+        char hex[65];
+        if (inst_file_sha256_hex(candidates[i], hex) != 0)
+            continue;
+        if (marker->rootfs_sha256[0] &&
+            strcasecmp(hex, marker->rootfs_sha256) != 0) {
+            fprintf(stderr,
+                    "live-esp: rootfs candidate %s hash does not "
+                    "match the marker rootfs_sha256 — skipping\n",
+                    candidates[i]);
+            continue;
+        }
+        if (strcmp(candidates[i], dst) != 0 &&
+            copy_file_contents(candidates[i], dst, 0644) != 0) {
+            fprintf(stderr,
+                    "live-esp: copying rootfs from %s failed\n",
+                    candidates[i]);
+            return -1;
+        }
+        snprintf(src->rootfs_sha256, sizeof(src->rootfs_sha256),
+                 "%s", hex);
+        src->has_rootfs = 1;
+        printf("live-esp: rootfs %s (sha256 %.12s...)\n",
+               candidates[i], hex);
+        return 0;
+    }
+    /* Boot stick data partition, mounted read-only. */
+    {
+        const char *marker_path =
+            env_or("SEVYN_BOOT_MARKER", "/run/sevyn-boot-mode");
+        char *text = read_file_cap(marker_path, 4096);
+        char data_dev[256] = "";
+        if (text) {
+            char *save = NULL;
+            for (char *line = strtok_r(text, "\n", &save); line;
+                 line = strtok_r(NULL, "\n", &save)) {
+                if (strncmp(line, "data_dev=", 9) == 0 && line[9])
+                    snprintf(data_dev, sizeof(data_dev), "%s",
+                             line + 9);
+            }
+            free(text);
+        }
+        if (data_dev[0]) {
+            /* The boot data partition is ext4: reuse an existing
+             * mount (persistent boot: it is /data, already tried
+             * above) or mount it read-only fresh (live Try /
+             * Install: init deliberately did not mount it). */
+            char mnt[256];
+            snprintf(mnt, sizeof(mnt),
+                     "/tmp/sevyn-live-data-mnt-%d", (int)getpid());
+            char root[1024];
+            int owned = 0;
+            int have_root =
+                inst_existing_mount_for(data_dev, root,
+                                        sizeof(root)) == 0;
+            if (!have_root &&
+                (mkdir(mnt, 0755) == 0 || errno == EEXIST)) {
+                char *margv[] = {"/bin/busybox", "mount", "-t",
+                                 "ext4", "-o", "ro", data_dev, mnt,
+                                 NULL};
+                char *mout = NULL;
+                if (inst_run_capture_all(margv, &mout) == 0) {
+                    snprintf(root, sizeof(root), "%s", mnt);
+                    owned = 1;
+                    have_root = 1;
+                } else {
+                    fprintf(stderr,
+                            "live-esp: mounting boot data "
+                            "partition %s read-only failed\n",
+                            data_dev);
+                    rmdir(mnt);
+                }
+                free(mout);
+            }
+            if (have_root) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand),
+                         "%s/slots/A/rootfs.cpio.zst", root);
+                int found = inst_is_file(cand);
+                char hex[65] = "";
+                if (found &&
+                    inst_file_sha256_hex(cand, hex) == 0 &&
+                    (!marker->rootfs_sha256[0] ||
+                     strcasecmp(hex, marker->rootfs_sha256) == 0) &&
+                    copy_file_contents(cand, dst, 0644) == 0) {
+                    snprintf(src->rootfs_sha256,
+                             sizeof(src->rootfs_sha256), "%s", hex);
+                    src->has_rootfs = 1;
+                    printf("live-esp: rootfs %s (boot data "
+                           "partition, sha256 %.12s...)\n",
+                           cand, hex);
+                    if (owned)
+                        inst_umount(root);
+                    return 0;
+                }
+                if (owned)
+                    inst_umount(root);
+            }
+        }
+    }
+    if (marker->rootfs_sha256[0]) {
+        fprintf(stderr,
+                "live-esp: marker binds rootfs_sha256 %.12s... "
+                "but no matching rootfs.cpio.zst was found in "
+                "the source dir, /data slots, or the boot data "
+                "partition — refusing to install a boot-only "
+                "pair without its rootfs\n",
+                marker->rootfs_sha256);
+        return -1;
+    }
+    src->has_rootfs = 0;
+    src->rootfs_sha256[0] = '\0';
     return 0;
 }
 
@@ -29458,6 +29631,11 @@ static int inst_live_scan_once(const char *exclude_disk,
                 running);
         return -1;
     }
+    /* ESP slice 2: resolve + copy the rootfs first (it may need
+     * the boot data partition mounted); the hash verify below
+     * then covers it when the marker binds it. */
+    if (inst_resolve_rootfs(src, &copied) != 0)
+        return -1;
     if (inst_verify_pair_hashes(src->dir, &copied) != 0) {
         fprintf(stderr,
                 "live-esp scan: copied pair hash mismatch "
@@ -29471,6 +29649,9 @@ static int inst_live_scan_once(const char *exclude_disk,
              copied.kern_sha256);
     snprintf(src->initrd_sha256, sizeof(src->initrd_sha256), "%s",
              copied.initrd_sha256);
+    if (!src->has_rootfs)
+        snprintf(src->rootfs_sha256, sizeof(src->rootfs_sha256),
+                 "%s", copied.rootfs_sha256);
     if (best_disk.is_file)
         snprintf(src->source, sizeof(src->source), "%s",
                  best_disk.disk);
@@ -29530,6 +29711,9 @@ static int inst_live_kernel(inst_live_source *src,
                     dir, marker.version, inst_version());
             return -1;
         }
+        snprintf(src->dir, sizeof(src->dir), "%s", dir);
+        if (inst_resolve_rootfs(src, &marker) != 0)
+            return -1;
         if (inst_verify_pair_hashes(dir, &marker) != 0) {
             fprintf(stderr,
                     "live-esp: %s pair hash mismatch against "
@@ -29537,13 +29721,16 @@ static int inst_live_kernel(inst_live_source *src,
                     dir, INST_ESP_VERSION_FILE);
             return -1;
         }
-        snprintf(src->dir, sizeof(src->dir), "%s", dir);
         snprintf(src->version, sizeof(src->version), "%s",
                  marker.version);
         snprintf(src->kern_sha256, sizeof(src->kern_sha256), "%s",
                  marker.kern_sha256);
         snprintf(src->initrd_sha256, sizeof(src->initrd_sha256),
                  "%s", marker.initrd_sha256);
+        if (!src->has_rootfs)
+            snprintf(src->rootfs_sha256,
+                     sizeof(src->rootfs_sha256), "%s",
+                     marker.rootfs_sha256);
         snprintf(src->source, sizeof(src->source), "%s", dir);
         snprintf(src->source_label, sizeof(src->source_label), "-");
         printf("live-esp: using %s (version %s)\n", dir,
@@ -29691,9 +29878,19 @@ static int inst_write_slots(inst_part_io *io, const char *kern_dir,
             "mkdir /slots/A\n"
             "mkdir /slots/B\n"
             "write %s/vmlinuz /slots/A/vmlinuz\n"
-            "write %s/initramfs.cpio.gz /slots/A/initramfs.cpio.gz\n"
-            "write %s /slot-state.json\n",
-            kern_dir, kern_dir, state);
+            "write %s/initramfs.cpio.gz /slots/A/initramfs.cpio.gz\n",
+            kern_dir, kern_dir);
+    /* ESP slice 2: the slot rootfs the boot-only initramfs
+     * unpacks, when the source carried one. */
+    {
+        char rootfs_path[PATH_MAX];
+        snprintf(rootfs_path, sizeof(rootfs_path),
+                 "%s/rootfs.cpio.zst", kern_dir);
+        if (inst_is_file(rootfs_path))
+            fprintf(f, "write %s /slots/A/rootfs.cpio.zst\n",
+                    rootfs_path);
+    }
+    fprintf(f, "write %s /slot-state.json\n", state);
     fclose(f);
     char *argv[] = {"debugfs", "-w", "-f", cmds,
                     (char *)inst_io_target(io), NULL};
@@ -30547,12 +30744,37 @@ static int cmd_install_install(const char *disk_arg, const char *target,
                             "::/initramfs.cpio.gz") != 0)
         ok = 0;
     /* The new ESP carries the copied pair's version marker, so
-     * a later install from this disk can verify it. */
+     * a later install from this disk can verify it. Written from
+     * the verified live_src fields (not copied verbatim) so the
+     * ESP slice 2 rootfs hash is bound even when the source
+     * marker predated the rootfs line. */
     if (ok) {
         char guest[64];
         snprintf(guest, sizeof(guest), "::/%s", INST_ESP_VERSION_FILE);
-        if (inst_esp_copy(&esp_io, (char *[]){vermark}, 1, guest) != 0)
+        char vermark_tmp[PATH_MAX];
+        snprintf(vermark_tmp, sizeof(vermark_tmp),
+                 "/tmp/sevyn-inst-vermark-%d", (int)getpid());
+        FILE *mf = fopen(vermark_tmp, "w");
+        if (!mf) {
             ok = 0;
+        } else {
+            fprintf(mf,
+                    "version=%s\n"
+                    "vmlinuz_sha256=%s\n"
+                    "initramfs_sha256=%s\n",
+                    live_src.version, live_src.kern_sha256,
+                    live_src.initrd_sha256);
+            if (live_src.has_rootfs && live_src.rootfs_sha256[0])
+                fprintf(mf, "rootfs_sha256=%s\n",
+                        live_src.rootfs_sha256);
+            if (fclose(mf) != 0)
+                ok = 0;
+        }
+        if (ok &&
+            inst_esp_copy(&esp_io, (char *[]){vermark_tmp}, 1,
+                          guest) != 0)
+            ok = 0;
+        unlink(vermark_tmp);
     }
     char grubcfg[PATH_MAX];
     snprintf(grubcfg, sizeof(grubcfg), "/tmp/sevyn-inst-grub-%d",
@@ -30672,7 +30894,10 @@ static int cmd_install_install(const char *disk_arg, const char *target,
             strcmp(written.version, live_src.version) == 0 &&
             strcmp(written.kern_sha256, live_src.kern_sha256) == 0 &&
             strcmp(written.initrd_sha256,
-                   live_src.initrd_sha256) == 0;
+                   live_src.initrd_sha256) == 0 &&
+            strcmp(written.rootfs_sha256,
+                   live_src.has_rootfs ? live_src.rootfs_sha256
+                                       : "") == 0;
         free(marker_text);
         if (!marker_ok) {
             fprintf(stderr,

@@ -1350,8 +1350,13 @@ async function main() {
   const version = readFileSync(join(OUT, "os-version"), "utf8").trim();
   const measurements = { pixman: "NOT_PROVEN" };
 
-  // 0. Setup: data disk (slot A = the built image).
-  await execAsync("python3", [
+  // 0. Setup: data disk (slot A = the built image). ESP slice 2:
+  // slot A also carries rootfs.cpio.zst when the build made one —
+  // in boot-only mode the -initrd boot image unpacks it from
+  // /dev/vda slots/A (this check is the QEMU proof of that path);
+  // in transition mode the full initramfs boots and the rootfs
+  // rides along pre-staged.
+  const dataDiskArgs = [
     join(ROOT, "image", "make-data-disk.py"),
     "--kernel",
     join(OUT, "vmlinuz"),
@@ -1361,7 +1366,11 @@ async function main() {
     version,
     "--out",
     DISK,
-  ]);
+  ];
+  if (existsSync(join(OUT, "rootfs.cpio.zst"))) {
+    dataDiskArgs.push("--rootfs", join(OUT, "rootfs.cpio.zst"));
+  }
+  await execAsync("python3", dataDiskArgs);
   check("setup: data disk created (slot A = built image)", existsSync(DISK));
   const state0 = await readState();
   check(

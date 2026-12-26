@@ -9,6 +9,9 @@ Usage:
 Layout (ext4, no partition table — the guest mounts /dev/vda directly):
   /slots/A/vmlinuz
   /slots/A/initramfs.cpio.gz     the built image, in slot A
+  /slots/A/rootfs.cpio.zst       ESP slice 2: the system rootfs
+                                 the boot-only initramfs unpacks
+                                 (only with --rootfs)
   /slots/B/                      empty (the updater fills it)
   /slot-state.json               {"active": "A", "good": "A",
                                   "attempts": 0, "version": <version>}
@@ -54,6 +57,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--initramfs", required=True)
+    ap.add_argument("--rootfs", default=None,
+                    help="rootfs.cpio.zst for slot A (ESP slice 2: "
+                         "the boot-only initramfs unpacks it)")
     ap.add_argument("--version", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--size-mb", type=int, default=256)
@@ -66,8 +72,9 @@ def main():
     kernel = Path(args.kernel)
     initramfs = Path(args.initramfs)
     out = Path(args.out)
-    for p in (kernel, initramfs):
-        if not p.is_file():
+    rootfs = Path(args.rootfs) if args.rootfs else None
+    for p in (kernel, initramfs, rootfs):
+        if p is not None and not p.is_file():
             print(f"missing: {p}", file=sys.stderr)
             return 1
 
@@ -105,7 +112,9 @@ def main():
               f"{seed_bytes // (1024 * 1024)} MB from {seed_dir}")
 
     # Two slots x (~15 MB kernel + ~50 MB initramfs) + ext4 overhead.
-    need_mb = (kernel.stat().st_size + initramfs.stat().st_size) * 2 \
+    slot_bytes = kernel.stat().st_size + initramfs.stat().st_size + \
+        (rootfs.stat().st_size if rootfs else 0)
+    need_mb = slot_bytes * 2 \
         // (1024 * 1024) + 32 + seed_bytes // (1024 * 1024) + 1
     size_mb = max(args.size_mb, need_mb)
     print(f"data disk: {size_mb} MB (slots need ~{need_mb} MB)")
@@ -129,8 +138,10 @@ def main():
         "mkdir /slots/B",
         f"write {kernel} /slots/A/vmlinuz",
         f"write {initramfs} /slots/A/initramfs.cpio.gz",
-        f"write {state_path} /slot-state.json",
     ]
+    if rootfs:
+        cmds.append(f"write {rootfs} /slots/A/rootfs.cpio.zst")
+    cmds.append(f"write {state_path} /slot-state.json")
     for d in seed_dirs:
         cmds.append(f"mkdir {d}")
     for host, guest in seed_files:
@@ -147,6 +158,9 @@ def main():
     r = run(["debugfs", "-R", "ls -l /slots/A", str(out)])
     assert "vmlinuz" in r.stdout and "initramfs.cpio.gz" in r.stdout, \
         f"slot A incomplete:\n{r.stdout}"
+    if rootfs:
+        assert "rootfs.cpio.zst" in r.stdout, \
+            f"slot A rootfs missing:\n{r.stdout}"
     r = run(["debugfs", "-R", "cat /slot-state.json", str(out)])
     assert json.loads(r.stdout)["version"] == args.version, \
         f"state mismatch:\n{r.stdout}"

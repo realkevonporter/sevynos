@@ -1081,6 +1081,13 @@ CHROMIUM_DIR="$BUILD_TMP/chromium/chrome-linux"
 [ -x "$CHROMIUM_DIR/chrome" ] || { echo "error: Chromium zip has no chrome binary" >&2; exit 1; }
 strip --strip-all "$CHROMIUM_DIR/chrome" 2>/dev/null || true
 find "$CHROMIUM_DIR" -name '*.so' -exec strip --strip-all {} + 2>/dev/null || true
+# ESP slice 2 trim: crashpad handler ships unstripped (3.37 MB ->
+# 2.15 MB stripped); the *.so find above never matched it.
+strip --strip-all "$CHROMIUM_DIR/chrome_crashpad_handler" 2>/dev/null || true
+# Reading-mode Google-Docs helper + DevTools inspector overlay
+# resources are never loaded by the Browser embed.
+rm -rf "$CHROMIUM_DIR/resources/accessibility" \
+  "$CHROMIUM_DIR/resources/inspector_overlay"
 find "$CHROMIUM_DIR/locales" -type f ! -name 'en-US.pak' ! -name 'en-US.pak.info' -delete 2>/dev/null || true
 # MEIPreload is a stray directory (a Python onefile artifact), not a
 # Chromium file — remove it. chrome_crashpad_handler MUST STAY:
@@ -1869,19 +1876,22 @@ cp "$ROOT/shell/icons/file-icons/"*.png "$STAGE/usr/share/sevyn/shell/file-icons
 # the shell. A missing file must fail the build — the wallpaper
 # would silently fall back to its base color and hide a broken
 # asset, the same failure mode as the icons above.
-# (Carried over from build-m13-image.sh in the Genesis nightly
-# switch — the fork predates #192, so this was missing.)
-if [ ! -f "$ROOT/shell/wallpapers/frost.png" ]; then
-  echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.png" >&2
+# ESP slice 2 trim: photographic wallpapers ship as JPEG q88
+# (frost 3.53 MB PNG -> 0.57 MB, glow 3.14 -> 0.49; the host
+# painter decodes JPEG via stb_image, image-decode.h). PNG photos
+# are nearly incompressible in the initramfs; this was the single
+# biggest safe trim toward the 474 MiB transition ceiling.
+if [ ! -f "$ROOT/shell/wallpapers/frost.jpg" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.jpg" >&2
   exit 1
 fi
-if [ ! -f "$ROOT/shell/wallpapers/glow.png" ]; then
-  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.png" >&2
+if [ ! -f "$ROOT/shell/wallpapers/glow.jpg" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.jpg" >&2
   exit 1
 fi
 mkdir -p "$STAGE/usr/share/sevyn/shell/wallpapers"
-cp "$ROOT/shell/wallpapers/frost.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
-cp "$ROOT/shell/wallpapers/glow.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/frost.jpg" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/glow.jpg" "$STAGE/usr/share/sevyn/shell/wallpapers/"
 # --- commsd (M10) ---------------------------------------------------------
 # The Matrix daemon + its node_modules (npm ci --omit=dev; the SDK
 # has no runtime dev deps), the Chromium media-bridge page, and the
@@ -1910,6 +1920,9 @@ find "$BUILD_TMP/comms" -name '*.map' -type f -delete
 # and type declarations are never read by commsd at runtime.
 find "$BUILD_TMP/comms" -name '*.md' -type f -delete
 find "$BUILD_TMP/comms" -name '*.d.ts' -type f -delete
+# ESP slice 2 trim: test trees are never loaded by commsd.
+find "$BUILD_TMP/comms" -type d -name '__tests__' -prune -exec rm -rf {} +
+find "$BUILD_TMP/comms" -type d -name 'test' -path '*node_modules*' -prune -exec rm -rf {} + 2>/dev/null || true
 # Native prebuilds for other platforms (@livekit/rtc-node ships
 # darwin/win32/arm64 builds) can never load on x86_64.
 find "$BUILD_TMP/comms" -type d -name prebuilds \
@@ -2152,6 +2165,25 @@ find "$STAGE/usr/share/sevyn/code-server" -type d -name prebuilds \
   -exec sh -c 'for d in "$1"/*/; do case "$d" in */linux-x64/) ;; *) rm -rf "$d" ;; esac; done' _ {} \; 2>/dev/null || true
 rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/vscode-colorize-tests" \
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/vscode-test-resolver"
+# ESP slice 2 trims (dead on SevynOS, measured on the 4.105.0
+# tarball): GitHub/Microsoft account auth + tunnel forwarding
+# (Sevyn Code signs in with Sevyn ID, never those), ipynb
+# notebooks, and the Windows-only native modules. Tree-sitter
+# grammars for languages Sevyn Code does not semantically
+# highlight here (c-sharp/ruby/java/go/cpp wasm, ~8 MB raw);
+# js/ts/tsx/css/python/rust/regex/ini stay. The ripgrep binary
+# ships unstripped.
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/github-authentication" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/microsoft-authentication" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/tunnel-forwarding" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ipynb" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/windows-registry" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/windows-process-tree" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/deviceid"
+for _wasm in tree-sitter-c-sharp tree-sitter-ruby tree-sitter-java tree-sitter-go tree-sitter-cpp; do
+  rm -f "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/tree-sitter-wasm/wasm/$_wasm.wasm"
+done
+strip --strip-all "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/ripgrep/bin/rg" 2>/dev/null || true
 # Tuned Sevyn Code defaults (IDE Slice D). The integrated terminal
 # stays the `sevyn` CLI (no Linux shell for users/developers — the
 # locked rule; git runs through the SCM panel / `sevyn` verbs, not a
@@ -4981,6 +5013,16 @@ fi
 # dedupe above only covers the lib dirs) + the top-30 stage size
 # report, so growth is visible in every Public build log long
 # before the ESP guard has to refuse a nightly.
+# ESP slice 2 trim: native node modules + toolchain binaries ship
+# unstripped (comms @livekit/rtc-node, app-build esbuild/rollup,
+# code-server .node set, hermesc). Strip the staged copies only;
+# symbol tables are dead weight in the initramfs.
+find "$STAGE/usr/share/sevyn/comms" "$STAGE/usr/share/sevyn/app-build" \
+     "$STAGE/usr/share/sevyn/code-server" \
+     -name '*.node' -type f -exec strip --strip-all {} + 2>/dev/null || true
+strip --strip-all "$STAGE/usr/share/sevyn/app-build/hermesc" 2>/dev/null || true
+find "$STAGE/usr/share/sevyn/app-build/node_modules/@esbuild" \
+     -name esbuild -type f -exec strip --strip-all {} + 2>/dev/null || true
 python3 "$ROOT/image/dedupe-stage.py" "$STAGE"
 # FINAL WPE re-proof on the exact stage that goes into cpio
 # (round 3 smoking gun: dedupe-stage used to run after the only
@@ -5021,7 +5063,94 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     || { echo "error: WPE prefix-only closure proof failed after dedupe-stage (final stage)" >&2; exit 1; }
 fi
 python3 "$ROOT/image/stage-size.py" --stage "$STAGE" --top 30
-(cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
+
+# --- ESP slice 2 packing (2026-12-26) ---------------------------------
+# The stage packs once as rootfs.cpio.zst (the system rootfs the
+# boot-only initramfs unpacks from the data slot). The boot image
+# (boot-initramfs.cpio.gz) is a minimal stage: busybox + zstd +
+# blkid + the storage-module subset + boot-init.sh as /init.
+# initramfs.cpio.gz — the name the ESP, GRUB, slots, and old
+# updaters all know — is:
+#   transition publish (no v2/image/transition.json yet): the FULL
+#     image (same bytes as rootfs.cpio.zst), trimmed to the
+#     474 MiB transition ceiling so every legacy ESP can apply it;
+#     it carries the rootfs-aware updater/installer/boot logic.
+#   boot-only publish (transition.json recorded): the BOOT image.
+#     The feed's initramfs kind then points at the retained
+#     transition full image for old updaters (make-v2-feed.py).
+# The disk image always boots the boot image from the ESP with the
+# rootfs in the data slot (Try/Install/Portable prove the boot
+# path on the stick in both publishes).
+BOOT_ONLY=0
+[ -f "$ROOT/image/transition.json" ] && BOOT_ONLY=1
+echo "ESP slice 2: boot_only=$BOOT_ONLY (transition.json $([ "$BOOT_ONLY" = 1 ] && echo present || echo absent))"
+(cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/rootfs.cpio.zst")
+echo "rootfs.cpio.zst: $(stat -c %s "$OUT/rootfs.cpio.zst") bytes"
+
+BOOT_STAGE="$BUILD_TMP/boot-stage"
+mkdir -p "$BOOT_STAGE/bin" "$BOOT_STAGE/proc" "$BOOT_STAGE/sys" \
+         "$BOOT_STAGE/dev" "$BOOT_STAGE/run" "$BOOT_STAGE/tmp" \
+         "$BOOT_STAGE/newroot" "$BOOT_STAGE/bootdata" \
+         "$BOOT_STAGE/usr/bin" "$BOOT_STAGE/usr/sbin"
+cp "$STAGE/bin/busybox" "$BOOT_STAGE/bin/busybox"
+ln -s busybox "$BOOT_STAGE/bin/sh"
+# zstd (rootfs unpack) + blkid (PARTUUID/label resolve) with their
+# library closure from the sysroot.
+python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$BOOT_STAGE" \
+  "$SYSROOT/usr/bin/zstd:/usr/bin/zstd" \
+  "$SYSROOT/usr/sbin/blkid:/usr/sbin/blkid" \
+  || { echo "error: boot stage closure (zstd/blkid) failed" >&2; exit 1; }
+# Storage-module subset, in the full manifest's dependency order.
+# Enough to see the data partition on every supported machine
+# (NVMe, AHCI/SATA, USB storage, MMC/SD, virtio-blk for QEMU,
+# Thunderbolt storage) and mount ext4. The full driver set loads
+# again from the real rootfs after switch_root.
+BOOT_MODS="nvme nvme-core nvme_core ahci libahci libata ata_piix sd_mod scsi_mod scsi_common usb-storage uas usbcore xhci-pci xhci-hcd ehci-pci ehci-hcd ohci-pci ohci-hcd mmc_block mmc_core sdhci sdhci_pci sdhci_acpi ext4 jbd2 mbcache crc32c crc32c-intel libcrc32c crc16 crc-t10dif virtio-blk virtio_blk virtio virtio_ring virtio-pci nls_iso8859-1 nls_utf8 sr_mod cdrom thunderbolt"
+BOOT_MANIFEST="$BOOT_STAGE/lib/modules/$kernel_version/sevyn-boot-modules.txt"
+mkdir -p "$(dirname "$BOOT_MANIFEST")"
+: >"$BOOT_MANIFEST"
+for _mod_path in $(cat "$STAGE/lib/modules/$kernel_version/sevyn-modules.txt"); do
+  _mod_base="$(basename "$_mod_path" .ko)"
+  case " $BOOT_MODS " in
+    *" $_mod_base "*)
+      mkdir -p "$BOOT_STAGE$(dirname "$_mod_path")"
+      cp "$STAGE$_mod_path" "$BOOT_STAGE$_mod_path"
+      echo "$_mod_path" >>"$BOOT_MANIFEST"
+      ;;
+  esac
+done
+for _need in nvme ext4; do
+  grep -q "/$_need\.ko$" "$BOOT_MANIFEST" || { echo "error: boot module subset lacks $_need (storage staging changed?)" >&2; exit 1; }
+done
+grep -Eq '/virtio[-_]blk\.ko$' "$BOOT_MANIFEST" || { echo "error: boot module subset lacks virtio-blk (QEMU data disk would be invisible)" >&2; exit 1; }
+cp "$ROOT/image/boot-init.sh" "$BOOT_STAGE/init"
+chmod 0755 "$BOOT_STAGE/init"
+grep -q "SEVYN BOOT init" "$BOOT_STAGE/init" || { echo "error: boot init missing marker" >&2; exit 1; }
+grep -q "switch_root /newroot /init" "$BOOT_STAGE/init" || { echo "error: boot init lacks switch_root" >&2; exit 1; }
+grep -q "SEVYN BOOT RECOVERY" "$BOOT_STAGE/init" || { echo "error: boot init lacks loud recovery" >&2; exit 1; }
+(cd "$BOOT_STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/boot-initramfs.cpio.gz")
+BOOT_BYTES=$(stat -c %s "$OUT/boot-initramfs.cpio.gz")
+echo "boot-initramfs.cpio.gz: $BOOT_BYTES bytes ($(wc -l <"$BOOT_MANIFEST") storage modules)"
+# Hard gate (Kevon slice-2 program): boot-only initramfs <100 MiB.
+if [ "$BOOT_BYTES" -ge 104857600 ]; then
+  echo "error: boot initramfs is $BOOT_BYTES bytes, at or over the 100 MiB hard gate" >&2
+  exit 1
+fi
+if [ "$BOOT_ONLY" = 1 ]; then
+  cp "$OUT/boot-initramfs.cpio.gz" "$OUT/initramfs.cpio.gz"
+else
+  cp "$OUT/rootfs.cpio.zst" "$OUT/initramfs.cpio.gz"
+  # Transition ceiling: the full image must apply on the legacy
+  # 1152 MiB ESP with real headroom (target <=474 MiB; the ESP
+  # formula guard below is the hard gate, this keeps the margin
+  # the transition design promised).
+  FULL_BYTES=$(stat -c %s "$OUT/initramfs.cpio.gz")
+  if [ "$FULL_BYTES" -gt 497025024 ]; then
+    echo "error: transition full initramfs is $FULL_BYTES bytes, over the 474 MiB transition ceiling — trim the stage (never weaken the ESP guard)" >&2
+    exit 1
+  fi
+  echo "transition full initramfs: $FULL_BYTES bytes (ceiling 474 MiB)"
+fi
 
 # ESP budget guard (permanent fix, 2026-12-12): the fixed
 # 535/560 MiB initramfs budgets capped one file with math that
@@ -5041,10 +5170,19 @@ python3 "$ROOT/image/check-esp-budget.py" \
 # Size-regression gate: fail if the packed initramfs grew >5 MiB
 # past the recorded baseline (deliberate baseline bump in the same
 # PR is the only way growth ships).
-python3 "$ROOT/image/stage-size.py" \
-  --initramfs "$OUT/initramfs.cpio.gz" \
-  --baseline "$ROOT/image/stage-size-baseline.json" \
-  || { echo "error: initramfs size-regression gate failed" >&2; exit 1; }
+if [ "$BOOT_ONLY" = 1 ]; then
+  # Rootfs size baseline gate (separate from the ESP/boot gates):
+  # rootfs growth is a deliberate baseline bump, never a surprise.
+  python3 "$ROOT/image/stage-size.py" \
+    --initramfs "$OUT/rootfs.cpio.zst" \
+    --baseline "$ROOT/image/rootfs-size-baseline.json" \
+    || { echo "error: rootfs size-regression gate failed" >&2; exit 1; }
+else
+  python3 "$ROOT/image/stage-size.py" \
+    --initramfs "$OUT/initramfs.cpio.gz" \
+    --baseline "$ROOT/image/stage-size-baseline.json" \
+    || { echo "error: initramfs size-regression gate failed" >&2; exit 1; }
+fi
 
 # M7: the GPT USB-boot disk image (ESP + data partition) — built
 # rootless by make-disk-image.py from the kernel + initramfs just
@@ -5062,7 +5200,8 @@ python3 "$ROOT/image/stage-size.py" \
 # flashes ship without demo media until the raw budget grows.
 python3 "$ROOT/image/make-disk-image.py" \
   --kernel "$OUT/vmlinuz" \
-  --initramfs "$OUT/initramfs.cpio.gz" \
+  --initramfs "$OUT/boot-initramfs.cpio.gz" \
+  --rootfs "$OUT/rootfs.cpio.zst" \
   --esp-mb 2048 \
   --version "$os_version" \
   --make-data-disk "$ROOT/image/make-data-disk.py" \
