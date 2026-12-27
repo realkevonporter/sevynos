@@ -11,6 +11,9 @@
 # Bumped 2026-12-26 to v0.11.0 (f09111c7, TAA temporal
 # reconstruction + DRS + benchmark profiles) for Underground
 # 1.5.1.
+# Bumped 2026-12-27 to v0.12.0 (481cd010, clustered lighting +
+# shadow atlas + probe GI/SSR + anim graph/GPU skinning +
+# nav/AI + spatial audio) for Underground 1.5.2.
 #
 # The digest is over the EXTRACTED CONTENT, not the archive bytes
 # (codeload archive bytes are not stable across fetch paths for
@@ -21,4 +24,4 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-f09111c78e97a05420b11d42f093259063453252 7c1ff9c2a5612d5178d95bf91016c356696b7bdb0f1a45a6b7280facc0959e12
+481cd01024ce2a9f65d4f15444b46a3d1ac80161 db894f294aa1cc4293871abe8c159a33ba277d241b6d8ff5ca056b245bdb8771
