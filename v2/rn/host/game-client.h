@@ -30,8 +30,11 @@
 #include <chrono>
 #include <poll.h>
 #include <string>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace sevyn {
@@ -146,22 +149,21 @@ class GameClient {
   }
 
  private:
-  std::string roundtrip(const std::string& line) const {
+  // Connect once; returns a connected fd or -1. Non-blocking
+  // connect bounded by the timeout (the GamepadClient shape):
+  // a wedged backlog never stalls an app.
+  int tryConnect() const {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-      return errorJson("game-unavailable", "Cannot reach the game service.");
+    if (fd < 0) return -1;
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socketPath_.c_str());
-    // Non-blocking connect bounded by the timeout (the
-    // GamepadClient shape): a wedged backlog never stalls an app.
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0)
-      fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     int rc = connect(fd, (sockaddr*)&addr, sizeof(addr));
     if (rc != 0 && errno != EINPROGRESS) {
       close(fd);
-      return errorJson("game-unavailable", "Cannot reach the game service.");
+      return -1;
     }
     if (rc != 0) {
       struct pollfd pfd {};
@@ -173,11 +175,84 @@ class GameClient {
           getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) != 0 ||
           soError != 0) {
         close(fd);
-        return errorJson("game-unavailable", "Cannot reach the game service.");
+        return -1;
       }
     }
-    if (flags >= 0)
-      fcntl(fd, F_SETFL, flags);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags);
+    return fd;
+  }
+
+  // Self-heal (2026-12-27 GF65: Underground 1.9/Hero 0.6 HUD
+  // "game service unreachable" all session — sevyn-gamed absent
+  // or dead-looping, so every STATUS/RENDER connect failed and
+  // the 3D surface stayed the dark-blue RN fallback while the
+  // sim ran). The init supervisor is the primary owner; this is
+  // the backstop: on connect failure the host spawns the daemon
+  // itself, flock-guarded so concurrent app hosts spawn one,
+  // rate-limited per process. Only for the default socket (or
+  // an explicit SEVYN_GAMED_BIN override, the test seam) — a
+  // custom SEVYN_GAME_SOCK test daemon is never second-guessed.
+  bool spawnDaemon() const {
+    const char* binEnv = getenv("SEVYN_GAMED_BIN");
+    bool customBin = binEnv != nullptr && binEnv[0] != '\0';
+    if (!customBin && socketPath_ != kDefaultSocketPath) return false;
+    static std::atomic<long long> lastSpawnMs{0};
+    long long nowMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    long long prev = lastSpawnMs.load();
+    if (nowMs - prev < 10000) return false;
+    if (!lastSpawnMs.compare_exchange_strong(prev, nowMs)) return false;
+    std::string lockPath = socketPath_ + ".spawn.lock";
+    int lockFd = open(lockPath.c_str(), O_CREAT | O_RDWR, 0666);
+    if (lockFd < 0) return false;
+    if (flock(lockFd, LOCK_EX | LOCK_NB) != 0) {
+      close(lockFd);
+      return true;  // another host is spawning; caller retries
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+      setsid();
+      int logFd = open("/data/logs/sevyn-gamed.log",
+                       O_CREAT | O_WRONLY | O_APPEND, 0666);
+      if (logFd < 0)
+        logFd = open("/tmp/sevyn-gamed-host.log",
+                     O_CREAT | O_WRONLY | O_APPEND, 0666);
+      int nullFd = open("/dev/null", O_RDONLY);
+      if (nullFd >= 0) dup2(nullFd, 0);
+      if (logFd >= 0) {
+        dup2(logFd, 1);
+        dup2(logFd, 2);
+      }
+      if (customBin) setenv("SEVYN_GAME_SOCK", socketPath_.c_str(), 1);
+      execl(customBin ? binEnv : "/usr/local/bin/sevyn-gamed",
+            "sevyn-gamed", (char*)nullptr);
+      _exit(127);
+    }
+    // No LOCK_UN: the child inherits lockFd across exec, so the
+    // flock stays held for the daemon's lifetime and no second
+    // host spawns a duplicate; it releases when the daemon dies.
+    close(lockFd);
+    if (pid < 0) return false;
+    // Reap the intermediate child; the daemon setsid()s away.
+    int status = 0;
+    waitpid(pid, &status, WNOHANG);
+    return true;
+  }
+
+  std::string roundtrip(const std::string& line) const {
+    int fd = tryConnect();
+    if (fd < 0 && spawnDaemon()) {
+      // Daemon binds before GPU probe, so the socket should
+      // answer within a few hundred ms; bound the wait.
+      for (int i = 0; i < 20 && fd < 0; i++) {
+        usleep(100 * 1000);
+        fd = tryConnect();
+      }
+    }
+    if (fd < 0)
+      return errorJson("game-unavailable", "Cannot reach the game service.");
     struct timeval tv {};
     tv.tv_sec = timeoutMs_ / 1000;
     tv.tv_usec = (timeoutMs_ % 1000) * 1000;

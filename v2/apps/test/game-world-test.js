@@ -61,7 +61,7 @@ check("undergroundWorld: systems + crowd counts from plan", () => {
   assert.ok(w.terrain && w.water && w.sky && w.vegetation && w.streaming);
   assert.equal(w.crowd.pedestrians, plan.pedestrians);
   assert.equal(w.crowd.vehicles, plan.vehicles);
-  assert.equal(game.GAME_VERSION, "1.9.0");
+  assert.equal(game.GAME_VERSION, "1.10.0");
   // v0.16 residency: focus/radius/budget + stable grid cells.
   assert.deepEqual(w.streaming.focus, [10, -20]);
   assert.equal(w.streaming.radius, 320);
