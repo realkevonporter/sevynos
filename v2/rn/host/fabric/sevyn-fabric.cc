@@ -1043,11 +1043,32 @@ void handleTextInputKey(
   // not a text key and falls through to the no-op below (focus
   // traversal is a gap — see sevyn-text-input.h).
   if (key == 28) {
-    // Enter: submit. The submit behavior comes from the props (the
-    // same getNonDefaultSubmitBehavior the JS submitBehavior prop
-    // feeds): blurAndSubmit blurs after the event, submit keeps the
-    // focus, newline is treated as submit (the field renders
-    // single-line — multiline layout is a gap).
+    // Enter: the submit behavior comes from the props (the same
+    // getNonDefaultSubmitBehavior the JS submitBehavior prop
+    // feeds): blurAndSubmit blurs after the event, submit keeps
+    // the focus, newline (the multiline default) inserts a line
+    // break at the caret replacing the selection (Notes scroll
+    // fix — it used to submit, so a note could not gain lines).
+    if (props->getNonDefaultSubmitBehavior() ==
+        facebook::react::SubmitBehavior::Newline) {
+      if (!canEdit)
+        return;
+      size_t lo = std::min(session->anchor, session->cursor);
+      size_t hi = std::max(session->anchor, session->cursor);
+      session->text.erase(lo, hi - lo);
+      if ((int)utf8CodePointCount(session->text) >= props->maxLength) {
+        session->cursor = lo;
+        session->anchor = lo;
+        commitTextEdit(impl, *node, *session);
+        return;
+      }
+      session->text.insert(lo, 1, '\n');
+      session->cursor = lo + 1;
+      session->anchor = session->cursor;
+      fireKeyPress(*node, "\n", session->eventCount + 1);
+      commitTextEdit(impl, *node, *session);
+      return;
+    }
     fireTextInputEvent(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onSubmitEditing);
@@ -1106,12 +1127,38 @@ void handleTextInputKey(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onChange);
     modified = true;
-  } else if (key == 105 || key == 106 || key == 102 || key == 107) {
+  } else if (key == 105 || key == 106 || key == 102 || key == 107 ||
+             key == 103 || key == 108 || key == 104 || key == 109) {
     // Caret movement: Shift extends the selection from the anchor,
     // Ctrl jumps by word (Home/End: value start/end), plain arrows
-    // collapse a selection to its edge before moving.
+    // collapse a selection to its edge before moving. Multiline
+    // Up/Down (103/108) and PageUp/PageDown (104/109) move by
+    // visual wrapped lines via the mount's last paint (Notes
+    // scroll fix — they were unhandled, so the caret could not
+    // leave the first screenful by keyboard); multiline Home/End
+    // are line start/end, Ctrl+Home/End the document's. The
+    // mount's caret-follow scrolls the field to the new caret.
     size_t target = session->cursor;
-    if (key == 102)
+    if (key == 103 || key == 108 || key == 104 || key == 109) {
+      if (!props->multiline || !impl.delegate)
+        return;
+      int delta = key == 103 ? -1 : key == 108 ? 1 : key == 104 ? -10 : 10;
+      size_t cursorCp =
+          utf8CodePointIndexForByteOffset(session->text, session->cursor);
+      auto moved = impl.delegate->textInputLineMove(*focused, cursorCp, delta);
+      if (!moved)
+        return;
+      target = utf8ByteOffsetForCodePoint(session->text, *moved);
+    } else if (key == 102 && props->multiline && !ctrl && !meta) {
+      target = session->text.rfind('\n', session->cursor == 0
+                                            ? std::string::npos
+                                            : session->cursor - 1);
+      target = target == std::string::npos ? 0 : target + 1;
+    } else if (key == 107 && props->multiline && !ctrl && !meta) {
+      target = session->text.find('\n', session->cursor);
+      if (target == std::string::npos)
+        target = session->text.size();
+    } else if (key == 102)
       target = 0;
     else if (key == 107)
       target = session->text.size();
