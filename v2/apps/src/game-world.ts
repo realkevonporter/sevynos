@@ -280,7 +280,10 @@ export function heroWorld(opts: {
     v: 1,
     tier: worldQualityForTier(opts.tier).tier,
     time: opts.time,
-    terrain: { seed: 11, size: 240, amplitude: 16, center: [x, z - 40], chunks: 2 },
+    // Backdrop only: low hills far behind the arena. The old
+    // amplitude-16 terrain centered z-40 buried the arena and
+    // fighters on the v0.16+ daemon (screenshot-proven).
+    terrain: { seed: 11, size: 240, amplitude: 3, center: [x, z - 110], chunks: 2 },
     sky: {
       timeHours: opts.timeHours ?? 16.5,
       latitude: 41.76,

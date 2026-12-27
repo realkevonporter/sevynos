@@ -96,7 +96,7 @@ test("clearing a wave advances and heals", () => {
 });
 
 test("0.2.0 archetypes: brute tanky/slow, skirmisher fast/frail", () => {
-  assert.equal(HERO_VERSION, "0.5.0");
+  assert.equal(HERO_VERSION, "0.6.0");
   assert.equal(archetypeFor(2, 3), "brute");
   assert.equal(archetypeFor(1, 2), "skirmisher");
   const wave = spawnWave(3);
