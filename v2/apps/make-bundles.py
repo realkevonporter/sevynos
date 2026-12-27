@@ -1045,13 +1045,15 @@ def main():
 
         if args.underground_hbc:
             # Standalone Store app (2026-12-26): Sevyn
-            # Underground 1.3.0 build 5 — original night street
-            # racer + Hartford real-map free-roam (OSM/SRTM,
-            # streaming GLB cells, engine pin 9fc3ee85 v0.9.0
-            # physics/streaming) —
+            # Underground 1.4.0 build 6 — 12-point realism pass
+            # (engine v0.10.0, pin 59a5c88b): detailed hero
+            # cars/wheels + LOD variants, shadow spots, wet-road
+            # tune, adaptive quality profiles, Hartford PBR
+            # streaming cells — original night street racer +
+            # Hartford real-map free-roam (OSM/SRTM) —
             # racer (Fabric src/underground/): building realism
             # pass (6 facade styles x 4 height tiers, storefronts,
-            # depth geometry; engine v0.8.0), free-roam
+            # depth geometry), free-roam
             # procedural city, circuit/sprint/drift/drag with AI
             # + traffic, garage customization, career economy
             # (in-game credits, local save via sevyn settings),
@@ -1069,8 +1071,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.3.0",
-                "build": 5,
+                "version": "1.4.0",
+                "build": 6,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1125,11 +1127,12 @@ def main():
                         f"underground asset-manifest {name} hash "
                         f"mismatch (re-cook with sevyn-cook)")
                 model_assets[entry["path"]] = data
-            # 58 procedural city models + 131 Hartford streaming
-            # cells (generate-hartford.py) + asset manifest.
-            if len(model_assets) != 190:
+            # 70 procedural city models (58 hero + 12 car/wheel
+            # LOD) + 131 Hartford streaming cells
+            # (generate-hartford.py) + asset manifest.
+            if len(model_assets) != 202:
                 raise SystemExit(
-                    f"underground models: expected 189 + manifest, "
+                    f"underground models: expected 201 + manifest, "
                     f"found {len(model_assets) - 1} models")
             hartford_json = (assets_dir / "hartford.json").read_bytes()
             hartford_doc = json.loads(hartford_json)

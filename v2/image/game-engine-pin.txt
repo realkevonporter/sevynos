@@ -6,7 +6,8 @@
 # from the fetched tree. Extracted from sevynos@ec6534ab
 # (#774/#775) on 2026-12-25; platform integration (Fabric
 # SevynGameView, host game client, gamepad/rumble, Runner app,
-# image staging) stays in sevynos.
+# image staging) stays in sevynos. Bumped 2026-12-26 to
+# v0.10.0 (59a5c88b, all-12 realism) for Underground 1.4.0.
 #
 # The digest is over the EXTRACTED CONTENT, not the archive bytes
 # (codeload archive bytes are not stable across fetch paths for
@@ -17,4 +18,4 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-9fc3ee856a10a56dfa582da88818dc799225e202 77bfe62236aa7531cbb5f25b6d130e02417d62e1d44e587621cd19b7d4dc07ce
+59a5c88b95b13c634f368016876c37aba9195c99 ed53a735950de4fbc5cdd1bd611b4ce78af42a595b512d9fe5099a0240555dda

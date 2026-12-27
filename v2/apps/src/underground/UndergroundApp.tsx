@@ -34,6 +34,8 @@ import { GamepadButton, getGamepads, hasGamepadPermission, rumbleGamepad } from 
 import {
   APP_ID,
   BoxIndex,
+  ENGINE_VERSION,
+  GAME_VERSION,
   CARS,
   EVENTS,
   NEONS,
@@ -44,6 +46,7 @@ import {
   UPGRADE_PRICES,
   WHEEL_STYLES,
   applyRaceResult,
+  applyRealismLights,
   applyUpgrades,
   buildStaticInstances,
   buyCar,
@@ -59,6 +62,7 @@ import {
   minimapPoint,
   modelPath,
   netCarInstances,
+  netCarPose,
   newCareer,
   nightLights,
   nightSkyQuads,
@@ -67,21 +71,30 @@ import {
   orbitCameraFor,
   packNetCar,
   playerRacer,
+  qualityTier,
+  recordAdaptiveBenchmark,
+  resolveAdaptiveProfile,
   racePositions,
   racerProgress,
   resetToRoad,
   routeForMode,
   serializeCareer,
   setupFor,
+  shadowSpotPlan,
   stepRace,
   stepRoam,
   unpackNetCar,
+  vehiclePose,
+  type AdaptiveProfileComponents,
   type CameraRig,
+  type CarVisual,
   type Career,
   type NetCarState,
   type RaceEvent,
   type RaceState,
   type RoamState,
+  type Vehicle,
+  type VehiclePose,
 } from "./game";
 import {
   HARTFORD_ATTRIBUTION,
@@ -137,6 +150,40 @@ function loadCareer(): Promise<Career> {
     .catch(() => newCareer());
 }
 
+/** Adaptive-profile cache-key components from a sevyn-gamed
+ * STATUS reply + the resolution actually rendered. Driver
+ * version and refresh rate are not obtainable in-app today
+ * (STATUS carries backend/device/deviceType/software +
+ * adaptive/effectiveQuality/frameMsEma; the host exposes no
+ * display-mode API), so they key as explicit "unknown" —
+ * never a fabricated value. If either becomes obtainable,
+ * filling it in changes the key and re-benchmarks, which is
+ * exactly the invalidation rule. */
+function profileComponents(
+  reply: {
+    backend?: string;
+    device?: string;
+    deviceType?: string;
+    software?: boolean;
+  },
+  width: number,
+  height: number,
+): AdaptiveProfileComponents {
+  return {
+    hardware: [
+      reply.device ?? "unknown",
+      reply.deviceType ?? "unknown",
+      reply.backend ?? "unknown",
+      reply.software ? "software" : "gpu",
+    ].join("|"),
+    gameVersion: GAME_VERSION,
+    engineVersion: ENGINE_VERSION,
+    driver: "unknown",
+    resolution: `${Math.round(width)}x${Math.round(height)}`,
+    refreshRate: "unknown",
+  };
+}
+
 export function UndergroundApp(): React.ReactElement {
   const { width, height } = useWindowDimensions();
   const sizeRef = React.useRef({ width, height });
@@ -179,6 +226,14 @@ export function UndergroundApp(): React.ReactElement {
   const padIndexRef = React.useRef<number | null>(null);
   const staticCenterRef = React.useRef<{ x: number; z: number } | null>(null);
   const staticDirtyRef = React.useRef(true);
+  // Previous-frame poses for the velocity buffer (motion
+  // blur): per dynamic car key + camera + LAN remote.
+  const prevPoseRef = React.useRef<Map<string, VehiclePose>>(new Map());
+  const prevCameraRef = React.useRef<{
+    eye: [number, number, number];
+    target: [number, number, number];
+  } | null>(null);
+  const prevRemotePoseRef = React.useRef<VehiclePose | null>(null);
   const timeRef = React.useRef(0);
   const pausedRef = React.useRef(false);
   const [paused, setPaused] = React.useState(false);
@@ -213,6 +268,24 @@ export function UndergroundApp(): React.ReactElement {
       ).catch(() => "");
     }, 400);
   }, []);
+
+  /** Car instances with last frame's pose attached as
+   * prevPos/prevRot* (motion blur) and a distance LOD pick.
+   * The player/garage car passes no lodDistance = hero. */
+  const carWithPrev = React.useCallback(
+    (
+      key: string,
+      vehicle: Vehicle,
+      visual: CarVisual,
+      lodDistance?: number,
+    ): MeshInstance[] => {
+      const prev = prevPoseRef.current.get(key);
+      const instances = carInstances(vehicle, visual, { prev, lodDistance });
+      prevPoseRef.current.set(key, vehiclePose(vehicle));
+      return instances;
+    },
+    [],
+  );
 
   const playSound = React.useCallback((sound: SoundName, force = false) => {
     const career = careerRef.current;
@@ -505,9 +578,17 @@ export function UndergroundApp(): React.ReactElement {
         focusVehicle = roam.vehicle;
         camera = chaseCamera(cameraRigRef.current, roam.vehicle, dt, cameraModeRef.current);
         dynamic = [
-          ...carInstances(roam.vehicle, { car: roam.car, setup: roam.setup }),
-          ...roam.traffic.flatMap((t) =>
-            carInstances(t.vehicle, { car: t.car, setup: t.setup }),
+          ...carWithPrev("player", roam.vehicle, {
+            car: roam.car,
+            setup: roam.setup,
+          }),
+          ...roam.traffic.flatMap((t, i) =>
+            carWithPrev(
+              `traffic-${i}`,
+              t.vehicle,
+              { car: t.car, setup: t.setup },
+              Math.hypot(t.vehicle.x - roam.vehicle.x, t.vehicle.z - roam.vehicle.z),
+            ),
           ),
         ];
         // Event + garage arches.
@@ -560,7 +641,7 @@ export function UndergroundApp(): React.ReactElement {
         focusVehicle = h.vehicle;
         camera = chaseCamera(cameraRigRef.current, h.vehicle, dt, cameraModeRef.current);
         dynamic = [
-          ...carInstances(h.vehicle, { car: h.car, setup: h.setup }),
+          ...carWithPrev("player", h.vehicle, { car: h.car, setup: h.setup }),
           ...hartfordPropInstances(h),
         ];
       } else if (currentScreen === "race" && raceRef.current && !pausedRef.current) {
@@ -594,11 +675,29 @@ export function UndergroundApp(): React.ReactElement {
         focusVehicle = player.vehicle;
         camera = chaseCamera(cameraRigRef.current, player.vehicle, dt, cameraModeRef.current);
         dynamic = [
-          ...race.racers.flatMap((r) =>
-            carInstances(r.vehicle, { car: r.car, setup: r.setup }),
+          ...race.racers.flatMap((r, i) =>
+            carWithPrev(
+              r.isPlayer ? "player" : `racer-${i}`,
+              r.vehicle,
+              { car: r.car, setup: r.setup },
+              r.isPlayer
+                ? undefined
+                : Math.hypot(
+                    r.vehicle.x - player.vehicle.x,
+                    r.vehicle.z - player.vehicle.z,
+                  ),
+            ),
           ),
-          ...race.traffic.flatMap((t) =>
-            carInstances(t.vehicle, { car: t.car, setup: t.setup }),
+          ...race.traffic.flatMap((t, i) =>
+            carWithPrev(
+              `traffic-${i}`,
+              t.vehicle,
+              { car: t.car, setup: t.setup },
+              Math.hypot(
+                t.vehicle.x - player.vehicle.x,
+                t.vehicle.z - player.vehicle.z,
+              ),
+            ),
           ),
         ];
         const gate = race.route[player.gate];
@@ -641,7 +740,10 @@ export function UndergroundApp(): React.ReactElement {
           currentScreen === "garage" ? 8.5 : 11,
           2.8,
         );
-        dynamic = carInstances(roam.vehicle, { car: roam.car, setup: roam.setup });
+        dynamic = carWithPrev("player", roam.vehicle, {
+          car: roam.car,
+          setup: roam.setup,
+        });
       }
 
       // LAN sync (~20 Hz): send our car, poll the remote.
@@ -708,7 +810,20 @@ export function UndergroundApp(): React.ReactElement {
         }
       }
       if (remoteRef.current && (currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford")) {
-        dynamic = [...dynamic, ...netCarInstances(remoteRef.current)];
+        const remote = remoteRef.current;
+        dynamic = [
+          ...dynamic,
+          ...netCarInstances(remote, {
+            prev: prevRemotePoseRef.current ?? undefined,
+            lodDistance: Math.hypot(
+              remote.x - focusVehicle.x,
+              remote.z - focusVehicle.z,
+            ),
+          }),
+        ];
+        prevRemotePoseRef.current = netCarPose(remote);
+      } else if (!remoteRef.current) {
+        prevRemotePoseRef.current = null;
       }
 
       // Audio bed: music in menus, engine bands while driving.
@@ -796,7 +911,31 @@ export function UndergroundApp(): React.ReactElement {
             (currentScreen !== "hartford" &&
               Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38);
           const quality = career.wetQuality ?? 1;
+          const tier = qualityTier(quality);
           const driving = currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford";
+          // Previous camera for the velocity buffer: the world
+          // smears, the car (moving with the camera) stays
+          // sharp. A big jump is a screen/teleport cut, not
+          // motion — drop prev then.
+          const prevCamera = prevCameraRef.current;
+          if (
+            prevCamera &&
+            Math.hypot(
+              prevCamera.eye[0] - camera.eye[0],
+              prevCamera.eye[1] - camera.eye[1],
+              prevCamera.eye[2] - camera.eye[2],
+            ) <= 25
+          ) {
+            camera = {
+              ...camera,
+              prevEye: prevCamera.eye,
+              prevTarget: prevCamera.target,
+            };
+          }
+          prevCameraRef.current = {
+            eye: [...camera.eye] as [number, number, number],
+            target: [...camera.target] as [number, number, number],
+          };
           const payload = frameJson(
             [
               ...nightSkyQuads(w, h),
@@ -816,8 +955,30 @@ export function UndergroundApp(): React.ReactElement {
             dynamic,
             camera,
             currentScreen === "hartford"
-              ? hartfordLights(ensureHartford(), timeRef.current, quality)
-              : nightLights(city, focusVehicle, timeRef.current, quality),
+              ? // Hartford rig + the same explicit wet-night
+                // wiring: tier/adaptive, clearcoat, height fog,
+                // ground plane at the car's terrain height,
+                // headlight shadow spots by tier. (No
+                // streetlight data in the Hartford rig, so the
+                // streetlight share of the budget is unused
+                // there — landmark pools are points, and point
+                // cube shadows are not implemented.)
+                applyRealismLights(
+                  hartfordLights(ensureHartford(), timeRef.current, quality),
+                  {
+                    tier,
+                    frameIndex: tickCount,
+                    groundY: focusVehicle.y - 0.42,
+                    shadowHeadlightSpots: shadowSpotPlan(tier).headlights,
+                  },
+                )
+              : nightLights(
+                  city,
+                  focusVehicle,
+                  timeRef.current,
+                  quality,
+                  tickCount,
+                ),
             needStatic
               ? {
                   id: staticId,
@@ -841,6 +1002,44 @@ export function UndergroundApp(): React.ReactElement {
             setSurface({ wgpu: false, label });
             setPresentText("Present: unavailable — " + label);
             presentRectRef.current = "";
+          }
+          // Adaptive profile cache (~every 5 s): resolve the
+          // key from STATUS + rendered resolution; any
+          // component change invalidates and re-benchmarks
+          // (daemon adaptive walk from the tier ceiling), and
+          // the settled effectiveQuality/EMA snapshot is
+          // persisted in the career save. Persist only on
+          // invalidation or a materially changed benchmark.
+          if (reply.ok && tickCount % 300 === 30) {
+            try {
+              const status = Sevyn.gameSurfaceStatus() as {
+                ok: boolean;
+                backend?: string;
+                device?: string;
+                deviceType?: string;
+                software?: boolean;
+                frameMsEma?: number;
+                effectiveQuality?: Record<string, unknown>;
+              };
+              if (status.ok) {
+                const components = profileComponents(status, w, h);
+                const { cacheHit } = resolveAdaptiveProfile(
+                  career,
+                  components,
+                );
+                const recorded = recordAdaptiveBenchmark(
+                  career,
+                  components,
+                  {
+                    effectiveQuality: status.effectiveQuality ?? null,
+                    frameMsEma: status.frameMsEma ?? null,
+                  },
+                );
+                if (!cacheHit || recorded) saveCareer();
+              }
+            } catch {
+              // Status poll is best-effort; rendering continues.
+            }
           }
         } catch (e) {
           const label = surfaceLabel({
@@ -1081,9 +1280,17 @@ export function UndergroundApp(): React.ReactElement {
             },
           },
           {
-            label: `Wet night realism: ${(career.wetQuality ?? 1) > 0 ? "On (rain, wet reflections, bloom, full street detail)" : "Off (dry, faster, nearer props only)"}`,
+            label: `Wet night realism: ${
+              qualityTier(career.wetQuality) === 0
+                ? "Off (dry, tier 0, faster, nearer props only)"
+                : qualityTier(career.wetQuality) === 2
+                  ? "High (wet, tier 2: full SSAO/planar, 4 shadow spots)"
+                  : "On (wet, tier 1: rain, reflections, bloom, full street detail)"
+            }`,
             action: () => {
-              career.wetQuality = (career.wetQuality ?? 1) > 0 ? 0 : 1;
+              // Cycle 1 (default) -> 2 (high) -> 0 (dry) -> 1.
+              career.wetQuality = (qualityTier(career.wetQuality) + 1) % 3;
+              staticDirtyRef.current = true;
               saveCareer();
               setFrame((f) => f + 1);
             },
