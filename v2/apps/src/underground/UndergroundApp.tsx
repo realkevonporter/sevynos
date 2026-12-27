@@ -20,7 +20,6 @@ import {
 import { SevynGameView } from "sevyn-game-view";
 import {
   SOUND_DURATIONS,
-  frameJson,
   generateCity,
   parseSessionCode,
   soundAssetPath,
@@ -31,6 +30,7 @@ import {
   type VehicleInput,
 } from "@sevynos/game-engine";
 import { GamepadButton, getGamepads, hasGamepadPermission, rumbleGamepad } from "./gamepad";
+import { frameJsonWithWorld, undergroundWorld, worldLabel } from "../game-world";
 import {
   APP_ID,
   BoxIndex,
@@ -58,6 +58,7 @@ import {
   cityCollisionBoxes,
   createRace,
   createRoam,
+  crowdTrafficPlan,
   cycleAdaptiveMode,
   resolveAdaptiveKnobs,
   storeDamage,
@@ -234,6 +235,7 @@ export function UndergroundApp(): React.ReactElement {
     "Present: SHM fallback (direct swapchain starts in race/roam)",
   );
   const presentRef = React.useRef("shm");
+  const [worldText, setWorldText] = React.useState("world: probing daemon…");
   // Display truth for the adaptive profile + DRS target,
   // refreshed on the ~5 s status poll; baseline until then.
   const displayRef = React.useRef(readDisplayInfo());
@@ -1003,7 +1005,7 @@ export function UndergroundApp(): React.ReactElement {
             eye: [...camera.eye] as [number, number, number],
             target: [...camera.target] as [number, number, number],
           };
-          const payload = frameJson(
+          const payload = frameJsonWithWorld(
             [
               ...nightSkyQuads(w, h),
               ...rainQuads(
@@ -1021,6 +1023,18 @@ export function UndergroundApp(): React.ReactElement {
             h,
             dynamic,
             camera,
+            // v0.15 world protocol: daemon-rendered terrain/
+            // water/sky/vegetation/crowd around the city
+            // meshes. Pre-v0.15 daemon ignores it; HUD label
+            // (worldLabel) says knob-mirror fallback then.
+            // Knob mirrors stay sim truth (terrainHeightAt).
+            undergroundWorld({
+              tier,
+              time: timeRef.current,
+              center: [focusVehicle.x, focusVehicle.z],
+              pedestrians: crowdTrafficPlan(tier).pedestrians,
+              vehicles: crowdTrafficPlan(tier).vehicles,
+            }),
             currentScreen === "hartford"
               ? // Hartford rig + the same explicit wet-night
                 // wiring: tier/adaptive, clearcoat, height fog,
@@ -1063,6 +1077,7 @@ export function UndergroundApp(): React.ReactElement {
             staticId,
           );
           const reply = Sevyn.gameRender(SURFACE_ID, payload);
+          if (tickCount % 120 === 1) setWorldText(worldLabel(reply));
           if (reply.ok) {
             staticDirtyRef.current = false;
             staticIdRef.current = staticId;
@@ -1722,6 +1737,7 @@ export function UndergroundApp(): React.ReactElement {
         </Text>
         <Text style={{ fontSize: 11, color: MUTED }}>{surface.label}</Text>
         <Text style={{ fontSize: 11, color: MUTED }}>{presentText}</Text>
+        <Text style={{ fontSize: 11, color: MUTED }}>{worldText}</Text>
         {audioRef.current.unavailable ? (
           <Text style={{ fontSize: 11, color: "#fbbf24" }}>
             Sound unavailable ({audioRef.current.unavailable})

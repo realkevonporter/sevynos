@@ -11,12 +11,12 @@ import * as React from "react";
 import { Pressable, Text, useWindowDimensions, View } from "react-native";
 import { SevynGameView } from "sevyn-game-view";
 import {
-  frameJson,
   modelAssetPath,
   surfaceLabel,
   type MeshInstance,
 } from "@sevynos/game-engine";
 import { GamepadButton, getGamepads, hasGamepadPermission } from "./gamepad";
+import { frameJsonWithWorld, heroWorld, worldLabel } from "../game-world";
 import {
   HERO_VERSION,
   NO_HERO_INPUT,
@@ -24,7 +24,9 @@ import {
   blendCinematic,
   cinematicFrame,
   fighterPose,
+  clothSway,
   newHero,
+  ragdollBlend,
   restartHero,
   stepHero,
   type HeroInput,
@@ -42,6 +44,7 @@ export function HeroApp(): React.ReactElement {
   const staticSentRef = React.useRef(false);
   const [, setFrame] = React.useState(0);
   const [surface, setSurface] = React.useState("Present: probing sevyn-gamed…");
+  const [worldText, setWorldText] = React.useState("world: probing daemon…");
 
   React.useEffect(() => {
     try {
@@ -159,12 +162,25 @@ export function HeroApp(): React.ReactElement {
               : [0.5, 0.18, 0.2],
           );
         }
-        const payload = frameJson(
+        const payload = frameJsonWithWorld(
           [],
           w,
           h,
           dynamic,
           camera,
+          // v0.15 world protocol: daemon character/ragdoll/
+          // cloth actors + terrain/sky stage. Pre-v0.15
+          // daemon ignores it; worldLabel says so in HUD.
+          heroWorld({
+            tier: 1,
+            time: state.time,
+            heroPos: [state.player.x, 0, state.player.z],
+            ragdollBlend: Math.max(
+              0,
+              ...state.foes.map((f) => ragdollBlend(f, 1)),
+            ),
+            clothWind: [3 + clothSway(state.player, state.time, 1) * 4, 0, 1],
+          }),
           {
             sun: {
               dir: [0.4, 0.75, 0.35],
@@ -202,6 +218,7 @@ export function HeroApp(): React.ReactElement {
           STATIC_ID,
         );
         const reply = Sevyn.gameRender(SURFACE_ID, payload);
+        if (tickCount % 120 === 1) setWorldText(worldLabel(reply));
         if (reply.ok) {
           staticSentRef.current = true;
           if (tickCount % 120 === 1) {
@@ -346,7 +363,7 @@ export function HeroApp(): React.ReactElement {
           </Text>
         ) : null}
         <Text style={{ fontSize: 10, color: "#94a3b8", marginTop: 4 }}>
-          Proof build: procedural fighters/poses, archetype AI (feints/parries/poise), root-motion strikes. {surface}
+          Proof build: procedural fighters/poses, archetype AI (feints/parries/poise), root-motion strikes. {surface} · {worldText}
         </Text>
         {state.phase === "defeat" ? (
           <Pressable
