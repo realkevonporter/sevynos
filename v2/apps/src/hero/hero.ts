@@ -10,7 +10,7 @@
 // animation clips yet); AI is a state machine, not behaviour
 // trees. Labelled in-app.
 
-export const HERO_VERSION = "0.7.0";
+export const HERO_VERSION = "0.8.0";
 export const ARENA_RADIUS = 15.2;
 
 export interface Fighter {

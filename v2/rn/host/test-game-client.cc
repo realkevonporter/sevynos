@@ -74,6 +74,24 @@ int main() {
   setenv("FAKE_GAMED_COUNT", countFile.c_str(), 1);
   setenv("SEVYN_GAMED_BIN", fakeBin.c_str(), 1);
 
+  // Supervisor alive (pidfile = this process): host must NOT
+  // spawn a duplicate; honest unreachable, zero spawns.
+  std::string pidFile = std::string(dir) + "/supervisor.pid";
+  f = fopen(pidFile.c_str(), "w");
+  fprintf(f, "%ld\n", (long)getpid());
+  fclose(f);
+  setenv("SEVYN_GAMED_SUPERVISOR_PIDFILE", pidFile.c_str(), 1);
+  {
+    GameClient guarded(sock, 200);
+    std::string r = guarded.status();
+    check(r.find("\"ok\":false") != std::string::npos,
+          "supervisor alive: no duplicate spawn, honest unreachable");
+    struct stat st0 {};
+    check(stat(countFile.c_str(), &st0) != 0,
+          "supervisor alive: zero spawns");
+  }
+  unsetenv("SEVYN_GAMED_SUPERVISOR_PIDFILE");
+
   // Daemon absent: status() spawns it and succeeds.
   GameClient client(sock, 1000);
   std::string reply = client.status();

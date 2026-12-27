@@ -198,6 +198,36 @@ class GameClient {
     const char* binEnv = getenv("SEVYN_GAMED_BIN");
     bool customBin = binEnv != nullptr && binEnv[0] != '\0';
     if (!customBin && socketPath_ != kDefaultSocketPath) return false;
+    // Supervisor-owned respawn (2026-12-27 layer three): the
+    // init supervisor writes its pid to
+    // /run/sevyn-gamed-supervisor.pid. The busybox flock applet
+    // is not guaranteed in the image, so the flock below cannot
+    // exclude the supervisor — a host-spawned duplicate steals
+    // the socket path (daemon unlinks before bind) and if it
+    // dies the supervisor's daemon is listening on an unlinked
+    // inode, unreachable forever. If the supervisor is alive it
+    // owns respawn (<=5s backoff); never spawn a duplicate.
+    // Return true so the caller retries connect while it
+    // respawns. SEVYN_GAMED_SUPERVISOR_PIDFILE is the test seam.
+    {
+      const char* pidEnv = getenv("SEVYN_GAMED_SUPERVISOR_PIDFILE");
+      if (customBin && (pidEnv == nullptr || pidEnv[0] == '\0')) {
+        // test seam without pidfile: fall through to spawn
+      } else {
+      const char* pidPath =
+          (pidEnv != nullptr && pidEnv[0] != '\0')
+              ? pidEnv
+              : "/run/sevyn-gamed-supervisor.pid";
+      FILE* pf = fopen(pidPath, "r");
+      if (pf != nullptr) {
+        long supPid = 0;
+        bool read = fscanf(pf, "%ld", &supPid) == 1;
+        fclose(pf);
+        if (read && supPid > 1 && kill((pid_t)supPid, 0) == 0)
+          return true;
+      }
+      }
+    }
     static std::atomic<long long> lastSpawnMs{-10000};  // steady_clock epoch is boot: 0 would block spawns in first 10s
     long long nowMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(
