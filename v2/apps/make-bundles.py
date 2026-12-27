@@ -1092,8 +1092,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.8.0",
-                "build": 12,
+                "version": "1.9.0",
+                "build": 13,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1192,8 +1192,8 @@ def main():
             manifest = {
                 "id": "hero",
                 "name": "Sevyn Hero",
-                "version": "0.4.0",
-                "build": 4,
+                "version": "0.5.0",
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#38bdf8",
                 "glyph": "H",

@@ -1023,11 +1023,10 @@ export function UndergroundApp(): React.ReactElement {
             h,
             dynamic,
             camera,
-            // v0.15 world protocol: daemon-rendered terrain/
-            // water/sky/vegetation/crowd around the city
-            // meshes. Pre-v0.15 daemon ignores it; HUD label
-            // (worldLabel) says knob-mirror fallback then.
-            // Knob mirrors stay sim truth (terrainHeightAt).
+            // v0.16 world protocol: daemon world + streaming
+            // residency cells around the vehicle focus. No
+            // synced actor: no vehicle actor kind yet. HUD
+            // label reports only reply-proven state.
             undergroundWorld({
               tier,
               time: timeRef.current,

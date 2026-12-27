@@ -1,6 +1,6 @@
 "use strict";
-// World-protocol consumption tests (Underground 1.8.0 /
-// Hero 0.4.0): payload carries the world object with the
+// World-protocol consumption tests (Underground 1.9.0 /
+// Hero 0.5.0): payload carries the world object with the
 // expected systems/actors, and worldLabel stays honest in
 // all three states (daemon stats / ignored / no daemon).
 // Bundled with esbuild like underground-test.js; engine TS
@@ -61,7 +61,18 @@ check("undergroundWorld: systems + crowd counts from plan", () => {
   assert.ok(w.terrain && w.water && w.sky && w.vegetation && w.streaming);
   assert.equal(w.crowd.pedestrians, plan.pedestrians);
   assert.equal(w.crowd.vehicles, plan.vehicles);
-  assert.equal(game.GAME_VERSION, "1.8.0");
+  assert.equal(game.GAME_VERSION, "1.9.0");
+  // v0.16 residency: focus/radius/budget + stable grid cells.
+  assert.deepEqual(w.streaming.focus, [10, -20]);
+  assert.equal(w.streaming.radius, 320);
+  assert.equal(w.streaming.budgetMb, 384);
+  assert.ok(w.streaming.cells.length > 10);
+  assert.ok(w.streaming.cells.every((c) => c.id > 0 && c.bytes > 0));
+  const again = world.undergroundWorld({ tier: 1, time: 4, center: [10, -20] });
+  assert.deepEqual(
+    again.streaming.cells.map((c) => c.id),
+    w.streaming.cells.map((c) => c.id),
+  );
 });
 
 check("heroWorld: character/ragdoll/cloth actors", () => {
@@ -71,6 +82,9 @@ check("heroWorld: character/ragdoll/cloth actors", () => {
     heroPos: [0, 0, 0],
     ragdollBlend: 0.5,
     clothWind: [4, 0, 1],
+    seq: 42,
+    heroVel: [1, 0, 2],
+    cinematic: world.heroIntroCinematic(2, 1.9),
   });
   assert.deepEqual(
     w.actors.map((a) => a.kind),
@@ -78,6 +92,19 @@ check("heroWorld: character/ragdoll/cloth actors", () => {
   );
   assert.equal(w.actors[1].blend, 0.5);
   assert.deepEqual(w.actors[2].wind, [4, 0, 1]);
+  // v0.16 sync ids/seq/vel + cinematic tracks + residency.
+  assert.deepEqual(
+    w.actors.map((a) => a.id),
+    ["hero", "hero-ragdoll", "hero-cloth"],
+  );
+  assert.ok(w.actors.every((a) => a.seq === 42));
+  assert.deepEqual(w.actors[0].vel, [1, 0, 2]);
+  assert.equal(w.cinematic.duration, 6.5);
+  assert.equal(w.cinematic.prevT, 1.9);
+  assert.equal(w.cinematic.camera.length, 4);
+  assert.ok(w.cinematic.subtitles.length && w.cinematic.events.length);
+  assert.ok(w.cinematic.audio.length && w.cinematic.anim.length);
+  assert.equal(w.streaming.cells.length, 1);
 });
 
 check("frameJsonWithWorld: payload carries world + camera", () => {
@@ -103,6 +130,19 @@ check("worldLabel honesty: stats / ignored / no daemon", () => {
       world: { v: 1, tier: 1, terrainTris: 100, crowdPedestrians: 5, crowdVehicles: 2 },
     }),
     /daemon world tier 1: terrain 100 tris \+ crowd 5p\/2v/,
+  );
+  assert.match(
+    world.worldLabel({
+      ok: true,
+      world: {
+        v: 1,
+        tier: 1,
+        residentCells: 9,
+        actorsTracked: 3,
+        cinematicWeight: 0.5,
+      },
+    }),
+    /resident 9 cells \+ sync 3 tracked \+ cinematic 50%/,
   );
   assert.match(world.worldLabel({ ok: true }), /knob-mirror fallback/);
   assert.match(world.worldLabel(null), /RN fallback/);
