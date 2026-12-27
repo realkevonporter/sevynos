@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <atomic>
+#include <chrono>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -62,7 +64,40 @@ class GameClient {
                       int timeoutMs = kDefaultTimeoutMs)
       : socketPath_(std::move(socketPath)), timeoutMs_(timeoutMs) {}
 
-  std::string status() const { return roundtrip("STATUS"); }
+  // Frame stats + adaptive knobs (2026-12-26): the host measures
+  // every RENDER roundtrip (EMA ms, count, errors) and exposes
+  // them, plus the user/app adaptive knobs, merged into the
+  // daemon STATUS reply as host* fields. The daemon's own
+  // frameMsEma/effectiveQuality stay untouched; apps and Sevyn
+  // Code read both and label provenance. Knobs are advisory to
+  // apps (lights.quality ceiling + adaptive walk) — the host
+  // never rewrites an app's draw-list.
+  void setAdaptiveKnobs(int ceilingTier, bool adaptive,
+                        double targetFrameMs) {
+    ceilingTier_.store(ceilingTier < 0 ? 0 : ceilingTier > 2 ? 2 : ceilingTier);
+    adaptive_.store(adaptive);
+    targetFrameMsX10_.store((int)(targetFrameMs * 10.0));
+  }
+  double hostFrameMsEma() const {
+    return frameMsEmaX100_.load() / 100.0;
+  }
+  std::string status() const {
+    std::string reply = roundtrip("STATUS");
+    if (reply.size() < 2 || reply.back() != '}')
+      return reply;
+    char extra[320];
+    snprintf(extra, sizeof(extra),
+             ",\"hostFrameMsEma\":%.2f,\"hostFrames\":%lld,"
+             "\"hostRenderErrors\":%lld,\"hostCeilingTier\":%d,"
+             "\"hostAdaptive\":%s,\"hostTargetFrameMs\":%.1f}",
+             hostFrameMsEma(), (long long)frames_.load(),
+             (long long)renderErrors_.load(), ceilingTier_.load(),
+             adaptive_.load() ? "true" : "false",
+             targetFrameMsX10_.load() / 10.0);
+    reply.pop_back();
+    reply += extra;
+    return reply;
+  }
 
   // Multiplayer (engine completion): NET <json> — host/join/
   // start/snapshot/poll/leave against sevyn-gamed's session.
@@ -93,7 +128,21 @@ class GameClient {
     if (json.empty() || json.size() > 512 * 1024 ||
         json.find('\n') != std::string::npos)
       return errorJson("bad-argument", "Bad draw-list payload.");
-    return roundtrip("RENDER " + std::to_string(id) + " " + json);
+    auto started = std::chrono::steady_clock::now();
+    std::string reply = roundtrip("RENDER " + std::to_string(id) + " " + json);
+    double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - started)
+                    .count();
+    frames_.fetch_add(1);
+    if (reply.find("\"ok\":true") == std::string::npos)
+      renderErrors_.fetch_add(1);
+    // EMA (alpha 0.08) in fixed point x100 for atomic storage.
+    long long prev = frameMsEmaX100_.load();
+    long long next = prev == 0
+                         ? (long long)(ms * 100.0)
+                         : prev + (long long)((ms * 100.0 - (double)prev) * 0.08);
+    frameMsEmaX100_.store(next);
+    return reply;
   }
 
  private:
@@ -173,6 +222,12 @@ class GameClient {
 
   std::string socketPath_;
   int timeoutMs_;
+  mutable std::atomic<long long> frames_{0};
+  mutable std::atomic<long long> renderErrors_{0};
+  mutable std::atomic<long long> frameMsEmaX100_{0};
+  std::atomic<int> ceilingTier_{1};
+  std::atomic<bool> adaptive_{true};
+  std::atomic<int> targetFrameMsX10_{167};
 };
 
 }  // namespace sevyn

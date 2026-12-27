@@ -51,7 +51,7 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.4.0";
+export const GAME_VERSION = "1.5.0";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
@@ -228,6 +228,14 @@ export interface Career {
   /** Cached adaptive-quality benchmark profile (see
    * AdaptiveProfile below); null until first benchmark. */
   adaptiveProfile: AdaptiveProfile | null;
+  /** County career growth (1.5.0): courier contracts finished,
+   * county places visited, wanted escapes/busts, repairs paid.
+   * Optional in old saves; deserialize fills defaults. */
+  contractsDone: number;
+  countyVisited: string[];
+  wantedEscapes: number;
+  wantedBusts: number;
+  repairsPaid: number;
 }
 
 export function newCareer(): Career {
@@ -247,6 +255,11 @@ export function newCareer(): Career {
     muted: false,
     wetQuality: 1,
     adaptiveProfile: null,
+    contractsDone: 0,
+    countyVisited: [],
+    wantedEscapes: 0,
+    wantedBusts: 0,
+    repairsPaid: 0,
   };
 }
 

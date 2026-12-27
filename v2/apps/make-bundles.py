@@ -549,6 +549,8 @@ def main():
                     help="code app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--underground-hbc", default=None,
                     help="underground app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--hero-hbc", default=None,
+                    help="hero app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
     ap.add_argument("--messages-hbc", default=None,
@@ -653,6 +655,8 @@ def main():
                  if args.code_hbc else hbc),
         "underground": (Path(args.underground_hbc).read_bytes()
                         if args.underground_hbc else hbc),
+        "hero": (Path(args.hero_hbc).read_bytes()
+                 if args.hero_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
                  if args.maps_hbc else hbc),
     }
@@ -1019,12 +1023,14 @@ def main():
             # v2/apps/src/code/manifest.json; catalog was 0.5.0
             # build 8, this is 0.6.0 build 9 (physics/streaming
             # editor: rigid/collider/joint/LOD components, hot
-            # reload, profiler, visual debug, daemon log).
+            # reload, profiler, visual debug, daemon log). 0.7.0
+            # build 10: gameplay scripting, shader-graph/material
+            # editor, gamed frame/adaptive knobs.
             manifest = {
                 "id": "code",
                 "name": "Sevyn Code",
-                "version": "0.6.0",
-                "build": 9,
+                "version": "0.7.0",
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#5B5BD6",
                 "glyph": "</>",
@@ -1045,7 +1051,10 @@ def main():
 
         if args.underground_hbc:
             # Standalone Store app (2026-12-26): Sevyn
-            # Underground 1.4.0 build 6 — 12-point realism pass
+            # Underground 1.5.0 build 7 — Hartford County
+            # expansion (OSM county lane graph, signals, traffic,
+            # pedestrians, wanted, damage, courier career) on
+            # top of 1.4.0 build 6 — 12-point realism pass
             # (engine v0.10.0, pin 59a5c88b): detailed hero
             # cars/wheels + LOD variants, shadow spots, wet-road
             # tune, adaptive quality profiles, Hartford PBR
@@ -1071,8 +1080,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.4.0",
-                "build": 6,
+                "version": "1.5.0",
+                "build": 7,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1129,26 +1138,83 @@ def main():
                 model_assets[entry["path"]] = data
             # 70 procedural city models (58 hero + 12 car/wheel
             # LOD) + 131 Hartford streaming cells
-            # (generate-hartford.py) + asset manifest.
-            if len(model_assets) != 202:
+            # (generate-hartford.py) + ped.glb (county
+            # pedestrians) + asset manifest.
+            if len(model_assets) != 203:
                 raise SystemExit(
-                    f"underground models: expected 201 + manifest, "
+                    f"underground models: expected 202 + manifest, "
                     f"found {len(model_assets) - 1} models")
             hartford_json = (assets_dir / "hartford.json").read_bytes()
             hartford_doc = json.loads(hartford_json)
             if "OpenStreetMap" not in hartford_doc["meta"]["attribution"]:
                 raise SystemExit(
                     "underground hartford.json missing OSM attribution")
+            county_json = (assets_dir
+                           / "hartford-county.json").read_bytes()
+            county_doc = json.loads(county_json)
+            if "OpenStreetMap" not in county_doc["meta"]["attribution"]:
+                raise SystemExit(
+                    "underground hartford-county.json missing OSM "
+                    "attribution")
             write_bundle(out_dir / "underground.sevyn", manifest,
                          hbc_for["underground"],
                          assets={**sound_assets, **model_assets,
                                  "assets/hartford.json": hartford_json,
+                                 "assets/hartford-county.json": county_json,
                                  **icon_font_assets(
                                      hbc_for["underground"],
                                      icon_fonts_dir)})
             print("  underground.sevyn (standalone Store app, "
                   "unsigned, system=False, renderer=fabric, "
                   "perms=['gamepad', 'game', 'cli.exec'])")
+
+        if args.hero_hbc:
+            # Standalone Store app (2026-12-26): Sevyn Hero
+            # 0.1.0 build 1 — arena melee proof game (cinematic
+            # intro, wave AI) on the current engine pin.
+            # Source in v2/apps/src/hero/; original procedural
+            # models in v2/apps/assets/hero/. Not in apps.ts;
+            # built only when --hero-hbc is passed.
+            manifest = {
+                "id": "hero",
+                "name": "Sevyn Hero",
+                "version": "0.1.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#38bdf8",
+                "glyph": "H",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "renderer": "fabric",
+                "permissions": ["gamepad", "game"],
+                "bundleHash": sha256_hex(hbc_for["hero"]),
+            }
+            hero_dir = Path(__file__).parent / "assets" / "hero"
+            hero_manifest = (hero_dir / "asset-manifest.json").read_bytes()
+            hero_doc = json.loads(hero_manifest)
+            hero_assets = {"assets/asset-manifest.json": hero_manifest}
+            for entry in hero_doc["assets"]:
+                name = Path(entry["path"]).name
+                data = (hero_dir / name).read_bytes()
+                if data[:4] != b"glTF":
+                    raise SystemExit(f"hero model {name} is not a GLB")
+                if entry["sha256"] != sha256_hex(data):
+                    raise SystemExit(
+                        f"hero asset-manifest {name} hash mismatch")
+                hero_assets[entry["path"]] = data
+            if len(hero_assets) != 4:
+                raise SystemExit(
+                    f"hero models: expected 3 + manifest, "
+                    f"found {len(hero_assets) - 1} models")
+            write_bundle(out_dir / "hero.sevyn", manifest,
+                         hbc_for["hero"],
+                         assets={**hero_assets,
+                                 **icon_font_assets(hbc_for["hero"],
+                                                    icon_fonts_dir)})
+            print("  hero.sevyn (standalone Store app, unsigned, "
+                  "system=False, renderer=fabric, "
+                  "perms=['gamepad', 'game'])")
 
         if args.radio_hbc:
             # Standalone Store app: Sevyn Radio is not in apps.ts

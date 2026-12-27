@@ -12,10 +12,11 @@ const TV_RAIL = Object.freeze([
   { id: "video", label: "Video", iconId: "video" },
   { id: "music", label: "Music", iconId: "music" },
   { id: "browser", label: "Browser", iconId: "browser" },
+  { id: "games", label: "Games", iconId: "store" },
   { id: "store", label: "Store", iconId: "store" },
   { id: "settings", label: "Settings", iconId: "settings" },
 ]);
-/** Media apps first on TV. */
+/** Media apps first on TV, then console games. */
 const TV_APPS = Object.freeze([
   { id: "video", label: "Video", iconId: "video" },
   { id: "music", label: "Music", iconId: "music" },
@@ -25,6 +26,9 @@ const TV_APPS = Object.freeze([
   { id: "store", label: "Store", iconId: "store" },
   { id: "settings", label: "Settings", iconId: "settings" },
   { id: "files", label: "Files", iconId: "files" },
+  { id: "underground", label: "Sevyn Underground", iconId: "store" },
+  { id: "hero", label: "Sevyn Hero", iconId: "store" },
+  { id: "runner", label: "Sevyn Runner", iconId: "store" },
 ]);
 
 function tvLayout(width, height) {
@@ -145,7 +149,145 @@ function createKeyboardHook() {
   };
 }
 
+// Console / TV profile (2026-12-26): controller-first shell
+// profile — gamepad mapping, suspend/resume (quick-resume)
+// state machine, save integrity (checksum + rotating backups).
+// Host owns process suspend/file IO; this owns the rules. A
+// suspended title whose process died is "restart", never
+// dressed as quick-resume.
+
+const CONSOLE_GAMES = Object.freeze([
+  { id: "underground", label: "Sevyn Underground", iconId: "store" },
+  { id: "hero", label: "Sevyn Hero", iconId: "store" },
+  { id: "runner", label: "Sevyn Runner", iconId: "store" },
+]);
+
+const CONSOLE_PROFILE = Object.freeze({
+  id: "console-tv",
+  label: "Console / TV",
+  controllerFirst: true,
+  overscanSafe: true,
+  quickResumeSlots: 3,
+  saveBackups: 3,
+  buttons: Object.freeze({
+    0: "confirm", 1: "back", 2: "context", 3: "search",
+    4: "prev-tab", 5: "next-tab", 8: "quick-menu", 9: "pause",
+    12: "up", 13: "down", 14: "left", 15: "right", 16: "home",
+  }),
+});
+
+function consoleButtonAction(buttonIndex) {
+  return CONSOLE_PROFILE.buttons[buttonIndex] || null;
+}
+
+function consoleStickDirection(x, y, deadzone) {
+  const dz = deadzone === undefined ? 0.45 : deadzone;
+  if (Math.abs(x) < dz && Math.abs(y) < dz) return null;
+  if (Math.abs(x) >= Math.abs(y)) return x > 0 ? "right" : "left";
+  return y > 0 ? "down" : "up";
+}
+
+function createQuickResume(slots) {
+  const max = slots || CONSOLE_PROFILE.quickResumeSlots;
+  const titles = new Map();
+  let clock = 0;
+  return {
+    launch(id) {
+      titles.set(id, { state: "running", suspendedAt: 0 });
+      return "running";
+    },
+    suspend(id) {
+      const entry = titles.get(id);
+      if (!entry || entry.state !== "running") return null;
+      entry.state = "suspended";
+      entry.suspendedAt = ++clock;
+      const suspended = [...titles.entries()]
+        .filter(([, e]) => e.state === "suspended")
+        .sort((a, b) => a[1].suspendedAt - b[1].suspendedAt);
+      const evicted = [];
+      while (suspended.length > max) {
+        const [oldId] = suspended.shift();
+        titles.set(oldId, { state: "closed", suspendedAt: 0 });
+        evicted.push(oldId);
+      }
+      return { state: "suspended", evicted };
+    },
+    resume(id) {
+      const entry = titles.get(id);
+      if (!entry) return "restart";
+      if (entry.state === "suspended") {
+        entry.state = "running";
+        return "quick-resume";
+      }
+      if (entry.state === "running") return "already-running";
+      return "restart";
+    },
+    markDead(id) {
+      if (titles.has(id)) titles.set(id, { state: "dead", suspendedAt: 0 });
+    },
+    stateOf(id) {
+      const entry = titles.get(id);
+      return entry ? entry.state : "closed";
+    },
+    suspendedIds() {
+      return [...titles.entries()]
+        .filter(([, e]) => e.state === "suspended")
+        .map(([id]) => id);
+    },
+  };
+}
+
+function saveChecksum(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i) & 0xff;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function wrapSave(payload) {
+  return JSON.stringify({ v: 1, checksum: saveChecksum(payload), payload });
+}
+
+function unwrapSave(wrapped) {
+  try {
+    const doc = JSON.parse(wrapped);
+    if (!doc || doc.v !== 1 || typeof doc.payload !== "string") return null;
+    return saveChecksum(doc.payload) === doc.checksum ? doc.payload : null;
+  } catch {
+    return null;
+  }
+}
+
+function createSaveBackups(cap) {
+  const max = cap || CONSOLE_PROFILE.saveBackups;
+  let slots = [];
+  return {
+    write(payload) {
+      slots = [wrapSave(payload), ...slots].slice(0, max);
+      return slots.length;
+    },
+    restore() {
+      for (const slot of slots) {
+        const payload = unwrapSave(slot);
+        if (payload !== null) return payload;
+      }
+      return null;
+    },
+    corruptNewestForTest() {
+      if (slots.length > 0) slots[0] = slots[0].replace(/"payload":"(.)/, '"payload":"X');
+    },
+    count() {
+      return slots.length;
+    },
+  };
+}
+
 module.exports = {
   TV_RAIL, TV_APPS, tvLayout, createTvFocus,
   TABLET_APPS, tabletLayout, createTabletSplit, createKeyboardHook,
+  CONSOLE_GAMES, CONSOLE_PROFILE, consoleButtonAction,
+  consoleStickDirection, createQuickResume,
+  saveChecksum, wrapSave, unwrapSave, createSaveBackups,
 };

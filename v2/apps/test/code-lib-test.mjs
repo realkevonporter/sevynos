@@ -529,3 +529,98 @@ test("editor upgrades: stat parse, hot reload merge, daemon log", () => {
   assert.equal(formatBytes(2048), "2.0 KB");
   assert.equal(formatBytes(-1), "missing");
 });
+
+// --- Gameplay scripting + shader graph (0.7.0) ---
+import {
+  SHADER_PRESETS,
+  adaptiveKnobsLabel,
+  applyMaterial,
+  attachScript,
+  compileShaderGraph,
+  gameplayScriptTemplate,
+  parseGamedFrameStats,
+  previewShaderGraph,
+  recommendCeilingTier,
+  runGameplayHook,
+  validateGameplayScript,
+  validateShaderGraph,
+  parseSceneJson as parseSceneJson2,
+  sceneToJson as sceneToJson2,
+} from "../src/code/code-lib.ts";
+
+test("gameplay script template validates and onUpdate runs", () => {
+  const source = gameplayScriptTemplate("Patrol Bot");
+  const check = validateGameplayScript(source);
+  assert.deepEqual(check.errors, []);
+  assert.ok(check.hooks.includes("onUpdate"));
+  const entity = { name: "Patrol Bot", position: [0, 0, 0] };
+  const err = runGameplayHook(source, "onUpdate", {
+    entity, dt: 1, time: 1, input: {}, log: () => {},
+  });
+  assert.equal(err, null);
+  assert.ok(entity.position[0] !== 0);
+});
+
+test("gameplay script validator rejects network/host access", () => {
+  const bad = "export function onUpdate(ctx) { fetch('https://x'); }";
+  assert.ok(validateGameplayScript(bad).errors.length > 0);
+  assert.match(
+    runGameplayHook(bad, "onUpdate", {
+      entity: { name: "E", position: [0, 0, 0] },
+      dt: 0.1, time: 0, input: {}, log: () => {},
+    }),
+    /fetch/,
+  );
+  assert.ok(validateGameplayScript("const x = 1;").errors.length > 0);
+});
+
+test("script attachment round-trips through scene JSON", () => {
+  const scene = { name: "s", entities: [{ name: "Bot", position: [0, 0, 0] }] };
+  const next = attachScript(scene, 0, {
+    path: "scripts/bot.ts",
+    hooks: ["onStart", "onUpdate"],
+  });
+  const parsed = parseSceneJson2(sceneToJson2(next));
+  assert.equal(parsed.scene.entities[0].script.path, "scripts/bot.ts");
+  assert.deepEqual(parsed.scene.entities[0].script.hooks, ["onStart", "onUpdate"]);
+});
+
+test("shader presets validate, preview, compile WGSL + material", () => {
+  for (const preset of SHADER_PRESETS) {
+    assert.deepEqual(validateShaderGraph(preset), [], preset.name);
+    const compiled = compileShaderGraph(preset);
+    assert.deepEqual(compiled.errors, []);
+    assert.match(compiled.wgsl, /fn sevyn_material/);
+    assert.ok(compiled.roughness > 0 && compiled.roughness <= 1);
+    const preview = previewShaderGraph(preset, [0.5, 0.5], 1);
+    assert.ok(preview.every((v) => Number.isFinite(v)));
+  }
+  const cyclic = {
+    name: "bad",
+    nodes: [
+      { id: "a", kind: "add", inputs: ["b", "b"] },
+      { id: "b", kind: "add", inputs: ["a", "a"] },
+      { id: "output", kind: "output", inputs: ["a"] },
+    ],
+  };
+  assert.ok(validateShaderGraph(cyclic).some((e) => /cycle/.test(e)));
+  const scene = { name: "s", entities: [{ name: "Wall", position: [0, 0, 0] }] };
+  const next = applyMaterial(scene, 0, compileShaderGraph(SHADER_PRESETS[0]));
+  assert.ok(next.entities[0].material.metallic > 0);
+});
+
+test("gamed frame stats parse + adaptive knobs", () => {
+  const stats = parseGamedFrameStats({
+    ok: true, frameMsEma: 8.33, backend: "Vulkan", device: "GF65",
+    software: false, adaptive: true, effectiveQuality: { tier: 2 },
+  });
+  assert.equal(stats.fps, 120);
+  assert.equal(parseGamedFrameStats({ ok: false }), null);
+  assert.equal(recommendCeilingTier(8), 2);
+  assert.equal(recommendCeilingTier(16), 1);
+  assert.equal(recommendCeilingTier(40), 0);
+  assert.match(
+    adaptiveKnobsLabel({ ceilingTier: 2, adaptive: true, targetFrameMs: 16.7 }, stats),
+    /120 fps/,
+  );
+});

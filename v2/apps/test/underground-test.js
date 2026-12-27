@@ -403,7 +403,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.4.0");
+  assert.equal(game.GAME_VERSION, "1.5.0");
   assert.equal(game.ENGINE_VERSION, "0.10.0");
 });
 
@@ -685,8 +685,12 @@ check("hartford: spawn on Main St, drives, streaming resident set sane", () => {
     `resident ${stats.residentCells}`);
   assert.ok(stats.residentBytes <= 26 * 1024 * 1024, "budget");
   const instances = hartford.hartfordStaticInstances(state);
-  assert.equal(instances.length, stats.residentCells);
-  for (const i of instances) assert.ok(i.model.includes("hartford-cell-"));
+  const cells = instances.filter((i) => i.model.includes("hartford-cell-"));
+  assert.equal(cells.length, stats.residentCells);
+  // County ribbons (road.glb) join the static scene outside downtown.
+  for (const i of instances) {
+    assert.ok(i.model.includes("hartford-cell-") || i.model.includes("road.glb"));
+  }
   // Drive 6 s full throttle: car moves and stays finite/in bounds-ish.
   const x0 = state.vehicle.x;
   const z0 = state.vehicle.z;

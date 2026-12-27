@@ -97,9 +97,13 @@ import {
   type VehiclePose,
 } from "./game";
 import {
+  COUNTY_ATTRIBUTION,
   HARTFORD_ATTRIBUTION,
   HARTFORD_LANDMARKS,
+  acceptCountyContract,
+  countyHudLabel,
   createHartford,
+  hartfordCountyInstances,
   hartfordLights,
   hartfordMinimapPoint,
   hartfordPropInstances,
@@ -111,6 +115,7 @@ import {
   stepHartford,
   type HartfordState,
 } from "./hartford";
+import * as countyRepair from "./county";
 
 const ACCENT = "#22d3ee";
 const PINK = "#e879f9";
@@ -436,6 +441,7 @@ export function UndergroundApp(): React.ReactElement {
           19: "reset",
           46: "camera",
           50: "mute",
+          34: "repair",
         };
         const action = map[ev.key];
         if (action) menuActionRef.current(action);
@@ -637,12 +643,36 @@ export function UndergroundApp(): React.ReactElement {
           setNotice(`Landmark: ${out.landmark} (${h.visited.length}/${HARTFORD_LANDMARKS.length})`);
           playSound("checkpoint");
         }
+        if (out.contractReward) {
+          career.cash += out.contractReward.reward;
+          career.rep += out.contractReward.rep;
+          career.contractsDone = (career.contractsDone ?? 0) + 1;
+          if (!career.countyVisited.includes(out.contractReward.to)) {
+            career.countyVisited.push(out.contractReward.to);
+          }
+          playSound("cash");
+          saveCareer();
+        }
+        if (out.escaped) {
+          career.wantedEscapes = (career.wantedEscapes ?? 0) + 1;
+          career.rep += 25;
+          saveCareer();
+        }
+        if (out.busted) {
+          const fine = Math.min(career.cash, 400);
+          career.cash -= fine;
+          career.wantedBusts = (career.wantedBusts ?? 0) + 1;
+          playSound("crash");
+          saveCareer();
+        }
+        if (out.notice) setNotice(out.notice);
         if (out.streamingChanged) staticDirtyRef.current = true;
         focusVehicle = h.vehicle;
         camera = chaseCamera(cameraRigRef.current, h.vehicle, dt, cameraModeRef.current);
         dynamic = [
           ...carWithPrev("player", h.vehicle, { car: h.car, setup: h.setup }),
           ...hartfordPropInstances(h),
+          ...hartfordCountyInstances(h),
         ];
       } else if (currentScreen === "race" && raceRef.current && !pausedRef.current) {
         const race = raceRef.current;
@@ -1117,7 +1147,7 @@ export function UndergroundApp(): React.ReactElement {
       case "menu":
         return [
           { label: "Free Roam", detail: "Drive the district, find shards + events", action: () => goto("roam") },
-          { label: "Hartford", detail: "Real downtown Hartford free-roam — Main St, Capitol, riverfront (OSM)", action: () => goto("hartford") },
+          { label: "Hartford", detail: "Hartford County free-roam — downtown + county roads, traffic, wanted, courier contracts (OSM)", action: () => goto("hartford") },
           { label: "Events", detail: "Circuit · Sprint · Drift · Drag", action: () => goto("events") },
           { label: "Garage", detail: "Cars, paint, neon, wheels, upgrades", action: () => goto("garage") },
           { label: "Career", detail: `Level ${level} · ${career.cash} credits · ${career.wins} wins`, action: () => goto("career") },
@@ -1437,6 +1467,27 @@ export function UndergroundApp(): React.ReactElement {
     if (key === "pause" && (current === "race" || current === "roam" || current === "hartford")) {
       pausedRef.current = !pausedRef.current;
       setPaused(pausedRef.current);
+      return;
+    }
+    if (key === "interact" && current === "hartford" && hartfordRef.current) {
+      setNotice(acceptCountyContract(hartfordRef.current));
+      setFrame((f) => f + 1);
+      return;
+    }
+    if (key === "repair" && current === "hartford" && hartfordRef.current) {
+      const h = hartfordRef.current;
+      const { repairCost, repairDamage } = countyRepair;
+      const cost = repairCost(h.damage);
+      if (cost <= 0) setNotice("No damage to repair");
+      else if (careerRef.current.cash < cost) setNotice(`Repair needs ${cost}cr`);
+      else {
+        careerRef.current.cash -= repairDamage(h.damage);
+        careerRef.current.repairsPaid =
+          (careerRef.current.repairsPaid ?? 0) + cost;
+        setNotice(`Repaired for ${cost}cr`);
+        saveCareer();
+      }
+      setFrame((f) => f + 1);
       return;
     }
     if (key === "interact" && current === "roam") {
@@ -1828,11 +1879,17 @@ export function UndergroundApp(): React.ReactElement {
           <Text style={{ fontSize: 11, color: MUTED }}>
             {`Landmarks visited ${hartford.visited.length}/${HARTFORD_LANDMARKS.length} · gold markers · R resets to road`}
           </Text>
+          <Text style={{ fontSize: 11, color: ACCENT }}>
+            {countyHudLabel(hartford)}
+          </Text>
+          <Text style={{ fontSize: 10, color: MUTED }}>
+            County roads/towns are real OSM; buildings/terrain outside downtown are not modelled. E = contract · G = repair
+          </Text>
           {notice ? (
             <Text style={{ fontSize: 13, color: "#4ade80", marginTop: 4 }}>{notice}</Text>
           ) : null}
           <Text style={{ fontSize: 10, color: MUTED, marginTop: 4 }}>
-            {HARTFORD_ATTRIBUTION}
+            {HARTFORD_ATTRIBUTION + " County: " + COUNTY_ATTRIBUTION}
           </Text>
         </View>
       ) : null}

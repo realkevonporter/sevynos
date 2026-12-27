@@ -42,3 +42,31 @@ export function createTvFocus(railCount: number, appCount: number, columns: numb
 export function tabletLayout(width: number, height: number): TabletLayout;
 export function createTabletSplit(layout: TabletLayout): TabletSplit;
 export function createKeyboardHook(): KeyboardHook;
+
+export interface QuickResume {
+  launch(id: string): string;
+  suspend(id: string): { state: string; evicted: string[] } | null;
+  resume(id: string): string;
+  markDead(id: string): void;
+  stateOf(id: string): string;
+  suspendedIds(): string[];
+}
+export interface SaveBackups {
+  write(payload: string): number;
+  restore(): string | null;
+  corruptNewestForTest(): void;
+  count(): number;
+}
+export const CONSOLE_GAMES: readonly TvItem[];
+export const CONSOLE_PROFILE: {
+  id: string; label: string; controllerFirst: boolean;
+  overscanSafe: boolean; quickResumeSlots: number; saveBackups: number;
+  buttons: Readonly<Record<number, string>>;
+};
+export function consoleButtonAction(buttonIndex: number): string | null;
+export function consoleStickDirection(x: number, y: number, deadzone?: number): string | null;
+export function createQuickResume(slots?: number): QuickResume;
+export function saveChecksum(text: string): string;
+export function wrapSave(payload: string): string;
+export function unwrapSave(wrapped: string): string | null;
+export function createSaveBackups(cap?: number): SaveBackups;

@@ -48,6 +48,35 @@ import {
   type Career,
 } from "./game";
 import { HARTFORD_DATA } from "./hartford-data";
+import {
+  addOffence,
+  applyImpact,
+  completeContract,
+  countyRibbons,
+  courierContracts,
+  damageDerate,
+  damageTotal,
+  laneGraph,
+  nearestCountyPlace,
+  newCountySim,
+  newDamage,
+  newWanted,
+  pursuerCount,
+  pursuerTopSpeed,
+  repairCost,
+  stepCountySim,
+  stepWanted,
+  type CourierContract,
+  type CountySim,
+  type VehicleDamage,
+  type Wanted,
+} from "./county";
+
+export {
+  COUNTY_ATTRIBUTION,
+  COUNTY_COUNTS,
+  COUNTY_PLACES,
+} from "./county";
 
 export const HARTFORD_ATTRIBUTION: string = HARTFORD_DATA.attribution;
 export const HARTFORD_COUNTS = HARTFORD_DATA.counts;
@@ -355,6 +384,18 @@ export interface HartfordState {
   accumulator: number;
   time: number;
   visited: string[];
+  /** County layer (1.5.0): lane-graph traffic/peds, wanted,
+   * damage, active courier contract, pursuers. */
+  county: CountySim;
+  wanted: Wanted;
+  damage: VehicleDamage;
+  contract: CourierContract | null;
+  contractElapsed: number;
+  contractSeed: number;
+  pursuers: { x: number; z: number; heading: number; speed: number }[];
+  offenceCooldown: number;
+  lastPlace: string | null;
+  lastCountyCell: string;
 }
 
 export function createHartford(career: Career): HartfordState {
@@ -403,6 +444,16 @@ export function createHartford(career: Career): HartfordState {
     accumulator: 0,
     time: 0,
     visited: [],
+    county: newCountySim(),
+    wanted: newWanted(),
+    damage: newDamage(),
+    contract: null,
+    contractElapsed: 0,
+    contractSeed: 1,
+    pursuers: [],
+    offenceCooldown: 0,
+    lastPlace: null,
+    lastCountyCell: "",
   };
   // Prime residency: autoComplete finishes loads on the next
   // update tick, so run a few ticks before first render.
@@ -429,8 +480,24 @@ export function stepHartford(
   state: HartfordState,
   input: VehicleInput,
   dt: number,
-): { impact: number; streamingChanged: boolean; landmark: string | null } {
-  const out = { impact: 0, streamingChanged: false, landmark: null as string | null };
+): {
+  impact: number;
+  streamingChanged: boolean;
+  landmark: string | null;
+  notice: string | null;
+  contractReward: { reward: number; rep: number; to: string } | null;
+  busted: boolean;
+  escaped: boolean;
+} {
+  const out = {
+    impact: 0,
+    streamingChanged: false,
+    landmark: null as string | null,
+    notice: null as string | null,
+    contractReward: null as { reward: number; rep: number; to: string } | null,
+    busted: false,
+    escaped: false,
+  };
   state.accumulator = Math.min(state.accumulator + dt, 0.12);
   state.time += dt;
   while (state.accumulator >= VEHICLE_FIXED_DT) {
@@ -455,6 +522,208 @@ export function stepHartford(
   if (near && near.dist < 42 && !state.visited.includes(near.landmark.n)) {
     state.visited.push(near.landmark.n);
     out.landmark = near.landmark.n;
+  }
+  stepCountyLayer(state, dt, out);
+  const cell =
+    Math.floor(state.vehicle.x / 1024) + "," + Math.floor(state.vehicle.z / 1024);
+  if (cell !== state.lastCountyCell) {
+    state.lastCountyCell = cell;
+    out.streamingChanged = true;
+  }
+  return out;
+}
+
+/** County sim step: traffic/peds/signals, wanted offences from
+ * speed/impacts/near-misses, pursuers, damage derate, courier
+ * contract progress, place visits. Ground outside the downtown
+ * clip is the flat datum (labelled in HUD). */
+function stepCountyLayer(
+  state: HartfordState,
+  dt: number,
+  out: {
+    impact: number;
+    notice: string | null;
+    contractReward: { reward: number; rep: number; to: string } | null;
+    busted: boolean;
+    escaped: boolean;
+  },
+): void {
+  const v = state.vehicle;
+  const speed = vehicleSpeed(v);
+  const graph = laneGraph();
+  const events = stepCountySim(
+    state.county,
+    graph,
+    { x: v.x, z: v.z, speed, heading: v.heading },
+    dt,
+  );
+  state.offenceCooldown = Math.max(0, state.offenceCooldown - dt);
+  if (out.impact > 5) {
+    applyImpact(
+      state.damage,
+      out.impact,
+      v.heading,
+      Math.atan2(v.vx, v.vz),
+    );
+    if (state.offenceCooldown <= 0) {
+      addOffence(state.wanted, out.impact > 11 ? "collision" : "property");
+      state.offenceCooldown = 4;
+      out.notice = `Damage ${Math.round(damageTotal(state.damage) * 100)}% · repair ${repairCost(state.damage)}cr at garage (G)`;
+    }
+  }
+  if (events.pedNearMiss > 0 && state.offenceCooldown <= 0) {
+    addOffence(state.wanted, "pedestrian-scare");
+    state.offenceCooldown = 5;
+    out.notice = "Pedestrian scare — wanted level rising";
+  } else if (events.trafficNearMiss > 0 && state.offenceCooldown <= 0) {
+    addOffence(state.wanted, "near-miss");
+    state.offenceCooldown = 5;
+  }
+  // Speeding well over the county surface limit near traffic.
+  if (speed > 24 && state.county.traffic.length > 0 && state.offenceCooldown <= 0) {
+    addOffence(state.wanted, "speeding");
+    state.offenceCooldown = 9;
+  }
+  // Damage derate: cap effective speed by scaling velocity when
+  // far over the derated top speed (spec itself is career-owned).
+  const derate = damageDerate(state.damage);
+  const cap = 46 * derate.topSpeed;
+  if (speed > cap && speed > 0) {
+    const k = Math.max(cap / speed, 1 - dt * 0.7);
+    v.vx *= k;
+    v.vz *= k;
+  }
+  // Pursuers: spawn behind the player, chase with simple steering.
+  const want = pursuerCount(state.wanted.level);
+  while (state.pursuers.length < want) {
+    const back = state.pursuers.length * 9 + 42;
+    state.pursuers.push({
+      x: v.x - Math.sin(v.heading) * back,
+      z: v.z - Math.cos(v.heading) * back,
+      heading: v.heading,
+      speed: Math.max(8, speed),
+    });
+  }
+  state.pursuers.length = Math.min(state.pursuers.length, want);
+  let nearestPursuer = Infinity;
+  for (const p of state.pursuers) {
+    const dx = v.x - p.x;
+    const dz = v.z - p.z;
+    const dist = Math.hypot(dx, dz);
+    nearestPursuer = Math.min(nearestPursuer, dist);
+    const desiredHeading = Math.atan2(dx, dz);
+    let diff = desiredHeading - p.heading;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    p.heading += Math.max(-1.9 * dt, Math.min(1.9 * dt, diff * 2.4 * dt * 3));
+    const top = pursuerTopSpeed(state.wanted.level);
+    const target = dist < 9 ? Math.min(top, speed + 1) : top;
+    p.speed += Math.max(-14 * dt, Math.min(9 * dt, target - p.speed));
+    p.x += Math.sin(p.heading) * p.speed * dt;
+    p.z += Math.cos(p.heading) * p.speed * dt;
+  }
+  const wantedOut = stepWanted(state.wanted, dt, nearestPursuer, speed);
+  if (wantedOut.escaped) {
+    out.escaped = true;
+    out.notice = "You lost them — wanted cleared";
+  }
+  if (wantedOut.busted) {
+    out.busted = true;
+    out.notice = "Busted — fine paid, car impounded to Main St";
+    resetHartfordToRoad(state);
+  }
+  // Courier contract progress.
+  if (state.contract) {
+    state.contractElapsed += dt;
+    const c = state.contract;
+    if (Math.hypot(v.x - c.toX, v.z - c.toZ) < 90) {
+      const done = completeContract(c, state.contractElapsed);
+      out.contractReward = { reward: done.reward, rep: done.rep, to: c.to };
+      out.notice = `Delivered to ${c.to} +${done.reward}cr${done.bonus ? " (time bonus)" : ""}`;
+      state.contract = null;
+      state.contractElapsed = 0;
+    }
+  }
+  const place = nearestCountyPlace(v.x, v.z);
+  if (place && place.dist < 650 && state.lastPlace !== place.place.n) {
+    if (state.lastPlace !== null) {
+      out.notice = out.notice ?? `Entering ${place.place.n}`;
+    }
+    state.lastPlace = place.place.n;
+  }
+}
+
+/** Offer / accept the next courier contract (C key in HUD). */
+export function acceptCountyContract(state: HartfordState): string {
+  if (state.contract) {
+    const c = state.contract;
+    const d = Math.hypot(state.vehicle.x - c.toX, state.vehicle.z - c.toZ);
+    return `Contract: ${c.from} → ${c.to} · ${(d / 1000).toFixed(1)} km · ${c.reward}cr`;
+  }
+  const offers = courierContracts(
+    state.vehicle.x,
+    state.vehicle.z,
+    state.contractSeed++,
+  );
+  if (offers.length === 0) return "No courier contracts nearby";
+  state.contract = offers[0];
+  state.contractElapsed = 0;
+  const c = state.contract;
+  return `Contract: deliver to ${c.to} (${c.distanceKm} km) · ${c.reward}cr · par ${Math.round(c.parSeconds / 60)} min`;
+}
+
+export function countyHudLabel(state: HartfordState): string {
+  const place = nearestCountyPlace(state.vehicle.x, state.vehicle.z);
+  const stars = "★".repeat(state.wanted.level) + "☆".repeat(5 - state.wanted.level);
+  const dmg = Math.round(damageTotal(state.damage) * 100);
+  const contract = state.contract
+    ? ` · → ${state.contract.to} ${(Math.hypot(state.vehicle.x - state.contract.toX, state.vehicle.z - state.contract.toZ) / 1000).toFixed(1)}km`
+    : " · C = courier contract";
+  return (
+    `County: ${place ? place.place.n + " " + (place.dist / 1000).toFixed(1) + "km" : "—"}` +
+    ` · wanted ${stars}` +
+    (state.wanted.bust > 0.02 ? ` bust ${Math.round(state.wanted.bust * 100)}%` : "") +
+    ` · damage ${dmg}%` +
+    ` · traffic ${state.county.traffic.length} peds ${state.county.pedestrians.length}` +
+    contract
+  );
+}
+
+/** County dynamic instances: traffic cars, pedestrians,
+ * pursuers, signal heads, and road ribbons outside downtown. */
+export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
+  const out: MeshInstance[] = [];
+  const v = state.vehicle;
+  void v;
+  const groundY = (x: number, z: number): number => hartfordGroundY(x, z);
+  for (const a of state.county.traffic) {
+    out.push({
+      model: modelPath(a.model),
+      pos: [a.x, groundY(a.x, a.z) + 0.42, a.z],
+      rotY: a.heading,
+      paint: a.paint,
+      castShadow: false,
+    });
+  }
+  for (const ped of state.county.pedestrians) {
+    const bob = Math.abs(Math.sin(ped.phase)) * 0.06;
+    out.push({
+      model: modelPath("ped.glb"),
+      pos: [ped.x, groundY(ped.x, ped.z) + bob, ped.z],
+      rotY: ped.heading,
+      paint: ped.fleeing ? [0.85, 0.4, 0.2] : [0.35, 0.42, 0.55],
+      castShadow: false,
+    });
+  }
+  for (const p of state.pursuers) {
+    out.push({
+      model: modelPath("car-sedan.glb"),
+      pos: [p.x, groundY(p.x, p.z) + 0.42, p.z],
+      rotY: p.heading,
+      paint: [0.08, 0.09, 0.14],
+      neon: [0.25, 0.45, 1.0],
+      castShadow: false,
+    });
   }
   return out;
 }
@@ -484,6 +753,22 @@ export function resetHartfordToRoad(state: HartfordState): void {
 export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
   const resident = new Set(state.residentKey.split(";").filter(Boolean));
   const out: MeshInstance[] = [];
+  // County road ribbons outside the detailed downtown clip,
+  // rebuilt when the player crosses a 1 km county cell.
+  for (const ribbon of countyRibbons(
+    laneGraph(),
+    state.vehicle.x,
+    state.vehicle.z,
+    1500,
+  )) {
+    out.push({
+      model: modelPath("road.glb"),
+      pos: [ribbon.x, hartfordGroundY(ribbon.x, ribbon.z) + 0.02, ribbon.z],
+      rotY: ribbon.heading,
+      scale3: [ribbon.width / 18, 1, ribbon.length / 76],
+      castShadow: false,
+    });
+  }
   for (const cell of CELLS) {
     if (!resident.has(cell.cx + "," + cell.cz)) continue;
     out.push({
