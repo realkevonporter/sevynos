@@ -4136,6 +4136,11 @@ gamed_supervisor() {
   done
 }
 gamed_supervisor &
+# Pidfile for the host self-heal guard (game-client.h): while
+# this supervisor lives, hosts must not spawn a duplicate daemon
+# (busybox flock applet is not guaranteed, so flock alone cannot
+# exclude it; a duplicate steals the socket path).
+echo $! >/run/sevyn-gamed-supervisor.pid 2>/dev/null || true
 echo "M4 init: sevyn-gamed supervisor started @ $(cut -d" " -f1 /proc/uptime)s (log /data/logs/sevyn-gamed.log)"
 # Tell statusd the link state (M5): `net announce` reads eth0's
 # operstate and SETs wifi on/off, so the shell's tray shows Wi-Fi

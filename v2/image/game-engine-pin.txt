@@ -43,8 +43,10 @@
 # the same commit; the extracted contents are — see
 # genesis-pin.txt for the proof).
 #
+# Bumped 2026-12-27 to v0.19.0 (1328ee3f, daemon socket
+# ownership + renderer crash marker + surfaceLabel error).
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-7e0fd8658d2eff0616e81c70f8895215df55f924 28ec52acfdf4b252bfcdc6c3423180a051abf6458ac7630436349782188d6323
+1328ee3f2dc6389777e7897c8a80dbc02f47dbfc bfb6515c3fdb0bf2be69ce4aaff77ce2a74f2b543c3d521ce179a457066abd84
