@@ -896,6 +896,11 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-gamepad-client
           v2/rn/host/gamepad-client.cc v2/rn/host/test-gamepad-client.cc
           -lpthread && /tmp/test-gamepad-client
+      - name: Compile + run the game client test (daemon self-heal spawn)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-game-client v2/rn/host/test-game-client.cc
+          -lpthread && /tmp/test-game-client
       - name: Run the gamepadd daemon tests (mapping + protocol)
         run: python3 v2/services/test-gamepadd.py
       - name: Build the Rust workspace

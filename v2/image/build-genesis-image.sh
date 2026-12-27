@@ -490,6 +490,16 @@ echo "Game engine pin: $GAME_ENGINE_PIN"
 cp "$BUILD_TMP/cargo-target-game/release/sevyn-gamed" "$BUILD_TMP/sevyn-gamed"
 [ -x "$BUILD_TMP/sevyn-gamed" ] || { echo "error: sevyn-gamed binary not built" >&2; exit 1; }
 echo "sevyn-gamed built: $(ls -l "$BUILD_TMP/sevyn-gamed" | awk '{print $5}') bytes"
+# Exec smoke + closure (2026-12-27 GF65: daemon unreachable all
+# session; a binary that cannot exec in the image — missing
+# loader/libc symbol — dies in the supervisor loop before it
+# ever binds /run/sevyn-game.sock, and nothing in CI noticed).
+# `cook --help` exercises exec + dynamic linking without a GPU.
+_GAMED_MISSING="$(ldd "$BUILD_TMP/sevyn-gamed" 2>&1 | grep '=> not found' || true)"
+[ -z "$_GAMED_MISSING" ] || { echo "error: sevyn-gamed has unresolved libraries: $_GAMED_MISSING" >&2; exit 1; }
+"$BUILD_TMP/sevyn-gamed" cook --help >/dev/null \
+  || { echo "error: sevyn-gamed exec smoke failed (cook --help)" >&2; exit 1; }
+echo "sevyn-gamed exec smoke ok, closure complete"
 # Slice 4: asset cook CLI (sevyn game cook -> sevyn-cook) for
 # Sevyn Code's asset browser; same pinned tree, textures feature.
 # ESP: sevyn-cook is not staged as its own binary —
@@ -4095,16 +4105,24 @@ echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
 # (Genesis socket wayland-0, direct-present path); deliberately
 # NO LIBGL_ALWAYS_SOFTWARE here — gamed probes hardware first in
 # a child process and falls back to software GL itself, labeled.
-mkdir -p /data/logs
+# Log path must never gate the exec (2026-12-27 GF65: daemon
+# unreachable all session again): if /data/logs is unwritable the
+# redirect fails and the shell never runs gamed at all, looping
+# forever with no socket. Pick a writable log once, /tmp fallback.
+mkdir -p /data/logs 2>/dev/null
+GAMED_LOG=/data/logs/sevyn-gamed.log
+if ! ( >>"$GAMED_LOG" ) 2>/dev/null; then
+  GAMED_LOG=/tmp/sevyn-gamed.log
+fi
 gamed_supervisor() {
   _backoff=2
   while true; do
-    echo "GAMED supervisor starting @ $(cut -d' ' -f1 /proc/uptime)s" >>/data/logs/sevyn-gamed.log
+    echo "GAMED supervisor starting @ $(cut -d' ' -f1 /proc/uptime)s" >>"$GAMED_LOG" 2>/dev/null
     _start=$(date +%s)
-    /usr/local/bin/sevyn-gamed >>/data/logs/sevyn-gamed.log 2>&1
+    /usr/local/bin/sevyn-gamed >>"$GAMED_LOG" 2>&1
     _rc=$?
     _ran=$(( $(date +%s) - _start ))
-    echo "GAMED supervisor: sevyn-gamed exited rc=$_rc after ${_ran}s; respawn in ${_backoff}s" >>/data/logs/sevyn-gamed.log
+    echo "GAMED supervisor: sevyn-gamed exited rc=$_rc after ${_ran}s; respawn in ${_backoff}s" >>"$GAMED_LOG" 2>/dev/null
     if [ "$_ran" -gt 60 ]; then _backoff=2; fi
     sleep "$_backoff"
     _backoff=$(( _backoff * 2 ))
