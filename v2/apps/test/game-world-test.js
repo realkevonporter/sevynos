@@ -1,6 +1,6 @@
 "use strict";
 // World-protocol consumption tests (Underground 1.9.0 /
-// Hero 0.5.0): payload carries the world object with the
+// Hero 0.6.0): payload carries the world object with the
 // expected systems/actors, and worldLabel stays honest in
 // all three states (daemon stats / ignored / no daemon).
 // Bundled with esbuild like underground-test.js; engine TS
@@ -105,6 +105,10 @@ check("heroWorld: character/ragdoll/cloth actors", () => {
   assert.ok(w.cinematic.subtitles.length && w.cinematic.events.length);
   assert.ok(w.cinematic.audio.length && w.cinematic.anim.length);
   assert.equal(w.streaming.cells.length, 1);
+  // Arena-safe backdrop terrain (0.6.0): low amplitude, center
+  // far behind the hero so hills never bury arena/fighters.
+  assert.ok(w.terrain.amplitude <= 3);
+  assert.ok(w.terrain.center[1] <= -100);
 });
 
 check("frameJsonWithWorld: payload carries world + camera", () => {

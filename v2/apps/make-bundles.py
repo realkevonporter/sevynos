@@ -1192,8 +1192,8 @@ def main():
             manifest = {
                 "id": "hero",
                 "name": "Sevyn Hero",
-                "version": "0.5.0",
-                "build": 5,
+                "version": "0.6.0",
+                "build": 6,
                 "entry": "app.hbc",
                 "color": "#38bdf8",
                 "glyph": "H",
