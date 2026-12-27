@@ -51,12 +51,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.5.0";
+export const GAME_VERSION = "1.5.1";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.10.0";
+export const ENGINE_VERSION = "0.11.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -347,17 +347,19 @@ declare function atob(data: string): string;
 //
 // Adaptive profile cache key (Kevon 2026-12-26): hash of
 // (device hardware id/model, game version, engine version,
-// graphics driver version, resolution, refresh rate). ANY
+// graphics driver version, resolution, refresh rate, HDR,
+// VRR). ANY
 // component change invalidates the cached benchmark and the
 // adaptive walk re-benchmarks from the ceiling. Components the
 // app cannot obtain are keyed as the explicit string "unknown"
-// (never a fabricated value): today that is the graphics
-// driver version and the display refresh rate — sevyn-gamed
-// STATUS reports backend/device/deviceType/software and
-// adaptive/effectiveQuality/frameMsEma, but no driver version
-// or refresh rate, and the RN host exposes no display-mode
-// API. Hardware, resolution (window size actually rendered)
-// and both versions are real obtainable values.
+// (never a fabricated value). Driver version, exact refresh,
+// HDR and VRR come from the compositor bridge `display-status`
+// reply (Genesis b3537370: refresh_mhz, driver name/version,
+// hdr_*, vrr_* per output) via the host getDisplayStatus();
+// sevyn-gamed STATUS still reports backend/device/deviceType/
+// software and adaptive/effectiveQuality/frameMsEma. When the
+// compositor cannot be reached the display components key as
+// "unknown" and the DRS target stays at the 33.3 ms baseline.
 // ------------------------------------------------------------------
 
 export function qualityTier(wetQuality: number | undefined): number {
@@ -370,12 +372,142 @@ export interface AdaptiveProfileComponents {
   hardware: string;
   gameVersion: string;
   engineVersion: string;
-  /** Driver version, or "unknown" when unobtainable. */
+  /** Kernel driver "name version" from display-status, or
+   * "unknown" when unobtainable. */
   driver: string;
   /** Render resolution actually used, e.g. "1920x1080". */
   resolution: string;
-  /** Display refresh rate, or "unknown" when unobtainable. */
+  /** Exact display refresh from display-status, e.g.
+   * "59940mhz" (59.94 Hz never collides with 60), or
+   * "unknown" when unobtainable. */
   refreshRate: string;
+  /** HDR state from display-status ("sdr", or
+   * "hdr:pq:1000:on"), or "unknown". */
+  hdr: string;
+  /** VRR state from display-status ("fixed", or
+   * "vrr:48-144:on"), or "unknown". */
+  vrr: string;
+}
+
+/** Display components + DRS pacing input parsed from a
+ * compositor `display-status` reply. Every field is honest:
+ * absent data keys as "unknown", never a guessed value. */
+export interface DisplayProfileInfo {
+  driver: string;
+  refreshRate: string;
+  hdr: string;
+  vrr: string;
+  /** Exact refresh in millihertz, null when unreported. */
+  refreshMhz: number | null;
+}
+
+const UNKNOWN_DISPLAY: DisplayProfileInfo = {
+  driver: "unknown",
+  refreshRate: "unknown",
+  hdr: "unknown",
+  vrr: "unknown",
+  refreshMhz: null,
+};
+
+/** Parse the host getDisplayStatus() JSON (bridge
+ * `display-status` reply). Picks the primary enabled output,
+ * else the first enabled, else the first output. Empty or
+ * malformed input yields all-"unknown". */
+export function displayProfileInfo(
+  statusJson: string,
+): DisplayProfileInfo {
+  if (!statusJson) return { ...UNKNOWN_DISPLAY };
+  let outputs: Array<Record<string, unknown>>;
+  try {
+    const parsed = JSON.parse(statusJson) as {
+      outputs?: unknown;
+    };
+    if (!Array.isArray(parsed.outputs)) {
+      return { ...UNKNOWN_DISPLAY };
+    }
+    outputs = parsed.outputs as Array<Record<string, unknown>>;
+  } catch {
+    return { ...UNKNOWN_DISPLAY };
+  }
+  const out =
+    outputs.find((o) => o.primary === true && o.enabled !== false) ??
+    outputs.find((o) => o.enabled !== false) ??
+    outputs[0];
+  if (!out) return { ...UNKNOWN_DISPLAY };
+  const driver = out.driver as
+    | { name?: unknown; version?: unknown }
+    | undefined;
+  const refreshMhz =
+    typeof out.refresh_mhz === "number" &&
+    Number.isFinite(out.refresh_mhz) &&
+    out.refresh_mhz > 0
+      ? Math.round(out.refresh_mhz)
+      : null;
+  const hdr =
+    typeof out.hdr_capable !== "boolean"
+      ? "unknown"
+      : !out.hdr_capable
+        ? "sdr"
+        : "hdr:" +
+          (Array.isArray(out.hdr_eotfs) && out.hdr_eotfs.length > 0
+            ? out.hdr_eotfs.join("+")
+            : "capable") +
+          ":" +
+          (typeof out.hdr_peak_luminance === "number"
+            ? String(out.hdr_peak_luminance)
+            : "unknown") +
+          ":" +
+          (out.hdr_signalled === true ? "on" : "off");
+  const vrr =
+    typeof out.vrr_supported !== "boolean"
+      ? "unknown"
+      : !out.vrr_supported
+        ? "fixed"
+        : "vrr:" +
+          (typeof out.vrr_min_hz === "number"
+            ? String(out.vrr_min_hz)
+            : "?") +
+          "-" +
+          (typeof out.vrr_max_hz === "number"
+            ? String(out.vrr_max_hz)
+            : "?") +
+          ":" +
+          (out.vrr_enabled === true ? "on" : "off");
+  return {
+    driver:
+      driver &&
+      typeof driver.name === "string" &&
+      typeof driver.version === "string"
+        ? driver.name + " " + driver.version
+        : "unknown",
+    refreshRate:
+      refreshMhz !== null
+        ? refreshMhz + "mhz"
+        : typeof out.refresh === "number" && out.refresh > 0
+          ? out.refresh + "hz"
+          : "unknown",
+    hdr,
+    vrr,
+    refreshMhz,
+  };
+}
+
+/** DRS/adaptive frame-time target from the exact refresh:
+ * half the refresh rate (60 Hz -> 33.3 ms, the shipped
+ * baseline; 120 Hz -> 16.7 ms), clamped to [16.7, 33.3] so
+ * a fast panel earns a 60 fps target and nothing ever
+ * targets slower than the baseline. Unknown refresh keeps
+ * 33.3 ms. */
+export function drsTargetMs(refreshMhz: number | null): number {
+  if (
+    refreshMhz === null ||
+    !Number.isFinite(refreshMhz) ||
+    refreshMhz <= 0
+  ) {
+    return 33.3;
+  }
+  const halfRefreshMs = 2000000 / refreshMhz;
+  return Math.round(Math.max(16.7, Math.min(33.3, halfRefreshMs)) * 10) / 10;
 }
 
 export interface AdaptiveProfile {
@@ -403,6 +535,8 @@ export function adaptiveProfileKey(c: AdaptiveProfileComponents): string {
     c.driver,
     c.resolution,
     c.refreshRate,
+    c.hdr,
+    c.vrr,
   ].join("\u0000");
   const fnv = (seed: number): string => {
     let hash = seed >>> 0;
@@ -503,6 +637,9 @@ export interface RealismLightOptions {
    * its spots are the player headlights; the city rig flags
    * its own streetlight/headlight spots and omits this). */
   shadowHeadlightSpots?: number;
+  /** Adaptive/DRS frame-time target (ms) from the display
+   * refresh (drsTargetMs); defaults to the 33.3 baseline. */
+  adaptiveTargetMs?: number;
 }
 
 /** The intentional wet-night look, applied explicitly to any
@@ -520,7 +657,11 @@ export function applyRealismLights(
   const out: SceneLights = {
     ...lights,
     quality: renderQualityForTier(tier) as RenderQuality,
-    adaptive: { enabled: true, targetMs: 33.3 },
+    adaptive: {
+      enabled: true,
+      targetMs: opts.adaptiveTargetMs ?? 33.3,
+      drs: true,
+    },
     groundY: opts.groundY ?? 0,
     clearcoat: wet
       ? { amount: 0.85, roughness: 0.08 }
@@ -536,7 +677,7 @@ export function applyRealismLights(
       // stays in the haze the volumetrics march through.
       heightFalloff: 0.055,
     },
-    planar: { enabled: wet, budgetMs: 33.3 },
+    planar: { enabled: wet, budgetMs: opts.adaptiveTargetMs ?? 33.3 },
     volumetric: { strength: wet ? 0.85 : 0.5 },
     motionBlurShutter: 0.5,
   };
@@ -1854,6 +1995,7 @@ export function nightLights(
   time = 0,
   quality = 1,
   frameIndex?: number,
+  adaptiveTargetMs?: number,
 ): SceneLights {
   const tier = qualityTier(quality);
   const lamps = [...city.streetlights]
@@ -1957,7 +2099,7 @@ export function nightLights(
       fog: { color: [0.03, 0.045, 0.095], density: 0.0055 },
       time,
     },
-    { tier, frameIndex, groundY: 0 },
+    { tier, frameIndex, groundY: 0, adaptiveTargetMs },
   );
 }
 

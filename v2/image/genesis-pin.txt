@@ -12,9 +12,12 @@
 # byte-identical), so an archive sha256 pin breaks whichever fetch
 # path disagrees. Contents are stable; archive wrappers are not.
 #
+# Bumped 2026-12-26 to b3537370 (game present: kernel flip
+# feedback, exact refresh/driver/HDR/VRR in display-status).
+#
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2 (2026-12-16): sha256 over symlink targets, the
 # executable-file list, and per-file sha256sums (NUL-safe paths),
 # run in the extracted tree root — see fetch-genesis.sh. v1 hashed
 # contents only, so a repack stripping +x would have passed.
-f59af454aac97b5d859f340e95e2c039eff480a8 02e2de9fd4fab34ec2b1f887f44d2e3a7c05cd4ffa2f8d3ea10910406990e753
+b3537370b05e45f75465881258aea5bab260e362 1d1edb3f76742b7e01e91b0fbf68058e91813108c2ac643cca9d88c0e96c7ce4
