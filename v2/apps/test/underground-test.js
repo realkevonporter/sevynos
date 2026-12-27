@@ -297,7 +297,9 @@ check("scene: night lights + sky quads", () => {
   const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
   const lights = game.nightLights(city, vehicle);
   assert.ok(lights.points.length > 0 && lights.points.length <= 8);
-  assert.equal(lights.spots.length, 2);
+  // 5 nearest streetlight spots + 2 headlight spots (cap 8).
+  assert.equal(lights.spots.length, 7);
+  assert.ok(lights.spots.length <= 8, "spot budget respected");
   const quads = game.nightSkyQuads(1280, 720);
   assert.equal(quads[0].material, eng.Material.NightSky);
 });
@@ -313,6 +315,28 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   const dry = game.nightLights(city, vehicle, 0, 0);
   assert.equal(dry.wetness, 0);
   assert.equal(dry.bloom, 0);
+  // 1.4.0 explicit wet-night wiring (tier 1 default).
+  assert.equal(wet.quality.tier, 1);
+  assert.equal(wet.quality.spotShadowCount, 2);
+  assert.equal(wet.adaptive.enabled, true);
+  assert.equal(wet.groundY, 0);
+  assert.equal(wet.clearcoat.amount, 0.85);
+  assert.ok(wet.clearcoat.roughness > 0 && wet.clearcoat.roughness < 0.2);
+  assert.equal(wet.exposure, 1.15);
+  assert.ok(wet.fog.heightFalloff > 0, "height fog on");
+  assert.equal(wet.planar.enabled, true);
+  assert.ok(wet.volumetric.strength > 0);
+  assert.equal(wet.motionBlurShutter, 0.5);
+  assert.equal(game.nightLights(city, vehicle, 0, 1, 42).frameIndex, 42);
+  // Tier 0 dry: planar/wet off, tier preset sent, still adaptive.
+  assert.equal(dry.quality.tier, 0);
+  assert.equal(dry.planar.enabled, false);
+  assert.equal(dry.adaptive.enabled, true);
+  // Tier 2 high.
+  const high = game.nightLights(city, vehicle, 0, 2);
+  assert.equal(high.quality.tier, 2);
+  assert.equal(high.quality.spotShadowCount, 4);
+  assert.equal(high.wetness, 0.92);
   // Static scene carries the realism props + skyline.
   const instances = game.buildStaticInstances(city, 0, 0);
   const models = instances.map((i) => i.model);
@@ -369,6 +393,222 @@ check("buildings: facade styles x height tiers, no window smear", () => {
   );
   // Engine model list covers every streamed model file.
   assert.equal(eng.UNDERGROUND_MODELS.length, 58);
+});
+
+// --- 1.4.0 quality tier / adaptive profile / prev / LOD / shadows --------
+check("quality: wetQuality maps to tier, default tier 1", () => {
+  assert.equal(game.qualityTier(undefined), 1);
+  assert.equal(game.qualityTier(0), 0);
+  assert.equal(game.qualityTier(1), 1);
+  assert.equal(game.qualityTier(2), 2);
+  assert.equal(game.qualityTier(9), 2);
+  assert.equal(game.newCareer().wetQuality, 1);
+  assert.equal(game.GAME_VERSION, "1.4.0");
+  assert.equal(game.ENGINE_VERSION, "0.10.0");
+});
+
+check("adaptive profile: key covers every component, change invalidates", () => {
+  const career = game.newCareer();
+  const base = {
+    hardware: "GF65 GPU|Discrete|Vulkan|gpu",
+    gameVersion: game.GAME_VERSION,
+    engineVersion: game.ENGINE_VERSION,
+    driver: "unknown",
+    resolution: "1920x1080",
+    refreshRate: "unknown",
+  };
+  const first = game.resolveAdaptiveProfile(career, base);
+  assert.equal(first.cacheHit, false);
+  assert.equal(first.profile.benchmarked, false);
+  assert.equal(first.profile.tier, 1);
+  // Same components: cache hit, benchmark records + persists.
+  assert.equal(game.resolveAdaptiveProfile(career, base).cacheHit, true);
+  const sample = {
+    effectiveQuality: { tier: 1, renderScale: 0.85, spotShadowCount: 2 },
+    frameMsEma: 21.5,
+  };
+  assert.equal(game.recordAdaptiveBenchmark(career, base, sample), true);
+  assert.equal(career.adaptiveProfile.benchmarked, true);
+  assert.equal(career.adaptiveProfile.effectiveQuality.renderScale, 0.85);
+  // Identical sample again: no material change (no re-save churn).
+  assert.equal(game.recordAdaptiveBenchmark(career, base, sample), false);
+  // Every single component change invalidates + re-benchmarks.
+  for (const change of [
+    { hardware: "Other GPU|Integrated|Vulkan|gpu" },
+    { gameVersion: "1.4.1" },
+    { engineVersion: "0.11.0" },
+    { driver: "550.1" },
+    { resolution: "2560x1440" },
+    { refreshRate: "144" },
+  ]) {
+    const changed = { ...base, ...change };
+    assert.notEqual(
+      game.adaptiveProfileKey(changed),
+      game.adaptiveProfileKey(base),
+      JSON.stringify(change),
+    );
+    const resolved = game.resolveAdaptiveProfile(career, changed);
+    assert.equal(resolved.cacheHit, false, JSON.stringify(change));
+    assert.equal(resolved.profile.benchmarked, false);
+    assert.equal(resolved.profile.effectiveQuality, null);
+    // Restore the base profile for the next component.
+    game.resolveAdaptiveProfile(career, base);
+    game.recordAdaptiveBenchmark(career, base, sample);
+  }
+  // A stale sample for other components never records.
+  assert.equal(
+    game.recordAdaptiveBenchmark(
+      career,
+      { ...base, resolution: "1280x720" },
+      sample,
+    ),
+    false,
+  );
+  // Ceiling-tier change re-benchmarks under the same key.
+  career.wetQuality = 2;
+  const retiered = game.resolveAdaptiveProfile(career, base);
+  assert.equal(retiered.cacheHit, false);
+  assert.equal(retiered.profile.tier, 2);
+  // Profile survives the career save roundtrip.
+  const loaded = game.deserializeCareer(game.serializeCareer(career));
+  assert.equal(loaded.adaptiveProfile.key, career.adaptiveProfile.key);
+  assert.deepEqual(loaded.adaptiveProfile.components, base);
+});
+
+check("prev transforms: cars carry prevPos/prevRot, teleport drops prev", () => {
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "hatch");
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const visual = { car: game.carById("hatch"), setup };
+  // First frame: no prev anywhere.
+  const first = game.carInstances(vehicle, visual);
+  assert.ok(first.every((i) => i.prevPos === undefined));
+  const prev = game.vehiclePose(vehicle);
+  vehicle.x = 1.5;
+  vehicle.z = 3;
+  vehicle.heading = 0.2;
+  vehicle.wheelSpin = 2.4;
+  const next = game.carInstances(vehicle, visual, { prev });
+  assert.ok(next.every((i) => Array.isArray(i.prevPos)));
+  assert.deepEqual(next[0].prevPos, [0, vehicle.y - 0.42, 0]);
+  assert.equal(next[0].prevRotY, 0);
+  assert.ok(next[0].prevRotX === 0); // -0 ok
+  assert.ok(next[0].prevRotZ === 0);
+  // Wheels carry prev spin; body prev differs from current pos.
+  assert.equal(next[1].prevRotX, 0);
+  assert.notDeepEqual(next[0].prevPos, next[0].pos);
+  // Teleport (>8 m): prev dropped, no cross-city smear.
+  vehicle.x = 200;
+  const teleported = game.carInstances(vehicle, visual, { prev });
+  assert.ok(teleported.every((i) => i.prevPos === undefined));
+  // Net car prev passthrough.
+  const remote = {
+    x: 10, y: 0.42, z: -20, heading: 0.5, speed: 12,
+    carIndex: 0, paint: 1, neon: 0, progress: 0,
+  };
+  const ghost = game.netCarInstances(remote, {
+    prev: game.netCarPose({ ...remote, z: -23 }),
+  });
+  assert.ok(ghost[0].prevPos && ghost[0].prevPos[2] === -23);
+});
+
+check("lod: distance pick hero/lod1/lod2 for body + wheels", () => {
+  assert.equal(game.carLodForDistance(undefined), 0);
+  assert.equal(game.carLodForDistance(10), 0);
+  assert.equal(game.carLodForDistance(45), 0);
+  assert.equal(game.carLodForDistance(46), 1);
+  assert.equal(game.carLodForDistance(110), 1);
+  assert.equal(game.carLodForDistance(111), 2);
+  assert.equal(game.lodModelFile("car-hatch.glb", 0), "car-hatch.glb");
+  assert.equal(game.lodModelFile("car-hatch.glb", 1), "car-hatch-lod1.glb");
+  assert.equal(game.lodModelFile("wheel-2.glb", 2), "wheel-2-lod2.glb");
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "coupe");
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const visual = { car: game.carById("coupe"), setup };
+  const near = game.carInstances(vehicle, visual, { lodDistance: 20 });
+  assert.ok(near[0].model.includes("car-coupe.glb"));
+  assert.ok(near[1].model.includes("wheel-"));
+  assert.ok(!near[1].model.includes("-lod"));
+  const mid = game.carInstances(vehicle, visual, { lodDistance: 80 });
+  assert.ok(mid[0].model.includes("car-coupe-lod1.glb"));
+  assert.ok(mid[1].model.includes("-lod1.glb"));
+  const far = game.carInstances(vehicle, visual, { lodDistance: 300 });
+  assert.ok(far[0].model.includes("car-coupe-lod2.glb"));
+  assert.ok(far[1].model.includes("-lod2.glb"));
+});
+
+check("shadows: spot plan sums to tier budget, nearest lamps re-picked", () => {
+  for (const [tier, budget] of [[0, 1], [1, 2], [2, 4]]) {
+    const plan = game.shadowSpotPlan(tier);
+    assert.equal(plan.streetlights + plan.headlights, budget);
+    assert.equal(
+      budget,
+      eng.renderQualityForTier(tier).spotShadowCount,
+    );
+    const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+    const lights = game.nightLights(city, vehicle, 0, tier);
+    const shadowSpots = lights.spots.filter((s) => s.shadow);
+    assert.equal(shadowSpots.length, budget, `tier ${tier}`);
+    // Shadow spots lead the list (daemon maps first N flagged).
+    assert.ok(
+      lights.spots.slice(0, budget).every((s) => s.shadow),
+      `tier ${tier} shadow spots first`,
+    );
+    // Headlight shadow always present (warm-white spot).
+    assert.ok(
+      shadowSpots.some((s) => s.color[0] === 1 && s.color[1] === 0.95),
+      `tier ${tier} headlight shadow`,
+    );
+    if (plan.streetlights > 0) {
+      // Shadow streetlights are the nearest lamps to the car.
+      const nearest = [...city.streetlights].sort(
+        (a, b) =>
+          Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z),
+      )[0];
+      assert.ok(
+        shadowSpots.some(
+          (s) => s.pos[0] === nearest.x && s.pos[2] === nearest.z,
+        ),
+        `tier ${tier} nearest streetlight casts`,
+      );
+    }
+  }
+  // Moving the car re-picks: shadow lamp follows the car.
+  const lamp = city.streetlights[city.streetlights.length - 1];
+  const vehicle = eng.newVehicle(lamp.x + 3, lamp.z + 3, 0, eng.STOCK_VEHICLE_SPEC);
+  const lights = game.nightLights(city, vehicle, 0, 1);
+  assert.ok(
+    lights.spots.some(
+      (s) => s.shadow && s.pos[0] === lamp.x && s.pos[2] === lamp.z,
+    ),
+    "shadow streetlight re-picked near moved car",
+  );
+});
+
+check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
+  const rig = {
+    spots: [
+      { pos: [0, 1, 2], dir: [0, 0, 1] },
+      { pos: [1, 1, 2], dir: [0, 0, 1] },
+    ],
+    fog: { color: [0.03, 0.045, 0.095], density: 0.0042 },
+    wetness: 0.92,
+    bloom: 0.55,
+  };
+  const out = game.applyRealismLights(rig, {
+    tier: 2,
+    frameIndex: 7,
+    groundY: 12.5,
+    shadowHeadlightSpots: game.shadowSpotPlan(2).headlights,
+  });
+  assert.equal(out.quality.tier, 2);
+  assert.equal(out.groundY, 12.5);
+  assert.equal(out.frameIndex, 7);
+  assert.equal(out.fog.density, 0.0042, "rig fog density preserved");
+  assert.ok(out.fog.heightFalloff > 0);
+  assert.ok(out.spots.every((s) => s.shadow), "both headlights cast");
+  assert.equal(out.clearcoat.amount, 0.85);
 });
 
 // --- net ------------------------------------------------------------------

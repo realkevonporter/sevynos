@@ -28,6 +28,7 @@ import {
   modelAssetPath,
   nearestLine,
   newVehicle,
+  renderQualityForTier,
   roadLine,
   sprintRoute,
   stepVehicle,
@@ -40,13 +41,22 @@ import {
   type City,
   type MeshInstance,
   type Quad,
+  type RenderQuality,
   type SceneLights,
+  type SpotLight,
   type Vehicle,
   type VehicleInput,
   type VehicleSpec,
 } from "@sevynos/game-engine";
 
 export const APP_ID = "underground";
+/** Keep in lockstep with manifest.json version. */
+export const GAME_VERSION = "1.4.0";
+/** Engine release this build targets (sevyn-gamed STATUS does
+ * not report an engine version, so this compile-time constant
+ * tied to the game-engine pin is the honest source; bump it
+ * with the pin). */
+export const ENGINE_VERSION = "0.10.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -212,8 +222,12 @@ export interface Career {
   bestDrift: number;
   manualShift: boolean;
   muted: boolean;
-  /** Realism quality: 0 dry/fast, 1 wet+rain+bloom (default). */
+  /** Realism quality: 0 dry/fast (render tier 0), 1 wet night
+   * (tier 1, GF65-class default), 2 wet night high (tier 2). */
   wetQuality: number;
+  /** Cached adaptive-quality benchmark profile (see
+   * AdaptiveProfile below); null until first benchmark. */
+  adaptiveProfile: AdaptiveProfile | null;
 }
 
 export function newCareer(): Career {
@@ -232,6 +246,7 @@ export function newCareer(): Career {
     manualShift: false,
     muted: false,
     wetQuality: 1,
+    adaptiveProfile: null,
   };
 }
 
@@ -306,6 +321,224 @@ export function deserializeCareer(encoded: string): Career | null {
 // btoa/atob exist in Hermes; declare for the type checker.
 declare function btoa(data: string): string;
 declare function atob(data: string): string;
+
+
+// ------------------------------------------------------------------
+// Render quality tier + adaptive profile cache (1.4.0 realism)
+//
+// The existing wetQuality setting is the quality setting:
+// 0 -> engine tier 0 (dry/fast), 1 -> tier 1 (wet night,
+// GF65-class default), 2 -> tier 2 (wet night, high). The tier
+// is sent as lights.quality (full preset) and is the CEILING
+// for the daemon's adaptive walk (lights.adaptive).
+//
+// Adaptive profile cache key (Kevon 2026-12-26): hash of
+// (device hardware id/model, game version, engine version,
+// graphics driver version, resolution, refresh rate). ANY
+// component change invalidates the cached benchmark and the
+// adaptive walk re-benchmarks from the ceiling. Components the
+// app cannot obtain are keyed as the explicit string "unknown"
+// (never a fabricated value): today that is the graphics
+// driver version and the display refresh rate — sevyn-gamed
+// STATUS reports backend/device/deviceType/software and
+// adaptive/effectiveQuality/frameMsEma, but no driver version
+// or refresh rate, and the RN host exposes no display-mode
+// API. Hardware, resolution (window size actually rendered)
+// and both versions are real obtainable values.
+// ------------------------------------------------------------------
+
+export function qualityTier(wetQuality: number | undefined): number {
+  if (wetQuality === undefined || !Number.isFinite(wetQuality)) return 1;
+  return Math.max(0, Math.min(2, Math.round(wetQuality)));
+}
+
+export interface AdaptiveProfileComponents {
+  /** GPU/device identity, e.g. "name|Discrete|Vulkan|gpu". */
+  hardware: string;
+  gameVersion: string;
+  engineVersion: string;
+  /** Driver version, or "unknown" when unobtainable. */
+  driver: string;
+  /** Render resolution actually used, e.g. "1920x1080". */
+  resolution: string;
+  /** Display refresh rate, or "unknown" when unobtainable. */
+  refreshRate: string;
+}
+
+export interface AdaptiveProfile {
+  /** Cache key: hash of every component below. */
+  key: string;
+  components: AdaptiveProfileComponents;
+  /** Quality ceiling tier the benchmark ran under. */
+  tier: number;
+  /** False after invalidation until a settled STATUS sample
+   * is recorded (the re-benchmark). */
+  benchmarked: boolean;
+  /** Daemon effectiveQuality snapshot at benchmark time. */
+  effectiveQuality: Record<string, number> | null;
+  /** Daemon frame-time EMA (ms) at benchmark time. */
+  frameMsEma: number | null;
+}
+
+/** Deterministic non-crypto cache-key hash (FNV-1a 32-bit,
+ * two seeds) over the components in fixed order. */
+export function adaptiveProfileKey(c: AdaptiveProfileComponents): string {
+  const text = [
+    c.hardware,
+    c.gameVersion,
+    c.engineVersion,
+    c.driver,
+    c.resolution,
+    c.refreshRate,
+  ].join("\u0000");
+  const fnv = (seed: number): string => {
+    let hash = seed >>> 0;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i) & 0xff;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+      hash ^= (text.charCodeAt(i) >> 8) & 0xff;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+  };
+  return fnv(0x811c9dc5) + fnv(0x1000193);
+}
+
+/** Resolve the cached profile for these components. A key
+ * mismatch (any component changed) or a ceiling-tier change
+ * invalidates the benchmark: a fresh un-benchmarked profile
+ * replaces the cache and the caller persists it; the daemon
+ * adaptive walk then re-benchmarks from the ceiling and
+ * recordAdaptiveBenchmark stores the settled result. */
+export function resolveAdaptiveProfile(
+  career: Career,
+  components: AdaptiveProfileComponents,
+): { profile: AdaptiveProfile; cacheHit: boolean } {
+  const key = adaptiveProfileKey(components);
+  const tier = qualityTier(career.wetQuality);
+  const cached = career.adaptiveProfile;
+  if (cached && cached.key === key && cached.tier === tier) {
+    return { profile: cached, cacheHit: true };
+  }
+  const profile: AdaptiveProfile = {
+    key,
+    components: { ...components },
+    tier,
+    benchmarked: false,
+    effectiveQuality: null,
+    frameMsEma: null,
+  };
+  career.adaptiveProfile = profile;
+  return { profile, cacheHit: false };
+}
+
+/** Record a settled daemon STATUS sample as the benchmark for
+ * the current components. Refuses (returns false) when the
+ * sample's components no longer match the cached key, so a
+ * stale sample can never bless a changed setup. Returns true
+ * only when the stored benchmark materially changed (caller
+ * persists then, not on every poll). */
+export function recordAdaptiveBenchmark(
+  career: Career,
+  components: AdaptiveProfileComponents,
+  sample: {
+    effectiveQuality?: Record<string, unknown> | null;
+    frameMsEma?: number | null;
+  },
+): boolean {
+  const profile = career.adaptiveProfile;
+  if (!profile || profile.key !== adaptiveProfileKey(components)) return false;
+  if (!sample.effectiveQuality || typeof sample.frameMsEma !== "number")
+    return false;
+  if (!Number.isFinite(sample.frameMsEma) || sample.frameMsEma <= 0)
+    return false;
+  const effective: Record<string, number> = {};
+  for (const [name, value] of Object.entries(sample.effectiveQuality)) {
+    if (typeof value === "number" && Number.isFinite(value))
+      effective[name] = value;
+  }
+  if (Object.keys(effective).length === 0) return false;
+  const changed =
+    !profile.benchmarked ||
+    JSON.stringify(profile.effectiveQuality) !== JSON.stringify(effective);
+  profile.benchmarked = true;
+  profile.effectiveQuality = effective;
+  profile.frameMsEma = sample.frameMsEma;
+  return changed;
+}
+
+/** Spot-shadow allocation by tier. Sums to the tier preset's
+ * spotShadowCount (1/2/4): the player headlight shadow is
+ * always kept; streetlights join from tier 1. */
+export function shadowSpotPlan(tier: number): {
+  streetlights: number;
+  headlights: number;
+} {
+  if (tier <= 0) return { streetlights: 0, headlights: 1 };
+  if (tier >= 2) return { streetlights: 2, headlights: 2 };
+  return { streetlights: 1, headlights: 1 };
+}
+
+export interface RealismLightOptions {
+  /** Engine quality tier 0/1/2 (qualityTier of the setting). */
+  tier: number;
+  /** Monotonic frame counter (temporal jitter phase). */
+  frameIndex?: number;
+  /** World Y of the ground plane (planar reflection/height fog). */
+  groundY?: number;
+  /** Mark this many leading spots shadow-casting (Hartford rig:
+   * its spots are the player headlights; the city rig flags
+   * its own streetlight/headlight spots and omits this). */
+  shadowHeadlightSpots?: number;
+}
+
+/** The intentional wet-night look, applied explicitly to any
+ * night rig (city or Hartford): quality preset + adaptive
+ * ceiling, ground plane, clearcoat paint, height fog,
+ * exposure/wetness/bloom, planar + volumetric switches and
+ * the motion-blur shutter. Tier 0 is the dry/fast variant:
+ * wetness and planar off, everything else still real. */
+export function applyRealismLights(
+  lights: SceneLights,
+  opts: RealismLightOptions,
+): SceneLights {
+  const tier = qualityTier(opts.tier);
+  const wet = tier > 0;
+  const out: SceneLights = {
+    ...lights,
+    quality: renderQualityForTier(tier) as RenderQuality,
+    adaptive: { enabled: true, targetMs: 33.3 },
+    groundY: opts.groundY ?? 0,
+    clearcoat: wet
+      ? { amount: 0.85, roughness: 0.08 }
+      : { amount: 0.5, roughness: 0.12 },
+    exposure: 1.15,
+    wetness: wet ? 0.92 : 0,
+    bloom: wet ? 0.55 : 0,
+    fog: {
+      color: lights.fog?.color ?? [0.03, 0.045, 0.095],
+      density: lights.fog?.density ?? 0.0055,
+      // Fog hugs the wet street: density falls exp(-0.055*h)
+      // above groundY, so rooftops clear while the road
+      // stays in the haze the volumetrics march through.
+      heightFalloff: 0.055,
+    },
+    planar: { enabled: wet, budgetMs: 33.3 },
+    volumetric: { strength: wet ? 0.85 : 0.5 },
+    motionBlurShutter: 0.5,
+  };
+  if (opts.frameIndex !== undefined) out.frameIndex = opts.frameIndex;
+  if (opts.shadowHeadlightSpots !== undefined && out.spots) {
+    const count = Math.max(
+      0,
+      Math.min(opts.shadowHeadlightSpots, out.spots.length),
+    );
+    out.spots = out.spots.map((spot, i) =>
+      i < count ? { ...spot, shadow: true } : spot,
+    );
+  }
+  return out;
+}
 
 // ------------------------------------------------------------------
 // Events
@@ -1400,21 +1633,116 @@ export interface CarVisual {
   setup: CarSetup;
 }
 
+/** Previous-frame vehicle pose for the velocity buffer /
+ * motion blur. The app snapshots each dynamic car every frame
+ * and hands the prior pose back in; static geometry sends no
+ * prev (camera-motion velocity only, which is correct). */
+export interface VehiclePose {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  pitch: number;
+  roll: number;
+  steerAngle: number;
+  wheelSpin: number;
+}
+
+export function vehiclePose(vehicle: Vehicle): VehiclePose {
+  return {
+    x: vehicle.x,
+    y: vehicle.y,
+    z: vehicle.z,
+    heading: vehicle.heading,
+    pitch: vehicle.pitch,
+    roll: vehicle.roll,
+    steerAngle: vehicle.steerAngle,
+    wheelSpin: vehicle.wheelSpin,
+  };
+}
+
+/** Car LOD by distance from the focus car/camera: hero models
+ * (car-*.glb / wheel-*.glb) up close, -lod1 traffic models
+ * mid-range, -lod2 far. The player/garage car passes no
+ * distance and always gets hero. */
+export function carLodForDistance(distance: number | undefined): 0 | 1 | 2 {
+  if (distance === undefined || !Number.isFinite(distance)) return 0;
+  if (distance <= 45) return 0;
+  if (distance <= 110) return 1;
+  return 2;
+}
+
+export function lodModelFile(file: string, lod: 0 | 1 | 2): string {
+  if (lod === 0) return file;
+  return file.replace(/\.glb$/, `-lod${lod}.glb`);
+}
+
+export interface CarInstanceOptions {
+  /** Prior-frame pose; omitted on first frame / after a
+   * teleport (guarded inside). */
+  prev?: VehiclePose;
+  /** Distance from focus for the LOD pick; omit = hero. */
+  lodDistance?: number;
+}
+
 /** Body + wheels + spoiler instances for one car. */
-export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[] {
+export function carInstances(
+  vehicle: Vehicle,
+  visual: CarVisual,
+  opts: CarInstanceOptions = {},
+): MeshInstance[] {
   const paintRgb = PAINTS[visual.setup.paint % PAINTS.length].rgb;
   const neonRgb = NEONS[visual.setup.neon % NEONS.length].rgb;
   const rimRgb = PAINTS[visual.setup.rim % PAINTS.length].rgb;
   const groundY = vehicle.y - 0.42;
+  const lod = carLodForDistance(opts.lodDistance);
+  // A prev pose far from the current one is a teleport/reset/
+  // respawn, not motion: sending it would smear the car across
+  // the city for one frame, so drop it.
+  const prev =
+    opts.prev &&
+    Math.hypot(opts.prev.x - vehicle.x, opts.prev.z - vehicle.z) <= 8
+      ? opts.prev
+      : undefined;
+  const prevGroundY = prev ? prev.y - 0.42 : 0;
+  const [pfx, pfz] = prev
+    ? [Math.sin(prev.heading), Math.cos(prev.heading)]
+    : [0, 0];
+  const [prx, prz] = prev
+    ? [Math.cos(prev.heading), -Math.sin(prev.heading)]
+    : [0, 0];
+  const prevPart = (
+    along: number,
+    side: number,
+    dy: number,
+    rotY: number,
+    rotX: number,
+    rotZ: number,
+  ): Partial<MeshInstance> =>
+    prev
+      ? {
+          prevPos: [
+            prev.x + pfx * along + prx * side,
+            prevGroundY + dy,
+            prev.z + pfz * along + prz * side,
+          ],
+          prevRotY: rotY,
+          prevRotX: rotX,
+          prevRotZ: rotZ,
+        }
+      : {};
   const out: MeshInstance[] = [
     {
-      model: modelPath(visual.car.model),
+      model: modelPath(lodModelFile(visual.car.model, lod)),
       pos: [vehicle.x, groundY, vehicle.z],
       rotY: vehicle.heading,
       rotX: -vehicle.pitch,
       rotZ: -vehicle.roll,
       paint: paintRgb,
       neon: neonRgb,
+      ...(prev
+        ? prevPart(0, 0, 0, prev.heading, -prev.pitch, -prev.roll)
+        : {}),
     },
   ];
   const [fx, fz] = vehicleForward(vehicle);
@@ -1426,7 +1754,9 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
     [-1.325, 0.82, false],
   ] as [number, number, boolean][]) {
     out.push({
-      model: modelPath(`wheel-${visual.setup.wheel % 3}.glb`),
+      model: modelPath(
+        lodModelFile(`wheel-${visual.setup.wheel % 3}.glb`, lod),
+      ),
       pos: [
         vehicle.x + fx * along + rx * side,
         groundY + 0.34,
@@ -1435,6 +1765,16 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
       rotY: vehicle.heading + (front ? vehicle.steerAngle : 0),
       rotX: vehicle.wheelSpin,
       paint: rimRgb,
+      ...(prev
+        ? prevPart(
+            along,
+            side,
+            0.34,
+            prev.heading + (front ? prev.steerAngle : 0),
+            prev.wheelSpin,
+            0,
+          )
+        : {}),
     });
   }
   // Headlight beams + taillight glow (additive-look cones,
@@ -1452,6 +1792,7 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
       scale3: [0.85, 0.62, 1.0],
       neon: [1.0, 0.92, 0.76],
       castShadow: false,
+      ...(prev ? prevPart(2.25, side, 0.68, prev.heading, 0.045, 0) : {}),
     });
     out.push({
       model: modelPath("glow-cone.glb"),
@@ -1464,6 +1805,9 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
       scale3: [0.55, 0.34, 0.30],
       neon: [1.0, 0.14, 0.18],
       castShadow: false,
+      ...(prev
+        ? prevPart(-2.25, side, 0.74, prev.heading + Math.PI, 0, 0)
+        : {}),
     });
   }
   if (visual.setup.spoiler > 0) {
@@ -1474,21 +1818,31 @@ export function carInstances(vehicle: Vehicle, visual: CarVisual): MeshInstance[
       rotX: -vehicle.pitch,
       rotZ: -vehicle.roll,
       paint: paintRgb,
+      ...(prev
+        ? prevPart(-2.0, 0, 0.98, prev.heading, -prev.pitch, -prev.roll)
+        : {}),
     });
   }
   return out;
 }
 
-/** Night lighting rig (realism pass): moon + nearest
- * streetlights + neon sign pools + headlights, exp2 fog,
- * wet-road streaks and bloom. quality 0 = dry/fast (no
- * wet/bloom), 1 = full wet night. */
+/** Night lighting rig (1.4.0 realism): moon + nearest
+ * streetlights + neon sign pools + headlights, height fog,
+ * wet road, clearcoat, planar/volumetric/SSAO/motion-blur via
+ * the quality tier. quality is the wetQuality setting:
+ * 0 dry/fast tier 0, 1 wet tier 1 (default), 2 wet tier 2.
+ * Streetlights are spots aimed down at the road (point-light
+ * cube shadows are not implemented in the engine; spots get
+ * real shadow maps), re-picked nearest-first every frame as
+ * the car moves; shadow:true follows shadowSpotPlan(tier). */
 export function nightLights(
   city: City,
   vehicle: Vehicle,
   time = 0,
   quality = 1,
+  frameIndex?: number,
 ): SceneLights {
+  const tier = qualityTier(quality);
   const lamps = [...city.streetlights]
     .sort(
       (a, b) =>
@@ -1512,58 +1866,86 @@ export function nightLights(
     .slice(0, 2);
   const [fx, fz] = vehicleForward(vehicle);
   const [rx, rz] = vehicleRight(vehicle);
-  const headlight = (side: number) => ({
+  const headlight = (side: number, shadow: boolean): SpotLight => ({
     pos: [
       vehicle.x + fx * 2.1 + rx * side,
       vehicle.y + 0.35,
       vehicle.z + fz * 2.1 + rz * side,
-    ] as [number, number, number],
-    dir: [fx, -0.14, fz] as [number, number, number],
-    color: [1.0, 0.95, 0.85] as [number, number, number],
+    ],
+    dir: [fx, -0.14, fz],
+    color: [1.0, 0.95, 0.85],
     intensity: 150,
     range: 75,
     inner: 17,
     outer: 32,
+    shadow,
   });
-  return {
-    sun: {
-      dir: [0.35, 0.8, 0.45],
-      color: [0.45, 0.55, 0.85],
-      intensity: 0.55,
-      shadow: true,
-    },
-    ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.9 },
-    points: [
-      ...lamps.map((l) => ({
-        pos: [l.x, 6.3, l.z] as [number, number, number],
-        color: [1.0, 0.72, 0.42] as [number, number, number],
-        intensity: 60,
-        range: 44,
-      })),
-      // Neon sign pools: coloured light spilling onto wet asphalt.
-      ...signs.map((b) => ({
-        pos: [b.x, Math.min(14, b.height * 0.42), b.z] as [number, number, number],
-        color: neonColors[b.sign % neonColors.length],
-        intensity: 85,
-        range: 52,
-      })),
-      // Underglow pool under the player car.
-      {
-        pos: [vehicle.x, 0.5, vehicle.z] as [number, number, number],
-        color: [0.2, 0.75, 0.95] as [number, number, number],
-        intensity: 7,
-        range: 7,
+  const plan = shadowSpotPlan(tier);
+  // Nearest lamps first (lamps is distance-sorted above); the
+  // first plan.streetlights cast shadows. Lamp heading tilts
+  // the cone toward the road the arm reaches over.
+  const streetlight = (
+    lamp: (typeof lamps)[number],
+    shadow: boolean,
+  ): SpotLight => ({
+    pos: [lamp.x, 6.3, lamp.z],
+    dir: [Math.sin(lamp.heading) * 0.35, -1, Math.cos(lamp.heading) * 0.35],
+    color: [1.0, 0.72, 0.42],
+    intensity: 85,
+    range: 46,
+    inner: 38,
+    outer: 62,
+    shadow,
+  });
+  const lampSpots = lamps.map((lamp, i) =>
+    streetlight(lamp, i < plan.streetlights),
+  );
+  const headlightSpots = [
+    headlight(-0.62, plan.headlights >= 1),
+    headlight(0.62, plan.headlights >= 2),
+  ];
+  // Shadow-casting spots first (the daemon gives shadow maps
+  // to the first spotShadowCount shadow spots in list order),
+  // then the remaining lamps/headlight as plain spots.
+  const spots: SpotLight[] = [
+    ...headlightSpots.filter((spot) => spot.shadow),
+    ...lampSpots.filter((spot) => spot.shadow),
+    ...lampSpots.filter((spot) => !spot.shadow),
+    ...headlightSpots.filter((spot) => !spot.shadow),
+  ];
+  return applyRealismLights(
+    {
+      sun: {
+        dir: [0.35, 0.8, 0.45],
+        color: [0.45, 0.55, 0.85],
+        intensity: 0.55,
+        shadow: true,
       },
-    ],
-    spots: [headlight(-0.62), headlight(0.62)],
-    shadowCenter: [vehicle.x, 0, vehicle.z],
-    shadowRadius: 60,
-    exposure: 1.15,
-    fog: { color: [0.030, 0.045, 0.095], density: 0.0055 },
-    wetness: quality > 0 ? 0.92 : 0,
-    bloom: quality > 0 ? 0.55 : 0,
-    time,
-  };
+      ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.9 },
+      points: [
+        // Neon sign pools: coloured light spilling onto wet asphalt.
+        ...signs.map((b) => ({
+          pos: [b.x, Math.min(14, b.height * 0.42), b.z] as [number, number, number],
+          color: neonColors[b.sign % neonColors.length],
+          intensity: 85,
+          range: 52,
+        })),
+        // Underglow pool under the player car.
+        {
+          pos: [vehicle.x, 0.5, vehicle.z] as [number, number, number],
+          color: [0.2, 0.75, 0.95] as [number, number, number],
+          intensity: 7,
+          range: 7,
+        },
+      ],
+      spots,
+      shadowCenter: [vehicle.x, 0, vehicle.z],
+      shadowRadius: 60,
+      fog: { color: [0.03, 0.045, 0.095], density: 0.0055 },
+      time,
+    },
+    { tier, frameIndex, groundY: 0 },
+  );
 }
 
 /** Rain streaks: deterministic screen-space streaks falling
@@ -1751,14 +2133,32 @@ export function unpackNetCar(entity: {
   };
 }
 
-export function netCarInstances(remote: NetCarState): MeshInstance[] {
+export function netCarInstances(
+  remote: NetCarState,
+  opts: CarInstanceOptions = {},
+): MeshInstance[] {
   const car = CARS[remote.carIndex % CARS.length];
   const setup = defaultSetup();
   setup.paint = remote.paint % PAINTS.length;
   setup.neon = remote.neon % NEONS.length;
   const vehicle = newVehicle(remote.x, remote.z, remote.heading);
   vehicle.y = remote.y;
-  return carInstances(vehicle, { car, setup });
+  return carInstances(vehicle, { car, setup }, opts);
+}
+
+/** Pose snapshot from a net state (pitch/roll/steer/spin are
+ * not on the wire; heading + position carry the velocity). */
+export function netCarPose(remote: NetCarState): VehiclePose {
+  return {
+    x: remote.x,
+    y: remote.y,
+    z: remote.z,
+    heading: remote.heading,
+    pitch: 0,
+    roll: 0,
+    steerAngle: 0,
+    wheelSpin: 0,
+  };
 }
 
 // ------------------------------------------------------------------
