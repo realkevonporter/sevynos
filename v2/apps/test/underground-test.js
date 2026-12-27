@@ -406,7 +406,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
   assert.equal(game.GAME_VERSION, "1.6.0");
-  assert.equal(game.ENGINE_VERSION, "0.12.0");
+  assert.equal(game.ENGINE_VERSION, "0.13.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -699,7 +699,7 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
 });
 
 check("engine v0.12 knobs: every tier real, monotone cost", () => {
-  assert.equal(game.ENGINE_VERSION, "0.12.0");
+  assert.equal(game.ENGINE_VERSION, "0.13.0");
   const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
   for (const k of tiers) {
     assert.equal(k.clustered, true);
@@ -724,6 +724,40 @@ check("engine v0.12 knobs: every tier real, monotone cost", () => {
   // Tier clamping matches qualityTier.
   assert.deepEqual(game.engineQualityKnobs(9), tiers[2]);
   assert.deepEqual(game.engineQualityKnobs(-3), tiers[0]);
+});
+
+
+check("engine v0.13 world knobs: terrain/water/sky/crowd/streaming per tier", () => {
+  const tiers = [0, 1, 2].map((t) => game.engineWorldKnobs(t));
+  // Exact mirrors of the Rust for_tier presets at pin 2da7f554.
+  assert.equal(tiers[0].terrain.baseResolution, 33);
+  assert.equal(tiers[1].terrain.baseResolution, 65);
+  assert.equal(tiers[2].terrain.baseResolution, 129);
+  assert.equal(tiers[0].waterSky.gerstnerEnabled, false);
+  assert.equal(tiers[2].waterSky.maxGerstnerWaves, 8);
+  assert.equal(tiers[1].vegetation.densityFactor, 0.65);
+  assert.equal(tiers[2].crowdTraffic.maxPedestrians, 180);
+  assert.equal(tiers[0].streaming.textureBudgetBytes, 128 * 1024 * 1024);
+  assert.equal(tiers[2].streaming.hizEnabled, true);
+  assert.ok(tiers[0].streaming.uploadBytesPerFrame < tiers[2].streaming.uploadBytesPerFrame);
+  assert.deepEqual(game.engineWorldKnobs(9), tiers[2]);
+  assert.deepEqual(game.engineWorldKnobs(-3), tiers[0]);
+  // Terrain: flat downtown, hills outside, deterministic.
+  assert.equal(game.terrainHeightAt(0, 0), 0);
+  assert.equal(game.terrainHeightAt(100, -50), 0);
+  const hills = [game.terrainHeightAt(900, 300), game.terrainHeightAt(-1200, 800), game.terrainHeightAt(1500, -600)];
+  assert.ok(hills.some((h) => h > 1), "outskirts rise: " + hills);
+  assert.equal(game.terrainHeightAt(900, 300), hills[0]);
+  // Water: bounded, time-varying, tier wave counts differ.
+  const w1 = game.waterHeightAt(10, 20, 0, 1);
+  assert.ok(Math.abs(w1) < 0.3);
+  assert.notEqual(game.waterHeightAt(10, 20, 2.5, 1), w1);
+  // Crowd/traffic caps: density-scaled, monotone, hysteresis radii.
+  const plans = [0, 1, 2].map((t) => game.crowdTrafficPlan(t));
+  assert.equal(plans[0].vehicles, 12);
+  assert.equal(plans[2].pedestrians, 180);
+  assert.ok(plans[0].vehicles < plans[1].vehicles && plans[1].vehicles < plans[2].vehicles);
+  for (const plan of plans) assert.ok(plan.despawnRadius > plan.spawnRadius);
 });
 
 // --- net ------------------------------------------------------------------

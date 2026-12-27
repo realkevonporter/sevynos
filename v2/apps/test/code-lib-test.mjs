@@ -533,6 +533,7 @@ test("editor upgrades: stat parse, hot reload merge, daemon log", () => {
 // --- Gameplay scripting + shader graph (0.7.0) ---
 import {
   SHADER_PRESETS,
+  ENGINE_V013_SURFACES,
   adaptiveKnobsLabel,
   applyMaterial,
   attachScript,
@@ -704,4 +705,25 @@ test("0.8.0 script event bindings + state machine", () => {
   assert.equal(stepScriptStateMachine(machine, "patrol", "onEnterZone"), "chase");
   assert.equal(stepScriptStateMachine(machine, "chase", "onDamage"), "flee");
   assert.equal(stepScriptStateMachine(machine, "patrol", "onDamage"), "patrol");
+});
+
+test("0.9.0 shader graph v0.13 nodes: normal/viewDir/dot compile to WGSL", () => {
+  const rim = SHADER_PRESETS.find((g) => g.name.includes("v0.13"));
+  assert.ok(rim, "v0.13 preset present");
+  const compiled = compileShaderGraph(rim);
+  assert.deepEqual(compiled.errors, []);
+  assert.ok(compiled.wgsl.includes("let n_n = normal;"), compiled.wgsl);
+  assert.ok(compiled.wgsl.includes("dot(n_n, n_v)"), compiled.wgsl);
+  // Preview: normal(0,1,0) . viewDir(0,0,1) = 0, so rim adds 0
+  // and the preview is exactly the base colour.
+  const preview = previewShaderGraph(rim);
+  assert.ok(Math.abs(preview[0] - 0.1) < 1e-9, preview);
+  const bad = { name: "bad", nodes: [
+    { id: "n", kind: "normal", inputs: [] },
+    { id: "d", kind: "dot", inputs: ["n"] },
+    { id: "output", kind: "output", inputs: ["d"] },
+  ]};
+  assert.ok(validateShaderGraph(bad).some((e) => e.includes("dot")));
+  assert.equal(ENGINE_V013_SURFACES.length, 7);
+  assert.ok(ENGINE_V013_SURFACES.some((s) => s.id === "virtual-geometry" && s.state === "engine-only"));
 });

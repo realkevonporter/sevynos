@@ -15,6 +15,10 @@ import {
   blendCinematic,
   GAMEPLAY_CAMERA,
   HERO_VERSION,
+  heroEngineKnobs,
+  ragdollBlend,
+  clothSway,
+  characterSubsteps,
 } from "../src/hero/hero.ts";
 
 test("cinematic intro has letterbox, title and camera move", () => {
@@ -92,7 +96,7 @@ test("clearing a wave advances and heals", () => {
 });
 
 test("0.2.0 archetypes: brute tanky/slow, skirmisher fast/frail", () => {
-  assert.equal(HERO_VERSION, "0.2.0");
+  assert.equal(HERO_VERSION, "0.3.0");
   assert.equal(archetypeFor(2, 3), "brute");
   assert.equal(archetypeFor(1, 2), "skirmisher");
   const wave = spawnWave(3);
@@ -151,4 +155,26 @@ test("0.2.0 directional hit reaction pose", () => {
   const side = fighterPose({ ...base, action: "hit", heading: 0, hitFrom: Math.PI / 2, hitStrength: 1 });
   assert.ok(Math.abs(front.rotX) > Math.abs(side.rotX));
   assert.ok(Math.abs(side.rotZ) > Math.abs(front.rotZ));
+});
+
+test("0.3.0 engine v0.13 knobs: character/ragdoll/cloth/cinematic", () => {
+  assert.equal(heroEngineKnobs(0).character.maxSubsteps, 4);
+  assert.equal(heroEngineKnobs(1).ragdoll.maxSimulatedBones, 16);
+  assert.equal(heroEngineKnobs(2).cloth.maxActiveStrands, 1024);
+  assert.equal(heroEngineKnobs(2).cinematic.maxMorphs, 64);
+  assert.deepEqual(heroEngineKnobs(9), heroEngineKnobs(2));
+  const state = newHero();
+  const foe = state.foes[0];
+  foe.action = "hit"; foe.hitStrength = 0.8;
+  assert.ok(ragdollBlend(foe, 1) > ragdollBlend(foe, 0), "extremities first");
+  foe.action = "down";
+  assert.equal(ragdollBlend(foe, 0), 1);
+  foe.action = "idle"; foe.health = foe.maxHealth;
+  assert.equal(ragdollBlend(foe, 1), 0);
+  foe.vx = 6; foe.vz = 0;
+  assert.ok(clothSway(foe, 1, 2) > clothSway(foe, 1, 0) || clothSway(foe, 1, 2) !== 0);
+  assert.equal(characterSubsteps(foe, 1 / 60, 0), 2);
+  foe.vx = 60;
+  assert.equal(characterSubsteps(foe, 1 / 60, 0), 4, "tier cap");
+  assert.ok(characterSubsteps(foe, 1 / 60, 2) > 4);
 });
