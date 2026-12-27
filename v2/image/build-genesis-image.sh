@@ -4116,7 +4116,13 @@ if ! ( >>"$GAMED_LOG" ) 2>/dev/null; then
 fi
 gamed_supervisor() {
   _backoff=2
+  # Hold the host self-heal spawn lock for the supervisor's
+  # lifetime: host and supervisor must never run two daemons
+  # fighting over /run/sevyn-game.sock (2026-12-27 layer two).
+  exec 9>/run/sevyn-game.sock.spawn.lock
+  /bin/busybox flock 9 2>/dev/null || true
   while true; do
+    rm -f /run/sevyn-game.sock
     echo "GAMED supervisor starting @ $(cut -d' ' -f1 /proc/uptime)s" >>"$GAMED_LOG" 2>/dev/null
     _start=$(date +%s)
     /usr/local/bin/sevyn-gamed >>"$GAMED_LOG" 2>&1
@@ -4126,7 +4132,7 @@ gamed_supervisor() {
     if [ "$_ran" -gt 60 ]; then _backoff=2; fi
     sleep "$_backoff"
     _backoff=$(( _backoff * 2 ))
-    if [ "$_backoff" -gt 30 ]; then _backoff=30; fi
+    if [ "$_backoff" -gt 5 ]; then _backoff=5; fi
   done
 }
 gamed_supervisor &

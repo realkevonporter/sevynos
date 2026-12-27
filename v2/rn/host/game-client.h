@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <csignal>
 #include <unistd.h>
 
 namespace sevyn {
@@ -162,6 +163,7 @@ class GameClient {
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     int rc = connect(fd, (sockaddr*)&addr, sizeof(addr));
     if (rc != 0 && errno != EINPROGRESS) {
+      lastConnectErrno_.store(errno);
       close(fd);
       return -1;
     }
@@ -196,7 +198,7 @@ class GameClient {
     const char* binEnv = getenv("SEVYN_GAMED_BIN");
     bool customBin = binEnv != nullptr && binEnv[0] != '\0';
     if (!customBin && socketPath_ != kDefaultSocketPath) return false;
-    static std::atomic<long long> lastSpawnMs{0};
+    static std::atomic<long long> lastSpawnMs{-10000};  // steady_clock epoch is boot: 0 would block spawns in first 10s
     long long nowMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
@@ -235,7 +237,9 @@ class GameClient {
     // host spawns a duplicate; it releases when the daemon dies.
     close(lockFd);
     if (pid < 0) return false;
-    // Reap the intermediate child; the daemon setsid()s away.
+    // Daemon is our direct child: SIG_IGN auto-reaps it when
+    // it dies instead of leaving a zombie in the host.
+    signal(SIGCHLD, SIG_IGN);
     int status = 0;
     waitpid(pid, &status, WNOHANG);
     return true;
@@ -251,8 +255,14 @@ class GameClient {
         fd = tryConnect();
       }
     }
-    if (fd < 0)
-      return errorJson("game-unavailable", "Cannot reach the game service.");
+    if (fd < 0) {
+      char msg[160];
+      snprintf(msg, sizeof(msg),
+               "Cannot reach the game service (%s). Log: "
+               "/data/logs/sevyn-gamed.log",
+               strerror(lastConnectErrno_.load()));
+      return errorJson("game-unavailable", msg);
+    }
     struct timeval tv {};
     tv.tv_sec = timeoutMs_ / 1000;
     tv.tv_usec = (timeoutMs_ % 1000) * 1000;
@@ -297,6 +307,7 @@ class GameClient {
 
   std::string socketPath_;
   int timeoutMs_;
+  mutable std::atomic<int> lastConnectErrno_{0};
   mutable std::atomic<long long> frames_{0};
   mutable std::atomic<long long> renderErrors_{0};
   mutable std::atomic<long long> frameMsEmaX100_{0};
