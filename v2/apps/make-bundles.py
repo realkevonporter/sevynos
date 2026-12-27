@@ -742,13 +742,14 @@ def main():
             # calls.sevyn is baked into the image. Manifest fields
             # mirror the old stock fields (apps.ts colour/glyph,
             # OVERRIDES permissions); version/build stay at the old
-            # catalog stamp: vector-icons republish 2.1.1 build 6 -> 7
-            # (2026-12-22); pristine/catalog bump together.
+            # catalog stamp: 2.1.2 build 8 (2026-12-27) republishes
+            # current source so WPE Sevyn ID sign-in replaces the
+            # stale Chromium-popup Store bundle; bump together.
             manifest = {
                 "id": "calls",
                 "name": "Calls",
-                "version": "2.1.1",
-                "build": 7,
+                "version": "2.1.2",
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#7c3aed",
                 "glyph": "V",
@@ -862,10 +863,11 @@ def main():
             manifest = {
                 "id": "messages",
                 "name": "Messages",
-                "version": "1.3.2",
-                # Attachment bubbles open in their app
-                # (launchApp): catalog build 8 -> 9; bump together.
-                "build": 9,
+                "version": "1.3.3",
+                # 1.3.3 build 10 (2026-12-27): republish current
+                # source so WPE Sevyn ID sign-in replaces the stale
+                # Chromium-popup Store bundle; bump together.
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
