@@ -319,6 +319,8 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   assert.equal(wet.quality.tier, 1);
   assert.equal(wet.quality.spotShadowCount, 2);
   assert.equal(wet.adaptive.enabled, true);
+  assert.equal(wet.adaptive.drs, true);
+  assert.equal(wet.adaptive.targetMs, 33.3);
   assert.equal(wet.groundY, 0);
   assert.equal(wet.clearcoat.amount, 0.85);
   assert.ok(wet.clearcoat.roughness > 0 && wet.clearcoat.roughness < 0.2);
@@ -403,8 +405,8 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.5.0");
-  assert.equal(game.ENGINE_VERSION, "0.10.0");
+  assert.equal(game.GAME_VERSION, "1.5.1");
+  assert.equal(game.ENGINE_VERSION, "0.11.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -416,6 +418,8 @@ check("adaptive profile: key covers every component, change invalidates", () => 
     driver: "unknown",
     resolution: "1920x1080",
     refreshRate: "unknown",
+    hdr: "unknown",
+    vrr: "unknown",
   };
   const first = game.resolveAdaptiveProfile(career, base);
   assert.equal(first.cacheHit, false);
@@ -436,10 +440,12 @@ check("adaptive profile: key covers every component, change invalidates", () => 
   for (const change of [
     { hardware: "Other GPU|Integrated|Vulkan|gpu" },
     { gameVersion: "1.4.1" },
-    { engineVersion: "0.11.0" },
-    { driver: "550.1" },
+    { engineVersion: "0.12.0" },
+    { driver: "i915 6.8.0" },
     { resolution: "2560x1440" },
-    { refreshRate: "144" },
+    { refreshRate: "144000mhz" },
+    { hdr: "hdr:pq:1000:on" },
+    { vrr: "vrr:48-144:on" },
   ]) {
     const changed = { ...base, ...change };
     assert.notEqual(
@@ -473,6 +479,76 @@ check("adaptive profile: key covers every component, change invalidates", () => 
   const loaded = game.deserializeCareer(game.serializeCareer(career));
   assert.equal(loaded.adaptiveProfile.key, career.adaptiveProfile.key);
   assert.deepEqual(loaded.adaptiveProfile.components, base);
+});
+
+check("display-status: driver/refresh/HDR/VRR parse + DRS target", () => {
+  const info = game.displayProfileInfo(
+    JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "display-status",
+      outputs: [
+        {
+          name: "HDMI-A-1",
+          primary: false,
+          enabled: true,
+          refresh: 60,
+          refresh_mhz: 60000,
+          hdr_capable: false,
+          vrr_supported: false,
+        },
+        {
+          name: "eDP-1",
+          primary: true,
+          enabled: true,
+          refresh: 59,
+          refresh_mhz: 59940,
+          hdr_capable: true,
+          hdr_signalled: true,
+          hdr_peak_luminance: 1000,
+          hdr_eotfs: ["pq"],
+          vrr_supported: true,
+          vrr_enabled: true,
+          vrr_min_hz: 48,
+          vrr_max_hz: 144,
+          driver: { name: "i915", version: "6.8.0", date: "20240101" },
+        },
+      ],
+    }),
+  );
+  assert.equal(info.driver, "i915 6.8.0");
+  assert.equal(info.refreshRate, "59940mhz");
+  assert.equal(info.refreshMhz, 59940);
+  assert.equal(info.hdr, "hdr:pq:1000:on");
+  assert.equal(info.vrr, "vrr:48-144:on");
+  // Absent/malformed data keys honest, never guessed.
+  for (const bad of ["", "not json", "{}", '{"outputs":[]}']) {
+    const unknown = game.displayProfileInfo(bad);
+    assert.equal(unknown.driver, "unknown");
+    assert.equal(unknown.refreshRate, "unknown");
+    assert.equal(unknown.hdr, "unknown");
+    assert.equal(unknown.vrr, "unknown");
+    assert.equal(unknown.refreshMhz, null);
+  }
+  const sdr = game.displayProfileInfo(
+    '{"outputs":[{"primary":true,"enabled":true,"refresh":60,' +
+      '"hdr_capable":false,"vrr_supported":false}]}',
+  );
+  assert.equal(sdr.hdr, "sdr");
+  assert.equal(sdr.vrr, "fixed");
+  assert.equal(sdr.refreshRate, "60hz");
+  // DRS target: half-refresh, clamped to the shipped range.
+  assert.equal(game.drsTargetMs(null), 33.3);
+  assert.equal(game.drsTargetMs(60000), 33.3);
+  assert.equal(game.drsTargetMs(59940), 33.3);
+  assert.equal(game.drsTargetMs(120000), 16.7);
+  assert.equal(game.drsTargetMs(90000), 22.2);
+  assert.equal(game.drsTargetMs(240000), 16.7);
+  assert.equal(game.drsTargetMs(30000), 33.3);
+  const fast = game.nightLights(city, vehicle, 0, 1, 7, 16.7);
+  assert.equal(fast.adaptive.targetMs, 16.7);
+  assert.equal(fast.adaptive.drs, true);
+  assert.equal(fast.planar.budgetMs, 16.7);
 });
 
 check("prev transforms: cars carry prevPos/prevRot, teleport drops prev", () => {

@@ -1051,7 +1051,11 @@ def main():
 
         if args.underground_hbc:
             # Standalone Store app (2026-12-26): Sevyn
-            # Underground 1.5.0 build 7 — Hartford County
+            # Underground 1.5.1 build 8 — engine v0.11.0
+            # (pin f09111c7, TAA + DRS) + Genesis display-status
+            # (pin b3537370) wired into the adaptive profile
+            # tuple (driver/refresh/HDR/VRR) and DRS target, on
+            # top of 1.5.0 build 7 — Hartford County
             # expansion (OSM county lane graph, signals, traffic,
             # pedestrians, wanted, damage, courier career) on
             # top of 1.4.0 build 6 — 12-point realism pass
@@ -1080,8 +1084,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.5.0",
-                "build": 7,
+                "version": "1.5.1",
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",

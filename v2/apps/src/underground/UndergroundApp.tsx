@@ -59,6 +59,8 @@ import {
   createRace,
   createRoam,
   deserializeCareer,
+  displayProfileInfo,
+  drsTargetMs,
   minimapPoint,
   modelPath,
   netCarInstances,
@@ -156,14 +158,12 @@ function loadCareer(): Promise<Career> {
 }
 
 /** Adaptive-profile cache-key components from a sevyn-gamed
- * STATUS reply + the resolution actually rendered. Driver
- * version and refresh rate are not obtainable in-app today
- * (STATUS carries backend/device/deviceType/software +
- * adaptive/effectiveQuality/frameMsEma; the host exposes no
- * display-mode API), so they key as explicit "unknown" —
- * never a fabricated value. If either becomes obtainable,
- * filling it in changes the key and re-benchmarks, which is
- * exactly the invalidation rule. */
+ * STATUS reply + the resolution actually rendered + the
+ * compositor display-status truth (driver, exact refresh,
+ * HDR, VRR — Genesis b3537370). Anything the compositor does
+ * not report keys as explicit "unknown" — never a fabricated
+ * value; a driver update or panel change changes the key
+ * and re-benchmarks, which is exactly the invalidation rule. */
 function profileComponents(
   reply: {
     backend?: string;
@@ -173,6 +173,7 @@ function profileComponents(
   },
   width: number,
   height: number,
+  display: ReturnType<typeof displayProfileInfo>,
 ): AdaptiveProfileComponents {
   return {
     hardware: [
@@ -183,10 +184,24 @@ function profileComponents(
     ].join("|"),
     gameVersion: GAME_VERSION,
     engineVersion: ENGINE_VERSION,
-    driver: "unknown",
+    driver: display.driver,
     resolution: `${Math.round(width)}x${Math.round(height)}`,
-    refreshRate: "unknown",
+    refreshRate: display.refreshRate,
+    hdr: display.hdr,
+    vrr: display.vrr,
   };
+}
+
+/** Read the compositor display-status reply through the host
+ * ("" when unreachable) and parse the profile/DRS inputs.
+ * Best-effort: any failure yields all-"unknown" + the 33.3 ms
+ * DRS baseline, never a throw into the frame loop. */
+function readDisplayInfo(): ReturnType<typeof displayProfileInfo> {
+  try {
+    return displayProfileInfo(Sevyn.getDisplayStatus());
+  } catch {
+    return displayProfileInfo("");
+  }
 }
 
 export function UndergroundApp(): React.ReactElement {
@@ -215,6 +230,9 @@ export function UndergroundApp(): React.ReactElement {
     "Present: SHM fallback (direct swapchain starts in race/roam)",
   );
   const presentRef = React.useRef("shm");
+  // Display truth for the adaptive profile + DRS target,
+  // refreshed on the ~5 s status poll; baseline until then.
+  const displayRef = React.useRef(readDisplayInfo());
   const presentRectRef = React.useRef("");
   const layoutRef = React.useRef<{ x: number; y: number } | null>(null);
 
@@ -1000,6 +1018,9 @@ export function UndergroundApp(): React.ReactElement {
                     frameIndex: tickCount,
                     groundY: focusVehicle.y - 0.42,
                     shadowHeadlightSpots: shadowSpotPlan(tier).headlights,
+                    adaptiveTargetMs: drsTargetMs(
+                      displayRef.current.refreshMhz,
+                    ),
                   },
                 )
               : nightLights(
@@ -1008,6 +1029,7 @@ export function UndergroundApp(): React.ReactElement {
                   timeRef.current,
                   quality,
                   tickCount,
+                  drsTargetMs(displayRef.current.refreshMhz),
                 ),
             needStatic
               ? {
@@ -1052,7 +1074,13 @@ export function UndergroundApp(): React.ReactElement {
                 effectiveQuality?: Record<string, unknown>;
               };
               if (status.ok) {
-                const components = profileComponents(status, w, h);
+                displayRef.current = readDisplayInfo();
+                const components = profileComponents(
+                  status,
+                  w,
+                  h,
+                  displayRef.current,
+                );
                 const { cacheHit } = resolveAdaptiveProfile(
                   career,
                   components,
