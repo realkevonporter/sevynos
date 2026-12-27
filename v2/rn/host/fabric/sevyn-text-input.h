@@ -34,9 +34,10 @@
 // `RCTMultilineTextInputView` (multiline). Both JS names unify to
 // "TextInput" in componentNameByReactViewName(), so there is ONE
 // SevynOS descriptor, named "TextInput" — exactly like Meta's iOS
-// TextInputComponentName. A multiline field hits the same descriptor
-// and renders single-line (multiline layout is a named gap, not a
-// crash: an unregistered name makes createNode miss the registry).
+// TextInputComponentName. A multiline field hits the same descriptor;
+// the mount wraps its text and scrolls it vertically (Notes scroll
+// fix, sevyn-multiline-text.h) — it rendered single-line before,
+// which left long-note content unreachable.
 //
 // Editing sessions: Fabric's shadow tree is immutable and JS-owned;
 // the editable text lives in the host (the "native view"), exactly

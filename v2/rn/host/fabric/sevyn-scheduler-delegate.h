@@ -81,6 +81,11 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // when an offset changed.
   bool scrollAt(float x, float y, float dx, float dy);
 
+  // Multiline Up/Down/Page caret move over the mount's wrapped
+  // lines (code-point offsets; see SevynMount::textInputLineMove).
+  std::optional<size_t> textInputLineMove(
+      facebook::react::Tag tag, size_t cursorCp, int deltaLines) const;
+
   // Programmatic scroll commands (2026-12-21): JS ScrollView
   // scrollTo/scrollToEnd land here via the command handler; the
   // mount clamps + fires onScroll, we re-present when it moved.

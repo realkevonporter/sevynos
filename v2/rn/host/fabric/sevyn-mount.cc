@@ -17,6 +17,7 @@
 #include <react/renderer/components/scrollview/ScrollViewEventEmitter.h>
 #include <react/renderer/components/scrollview/ScrollViewProps.h>
 #include <react/renderer/components/text/ParagraphState.h>
+#include <react/renderer/components/textinput/TextInputEventEmitter.h>
 #include <react/renderer/components/textinput/TextInputState.h>
 #include <react/renderer/components/view/BaseViewEventEmitter.h>
 #include <react/renderer/components/view/BaseViewProps.h>
@@ -30,6 +31,7 @@
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
 #include "sevyn-web-view.h"
+#include "sevyn-multiline-text.h"
 #include "sevyn-text-input.h"
 
 namespace sevyn::fabric {
@@ -259,6 +261,10 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         // Fix 1: a deleted view's scroll offset dies with it (a
         // remounted ScrollView starts at the top).
         scrollOffsets_.erase(mutation.oldChildShadowView.tag);
+        textInputScrollOffsets_.erase(mutation.oldChildShadowView.tag);
+        textInputMaxScroll_.erase(mutation.oldChildShadowView.tag);
+        textInputCaretMarks_.erase(mutation.oldChildShadowView.tag);
+        textInputWrappedLinesCp_.erase(mutation.oldChildShadowView.tag);
         scrollBursts_.erase(mutation.oldChildShadowView.tag);
         lastContentOffsetProp_.erase(mutation.oldChildShadowView.tag);
         pendingContentOffset_.erase(mutation.oldChildShadowView.tag);
@@ -945,7 +951,7 @@ void SevynMount::collectScrollViewsAtPoint(
     float y,
     float offsetX,
     float offsetY,
-    std::vector<facebook::react::Tag>& chain) const {
+    std::vector<ScrollTarget>& chain) const {
   auto it = views_.find(tag);
   if (it == views_.end())
     return;
@@ -957,24 +963,92 @@ void SevynMount::collectScrollViewsAtPoint(
   const auto& frame = view.layoutMetrics.frame;
   float absX = offsetX + (float)frame.origin.x;
   float absY = offsetY + (float)frame.origin.y;
+  const bool inside = x >= absX && y >= absY &&
+      x < absX + (float)frame.size.width &&
+      y < absY + (float)frame.size.height;
   if (nameIs(view.componentName, "ScrollView")) {
     // Outside the frame the clipped children cannot be hit, so this
     // subtree is skipped.
-    if (x < absX || y < absY || x >= absX + (float)frame.size.width ||
-        y >= absY + (float)frame.size.height)
+    if (!inside)
       return;
-    chain.push_back(tag);
+    chain.push_back(ScrollTarget{tag, false});
     auto offset = scrollOffsetFor(tag);
     for (auto child : it->second.children)
       collectScrollViewsAtPoint(child, x, y, absX - offset.x, absY - offset.y, chain);
+    return;
+  }
+  // A multiline TextInput is its own scroll container (Notes
+  // scroll fix): collect it when the point is inside its frame.
+  // It is a leaf, so no children to walk either way.
+  if (isTextInputComponentName(view.componentName)) {
+    auto* props = dynamic_cast<const facebook::react::BaseTextInputProps*>(
+        view.props.get());
+    if (inside && props != nullptr && props->multiline)
+      chain.push_back(ScrollTarget{tag, true});
     return;
   }
   for (auto child : it->second.children)
     collectScrollViewsAtPoint(child, x, y, absX, absY, chain);
 }
 
+bool SevynMount::scrollTextInputByTag(facebook::react::Tag tag, float dy) {
+  if (dy == 0)
+    return false;
+  auto maxIt = textInputMaxScroll_.find(tag);
+  float maxOffset = maxIt == textInputMaxScroll_.end() ? 0 : maxIt->second;
+  float before = 0;
+  auto offIt = textInputScrollOffsets_.find(tag);
+  if (offIt != textInputScrollOffsets_.end())
+    before = offIt->second;
+  float after = applyScrollDelta(before, dy, maxOffset);
+  if (after == before)
+    return false; // at the edge: enclosing ScrollView gets it
+  textInputScrollOffsets_[tag] = after;
+  // onScroll with platform metrics, like a ScrollView's.
+  auto viewIt = views_.find(tag);
+  if (viewIt != views_.end()) {
+    auto* emitter =
+        dynamic_cast<const facebook::react::TextInputEventEmitter*>(
+            viewIt->second.view.eventEmitter.get());
+    if (emitter != nullptr) {
+      const auto& frame = viewIt->second.view.layoutMetrics.frame;
+      facebook::react::TextInputEventEmitter::Metrics metrics;
+      metrics.contentOffset = facebook::react::Point{0, after};
+      metrics.contentSize = facebook::react::Size{
+          (facebook::react::Float)frame.size.width,
+          (facebook::react::Float)(frame.size.height + maxOffset)};
+      metrics.containerSize = frame.size;
+      metrics.layoutMeasurement = frame.size;
+      metrics.zoomScale = 1;
+      metrics.target = tag;
+      emitter->onScroll(metrics);
+    }
+  }
+  logLine("FABRIC textinput scroll tag=%d offset=%.0f max=%.0f", (int)tag,
+          (double)after, (double)maxOffset);
+  return true;
+}
+
+std::optional<size_t> SevynMount::textInputLineMove(
+    facebook::react::Tag tag, size_t cursorCp, int deltaLines) const {
+  auto it = textInputWrappedLinesCp_.find(tag);
+  if (it == textInputWrappedLinesCp_.end() || it->second.empty())
+    return std::nullopt;
+  const auto& lines = it->second;
+  size_t current = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (lines[i].first <= cursorCp) current = i;
+    else break;
+  }
+  long target = (long)current + deltaLines;
+  target = std::clamp(target, 0L, (long)lines.size() - 1);
+  size_t column = cursorCp - lines[current].first;
+  size_t lineLen = lines[(size_t)target].second - lines[(size_t)target].first;
+  return lines[(size_t)target].first + std::min(column, lineLen);
+}
+
 bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
-  std::vector<facebook::react::Tag> chain;
+  std::vector<ScrollTarget> chain;
   // A presenting modal blocks scrolling the app beneath: collect
   // only inside the topmost modal, at its presentation origin.
   std::vector<facebook::react::Tag> modals;
@@ -1001,9 +1075,13 @@ bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
   }
   if (!modalPresenting)
     collectScrollViewsAtPoint(rootTag_, x, y, 0, 0, chain);
-  // Innermost first (see the header).
+  // Innermost first (see the header): a multiline field under the
+  // point scrolls its own text before any enclosing ScrollView,
+  // and falls through at its edge.
   for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-    if (scrollByTag(*it, dx, dy))
+    bool moved = it->isTextInput ? scrollTextInputByTag(it->tag, dy)
+                                 : scrollByTag(it->tag, dx, dy);
+    if (moved)
       return true;
   }
   return false;
@@ -1413,6 +1491,142 @@ void SevynMount::emitTextInput(
   clip.h = (float)frame.size.height;
   clip.radius = radius;
   ops.push_back(clip);
+
+  // Multiline (Notes scroll fix): wrap to the content width, paint
+  // top-aligned, scroll vertically by the host-side offset
+  // scrollAt writes (wheel/trackpad/drag/touch all land there).
+  // Before this a multiline field rendered single-line, vertically
+  // centred and clipped — content past the fold was unreachable.
+  if (textProps->multiline) {
+    const float viewH = (float)contentFrame.size.height;
+    const float topY = absY + (float)contentFrame.origin.y;
+    auto measure = [&](std::string_view s) {
+      return measureTextWidth(std::string(s), fontSize, bold, family);
+    };
+    const auto lines = wrapMultilineText(shownText, contentW, measure);
+    {
+      auto& cpLines = textInputWrappedLinesCp_[view.tag];
+      cpLines.clear();
+      for (const auto& line : lines)
+        cpLines.emplace_back(
+            utf8CodePointIndexForByteOffset(shownText, line.start),
+            utf8CodePointIndexForByteOffset(shownText, line.end));
+    }
+    const float maxOffset = maxScrollOffset(lines.size(), lineHeight, viewH);
+    textInputMaxScroll_[view.tag] = maxOffset;
+    float offset = clampScrollOffset(textInputScrollOffsets_[view.tag],
+                                      maxOffset);
+    // Caret-follow on typing/arrowing (caret or text changed since
+    // the last paint), never on a wheel scroll — reading away from
+    // the caret must stick. The mark updates every paint.
+    if (focused && session != nullptr) {
+      TextInputCaretMark mark;
+      mark.cursor = session->cursor;
+      mark.textSize = realText.size();
+      mark.textHash = std::hash<std::string>{}(realText);
+      auto markIt = textInputCaretMarks_.find(view.tag);
+      bool caretMoved = markIt == textInputCaretMarks_.end() ||
+          markIt->second.cursor != mark.cursor ||
+          markIt->second.textSize != mark.textSize ||
+          markIt->second.textHash != mark.textHash;
+      textInputCaretMarks_[view.tag] = mark;
+      if (caretMoved) {
+        size_t caretByte = utf8ByteOffsetForCodePoint(shownText, cursorCp);
+        offset = scrollOffsetToRevealCaret(
+            offset, caretLineIndex(lines, caretByte), lineHeight, viewH,
+            maxOffset);
+      }
+    }
+    textInputScrollOffsets_[view.tag] = offset;
+    auto widthOf = [&](size_t from, size_t to) {
+      if (to <= from) return 0.0f;
+      return measureTextWidth(shownText.substr(from, to - from), fontSize,
+                              bold, family);
+    };
+    // Selection highlight per wrapped line (behind the text).
+    if (focused && anchorCp != cursorCp) {
+      size_t lo = utf8ByteOffsetForCodePoint(
+          shownText, std::min(anchorCp, cursorCp));
+      size_t hi = utf8ByteOffsetForCodePoint(
+          shownText, std::max(anchorCp, cursorCp));
+      for (size_t li = 0; li < lines.size(); li++) {
+        size_t selStart = std::max(lo, lines[li].start);
+        size_t selEnd = std::min(hi, lines[li].end);
+        if (selEnd <= selStart) continue;
+        sevyn::DrawOp op;
+        op.kind = sevyn::DrawOp::Kind::Rect;
+        op.x = textX + widthOf(lines[li].start, selStart);
+        op.y = topY + (float)li * lineHeight - offset;
+        op.w = widthOf(selStart, selEnd);
+        op.h = lineHeight;
+        op.color = textProps->selectionColor
+            ? colorToRgba(*textProps->selectionColor)
+            : 0x007aff55;
+        op.nodeId = -1;
+        ops.push_back(op);
+      }
+    }
+    // The wrapped lines (visible window only; the clip cuts the
+    // partial lines at both edges).
+    for (size_t li = 0; li < lines.size(); li++) {
+      float y = topY + (float)li * lineHeight - offset;
+      if (y + lineHeight < topY || y > topY + viewH) continue;
+      size_t end = lines[li].end;
+      while (end > lines[li].start && shownText[end - 1] == ' ') end--;
+      if (end <= lines[li].start) continue;
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::Text;
+      op.x = textX;
+      op.y = y;
+      op.w = widthOf(lines[li].start, end);
+      op.h = lineHeight;
+      op.text = shownText.substr(lines[li].start, end - lines[li].start);
+      op.fontSize = fontSize;
+      op.fontBold = bold;
+      op.fontFamily = family;
+      op.color = color;
+      op.align = 0;
+      op.nodeId = -1;
+      ops.push_back(op);
+    }
+    // Caret on its wrapped line.
+    if (focused && !caretHidden) {
+      size_t caretByte = utf8ByteOffsetForCodePoint(shownText, cursorCp);
+      size_t li = caretLineIndex(lines, caretByte);
+      size_t caretInLine = std::min(caretByte, lines[li].end);
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::Rect;
+      op.x = textX + widthOf(lines[li].start, caretInLine) - 1;
+      op.y = topY + (float)li * lineHeight - offset;
+      op.w = 2;
+      op.h = lineHeight;
+      op.color = textProps->cursorColor ? colorToRgba(*textProps->cursorColor)
+                                        : 0x007affff;
+      op.nodeId = -1;
+      ops.push_back(op);
+    }
+    // Scrollbar thumb when content overflows: the affordance that
+    // there is more below (and where you are in it).
+    if (maxOffset > 0) {
+      float contentH = (float)lines.size() * lineHeight;
+      float thumbH = std::max(24.0f, viewH * viewH / contentH);
+      float thumbY = topY + (viewH - thumbH) * (offset / maxOffset);
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::Rect;
+      op.x = absX + (float)frame.size.width - 6;
+      op.y = thumbY;
+      op.w = 4;
+      op.h = thumbH;
+      op.radius = 2;
+      op.color = 0x8e8e9388;
+      op.nodeId = -1;
+      ops.push_back(op);
+    }
+    sevyn::DrawOp pop;
+    pop.kind = sevyn::DrawOp::Kind::PopClip;
+    ops.push_back(pop);
+    return;
+  }
 
   // Selection highlight (behind the text).
   if (focused && anchorCp != cursorCp) {

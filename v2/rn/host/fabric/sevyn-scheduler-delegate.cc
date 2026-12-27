@@ -191,6 +191,13 @@ bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
   return true;
 }
 
+std::optional<size_t> SevynSchedulerDelegate::textInputLineMove(
+    facebook::react::Tag tag, size_t cursorCp, int deltaLines) const {
+  if (!mount_)
+    return std::nullopt;
+  return mount_->textInputLineMove(tag, cursorCp, deltaLines);
+}
+
 bool SevynSchedulerDelegate::scrollToTag(
     facebook::react::Tag tag, float x, float y, bool animated) {
   if (!mount_ || !mount_->scrollToTag(tag, x, y, animated))

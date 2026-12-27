@@ -79,7 +79,9 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -182,6 +184,13 @@ class SevynMount {
   // ScrollView whose content fits its frame never scrolls. Fires the
   // ScrollView's onScroll with the new metrics, like a platform.
   bool scrollAt(float x, float y, float dx, float dy);
+
+  // Multiline keyboard caret move by visual lines (Up/Down/Page):
+  // the code-point offset deltaLines from the caret's wrapped line,
+  // same column clamped to the target line. Nullopt when the field
+  // never painted multiline (caller falls back to no move).
+  std::optional<size_t> textInputLineMove(
+      facebook::react::Tag tag, size_t cursorCp, int deltaLines) const;
 
   // Scroll one ScrollView (by tag) by (dx, dy), clamped to its
   // content. Returns true when the offset changed. The horizontal
@@ -304,9 +313,11 @@ class SevynMount {
   // Emit a TextInput's own ops (W6): the text (session text when a
   // session exists, else the shadow state's text), the placeholder
   // when empty, the selection highlight + the caret when focused —
-  // all clipped to the field's frame. Single-line only; the text is
-  // vertically centred in the content frame and scrolls horizontally
-  // so the caret stays visible.
+  // all clipped to the field's frame. Single-line text is vertically
+  // centred and scrolls horizontally so the caret stays visible;
+  // multiline text wraps to the content width, paints top-aligned,
+  // and scrolls vertically (Notes scroll fix — the field is its own
+  // scroll container, sevyn-multiline-text.h).
   void emitTextInput(
       const facebook::react::ShadowView& view,
       float absX,
@@ -407,20 +418,58 @@ class SevynMount {
       float& maxX,
       float& maxY) const;
 
-  // Collect the chain of ScrollViews containing (x, y), outermost
-  // first — for scrollAt. `offsetX/Y` is the absolute origin of
-  // `tag`'s mounted parent, including ancestor ScrollViews' offsets
-  // (the same accumulation emitNode does). A point outside a
-  // ScrollView's frame cannot hit its children (they are clipped),
-  // so that subtree is skipped; a plain View does not clip, so its
-  // subtree is always walked.
+  // Collect the chain of scroll containers containing (x, y),
+  // outermost first — for scrollAt: ScrollViews AND multiline
+  // TextInputs (a multiline field scrolls its own wrapped text;
+  // before the Notes fix scrollAt never saw it, so wheel/trackpad/
+  // drag over a note did nothing). `offsetX/Y` is the absolute
+  // origin of `tag`'s mounted parent, including ancestor
+  // ScrollViews' offsets (the same accumulation emitNode does). A
+  // point outside a ScrollView's frame cannot hit its children
+  // (they are clipped), so that subtree is skipped; a plain View
+  // does not clip, so its subtree is always walked.
+  struct ScrollTarget {
+    facebook::react::Tag tag = 0;
+    bool isTextInput = false;
+  };
   void collectScrollViewsAtPoint(
       facebook::react::Tag tag,
       float x,
       float y,
       float offsetX,
       float offsetY,
-      std::vector<facebook::react::Tag>& chain) const;
+      std::vector<ScrollTarget>& chain) const;
+
+  // Multiline TextInput scroll state (Notes scroll fix), host-side
+  // like scrollOffsets_: the vertical offset per field tag, the
+  // max offset the last paint computed (scrollAt clamps against
+  // it — paint always precedes input), and the caret/text
+  // signature the last paint followed, so caret-reveal runs on
+  // typing/arrowing but never fights a wheel scroll away from the
+  // caret. `mutable`: emitTextInput (const) maintains them.
+  mutable std::unordered_map<facebook::react::Tag, float>
+      textInputScrollOffsets_;
+  mutable std::unordered_map<facebook::react::Tag, float>
+      textInputMaxScroll_;
+  struct TextInputCaretMark {
+    size_t cursor = 0;
+    size_t textSize = 0;
+    size_t textHash = 0;
+  };
+  mutable std::unordered_map<facebook::react::Tag, TextInputCaretMark>
+      textInputCaretMarks_;
+  // Scroll one multiline TextInput by dy (clamped; false at the
+  // edge so scrollAt falls through to an enclosing ScrollView).
+  // Fires the field's onScroll with platform metrics.
+  bool scrollTextInputByTag(facebook::react::Tag tag, float dy);
+  // Wrapped lines of the last multiline paint, code-point ranges
+  // (shown-text cp == session cp, bullets included) — the keyboard
+  // Up/Down/PageUp/PageDown caret moves land on the same visual
+  // lines the paint wrapped, not paragraph jumps.
+  mutable std::unordered_map<
+      facebook::react::Tag,
+      std::vector<std::pair<size_t, size_t>>>
+      textInputWrappedLinesCp_;
 
   // One node of the hitTest walk (see hitTest above). `offsetX/Y`
   // is the absolute origin of `tag`'s mounted parent, including
