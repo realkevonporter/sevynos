@@ -2208,7 +2208,11 @@ export function attachScript(scene: SceneFile, index: number, script: ScriptComp
 
 export type ShaderNodeKind =
   | "color" | "scalar" | "time" | "uv" | "noise"
-  | "multiply" | "add" | "mix" | "fresnel" | "output";
+  | "multiply" | "add" | "mix" | "fresnel" | "output"
+  // Engine v0.13.0 shader_graph.rs inputs (0.9.0): world
+  // normal / view direction / dot product, matching the
+  // engine graph's typed node set.
+  | "normal" | "viewDir" | "dot";
 
 export interface ShaderNode {
   id: string;
@@ -2242,7 +2246,7 @@ export function validateShaderGraph(graph: ShaderGraph): string[] {
     for (const input of node.inputs) {
       if (!ids.has(input)) errors.push(node.id + " reads missing node " + input);
     }
-    if ((node.kind === "multiply" || node.kind === "add") && node.inputs.length !== 2) {
+    if ((node.kind === "multiply" || node.kind === "add" || node.kind === "dot") && node.inputs.length !== 2) {
       errors.push(node.id + " (" + node.kind + ") needs 2 inputs");
     }
     if (node.kind === "mix" && node.inputs.length !== 3) {
@@ -2329,6 +2333,18 @@ function evalNode(
       out = [v, v, v];
       break;
     }
+    case "normal":
+      out = [0, 1, 0];
+      break;
+    case "viewDir":
+      out = [0, 0, 1];
+      break;
+    case "dot": {
+      const a = input(0); const b = input(1);
+      const d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      out = [d, d, d];
+      break;
+    }
     case "output":
       out = input(0);
       break;
@@ -2370,6 +2386,12 @@ function nodeWgsl(node: ShaderNode): string {
       return `let ${name} = mix(${inp[0]}, ${inp[1]}, clamp(${inp[2]}.x, 0.0, 1.0));`;
     case "fresnel":
       return `let ${name} = vec3<f32>(pow(1.0 - abs(dot(normal, view_dir)), 2.0));`;
+    case "normal":
+      return `let ${name} = normal;`;
+    case "viewDir":
+      return `let ${name} = view_dir;`;
+    case "dot":
+      return `let ${name} = vec3<f32>(dot(${inp[0]}, ${inp[1]}));`;
     case "output":
       return `return ${inp[0]};`;
   }
@@ -2425,6 +2447,21 @@ export const SHADER_PRESETS: ShaderGraph[] = [
       { id: "glow", kind: "color", value: [0.15, 0.85, 1.0], inputs: [] },
       { id: "pulse", kind: "time", value: [2.4, 0, 0], inputs: [] },
       { id: "out", kind: "mix", inputs: ["base", "glow", "pulse"] },
+      { id: "output", kind: "output", inputs: ["out"] },
+    ],
+  },
+  {
+    // Engine v0.13.0 shader_graph preset: rim from explicit
+    // normal/viewDir/dot nodes instead of the fresnel shortcut.
+    name: "Rim Light (v0.13)",
+    nodes: [
+      { id: "base", kind: "color", value: [0.1, 0.12, 0.2], inputs: [] },
+      { id: "n", kind: "normal", inputs: [] },
+      { id: "v", kind: "viewDir", inputs: [] },
+      { id: "ndv", kind: "dot", inputs: ["n", "v"] },
+      { id: "rimColor", kind: "color", value: [0.4, 0.8, 1.0], inputs: [] },
+      { id: "rim", kind: "multiply", inputs: ["rimColor", "ndv"] },
+      { id: "out", kind: "add", inputs: ["base", "rim"] },
       { id: "output", kind: "output", inputs: ["out"] },
     ],
   },
@@ -2858,3 +2895,19 @@ export function sceneBoundsAndColliders(scene: SceneFile): {
   }
   return { bounds: [minX, minZ, maxX, maxZ], colliders };
 }
+
+/** Engine v0.13.0 editor surface summary (0.9.0): the systems
+ * Sevyn Code can author/inspect against pin 2da7f554, with
+ * honest wiring state. Shader graph nodes above compile to
+ * WGSL today; navmesh/GI surfaces are the 0.8.0 editors;
+ * virtual geometry/texture + import fidelity are engine
+ * modules whose editor panels are not built yet. */
+export const ENGINE_V013_SURFACES = [
+  { id: "shader-graph", label: "Shader graph (normal/viewDir/dot)", state: "editor" },
+  { id: "navmesh", label: "Navmesh bake + pathfinding", state: "editor" },
+  { id: "probe-gi", label: "GI probe placement", state: "editor" },
+  { id: "cinematic", label: "Cinematic sequencer + visemes", state: "editor" },
+  { id: "virtual-geometry", label: "Virtual geometry (cluster DAG)", state: "engine-only" },
+  { id: "virtual-texture", label: "Virtual texture (page residency)", state: "engine-only" },
+  { id: "import-fidelity", label: "Import fidelity reports", state: "engine-only" },
+] as const;

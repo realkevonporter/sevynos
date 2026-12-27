@@ -10,7 +10,7 @@
 // animation clips yet); AI is a state machine, not behaviour
 // trees. Labelled in-app.
 
-export const HERO_VERSION = "0.2.0";
+export const HERO_VERSION = "0.3.0";
 export const ARENA_RADIUS = 15.2;
 
 export interface Fighter {
@@ -629,4 +629,59 @@ export function fighterPose(f: Fighter): {
   if (f.action === "block") return { rotX: 0.14, rotZ: 0, y: -0.06, scale: 0.97 };
   if (f.action === "dodge") return { rotX: 0.3, rotZ: 0.44, y: -0.18, scale: 0.94 };
   return { rotX: 0, rotZ: 0, y: 0, scale: 1 };
+}
+
+/** Engine v0.13.0 character/ragdoll/cloth/cinematic knobs,
+ * mirroring the Rust for_tier presets at pin 2da7f554
+ * (character.rs CharacterKnobs, ragdoll.rs RagdollKnobs,
+ * cloth.rs ClothKnobs, cinematic.rs CinematicConfig).
+ * Game-side logic consumes them below (capsule step budget,
+ * ragdoll blend, cape cloth sway, facial/cinematic rate);
+ * the daemon protocol does not parse them yet. */
+export function heroEngineKnobs(tier: number) {
+  const t = tier <= 0 ? 0 : tier >= 2 ? 2 : 1;
+  return [
+    { character: { maxSubsteps: 4, slideIterations: 2, maxColliders: 64 },
+      ragdoll: { substeps: 2, iterations: 4, maxSimulatedBones: 8 },
+      cloth: { substeps: 4, iterations: 1, maxActiveStrands: 32 },
+      cinematic: { facialUpdateHz: 15, maxMorphs: 16, coarticulation: 0.04 } },
+    { character: { maxSubsteps: 8, slideIterations: 4, maxColliders: 512 },
+      ragdoll: { substeps: 4, iterations: 8, maxSimulatedBones: 16 },
+      cloth: { substeps: 8, iterations: 2, maxActiveStrands: 128 },
+      cinematic: { facialUpdateHz: 30, maxMorphs: 32, coarticulation: 0.05 } },
+    { character: { maxSubsteps: 16, slideIterations: 6, maxColliders: 4096 },
+      ragdoll: { substeps: 8, iterations: 16, maxSimulatedBones: 64 },
+      cloth: { substeps: 16, iterations: 4, maxActiveStrands: 1024 },
+      cinematic: { facialUpdateHz: 0, maxMorphs: 64, coarticulation: 0.06 } },
+  ][t];
+}
+
+/** Ragdoll blend weight 0..1 for a fighter: extremities hand
+ * over first on a hit (ragdoll.rs policy), root recovers
+ * first. `part` 0=root..1=extremity; down fighters go full. */
+export function ragdollBlend(fighter: Fighter, part: number): number {
+  const p = Math.min(1, Math.max(0, part));
+  if (fighter.action === "down" || fighter.health <= 0) return 1;
+  if (fighter.action !== "hit") return 0;
+  const strength = Math.min(1, fighter.hitStrength);
+  return Math.min(1, strength * (0.35 + 0.65 * p));
+}
+
+/** Cape/cloth sway angle (rad) from fighter velocity + time:
+ * XPBD cloth preview driven by the tier substep budget —
+ * more substeps, tighter tracking of the velocity target. */
+export function clothSway(fighter: Fighter, timeS: number, tier: number): number {
+  const speed = Math.hypot(fighter.vx, fighter.vz);
+  const target = Math.min(0.9, speed * 0.12) + Math.sin(timeS * 3.1) * 0.05;
+  const track = Math.min(1, heroEngineKnobs(tier).cloth.substeps / 16);
+  return target * (0.55 + 0.45 * track);
+}
+
+/** Character-controller step budget: substeps needed so a
+ * fast fighter cannot tunnel the arena wall in one step,
+ * capped by the tier's maxSubsteps. */
+export function characterSubsteps(fighter: Fighter, dt: number, tier: number): number {
+  const speed = Math.hypot(fighter.vx, fighter.vz);
+  const needed = Math.max(1, Math.ceil((speed * dt) / 0.08));
+  return Math.min(heroEngineKnobs(tier).character.maxSubsteps, needed);
 }

@@ -51,12 +51,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.6.0";
+export const GAME_VERSION = "1.7.0";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.12.0";
+export const ENGINE_VERSION = "0.13.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -766,6 +766,88 @@ export function engineQualityKnobs(tier: number): {
   };
 }
 
+
+/** Engine v0.13.0 world knobs per tier, mirroring the Rust
+ * `for_tier` presets exactly (terrain.rs TerrainQuality,
+ * water_sky.rs WaterSkyQuality, vegetation.rs
+ * VegetationQuality, crowd_traffic.rs CrowdTrafficConfig,
+ * streaming_maturity.rs StreamingQuality at pin 2da7f554).
+ * The daemon protocol does not yet parse these fields, so
+ * they drive game-side decisions today (terrain/water height
+ * sampling below, crowd/traffic caps, streaming budgets in
+ * the adaptive UI) and are the pinned contract the protocol
+ * wiring must match — never claimed as daemon-rendered. */
+export function engineWorldKnobs(tier: number) {
+  const t = qualityTier(tier);
+  if (t <= 0)
+    return {
+      terrain: { baseResolution: 33, lodDistanceScale: 0.6, morphFraction: 0.2, skirtDepthM: 4, maxSplatLayers: 3 },
+      waterSky: { maxGerstnerWaves: 2, maxDetailWaves: 2, gerstnerEnabled: false, reflectionScale: 0.25, fogInscatterEnabled: false },
+      vegetation: { densityFactor: 0.35, fullDistanceM: 35, billboardDistanceM: 120, maxInstances: 20000, flutterEnabled: false },
+      crowdTraffic: { maxVehicles: 24, maxPedestrians: 40, spawnRadius: 120, despawnRadius: 170, densityScale: 0.5, pedestrianAvoidance: false },
+      streaming: { textureBudgetBytes: 128 * 1024 * 1024, uploadBytesPerFrame: 2 * 1024 * 1024, hlodErrorThresholdPx: 4, hlodAtlasCapPx: 1024, mipBias: 1, prefetchLookaheadS: 3, maxPrefetchRequests: 8, hizEnabled: true },
+    };
+  if (t >= 2)
+    return {
+      terrain: { baseResolution: 129, lodDistanceScale: 1.5, morphFraction: 0.3, skirtDepthM: 8, maxSplatLayers: 6 },
+      waterSky: { maxGerstnerWaves: 8, maxDetailWaves: 8, gerstnerEnabled: true, reflectionScale: 1, fogInscatterEnabled: true },
+      vegetation: { densityFactor: 1, fullDistanceM: 100, billboardDistanceM: 350, maxInstances: 150000, flutterEnabled: true },
+      crowdTraffic: { maxVehicles: 96, maxPedestrians: 180, spawnRadius: 240, despawnRadius: 330, densityScale: 1, pedestrianAvoidance: true },
+      streaming: { textureBudgetBytes: 1024 * 1024 * 1024, uploadBytesPerFrame: 24 * 1024 * 1024, hlodErrorThresholdPx: 1, hlodAtlasCapPx: 4096, mipBias: -0.5, prefetchLookaheadS: 8, maxPrefetchRequests: 64, hizEnabled: true },
+    };
+  return {
+    terrain: { baseResolution: 65, lodDistanceScale: 1, morphFraction: 0.25, skirtDepthM: 6, maxSplatLayers: 4 },
+    waterSky: { maxGerstnerWaves: 4, maxDetailWaves: 4, gerstnerEnabled: true, reflectionScale: 0.5, fogInscatterEnabled: true },
+    vegetation: { densityFactor: 0.65, fullDistanceM: 60, billboardDistanceM: 220, maxInstances: 60000, flutterEnabled: true },
+    crowdTraffic: { maxVehicles: 48, maxPedestrians: 90, spawnRadius: 180, despawnRadius: 250, densityScale: 0.75, pedestrianAvoidance: true },
+    streaming: { textureBudgetBytes: 384 * 1024 * 1024, uploadBytesPerFrame: 8 * 1024 * 1024, hlodErrorThresholdPx: 2, hlodAtlasCapPx: 2048, mipBias: 0, prefetchLookaheadS: 5, maxPrefetchRequests: 24, hizEnabled: true },
+  };
+}
+
+/** Deterministic county-outskirts terrain height (metres):
+ * 3-octave value noise, flat (0) inside the downtown radius
+ * so Hartford streets stay level, rising to rolling hills
+ * outside it. Same seed-free analytic form every machine —
+ * cook/runtime agree, matching terrain.rs determinism. */
+export function terrainHeightAt(x: number, z: number): number {
+  const r = Math.hypot(x, z);
+  const blend = Math.min(1, Math.max(0, (r - 420) / 380));
+  if (blend <= 0) return 0;
+  const n =
+    Math.sin(x * 0.0041 + 1.7) * Math.cos(z * 0.0037 - 0.6) * 14 +
+    Math.sin(x * 0.0113 - 0.4) * Math.cos(z * 0.0091 + 2.1) * 6 +
+    Math.sin((x + z) * 0.027) * 2;
+  return Math.max(0, n) * blend * blend;
+}
+
+/** River/water surface height: Gerstner-style sum of waves,
+ * wave count from the tier's waterSky knobs (tier 0 sine
+ * height only, matching gerstnerEnabled=false). */
+export function waterHeightAt(x: number, z: number, timeS: number, tier: number): number {
+  const k = engineWorldKnobs(tier).waterSky;
+  const waves = k.gerstnerEnabled ? k.maxGerstnerWaves : k.maxDetailWaves;
+  let h = 0;
+  for (let i = 0; i < waves; i++) {
+    const f = 0.08 * (i + 1);
+    const amp = 0.09 / (i + 1);
+    h += amp * Math.sin(x * f + timeS * (1.1 + i * 0.23) + z * f * 0.7);
+  }
+  return h;
+}
+
+/** Crowd/traffic population caps actually spawned at a tier:
+ * engine caps scaled by densityScale (crowd_traffic.rs
+ * effective_max_*), never above the tier cap. */
+export function crowdTrafficPlan(tier: number): { vehicles: number; pedestrians: number; spawnRadius: number; despawnRadius: number } {
+  const c = engineWorldKnobs(tier).crowdTraffic;
+  return {
+    vehicles: Math.round(c.maxVehicles * Math.min(1, c.densityScale)),
+    pedestrians: Math.round(c.maxPedestrians * Math.min(1, c.densityScale)),
+    spawnRadius: c.spawnRadius,
+    despawnRadius: c.despawnRadius,
+  };
+}
+
 /** The intentional wet-night look, applied explicitly to any
  * night rig (city or Hartford): quality preset + adaptive
  * ceiling, ground plane, clearcoat paint, height fog,
@@ -817,7 +899,8 @@ export function applyRealismLights(
       // Fog hugs the wet street: density falls exp(-0.055*h)
       // above groundY, so rooftops clear while the road
       // stays in the haze the volumetrics march through.
-      heightFalloff: 0.055,
+      // v0.13 water_sky: height fog; inscatter tiers hug lower.
+      heightFalloff: engineWorldKnobs(tier).waterSky.fogInscatterEnabled ? 0.055 : 0.035,
     },
     planar: { enabled: wet, budgetMs: opts.adaptiveTargetMs ?? 33.3 },
     volumetric: { strength: wet ? 0.85 : 0.5 },
