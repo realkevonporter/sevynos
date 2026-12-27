@@ -1,10 +1,8 @@
-// SevynOS sync of engine ts/world.ts additions (v0.15.0
-// world protocol). The pinned engine TS copy
-// (@sevynos/game-engine, fetched per game-engine-pin.txt)
-// does not carry these yet — v0.14 pin — so the surface
-// lives here, shared by Underground + Hero, until the
-// v0.15 pin lands and this folds back into engine.ts.
-// Daemon pre-v0.15 ignores "world"; worldLabel() says so.
+// SevynOS sync of engine world protocol (v0.15.0 world +
+// v0.16.0 actor sync / streaming residency / cinematic
+// tracks). Shared by Underground + Hero. Daemon pre-v0.15
+// ignores "world"; pre-v0.16 ignores the v0.16 fields;
+// worldLabel() reports only what the reply proves.
 import {
   frameJson,
   type Camera3d,
@@ -47,6 +45,12 @@ export interface WorldCrowd {
   center?: [number, number];
 }
 export interface WorldActor {
+  /** Stable sync id (v0.16); absent = stateless actor. */
+  id?: string;
+  /** Monotonic per-actor sequence; stale updates rejected. */
+  seq?: number;
+  /** Velocity m/s for daemon dead-reckoning. */
+  vel?: [number, number, number];
   kind: "character" | "ragdoll" | "cloth";
   pos: [number, number, number];
   rotY?: number;
@@ -65,6 +69,43 @@ export interface WorldStreaming {
   virtualTexture?: boolean;
   gpuVirtual?: boolean;
   textureBudgetMb?: number;
+  /** Residency planning (v0.16). */
+  focus?: [number, number];
+  radius?: number;
+  budgetMb?: number;
+  cells?: WorldStreamCell[];
+}
+export interface WorldStreamCell {
+  id: number;
+  center: [number, number];
+  bytes: number;
+  tris?: number;
+}
+export interface WorldCinematic {
+  t: number;
+  prevT?: number;
+  duration: number;
+  blendIn?: number;
+  blendOut?: number;
+  camera?: Array<{
+    t: number;
+    pos: [number, number, number];
+    lookAt?: [number, number, number];
+    fov?: number;
+    roll?: number;
+    easing?: string;
+  }>;
+  subtitles?: Array<{ start: number; end: number; speaker?: string; text: string }>;
+  events?: Array<{ t: number; name: string; actor?: string }>;
+  audio?: Array<{ t: number; clip: string; volume?: number; actor?: string }>;
+  anim?: Array<{
+    actor: string;
+    clip: number;
+    start: number;
+    duration: number;
+    blend?: number;
+    rate?: number;
+  }>;
 }
 export interface WorldRequest {
   v?: 1;
@@ -77,6 +118,7 @@ export interface WorldRequest {
   crowd?: WorldCrowd;
   actors?: WorldActor[];
   streaming?: WorldStreaming;
+  cinematic?: WorldCinematic;
 }
 
 /** Tier tables mirroring the Rust knobs (terrain/water-sky/
@@ -151,8 +193,35 @@ export function undergroundWorld(opts: {
   timeHours?: number;
   pedestrians?: number;
   vehicles?: number;
+  /** Synced actors (v0.16). The protocol has no vehicle
+   * actor kind yet, so Underground passes none — drawing a
+   * character capsule at the car would be wrong. */
+  actors?: WorldActor[];
 }): WorldRequest {
   const center = opts.center ?? [0, -80];
+  const quality = worldQualityForTier(opts.tier);
+  // Residency cells on the 100 m streaming grid around the
+  // focus, stable ids from grid coords. Declared bytes are
+  // the planning estimate per cell (terrain+vegetation+
+  // crowd share), not measured GPU residency.
+  const cellSize = 100;
+  const radius = [220, 320, 420][quality.tier];
+  const cells: WorldStreamCell[] = [];
+  const gx0 = Math.round(center[0] / cellSize);
+  const gz0 = Math.round(center[1] / cellSize);
+  const span = Math.ceil(radius / cellSize);
+  for (let gx = gx0 - span; gx <= gx0 + span; gx++) {
+    for (let gz = gz0 - span; gz <= gz0 + span; gz++) {
+      const cx = gx * cellSize;
+      const cz = gz * cellSize;
+      if (Math.hypot(cx - center[0], cz - center[1]) > radius) continue;
+      cells.push({
+        id: (gx + 100000) * 200001 + (gz + 100000),
+        center: [cx, cz],
+        bytes: 8 * 1024 * 1024,
+      });
+    }
+  }
   return {
     v: 1,
     tier: worldQualityForTier(opts.tier).tier,
@@ -173,12 +242,17 @@ export function undergroundWorld(opts: {
       area: 140,
       center: [center[0], center[1] + 40],
     },
+    ...(opts.actors?.length ? { actors: opts.actors } : {}),
     streaming: {
-      cellSize: 100,
+      cellSize,
       hlod: true,
       virtualGeometry: true,
       virtualTexture: true,
       gpuVirtual: true,
+      focus: center,
+      radius,
+      budgetMb: quality.streamingTextureBudgetMb,
+      cells,
     },
   };
 }
@@ -194,6 +268,12 @@ export function heroWorld(opts: {
   ragdollImpulse?: [number, number, number];
   clothWind?: [number, number, number];
   timeHours?: number;
+  /** Monotonic frame sequence for actor sync (v0.16). */
+  seq?: number;
+  heroVel?: [number, number, number];
+  /** Intro cinematic tracks (v0.16); daemon blends camera
+   * and returns subtitle/event/audio/anim stats. */
+  cinematic?: WorldCinematic;
 }): WorldRequest {
   const [x, y, z] = opts.heroPos;
   return {
@@ -208,8 +288,17 @@ export function heroWorld(opts: {
       driveLights: true,
     },
     actors: [
-      { kind: "character", pos: [x, y, z] },
       {
+        id: "hero",
+        seq: opts.seq,
+        vel: opts.heroVel ?? [0, 0, 0],
+        kind: "character",
+        pos: [x, y, z],
+      },
+      {
+        id: "hero-ragdoll",
+        seq: opts.seq,
+        vel: [0, 0, 0],
         kind: "ragdoll",
         pos: [x + 3, y, z - 2],
         blend: opts.ragdollBlend ?? 0.8,
@@ -217,6 +306,9 @@ export function heroWorld(opts: {
         simSeconds: 0.6,
       },
       {
+        id: "hero-cloth",
+        seq: opts.seq,
+        vel: opts.clothWind ?? [3, 0, 1],
         kind: "cloth",
         pos: [x - 3, y, z - 4],
         width: 1.2,
@@ -225,13 +317,57 @@ export function heroWorld(opts: {
         simSeconds: 0.8,
       },
     ],
+    ...(opts.cinematic ? { cinematic: opts.cinematic } : {}),
     streaming: {
       cellSize: 60,
       hlod: true,
       virtualGeometry: true,
       virtualTexture: true,
       gpuVirtual: true,
+      focus: [x, z],
+      radius: 180,
+      budgetMb: worldQualityForTier(opts.tier).streamingTextureBudgetMb,
+      cells: [
+        {
+          id: 7001,
+          center: [x, z],
+          bytes: 4 * 1024 * 1024,
+        },
+      ],
     },
+  };
+}
+
+/** Hero intro cinematic tracks mirroring hero.ts INTRO_KEYS
+ * (6.5 s). prevT lets the daemon fire events exactly once
+ * in (prevT, t]. */
+export function heroIntroCinematic(t: number, prevT: number): WorldCinematic {
+  return {
+    t,
+    prevT,
+    duration: 6.5,
+    blendIn: 0.7,
+    blendOut: 1.2,
+    camera: [
+      { t: 0, pos: [26, 15, 26], lookAt: [0, 1, 0], fov: 46 },
+      { t: 2.2, pos: [-14, 6, 18], lookAt: [0, 1.2, 4], fov: 52 },
+      { t: 4.2, pos: [4.5, 2.2, 13.5], lookAt: [0, 1.3, 7.5], fov: 58 },
+      { t: 6.5, pos: [0, 7.5, 17.5], lookAt: [0, 1.1, 2], fov: 60 },
+    ],
+    subtitles: [
+      {
+        start: 1.7,
+        end: 5.4,
+        speaker: "Narrator",
+        text: "Arena of the First Light — proof build",
+      },
+    ],
+    events: [
+      { t: 1.1, name: "intro-title", actor: "hero" },
+      { t: 5.3, name: "intro-blend-out", actor: "hero" },
+    ],
+    audio: [{ t: 1.1, clip: "intro-sting", volume: 0.8, actor: "hero" }],
+    anim: [{ actor: "hero", clip: 0, start: 0, duration: 6.5, blend: 1 }],
   };
 }
 
@@ -280,6 +416,18 @@ export interface WorldReplyStats {
   actorsCloth?: number;
   streamingCells?: number;
   streamingDegraded?: boolean;
+  actorSyncAccepted?: number;
+  actorSyncStale?: number;
+  actorsTracked?: number;
+  residentCells?: number;
+  residentBytes?: number;
+  residencyEvicted?: number;
+  residencyRejected?: number;
+  cinematicWeight?: number;
+  cinematicEvents?: string[];
+  cinematicAudio?: string[];
+  cinematicSubtitle?: string | null;
+  cinematicAnim?: number;
   labels?: string[];
 }
 
@@ -309,6 +457,9 @@ export function worldLabel(
     parts.push(`crowd ${w.crowdPedestrians ?? 0}p/${w.crowdVehicles ?? 0}v`);
   const actors = (w.actorsCharacter ?? 0) + (w.actorsRagdoll ?? 0) + (w.actorsCloth ?? 0);
   if (actors) parts.push(`actors ${actors}`);
+  if (w.residentCells) parts.push(`resident ${w.residentCells} cells`);
+  if (w.actorsTracked) parts.push(`sync ${w.actorsTracked} tracked`);
+  if (w.cinematicWeight) parts.push(`cinematic ${Math.round(w.cinematicWeight * 100)}%`);
   const soft = reply.software ? ", software GL" : "";
   const degraded = w.streamingDegraded ? ", streaming degraded" : "";
   return `daemon world tier ${w.tier}: ${parts.join(" + ") || "empty"}${soft}${degraded}`;

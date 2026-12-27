@@ -16,7 +16,12 @@ import {
   type MeshInstance,
 } from "@sevynos/game-engine";
 import { GamepadButton, getGamepads, hasGamepadPermission } from "./gamepad";
-import { frameJsonWithWorld, heroWorld, worldLabel } from "../game-world";
+import {
+  frameJsonWithWorld,
+  heroIntroCinematic,
+  heroWorld,
+  worldLabel,
+} from "../game-world";
 import {
   HERO_VERSION,
   NO_HERO_INPUT,
@@ -168,9 +173,8 @@ export function HeroApp(): React.ReactElement {
           h,
           dynamic,
           camera,
-          // v0.15 world protocol: daemon character/ragdoll/
-          // cloth actors + terrain/sky stage. Pre-v0.15
-          // daemon ignores it; worldLabel says so in HUD.
+          // v0.16 world protocol: synced actors, residency,
+          // intro cinematic tracks. worldLabel in HUD.
           heroWorld({
             tier: 1,
             time: state.time,
@@ -180,6 +184,15 @@ export function HeroApp(): React.ReactElement {
               ...state.foes.map((f) => ragdollBlend(f, 1)),
             ),
             clothWind: [3 + clothSway(state.player, state.time, 1) * 4, 0, 1],
+            seq: tickCount,
+            heroVel: [state.player.vx, 0, state.player.vz],
+            cinematic:
+              state.phase === "intro"
+                ? heroIntroCinematic(
+                    state.introTime,
+                    Math.max(0, state.introTime - dt),
+                  )
+                : undefined,
           }),
           {
             sun: {
