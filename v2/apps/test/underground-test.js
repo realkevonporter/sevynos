@@ -405,7 +405,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.5.2");
+  assert.equal(game.GAME_VERSION, "1.6.0");
   assert.equal(game.ENGINE_VERSION, "0.12.0");
 });
 
@@ -865,6 +865,48 @@ check("hartford: ground probe + minimap + lights", () => {
   const lights = hartford.hartfordLights(state, 1, 1);
   assert.equal(lights.spots.length, 2);
   assert.ok(lights.fog.density > 0);
+});
+
+
+check("1.6.0 damage persistence + adaptive knobs in career save", () => {
+  const career = game.newCareer();
+  game.storeDamage(career, "hatch", { front: 0.7, rear: 0.1, left: 0, right: 2 });
+  assert.equal(game.damageForCar(career, "hatch").front, 0.7);
+  assert.equal(game.damageForCar(career, "hatch").right, 1, "clamped");
+  career.contractStreak = 4;
+  career.adaptiveKnobs = { mode: "quality", targetFps: 30, ssr: false, probeGi: true, clustered: true };
+  const restored = game.deserializeCareer(game.serializeCareer(career));
+  assert.equal(restored.damageByCar.hatch.front, 0.7);
+  assert.equal(restored.contractStreak, 4);
+  assert.equal(restored.adaptiveKnobs.mode, "quality");
+  assert.equal(restored.adaptiveKnobs.ssr, false);
+  const resolved = game.resolveAdaptiveKnobs(restored.adaptiveKnobs, 1);
+  assert.equal(resolved.ceilingTier, 2);
+  assert.equal(resolved.targetMs, 33.3);
+  assert.equal(game.cycleAdaptiveMode(restored.adaptiveKnobs).mode, "auto");
+  assert.equal(game.sanitizeAdaptiveKnobs({ mode: "bogus" }).mode, "auto");
+  // Hartford spawns with the persisted damage for the current car.
+  const state = hartford.createHartford(restored);
+  assert.equal(state.damage.front, 0.7);
+  // Knobs reach the lights rig: SSR off zeroes strength.
+  const rig = hartford.hartfordLights(state, 1, 1);
+  const lit = game.applyRealismLights(rig, { tier: 1, knobs: restored.adaptiveKnobs });
+  assert.equal(lit.ssrStrength, 0);
+  assert.ok(lit.probeGiStrength > 0);
+});
+
+check("1.6.0 interior use through Hartford state", () => {
+  const career = game.newCareer();
+  const state = hartford.createHartford(career);
+  state.vehicle.x = -738.5; state.vehicle.z = 184.8;
+  state.vehicle.vx = 0; state.vehicle.vz = 0;
+  state.damage.front = 0.8;
+  hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(state.interior, "parked inside capitol garage");
+  const result = hartford.useCurrentInterior(state, 5000);
+  assert.ok(result.repaired && result.cost > 0);
+  assert.equal(state.damage.front, 0);
+  assert.ok(hartford.countyHudLabel(state).includes("inside"));
 });
 
 console.log(`underground-test: ${passed} passed`);

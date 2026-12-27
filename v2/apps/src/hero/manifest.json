@@ -3,8 +3,11 @@
   "glyph": "H",
   "id": "hero",
   "name": "Sevyn Hero",
-  "permissions": ["gamepad", "game"],
+  "permissions": [
+    "gamepad",
+    "game"
+  ],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

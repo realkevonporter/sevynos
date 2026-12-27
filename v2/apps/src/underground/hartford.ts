@@ -43,6 +43,7 @@ import {
   carById,
   modelPath,
   setupFor,
+  damageForCar,
   type CarDef,
   type CarSetup,
   type Career,
@@ -66,6 +67,19 @@ import {
   repairCost,
   stepCountySim,
   stepWanted,
+  applyHeatDelta,
+  deserializeDamage,
+  interiorAt,
+  landmarkRepReward,
+  nearestInterior,
+  pursuerRole,
+  pursuerTarget,
+  roadblockPlan,
+  spikeHit,
+  useInteriorService,
+  type CountyInterior,
+  type PursuerRole,
+  type RoadblockPlan,
   type CourierContract,
   type CountySim,
   type VehicleDamage,
@@ -392,8 +406,14 @@ export interface HartfordState {
   contract: CourierContract | null;
   contractElapsed: number;
   contractSeed: number;
-  pursuers: { x: number; z: number; heading: number; speed: number }[];
+  pursuers: { x: number; z: number; heading: number; speed: number; role: PursuerRole }[];
   offenceCooldown: number;
+  /** 1.6.0: current interior (parked inside), contract damage
+   * baseline for fragile cargo, live roadblock plan. */
+  interior: CountyInterior | null;
+  contractDamageStart: number;
+  roadblock: RoadblockPlan;
+  spikeCooldown: number;
   lastPlace: string | null;
   lastCountyCell: string;
 }
@@ -446,12 +466,16 @@ export function createHartford(career: Career): HartfordState {
     visited: [],
     county: newCountySim(),
     wanted: newWanted(),
-    damage: newDamage(),
+    damage: deserializeDamage(damageForCar(career, career.currentCar)),
     contract: null,
     contractElapsed: 0,
     contractSeed: 1,
     pursuers: [],
     offenceCooldown: 0,
+    interior: null,
+    contractDamageStart: 0,
+    roadblock: { cars: [], spikes: false, spikeAt: null },
+    spikeCooldown: 0,
     lastPlace: null,
     lastCountyCell: "",
   };
@@ -480,10 +504,13 @@ export function stepHartford(
   state: HartfordState,
   input: VehicleInput,
   dt: number,
+  horn = false,
 ): {
   impact: number;
   streamingChanged: boolean;
   landmark: string | null;
+  landmarkRep: number;
+  interior: CountyInterior | null;
   notice: string | null;
   contractReward: { reward: number; rep: number; to: string } | null;
   busted: boolean;
@@ -493,6 +520,8 @@ export function stepHartford(
     impact: 0,
     streamingChanged: false,
     landmark: null as string | null,
+    landmarkRep: 0,
+    interior: null as CountyInterior | null,
     notice: null as string | null,
     contractReward: null as { reward: number; rep: number; to: string } | null,
     busted: false,
@@ -522,8 +551,15 @@ export function stepHartford(
   if (near && near.dist < 42 && !state.visited.includes(near.landmark.n)) {
     state.visited.push(near.landmark.n);
     out.landmark = near.landmark.n;
+    out.landmarkRep = landmarkRepReward(near.landmark.k);
   }
-  stepCountyLayer(state, dt, out);
+  const inside = interiorAt(state.vehicle.x, state.vehicle.z, vehicleSpeed(state.vehicle));
+  if (inside && state.interior?.id !== inside.id) {
+    out.interior = inside;
+    out.notice = `${inside.name} — ${inside.services.join(" · ")} (F = use interior)`;
+  }
+  state.interior = inside;
+  stepCountyLayer(state, dt, out, horn);
   const cell =
     Math.floor(state.vehicle.x / 1024) + "," + Math.floor(state.vehicle.z / 1024);
   if (cell !== state.lastCountyCell) {
@@ -541,12 +577,14 @@ function stepCountyLayer(
   state: HartfordState,
   dt: number,
   out: {
+
     impact: number;
     notice: string | null;
     contractReward: { reward: number; rep: number; to: string } | null;
     busted: boolean;
     escaped: boolean;
   },
+  horn = false,
 ): void {
   const v = state.vehicle;
   const speed = vehicleSpeed(v);
@@ -554,7 +592,7 @@ function stepCountyLayer(
   const events = stepCountySim(
     state.county,
     graph,
-    { x: v.x, z: v.z, speed, heading: v.heading },
+    { x: v.x, z: v.z, speed, heading: v.heading, horn },
     dt,
   );
   state.offenceCooldown = Math.max(0, state.offenceCooldown - dt);
@@ -602,26 +640,41 @@ function stepCountyLayer(
       z: v.z - Math.cos(v.heading) * back,
       heading: v.heading,
       speed: Math.max(8, speed),
+      role: pursuerRole(state.wanted.level, state.pursuers.length),
     });
   }
   state.pursuers.length = Math.min(state.pursuers.length, want);
+  state.roadblock = roadblockPlan(state.wanted.level, v);
+  state.spikeCooldown = Math.max(0, state.spikeCooldown - dt);
+  const spike = spikeHit(state.roadblock, v.x, v.z, speed);
+  if (spike > 0 && state.spikeCooldown <= 0) {
+    state.damage.front = Math.min(1, state.damage.front + spike);
+    state.damage.left = Math.min(1, state.damage.left + spike * 0.5);
+    state.damage.right = Math.min(1, state.damage.right + spike * 0.5);
+    state.spikeCooldown = 6;
+    out.notice = "Spike strip! Tyres shredded — repair at a garage";
+  }
   let nearestPursuer = Infinity;
-  for (const p of state.pursuers) {
-    const dx = v.x - p.x;
-    const dz = v.z - p.z;
+  state.pursuers.forEach((p, index) => {
+    p.role = pursuerRole(state.wanted.level, index);
+    const aim = pursuerTarget(p.role, { x: v.x, z: v.z, heading: v.heading, speed }, index);
+    const dx = aim.x - p.x;
+    const dz = aim.z - p.z;
     const dist = Math.hypot(dx, dz);
-    nearestPursuer = Math.min(nearestPursuer, dist);
     const desiredHeading = Math.atan2(dx, dz);
     let diff = desiredHeading - p.heading;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
     p.heading += Math.max(-1.9 * dt, Math.min(1.9 * dt, diff * 2.4 * dt * 3));
     const top = pursuerTopSpeed(state.wanted.level);
-    const target = dist < 9 ? Math.min(top, speed + 1) : top;
-    p.speed += Math.max(-14 * dt, Math.min(9 * dt, target - p.speed));
+    const playerDist = Math.hypot(v.x - p.x, v.z - p.z);
+    nearestPursuer = Math.min(nearestPursuer, playerDist);
+    const holdRoadblock = p.role === "roadblock" && dist < 12;
+    const target = holdRoadblock ? 0 : dist < 9 ? Math.min(top, speed + 1) : top;
+    p.speed += Math.max(-16 * dt, Math.min(9 * dt, target - p.speed));
     p.x += Math.sin(p.heading) * p.speed * dt;
     p.z += Math.cos(p.heading) * p.speed * dt;
-  }
+  });
   const wantedOut = stepWanted(state.wanted, dt, nearestPursuer, speed);
   if (wantedOut.escaped) {
     out.escaped = true;
@@ -637,9 +690,12 @@ function stepCountyLayer(
     state.contractElapsed += dt;
     const c = state.contract;
     if (Math.hypot(v.x - c.toX, v.z - c.toZ) < 90) {
-      const done = completeContract(c, state.contractElapsed);
+      const done = completeContract(c, state.contractElapsed, {
+        damageTaken: Math.max(0, damageTotal(state.damage) - state.contractDamageStart),
+        wantedLevel: state.wanted.level,
+      });
       out.contractReward = { reward: done.reward, rep: done.rep, to: c.to };
-      out.notice = `Delivered to ${c.to} +${done.reward}cr${done.bonus ? " (time bonus)" : ""}`;
+      out.notice = `Delivered to ${c.to} +${done.reward}cr${done.note ? " (" + done.note + ")" : ""}`;
       state.contract = null;
       state.contractElapsed = 0;
     }
@@ -668,8 +724,9 @@ export function acceptCountyContract(state: HartfordState): string {
   if (offers.length === 0) return "No courier contracts nearby";
   state.contract = offers[0];
   state.contractElapsed = 0;
+  state.contractDamageStart = damageTotal(state.damage);
   const c = state.contract;
-  return `Contract: deliver to ${c.to} (${c.distanceKm} km) · ${c.reward}cr · par ${Math.round(c.parSeconds / 60)} min`;
+  return `Contract (${c.kind ?? "standard"} tier ${c.tier ?? 1}): deliver to ${c.to} (${c.distanceKm} km) · ${c.reward}cr · par ${Math.round(c.parSeconds / 60)} min`;
 }
 
 export function countyHudLabel(state: HartfordState): string {
@@ -685,8 +742,36 @@ export function countyHudLabel(state: HartfordState): string {
     (state.wanted.bust > 0.02 ? ` bust ${Math.round(state.wanted.bust * 100)}%` : "") +
     ` · damage ${dmg}%` +
     ` · traffic ${state.county.traffic.length} peds ${state.county.pedestrians.length}` +
+    (state.roadblock.cars.length ? " · ROADBLOCK ahead" + (state.roadblock.spikes ? " + spikes" : "") : "") +
+    (state.interior ? ` · inside ${state.interior.name} (F)` : (() => {
+      const near = nearestInterior(state.vehicle.x, state.vehicle.z);
+      return near && near.dist < 900 ? ` · ${near.interior.name} ${Math.round(near.dist)}m` : "";
+    })()) +
     contract
   );
+}
+
+/** Use the current interior's primary service (F key): garage/
+ * parts repair (discounted), diner/safehouse/board cooldown or
+ * contract board. Returns cash cost for the app to deduct. */
+export function useCurrentInterior(
+  state: HartfordState,
+  cash: number,
+): { message: string; cost: number; repaired: boolean; interiorId: string | null } {
+  const it = state.interior;
+  if (!it) return { message: "Park inside a marked interior first (green arch)", cost: 0, repaired: false, interiorId: null };
+  const service = it.services.includes("repair") && repairCost(state.damage) > 0
+    ? "repair"
+    : it.services.includes("cooldown") && state.wanted.level > 0
+      ? "cooldown"
+      : it.services[0];
+  const result = useInteriorService(it, service, { cash, damage: state.damage, wanted: state.wanted });
+  if (result.ok && result.repair) {
+    state.damage.front = 0; state.damage.rear = 0;
+    state.damage.left = 0; state.damage.right = 0;
+  }
+  if (result.ok && result.heatDelta !== 0) applyHeatDelta(state.wanted, result.heatDelta);
+  return { message: result.message, cost: result.ok ? result.cost : 0, repaired: result.ok && result.repair, interiorId: it.id };
 }
 
 /** County dynamic instances: traffic cars, pedestrians,
@@ -720,8 +805,29 @@ export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
       model: modelPath("car-sedan.glb"),
       pos: [p.x, groundY(p.x, p.z) + 0.42, p.z],
       rotY: p.heading,
-      paint: [0.08, 0.09, 0.14],
+      paint: p.role === "pit" ? [0.16, 0.08, 0.2] : [0.08, 0.09, 0.14],
       neon: [0.25, 0.45, 1.0],
+      castShadow: false,
+    });
+  }
+  for (const car of state.roadblock.cars) {
+    out.push({
+      model: modelPath("car-sedan.glb"),
+      pos: [car.x, groundY(car.x, car.z) + 0.42, car.z],
+      rotY: car.heading,
+      paint: [0.1, 0.1, 0.16],
+      neon: [1.0, 0.3, 0.25],
+      castShadow: false,
+    });
+  }
+  const nearInterior = nearestInterior(state.vehicle.x, state.vehicle.z);
+  if (nearInterior && nearInterior.dist < 700) {
+    const it = nearInterior.interior;
+    out.push({
+      model: modelPath("arch.glb"),
+      pos: [it.x, groundY(it.x, it.z), it.z],
+      rotY: 0,
+      neon: [0.2, 0.95, 0.55],
       castShadow: false,
     });
   }

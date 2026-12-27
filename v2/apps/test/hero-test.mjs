@@ -10,6 +10,11 @@ import {
   restartHero,
   spawnWave,
   stepHero,
+  ARCHETYPES,
+  archetypeFor,
+  blendCinematic,
+  GAMEPLAY_CAMERA,
+  HERO_VERSION,
 } from "../src/hero/hero.ts";
 
 test("cinematic intro has letterbox, title and camera move", () => {
@@ -84,4 +89,66 @@ test("clearing a wave advances and heals", () => {
   assert.equal(state.wave, 2);
   assert.ok(state.player.health > 40);
   assert.ok(state.foes.every((f) => f.health > 0));
+});
+
+test("0.2.0 archetypes: brute tanky/slow, skirmisher fast/frail", () => {
+  assert.equal(HERO_VERSION, "0.2.0");
+  assert.equal(archetypeFor(2, 3), "brute");
+  assert.equal(archetypeFor(1, 2), "skirmisher");
+  const wave = spawnWave(3);
+  const brute = wave.find((f) => f.archetype === "brute");
+  const skirmisher = wave.find((f) => f.archetype === "skirmisher");
+  assert.ok(brute && skirmisher);
+  assert.ok(brute.maxHealth > skirmisher.maxHealth * 1.8);
+  assert.ok(brute.poise > skirmisher.poise);
+  assert.ok(ARCHETYPES.skirmisher.speedScale > ARCHETYPES.brute.speedScale);
+});
+
+test("0.2.0 seamless intro blend reaches gameplay camera with no cut", () => {
+  const frame = cinematicFrame(5.9);
+  const blended = blendCinematic(frame, 1);
+  assert.deepEqual(blended.eye, GAMEPLAY_CAMERA.eye);
+  assert.equal(blended.letterbox, 0);
+  const half = blendCinematic(frame, 0.5);
+  assert.ok(half.eye[1] > Math.min(frame.eye[1], GAMEPLAY_CAMERA.eye[1]));
+  const state = newHero();
+  for (let i = 0; i < 60 * 7 && state.phase === "intro"; i++) stepHero(state, NO_HERO_INPUT, 1 / 60);
+  assert.equal(state.phase, "fight");
+  assert.equal(state.introBlend, 1);
+});
+
+test("0.2.0 root-motion strike carries the fighter forward", () => {
+  const state = newHero();
+  state.phase = "fight";
+  state.foes = [];
+  const z0 = state.player.z;
+  stepHero(state, { ...NO_HERO_INPUT, heavy: true }, 1 / 60);
+  for (let i = 0; i < 50; i++) stepHero(state, NO_HERO_INPUT, 1 / 60);
+  const travelled = Math.abs(state.player.z - z0);
+  assert.ok(travelled > 1.2 && travelled < 2.6, "root motion travelled " + travelled);
+});
+
+test("0.2.0 parry window negates damage and staggers attacker", () => {
+  const state = newHero();
+  state.phase = "fight";
+  const foe = state.foes[0];
+  foe.x = state.player.x; foe.z = state.player.z - 1.7;
+  foe.heading = 0; // facing +z toward player
+  state.player.heading = Math.PI;
+  const hp = state.player.health;
+  // Foe attacks; player taps block just before the strike lands.
+  foe.action = "windup"; foe.actionTime = 0.05; foe.attack = "light"; foe.hitApplied = false;
+  foe.aiTimer = 99;
+  stepHero(state, { ...NO_HERO_INPUT, block: true }, 1 / 60);
+  for (let i = 0; i < 20; i++) stepHero(state, { ...NO_HERO_INPUT, block: true }, 1 / 60);
+  assert.equal(state.player.health, hp, "parried: no damage");
+  assert.ok(state.parries >= 1 || foe.action === "hit", "attacker staggered");
+});
+
+test("0.2.0 directional hit reaction pose", () => {
+  const base = newHero().player;
+  const front = fighterPose({ ...base, action: "hit", heading: 0, hitFrom: 0, hitStrength: 1 });
+  const side = fighterPose({ ...base, action: "hit", heading: 0, hitFrom: Math.PI / 2, hitStrength: 1 });
+  assert.ok(Math.abs(front.rotX) > Math.abs(side.rotX));
+  assert.ok(Math.abs(side.rotZ) > Math.abs(front.rotZ));
 });

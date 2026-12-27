@@ -89,6 +89,23 @@ import {
   sceneToJson,
   validateAssetPath,
   viewerFrameJson,
+  bakeNavGrid,
+  blendSpaceWeights,
+  defaultAnimGraph,
+  defaultScriptStateMachine,
+  defaultSequence,
+  evaluateAnimGraph,
+  navPath,
+  placeProbes,
+  probeCoverage,
+  profilerDepthLines,
+  sampleSequence,
+  sceneBoundsAndColliders,
+  stepScriptStateMachine,
+  validateAnimGraph,
+  validateScriptBindings,
+  validateScriptStateMachine,
+  validateSequence,
   writeFileCommands,
 } from "./code-lib";
 import type {
@@ -200,6 +217,11 @@ export function GamePanel(props: {
   const [scriptNote, setScriptNote] = React.useState("");
   const [ceilingTier, setCeilingTier] = React.useState(1);
   const [adaptiveWalk, setAdaptiveWalk] = React.useState(true);
+  const [animState, setAnimState] = React.useState("idle");
+  const [animSpeed, setAnimSpeed] = React.useState(0);
+  const [seqTime, setSeqTime] = React.useState(0);
+  const [probeSpacing, setProbeSpacing] = React.useState(6);
+  const [scriptState, setScriptState] = React.useState("patrol");
   const sceneStatKeyRef = React.useRef<string>("");
   const entityNameRef = React.useRef<string | null>(null);
   const applyScene = React.useCallback((next: SceneFile) => {
@@ -897,7 +919,7 @@ export function GamePanel(props: {
             jsSamples,
             scene: scene !== null ? sceneStats(scene) : null,
             modelTris: stats?.tris ?? null,
-          }).join("\n")}
+          }).join("\n") + "\n" + profilerDepthLines(jsSamples).join("\n")}
         </Text>
 
         {/* Gameplay scripting + shader graph / material editor
@@ -1069,6 +1091,115 @@ export function GamePanel(props: {
             active={adaptiveWalk}
             onPress={() => setAdaptiveWalk(!adaptiveWalk)}
           />
+        </View>
+
+        {/* Editor depth (0.8.0): animation graph, sequencer,
+            probe placement, navmesh, script state machine. */}
+        {sectionTitle("ANIMATION GRAPH")}
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {(() => {
+            const graph = defaultAnimGraph();
+            const errors = validateAnimGraph(graph);
+            const weights = blendSpaceWeights(animSpeed, [[0, "idle"], [2.2, "walk"], [5.5, "run"]]);
+            return (
+              "State " + animState + " · speed " + animSpeed.toFixed(1) +
+              " · blend " + weights.map((w) => w.state + " " + Math.round(w.weight * 100) + "%").join(" / ") +
+              (errors.length ? " · " + errors[0] : " · graph valid, all states reachable")
+            );
+          })()}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {[0, 1.6, 3.4, 6].map((speed) => (
+            <SmallButton key={speed} label={"Speed " + speed} colors={c} accentFill={props.accentFill}
+              active={animSpeed === speed}
+              onPress={() => {
+                setAnimSpeed(speed);
+                const next = evaluateAnimGraph(defaultAnimGraph(), animState, { speed });
+                if (next) setAnimState(next.to);
+              }} />
+          ))}
+          <SmallButton label="Attack" colors={c} accentFill={props.accentFill}
+            onPress={() => {
+              const next = evaluateAnimGraph(defaultAnimGraph(), animState, { attack: 1, speed: animSpeed });
+              if (next) setAnimState(next.to);
+            }} />
+          <SmallButton label="Reset idle" colors={c} accentFill={props.accentFill}
+            onPress={() => { setAnimState("idle"); setAnimSpeed(0); }} />
+        </View>
+
+        {sectionTitle("SEQUENCER")}
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {(() => {
+            const seq = defaultSequence();
+            const sample = sampleSequence(seq, seqTime);
+            const errors = validateSequence(seq);
+            return (
+              seq.name + " · t=" + seqTime.toFixed(1) + "/" + seq.duration + "s · " +
+              Object.entries(sample).map(([k, v]) => k + "=" + v.toFixed(2)).join(" · ") +
+              " · markers " + seq.markers.map((m) => m.time + "s " + m.label).join(", ") +
+              (errors.length ? " · " + errors[0] : "")
+            );
+          })()}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {[0, 1.6, 3.2, 5.3, 6.5].map((t) => (
+            <SmallButton key={t} label={t + "s"} colors={c} accentFill={props.accentFill}
+              active={seqTime === t} onPress={() => setSeqTime(t)} />
+          ))}
+        </View>
+
+        {sectionTitle("GI PROBES + NAVMESH")}
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {scene === null
+            ? "Load a scene to place irradiance probes and bake a navmesh from its colliders."
+            : (() => {
+                const { bounds, colliders } = sceneBoundsAndColliders(scene);
+                const grid = placeProbes(bounds, probeSpacing, 2.2, colliders);
+                const coverage = probeCoverage(grid);
+                const nav = bakeNavGrid(bounds, 1, colliders);
+                const walkable = nav.walkable.filter(Boolean).length;
+                const path = scene.entities.length >= 2
+                  ? navPath(nav,
+                      [scene.entities[0].position[0], scene.entities[0].position[2]],
+                      [scene.entities[scene.entities.length - 1].position[0],
+                       scene.entities[scene.entities.length - 1].position[2]])
+                  : null;
+                return (
+                  "Probes " + coverage.count + " @ " + probeSpacing + "m spacing (" +
+                  coverage.densityPer100m2 + "/100m², colliders skipped) · navmesh " +
+                  nav.cols + "x" + nav.rows + " cells, " + walkable + " walkable · path " +
+                  (path ? path.points.length + " points, " + path.length.toFixed(1) + "m" : "none (blocked or <2 entities)")
+                );
+              })()}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {[3, 6, 12].map((spacing) => (
+            <SmallButton key={spacing} label={"Probes " + spacing + "m"} colors={c} accentFill={props.accentFill}
+              active={probeSpacing === spacing} onPress={() => setProbeSpacing(spacing)} />
+          ))}
+        </View>
+
+        {sectionTitle("SCRIPT STATE MACHINE + EVENTS")}
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {(() => {
+            const machine = defaultScriptStateMachine();
+            const errors = [
+              ...validateScriptStateMachine(machine),
+              ...(scene ? validateScriptBindings(
+                [{ entity: scene.entities[entityIndex]?.name ?? "", event: "onEnterZone", handler: "onEnterZone" }],
+                scene.entities.map((e) => e.name)) : []),
+            ];
+            return (
+              "AI state " + scriptState + " · states " + machine.states.join(" → ") +
+              (errors.length ? " · " + errors[0] : " · bindings valid")
+            );
+          })()}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {["onEnterZone", "onInteract", "onDamage", "onTimer", "onExitZone"].map((event) => (
+            <SmallButton key={event} label={event} colors={c} accentFill={props.accentFill}
+              onPress={() => setScriptState((cur) => stepScriptStateMachine(defaultScriptStateMachine(), cur, event))} />
+          ))}
         </View>
 
         {/* Visual debugging overlays in the play frame. */}

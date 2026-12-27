@@ -51,7 +51,7 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.5.2";
+export const GAME_VERSION = "1.6.0";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
@@ -236,6 +236,70 @@ export interface Career {
   wantedEscapes: number;
   wantedBusts: number;
   repairsPaid: number;
+  /** 1.6.0: per-car damage persists in the save (zone 0..1),
+   * courier streak, interiors visited, adaptive knobs UI state.
+   * Optional in old saves; deserialize fills/sanitizes. */
+  damageByCar: Record<string, DamageRecord>;
+  contractStreak: number;
+  interiorsVisited: string[];
+  landmarksVisited: string[];
+  adaptiveKnobs: AdaptiveKnobs;
+}
+
+export interface DamageRecord { front: number; rear: number; left: number; right: number }
+export type AdaptiveMode = "auto" | "performance" | "balanced" | "quality";
+export interface AdaptiveKnobs {
+  mode: AdaptiveMode;
+  targetFps: 30 | 60;
+  ssr: boolean;
+  probeGi: boolean;
+  clustered: boolean;
+}
+export function defaultAdaptiveKnobs(): AdaptiveKnobs {
+  return { mode: "auto", targetFps: 60, ssr: true, probeGi: true, clustered: true };
+}
+export function sanitizeAdaptiveKnobs(raw: unknown): AdaptiveKnobs {
+  const d = defaultAdaptiveKnobs();
+  if (typeof raw !== "object" || raw === null) return d;
+  const r = raw as Record<string, unknown>;
+  return {
+    mode: r.mode === "performance" || r.mode === "balanced" || r.mode === "quality" ? r.mode : "auto",
+    targetFps: r.targetFps === 30 ? 30 : 60,
+    ssr: r.ssr !== false,
+    probeGi: r.probeGi !== false,
+    clustered: r.clustered !== false,
+  };
+}
+/** Resolve the knobs UI state + wetQuality tier into the actual
+ * ceiling/target/feature switches the lights rig sends. Mode
+ * moves the ceiling; feature toggles are explicit user choices
+ * (the adaptive walk itself still never disables features). */
+export function resolveAdaptiveKnobs(knobs: AdaptiveKnobs, wetQuality: number): {
+  ceilingTier: number; targetMs: number; ssr: boolean; probeGi: boolean; clustered: boolean;
+} {
+  const base = qualityTier(wetQuality);
+  const ceilingTier = knobs.mode === "performance" ? Math.min(base, 1)
+    : knobs.mode === "quality" ? 2
+    : knobs.mode === "balanced" ? Math.min(Math.max(base, 1), 1)
+    : base;
+  return {
+    ceilingTier,
+    targetMs: knobs.targetFps === 30 ? 33.3 : 16.7,
+    ssr: knobs.ssr, probeGi: knobs.probeGi, clustered: knobs.clustered,
+  };
+}
+export function cycleAdaptiveMode(knobs: AdaptiveKnobs): AdaptiveKnobs {
+  const order: AdaptiveMode[] = ["auto", "performance", "balanced", "quality"];
+  return { ...knobs, mode: order[(order.indexOf(knobs.mode) + 1) % order.length] };
+}
+export function damageForCar(career: Career, carId: string): DamageRecord {
+  const d = career.damageByCar?.[carId];
+  const c = (v: unknown) => Math.max(0, Math.min(1, typeof v === "number" && Number.isFinite(v) ? v : 0));
+  return { front: c(d?.front), rear: c(d?.rear), left: c(d?.left), right: c(d?.right) };
+}
+export function storeDamage(career: Career, carId: string, damage: DamageRecord): void {
+  if (!career.damageByCar) career.damageByCar = {};
+  career.damageByCar[carId] = damageForCar({ ...career, damageByCar: { [carId]: damage } }, carId);
 }
 
 export function newCareer(): Career {
@@ -260,6 +324,11 @@ export function newCareer(): Career {
     wantedEscapes: 0,
     wantedBusts: 0,
     repairsPaid: 0,
+    damageByCar: {},
+    contractStreak: 0,
+    interiorsVisited: [],
+    landmarksVisited: [],
+    adaptiveKnobs: defaultAdaptiveKnobs(),
   };
 }
 
@@ -323,6 +392,17 @@ export function deserializeCareer(encoded: string): Career | null {
     const parsed = JSON.parse(binary) as Career;
     if (parsed.version !== 1 || typeof parsed.cash !== "number") return null;
     const career = { ...newCareer(), ...parsed };
+    career.adaptiveKnobs = sanitizeAdaptiveKnobs(parsed.adaptiveKnobs);
+    career.damageByCar = {};
+    if (parsed.damageByCar && typeof parsed.damageByCar === "object") {
+      for (const carId of Object.keys(parsed.damageByCar)) {
+        career.damageByCar[carId] = damageForCar(
+          { ...career, damageByCar: parsed.damageByCar }, carId);
+      }
+    }
+    career.contractStreak = Math.max(0, Math.min(99, Math.floor(career.contractStreak || 0)));
+    if (!Array.isArray(career.interiorsVisited)) career.interiorsVisited = [];
+    if (!Array.isArray(career.landmarksVisited)) career.landmarksVisited = [];
     if (!career.ownedCars.includes(career.currentCar)) career.currentCar = "hatch";
     setupFor(career, career.currentCar);
     return career;
@@ -641,6 +721,8 @@ export interface RealismLightOptions {
   /** Adaptive/DRS frame-time target (ms) from the display
    * refresh (drsTargetMs); defaults to the 33.3 baseline. */
   adaptiveTargetMs?: number;
+  /** 1.6.0 adaptive knobs UI: explicit user feature toggles. */
+  knobs?: AdaptiveKnobs;
 }
 
 /** Engine v0.12.0 increment-2 quality knobs per tier:
@@ -694,9 +776,15 @@ export function applyRealismLights(
   lights: SceneLights,
   opts: RealismLightOptions,
 ): SceneLights {
-  const tier = qualityTier(opts.tier);
+  const resolved = opts.knobs ? resolveAdaptiveKnobs(opts.knobs, opts.tier) : null;
+  const tier = resolved ? resolved.ceilingTier : qualityTier(opts.tier);
   const wet = tier > 0;
   const knobs = engineQualityKnobs(tier);
+  if (resolved) {
+    if (!resolved.ssr) { knobs.ssrScale = 0.25; knobs.ssrSteps = 12; knobs.ssrStrength = 0; }
+    if (!resolved.probeGi) { knobs.probeGi = false; knobs.probeGiStrength = 0; }
+    if (!resolved.clustered) { knobs.clustered = false; knobs.maxClusterLights = 8; }
+  }
   const out: SceneLights = {
     ...lights,
     quality: {
@@ -712,7 +800,8 @@ export function applyRealismLights(
     ssrStrength: knobs.ssrStrength,
     adaptive: {
       enabled: true,
-      targetMs: opts.adaptiveTargetMs ?? 33.3,
+      targetMs: resolved ? Math.min(opts.adaptiveTargetMs ?? 33.3, resolved.targetMs)
+        : opts.adaptiveTargetMs ?? 33.3,
       drs: true,
     },
     groundY: opts.groundY ?? 0,

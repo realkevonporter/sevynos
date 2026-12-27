@@ -58,6 +58,9 @@ import {
   cityCollisionBoxes,
   createRace,
   createRoam,
+  cycleAdaptiveMode,
+  resolveAdaptiveKnobs,
+  storeDamage,
   deserializeCareer,
   displayProfileInfo,
   drsTargetMs,
@@ -115,6 +118,7 @@ import {
   nearestHartfordRoad,
   resetHartfordToRoad,
   stepHartford,
+  useCurrentInterior,
   type HartfordState,
 } from "./hartford";
 import * as countyRepair from "./county";
@@ -460,6 +464,7 @@ export function UndergroundApp(): React.ReactElement {
           46: "camera",
           50: "mute",
           34: "repair",
+          33: "interior",
         };
         const action = map[ev.key];
         if (action) menuActionRef.current(action);
@@ -652,19 +657,32 @@ export function UndergroundApp(): React.ReactElement {
         h.setup = setupFor(career, career.currentCar);
         h.spec = applyUpgrades(h.car, h.setup);
         h.vehicle.manualShift = career.manualShift;
-        const out = stepHartford(h, input, dt);
+        const out = stepHartford(h, input, dt, keysRef.current.has(35));
         if (out.impact > 4) {
           playSound("crash");
           rumble(Math.min(1, out.impact / 18), 0.5, 260);
         }
         if (out.landmark) {
-          setNotice(`Landmark: ${out.landmark} (${h.visited.length}/${HARTFORD_LANDMARKS.length})`);
+          career.rep += out.landmarkRep;
+          if (!career.landmarksVisited?.includes(out.landmark)) {
+            career.landmarksVisited = [...(career.landmarksVisited ?? []), out.landmark];
+          }
+          setNotice(`Landmark: ${out.landmark} +${out.landmarkRep} rep (${h.visited.length}/${HARTFORD_LANDMARKS.length})`);
           playSound("checkpoint");
+          saveCareer();
         }
+        if (out.interior && !career.interiorsVisited?.includes(out.interior.id)) {
+          career.interiorsVisited = [...(career.interiorsVisited ?? []), out.interior.id];
+          career.rep += 12;
+          saveCareer();
+        }
+        storeDamage(career, career.currentCar, h.damage);
+        if (tickCount % 300 === 0) saveCareer();
         if (out.contractReward) {
           career.cash += out.contractReward.reward;
           career.rep += out.contractReward.rep;
           career.contractsDone = (career.contractsDone ?? 0) + 1;
+          career.contractStreak = (career.contractStreak ?? 0) + 1;
           if (!career.countyVisited.includes(out.contractReward.to)) {
             career.countyVisited.push(out.contractReward.to);
           }
@@ -677,6 +695,7 @@ export function UndergroundApp(): React.ReactElement {
           saveCareer();
         }
         if (out.busted) {
+          career.contractStreak = 0;
           const fine = Math.min(career.cash, 400);
           career.cash -= fine;
           career.wantedBusts = (career.wantedBusts ?? 0) + 1;
@@ -1021,6 +1040,7 @@ export function UndergroundApp(): React.ReactElement {
                     adaptiveTargetMs: drsTargetMs(
                       displayRef.current.refreshMhz,
                     ),
+                    knobs: career.adaptiveKnobs,
                   },
                 )
               : nightLights(
@@ -1353,6 +1373,35 @@ export function UndergroundApp(): React.ReactElement {
               setFrame((f) => f + 1);
             },
           },
+          {
+            label: `Adaptive mode: ${career.adaptiveKnobs?.mode ?? "auto"} (ceiling tier ${resolveAdaptiveKnobs(career.adaptiveKnobs ?? { mode: "auto", targetFps: 60, ssr: true, probeGi: true, clustered: true }, career.wetQuality).ceilingTier})`,
+            detail: "Auto / performance / balanced / quality — moves the adaptive ceiling",
+            action: () => {
+              career.adaptiveKnobs = cycleAdaptiveMode(career.adaptiveKnobs ?? { mode: "auto", targetFps: 60, ssr: true, probeGi: true, clustered: true });
+              staticDirtyRef.current = true;
+              saveCareer();
+              setFrame((f) => f + 1);
+            },
+          },
+          {
+            label: `Adaptive target: ${career.adaptiveKnobs?.targetFps ?? 60} fps`,
+            action: () => {
+              const k = career.adaptiveKnobs ?? { mode: "auto" as const, targetFps: 60 as const, ssr: true, probeGi: true, clustered: true };
+              career.adaptiveKnobs = { ...k, targetFps: k.targetFps === 60 ? 30 : 60 };
+              saveCareer();
+              setFrame((f) => f + 1);
+            },
+          },
+          ...(["ssr", "probeGi", "clustered"] as const).map((key) => ({
+            label: `${key === "ssr" ? "SSR reflections" : key === "probeGi" ? "Probe GI" : "Clustered lighting"}: ${career.adaptiveKnobs?.[key] === false ? "Off (your choice)" : "On"}`,
+            action: () => {
+              const k = career.adaptiveKnobs ?? { mode: "auto" as const, targetFps: 60 as const, ssr: true, probeGi: true, clustered: true };
+              career.adaptiveKnobs = { ...k, [key]: !k[key] };
+              staticDirtyRef.current = true;
+              saveCareer();
+              setFrame((f) => f + 1);
+            },
+          })),
           { label: "Back", action: () => goto("menu") },
         ];
       case "lan":
@@ -1499,6 +1548,19 @@ export function UndergroundApp(): React.ReactElement {
     }
     if (key === "interact" && current === "hartford" && hartfordRef.current) {
       setNotice(acceptCountyContract(hartfordRef.current));
+      setFrame((f) => f + 1);
+      return;
+    }
+    if (key === "interior" && current === "hartford" && hartfordRef.current) {
+      const h = hartfordRef.current;
+      const result = useCurrentInterior(h, careerRef.current.cash);
+      if (result.cost > 0) {
+        careerRef.current.cash -= result.cost;
+        if (result.repaired) careerRef.current.repairsPaid = (careerRef.current.repairsPaid ?? 0) + result.cost;
+      }
+      storeDamage(careerRef.current, careerRef.current.currentCar, h.damage);
+      setNotice(result.message);
+      saveCareer();
       setFrame((f) => f + 1);
       return;
     }
@@ -1911,7 +1973,7 @@ export function UndergroundApp(): React.ReactElement {
             {countyHudLabel(hartford)}
           </Text>
           <Text style={{ fontSize: 10, color: MUTED }}>
-            County roads/towns are real OSM; buildings/terrain outside downtown are not modelled. E = contract · G = repair
+            County roads/towns are real OSM; buildings/terrain outside downtown are not modelled. E = contract · F = interior · G = repair · H = horn (traffic yields)
           </Text>
           {notice ? (
             <Text style={{ fontSize: 13, color: "#4ade80", marginTop: 4 }}>{notice}</Text>

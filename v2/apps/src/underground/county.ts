@@ -407,6 +407,10 @@ export interface TrafficAgent {
   x: number;
   z: number;
   heading: number;
+  /** 1.6.0 reactions: alert 0..1 (horn / fast approach),
+   * yielding = pulling over for a fast player behind. */
+  alert: number;
+  yielding: boolean;
 }
 
 export interface Pedestrian {
@@ -421,6 +425,8 @@ export interface Pedestrian {
   heading: number;
   fleeing: boolean;
   phase: number;
+  /** 1.6.0: startle freeze timer (horn / near miss), then flee. */
+  startle: number;
 }
 
 const TRAFFIC_MODELS = ["car-hatch.glb", "car-coupe.glb", "car-sedan.glb"];
@@ -494,6 +500,45 @@ export interface PlayerProbe {
   z: number;
   speed: number;
   heading: number;
+  /** Horn held this step: traffic yields, peds startle. */
+  horn?: boolean;
+}
+
+/** Pure reaction verdicts (unit-tested): what a traffic agent /
+ * pedestrian does about the player this step. */
+export function trafficReaction(
+  agent: { x: number; z: number; heading: number },
+  player: PlayerProbe,
+): { alert: number; yielding: boolean; brake: boolean } {
+  const dx = agent.x - player.x;
+  const dz = agent.z - player.z;
+  const dist = Math.hypot(dx, dz);
+  const fx = Math.sin(player.heading);
+  const fz = Math.cos(player.heading);
+  const aheadOfPlayer = dist > 0.01 && (dx * fx + dz * fz) / dist > 0.55;
+  const sameDirection = Math.cos(agent.heading - player.heading) > 0.6;
+  const alert = Math.max(
+    0,
+    Math.min(1, (player.horn && dist < 42 ? 0.85 : 0) +
+      (aheadOfPlayer && player.speed > 16 && dist < 34 ? 0.6 : 0)),
+  );
+  return {
+    alert,
+    // Pull over only when the fast player is behind, same way.
+    yielding: aheadOfPlayer && sameDirection && dist < 30 &&
+      (player.speed > 17 || (!!player.horn && player.speed > 8)),
+    brake: dist < 13 && aheadOfPlayer,
+  };
+}
+export function pedestrianReaction(
+  ped: { x: number; z: number },
+  player: PlayerProbe,
+): { startle: boolean; flee: boolean } {
+  const dist = Math.hypot(ped.x - player.x, ped.z - player.z);
+  return {
+    startle: !!player.horn && dist < 26,
+    flee: dist < 16 && player.speed > 7,
+  };
 }
 
 /**
@@ -536,6 +581,8 @@ export function stepCountySim(
       x: mx,
       z: mz,
       heading: pick.heading,
+      alert: 0,
+      yielding: false,
     };
     const p = lanePoint(pick, agent.s, agent.lane);
     agent.x = p.x;
@@ -574,6 +621,15 @@ export function stepCountySim(
       if (ahead) desired = Math.min(desired, Math.max(0, (pd - 6) * 0.8));
       if (pd < 5.5 && player.speed > 9) trafficNearMiss++;
     }
+    const reaction = trafficReaction(agent, player);
+    agent.alert = Math.max(agent.alert - dt * 0.7, reaction.alert);
+    agent.yielding = reaction.yielding;
+    if (reaction.yielding) {
+      desired = Math.min(desired, 5.5);
+      // Pull to the outside lane so the player can pass.
+      if (edge.lanes > 1) agent.lane = edge.lanes - 1;
+    }
+    if (reaction.brake) desired = Math.min(desired, Math.max(0, (pd - 6) * 0.8));
     agent.speed += Math.max(-9 * dt, Math.min(4.5 * dt, desired - agent.speed));
     agent.s += agent.speed * dt;
     if (agent.s >= edge.length) {
@@ -622,15 +678,19 @@ export function stepCountySim(
       heading: pick.heading,
       fleeing: false,
       phase: seeded(sim.spawnSeed * 9.4) * Math.PI * 2,
+      startle: 0,
     };
     sim.pedestrians.push(ped);
   }
   for (const ped of sim.pedestrians) {
     const edge = graph.edges[ped.edge];
     const pd = Math.hypot(ped.x - player.x, ped.z - player.z);
-    ped.fleeing = pd < 16 && player.speed > 7;
+    const pedReaction = pedestrianReaction(ped, player);
+    if (pedReaction.startle && ped.startle <= 0) ped.startle = 0.45;
+    ped.startle = Math.max(0, ped.startle - dt);
+    ped.fleeing = pedReaction.flee && ped.startle <= 0;
     if (pd < 4.2 && player.speed > 8) pedNearMiss++;
-    const walk = ped.fleeing ? 4.6 : ped.speed;
+    const walk = ped.startle > 0 ? 0 : ped.fleeing ? 4.6 : ped.speed;
     ped.s += ped.dir * walk * dt;
     ped.phase += dt * (ped.fleeing ? 11 : 6.5);
     if (ped.s > edge.length || ped.s < 0) {
@@ -838,8 +898,12 @@ export function repairDamage(d: VehicleDamage): number {
 // Career growth: courier contracts between real county places
 // ------------------------------------------------------------------
 
+export type ContractKind = "standard" | "fragile" | "hot" | "timed";
 export interface CourierContract {
   id: string;
+  /** 1.6.0 contract depth (optional in old saves). */
+  kind?: ContractKind;
+  tier?: number;
   from: string;
   to: string;
   toX: number;
@@ -868,16 +932,21 @@ export function courierContracts(
       sorted.length;
     const { p, d } = sorted.splice(idx, 1)[0];
     const km = d / 1000;
+    const kinds: ContractKind[] = ["standard", "fragile", "timed", "hot"];
+    const kind = kinds[Math.floor(seeded(seed * 3.3 + i * 11.7) * kinds.length) % kinds.length];
+    const kindScale = kind === "hot" ? 1.6 : kind === "fragile" ? 1.35 : kind === "timed" ? 1.25 : 1;
     out.push({
+      kind,
+      tier: km > 18 ? 3 : km > 9 ? 2 : 1,
       id: "courier-" + seed + "-" + i + "-" + p.n.toLowerCase().replace(/[^a-z]+/g, "-"),
       from: nearestCountyPlace(playerX, playerZ)?.place.n ?? "Hartford",
       to: p.n,
       toX: p.x,
       toZ: p.z,
       distanceKm: Math.round(km * 10) / 10,
-      reward: Math.round(220 + km * 95),
-      rep: Math.round(18 + km * 4),
-      parSeconds: Math.round(d / 17),
+      reward: Math.round((220 + km * 95) * kindScale),
+      rep: Math.round((18 + km * 4) * kindScale),
+      parSeconds: Math.round(d / (kind === "timed" ? 21 : 17)),
     });
   }
   return out;
@@ -886,12 +955,28 @@ export function courierContracts(
 export function completeContract(
   contract: CourierContract,
   elapsedSeconds: number,
-): { reward: number; rep: number; bonus: boolean } {
-  const bonus = elapsedSeconds <= contract.parSeconds;
+  opts: { damageTaken?: number; wantedLevel?: number; streak?: number } = {},
+): { reward: number; rep: number; bonus: boolean; note: string } {
+  const kind = contract.kind ?? "standard";
+  const onTime = elapsedSeconds <= contract.parSeconds;
+  let scale = onTime ? 1.5 : 1;
+  let note = onTime ? "time bonus" : "";
+  if (kind === "fragile") {
+    if ((opts.damageTaken ?? 0) > 0.04) { scale *= 0.55; note = "cargo damaged"; }
+    else if (onTime) { scale *= 1.25; note = "fragile, pristine"; }
+  }
+  if (kind === "hot") {
+    if ((opts.wantedLevel ?? 0) > 0) { scale *= 1.3; note = "hot delivery under pursuit"; }
+    else note = note || "hot cargo, no heat";
+  }
+  if (kind === "timed" && !onTime) { scale *= 0.7; note = "timed window missed"; }
+  const streak = Math.max(0, Math.min(8, opts.streak ?? 0));
+  if (streak >= 2) { scale *= 1 + streak * 0.05; note = (note ? note + " · " : "") + `streak x${streak}`; }
   return {
-    reward: bonus ? Math.round(contract.reward * 1.5) : contract.reward,
-    rep: bonus ? Math.round(contract.rep * 1.4) : contract.rep,
-    bonus,
+    reward: Math.round(contract.reward * scale),
+    rep: Math.round(contract.rep * (onTime ? 1.4 : 1) * (streak >= 2 ? 1 + streak * 0.04 : 1)),
+    bonus: onTime,
+    note,
   };
 }
 
@@ -941,4 +1026,219 @@ export function countyRibbons(
     });
   }
   return out;
+}
+
+// ------------------------------------------------------------------
+// 1.6.0 depth: interiors at landmark/county sites, pursuer
+// tactics (block / PIT / roadblock / spikes), contract kinds +
+// streaks, damage persistence, landmark rewards. Interiors are
+// original game spaces anchored at real landmark/place
+// coordinates (OSM names/coords); no real business is modelled.
+// ------------------------------------------------------------------
+
+export type InteriorKind = "garage" | "diner" | "parts" | "safehouse" | "board";
+export interface CountyInterior {
+  id: string;
+  name: string;
+  kind: InteriorKind;
+  place: string;
+  x: number;
+  z: number;
+  radius: number;
+  services: string[];
+}
+const INTERIOR_SERVICES: Record<InteriorKind, string[]> = {
+  garage: ["repair", "contracts"],
+  diner: ["cooldown", "contracts"],
+  parts: ["repair", "contracts"],
+  safehouse: ["cooldown", "repair"],
+  board: ["contracts", "cooldown"],
+};
+function interior(
+  id: string, name: string, kind: InteriorKind, place: string, x: number, z: number,
+): CountyInterior {
+  return { id, name, kind, place, x, z, radius: 55, services: INTERIOR_SERVICES[kind] };
+}
+export const COUNTY_INTERIORS: CountyInterior[] = [
+  interior("capitol-garage", "Capitol Hill Garage", "garage", "Connecticut State Capitol", -738.5, 184.8),
+  interior("bushnell-diner", "Bushnell Park Diner", "diner", "Bushnell Park", -523.8, 20.9),
+  interior("union-parts", "Union Station Parts", "parts", "Hartford Union Station", -678.4, -341.3),
+  interior("colt-safehouse", "Colt District Safehouse", "safehouse", "Colt Armory", 858.3, 1060.5),
+  interior("riverfront-board", "Riverfront Contract Board", "board", "Mortensen Riverfront Plaza", 456.7, 61.1),
+  interior("old-state-board", "Old State House Board", "board", "Old State House", 60.7, -33.1),
+  // One interior per major county place (real OSM place coords),
+  // kind rotating so every town offers a different stop.
+  ...COUNTY_PLACES.filter((p) => p.k === "city" || p.k === "town")
+    .slice(0, 24)
+    .map((p, i) => {
+      const kinds: InteriorKind[] = ["garage", "diner", "parts", "safehouse", "board"];
+      const kind = kinds[i % kinds.length];
+      return interior(
+        "county-" + p.n.toLowerCase().replace(/[^a-z]+/g, "-"),
+        p.n + " " + kind[0].toUpperCase() + kind.slice(1),
+        kind, p.n, p.x, p.z,
+      );
+    }),
+];
+export function nearestInterior(x: number, z: number): { interior: CountyInterior; dist: number } | null {
+  let best: CountyInterior | null = null;
+  let bestDist = Infinity;
+  for (const it of COUNTY_INTERIORS) {
+    const d = Math.hypot(it.x - x, it.z - z);
+    if (d < bestDist) { bestDist = d; best = it; }
+  }
+  return best ? { interior: best, dist: bestDist } : null;
+}
+/** Inside = within radius and slow enough to park (not a drive-by). */
+export function interiorAt(x: number, z: number, speed: number): CountyInterior | null {
+  if (speed > 4.5) return null;
+  const near = nearestInterior(x, z);
+  return near && near.dist <= near.interior.radius ? near.interior : null;
+}
+export interface InteriorResult {
+  ok: boolean;
+  message: string;
+  /** Credits the player pays (negative = earns). */
+  cost: number;
+  heatDelta: number;
+  repair: boolean;
+}
+export function useInteriorService(
+  it: CountyInterior,
+  service: string,
+  ctx: { cash: number; damage: VehicleDamage; wanted: Wanted },
+): InteriorResult {
+  if (!it.services.includes(service)) {
+    return { ok: false, message: `${it.name} has no ${service} service`, cost: 0, heatDelta: 0, repair: false };
+  }
+  if (service === "repair") {
+    const full = repairCost(ctx.damage);
+    if (full <= 0) return { ok: false, message: "No damage to repair", cost: 0, heatDelta: 0, repair: false };
+    const discount = it.kind === "garage" ? 0.75 : it.kind === "parts" ? 0.85 : 1;
+    const cost = Math.round(full * discount);
+    if (ctx.cash < cost) return { ok: false, message: `Repair needs ${cost}cr`, cost: 0, heatDelta: 0, repair: false };
+    return { ok: true, message: `Repaired at ${it.name} for ${cost}cr`, cost, heatDelta: 0, repair: true };
+  }
+  if (service === "cooldown") {
+    if (ctx.wanted.level <= 0) return { ok: false, message: "No heat to cool down", cost: 0, heatDelta: 0, repair: false };
+    if (ctx.wanted.level >= 4) {
+      return { ok: false, message: "Too hot — lose the pursuit first", cost: 0, heatDelta: 0, repair: false };
+    }
+    const cost = it.kind === "safehouse" ? 150 : 60;
+    if (ctx.cash < cost) return { ok: false, message: `Cooldown needs ${cost}cr`, cost: 0, heatDelta: 0, repair: false };
+    return {
+      ok: true, message: `Laid low at ${it.name} — heat cooling`, cost,
+      heatDelta: -1.2, repair: false,
+    };
+  }
+  return { ok: true, message: `${it.name}: contract board open (E for a contract)`, cost: 0, heatDelta: 0, repair: false };
+}
+/** Apply a cooldown heat delta, recomputing level/escape state. */
+export function applyHeatDelta(wanted: Wanted, delta: number): void {
+  wanted.heat = Math.max(0, Math.min(5.49, wanted.heat + delta));
+  wanted.level = Math.min(5, Math.floor(wanted.heat));
+  if (wanted.level <= 0) { wanted.heat = 0; wanted.bust = 0; }
+}
+
+// --- Pursuer tactics ---
+export type PursuerRole = "chase" | "block" | "pit" | "roadblock";
+export function pursuerRole(level: number, index: number): PursuerRole {
+  if (level >= 3 && index === 2) return "roadblock";
+  if (level >= 2 && index === 1) return "block";
+  if (level >= 4 && index === 3) return "pit";
+  return "chase";
+}
+/** Aim point by role: blockers cut ahead, PIT aims at the rear
+ * quarter, roadblock units hold a point ahead across the road. */
+export function pursuerTarget(
+  role: PursuerRole,
+  player: { x: number; z: number; heading: number; speed: number },
+  index: number,
+): { x: number; z: number } {
+  const fx = Math.sin(player.heading);
+  const fz = Math.cos(player.heading);
+  const rx = fz;
+  const rz = -fx;
+  switch (role) {
+    case "block": {
+      const ahead = 26 + player.speed * 0.9;
+      return { x: player.x + fx * ahead, z: player.z + fz * ahead };
+    }
+    case "pit":
+      return {
+        x: player.x - fx * 2.4 + rx * (index % 2 === 0 ? 1.6 : -1.6),
+        z: player.z - fz * 2.4 + rz * (index % 2 === 0 ? 1.6 : -1.6),
+      };
+    case "roadblock": {
+      const ahead = 95;
+      return { x: player.x + fx * ahead, z: player.z + fz * ahead };
+    }
+    default:
+      return { x: player.x, z: player.z };
+  }
+}
+export interface RoadblockPlan {
+  cars: { x: number; z: number; heading: number }[];
+  spikes: boolean;
+  spikeAt: { x: number; z: number } | null;
+}
+/** Roadblock across the player's heading at level >= 3; spike
+ * strip joins at level >= 4 (crossing it damages tyres/front). */
+export function roadblockPlan(
+  level: number,
+  player: { x: number; z: number; heading: number },
+): RoadblockPlan {
+  if (level < 3) return { cars: [], spikes: false, spikeAt: null };
+  const fx = Math.sin(player.heading);
+  const fz = Math.cos(player.heading);
+  const rx = fz;
+  const rz = -fx;
+  const cx = player.x + fx * 95;
+  const cz = player.z + fz * 95;
+  const cars = [-7, 0, 7].map((off) => ({
+    x: cx + rx * off,
+    z: cz + rz * off,
+    heading: player.heading + Math.PI / 2,
+  }));
+  const spikes = level >= 4;
+  return {
+    cars,
+    spikes,
+    spikeAt: spikes ? { x: player.x + fx * 78, z: player.z + fz * 78 } : null,
+  };
+}
+/** Spike-strip hit test + effect magnitude (front/tyre damage). */
+export function spikeHit(
+  plan: RoadblockPlan,
+  x: number,
+  z: number,
+  speed: number,
+): number {
+  if (!plan.spikes || !plan.spikeAt || speed < 6) return 0;
+  return Math.hypot(x - plan.spikeAt.x, z - plan.spikeAt.z) < 7 ? 0.34 : 0;
+}
+
+// --- Damage persistence (per car, in the career save) ---
+export function serializeDamage(d: VehicleDamage): VehicleDamage {
+  const c = (v: number) => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
+  return { front: c(d.front), rear: c(d.rear), left: c(d.left), right: c(d.right) };
+}
+export function deserializeDamage(raw: unknown): VehicleDamage {
+  if (typeof raw !== "object" || raw === null) return newDamage();
+  const r = raw as Record<string, unknown>;
+  return serializeDamage({
+    front: typeof r.front === "number" ? r.front : 0,
+    rear: typeof r.rear === "number" ? r.rear : 0,
+    left: typeof r.left === "number" ? r.left : 0,
+    right: typeof r.right === "number" ? r.right : 0,
+  });
+}
+
+// --- Landmark depth: reward by OSM kind on first visit ---
+export function landmarkRepReward(kind: string): number {
+  if (kind.startsWith("historic")) return 30;
+  if (kind.startsWith("tourism")) return 22;
+  if (kind === "park") return 16;
+  if (kind.startsWith("building:civic") || kind.startsWith("amenity")) return 14;
+  return 10;
 }
