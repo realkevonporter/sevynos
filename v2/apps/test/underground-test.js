@@ -317,7 +317,7 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   assert.equal(dry.bloom, 0);
   // 1.4.0 explicit wet-night wiring (tier 1 default).
   assert.equal(wet.quality.tier, 1);
-  assert.equal(wet.quality.spotShadowCount, 2);
+  assert.equal(wet.quality.spotShadowCount, 4);
   assert.equal(wet.adaptive.enabled, true);
   assert.equal(wet.adaptive.drs, true);
   assert.equal(wet.adaptive.targetMs, 33.3);
@@ -337,7 +337,7 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   // Tier 2 high.
   const high = game.nightLights(city, vehicle, 0, 2);
   assert.equal(high.quality.tier, 2);
-  assert.equal(high.quality.spotShadowCount, 4);
+  assert.equal(high.quality.spotShadowCount, 8);
   assert.equal(high.wetness, 0.92);
   // Static scene carries the realism props + skyline.
   const instances = game.buildStaticInstances(city, 0, 0);
@@ -405,8 +405,8 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.5.1");
-  assert.equal(game.ENGINE_VERSION, "0.11.0");
+  assert.equal(game.GAME_VERSION, "1.5.2");
+  assert.equal(game.ENGINE_VERSION, "0.12.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -440,7 +440,7 @@ check("adaptive profile: key covers every component, change invalidates", () => 
   for (const change of [
     { hardware: "Other GPU|Integrated|Vulkan|gpu" },
     { gameVersion: "1.4.1" },
-    { engineVersion: "0.12.0" },
+    { engineVersion: "0.13.0" },
     { driver: "i915 6.8.0" },
     { resolution: "2560x1440" },
     { refreshRate: "144000mhz" },
@@ -545,6 +545,7 @@ check("display-status: driver/refresh/HDR/VRR parse + DRS target", () => {
   assert.equal(game.drsTargetMs(90000), 22.2);
   assert.equal(game.drsTargetMs(240000), 16.7);
   assert.equal(game.drsTargetMs(30000), 33.3);
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
   const fast = game.nightLights(city, vehicle, 0, 1, 7, 16.7);
   assert.equal(fast.adaptive.targetMs, 16.7);
   assert.equal(fast.adaptive.drs, true);
@@ -615,7 +616,7 @@ check("lod: distance pick hero/lod1/lod2 for body + wheels", () => {
 });
 
 check("shadows: spot plan sums to tier budget, nearest lamps re-picked", () => {
-  for (const [tier, budget] of [[0, 1], [1, 2], [2, 4]]) {
+  for (const [tier, budget] of [[0, 2], [1, 4], [2, 8]]) {
     const plan = game.shadowSpotPlan(tier);
     assert.equal(plan.streetlights + plan.headlights, budget);
     assert.equal(
@@ -685,6 +686,44 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
   assert.ok(out.fog.heightFalloff > 0);
   assert.ok(out.spots.every((s) => s.shadow), "both headlights cast");
   assert.equal(out.clearcoat.amount, 0.85);
+  // Engine v0.12.0 knobs: clustered + shadow atlas + probe
+  // GI/SSR pinned per tier and mirrored on SceneLights.
+  assert.equal(out.quality.clustered, true);
+  assert.equal(out.quality.maxClusterLights, 64);
+  assert.equal(out.quality.shadowAtlasSize, 4096);
+  assert.equal(out.quality.probeGi, true);
+  assert.equal(out.quality.ssrScale, 1);
+  assert.equal(out.quality.ssrSteps, 64);
+  assert.equal(out.probeGiStrength, 1.0);
+  assert.equal(out.ssrStrength, 0.85);
+});
+
+check("engine v0.12 knobs: every tier real, monotone cost", () => {
+  assert.equal(game.ENGINE_VERSION, "0.12.0");
+  const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
+  for (const k of tiers) {
+    assert.equal(k.clustered, true);
+    assert.equal(k.probeGi, true);
+    assert.ok(k.ssrScale > 0 && k.ssrSteps > 0, "SSR on");
+    assert.ok(k.probeGiStrength > 0 && k.ssrStrength > 0);
+  }
+  assert.ok(tiers[0].maxClusterLights < tiers[1].maxClusterLights);
+  assert.ok(tiers[1].maxClusterLights < tiers[2].maxClusterLights);
+  assert.ok(tiers[0].shadowAtlasSize < tiers[2].shadowAtlasSize);
+  // Knobs agree with the engine tier presets they pin.
+  for (let t = 0; t <= 2; t++) {
+    const preset = eng.renderQualityForTier(t);
+    const k = game.engineQualityKnobs(t);
+    assert.equal(k.clustered, preset.clustered);
+    assert.equal(k.maxClusterLights, preset.maxClusterLights);
+    assert.equal(k.shadowAtlasSize, preset.shadowAtlasSize);
+    assert.equal(k.probeGi, preset.probeGi);
+    assert.equal(k.ssrScale, preset.ssrScale);
+    assert.equal(k.ssrSteps, preset.ssrSteps);
+  }
+  // Tier clamping matches qualityTier.
+  assert.deepEqual(game.engineQualityKnobs(9), tiers[2]);
+  assert.deepEqual(game.engineQualityKnobs(-3), tiers[0]);
 });
 
 // --- net ------------------------------------------------------------------

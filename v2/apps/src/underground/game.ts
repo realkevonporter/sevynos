@@ -51,12 +51,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.5.1";
+export const GAME_VERSION = "1.5.2";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.11.0";
+export const ENGINE_VERSION = "0.12.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -614,16 +614,17 @@ export function recordAdaptiveBenchmark(
   return changed;
 }
 
-/** Spot-shadow allocation by tier. Sums to the tier preset's
- * spotShadowCount (1/2/4): the player headlight shadow is
- * always kept; streetlights join from tier 1. */
+/** Spot-shadow allocation by tier. Sums to the engine
+ * v0.12.0 tier preset's spotShadowCount (2/4/8, shadow
+ * atlas): both player headlights always cast; streetlights
+ * join from tier 0 and fill the atlas at tier 2. */
 export function shadowSpotPlan(tier: number): {
   streetlights: number;
   headlights: number;
 } {
-  if (tier <= 0) return { streetlights: 0, headlights: 1 };
-  if (tier >= 2) return { streetlights: 2, headlights: 2 };
-  return { streetlights: 1, headlights: 1 };
+  if (tier <= 0) return { streetlights: 1, headlights: 1 };
+  if (tier >= 2) return { streetlights: 6, headlights: 2 };
+  return { streetlights: 2, headlights: 2 };
 }
 
 export interface RealismLightOptions {
@@ -642,6 +643,47 @@ export interface RealismLightOptions {
   adaptiveTargetMs?: number;
 }
 
+/** Engine v0.12.0 increment-2 quality knobs per tier:
+ * clustered forward lighting (256 point+spot lights,
+ * frustum-cluster assignment) with its per-cluster cap and
+ * spot shadow atlas, probe-GI irradiance grid, and SSR
+ * (resolution scale + march steps). Values mirror the engine
+ * tier presets (renderQualityForTier) and are pinned here
+ * explicitly so the game's quality contract is visible and
+ * testable; strengths ride on SceneLights (probeGiStrength
+ * 0..2, ssrStrength 0..1, parsed by the daemon protocol).
+ * Tier 0 keeps every feature real at reduced cost, matching
+ * the adaptive walk's never-disable rule. */
+export function engineQualityKnobs(tier: number): {
+  clustered: boolean;
+  maxClusterLights: number;
+  shadowAtlasSize: number;
+  probeGi: boolean;
+  ssrScale: number;
+  ssrSteps: number;
+  probeGiStrength: number;
+  ssrStrength: number;
+} {
+  const t = qualityTier(tier);
+  if (t <= 0)
+    return {
+      clustered: true, maxClusterLights: 16, shadowAtlasSize: 1024,
+      probeGi: true, ssrScale: 0.5, ssrSteps: 24,
+      probeGiStrength: 0.6, ssrStrength: 0.4,
+    };
+  if (t >= 2)
+    return {
+      clustered: true, maxClusterLights: 64, shadowAtlasSize: 4096,
+      probeGi: true, ssrScale: 1, ssrSteps: 64,
+      probeGiStrength: 1.0, ssrStrength: 0.85,
+    };
+  return {
+    clustered: true, maxClusterLights: 32, shadowAtlasSize: 2048,
+    probeGi: true, ssrScale: 0.5, ssrSteps: 48,
+    probeGiStrength: 0.85, ssrStrength: 0.65,
+  };
+}
+
 /** The intentional wet-night look, applied explicitly to any
  * night rig (city or Hartford): quality preset + adaptive
  * ceiling, ground plane, clearcoat paint, height fog,
@@ -654,9 +696,20 @@ export function applyRealismLights(
 ): SceneLights {
   const tier = qualityTier(opts.tier);
   const wet = tier > 0;
+  const knobs = engineQualityKnobs(tier);
   const out: SceneLights = {
     ...lights,
-    quality: renderQualityForTier(tier) as RenderQuality,
+    quality: {
+      ...(renderQualityForTier(tier) as RenderQuality),
+      clustered: knobs.clustered,
+      maxClusterLights: knobs.maxClusterLights,
+      shadowAtlasSize: knobs.shadowAtlasSize,
+      probeGi: knobs.probeGi,
+      ssrScale: knobs.ssrScale,
+      ssrSteps: knobs.ssrSteps,
+    },
+    probeGiStrength: knobs.probeGiStrength,
+    ssrStrength: knobs.ssrStrength,
     adaptive: {
       enabled: true,
       targetMs: opts.adaptiveTargetMs ?? 33.3,
@@ -2004,7 +2057,7 @@ export function nightLights(
         Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
         Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
     )
-    .slice(0, 5);
+    .slice(0, tier >= 2 ? 6 : 5);
   const neonColors: [number, number, number][] = [
     [1.0, 0.36, 0.66],
     [0.36, 0.88, 1.0],

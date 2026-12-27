@@ -1050,8 +1050,11 @@ def main():
                   "perms=['cli.exec', 'status.read', 'browser', 'game'])")
 
         if args.underground_hbc:
-            # Standalone Store app (2026-12-26): Sevyn
-            # Underground 1.5.1 build 8 — engine v0.11.0
+            # Standalone Store app (2026-12-27): Sevyn
+            # Underground 1.5.2 build 9 — engine v0.12.0
+            # (pin 481cd010, clustered lighting + shadow atlas
+            # + probe GI/SSR knobs wired per quality tier) on
+            # top of 1.5.1 build 8 — engine v0.11.0
             # (pin f09111c7, TAA + DRS) + Genesis display-status
             # (pin b3537370) wired into the adaptive profile
             # tuple (driver/refresh/HDR/VRR) and DRS target, on
@@ -1084,8 +1087,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.5.1",
-                "build": 8,
+                "version": "1.5.2",
+                "build": 9,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
