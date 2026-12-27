@@ -10,7 +10,7 @@
 // animation clips yet); AI is a state machine, not behaviour
 // trees. Labelled in-app.
 
-export const HERO_VERSION = "0.1.0";
+export const HERO_VERSION = "0.2.0";
 export const ARENA_RADIUS = 15.2;
 
 export interface Fighter {
@@ -30,14 +30,41 @@ export interface Fighter {
   vz: number;
   combo: number;
   comboTimer: number;
+  /** 0.2.0: poise (stagger resistance), hit-reaction direction
+   * (world heading the blow came from) + strength, parry window
+   * timer, root-motion velocity during strike frames. */
+  poise: number;
+  hitFrom: number;
+  hitStrength: number;
+  parryTimer: number;
+  rootVx: number;
+  rootVz: number;
 }
 
+export type FoeArchetype = "duelist" | "brute" | "skirmisher";
+export interface ArchetypeSpec {
+  hpScale: number; speedScale: number; damageScale: number;
+  poise: number; aggressionBonus: number; heavyChance: number;
+  feintChance: number; label: string;
+}
+export const ARCHETYPES: Record<FoeArchetype, ArchetypeSpec> = {
+  duelist: { hpScale: 1, speedScale: 1.05, damageScale: 1, poise: 34, aggressionBonus: 0.08, heavyChance: 0.22, feintChance: 0.3, label: "Duelist" },
+  brute: { hpScale: 1.85, speedScale: 0.72, damageScale: 1.55, poise: 95, aggressionBonus: -0.05, heavyChance: 0.55, feintChance: 0.05, label: "Brute" },
+  skirmisher: { hpScale: 0.72, speedScale: 1.38, damageScale: 0.78, poise: 20, aggressionBonus: 0.16, heavyChance: 0.1, feintChance: 0.45, label: "Skirmisher" },
+};
+export function archetypeFor(wave: number, index: number): FoeArchetype {
+  if (wave >= 2 && index % 4 === 3) return "brute";
+  if (index % 3 === 2) return "skirmisher";
+  return "duelist";
+}
 export interface Foe extends Fighter {
   id: number;
-  aiState: "approach" | "strafe" | "windup" | "strike" | "recover" | "retreat";
+  archetype: FoeArchetype;
+  aiState: "approach" | "strafe" | "windup" | "strike" | "recover" | "retreat" | "feint" | "parry";
   aiTimer: number;
   strafeDir: 1 | -1;
   aggression: number;
+  feinted: boolean;
 }
 
 export type HeroPhase = "intro" | "fight" | "victory" | "defeat";
@@ -52,6 +79,10 @@ export interface HeroState {
   foes: Foe[];
   notice: string;
   shake: number;
+  /** 0.2.0 seamless intro: 0..1 blend from cinematic camera to
+   * gameplay camera over the last 1.2 s (and on skip). */
+  introBlend: number;
+  parries: number;
 }
 
 export const INTRO_SECONDS = 6.5;
@@ -72,6 +103,12 @@ function newFighter(x: number, z: number, heading: number, hp: number): Fighter 
     vz: 0,
     combo: 0,
     comboTimer: 0,
+    poise: 50,
+    hitFrom: 0,
+    hitStrength: 0,
+    parryTimer: 0,
+    rootVx: 0,
+    rootVz: 0,
   };
 }
 
@@ -88,10 +125,16 @@ export function spawnWave(wave: number): Foe[] {
       55 + wave * 14,
     ) as Foe;
     foe.id = i;
+    foe.archetype = archetypeFor(wave, i);
+    const spec = ARCHETYPES[foe.archetype];
+    foe.maxHealth = Math.round(foe.maxHealth * spec.hpScale);
+    foe.health = foe.maxHealth;
+    foe.poise = spec.poise;
+    foe.feinted = false;
     foe.aiState = "approach";
     foe.aiTimer = 0.4 + i * 0.35;
     foe.strafeDir = i % 2 === 0 ? 1 : -1;
-    foe.aggression = Math.min(1, 0.42 + wave * 0.11);
+    foe.aggression = Math.min(1, 0.42 + wave * 0.11 + spec.aggressionBonus);
     foes.push(foe);
   }
   return foes;
@@ -108,6 +151,8 @@ export function newHero(): HeroState {
     foes: spawnWave(1),
     notice: "",
     shake: 0,
+    introBlend: 0,
+    parries: 0,
   };
 }
 
@@ -140,6 +185,7 @@ const ATTACKS = {
     arc: 1.15,
     damage: 13,
     stamina: 12,
+    rootMotion: 1.15,
   },
   heavy: {
     windup: 0.38,
@@ -149,6 +195,7 @@ const ATTACKS = {
     arc: 1.35,
     damage: 27,
     stamina: 30,
+    rootMotion: 1.9,
   },
 } as const;
 
@@ -204,7 +251,21 @@ function applyStrike(
       if (isPlayer) state.notice = "Dodged";
       continue;
     }
+    // Parry: blocking inside the parry window negates damage,
+    // staggers the attacker and opens a counter window.
+    if (blocking && target.parryTimer > 0) {
+      attacker.action = "hit";
+      attacker.actionTime = 0.55;
+      attacker.attack = null;
+      attacker.hitFrom = Math.atan2(target.x - attacker.x, target.z - attacker.z);
+      attacker.hitStrength = 1;
+      if (!isPlayer) { state.parries++; state.score += 120; state.notice = "Parried! +120"; }
+      else state.notice = "Parried";
+      continue;
+    }
     let damage: number = spec.damage;
+    const arch = (attacker as Foe).archetype;
+    if (!isPlayer && arch) damage = Math.round(damage * ARCHETYPES[arch].damageScale);
     if (blocking) damage = Math.round(damage * 0.18);
     target.health = Math.max(0, target.health - damage);
     const knock = blocking ? 1.2 : attacker.attack === "heavy" ? 5.2 : 2.6;
@@ -218,9 +279,18 @@ function applyStrike(
         state.notice = "Foe down +250";
       }
     } else if (!blocking) {
-      target.action = "hit";
-      target.actionTime = attacker.attack === "heavy" ? 0.42 : 0.26;
-      target.attack = null;
+      target.hitFrom = toTarget;
+      target.hitStrength = attacker.attack === "heavy" ? 1 : 0.55;
+      // Poise: heavy/brute blows break through; light hits on a
+      // high-poise foe chip without interrupting its attack.
+      const poiseDamage = damage * (attacker.attack === "heavy" ? 1.6 : 1);
+      if (poiseDamage >= target.poise * 0.45 || target.action !== "windup") {
+        target.action = "hit";
+        target.actionTime = attacker.attack === "heavy" ? 0.42 : 0.26;
+        target.attack = null;
+      } else if (isPlayer) {
+        state.notice = "Poise held — heavy attacks break it";
+      }
     }
     if (isPlayer) {
       attacker.combo++;
@@ -249,9 +319,11 @@ function stepFighterTimers(
     f.comboTimer -= dt;
     if (f.comboTimer <= 0) f.combo = 0;
   }
-  // Knockback friction.
-  f.x += f.vx * dt;
-  f.z += f.vz * dt;
+  // Knockback friction + root-motion translation.
+  f.x += (f.vx + f.rootVx) * dt;
+  f.z += (f.vz + f.rootVz) * dt;
+  f.parryTimer = Math.max(0, f.parryTimer - dt);
+  f.hitStrength = Math.max(0, f.hitStrength - dt * 2.4);
   f.vx *= Math.max(0, 1 - dt * 7);
   f.vz *= Math.max(0, 1 - dt * 7);
   clampArena(f);
@@ -262,10 +334,15 @@ function stepFighterTimers(
       if (f.action === "windup" && f.attack) {
         f.action = "strike";
         f.actionTime = ATTACKS[f.attack].strike;
-        // Lunge into the strike.
-        f.vx += Math.sin(f.heading) * (f.attack === "heavy" ? 3.4 : 2.2);
-        f.vz += Math.cos(f.heading) * (f.attack === "heavy" ? 3.4 : 2.2);
+        // Root motion: the strike carries the fighter forward
+        // exactly ATTACKS.rootMotion metres over the strike
+        // frames (integrated below, not a velocity impulse).
+        const rootSpeed = ATTACKS[f.attack].rootMotion / ATTACKS[f.attack].strike;
+        f.rootVx = Math.sin(f.heading) * rootSpeed;
+        f.rootVz = Math.cos(f.heading) * rootSpeed;
       } else if (f.action === "strike" && f.attack) {
+        f.rootVx = 0;
+        f.rootVz = 0;
         f.action = "recover";
         f.actionTime = ATTACKS[f.attack].recover;
       } else {
@@ -282,8 +359,17 @@ export function stepHero(state: HeroState, input: HeroInput, dt: number): void {
   state.shake = Math.max(0, state.shake - dt * 2.6);
   if (state.phase === "intro") {
     state.introTime += dt;
+    // Seamless blend: last 1.2 s eases cinematic -> gameplay
+    // camera (HeroApp lerps eye/target/fov by introBlend);
+    // skipping jumps the blend, not the camera.
+    const blendStart = INTRO_SECONDS - 1.2;
+    state.introBlend = input.skipIntro
+      ? 1
+      : Math.min(1, Math.max(0, (state.introTime - blendStart) / 1.2));
+    state.introBlend = state.introBlend * state.introBlend * (3 - 2 * state.introBlend);
     if (input.skipIntro || state.introTime >= INTRO_SECONDS) {
       state.phase = "fight";
+      state.introBlend = 1;
       state.notice = "Wave 1 — fight";
     }
     return;
@@ -307,6 +393,7 @@ export function stepHero(state: HeroState, input: HeroInput, dt: number): void {
     } else if (input.heavy) {
       startAttack(player, "heavy");
     } else if (input.block) {
+      if (player.action !== "block") player.parryTimer = 0.22;
       player.action = "block";
       player.actionTime = 0.12;
     } else {
@@ -352,22 +439,36 @@ export function stepHero(state: HeroState, input: HeroInput, dt: number): void {
     if (foe.action === "idle" || foe.action === "block") {
       if (foe.aiTimer <= 0) {
         const roll = Math.abs(Math.sin(state.time * 12.9 + foe.id * 78.2)) % 1;
+        const arch = ARCHETYPES[foe.archetype];
         if (dist > 2.1) foe.aiState = "approach";
         else if (roll < foe.aggression) {
-          foe.aiState = "windup";
-          startAttack(foe, roll < 0.22 ? "heavy" : "light");
-          foe.aiTimer = 0.9 + (1 - foe.aggression) * 1.1;
+          // Feint: show a windup, cancel into strafe, then the
+          // next decision is a real attack (feinted flag).
+          if (!foe.feinted && roll < arch.feintChance * foe.aggression) {
+            foe.feinted = true;
+            foe.aiState = "feint";
+            foe.action = "windup";
+            foe.actionTime = 0.18;
+            foe.attack = "light";
+            foe.aiTimer = 0.34;
+          } else {
+            foe.feinted = false;
+            foe.aiState = "windup";
+            startAttack(foe, roll < arch.heavyChance ? "heavy" : "light");
+            foe.aiTimer = 0.9 + (1 - foe.aggression) * 1.1;
+          }
         } else if (roll < foe.aggression + 0.24) {
           foe.aiState = "strafe";
           foe.strafeDir = foe.strafeDir === 1 ? -1 : 1;
           foe.aiTimer = 0.7;
         } else {
           foe.action = "block";
+          foe.parryTimer = 0.2;
           foe.actionTime = 0.5;
           foe.aiTimer = 0.8;
         }
       }
-      const speed = 3.1 + state.wave * 0.22;
+      const speed = (3.1 + state.wave * 0.22) * ARCHETYPES[foe.archetype].speedScale;
       if (foe.aiState === "approach" && dist > 1.85) {
         foe.x += Math.sin(toPlayer) * speed * dt;
         foe.z += Math.cos(toPlayer) * speed * dt;
@@ -380,6 +481,14 @@ export function stepHero(state: HeroState, input: HeroInput, dt: number): void {
         }
       }
       clampArena(foe);
+    }
+    if (foe.aiState === "feint" && foe.action === "windup" && foe.actionTime <= dt + 0.001) {
+      // Cancel the feint before the strike frame.
+      foe.action = "idle";
+      foe.attack = null;
+      foe.actionTime = 0;
+      foe.aiState = "strafe";
+      foe.strafeDir = foe.strafeDir === 1 ? -1 : 1;
     }
     stepFighterTimers(state, foe, [player], false, dt);
   }
@@ -450,6 +559,22 @@ function smooth(t: number): number {
   return t * t * (3 - 2 * t);
 }
 
+export const GAMEPLAY_CAMERA = { eye: [0, 7.5, 17.5] as [number, number, number], target: [0, 1.1, 2] as [number, number, number], fov: 60 };
+/** Blend a cinematic frame toward the gameplay camera by
+ * introBlend (0 = pure cinematic, 1 = gameplay, no cut). */
+export function blendCinematic(frame: CinematicFrame, blend: number): CinematicFrame {
+  const k = Math.min(1, Math.max(0, blend));
+  const lerp3 = (u: [number, number, number], v: [number, number, number]): [number, number, number] =>
+    [u[0] + (v[0] - u[0]) * k, u[1] + (v[1] - u[1]) * k, u[2] + (v[2] - u[2]) * k];
+  return {
+    ...frame,
+    eye: lerp3(frame.eye, GAMEPLAY_CAMERA.eye),
+    target: lerp3(frame.target, GAMEPLAY_CAMERA.target),
+    fov: frame.fov + (GAMEPLAY_CAMERA.fov - frame.fov) * k,
+    letterbox: frame.letterbox * (1 - k),
+  };
+}
+
 export function cinematicFrame(introTime: number): CinematicFrame {
   const t = Math.min(INTRO_SECONDS, Math.max(0, introTime));
   let a = INTRO_KEYS[0];
@@ -494,7 +619,13 @@ export function fighterPose(f: Fighter): {
     return { rotX: -Math.PI / 2 + 0.12, rotZ: 0, y: 0.28, scale: 1 };
   if (f.action === "windup") return { rotX: -0.34, rotZ: 0.16, y: 0, scale: 1 };
   if (f.action === "strike") return { rotX: 0.52, rotZ: -0.3, y: 0.05, scale: 1.03 };
-  if (f.action === "hit") return { rotX: -0.42, rotZ: 0.1, y: 0, scale: 0.98 };
+  if (f.action === "hit") {
+    // Directional hit reaction: lean away from the blow,
+    // scaled by remaining hit strength.
+    const rel = angleDiff(f.hitFrom, f.heading);
+    const s = Math.max(0.25, f.hitStrength);
+    return { rotX: -0.42 * s * Math.cos(rel), rotZ: 0.34 * s * Math.sin(rel), y: 0, scale: 1 - 0.03 * s };
+  }
   if (f.action === "block") return { rotX: 0.14, rotZ: 0, y: -0.06, scale: 0.97 };
   if (f.action === "dodge") return { rotX: 0.3, rotZ: 0.44, y: -0.18, scale: 0.94 };
   return { rotX: 0, rotZ: 0, y: 0, scale: 1 };

@@ -624,3 +624,84 @@ test("gamed frame stats parse + adaptive knobs", () => {
     /120 fps/,
   );
 });
+
+import {
+  defaultAnimGraph, validateAnimGraph, evaluateAnimGraph, blendSpaceWeights,
+  defaultSequence, sampleSequence, validateSequence,
+  placeProbes, probeCoverage, bakeNavGrid, navPath,
+  profileFrames, profilerDepthLines,
+  validateScriptBindings, defaultScriptStateMachine, stepScriptStateMachine,
+  validateScriptStateMachine, sceneBoundsAndColliders,
+} from "../src/code/code-lib.ts";
+
+test("0.8.0 animation graph validates, evaluates, blends", () => {
+  const graph = defaultAnimGraph();
+  assert.deepEqual(validateAnimGraph(graph), []);
+  assert.equal(evaluateAnimGraph(graph, "idle", { speed: 1 }).to, "walk");
+  assert.equal(evaluateAnimGraph(graph, "walk", { speed: 6 }).to, "run");
+  assert.equal(evaluateAnimGraph(graph, "run", { speed: 0 }).to, "walk");
+  assert.equal(evaluateAnimGraph(graph, "idle", { attack: 1 }).to, "attack");
+  assert.equal(evaluateAnimGraph(graph, "idle", { speed: 0 }), null);
+  const weights = blendSpaceWeights(3.85, [[0, "idle"], [2.2, "walk"], [5.5, "run"]]);
+  assert.equal(weights.length, 2);
+  assert.ok(Math.abs(weights[0].weight + weights[1].weight - 1) < 0.001);
+  const broken = { ...graph, entry: "nope" };
+  assert.ok(validateAnimGraph(broken).length > 0);
+});
+
+test("0.8.0 sequencer samples eased tracks + markers", () => {
+  const seq = defaultSequence();
+  assert.deepEqual(validateSequence(seq), []);
+  assert.equal(sampleSequence(seq, 0)["camera.y"], 15);
+  const mid = sampleSequence(seq, 3.2)["camera.y"];
+  assert.ok(mid > 2.2 && mid < 6);
+  assert.equal(sampleSequence(seq, 6.5)["camera.y"], 7.5);
+  assert.equal(sampleSequence(seq, 0)["title.opacity"], 0);
+  assert.ok(sampleSequence(seq, 3)["title.opacity"] > 0.9);
+});
+
+test("0.8.0 probe placement skips colliders, navmesh paths around walls", () => {
+  const colliders = [[-1, -6, 1, 4]]; // wall with a gap at z>4
+  const grid = placeProbes([-10, -10, 10, 10], 4, 2.2, colliders);
+  assert.ok(grid.probes.length > 10);
+  assert.ok(grid.probes.every((p) => !(p.x >= -1 && p.x <= 1 && p.z >= -6 && p.z <= 4)));
+  assert.ok(probeCoverage(grid).count === grid.probes.length);
+  const nav = bakeNavGrid([-10, -10, 10, 10], 1, colliders);
+  const path = navPath(nav, [-6, 0], [6, 0]);
+  assert.ok(path && path.length > 12, "path detours through gap: " + (path && path.length));
+  const sealed = bakeNavGrid([-10, -10, 10, 10], 1, [[-1, -10, 1, 10]]);
+  assert.equal(navPath(sealed, [-6, 0], [6, 0]), null);
+  const scene = { name: "s", entities: [
+    { name: "A", position: [-6, 0, 0] },
+    { name: "Wall", position: [0, 0, -1], collider: { shape: "box", size: [1, 2, 5] } },
+    { name: "B", position: [6, 0, 0] },
+  ] };
+  const derived = sceneBoundsAndColliders(scene);
+  assert.equal(derived.colliders.length, 1);
+  assert.ok(derived.bounds[2] > 6);
+});
+
+test("0.8.0 profiler percentiles, hitches, verdict", () => {
+  const samples = [...Array(90).fill(10), ...Array(9).fill(20), 80];
+  const p = profileFrames(samples, 16.7);
+  assert.equal(p.count, 100);
+  assert.equal(p.p50Ms, 10);
+  assert.ok(p.p95Ms >= 20);
+  assert.equal(p.worstMs, 80);
+  assert.equal(p.hitches, 1);
+  assert.match(p.verdict, /over/);
+  assert.match(profilerDepthLines(samples).join("\n"), /p95/);
+  assert.equal(profileFrames([]).verdict, "no samples yet");
+});
+
+test("0.8.0 script event bindings + state machine", () => {
+  assert.deepEqual(validateScriptBindings(
+    [{ entity: "Guard", event: "onEnterZone", handler: "onEnterZone" }], ["Guard"]), []);
+  assert.ok(validateScriptBindings(
+    [{ entity: "Ghost", event: "onBogus", handler: "9bad" }], ["Guard"]).length >= 3);
+  const machine = defaultScriptStateMachine();
+  assert.deepEqual(validateScriptStateMachine(machine), []);
+  assert.equal(stepScriptStateMachine(machine, "patrol", "onEnterZone"), "chase");
+  assert.equal(stepScriptStateMachine(machine, "chase", "onDamage"), "flee");
+  assert.equal(stepScriptStateMachine(machine, "patrol", "onDamage"), "patrol");
+});

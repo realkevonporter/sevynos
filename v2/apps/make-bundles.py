@@ -1025,12 +1025,14 @@ def main():
             # editor: rigid/collider/joint/LOD components, hot
             # reload, profiler, visual debug, daemon log). 0.7.0
             # build 10: gameplay scripting, shader-graph/material
-            # editor, gamed frame/adaptive knobs.
+            # editor, gamed frame/adaptive knobs. 0.8.0 build 11:
+            # animation graph/sequencer/probe/navmesh editor
+            # surfaces, profiler percentiles, script events.
             manifest = {
                 "id": "code",
                 "name": "Sevyn Code",
-                "version": "0.7.0",
-                "build": 10,
+                "version": "0.8.0",
+                "build": 11,
                 "entry": "app.hbc",
                 "color": "#5B5BD6",
                 "glyph": "</>",
@@ -1051,7 +1053,10 @@ def main():
 
         if args.underground_hbc:
             # Standalone Store app (2026-12-27): Sevyn
-            # Underground 1.5.2 build 9 — engine v0.12.0
+            # Underground 1.6.0 build 10 — interiors/landmark depth,
+            # pursuer tactics/roadblocks, contract kinds/streaks,
+            # damage persistence, adaptive knobs UI, on 1.5.2
+            # build 9 — engine v0.12.0
             # (pin 481cd010, clustered lighting + shadow atlas
             # + probe GI/SSR knobs wired per quality tier) on
             # top of 1.5.1 build 8 — engine v0.11.0
@@ -1087,8 +1092,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.5.2",
-                "build": 9,
+                "version": "1.6.0",
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1177,6 +1182,8 @@ def main():
 
         if args.hero_hbc:
             # Standalone Store app (2026-12-26): Sevyn Hero
+            # 0.2.0 build 2 — archetype AI/feints/parries/poise,
+            # root-motion strikes, seamless intro blend, on
             # 0.1.0 build 1 — arena melee proof game (cinematic
             # intro, wave AI) on the current engine pin.
             # Source in v2/apps/src/hero/; original procedural
@@ -1185,8 +1192,8 @@ def main():
             manifest = {
                 "id": "hero",
                 "name": "Sevyn Hero",
-                "version": "0.1.0",
-                "build": 1,
+                "version": "0.2.0",
+                "build": 2,
                 "entry": "app.hbc",
                 "color": "#38bdf8",
                 "glyph": "H",

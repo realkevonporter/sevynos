@@ -2515,3 +2515,346 @@ export function recommendCeilingTier(frameMsEma: number | null): number {
   if (frameMsEma <= 19) return 1;
   return 0;
 }
+
+// ------------------------------------------------------------------
+// Editor depth (0.8.0): animation graph, sequencer, GI probe
+// placement, navmesh bake + pathfinding, profiler percentiles /
+// hitch detection, gameplay-script event bindings + state
+// machines. Pure logic, unit-tested; GamePanel surfaces each.
+// ------------------------------------------------------------------
+
+// --- Animation graph ---
+export interface AnimState { id: string; clip: string; speed: number; loop: boolean }
+export interface AnimTransition { from: string; to: string; param: string; threshold: number; blendSeconds: number }
+export interface AnimGraph { states: AnimState[]; transitions: AnimTransition[]; entry: string }
+export function defaultAnimGraph(): AnimGraph {
+  return {
+    entry: "idle",
+    states: [
+      { id: "idle", clip: "idle", speed: 1, loop: true },
+      { id: "walk", clip: "walk", speed: 1, loop: true },
+      { id: "run", clip: "run", speed: 1.15, loop: true },
+      { id: "attack", clip: "attack-light", speed: 1, loop: false },
+      { id: "hit", clip: "hit-react", speed: 1, loop: false },
+    ],
+    transitions: [
+      { from: "idle", to: "walk", param: "speed", threshold: 0.4, blendSeconds: 0.18 },
+      { from: "walk", to: "run", param: "speed", threshold: 4.2, blendSeconds: 0.22 },
+      { from: "run", to: "walk", param: "speed", threshold: -4.2, blendSeconds: 0.2 },
+      { from: "walk", to: "idle", param: "speed", threshold: -0.4, blendSeconds: 0.18 },
+      { from: "idle", to: "attack", param: "attack", threshold: 0.5, blendSeconds: 0.08 },
+      { from: "walk", to: "attack", param: "attack", threshold: 0.5, blendSeconds: 0.08 },
+      { from: "attack", to: "idle", param: "attackDone", threshold: 0.5, blendSeconds: 0.14 },
+      { from: "idle", to: "hit", param: "hit", threshold: 0.5, blendSeconds: 0.05 },
+      { from: "hit", to: "idle", param: "hitDone", threshold: 0.5, blendSeconds: 0.16 },
+    ],
+  };
+}
+export function validateAnimGraph(graph: AnimGraph): string[] {
+  const errors: string[] = [];
+  const ids = new Set(graph.states.map((s) => s.id));
+  if (ids.size !== graph.states.length) errors.push("duplicate anim state id");
+  if (!ids.has(graph.entry)) errors.push("entry state missing: " + graph.entry);
+  for (const t of graph.transitions) {
+    if (!ids.has(t.from)) errors.push("transition from missing state " + t.from);
+    if (!ids.has(t.to)) errors.push("transition to missing state " + t.to);
+    if (t.blendSeconds < 0 || t.blendSeconds > 2) errors.push(`blend ${t.from}->${t.to} out of range`);
+  }
+  const reachable = new Set([graph.entry]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const t of graph.transitions) {
+      if (reachable.has(t.from) && !reachable.has(t.to)) { reachable.add(t.to); grew = true; }
+    }
+  }
+  for (const s of graph.states) if (!reachable.has(s.id)) errors.push("unreachable anim state " + s.id);
+  return errors;
+}
+/** Evaluate transitions from `current` against parameters.
+ * Negative threshold means "param <= |threshold|". Returns the
+ * next state + blend, or null to stay. */
+export function evaluateAnimGraph(
+  graph: AnimGraph, current: string, params: Record<string, number>,
+): { to: string; blendSeconds: number } | null {
+  for (const t of graph.transitions) {
+    if (t.from !== current) continue;
+    const v = params[t.param] ?? 0;
+    const fires = t.threshold >= 0 ? v >= t.threshold : v <= Math.abs(t.threshold);
+    if (fires) return { to: t.to, blendSeconds: t.blendSeconds };
+  }
+  return null;
+}
+/** 1D blend-space weights (idle/walk/run by speed). */
+export function blendSpaceWeights(speed: number, points: [number, string][]): { state: string; weight: number }[] {
+  const sorted = [...points].sort((a, b) => a[0] - b[0]);
+  if (sorted.length === 0) return [];
+  if (speed <= sorted[0][0]) return [{ state: sorted[0][1], weight: 1 }];
+  if (speed >= sorted[sorted.length - 1][0]) return [{ state: sorted[sorted.length - 1][1], weight: 1 }];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const [a, sa] = sorted[i];
+    const [b, sb] = sorted[i + 1];
+    if (speed >= a && speed <= b) {
+      const k = (speed - a) / Math.max(0.0001, b - a);
+      return [{ state: sa, weight: 1 - k }, { state: sb, weight: k }];
+    }
+  }
+  return [{ state: sorted[0][1], weight: 1 }];
+}
+
+// --- Sequencer ---
+export interface SeqKey { time: number; value: number; ease: "linear" | "smooth" | "step" }
+export interface SeqTrack { id: string; target: string; property: string; keys: SeqKey[] }
+export interface Sequence { name: string; duration: number; tracks: SeqTrack[]; markers: { time: number; label: string }[] }
+export function defaultSequence(): Sequence {
+  return {
+    name: "Intro dolly", duration: 6.5,
+    tracks: [
+      { id: "cam-y", target: "camera", property: "y", keys: [
+        { time: 0, value: 15, ease: "smooth" }, { time: 2.2, value: 6, ease: "smooth" },
+        { time: 4.2, value: 2.2, ease: "smooth" }, { time: 6.5, value: 7.5, ease: "linear" }] },
+      { id: "title", target: "title", property: "opacity", keys: [
+        { time: 0, value: 0, ease: "step" }, { time: 1.1, value: 1, ease: "smooth" },
+        { time: 5.0, value: 1, ease: "smooth" }, { time: 5.4, value: 0, ease: "linear" }] },
+    ],
+    markers: [{ time: 0, label: "fade in" }, { time: 5.3, label: "blend to gameplay" }, { time: 6.5, label: "control" }],
+  };
+}
+export function sampleSequence(seq: Sequence, time: number): Record<string, number> {
+  const t = Math.min(seq.duration, Math.max(0, time));
+  const out: Record<string, number> = {};
+  for (const track of seq.tracks) {
+    const keys = [...track.keys].sort((a, b) => a.time - b.time);
+    if (keys.length === 0) continue;
+    let value = keys[keys.length - 1].value;
+    if (t <= keys[0].time) value = keys[0].value;
+    else {
+      for (let i = 0; i < keys.length - 1; i++) {
+        const a = keys[i]; const b = keys[i + 1];
+        if (t >= a.time && t <= b.time) {
+          if (a.ease === "step") value = a.value;
+          else {
+            let k = (t - a.time) / Math.max(0.0001, b.time - a.time);
+            if (a.ease === "smooth") k = k * k * (3 - 2 * k);
+            value = a.value + (b.value - a.value) * k;
+          }
+          break;
+        }
+      }
+    }
+    out[track.target + "." + track.property] = value;
+  }
+  return out;
+}
+export function validateSequence(seq: Sequence): string[] {
+  const errors: string[] = [];
+  if (seq.duration <= 0) errors.push("sequence duration must be positive");
+  for (const track of seq.tracks) {
+    for (const key of track.keys) {
+      if (key.time < 0 || key.time > seq.duration) errors.push(`${track.id} key at ${key.time}s outside duration`);
+    }
+  }
+  return errors;
+}
+
+// --- GI probe placement ---
+export interface ProbeGrid { probes: { x: number; y: number; z: number }[]; spacing: number; bounds: [number, number, number, number] }
+/** Place irradiance probes on a grid over scene bounds, skipping
+ * probes inside collider AABBs (they would sample black). */
+export function placeProbes(
+  bounds: [number, number, number, number], spacing: number, height: number,
+  colliders: [number, number, number, number][],
+): ProbeGrid {
+  const probes: ProbeGrid["probes"] = [];
+  const step = Math.max(1, spacing);
+  for (let x = bounds[0] + step / 2; x < bounds[2]; x += step) {
+    for (let z = bounds[1] + step / 2; z < bounds[3]; z += step) {
+      const inside = colliders.some((c) => x >= c[0] && z >= c[1] && x <= c[2] && z <= c[3]);
+      if (!inside) probes.push({ x, y: height, z });
+    }
+  }
+  return { probes, spacing: step, bounds };
+}
+export function probeCoverage(grid: ProbeGrid): { count: number; densityPer100m2: number } {
+  const area = Math.max(1, (grid.bounds[2] - grid.bounds[0]) * (grid.bounds[3] - grid.bounds[1]));
+  return { count: grid.probes.length, densityPer100m2: Math.round((grid.probes.length / area) * 10000) / 100 };
+}
+
+// --- Navmesh bake + A* ---
+export interface NavGrid { cols: number; rows: number; cell: number; origin: [number, number]; walkable: boolean[] }
+export function bakeNavGrid(
+  bounds: [number, number, number, number], cell: number,
+  colliders: [number, number, number, number][], agentRadius = 0.4,
+): NavGrid {
+  const cols = Math.max(1, Math.ceil((bounds[2] - bounds[0]) / cell));
+  const rows = Math.max(1, Math.ceil((bounds[3] - bounds[1]) / cell));
+  const walkable: boolean[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x = bounds[0] + (c + 0.5) * cell;
+      const z = bounds[1] + (r + 0.5) * cell;
+      const blocked = colliders.some((b) =>
+        x >= b[0] - agentRadius && z >= b[1] - agentRadius &&
+        x <= b[2] + agentRadius && z <= b[3] + agentRadius);
+      walkable.push(!blocked);
+    }
+  }
+  return { cols, rows, cell, origin: [bounds[0], bounds[1]], walkable };
+}
+export function navPath(
+  grid: NavGrid, from: [number, number], to: [number, number],
+): { points: [number, number][]; length: number } | null {
+  const idx = (x: number, z: number) => {
+    const c = Math.floor((x - grid.origin[0]) / grid.cell);
+    const r = Math.floor((z - grid.origin[1]) / grid.cell);
+    return c < 0 || r < 0 || c >= grid.cols || r >= grid.rows ? -1 : r * grid.cols + c;
+  };
+  const start = idx(from[0], from[1]);
+  const goal = idx(to[0], to[1]);
+  if (start < 0 || goal < 0 || !grid.walkable[start] || !grid.walkable[goal]) return null;
+  const open = new Map<number, number>([[start, 0]]);
+  const came = new Map<number, number>();
+  const gScore = new Map<number, number>([[start, 0]]);
+  const heuristic = (i: number) => {
+    const c = i % grid.cols; const r = Math.floor(i / grid.cols);
+    const gc = goal % grid.cols; const gr = Math.floor(goal / grid.cols);
+    return Math.hypot(c - gc, r - gr) * grid.cell;
+  };
+  while (open.size > 0) {
+    let current = -1; let best = Infinity;
+    for (const [i, f] of open) if (f < best) { best = f; current = i; }
+    if (current === goal) {
+      const cells: number[] = [current];
+      while (came.has(cells[0])) cells.unshift(came.get(cells[0]) as number);
+      const points = cells.map((i) => [
+        grid.origin[0] + ((i % grid.cols) + 0.5) * grid.cell,
+        grid.origin[1] + (Math.floor(i / grid.cols) + 0.5) * grid.cell,
+      ] as [number, number]);
+      let length = 0;
+      for (let i = 1; i < points.length; i++) length += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+      return { points, length };
+    }
+    open.delete(current);
+    const cc = current % grid.cols; const cr = Math.floor(current / grid.cols);
+    for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]] as const) {
+      const nc = cc + dc; const nr = cr + dr;
+      if (nc < 0 || nr < 0 || nc >= grid.cols || nr >= grid.rows) continue;
+      const ni = nr * grid.cols + nc;
+      if (!grid.walkable[ni]) continue;
+      if (dc !== 0 && dr !== 0 && (!grid.walkable[cr * grid.cols + nc] || !grid.walkable[nr * grid.cols + cc])) continue;
+      const g = (gScore.get(current) ?? Infinity) + Math.hypot(dc, dr) * grid.cell;
+      if (g < (gScore.get(ni) ?? Infinity)) {
+        gScore.set(ni, g);
+        came.set(ni, current);
+        open.set(ni, g + heuristic(ni));
+      }
+    }
+  }
+  return null;
+}
+
+// --- Profiler depth ---
+export interface FrameProfile {
+  count: number; meanMs: number; p50Ms: number; p95Ms: number; p99Ms: number;
+  worstMs: number; hitches: number; budgetMs: number; verdict: string;
+}
+export function profileFrames(samples: number[], budgetMs = 16.7): FrameProfile {
+  const sorted = [...samples].filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  if (sorted.length === 0) {
+    return { count: 0, meanMs: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, worstMs: 0, hitches: 0, budgetMs, verdict: "no samples yet" };
+  }
+  const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
+  const mean = sorted.reduce((a, b) => a + b, 0) / sorted.length;
+  const hitches = sorted.filter((v) => v > budgetMs * 2).length;
+  const p95 = pct(0.95);
+  const verdict = p95 <= budgetMs ? `within ${budgetMs} ms budget at p95`
+    : p95 <= budgetMs * 2 ? `over ${budgetMs} ms budget at p95 — adaptive walk should step down`
+    : `far over ${budgetMs} ms budget at p95 — lower the ceiling tier`;
+  return {
+    count: sorted.length, meanMs: Math.round(mean * 100) / 100,
+    p50Ms: pct(0.5), p95Ms: p95, p99Ms: pct(0.99),
+    worstMs: sorted[sorted.length - 1], hitches, budgetMs, verdict,
+  };
+}
+export function profilerDepthLines(samples: number[], budgetMs = 16.7): string[] {
+  const p = profileFrames(samples, budgetMs);
+  if (p.count === 0) return ["Profiler depth: no frame samples yet"];
+  return [
+    `Frames ${p.count} · mean ${p.meanMs} ms · p50 ${p.p50Ms} · p95 ${p.p95Ms} · p99 ${p.p99Ms} · worst ${p.worstMs}`,
+    `Hitches (>2x budget): ${p.hitches} · ${p.verdict}`,
+  ];
+}
+
+// --- Gameplay scripting depth: event bindings + state machine ---
+export const SCRIPT_EVENTS = ["onSpawn", "onDespawn", "onDamage", "onInteract", "onTimer", "onEnterZone", "onExitZone"] as const;
+export interface ScriptBinding { entity: string; event: string; handler: string }
+export function validateScriptBindings(bindings: ScriptBinding[], entityNames: string[]): string[] {
+  const errors: string[] = [];
+  for (const b of bindings) {
+    if (!entityNames.includes(b.entity)) errors.push(`binding targets missing entity ${b.entity}`);
+    if (!(SCRIPT_EVENTS as readonly string[]).includes(b.event) &&
+        !(SCRIPT_HOOKS as readonly string[]).includes(b.event)) {
+      errors.push(`unknown script event ${b.event}`);
+    }
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(b.handler)) errors.push(`invalid handler name ${b.handler}`);
+  }
+  return errors;
+}
+export interface ScriptStateMachine {
+  states: string[]; initial: string;
+  transitions: { from: string; event: string; to: string }[];
+}
+export function defaultScriptStateMachine(): ScriptStateMachine {
+  return {
+    states: ["patrol", "chase", "attack", "flee"],
+    initial: "patrol",
+    transitions: [
+      { from: "patrol", event: "onEnterZone", to: "chase" },
+      { from: "chase", event: "onInteract", to: "attack" },
+      { from: "attack", event: "onTimer", to: "chase" },
+      { from: "chase", event: "onExitZone", to: "patrol" },
+      { from: "chase", event: "onDamage", to: "flee" },
+      { from: "flee", event: "onTimer", to: "patrol" },
+    ],
+  };
+}
+export function stepScriptStateMachine(
+  machine: ScriptStateMachine, current: string, event: string,
+): string {
+  const t = machine.transitions.find((tr) => tr.from === current && tr.event === event);
+  return t ? t.to : current;
+}
+export function validateScriptStateMachine(machine: ScriptStateMachine): string[] {
+  const errors: string[] = [];
+  if (!machine.states.includes(machine.initial)) errors.push("initial state missing");
+  for (const t of machine.transitions) {
+    if (!machine.states.includes(t.from)) errors.push("transition from missing state " + t.from);
+    if (!machine.states.includes(t.to)) errors.push("transition to missing state " + t.to);
+  }
+  return errors;
+}
+/** Scene XZ bounds (padded) + collider AABBs for probe/navmesh
+ * editor surfaces. Entities without colliders contribute to
+ * bounds only. */
+export function sceneBoundsAndColliders(scene: SceneFile): {
+  bounds: [number, number, number, number];
+  colliders: [number, number, number, number][];
+} {
+  let minX = -10, minZ = -10, maxX = 10, maxZ = 10;
+  const colliders: [number, number, number, number][] = [];
+  for (const e of scene.entities) {
+    const [x, , z] = e.position;
+    minX = Math.min(minX, x - 4); maxX = Math.max(maxX, x + 4);
+    minZ = Math.min(minZ, z - 4); maxZ = Math.max(maxZ, z + 4);
+    if (e.collider && !e.collider.trigger) {
+      const scale = e.scale ?? 1;
+      const size = e.collider.size ?? [0.5, 0.5, 0.5];
+      const hx = (e.collider.shape === "box" ? size[0] : size[0]) * scale;
+      const hz = (e.collider.shape === "box" ? size[2] : size[0]) * scale;
+      const ox = e.collider.offset?.[0] ?? 0;
+      const oz = e.collider.offset?.[2] ?? 0;
+      colliders.push([x + ox - hx, z + oz - hz, x + ox + hx, z + oz + hz]);
+    }
+  }
+  return { bounds: [minX, minZ, maxX, maxZ], colliders };
+}

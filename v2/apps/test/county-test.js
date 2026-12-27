@@ -42,6 +42,20 @@ const {
   stepCountySim,
   stepWanted,
   updateCountyStreaming,
+  COUNTY_INTERIORS,
+  interiorAt,
+  nearestInterior,
+  useInteriorService,
+  applyHeatDelta,
+  pursuerRole,
+  pursuerTarget,
+  roadblockPlan,
+  spikeHit,
+  trafficReaction,
+  pedestrianReaction,
+  serializeDamage,
+  deserializeDamage,
+  landmarkRepReward,
 } = require(bundle);
 
 test("county data is real OSM county scale with ODbL attribution", () => {
@@ -159,4 +173,61 @@ test("county ribbons skip downtown clip and appear outside it", () => {
   assert.equal(downtown.length, 0);
   const outside = countyRibbons(graph, -8800, 11500, 900);
   assert.ok(outside.length > 5, "ribbons " + outside.length);
+});
+
+test("1.6.0 interiors: landmark + county sites, services, cooldown", () => {
+  assert.ok(COUNTY_INTERIORS.length >= 25);
+  const garage = COUNTY_INTERIORS.find((i) => i.id === "capitol-garage");
+  assert.equal(interiorAt(garage.x, garage.z, 0).id, "capitol-garage");
+  assert.equal(interiorAt(garage.x, garage.z, 20), null, "drive-by is not inside");
+  assert.ok(nearestInterior(0, 0).dist < 600);
+  const damage = { front: 0.8, rear: 0, left: 0, right: 0 };
+  const repair = useInteriorService(garage, "repair", { cash: 5000, damage, wanted: newWanted() });
+  assert.ok(repair.ok && repair.repair);
+  assert.ok(repair.cost < repairCost(damage), "garage discount");
+  const wanted = newWanted(); addOffence(wanted, "collision"); addOffence(wanted, "collision");
+  const diner = COUNTY_INTERIORS.find((i) => i.kind === "diner");
+  const cool = useInteriorService(diner, "cooldown", { cash: 500, damage: newDamage(), wanted });
+  assert.ok(cool.ok && cool.heatDelta < 0);
+  applyHeatDelta(wanted, cool.heatDelta);
+  assert.ok(wanted.level < 2);
+  assert.equal(landmarkRepReward("historic:district"), 30);
+  assert.ok(landmarkRepReward("park") > landmarkRepReward("building:yes"));
+});
+
+test("1.6.0 pursuer tactics: roles, aim points, roadblock + spikes", () => {
+  assert.equal(pursuerRole(1, 1), "chase");
+  assert.equal(pursuerRole(2, 1), "block");
+  assert.equal(pursuerRole(3, 2), "roadblock");
+  assert.equal(pursuerRole(4, 3), "pit");
+  const player = { x: 0, z: 0, heading: 0, speed: 20 };
+  assert.ok(pursuerTarget("block", player, 1).z > 30, "blocker aims ahead");
+  assert.ok(pursuerTarget("pit", player, 3).z < 0, "PIT aims at rear quarter");
+  assert.equal(roadblockPlan(2, player).cars.length, 0);
+  const plan = roadblockPlan(4, player);
+  assert.equal(plan.cars.length, 3);
+  assert.ok(plan.spikes);
+  assert.ok(spikeHit(plan, plan.spikeAt.x, plan.spikeAt.z, 20) > 0);
+  assert.equal(spikeHit(plan, plan.spikeAt.x, plan.spikeAt.z, 2), 0);
+});
+
+test("1.6.0 traffic/ped reactions + damage persistence + contract kinds", () => {
+  const player = { x: 0, z: 0, heading: 0, speed: 22, horn: true };
+  const ahead = trafficReaction({ x: 0, z: 18, heading: 0 }, player);
+  assert.ok(ahead.yielding && ahead.alert > 0.5);
+  const behind = trafficReaction({ x: 0, z: -18, heading: 0 }, player);
+  assert.equal(behind.yielding, false);
+  assert.ok(pedestrianReaction({ x: 3, z: 4 }, player).startle);
+  const round = deserializeDamage(serializeDamage({ front: 1.4, rear: -1, left: 0.5, right: 0.25 }));
+  assert.deepEqual(round, { front: 1, rear: 0, left: 0.5, right: 0.25 });
+  assert.deepEqual(deserializeDamage("junk"), newDamage());
+  const offers = courierContracts(0, 0, 42, 3);
+  for (const o of offers) assert.ok(["standard", "fragile", "hot", "timed"].includes(o.kind));
+  const fragile = { ...offers[0], kind: "fragile" };
+  const pristine = completeContract(fragile, 10, { damageTaken: 0, streak: 3 });
+  const damaged = completeContract(fragile, 10, { damageTaken: 0.3, streak: 3 });
+  assert.ok(pristine.reward > damaged.reward);
+  const hot = { ...offers[0], kind: "hot" };
+  assert.ok(completeContract(hot, 10, { wantedLevel: 2 }).reward >
+            completeContract(hot, 10, { wantedLevel: 0 }).reward);
 });

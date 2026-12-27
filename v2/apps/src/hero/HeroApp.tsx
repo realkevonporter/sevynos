@@ -20,6 +20,8 @@ import { GamepadButton, getGamepads, hasGamepadPermission } from "./gamepad";
 import {
   HERO_VERSION,
   NO_HERO_INPUT,
+  ARCHETYPES,
+  blendCinematic,
   cinematicFrame,
   fighterPose,
   newHero,
@@ -109,7 +111,9 @@ export function HeroApp(): React.ReactElement {
       try {
         const w = Math.max(320, Math.floor(width));
         const h = Math.max(240, Math.floor(height));
-        const cine = state.phase === "intro" ? cinematicFrame(state.introTime) : null;
+        const cine = state.phase === "intro"
+          ? blendCinematic(cinematicFrame(state.introTime), state.introBlend)
+          : null;
         const shakeX = state.shake * Math.sin(state.time * 71) * 0.14;
         const camera = cine
           ? { eye: cine.eye, target: cine.target, fov: cine.fov }
@@ -149,7 +153,10 @@ export function HeroApp(): React.ReactElement {
           addFighter(
             "foe.glb",
             foe,
-            foe.health > 0 ? [0.5, 0.18, 0.2] : [0.25, 0.25, 0.28],
+            foe.health <= 0 ? [0.25, 0.25, 0.28]
+              : foe.archetype === "brute" ? [0.62, 0.22, 0.12]
+              : foe.archetype === "skirmisher" ? [0.55, 0.3, 0.62]
+              : [0.5, 0.18, 0.2],
           );
         }
         const payload = frameJson(
@@ -226,7 +233,9 @@ export function HeroApp(): React.ReactElement {
   }, [width, height]);
 
   const state = stateRef.current;
-  const cine = state.phase === "intro" ? cinematicFrame(state.introTime) : null;
+  const cine = state.phase === "intro"
+    ? blendCinematic(cinematicFrame(state.introTime), state.introBlend)
+    : null;
   const bar = cine ? Math.round(height * 0.11 * cine.letterbox) : 0;
   const hp = Math.max(0, state.player.health / state.player.maxHealth);
   const stamina = Math.max(0, state.player.stamina / 100);
@@ -329,7 +338,7 @@ export function HeroApp(): React.ReactElement {
           />
         </View>
         <Text style={{ fontSize: 12, color: "#cbd5e1", marginTop: 7 }}>
-          {`Foes ${state.foes.filter((f) => f.health > 0).length} · combo x${state.player.combo} · WASD move · J light · K heavy · L block · Space dodge`}
+          {`Foes ${state.foes.filter((f) => f.health > 0).map((f) => ARCHETYPES[f.archetype].label).join(", ") || "none"} · combo x${state.player.combo} · parries ${state.parries} · WASD move · J light · K heavy · L block (tap = parry) · Space dodge`}
         </Text>
         {state.notice ? (
           <Text style={{ fontSize: 13, color: "#fbbf24", marginTop: 4 }}>
@@ -337,7 +346,7 @@ export function HeroApp(): React.ReactElement {
           </Text>
         ) : null}
         <Text style={{ fontSize: 10, color: "#94a3b8", marginTop: 4 }}>
-          Proof build: procedural fighters/poses, state-machine AI. {surface}
+          Proof build: procedural fighters/poses, archetype AI (feints/parries/poise), root-motion strikes. {surface}
         </Text>
         {state.phase === "defeat" ? (
           <Pressable
