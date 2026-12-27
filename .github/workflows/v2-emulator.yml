@@ -457,6 +457,22 @@ jobs:
             $ENG log phone-1 --lines 160
             exit 1
           }
+          # Guest networking (GF65 2026-12-27: simulator apps
+          # did not work — virtio-net attached, never configured):
+          # DHCP/static must yield an IP + DNS or Store/network
+          # apps are dead. NET_FAILED fails the boot proof.
+          if grep -q 'SEVYN_EMULATOR_NET_FAILED' "$SERIAL"; then
+            echo "error: guest networking failed" >&2
+            grep 'SEVYN_EMULATOR_NET' "$SERIAL" >&2 || true
+            exit 1
+          fi
+          grep -q 'SEVYN_EMULATOR_NET_READY .*ip=[0-9]' "$SERIAL" || {
+            echo "error: SEVYN_EMULATOR_NET_READY never appeared" >&2
+            grep 'SEVYN_EMULATOR_NET' "$SERIAL" >&2 || true
+            $ENG log phone-1 --lines 160
+            exit 1
+          }
+          grep 'SEVYN_EMULATOR_NET_READY' "$SERIAL"
           # Touch + key input reach the guest without error.
           $ENG tap phone-1 195 422
           $ENG key phone-1 return
@@ -803,6 +819,22 @@ jobs:
             $ENG log phone-1 --lines 160
             exit 1
           }
+          # Guest networking (GF65 2026-12-27: simulator apps
+          # did not work — virtio-net attached, never configured):
+          # DHCP/static must yield an IP + DNS or Store/network
+          # apps are dead. NET_FAILED fails the boot proof.
+          if grep -q 'SEVYN_EMULATOR_NET_FAILED' "$SERIAL"; then
+            echo "error: guest networking failed" >&2
+            grep 'SEVYN_EMULATOR_NET' "$SERIAL" >&2 || true
+            exit 1
+          fi
+          grep -q 'SEVYN_EMULATOR_NET_READY .*ip=[0-9]' "$SERIAL" || {
+            echo "error: SEVYN_EMULATOR_NET_READY never appeared" >&2
+            grep 'SEVYN_EMULATOR_NET' "$SERIAL" >&2 || true
+            $ENG log phone-1 --lines 160
+            exit 1
+          }
+          grep 'SEVYN_EMULATOR_NET_READY' "$SERIAL"
           # Touch + key input reach the guest without error.
           $ENG tap phone-1 195 422
           $ENG key phone-1 return
