@@ -14,6 +14,12 @@
 # Bumped 2026-12-27 to v0.12.0 (481cd010, clustered lighting +
 # shadow atlas + probe GI/SSR + anim graph/GPU skinning +
 # nav/AI + spatial audio) for Underground 1.5.2.
+# Bumped 2026-12-27 to v0.13.0 (2da7f554, streaming maturity +
+# terrain/vegetation/water/sky + character/ragdoll/cloth/hair +
+# destruction + crowd/traffic + net prediction + cinematic +
+# virtual geometry/texture + shader graph + import fidelity).
+# Tree digest computed via GitHub blob API and validated by
+# reproducing the v0.12.0 digest exactly with the same method.
 #
 # The digest is over the EXTRACTED CONTENT, not the archive bytes
 # (codeload archive bytes are not stable across fetch paths for
@@ -24,4 +30,4 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-481cd01024ce2a9f65d4f15444b46a3d1ac80161 db894f294aa1cc4293871abe8c159a33ba277d241b6d8ff5ca056b245bdb8771
+2da7f554b32b36bad32faf2f946cc9a6d0081bcd b111e139f48217db7d788aa22d0f3aa17e81dff290bf3961dc8b649516a52aee
