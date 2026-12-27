@@ -1116,6 +1116,21 @@ static int launch_app(const char *id, const char *path, int *opened,
     char winw_buf[16], winh_buf[16];
     if (!use_native)
         manifest_window(id, &winw, &winh);
+    /* Phone guest (GF65 2026-12-27): SEVYN_APP_WINDOW_WIDTH/
+     * HEIGHT overrides every launch size so the same bundles
+     * open fullscreen-responsive at 384x832 instead of an
+     * 800x500 desktop window that does not fit the phone
+     * display. Unset on desktop: manifest/default unchanged. */
+    {
+        const char *ew = getenv("SEVYN_APP_WINDOW_WIDTH");
+        const char *eh = getenv("SEVYN_APP_WINDOW_HEIGHT");
+        int pw = ew ? atoi(ew) : 0;
+        int ph = eh ? atoi(eh) : 0;
+        if (pw >= 100 && pw <= 4096 && ph >= 100 && ph <= 4096) {
+            winw = pw;
+            winh = ph;
+        }
+    }
     snprintf(winw_buf, sizeof(winw_buf), "%d", winw);
     snprintf(winh_buf, sizeof(winh_buf), "%d", winh);
     /* Shell component (kind=shell-component + valid slot): the

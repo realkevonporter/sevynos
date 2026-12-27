@@ -308,6 +308,18 @@ guest_builder = open(os.path.join(HERE, "build-guest-image.py")).read()
 check("guest stages sevyn CLI at host exec path",
       '"usr/local/bin/sevyn"' in guest_builder
       and "--sevyn-cli" in guest_builder)
+check("guest networking + phone app windows (GF65 2026-12-27)",
+      "SEVYN_EMULATOR_NET_READY" in guest_builder
+      and "udhcpc" in guest_builder
+      and "etc/udhcpc.script" in guest_builder
+      and "ca-certificates.crt" in guest_builder
+      and "SEVYN_APP_WINDOW_WIDTH=384" in guest_builder
+      and "SEVYN_APP_WINDOW_HEIGHT=832" in guest_builder)
+appd_c = open(os.path.join(HERE, "..", "..", "loader",
+                           "sevyn-appd.c")).read()
+check("appd honours phone window override",
+      'getenv("SEVYN_APP_WINDOW_WIDTH")' in appd_c
+      and 'getenv("SEVYN_APP_WINDOW_HEIGHT")' in appd_c)
 check("phone shell no-passcode tap-to-unlock gate",
       "sevyn lock status" in phone_tsx
       and "Tap to unlock" in phone_tsx

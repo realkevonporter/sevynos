@@ -201,6 +201,52 @@ export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 case " $(cat /proc/cmdline) " in
   *" sevyn.genesis=0 "*) export SEVYN_GENESIS=0 ;;
 esac
+# Guest networking (GF65 2026-12-27: simulator apps did not work):
+# QEMU user-net + virtio-net were attached but init never brought
+# the interface up — no IP, no DNS, no CA bundle, so Store/catalog
+# and every network app failed while local sim/HUD looked fine.
+# DHCP via busybox udhcpc (QEMU user-net serves 10.0.2.15/24,
+# gateway 10.0.2.2, DNS 10.0.2.3); static fallback to those same
+# QEMU defaults if DHCP does not answer. Bounded: never blocks
+# the lock screen for long. Serial verdict either way.
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+# Phone-size app windows: appd defaults to an 800x500 desktop
+# window, which does not fit the 384x832 phone guest. Same
+# bundles, responsive at phone size — no mobile forks.
+export SEVYN_APP_WINDOW_WIDTH=384
+export SEVYN_APP_WINDOW_HEIGHT=832
+ip link set lo up 2>/dev/null
+NET_IF=""
+i=0
+while [ "$i" -lt 50 ]; do
+  for d in /sys/class/net/*; do
+    n=${d##*/}
+    [ "$n" = "lo" ] && continue
+    NET_IF=$n; break
+  done
+  [ -n "$NET_IF" ] && break
+  sleep 0.1; i=$((i+1))
+done
+if [ -n "$NET_IF" ]; then
+  ip link set "$NET_IF" up 2>/dev/null
+  if ! udhcpc -i "$NET_IF" -n -q -t 5 -T 2 -s /etc/udhcpc.script \
+       >/data/logs/udhcpc.log 2>&1; then
+    echo "SEVYN_EMULATOR_NET dhcp-failed if=$NET_IF, static QEMU user-net fallback"
+    ip addr add 10.0.2.15/24 dev "$NET_IF" 2>/dev/null
+    ip route add default via 10.0.2.2 2>/dev/null
+    echo "nameserver 10.0.2.3" > /etc/resolv.conf
+  fi
+  NET_IP=$(ip -4 addr show dev "$NET_IF" 2>/dev/null | \
+    sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -n 1)
+  if [ -n "$NET_IP" ]; then
+    echo "SEVYN_EMULATOR_NET_READY if=$NET_IF ip=$NET_IP dns=$(sed -n 's/nameserver //p' /etc/resolv.conf 2>/dev/null | head -n 1) boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+  else
+    echo "SEVYN_EMULATOR_NET_FAILED if=$NET_IF reason=no-ip boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+    tail -n 20 /data/logs/udhcpc.log 2>/dev/null
+  fi
+else
+  echo "SEVYN_EMULATOR_NET_FAILED reason=no-interface boot=${BOOT_ID:-unknown} pack=${PACK_VER:-unknown}"
+fi
 # Apps registry (2026-12-25: the guest had no apps at all — no
 # pristine bundles, no appd, no registry). Mirror the desktop init:
 # bind /data/sevyn/apps onto /var/lib/sevyn/apps BEFORE appd, so
@@ -444,6 +490,25 @@ echo "SEVYN_EMULATOR_GUEST_EXITED genesis=${GENESIS_PID:-none} host=${HOST_PID:-
 cat /tmp/genesis-stderr.log 2>/dev/null
 tail -n 50 /tmp/sevyn-host.log 2>/dev/null
 poweroff -f
+"""
+
+
+UDHCPC_SCRIPT = r"""#!/bin/sh
+# busybox udhcpc lease script (guest /etc/udhcpc.script).
+case "$1" in
+  bound|renew)
+    ip addr flush dev "$interface" 2>/dev/null
+    ip addr add "$ip/${mask:-24}" dev "$interface" 2>/dev/null || \
+      ip addr add "$ip/24" dev "$interface"
+    if [ -n "$router" ]; then
+      ip route add default via $router 2>/dev/null
+    fi
+    : > /etc/resolv.conf
+    for ns in $dns; do echo "nameserver $ns" >> /etc/resolv.conf; done
+    [ -s /etc/resolv.conf ] || echo "nameserver 10.0.2.3" > /etc/resolv.conf
+    ;;
+esac
+exit 0
 """
 
 
@@ -853,6 +918,12 @@ def main():
     if "unzip" not in applets:
         raise SystemExit("busybox has no unzip applet — sevyn-loader "
                          "cannot extract pristine bundles")
+    # Guest networking (GF65 2026-12-27): without udhcpc/ip the
+    # guest boots with no IP/DNS and every network app is dead.
+    for applet in ("udhcpc", "ip"):
+        if applet not in applets:
+            raise SystemExit(f"busybox has no {applet} applet — guest "
+                             "networking (DHCP/DNS) cannot come up")
     for applet in applets:
         link = os.path.join(root, "bin", applet)
         if not os.path.lexists(link):
@@ -863,6 +934,10 @@ def main():
     with open(os.path.join(root, "init"), "w") as f:
         f.write(INIT.replace("__TRIPLET__", triplet))
     os.chmod(os.path.join(root, "init"), 0o755)
+    os.makedirs(os.path.join(root, "etc/ssl/certs"), exist_ok=True)
+    with open(os.path.join(root, "etc/udhcpc.script"), "w") as f:
+        f.write(UDHCPC_SCRIPT)
+    os.chmod(os.path.join(root, "etc/udhcpc.script"), 0o755)
 
     # Real stack: Genesis + RN host + phone bundle, with closures.
     stage_binary(root, args.genesis, "usr/local/bin/sevyn-compositor")
@@ -897,6 +972,13 @@ def main():
 
     # seatd + udev + disk tools from the sysroot (closure-staged).
     sysroot = args.sysroot.rstrip("/") or "/"  # "/" alone must not become "" (relative joins)
+    ca_bundle = os.path.join(sysroot, "etc/ssl/certs/ca-certificates.crt")
+    if not os.path.isfile(ca_bundle):
+        raise SystemExit("sysroot has no CA bundle "
+                         "(etc/ssl/certs/ca-certificates.crt) — guest "
+                         "Store/TLS would fail certificate checks")
+    stage_file(root, ca_bundle, "etc/ssl/certs/ca-certificates.crt")
+    manifest["caBundle"] = True
     for rel, dst in [("usr/sbin/seatd", "usr/sbin/seatd"),
                      ("usr/bin/seatd", "usr/sbin/seatd"),
                      ("usr/lib/systemd/systemd-udevd",
