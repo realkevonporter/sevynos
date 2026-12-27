@@ -20,6 +20,10 @@
 # virtual geometry/texture + shader graph + import fidelity).
 # Tree digest computed via GitHub blob API and validated by
 # reproducing the v0.12.0 digest exactly with the same method.
+# Bumped 2026-12-27 to v0.16.0 (0e30618c, world protocol
+# maturity: actor state sync, streaming residency, cinematic
+# tracks). Digest over codeload extracted tree, method
+# validated reproducing v0.14.0 digest exactly.
 # Bumped 2026-12-27 to v0.15.0 (1131e1f6, sevyn-gamed world
 # protocol: daemon-rendered terrain/water/sky/vegetation/
 # crowd/actors, STATUS worldProtocol:1). Digest validated by
@@ -40,4 +44,4 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-1131e1f60c73dc3c863674451a7b5d593aa80d9e ae2dc5d9980ee9ce219fbe437bb25f4bf98caf27a63d07dd8d55f7cc5ff6a0ff
+0e30618c7db1f20ea2b3630910005b9181cbffc3 417b35c3f72f83fdacf35b847d8dd0486edd8cbf6e7a09889fcfbcc95cbcfe35
