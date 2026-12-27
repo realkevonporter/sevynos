@@ -20,6 +20,10 @@
 # virtual geometry/texture + shader graph + import fidelity).
 # Tree digest computed via GitHub blob API and validated by
 # reproducing the v0.12.0 digest exactly with the same method.
+# Bumped 2026-12-27 to v0.15.0 (1131e1f6, sevyn-gamed world
+# protocol: daemon-rendered terrain/water/sky/vegetation/
+# crowd/actors, STATUS worldProtocol:1). Digest validated by
+# reproducing v0.14.0 digest exactly (codeload extracted tree).
 # Bumped 2026-12-27 to v0.14.0 (b554c098, GPU virtualized
 # frame graph: VG cluster cull + VT resolve compute, Naga WGSL
 # validation harness, character/ragdoll/cloth limit closures,
@@ -36,4 +40,4 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-b554c0980aa20da9383804744c8322f78b05be6a 0e3aebfec1b32a6fcd47509e25879ea68eb2eb09e1f209f7a63b1fea554a4dc6
+1131e1f60c73dc3c863674451a7b5d593aa80d9e ae2dc5d9980ee9ce219fbe437bb25f4bf98caf27a63d07dd8d55f7cc5ff6a0ff
