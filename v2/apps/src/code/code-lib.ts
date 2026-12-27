@@ -740,6 +740,8 @@ export interface SceneEntity {
   /** Streaming cell id override; absent = derived from position
    * and the scene's streaming.cellSize. */
   cell?: string;
+  /** Component: gameplay script (0.7.0, see ScriptComponent). */
+  script?: ScriptComponent;
 }
 
 export type RigidBodyKind = "static" | "dynamic" | "kinematic";
@@ -951,6 +953,17 @@ export function parseSceneJson(text: string): { scene: SceneFile } | { error: st
               far: num(lod.far),
               model: typeof lod.model === "string" ? lod.model : undefined,
             },
+      script: ((): ScriptComponent | undefined => {
+        const sc = obj(raw.script);
+        if (sc === null || typeof sc.path !== "string" || sc.path === "")
+          return undefined;
+        return {
+          path: sc.path,
+          hooks: Array.isArray(sc.hooks)
+            ? sc.hooks.filter((h): h is string => typeof h === "string")
+            : [],
+        };
+      })(),
       cell: typeof raw.cell === "string" ? raw.cell : undefined,
     });
   }
@@ -2096,4 +2109,409 @@ export function formatBytes(size: number): string {
   if (size < 1024) return size + " B";
   if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
   return (size / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+// ------------------------------------------------------------------
+// Gameplay scripting + shader-graph/material editor (0.7.0)
+// Scripts attach to entities (entity.script) and run in
+// play-in-editor through a restricted bridge {entity, dt, time,
+// input, log}; network/host/eval access is rejected by the
+// validator before save/run. Shader graphs compile to CPU
+// preview + material params + a WGSL fragment function.
+// ------------------------------------------------------------------
+
+export interface ScriptComponent {
+  path: string;
+  hooks: string[];
+}
+
+export const SCRIPT_HOOKS = ["onStart", "onUpdate", "onCollide", "onTrigger"] as const;
+
+const SCRIPT_BANNED: [RegExp, string][] = [
+  [/\bfetch\s*\(/, "fetch (network) is not available to gameplay scripts"],
+  [/\bXMLHttpRequest\b/, "XMLHttpRequest is not available to gameplay scripts"],
+  [/\beval\s*\(/, "eval is not available to gameplay scripts"],
+  [/\bFunction\s*\(/, "Function constructor is not available to gameplay scripts"],
+  [/\brequire\s*\(/, "require is not available to gameplay scripts"],
+  [/\bimport\s*\(/, "dynamic import is not available to gameplay scripts"],
+  [/\bprocess\b/, "process is not available to gameplay scripts"],
+  [/\bSevyn\s*\./, "host Sevyn APIs are not available to gameplay scripts"],
+];
+
+export function validateGameplayScript(source: string): { hooks: string[]; errors: string[] } {
+  const errors: string[] = [];
+  const hooks: string[] = [];
+  for (const hook of SCRIPT_HOOKS) {
+    if (new RegExp("\\b" + hook + "\\b").test(source)) hooks.push(hook);
+  }
+  if (hooks.length === 0) errors.push("script defines no hooks — export one of " + SCRIPT_HOOKS.join(", "));
+  for (const [pattern, message] of SCRIPT_BANNED) {
+    if (pattern.test(source)) errors.push(message);
+  }
+  if (source.length > 65536) errors.push("script exceeds 64 KiB limit");
+  return { hooks, errors };
+}
+
+export function gameplayScriptTemplate(entityName: string): string {
+  const safe = entityName.replace(/[^A-Za-z0-9 _-]/g, "") || "Entity";
+  return (
+    "// Gameplay script for " + safe + " (Sevyn Code 0.7.0)\n" +
+    "// Hooks receive { entity, dt, time, input, log }.\n\n" +
+    "export function onStart(ctx) {\n  ctx.log(\"" + safe + " started\");\n}\n\n" +
+    "export function onUpdate(ctx) {\n" +
+    "  const speed = 1.6;\n" +
+    "  ctx.entity.position[0] += Math.sin(ctx.time * 0.7) * speed * ctx.dt;\n" +
+    "  ctx.entity.rotationY = Math.cos(ctx.time * 0.7) > 0 ? Math.PI / 2 : -Math.PI / 2;\n" +
+    "}\n\n" +
+    "export function onCollide(ctx) {\n  ctx.log(\"collided with \" + (ctx.other || \"unknown\"));\n}\n"
+  );
+}
+
+export interface ScriptContext {
+  entity: SceneEntity;
+  dt: number;
+  time: number;
+  input: Record<string, boolean>;
+  other?: string;
+  log: (message: string) => void;
+}
+
+export function runGameplayHook(source: string, hook: string, ctx: ScriptContext): string | null {
+  const { hooks, errors } = validateGameplayScript(source);
+  if (errors.length > 0) return errors[0];
+  if (!hooks.includes(hook)) return "script has no " + hook + " hook";
+  try {
+    const body =
+      source.replace(/export\s+function\s+/g, "function ").replace(/export\s+const\s+/g, "const ") +
+      "\nreturn { " +
+      SCRIPT_HOOKS.map((h) => h + ": typeof " + h + " === 'function' ? " + h + " : null").join(", ") +
+      " };";
+    // eslint-disable-next-line no-new-func
+    const factory = new Function("Math", "JSON", body) as (
+      math: Math,
+      json: JSON,
+    ) => Record<string, ((c: ScriptContext) => void) | null>;
+    const fn = factory(Math, JSON)[hook];
+    if (!fn) return "script has no " + hook + " hook";
+    fn(ctx);
+    return null;
+  } catch (e) {
+    return "script error: " + (e instanceof Error ? e.message : String(e));
+  }
+}
+
+export function attachScript(scene: SceneFile, index: number, script: ScriptComponent): SceneFile {
+  return { ...scene, entities: scene.entities.map((e, i) => (i === index ? { ...e, script } : e)) };
+}
+
+// --- Shader graph ---
+
+export type ShaderNodeKind =
+  | "color" | "scalar" | "time" | "uv" | "noise"
+  | "multiply" | "add" | "mix" | "fresnel" | "output";
+
+export interface ShaderNode {
+  id: string;
+  kind: ShaderNodeKind;
+  value?: [number, number, number];
+  inputs: string[];
+}
+
+export interface ShaderGraph {
+  name: string;
+  nodes: ShaderNode[];
+}
+
+export interface CompiledMaterial {
+  tint: [number, number, number, number];
+  metallic: number;
+  roughness: number;
+  emissive: [number, number, number];
+  wgsl: string;
+  errors: string[];
+}
+
+export function validateShaderGraph(graph: ShaderGraph): string[] {
+  const errors: string[] = [];
+  const ids = new Set(graph.nodes.map((n) => n.id));
+  if (ids.size !== graph.nodes.length) errors.push("duplicate node id");
+  if (graph.nodes.filter((n) => n.kind === "output").length !== 1) {
+    errors.push("graph needs exactly one output node");
+  }
+  for (const node of graph.nodes) {
+    for (const input of node.inputs) {
+      if (!ids.has(input)) errors.push(node.id + " reads missing node " + input);
+    }
+    if ((node.kind === "multiply" || node.kind === "add") && node.inputs.length !== 2) {
+      errors.push(node.id + " (" + node.kind + ") needs 2 inputs");
+    }
+    if (node.kind === "mix" && node.inputs.length !== 3) {
+      errors.push(node.id + " (mix) needs 3 inputs (a, b, t)");
+    }
+  }
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const visiting = new Set<string>();
+  const done = new Set<string>();
+  const visit = (id: string): boolean => {
+    if (done.has(id)) return false;
+    if (visiting.has(id)) return true;
+    visiting.add(id);
+    for (const input of byId.get(id)?.inputs ?? []) if (visit(input)) return true;
+    visiting.delete(id);
+    done.add(id);
+    return false;
+  };
+  for (const node of graph.nodes) {
+    if (visit(node.id)) {
+      errors.push("graph has a cycle through " + node.id);
+      break;
+    }
+  }
+  return errors;
+}
+
+function evalNode(
+  graph: ShaderGraph,
+  id: string,
+  uv: [number, number],
+  time: number,
+  memo: Map<string, [number, number, number]>,
+): [number, number, number] {
+  const cached = memo.get(id);
+  if (cached) return cached;
+  const node = graph.nodes.find((n) => n.id === id);
+  if (!node) return [0, 0, 0];
+  const input = (i: number): [number, number, number] =>
+    node.inputs[i] ? evalNode(graph, node.inputs[i], uv, time, memo) : [0, 0, 0];
+  let out: [number, number, number];
+  switch (node.kind) {
+    case "color":
+      out = node.value ?? [1, 1, 1];
+      break;
+    case "scalar": {
+      const v = node.value?.[0] ?? 0;
+      out = [v, v, v];
+      break;
+    }
+    case "time": {
+      const v = 0.5 + 0.5 * Math.sin(time * (node.value?.[0] ?? 1));
+      out = [v, v, v];
+      break;
+    }
+    case "uv":
+      out = [uv[0], uv[1], 0];
+      break;
+    case "noise": {
+      const scale = node.value?.[0] ?? 8;
+      const n =
+        Math.abs(Math.sin(Math.floor(uv[0] * scale) * 127.1 + Math.floor(uv[1] * scale) * 311.7) * 43758.5453) % 1;
+      out = [n, n, n];
+      break;
+    }
+    case "multiply": {
+      const a = input(0); const b = input(1);
+      out = [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
+      break;
+    }
+    case "add": {
+      const a = input(0); const b = input(1);
+      out = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+      break;
+    }
+    case "mix": {
+      const a = input(0); const b = input(1);
+      const t = Math.min(1, Math.max(0, input(2)[0]));
+      out = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+      break;
+    }
+    case "fresnel": {
+      const v = Math.pow(1 - Math.abs(uv[1] - 0.5) * 2, 2);
+      out = [v, v, v];
+      break;
+    }
+    case "output":
+      out = input(0);
+      break;
+  }
+  memo.set(id, out);
+  return out;
+}
+
+export function previewShaderGraph(
+  graph: ShaderGraph,
+  uv: [number, number] = [0.5, 0.5],
+  time = 0,
+): [number, number, number] {
+  const output = graph.nodes.find((n) => n.kind === "output");
+  if (!output) return [0, 0, 0];
+  return evalNode(graph, output.id, uv, time, new Map());
+}
+
+function nodeWgsl(node: ShaderNode): string {
+  const v = node.value ?? [0, 0, 0];
+  const inp = node.inputs.map((i) => "n_" + i.replace(/[^A-Za-z0-9_]/g, "_"));
+  const name = "n_" + node.id.replace(/[^A-Za-z0-9_]/g, "_");
+  switch (node.kind) {
+    case "color":
+      return `let ${name} = vec3<f32>(${v[0].toFixed(4)}, ${v[1].toFixed(4)}, ${v[2].toFixed(4)});`;
+    case "scalar":
+      return `let ${name} = vec3<f32>(${v[0].toFixed(4)});`;
+    case "time":
+      return `let ${name} = vec3<f32>(0.5 + 0.5 * sin(time * ${(v[0] || 1).toFixed(4)}));`;
+    case "uv":
+      return `let ${name} = vec3<f32>(uv, 0.0);`;
+    case "noise":
+      return `let ${name} = vec3<f32>(fract(sin(dot(floor(uv * ${(v[0] || 8).toFixed(1)}), vec2<f32>(127.1, 311.7))) * 43758.5453));`;
+    case "multiply":
+      return `let ${name} = ${inp[0]} * ${inp[1]};`;
+    case "add":
+      return `let ${name} = ${inp[0]} + ${inp[1]};`;
+    case "mix":
+      return `let ${name} = mix(${inp[0]}, ${inp[1]}, clamp(${inp[2]}.x, 0.0, 1.0));`;
+    case "fresnel":
+      return `let ${name} = vec3<f32>(pow(1.0 - abs(dot(normal, view_dir)), 2.0));`;
+    case "output":
+      return `return ${inp[0]};`;
+  }
+}
+
+export function compileShaderGraph(graph: ShaderGraph): CompiledMaterial {
+  const errors = validateShaderGraph(graph);
+  const preview = previewShaderGraph(graph, [0.5, 0.5], 0);
+  const has = (kind: ShaderNodeKind) => graph.nodes.some((n) => n.kind === kind);
+  const metallic = has("fresnel") ? 0.72 : has("noise") ? 0.18 : 0.05;
+  const roughness = has("noise") ? 0.86 : has("fresnel") ? 0.32 : 0.58;
+  const emissive: [number, number, number] = has("time")
+    ? [preview[0] * 0.65, preview[1] * 0.65, preview[2] * 0.65]
+    : [0, 0, 0];
+  const ordered = [...graph.nodes].sort((a, b) => (a.kind === "output" ? 1 : b.kind === "output" ? -1 : 0));
+  const wgsl =
+    "// " + graph.name + " — generated by Sevyn Code shader graph\n" +
+    "fn sevyn_material(uv: vec2<f32>, normal: vec3<f32>, view_dir: vec3<f32>, time: f32) -> vec3<f32> {\n" +
+    ordered.map((n) => "  " + nodeWgsl(n)).join("\n") +
+    "\n}\n";
+  return {
+    tint: [
+      Math.min(1, Math.max(0, preview[0])),
+      Math.min(1, Math.max(0, preview[1])),
+      Math.min(1, Math.max(0, preview[2])),
+      1,
+    ],
+    metallic,
+    roughness,
+    emissive,
+    wgsl,
+    errors,
+  };
+}
+
+export const SHADER_PRESETS: ShaderGraph[] = [
+  {
+    name: "Wet Asphalt",
+    nodes: [
+      { id: "base", kind: "color", value: [0.07, 0.08, 0.1], inputs: [] },
+      { id: "grain", kind: "noise", value: [26, 0, 0], inputs: [] },
+      { id: "wet", kind: "fresnel", inputs: [] },
+      { id: "sheen", kind: "color", value: [0.22, 0.3, 0.42], inputs: [] },
+      { id: "grainMix", kind: "mix", inputs: ["base", "sheen", "grain"] },
+      { id: "out", kind: "mix", inputs: ["grainMix", "sheen", "wet"] },
+      { id: "output", kind: "output", inputs: ["out"] },
+    ],
+  },
+  {
+    name: "Neon Pulse",
+    nodes: [
+      { id: "base", kind: "color", value: [0.05, 0.1, 0.22], inputs: [] },
+      { id: "glow", kind: "color", value: [0.15, 0.85, 1.0], inputs: [] },
+      { id: "pulse", kind: "time", value: [2.4, 0, 0], inputs: [] },
+      { id: "out", kind: "mix", inputs: ["base", "glow", "pulse"] },
+      { id: "output", kind: "output", inputs: ["out"] },
+    ],
+  },
+  {
+    name: "Brushed Metal",
+    nodes: [
+      { id: "base", kind: "color", value: [0.52, 0.55, 0.6], inputs: [] },
+      { id: "grain", kind: "noise", value: [64, 0, 0], inputs: [] },
+      { id: "rim", kind: "fresnel", inputs: [] },
+      { id: "grainMix", kind: "multiply", inputs: ["base", "grain"] },
+      { id: "out", kind: "add", inputs: ["grainMix", "rim"] },
+      { id: "output", kind: "output", inputs: ["out"] },
+    ],
+  },
+];
+
+export function applyMaterial(scene: SceneFile, index: number, material: CompiledMaterial): SceneFile {
+  return {
+    ...scene,
+    entities: scene.entities.map((e, i) =>
+      i === index
+        ? {
+            ...e,
+            material: {
+              tint: material.tint,
+              metallic: material.metallic,
+              roughness: material.roughness,
+              emissive: material.emissive,
+            },
+          }
+        : e,
+    ),
+  };
+}
+
+// --- sevyn-gamed host integration: frame stats + adaptive knobs ---
+
+export interface GamedFrameStats {
+  frameMsEma: number | null;
+  fps: number | null;
+  effectiveQuality: Record<string, unknown> | null;
+  backend: string | null;
+  device: string | null;
+  software: boolean;
+  adaptive: boolean | null;
+}
+
+export function parseGamedFrameStats(reply: unknown): GamedFrameStats | null {
+  if (typeof reply !== "object" || reply === null) return null;
+  const r = reply as Record<string, unknown>;
+  if (r.ok !== true) return null;
+  const frameMsEma =
+    typeof r.frameMsEma === "number" && isFinite(r.frameMsEma) ? r.frameMsEma : null;
+  return {
+    frameMsEma,
+    fps: frameMsEma && frameMsEma > 0 ? Math.round(1000 / frameMsEma) : null,
+    effectiveQuality:
+      typeof r.effectiveQuality === "object" && r.effectiveQuality !== null
+        ? (r.effectiveQuality as Record<string, unknown>)
+        : null,
+    backend: typeof r.backend === "string" ? r.backend : null,
+    device: typeof r.device === "string" ? r.device : null,
+    software: r.software === true,
+    adaptive: typeof r.adaptive === "boolean" ? r.adaptive : null,
+  };
+}
+
+export interface AdaptiveKnobs {
+  ceilingTier: number;
+  adaptive: boolean;
+  targetFrameMs: number;
+}
+
+export function adaptiveKnobsLabel(knobs: AdaptiveKnobs, stats: GamedFrameStats | null): string {
+  const fps = stats?.fps ? stats.fps + " fps" : "fps unknown";
+  const ema = stats?.frameMsEma != null ? stats.frameMsEma.toFixed(1) + " ms EMA" : "frame EMA unknown";
+  return (
+    "Adaptive: ceiling tier " + knobs.ceilingTier +
+    (knobs.adaptive ? ", walk on" : ", walk off (fixed)") +
+    ", target " + knobs.targetFrameMs + " ms · " + ema + " · " + fps +
+    (stats?.software ? " · software adapter" : "")
+  );
+}
+
+export function recommendCeilingTier(frameMsEma: number | null): number {
+  if (frameMsEma === null || !isFinite(frameMsEma)) return 1;
+  if (frameMsEma <= 11) return 2;
+  if (frameMsEma <= 19) return 1;
+  return 0;
 }

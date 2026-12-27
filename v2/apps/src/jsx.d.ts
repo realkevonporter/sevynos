@@ -252,6 +252,15 @@ declare global {
       deviceType?: string;
       software?: boolean;
       frames?: number;
+      // Host-measured frame stats + adaptive knobs (game-client.h).
+      hostFrameMsEma?: number;
+      hostFrames?: number;
+      hostRenderErrors?: number;
+      hostCeilingTier?: number;
+      hostAdaptive?: boolean;
+      hostTargetFrameMs?: number;
+      frameMsEma?: number;
+      effectiveQuality?: Record<string, unknown>;
       error?: string;
       code?: string;
     };

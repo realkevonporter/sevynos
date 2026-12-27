@@ -7,7 +7,7 @@ import { colorsFor, resolveAccent, type ThemeMode } from "./theme";
 import { Wallpaper } from "./Wallpaper";
 import { appIconPath } from "./icons";
 import { VectorIcon } from "./vector-icon";
-import { TV_RAIL, TV_APPS, tvLayout, createTvFocus } from "./form-factor-shell-model";
+import { CONSOLE_PROFILE, TV_RAIL, TV_APPS, createQuickResume, tvLayout, createTvFocus } from "./form-factor-shell-model";
 
 export interface TvShellProps { width: number; height: number; mode?: ThemeMode }
 
@@ -20,11 +20,25 @@ export function TvShell(props: TvShellProps): React.ReactElement {
   const rerender = () => setTick((t) => t + 1);
   const focus = focusRef.current;
   const [opened, setOpened] = React.useState<string | null>(null);
+  const quickResumeRef = React.useRef(createQuickResume());
+  const [resumeNote, setResumeNote] = React.useState("");
 
   const move = (dir: "up" | "down" | "left" | "right") => { focus.move(dir); rerender(); };
   const select = () => {
     const sel = focus.select();
-    if (sel.kind === "app" && sel.id) setOpened(sel.id);
+    if (sel.kind === "app" && sel.id) {
+      const isGame = ["underground", "hero", "runner"].includes(sel.id);
+      if (isGame) {
+        const how = quickResumeRef.current.resume(sel.id);
+        if (how === "restart") quickResumeRef.current.launch(sel.id);
+        setResumeNote(
+          how === "quick-resume"
+            ? "Quick-resumed " + sel.id
+            : "Launched " + sel.id + " (cold start)",
+        );
+      }
+      setOpened(sel.id);
+    }
     rerender();
   };
 
@@ -63,7 +77,11 @@ export function TvShell(props: TvShellProps): React.ReactElement {
         }}
       >
         <Text style={{ color: colors.textPrimary, fontSize: layout.titleSize, marginBottom: layout.gap }}>
-          {opened ? (TV_APPS.find((a) => a.id === opened)?.label ?? opened) : "SevynOS TV"}
+          {opened ? (TV_APPS.find((a) => a.id === opened)?.label ?? opened) : "SevynOS " + CONSOLE_PROFILE.label}
+        </Text>
+        <Text style={{ color: colors.textSecondary, fontSize: 16, marginBottom: layout.gap }}>
+          {"Controller-first · D-pad/stick + A confirm · B back · Guide home" +
+            (resumeNote ? " · " + resumeNote : "")}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
           {TV_APPS.map((app, i) => (

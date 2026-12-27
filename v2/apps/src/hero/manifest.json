@@ -1,0 +1,10 @@
+{
+  "color": "#38bdf8",
+  "glyph": "H",
+  "id": "hero",
+  "name": "Sevyn Hero",
+  "permissions": ["gamepad", "game"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "0.1.0"
+}

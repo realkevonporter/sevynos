@@ -49,8 +49,19 @@ import {
   historyUndo,
   mergeHotReload,
   newHistory,
+  SHADER_PRESETS,
+  adaptiveKnobsLabel,
+  applyMaterial,
+  attachScript,
+  compileShaderGraph,
+  gameplayScriptTemplate,
   parseDaemonStats,
+  parseGamedFrameStats,
+  previewShaderGraph,
   profilerLines,
+  recommendCeilingTier,
+  runGameplayHook,
+  validateGameplayScript,
   pushFrameSample,
   raycastColliders,
   removeEntity,
@@ -185,6 +196,10 @@ export function GamePanel(props: {
   const [gamedLog, setGamedLog] = React.useState<string[]>([]);
   const [gamedLogError, setGamedLogError] = React.useState<string | null>(null);
   const [assetSizes, setAssetSizes] = React.useState<Record<string, number>>({});
+  const [shaderPreset, setShaderPreset] = React.useState(0);
+  const [scriptNote, setScriptNote] = React.useState("");
+  const [ceilingTier, setCeilingTier] = React.useState(1);
+  const [adaptiveWalk, setAdaptiveWalk] = React.useState(true);
   const sceneStatKeyRef = React.useRef<string>("");
   const entityNameRef = React.useRef<string | null>(null);
   const applyScene = React.useCallback((next: SceneFile) => {
@@ -884,6 +899,177 @@ export function GamePanel(props: {
             modelTris: stats?.tris ?? null,
           }).join("\n")}
         </Text>
+
+        {/* Gameplay scripting + shader graph / material editor
+            + sevyn-gamed adaptive knobs (0.7.0). */}
+        <Text
+          style={{
+            ...typeStyle("caption"),
+            color: c.textMuted,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            marginTop: 14,
+            marginBottom: 6,
+          }}
+        >
+          GAMEPLAY SCRIPTING
+        </Text>
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {scene === null
+            ? "Load a scene, select an entity, then attach a script (onStart/onUpdate/onCollide hooks, restricted bridge — no network/host APIs)."
+            : "Selected: " +
+              (scene.entities[entityIndex]?.name ?? "none") +
+              (scene.entities[entityIndex]?.script
+                ? " · script " + scene.entities[entityIndex].script.path +
+                  " (" + scene.entities[entityIndex].script.hooks.join(", ") + ")"
+                : " · no script attached")}
+          {scriptNote ? "\n" + scriptNote : ""}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <SmallButton
+            label="Attach patrol script"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => {
+              if (scene === null || !scene.entities[entityIndex]) return;
+              const entity = scene.entities[entityIndex];
+              const source = gameplayScriptTemplate(entity.name);
+              const check = validateGameplayScript(source);
+              if (check.errors.length > 0) {
+                setScriptNote(check.errors[0]);
+                return;
+              }
+              const rel =
+                "scripts/" +
+                entity.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") +
+                ".ts";
+              void (async () => {
+                await props.exec(mkdirCommand(project.dir + "/scripts"));
+                for (const cmd of writeFileCommands(project.dir + "/" + rel, source)) {
+                  await props.exec(cmd);
+                }
+                applyScene(
+                  attachScript(scene, entityIndex, { path: rel, hooks: check.hooks }),
+                );
+                setScriptNote("Wrote " + rel + " — save the scene to keep the attachment.");
+              })();
+            }}
+          />
+          <SmallButton
+            label="Test onUpdate (1s)"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => {
+              if (scene === null || !scene.entities[entityIndex]) return;
+              const entity = { ...scene.entities[entityIndex] };
+              const source = gameplayScriptTemplate(entity.name);
+              const logs: string[] = [];
+              const err = runGameplayHook(source, "onUpdate", {
+                entity,
+                dt: 1,
+                time: 1,
+                input: {},
+                log: (m) => logs.push(m),
+              });
+              setScriptNote(
+                err ??
+                  "onUpdate ran: position [" +
+                    entity.position.map((v) => v.toFixed(2)).join(", ") +
+                    "] rotationY " + (entity.rotationY ?? 0).toFixed(2),
+              );
+            }}
+          />
+        </View>
+
+        <Text
+          style={{
+            ...typeStyle("caption"),
+            color: c.textMuted,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            marginTop: 14,
+            marginBottom: 6,
+          }}
+        >
+          SHADER GRAPH / MATERIAL
+        </Text>
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {(() => {
+            const graph = SHADER_PRESETS[shaderPreset % SHADER_PRESETS.length];
+            const compiled = compileShaderGraph(graph);
+            const preview = previewShaderGraph(graph, [0.5, 0.5], 1);
+            return (
+              graph.name + " · " + graph.nodes.length + " nodes · preview rgb(" +
+              preview.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255)).join(", ") +
+              ") · metallic " + compiled.metallic.toFixed(2) +
+              " roughness " + compiled.roughness.toFixed(2) +
+              (compiled.errors.length > 0 ? " · " + compiled.errors[0] : " · WGSL compiles")
+            );
+          })()}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <SmallButton
+            label="Next preset"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => setShaderPreset((v) => (v + 1) % SHADER_PRESETS.length)}
+          />
+          <SmallButton
+            label="Apply to selected entity"
+            colors={c}
+            accentFill={props.accentFill}
+            onPress={() => {
+              if (scene === null || !scene.entities[entityIndex]) return;
+              const graph = SHADER_PRESETS[shaderPreset % SHADER_PRESETS.length];
+              applyScene(applyMaterial(scene, entityIndex, compileShaderGraph(graph)));
+              setScriptNote("Applied " + graph.name + " material — save the scene to keep it.");
+            }}
+          />
+        </View>
+
+        <Text
+          style={{
+            ...typeStyle("caption"),
+            color: c.textMuted,
+            fontWeight: "bold",
+            letterSpacing: 1,
+            marginTop: 14,
+            marginBottom: 6,
+          }}
+        >
+          GAMED FRAME / ADAPTIVE
+        </Text>
+        <Text style={{ ...typeStyle("caption"), color: c.textSecondary }}>
+          {adaptiveKnobsLabel(
+            { ceilingTier, adaptive: adaptiveWalk, targetFrameMs: 16.7 },
+            parseGamedFrameStats(
+              daemonStats === null
+                ? null
+                : { ok: true, frameMsEma: daemonStats.frameMs ?? undefined },
+            ),
+          ) +
+            " · recommended ceiling tier " +
+            recommendCeilingTier(daemonStats?.frameMs ?? null)}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {[0, 1, 2].map((tier) => (
+            <SmallButton
+              key={tier}
+              label={"Ceiling " + tier}
+              colors={c}
+              accentFill={props.accentFill}
+              active={ceilingTier === tier}
+              onPress={() => setCeilingTier(tier)}
+            />
+          ))}
+          <SmallButton
+            label={adaptiveWalk ? "Adaptive walk on" : "Adaptive walk off"}
+            colors={c}
+            accentFill={props.accentFill}
+            active={adaptiveWalk}
+            onPress={() => setAdaptiveWalk(!adaptiveWalk)}
+          />
+        </View>
 
         {/* Visual debugging overlays in the play frame. */}
         <Text

@@ -49,3 +49,43 @@ kb.focus("search"); ok(kb.visible && kb.field === "search", "keyboard focus");
 kb.blur(); ok(!kb.visible && kb.field === null, "keyboard blur");
 
 console.log(`form-factor-shell-test: ${n} checks pass`);
+
+// Console/TV profile: controller mapping, quick-resume, saves.
+const {
+  CONSOLE_GAMES, CONSOLE_PROFILE, consoleButtonAction,
+  consoleStickDirection, createQuickResume, createSaveBackups,
+  wrapSave, unwrapSave,
+} = require("../src/form-factor-shell-model");
+ok(CONSOLE_PROFILE.controllerFirst === true, "console controller-first");
+ok(CONSOLE_GAMES.some((g) => g.id === "underground"), "console games include Underground");
+ok(CONSOLE_GAMES.some((g) => g.id === "hero"), "console games include Hero");
+ok(consoleButtonAction(0) === "confirm" && consoleButtonAction(1) === "back", "pad A/B mapping");
+ok(consoleButtonAction(16) === "home", "guide = home");
+ok(consoleStickDirection(0.9, 0.1) === "right", "stick right");
+ok(consoleStickDirection(0.1, -0.9) === "up", "stick up");
+ok(consoleStickDirection(0.1, 0.1) === null, "stick deadzone");
+{
+  const qr = createQuickResume(2);
+  qr.launch("underground");
+  qr.suspend("underground");
+  ok(qr.resume("underground") === "quick-resume", "quick resume suspended title");
+  qr.suspend("underground");
+  qr.launch("hero"); qr.suspend("hero");
+  qr.launch("runner");
+  const res = qr.suspend("runner");
+  ok(res.evicted.includes("underground"), "oldest suspended evicted past slot cap");
+  ok(qr.resume("underground") === "restart", "evicted title cold-starts, labelled restart");
+  qr.markDead("hero");
+  ok(qr.resume("hero") === "restart", "dead process is restart, not quick-resume");
+}
+{
+  const saves = createSaveBackups(3);
+  saves.write("save-one");
+  saves.write("save-two");
+  ok(saves.restore() === "save-two", "newest save restores");
+  saves.corruptNewestForTest();
+  ok(saves.restore() === "save-one", "corrupt newest falls back to backup");
+  ok(unwrapSave(wrapSave("payload")) === "payload", "save wrap/unwrap");
+  ok(unwrapSave("not json") === null, "corrupt save rejected");
+}
+console.log("console/tv profile ok");
