@@ -342,7 +342,7 @@ const RN_EXPORTS = {
   codegenNativeComponent: {
     status: "partial",
     limits:
-      "P3 S: descriptor registry, hosted render, unknown native component throws loud on render; F: vendored requireNativeComponent",
+      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView reports Visible on layout (no viewport-intersection signal yet), LayoutConformance mode not switched, named text effects loud; F: vendored requireNativeComponent + Fabric descriptors for core controls, Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView Fabric descriptors not yet registered",
   },
   experimental_LayoutConformance: {
     status: "partial",
@@ -362,7 +362,8 @@ const RN_EXPORTS = {
   },
   requireNativeComponent: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "S: same hosted/loud registry as codegenNativeComponent; F: vendored requireNativeComponent",
   },
   unstable_DEFAULT_INITIAL_NUM_TO_RENDER: {
     status: "partial",

@@ -1722,28 +1722,92 @@ function createLayoutAnimation(hooks) {
 
 // ------------------------------------------------------------------
 // Codegen descriptors (esbuild surface): a third-party
-// NativeComponent spec registers its descriptor here. Components
-// the renderer actually hosts (View/Text/Image/ScrollView/
-// TextInput/Pressable/BlurView and the Sevyn* native views) render
-// for real; anything else is a loud unsupported component that
-// throws on render naming the missing native component — never an
-// empty box with dead events. Commands dispatch to the renderer's
-// command handler for hosted instances; unknown commands throw.
-const HOST_COMPONENTS = new Set([
+// NativeComponent spec registers its descriptor here. Every
+// vendored RN native component whose SevynOS implementation
+// exists is hosted: the codegen name (which often differs from
+// both the JS export and the spec file — ModalHostView,
+// AndroidProgressBar, InputAccessory) maps to the real SevynOS
+// component the shim wires in via hooks.components, with the
+// spec's prop spellings translated (horizontal scroll, multiline
+// text input, Android switch value, refresh refreshing/title).
+// DebuggingOverlay, VirtualView, LayoutConformance and
+// RCTTextEffect are implemented here. UnimplementedNativeView is
+// loud by design (upstream it is a placeholder for a component
+// the platform does not implement — rendering a box would be the
+// silent fake), and any unknown third-party name throws on
+// render naming the missing native component. Commands dispatch
+// to the hosted instance / renderer handler; unknown throw.
+const HOST_COMPONENT_ALIASES = {
+  View: "View",
+  RCTView: "View",
+  Text: "Text",
+  RCTText: "Text",
+  RCTVirtualText: "Text",
+  RCTSelectableText: "Text",
+  Image: "Image",
+  ImageView: "Image",
+  RCTImageView: "Image",
+  ScrollView: "ScrollView",
+  RCTScrollView: "ScrollView",
+  AndroidHorizontalScrollView: "ScrollView",
+  ScrollContentView: "View",
+  RCTScrollContentView: "View",
+  AndroidHorizontalScrollContentView: "View",
+  TextInput: "TextInput",
+  AndroidTextInput: "TextInput",
+  RCTMultilineTextInput: "TextInput",
+  RCTMultilineTextInputView: "TextInput",
+  RCTSingelineTextInput: "TextInput",
+  RCTSinglelineTextInputView: "TextInput",
+  Switch: "Switch",
+  AndroidSwitch: "Switch",
+  ActivityIndicator: "ActivityIndicator",
+  ActivityIndicatorView: "ActivityIndicator",
+  RefreshControl: "RefreshControl",
+  PullToRefreshView: "RefreshControl",
+  AndroidSwipeRefreshLayout: "RefreshControl",
+  DrawerLayoutAndroid: "DrawerLayoutAndroid",
+  AndroidDrawerLayout: "DrawerLayoutAndroid",
+  ProgressBarAndroid: "ProgressBarAndroid",
+  AndroidProgressBar: "ProgressBarAndroid",
+  InputAccessoryView: "InputAccessoryView",
+  InputAccessory: "InputAccessoryView",
+  RCTInputAccessoryView: "InputAccessoryView",
+  SafeAreaView: "SafeAreaView",
+  RCTSafeAreaView: "SafeAreaView",
+  Modal: "Modal",
+  ModalHostView: "Modal",
+  RCTModalHostView: "Modal",
+  DebuggingOverlay: "DebuggingOverlay",
+  VirtualView: "VirtualView",
+  VirtualViewExperimental: "VirtualView",
+  LayoutConformance: "LayoutConformance",
+  TextEffect: "TextEffect",
+  RCTTextEffect: "TextEffect",
+  Pressable: "Pressable",
+  BlurView: "BlurView",
+  SevynBlurView: "BlurView",
+  SevynMapView: "SevynMapView",
+  SevynWebView: "SevynWebView",
+  SevynGameView: "SevynGameView",
+};
+// Loud by design, with the reason named in the render error.
+const LOUD_NATIVE_COMPONENTS = {
+  UnimplementedNativeView:
+    "upstream placeholder for a native component the platform does not implement",
+};
+const HOST_COMPONENTS = new Set(Object.keys(HOST_COMPONENT_ALIASES));
+// Host tags the reconciler renderer paints directly; every other
+// canonical name must be wired in via hooks.components or the
+// descriptor is loud (never a dead box).
+const HOST_TAGS = new Set([
   "View",
-  "RCTView",
   "Text",
-  "RCTText",
   "Image",
-  "RCTImageView",
   "ScrollView",
-  "RCTScrollView",
   "TextInput",
-  "RCTSingelineTextInput",
-  "RCTMultilineTextInput",
   "Pressable",
   "BlurView",
-  "SevynBlurView",
   "SevynMapView",
   "SevynWebView",
   "SevynGameView",
@@ -1751,47 +1815,247 @@ const HOST_COMPONENTS = new Set([
 const codegenRegistry = new Map();
 function createCodegen(React, hooks) {
   const h = hooks || {};
-  function componentFor(name) {
-    const hostName = HOST_COMPONENTS.has(name)
-      ? name.replace(/^RCT/, "").replace(/View$/, "") === "SingelineTextInput" ||
-        name === "RCTMultilineTextInput"
-        ? "TextInput"
-        : name === "RCTImageView"
-          ? "Image"
-          : name === "RCTScrollView"
-            ? "ScrollView"
-            : name.replace(/^RCT/, "")
-      : null;
-    if ((hostName && HOST_COMPONENTS.has(hostName)) || hostName === "TextInput") {
-      function HostedComponent(props) {
-        const p = Object.assign({}, props);
-        const children = p.children;
-        delete p.children;
-        return React.createElement(hostName, p, children);
+  const wired = h.components || {};
+  let runtimeConfigProvider = null;
+
+  function translateProps(name, props) {
+    const p = Object.assign({}, props);
+    if (name === "AndroidHorizontalScrollView") p.horizontal = true;
+    if (name === "RCTMultilineTextInput" || name === "RCTMultilineTextInputView")
+      p.multiline = true;
+    if (name === "RCTSingelineTextInput" || name === "RCTSinglelineTextInputView")
+      p.multiline = false;
+    if (name === "AndroidSwitch" && p.value === undefined && p.on !== undefined)
+      p.value = p.on;
+    if (name === "AndroidDrawerLayout" && p.renderNavigationView === undefined) {
+      // The native spec carries the navigation view as a child with
+      // drawerPosition; the JS DrawerLayoutAndroid takes it as a
+      // render prop. Split children by their drawerPosition prop.
+      const kids = Array.isArray(p.children) ? p.children : [p.children];
+      const nav = kids.filter(
+        (k) => k && k.props && k.props.drawerPosition !== undefined,
+      );
+      if (nav.length > 0) {
+        p.renderNavigationView = () => nav;
+        p.children = kids.filter((k) => nav.indexOf(k) === -1);
       }
-      HostedComponent.displayName = name;
-      return HostedComponent;
+    }
+    return p;
+  }
+
+  function DebuggingOverlay(props) {
+    const p = props || {};
+    const [highlights, setHighlights] = React.useState([]);
+    const handle = {
+      dispatchCommand(command, args) {
+        if (command === "highlightElements") {
+          setHighlights((args[0] || []).map((r) => ({ rectangle: r, color: "#ff3b30" })));
+          return;
+        }
+        if (command === "highlightTraceUpdates") {
+          setHighlights(args[0] || []);
+          return;
+        }
+        if (command === "clearElementsHighlights") {
+          setHighlights([]);
+          return;
+        }
+        throw unsupportedError(
+          "DebuggingOverlay command '" + command + "' is not supported",
+        );
+      },
+      highlightElements: (elements) =>
+        handle.dispatchCommand("highlightElements", [elements]),
+      highlightTraceUpdates: (updates) =>
+        handle.dispatchCommand("highlightTraceUpdates", [updates]),
+      clearElementsHighlights: () =>
+        handle.dispatchCommand("clearElementsHighlights", []),
+      clearElementsHighlight: () => handle.dispatchCommand("clearElementsHighlights", []),
+    };
+    if (p.ref && typeof p.ref === "object") p.ref.current = handle;
+    if (typeof p.ref === "function") p.ref(handle);
+    const colorOf = (c) => {
+      if (typeof c === "string") return c;
+      if (typeof c === "number") {
+        const a = ((c >>> 24) & 0xff) / 255;
+        return (
+          "rgba(" +
+          ((c >>> 16) & 0xff) +
+          "," +
+          ((c >>> 8) & 0xff) +
+          "," +
+          (c & 0xff) +
+          "," +
+          a +
+          ")"
+        );
+      }
+      return "#ff3b30";
+    };
+    return React.createElement(
+      "View",
+      {
+        pointerEvents: "none",
+        style: [{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }, p.style],
+      },
+      highlights.map((item, i) => {
+        const r = item.rectangle || item;
+        return React.createElement("View", {
+          key: item.id !== undefined ? item.id : i,
+          pointerEvents: "none",
+          style: {
+            position: "absolute",
+            left: r.x || 0,
+            top: r.y || 0,
+            width: r.width || 0,
+            height: r.height || 0,
+            borderWidth: 1,
+            borderColor: colorOf(item.color),
+          },
+        });
+      }),
+    );
+  }
+
+  function VirtualView(props) {
+    const p = Object.assign({}, props);
+    const onModeChange = p.onModeChange;
+    const onLayout = p.onLayout;
+    delete p.initialHidden;
+    delete p.renderState;
+    delete p.onModeChange;
+    const children = p.children;
+    delete p.children;
+    // No viewport-intersection signal reaches the reconciler yet:
+    // layout is the honest signal available, so a laid-out
+    // VirtualView reports Visible with its real rect. Offscreen
+    // hiding (Hidden/Prerender) is the named limit in the
+    // inventory — children always render.
+    p.onLayout = (event) => {
+      if (typeof onLayout === "function") onLayout(event);
+      const layout = (event && event.nativeEvent && event.nativeEvent.layout) || {};
+      if (typeof onModeChange === "function") {
+        const rect = {
+          x: layout.x || 0,
+          y: layout.y || 0,
+          width: layout.width || 0,
+          height: layout.height || 0,
+        };
+        onModeChange({
+          nativeEvent: { mode: 0, targetRect: rect, thresholdRect: rect },
+        });
+      }
+    };
+    return React.createElement("View", p, children);
+  }
+
+  function LayoutConformance(props) {
+    const p = Object.assign({}, props);
+    delete p.mode;
+    const children = p.children;
+    delete p.children;
+    // display:contents container; the strict/compatibility layout
+    // mode itself is not switched (Yoga layout either way) — named
+    // limit in the inventory.
+    p.style = [{ display: "contents" }, p.style];
+    return React.createElement("View", p, children);
+  }
+
+  function TextEffect(props) {
+    const p = Object.assign({}, props);
+    if (p.effectName) {
+      throw unsupportedError(
+        "Native text effect '" +
+          p.effectName +
+          "' — no SevynOS text effect is registered under that name",
+      );
+    }
+    delete p.effectName;
+    delete p.effectProps;
+    const children = p.children;
+    delete p.children;
+    return React.createElement("Text", p, children);
+  }
+
+  const localComponents = {
+    DebuggingOverlay,
+    VirtualView,
+    LayoutConformance,
+    TextEffect,
+  };
+
+  function componentFor(name) {
+    const canonical = HOST_COMPONENT_ALIASES[name];
+    if (canonical) {
+      const impl =
+        wired[canonical] ||
+        localComponents[canonical] ||
+        (HOST_TAGS.has(canonical) ? canonical : null);
+      if (impl) {
+        function HostedComponent(props) {
+          const p = translateProps(name, props || {});
+          const children = p.children;
+          delete p.children;
+          return React.createElement(impl, p, children);
+        }
+        HostedComponent.displayName = name;
+        return HostedComponent;
+      }
+      function UnwiredComponent() {
+        throw unsupportedError(
+          "Native component '" +
+            name +
+            "' maps to SevynOS '" +
+            canonical +
+            "' but the shim did not wire that component into codegen",
+        );
+      }
+      UnwiredComponent.displayName = name;
+      return UnwiredComponent;
     }
     function UnsupportedComponent() {
       throw unsupportedError(
         "Native component '" +
           name +
-          "' — no SevynOS host component is registered for this codegen descriptor",
+          "'" +
+          (LOUD_NATIVE_COMPONENTS[name]
+            ? " — " + LOUD_NATIVE_COMPONENTS[name]
+            : " — no SevynOS host component is registered for this codegen descriptor"),
       );
     }
     UnsupportedComponent.displayName = name;
     return UnsupportedComponent;
   }
+
+  function register(name, options, viewConfig) {
+    codegenRegistry.set(name, {
+      name,
+      options: options || {},
+      viewConfig: viewConfig || null,
+      hosted: HOST_COMPONENTS.has(name),
+      canonical: HOST_COMPONENT_ALIASES[name] || null,
+    });
+  }
+
   function codegenNativeComponent(name, options) {
-    const componentName =
-      options && options.paperComponentName ? options.paperComponentName : name;
-    if (!codegenRegistry.has(componentName)) {
-      codegenRegistry.set(componentName, {
-        name: componentName,
-        options: options || {},
-        hosted: HOST_COMPONENTS.has(componentName),
-      });
+    const opts = options || {};
+    let componentName = opts.paperComponentName || name;
+    if (opts.paperComponentNameDeprecated != null) {
+      // Vendored semantics: prefer the current name when a view
+      // manager exists for it, else the deprecated paper name,
+      // else throw naming both.
+      if (HOST_COMPONENTS.has(name)) componentName = name;
+      else if (HOST_COMPONENTS.has(opts.paperComponentNameDeprecated))
+        componentName = opts.paperComponentNameDeprecated;
+      else
+        throw new Error(
+          "Failed to find native component for either " +
+            name +
+            " or " +
+            opts.paperComponentNameDeprecated,
+        );
     }
+    register(componentName, opts, null);
     return componentFor(componentName);
   }
   function codegenNativeCommands(options) {
@@ -1819,28 +2083,36 @@ function createCodegen(React, hooks) {
     get(name, viewConfigProvider) {
       const descriptor =
         typeof viewConfigProvider === "function" ? viewConfigProvider() : {};
-      codegenRegistry.set(name, {
-        name,
-        options: {},
-        viewConfig: descriptor,
-        hosted: HOST_COMPONENTS.has(name),
-      });
+      register(name, {}, descriptor);
       return componentFor(name);
     },
     getWithFallback(name, viewConfigProvider) {
+      // Vendored semantics: unavailable native component -> a stub
+      // that renders null (feature detection), never a throw.
+      const runtime =
+        typeof runtimeConfigProvider === "function" ? runtimeConfigProvider(name) : null;
+      const available = runtime != null ? true : HOST_COMPONENTS.has(name);
+      if (!available) {
+        function FallbackNativeComponent() {
+          return null;
+        }
+        FallbackNativeComponent.displayName = "Fallback(" + name + ")";
+        return FallbackNativeComponent;
+      }
       return NativeComponentRegistry.get(name, viewConfigProvider);
     },
-    setRuntimeConfigProvider() {},
+    setRuntimeConfigProvider(provider) {
+      if (runtimeConfigProvider == null) runtimeConfigProvider = provider;
+    },
+    unstable_hasStaticViewConfig(name) {
+      const runtime =
+        typeof runtimeConfigProvider === "function" ? runtimeConfigProvider(name) : null;
+      return runtime ? !runtime.native : false;
+    },
     __sevynRegistry: codegenRegistry,
   };
   function requireNativeComponent(name) {
-    if (!codegenRegistry.has(name)) {
-      codegenRegistry.set(name, {
-        name,
-        options: {},
-        hosted: HOST_COMPONENTS.has(name),
-      });
-    }
+    register(name, {}, null);
     return componentFor(name);
   }
   return {
@@ -2173,6 +2445,8 @@ module.exports = {
   createCodegen,
   codegenRegistry,
   HOST_COMPONENTS,
+  HOST_COMPONENT_ALIASES,
+  LOUD_NATIVE_COMPONENTS,
   createP3Components,
   specialTurboModule,
   createTurboModuleRegistry,

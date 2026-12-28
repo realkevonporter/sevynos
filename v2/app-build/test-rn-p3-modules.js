@@ -493,6 +493,142 @@ async function runSuite(label, RN) {
   const RegistryComp = RN.NativeComponentRegistry.get("RCTView", () => ({}));
   check(at("registry hosted"), RegistryComp({ children: null }).type === "View");
 
+  // Hosted codegen names map to the real SevynOS components with
+  // spec prop spellings translated.
+  const hostedCases = [
+    ["Switch", "Switch"],
+    ["AndroidSwitch", "Switch"],
+    ["ActivityIndicatorView", "ActivityIndicator"],
+    ["PullToRefreshView", "RefreshControl"],
+    ["AndroidSwipeRefreshLayout", "RefreshControl"],
+    ["AndroidDrawerLayout", "DrawerLayoutAndroid"],
+    ["AndroidProgressBar", "ProgressBarAndroid"],
+    ["InputAccessory", "InputAccessoryView"],
+    ["SafeAreaView", "SafeAreaView"],
+    ["ModalHostView", "Modal"],
+    ["RCTImageView", "SevynImage"],
+    ["RCTMultilineTextInputView", "TextInput"],
+    ["AndroidHorizontalScrollView", "ScrollView"],
+    ["RCTScrollContentView", "View"],
+    ["RCTText", "Text"],
+  ];
+  for (const [name, canonical] of hostedCases) {
+    const Comp = RN.codegenNativeComponent(name);
+    const out = Comp({ children: null });
+    const typeName = typeof out.type === "string" ? out.type : out.type && out.type.name;
+    check(at("codegen hosted " + name + " -> " + canonical), typeName === canonical);
+    check(at("UIManager config " + name), RN.UIManager.hasViewManagerConfig(name));
+  }
+  check(
+    at("codegen horizontal scroll prop"),
+    RN.codegenNativeComponent("AndroidHorizontalScrollView")({ children: null }).props
+      .horizontal === true,
+  );
+  check(
+    at("codegen multiline prop"),
+    RN.codegenNativeComponent("RCTMultilineTextInputView")({ children: null }).props
+      .multiline === true,
+  );
+  check(
+    at("codegen android switch on -> value"),
+    RN.codegenNativeComponent("AndroidSwitch")({ on: true }).props.value === true,
+  );
+  // paperComponentNameDeprecated resolution (vendored semantics).
+  check(
+    at("codegen deprecated paper name resolves"),
+    RN.codegenNativeComponent("NewSwitch", {
+      paperComponentNameDeprecated: "Switch",
+    })({}).type.name === "Switch",
+  );
+  assert.throws(
+    () =>
+      RN.codegenNativeComponent("NopeOne", {
+        paperComponentNameDeprecated: "NopeTwo",
+      }),
+    /Failed to find native component for either NopeOne or NopeTwo/,
+  );
+  passed++;
+  // UnimplementedNativeView is loud by design; getWithFallback
+  // renders null for unavailable components (feature detection).
+  assert.throws(
+    () => RN.codegenNativeComponent("UnimplementedNativeView")({}),
+    (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+  );
+  passed++;
+  check(
+    at("registry fallback renders null"),
+    RN.NativeComponentRegistry.getWithFallback("TotallyNativeThing", () => ({}))({}) ===
+      null,
+  );
+  check(
+    at("registry fallback hosted renders"),
+    RN.NativeComponentRegistry.getWithFallback("RCTView", () => ({}))({
+      children: null,
+    }).type === "View",
+  );
+  // DebuggingOverlay: commands paint highlight rectangles.
+  const overlayInst = makeInstance();
+  const overlayRef = { current: null };
+  const Overlay = RN.codegenNativeComponent("DebuggingOverlay");
+  const renderOverlay = () => {
+    const el = Overlay({ ref: overlayRef });
+    return render(overlayInst, () => el.type(el.props));
+  };
+  let overlayOut = renderOverlay();
+  check(at("overlay empty"), overlayOut.children.length === 0);
+  const OverlayCommands = RN.codegenNativeCommands({
+    supportedCommands: [
+      "highlightElements",
+      "highlightTraceUpdates",
+      "clearElementsHighlights",
+    ],
+  });
+  OverlayCommands.highlightElements(overlayRef.current, [
+    { x: 1, y: 2, width: 30, height: 40 },
+  ]);
+  overlayOut = renderOverlay();
+  check(
+    at("overlay highlight paints rect"),
+    overlayOut.children.length === 1 && overlayOut.children[0].props.style.width === 30,
+  );
+  OverlayCommands.clearElementsHighlights(overlayRef.current);
+  overlayOut = renderOverlay();
+  check(at("overlay clear"), overlayOut.children.length === 0);
+  overlayInst.dispose();
+  // VirtualView reports Visible with its layout rect.
+  let modeEvent = null;
+  const Virtual = RN.codegenNativeComponent("VirtualView");
+  const virtualEl = Virtual({
+    onModeChange: (e) => {
+      modeEvent = e;
+    },
+    children: "x",
+  });
+  const virtualOut = virtualEl.type(virtualEl.props);
+  virtualOut.props.onLayout({
+    nativeEvent: { layout: { x: 0, y: 5, width: 100, height: 50 } },
+  });
+  check(
+    at("virtualview visible mode"),
+    modeEvent.nativeEvent.mode === 0 && modeEvent.nativeEvent.targetRect.height === 50,
+  );
+  // TextEffect: no effect renders Text, a named effect is loud.
+  check(
+    at("texteffect plain renders Text"),
+    (() => {
+      const el = RN.codegenNativeComponent("RCTTextEffect")({ children: "x" });
+      return el.type(el.props).type;
+    })() === "Text",
+  );
+  assert.throws(
+    () => {
+      const el = RN.codegenNativeComponent("RCTTextEffect")({ effectName: "sparkle" });
+      return el.type(el.props);
+    },
+    (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED" && /sparkle/.test(e.message),
+  );
+  passed++;
+
   // ---- Components
   const kavInst = makeInstance();
   let kavOut = render(kavInst, () =>

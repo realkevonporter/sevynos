@@ -1392,18 +1392,33 @@ const Clipboard = p3.createClipboard();
 const Vibration = p3.sharedVibration;
 const ToastAndroid = p3.sharedToast;
 const PermissionsAndroid = p3.createPermissionsAndroid();
-const codegen = p3.createCodegen(React, {
-  dispatchCommand: (ref, command, args) =>
-    typeof renderer.dispatchCommand === "function"
-      ? renderer.dispatchCommand(ref, command, args)
-      : false,
-});
 const p3Components = p3.createP3Components(React, {
   View: "View",
   Text: "Text",
   Pressable: "Pressable",
   Keyboard,
   Dimensions,
+});
+// Codegen hosted components: every vendored native-component name
+// maps to the real SevynOS component above (function declarations
+// hoist, so ActivityIndicator/Modal/SafeAreaView/Switch/
+// RefreshControl/SevynImage are in scope here).
+const codegen = p3.createCodegen(React, {
+  dispatchCommand: (ref, command, args) =>
+    typeof renderer.dispatchCommand === "function"
+      ? renderer.dispatchCommand(ref, command, args)
+      : false,
+  components: {
+    Image: SevynImage,
+    Switch,
+    ActivityIndicator,
+    RefreshControl,
+    DrawerLayoutAndroid: p3Components.DrawerLayoutAndroid,
+    ProgressBarAndroid: p3Components.ProgressBarAndroid,
+    InputAccessoryView: p3Components.InputAccessoryView,
+    SafeAreaView,
+    Modal,
+  },
 });
 
 // Components the renderer does not implement, mapped to the closest
