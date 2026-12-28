@@ -101,7 +101,7 @@ test("clearing a wave advances and heals", () => {
 });
 
 test("0.2.0 archetypes: brute tanky/slow, skirmisher fast/frail", () => {
-  assert.equal(HERO_VERSION, "0.9.0");
+  assert.equal(HERO_VERSION, "0.9.1");
   assert.equal(archetypeFor(2, 3), "brute");
   assert.equal(archetypeFor(1, 2), "skirmisher");
   const wave = spawnWave(3);
@@ -201,5 +201,5 @@ test("perf: drs target, render scale, substeps, label", () => {
   for (let i = 0; i < 6; i++) stepHero(b, { ...NO_HERO_INPUT, moveX: 1 }, 0.1 / 6);
   assert.ok(Math.abs(a.time - b.time) < 1e-9);
   assert.match(heroPerfLabel({ emaMs: 50, scale: 0.5, w: 960, h: 540, software: true, present: "shm" }), /20 fps.*50\.0ms.*0\.50.*960x540.*software.*shm/);
-  assert.equal(HERO_VERSION, "0.9.0");
+  assert.equal(HERO_VERSION, "0.9.1");
 });

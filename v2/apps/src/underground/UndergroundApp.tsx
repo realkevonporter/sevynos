@@ -241,6 +241,13 @@ export function UndergroundApp(): React.ReactElement {
   const displayRef = React.useRef(readDisplayInfo());
   const presentRectRef = React.useRef("");
   const layoutRef = React.useRef<{ x: number; y: number } | null>(null);
+  // Render-failure backoff + degrade: a crashing daemon must
+  // not be hammered with the full Hartford static payload
+  // every 16ms tick (that kept Underground dark / refused).
+  const renderFailRef = React.useRef(0);
+  const nextRenderTickRef = React.useRef(0);
+  const renderScaleRef = React.useRef(0.75);
+  const renderEmaRef = React.useRef(0);
 
   const roamRef = React.useRef<RoamState | null>(null);
   const hartfordRef = React.useRef<HartfordState | null>(null);
@@ -929,47 +936,14 @@ export function UndergroundApp(): React.ReactElement {
       }
 
       // Render frame.
-      const { width: w, height: h } = sizeRef.current;
-      if (surfaceRef.current.wgpu && w > 0 && h > 0) {
+      const { width: fullW, height: fullH } = sizeRef.current;
+      const w = Math.max(320, Math.floor(fullW * renderScaleRef.current));
+      const h = Math.max(240, Math.floor(fullH * renderScaleRef.current));
+      if (surfaceRef.current.wgpu && fullW > 0 && fullH > 0 && tickCount >= nextRenderTickRef.current) {
         try {
-          const layout = layoutRef.current;
-          if (layout) {
-            const rect = {
-              x: Math.round(layout.x),
-              y: Math.round(layout.y),
-              w: Math.round(w),
-              h: Math.round(h),
-            };
-            const rectKey = JSON.stringify(rect);
-            if (rectKey !== presentRectRef.current) {
-              const first = presentRectRef.current === "";
-              presentRectRef.current = rectKey;
-              try {
-                const reply = Sevyn.gamePresent(
-                  JSON.stringify(
-                    first || presentRef.current !== "direct"
-                      ? { action: "start", rect }
-                      : { action: "move", rect, sizeChanged: true },
-                  ),
-                );
-                if (reply.ok) {
-                  presentRef.current = "direct";
-                  setPresentText("Present: direct swapchain (Genesis adoption, vsync)");
-                } else {
-                  presentRef.current = "shm";
-                  setPresentText(
-                    "Present: SHM fallback — " + (reply.error ?? "direct present unavailable"),
-                  );
-                }
-              } catch (e) {
-                presentRef.current = "shm";
-                setPresentText(
-                  "Present: SHM fallback — " +
-                    (e instanceof Error ? e.message : String(e)),
-                );
-              }
-            }
-          }
+          // SHM only (direct present regressed Hero on GF65;
+          // Underground never proved it). Re-enable behind
+          // daemon/host version gate + device proof.
           const center = staticCenterRef.current;
           const staticId =
             currentScreen === "hartford" ? HARTFORD_STATIC_ID : STATIC_ID;
@@ -980,7 +954,7 @@ export function UndergroundApp(): React.ReactElement {
             (currentScreen !== "hartford" &&
               Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38);
           const quality = career.wetQuality ?? 1;
-          const tier = qualityTier(quality);
+          const tier = Math.max(0, qualityTier(quality) - renderFailRef.current);
           const driving = currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford";
           // Previous camera for the velocity buffer: the world
           // smears, the car (moving with the camera) stays
@@ -1075,9 +1049,17 @@ export function UndergroundApp(): React.ReactElement {
               : undefined,
             staticId,
           );
+          const renderStart = Date.now();
           const reply = Sevyn.gameRender(SURFACE_ID, payload);
+          const roundtrip = Math.max(1, Date.now() - renderStart);
+          renderEmaRef.current = renderEmaRef.current === 0 ? roundtrip : renderEmaRef.current * 0.85 + roundtrip * 0.15;
+          if (reply.ok && tickCount % 15 === 0) {
+            if (renderEmaRef.current > 50) renderScaleRef.current = Math.max(0.5, renderScaleRef.current * 0.9);
+            else if (renderEmaRef.current < 25 && renderScaleRef.current < 1) renderScaleRef.current = Math.min(1, renderScaleRef.current + 0.02);
+          }
           if (tickCount % 120 === 1) setWorldText(worldLabel(reply));
           if (reply.ok) {
+            renderFailRef.current = 0;
             staticDirtyRef.current = false;
             staticIdRef.current = staticId;
             staticCenterRef.current = { x: focusVehicle.x, z: focusVehicle.z };
@@ -1088,12 +1070,16 @@ export function UndergroundApp(): React.ReactElement {
             // fails fast each tick and recovers on return.
             setSurface({ wgpu: true, label: "Game service restarting…" });
             setPresentText("Present: restarting sevyn-gamed…");
+            renderFailRef.current = Math.min(3, renderFailRef.current + 1);
+            nextRenderTickRef.current = tickCount + Math.min(300, 30 * 2 ** renderFailRef.current);
             presentRectRef.current = "";
             staticDirtyRef.current = true;
           } else if (!reply.ok) {
             const label = surfaceLabel(reply);
             setSurface({ wgpu: false, label });
             setPresentText("Present: unavailable — " + label);
+            renderFailRef.current = Math.min(3, renderFailRef.current + 1);
+            nextRenderTickRef.current = tickCount + Math.min(300, 30 * 2 ** renderFailRef.current);
             presentRectRef.current = "";
           }
           // Adaptive profile cache (~every 5 s): resolve the
