@@ -67,12 +67,12 @@ const RN_EXPORTS = {
       "host TextClipboard/Wayland selection (F+S); S off-host in-process with loud warning; image clipboard loud-unsupported",
   },
   DevMenu: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "real menu registry; show via host notify, loud without host",
   },
   DevSettings: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "real addMenuItem registry; reload via host verb or loud",
   },
   DeviceEventEmitter: {
     status: "real",
@@ -92,8 +92,8 @@ const RN_EXPORTS = {
       "P3: real JS drawer (ref open/close, scrim, position/width, callbacks); no edge-swipe gesture or keyboardDismissMode",
   },
   DynamicColorIOS: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "resolves light/dark against live Appearance scheme",
   },
   Easing: {
     status: "real",
@@ -128,8 +128,8 @@ const RN_EXPORTS = {
       "P3: toolbar above keyboard while visible; nativeID per-input association not enforced",
   },
   InteractionManager: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "real handle queue, runAfterInteractions promise/cancel, deadline",
   },
   Keyboard: {
     status: "partial",
@@ -151,8 +151,8 @@ const RN_EXPORTS = {
       "P1: sevyn open registry on Fabric + shim; url events/initial URL poll 3s; needs cli.exec on host; sendIntent rejects Unsupported (iOS semantics)",
   },
   LogBox: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "real ignore patterns/all, console install filter",
   },
   Modal: {
     status: "real",
@@ -198,8 +198,8 @@ const RN_EXPORTS = {
     limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
   },
   PlatformColor: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "SevynOS system color table resolved by scheme; unknown loud",
   },
   Pressable: {
     status: "real",
@@ -210,8 +210,8 @@ const RN_EXPORTS = {
     limits: "P3: determinate bar + indeterminate sweep; Horizontal style only",
   },
   PushNotificationIOS: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "local via host notify + permissions; remote registration rejects loud (no push service)",
   },
   ReactNativeVersion: {
     status: "real",
@@ -240,8 +240,8 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   Settings: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "get/set/watchKeys/clearWatch store, host persist when verb present",
   },
   Share: {
     status: "partial",
@@ -264,7 +264,7 @@ const RN_EXPORTS = {
   },
   Systrace: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits: "real in-memory trace ring begin/end/async/counter + dump",
   },
   Text: {
     status: "partial",
@@ -323,8 +323,8 @@ const RN_EXPORTS = {
       "P1 border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects), shadow/elevation/boxShadow layered alpha, per-corner radii in R+F mount and both painters; inset boxShadow not painted, dashed corners square",
   },
   VirtualViewMode: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "Hidden/Visible constants",
   },
   VirtualizedList: {
     status: "real",
@@ -353,8 +353,8 @@ const RN_EXPORTS = {
     limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
   },
   processColor: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "hex/rgb/rgba to ARGB int; unparseable loud",
   },
   registerCallableModule: {
     status: "partial",
@@ -457,12 +457,12 @@ const TURBO_SPECS = {
   },
   Clipboard: { status: "real", limits: "host TextClipboard/Wayland selection" },
   DevMenu: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "partial",
+    limits: "real menu registry; show via host notify, loud without host",
   },
   DevSettings: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "partial",
+    limits: "real addMenuItem registry; reload via host verb or loud",
   },
   DeviceInfo: { status: "partial", limits: "Dimensions constants only" },
   ExceptionsManager: {

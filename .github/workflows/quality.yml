@@ -876,6 +876,8 @@ jobs:
         run: node v2/app-build/test-rn-inventory.js
       - name: Run the RN P3 modules test (a11y/LayoutAnimation/Vibration/Toast/Permissions/BackHandler/I18n/codegen/Animated/PanResponder/Clipboard, both shim copies)
         run: node v2/app-build/test-rn-p3-modules.js
+      - name: Run the RN completion test (InteractionManager/Settings/LogBox/colors/DevSettings/Systrace/Push, both copies)
+        run: node v2/app-build/test-rn-complete.js
       - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)
         run: node v2/tokrah/shim/test-stub-appearance.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)
