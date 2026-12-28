@@ -5617,6 +5617,11 @@ void RnHost::publishWindowMetrics(jsi::Runtime& rt) {
     io.setProperty(rt, "left", insets.left);
     io.setProperty(rt, "right", insets.right);
     sevyn.setProperty(rt, "safeAreaInsets", io);
+    // Fabric SafeAreaView pads children in the mount (Track F).
+    if (fabric_)
+      fabric_->setSafeAreaInsets(
+          (float)insets.top, (float)insets.right, (float)insets.bottom,
+          (float)insets.left);
     sevyn.setProperty(rt, "windowFullscreen", windowFullscreen_);
     sevyn.setProperty(rt, "windowActive", windowActive_);
   } catch (const jsi::JSError& e) {

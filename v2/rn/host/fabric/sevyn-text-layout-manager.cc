@@ -7,6 +7,7 @@
 #include <react/renderer/textlayoutmanager/TextMeasurementRounding.h>
 
 #include "common.h"
+#include "sevyn-dynamic-color.h"
 #include "sevyn-typography.h"
 
 namespace sevyn::fabric {
@@ -71,7 +72,9 @@ size_t utf8Floor(const std::string& text, size_t n) {
   return n;
 }
 uint32_t colorToRgba(facebook::react::Color color) {
-  uint32_t argb = static_cast<uint32_t>(color);
+  // Paint-time dynamic/platform colour resolution (see
+  // sevyn-dynamic-color.h): text colour flips with the scheme.
+  uint32_t argb = resolveDynamicColor(static_cast<uint32_t>(color));
   return (((argb >> 16) & 0xff) << 24) | (((argb >> 8) & 0xff) << 16) |
       ((argb & 0xff) << 8) | ((argb >> 24) & 0xff);
 }

@@ -154,6 +154,15 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   providerRegistry.add(concreteComponentDescriptorProvider<SevynActivityIndicatorComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SevynPullToRefreshComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SevynAndroidSwipeRefreshComponentDescriptor>());
+  // Track F: the remaining vendored core components with no
+  // Fabric descriptor (Drawer/Progress/InputAccessory/
+  // DebuggingOverlay/VirtualView) — same SevynOS-owned pattern.
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynDrawerLayoutComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynProgressBarComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynInputAccessoryComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynDebuggingOverlayComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynVirtualViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynVirtualViewExperimentalComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -1539,7 +1548,64 @@ FabricRuntime::FabricRuntime(
                 impl->delegate->setSwitchNativeValue(tag, flag);
             }
           }
-          else
+          else if (
+              command == "openDrawer" || command == "closeDrawer") {
+            if (impl->delegate)
+              impl->delegate->setDrawerOpen(tag, command == "openDrawer");
+          } else if (
+              command == "highlightElements" ||
+              command == "highlightTraceUpdates" ||
+              command == "clearElementsHighlights") {
+            // DebuggingOverlay commands (Track F).
+            if (impl->delegate) {
+              if (command == "clearElementsHighlights") {
+                impl->delegate->clearOverlayHighlights(tag);
+              } else {
+                std::vector<SevynMount::OverlayRect> rects;
+                auto num = [](const folly::dynamic& v, const char* key) {
+                  auto it = v.find(key);
+                  return it != v.items().end() && it->second.isNumber()
+                      ? (float)it->second.asDouble()
+                      : 0.0f;
+                };
+                if (args.isArray() && args.size() >= 1 &&
+                    args[0].isArray()) {
+                  for (const auto& item : args[0]) {
+                    if (!item.isObject())
+                      continue;
+                    SevynMount::OverlayRect rect;
+                    if (command == "highlightTraceUpdates") {
+                      auto rectIt = item.find("rectangle");
+                      if (rectIt == item.items().end() ||
+                          !rectIt->second.isObject())
+                        continue;
+                      rect.x = num(rectIt->second, "x");
+                      rect.y = num(rectIt->second, "y");
+                      rect.w = num(rectIt->second, "width");
+                      rect.h = num(rectIt->second, "height");
+                      auto colorIt = item.find("color");
+                      if (colorIt != item.items().end() &&
+                          colorIt->second.isNumber()) {
+                        uint32_t argb =
+                            (uint32_t)(int64_t)colorIt->second.asDouble();
+                        rect.color = ((argb >> 16 & 0xff) << 24) |
+                            ((argb >> 8 & 0xff) << 16) |
+                            ((argb & 0xff) << 8) | (argb >> 24 & 0xff);
+                      }
+                    } else {
+                      rect.x = num(item, "x");
+                      rect.y = num(item, "y");
+                      rect.w = num(item, "width");
+                      rect.h = num(item, "height");
+                    }
+                    rects.push_back(rect);
+                  }
+                }
+                impl->delegate->setOverlayHighlights(
+                    tag, std::move(rects));
+              }
+            }
+          } else
             handleTextInputCommand(*impl, tag, command, args);
         } catch (const std::exception& e) {
           logLine("SEVYN_FABRIC command failed: %s", e.what());
@@ -1653,6 +1719,12 @@ void FabricRuntime::induceBeat() {
   }
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
+}
+
+void FabricRuntime::setSafeAreaInsets(
+    float top, float right, float bottom, float left) {
+  if (impl_ && impl_->delegate)
+    impl_->delegate->setSafeAreaInsets(top, right, bottom, left);
 }
 
 void FabricRuntime::drainExecutorQueue(facebook::jsi::Runtime& runtime) {

@@ -342,6 +342,15 @@ target_compile_options(react_featureflags PRIVATE -Wno-error=pragmas)
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/debug react_renderer_debug) # react_renderer_debug
 add_subdirectory(${REACT_COMMON_DIR}/react/utils react_utils) # react_utils
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/graphics react_renderer_graphics) # react_renderer_graphics
+# Paint-time dynamic/platform colours: shadow the vendored cxx
+# PlatformColorParser.h (transparent black for every platform
+# colour object) with the SevynOS parser in include/, the same
+# platform-layer replacement iOS/Android ship. BEFORE so it wins
+# over platform/cxx in every target that includes propsConversions;
+# the fabric dir itself rides along for sevyn-dynamic-color.h.
+target_include_directories(react_renderer_graphics BEFORE PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR})
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/mapbuffer react_renderer_mapbuffer) # react_renderer_mapbuffer
 # Host accommodation: MapBuffer.cpp:188 compares `curLen + sizeof(...)`
 # (size_t) against an int32_t length under -Werror=sign-compare. Both

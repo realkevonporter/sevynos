@@ -212,6 +212,147 @@ const DEFAULT_PRIORITY = 2;
 let currentUpdatePriority = DEFAULT_PRIORITY;
 
 // ---------------------------------------------------------------- styles
+// Paint-time dynamic/platform colours (Track F): DynamicColorIOS /
+// PlatformColor markers ({dynamic:{...}} / {semantic:[...]})
+// resolve HERE, when style is read for paint/layout, against the
+// live scheme — a light/dark flip recolours on the next present
+// with no JS re-render (the Fabric mount does the same via its
+// sentinel table). Semantic table mirrors rn-complete.js
+// PLATFORM_COLORS/ANDROID_COLORS and sevyn-dynamic-color.h.
+const PAINT_PLATFORM_COLORS = {
+  label: ["#000000", "#ffffff"],
+  secondaryLabel: ["#3c3c4399", "#ebebf599"],
+  systemBackground: ["#ffffff", "#000000"],
+  secondarySystemBackground: ["#f2f2f7", "#1c1c1e"],
+  systemBlue: ["#007aff", "#0a84ff"],
+  systemRed: ["#ff3b30", "#ff453a"],
+  systemGreen: ["#34c759", "#30d158"],
+  separator: ["#3c3c434a", "#54545899"],
+  tertiaryLabel: ["#3c3c434d", "#ebebf54d"],
+  quaternaryLabel: ["#3c3c432e", "#ebebf52e"],
+  placeholderText: ["#3c3c434d", "#ebebf54d"],
+  tertiarySystemBackground: ["#ffffff", "#2c2c2e"],
+  systemGroupedBackground: ["#f2f2f7", "#000000"],
+  secondarySystemGroupedBackground: ["#ffffff", "#1c1c1e"],
+  tertiarySystemGroupedBackground: ["#f2f2f7", "#2c2c2e"],
+  systemFill: ["#78788033", "#7878805c"],
+  secondarySystemFill: ["#78788029", "#78788052"],
+  tertiarySystemFill: ["#7676801f", "#7676803d"],
+  quaternarySystemFill: ["#74748014", "#7676802e"],
+  systemGray: ["#8e8e93", "#8e8e93"],
+  systemGray2: ["#aeaeb2", "#636366"],
+  systemGray3: ["#c7c7cc", "#48484a"],
+  systemGray4: ["#d1d1d6", "#3a3a3c"],
+  systemGray5: ["#e5e5ea", "#2c2c2e"],
+  systemGray6: ["#f2f2f7", "#1c1c1e"],
+  systemOrange: ["#ff9500", "#ff9f0a"],
+  systemYellow: ["#ffcc00", "#ffd60a"],
+  systemTeal: ["#5ac8fa", "#64d2ff"],
+  systemIndigo: ["#5856d6", "#5e5ce6"],
+  systemPurple: ["#af52de", "#bf5af2"],
+  systemPink: ["#ff2d55", "#ff375f"],
+  link: ["#007aff", "#0a84ff"],
+  opaqueSeparator: ["#c6c6c8", "#38383a"],
+  "@android:color/white": ["#ffffff", "#ffffff"],
+  "@android:color/black": ["#000000", "#000000"],
+  "@android:color/transparent": ["transparent", "transparent"],
+  "@android:color/background_dark": ["#000000", "#000000"],
+  "@android:color/background_light": ["#ffffff", "#ffffff"],
+  "@android:color/primary_text_light": ["#000000", "#ffffff"],
+  "@android:color/primary_text_dark": ["#ffffff", "#ffffff"],
+  "@android:color/secondary_text_light": ["#3c3c4399", "#ebebf599"],
+  "@android:color/holo_blue_bright": ["#00ddff", "#00ddff"],
+  "@android:color/holo_blue_light": ["#33b5e5", "#33b5e5"],
+  "@android:color/holo_blue_dark": ["#0099cc", "#0099cc"],
+  "@android:color/holo_green_light": ["#99cc00", "#99cc00"],
+  "@android:color/holo_green_dark": ["#669900", "#669900"],
+  "@android:color/holo_red_light": ["#ff4444", "#ff4444"],
+  "@android:color/holo_red_dark": ["#cc0000", "#cc0000"],
+  "@android:color/holo_orange_light": ["#ffbb33", "#ffbb33"],
+  "@android:color/holo_orange_dark": ["#ff8800", "#ff8800"],
+};
+let paintScheme = "light";
+let paintHighContrast = false;
+let paintSchemeCheckedAt = 0;
+function paintDarkScheme() {
+  const now = Date.now();
+  if (now - paintSchemeCheckedAt < 1000) return paintScheme === "dark";
+  paintSchemeCheckedAt = now;
+  try {
+    const h = typeof Sevyn !== "undefined" ? Sevyn : null;
+    if (h && (h.colorScheme === "dark" || h.colorScheme === "light"))
+      paintScheme = h.colorScheme;
+    else if (h && typeof h.exec === "function") {
+      const m = String(h.exec("sevyn settings get mode")).match(
+        /mode=(dark|light)/,
+      );
+      if (m) paintScheme = m[1];
+    }
+    if (h && typeof h.accessibilityHighContrast === "boolean")
+      paintHighContrast = h.accessibilityHighContrast;
+    else if (h && typeof h.exec === "function") {
+      const m = String(
+        h.exec("sevyn settings get accessibilityHighContrast"),
+      ).match(/accessibilityHighContrast=([01])/);
+      if (m) paintHighContrast = m[1] === "1";
+    }
+  } catch (e) {}
+  return paintScheme === "dark";
+}
+let paintSchemeTimer = null;
+function watchPaintScheme() {
+  // First dynamic colour arms a 1s scheme poll: a flip
+  // re-presents the retained tree (presentRoot re-reads styles,
+  // so markers resolve to the new scheme) with no JS re-render.
+  if (paintSchemeTimer || typeof setInterval !== "function") return;
+  let last = paintDarkScheme();
+  paintSchemeTimer = setInterval(() => {
+    paintSchemeCheckedAt = 0;
+    const dark = paintDarkScheme();
+    if (dark !== last) {
+      last = dark;
+      if (typeof presentRoot === "function") presentRoot();
+    }
+  }, 1000);
+  if (paintSchemeTimer && typeof paintSchemeTimer.unref === "function")
+    paintSchemeTimer.unref();
+}
+function resolvePaintColor(color) {
+  if (!color || typeof color !== "object") return color;
+  watchPaintScheme();
+  const dark = paintDarkScheme();
+  if (color.dynamic) {
+    const d = color.dynamic;
+    const chain = paintHighContrast
+      ? dark
+        ? [d.highContrastDark, d.dark, d.highContrastLight, d.light]
+        : [d.highContrastLight, d.light, d.highContrastDark, d.dark]
+      : dark
+        ? [d.dark, d.light]
+        : [d.light, d.dark];
+    for (const pick of chain)
+      if (pick != null) return resolvePaintColor(pick);
+    return undefined;
+  }
+  const names = color.semantic || color.resource_paths;
+  if (Array.isArray(names)) {
+    for (const name of names) {
+      const entry = PAINT_PLATFORM_COLORS[name];
+      if (entry) return dark ? entry[1] : entry[0];
+    }
+    if (color.fallback != null) return resolvePaintColor(color.fallback);
+    return undefined;
+  }
+  return color;
+}
+const PAINT_COLOR_KEYS = [
+  "color", "backgroundColor", "borderColor", "borderTopColor",
+  "borderBottomColor", "borderLeftColor", "borderRightColor",
+  "borderStartColor", "borderEndColor", "shadowColor",
+  "textShadowColor", "textDecorationColor", "tintColor",
+  "overlayColor", "placeholderTextColor", "selectionColor",
+  "cursorColor", "underlineColorAndroid",
+];
 function flattenStyle(style) {
   if (style == null) return {};
   if (Array.isArray(style)) {
@@ -219,7 +360,18 @@ function flattenStyle(style) {
     for (const s of style) Object.assign(out, flattenStyle(s));
     return out;
   }
-  return style;
+  // Resolve dynamic/platform colour markers at paint time; copy
+  // only when a marker is present (the common path stays
+  // allocation-free and identity-stable).
+  let resolved = null;
+  for (const key of PAINT_COLOR_KEYS) {
+    const value = style[key];
+    if (value && typeof value === "object") {
+      if (!resolved) resolved = Object.assign({}, style);
+      resolved[key] = resolvePaintColor(value);
+    }
+  }
+  return resolved || style;
 }
 
 // ------------------------------------------------------------ box paint

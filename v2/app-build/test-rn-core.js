@@ -342,23 +342,25 @@ async function runSuite(label, RN) {
 
   // ---- DynamicColorIOS / PlatformColor
   check(
-    at("DynamicColorIOS light"),
-    RN.DynamicColorIOS({ light: "#fff", dark: "#000" }) === "#fff",
+    at("DynamicColorIOS marker"),
+    RN.DynamicColorIOS({ light: "#fff", dark: "#000" }).dynamic.light ===
+      "#fff",
   );
   check(
-    at("DynamicColorIOS one-sided fallback"),
-    RN.DynamicColorIOS({ dark: "#000" }) === "#000",
+    at("DynamicColorIOS one-sided marker"),
+    RN.DynamicColorIOS({ dark: "#000" }).dynamic.dark === "#000",
   );
   assert.throws(() => RN.DynamicColorIOS({}), /light, dark/);
   passed++;
-  check(at("PlatformColor label"), typeof RN.PlatformColor("label") === "string");
+  check(at("PlatformColor label"), RN.PlatformColor("label").semantic[0] === "label");
   check(
     at("PlatformColor fallback list"),
-    typeof RN.PlatformColor("nope", "systemBlue") === "string",
+    RN.PlatformColor("nope", "systemBlue").semantic.length === 2,
   );
   check(
     at("PlatformColor android name"),
-    RN.PlatformColor("@android:color/white") === "#ffffff",
+    RN.PlatformColor("@android:color/white").semantic[0] ===
+      "@android:color/white",
   );
   assert.throws(() => RN.PlatformColor("nope"), /unknown SevynOS system color/);
   passed++;
