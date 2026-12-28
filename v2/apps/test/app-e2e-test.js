@@ -359,25 +359,21 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   const row0 = highlightRowY();
   assert.ok(findHighlights().length >= 1, "match highlighted while find has focus");
 
-  // Enter cycles to the next match (row 1), then wraps to the first.
+  // Enter cycles to the next match (a later row — how many visual
+  // rows down depends on the mock's intrinsic editor width and
+  // wrap, so assert the move, not an exact row), then wraps to
+  // the first.
   pressEnter();
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("2 of 2"), "count advanced");
-  assert.equal(
-    Math.round(highlightRowY()),
-    Math.round(row0 + 13 * 1.23),
-    "second match selected, one row down",
-  );
+  const row1 = highlightRowY();
+  assert.ok(row1 > row0, "second match selected, below the first");
   pressEnter();
   assert.equal(highlightRowY(), row0, "Enter wrapped to the first match");
 
   // Shift+Enter goes back to the previous match.
   pressShiftEnter();
-  assert.equal(
-    Math.round(highlightRowY()),
-    Math.round(row0 + 13 * 1.23),
-    "Shift+Enter went back",
-  );
+  assert.equal(highlightRowY(), row1, "Shift+Enter went back");
 
   // A query with no match is reported honestly: the count says so
   // and the selection does not move.
@@ -386,8 +382,8 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("No matches"), "no-match reported");
   assert.equal(
-    Math.round(highlightRowY()),
-    Math.round(row0 + 13 * 1.23),
+    highlightRowY(),
+    row1,
     "no match leaves the selection untouched",
   );
 
@@ -404,7 +400,10 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   type("x");
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
-    texts.some((t) => t.includes("buy milk again\nx")),
+    // The painted display wraps at the mock editor width, so the
+    // last logical line may break mid-phrase; the x landing after
+    // the note's trailing newline is the assertion.
+    texts.some((t) => t.includes("again") && t.endsWith("\nx")),
     "typing after Esc went back into the note",
   );
 

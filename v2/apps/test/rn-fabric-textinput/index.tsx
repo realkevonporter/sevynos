@@ -57,9 +57,12 @@ function App(): React.ReactElement {
       <Text style={{ marginTop: 8, fontSize: 16, color: "#111827" }}>
         Submitted: {submitted}
       </Text>
-      {/* Notes scroll fix: a multiline field taller than its
-          content — the headless scroll input over it must move its
-          own offset and fire onScroll. */}
+      {/* Notes scroll fix: a flex-sized multiline field (the Notes
+          editor shape — flex:1, padding, no fixed height; layer 2
+          replaced the fixed height:120 probe, which never proved
+          the flex frame stays bounded) whose content is taller
+          than its frame — the headless scroll input over it must
+          move its own offset and fire onScroll. */}
       <TextInput
         value={note}
         onChangeText={setNote}
@@ -68,10 +71,11 @@ function App(): React.ReactElement {
           setNoteScroll(Math.round(e.nativeEvent.contentOffset.y))
         }
         style={{
-          height: 120,
+          flex: 1,
+          minHeight: 0,
           marginTop: 16,
           backgroundColor: "#ffffff",
-          padding: 12,
+          padding: 16,
           fontSize: 16,
         }}
       />

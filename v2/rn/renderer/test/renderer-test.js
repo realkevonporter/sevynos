@@ -916,15 +916,19 @@ check("TextInput selection: drag-select across wrapped rows in a multiline input
   // Note value "aaaa bbbb cccc dddd\npasted\nline", wrapped at
   // 120px (8.49px/char): row 0 "aaaa bbbb cccc" [0,14), row 1
   // "dddd" [15,19), row 2 "pasted" [20,26), row 3 "line" [27,31).
-  // Line height 16 x 1.23 = 19.68px.
+  // Line height 16 x 1.23 = 19.68px. The paste above revealed the
+  // caret at the end, so the 64px field is scrolled by
+  // 4*19.68-64 = 14.72px: row 0's visible strip is the top ~5px
+  // and row 1 sits at y+5..y+25. The press/move points below are
+  // in that scrolled space — the click must map through scrollY.
   const hit = hitRect(64, "#312e81");
   const note = inputInstByPlaceholder("type a note");
   const noteSelection = () => selectionOf(note);
-  pressAt(hit.x + 2 * 8.49, hit.y + 10, 0x110, hit.nodeId);
+  pressAt(hit.x + 2 * 8.49, hit.y + 2, 0x110, hit.nodeId);
   assert.deepEqual(noteSelection(), { start: 2, end: 2, caret: 2 });
-  moveTo(hit.x + 2 * 8.49, hit.y + 30); // row 1, char 17
+  moveTo(hit.x + 2 * 8.49, hit.y + 22); // row 1, char 17
   assert.deepEqual(noteSelection(), { start: 2, end: 17, caret: 17 });
-  releaseAt(hit.x + 2 * 8.49, hit.y + 30, 0x110);
+  releaseAt(hit.x + 2 * 8.49, hit.y + 22, 0x110);
   assert.deepEqual(noteSelection(), { start: 2, end: 17, caret: 17 });
   assert.equal(highlights().length, 2, "one highlight rect per covered row");
 });
@@ -1546,6 +1550,191 @@ check("ScrollView: a point outside it does not scroll it", () => {
     "vertical wheel on a horizontal scroller is a no-op",
   );
   renderer.update(h(ScrollApp));
+});
+
+// Restore the shell tree for a clean end state.
+renderer.update(h(App));
+
+// --- Multiline TextInput scroll (Notes scroll layer 2) -----------------
+// Notes is a reconciler app (App.tsx imports sevyn-renderer), so the
+// Fabric host multiline fix (#816, fixed-height probe) never ran for
+// it: scrollAt only knew ScrollViews and the paint had no vertical
+// offset. This is the flex-sized probe #816 missed — the exact Notes
+// editor shape: bounded parent, header, flex:1 multiline TextInput
+// with padding 16 and NO fixed height, holding a 30-line note.
+const NOTE_LINES = Array.from(
+  { length: 30 },
+  (_, i) => "note line " + (i + 1),
+).join("\n");
+const noteScrollEvents = [];
+let flexNoteValue = "";
+function FlexNoteApp() {
+  const [note, setNote] = React.useState(NOTE_LINES);
+  flexNoteValue = note;
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+    h("View", { style: { height: 72, backgroundColor: "#1f2937" } }),
+    h("TextInput", {
+      value: note,
+      onChangeText: setNote,
+      placeholder: "Start writing...",
+      multiline: true,
+      autoFocus: true,
+      onScroll: (e) => noteScrollEvents.push(e.nativeEvent),
+      style: {
+        flex: 1,
+        minHeight: 0,
+        padding: 16,
+        backgroundColor: "#030712",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+function flexNoteInst() {
+  return inputInstByPlaceholder("Start writing...");
+}
+function flexNoteTextOp() {
+  return lastPresent().ops.find(
+    (o) => o.type === "text" && String(o.text).includes("note"),
+  );
+}
+function noteWheel(dy) {
+  Sevyn._handlers.scroll({ x: 50, y: 300, dx: 0, dy });
+}
+
+renderer.update(h(FlexNoteApp));
+
+check("Notes flex editor: frame stays bounded, starts at top, thumb shows", () => {
+  const inst = flexNoteInst();
+  assert.ok(inst, "editor instance exists");
+  const l = Sevyn.yogaGetLayout(inst.yogaId);
+  assert.equal(l.height, 428, "flex frame is the space under the header");
+  assert.ok(
+    inst.contentHeight > l.height,
+    "content is taller than the frame (there is something to scroll)",
+  );
+  assert.equal(inst.scrollY, 0, "a long note opens at the top");
+  const text = flexNoteTextOp();
+  assert.ok(text, "note text painted");
+  assert.equal(text.y, 72 + 16, "text starts inside the top padding");
+  assert.ok(
+    lastPresent().ops.some((o) => o.type === "rect" && o.color === "#8e8e9388"),
+    "scrollbar thumb painted",
+  );
+});
+
+check("Notes flex editor: wheel scrolls the note and fires onScroll", () => {
+  const before = flexNoteTextOp().y;
+  noteWheel(120);
+  noteWheel(120);
+  const inst = flexNoteInst();
+  assert.equal(inst.scrollY, 240, "two wheel steps moved the offset");
+  assert.equal(flexNoteTextOp().y, before - 240, "painted text shifted up");
+  const last = noteScrollEvents[noteScrollEvents.length - 1];
+  assert.ok(last, "onScroll fired");
+  assert.equal(last.contentOffset.y, 240);
+  assert.equal(last.layoutMeasurement.height, 428);
+  assert.ok(last.contentSize.height > 428, "contentSize taller than frame");
+});
+
+check("Notes flex editor: wheel clamps at both edges", () => {
+  noteWheel(100000);
+  const inst = flexNoteInst();
+  const max = inst.contentHeight - 428;
+  assert.equal(inst.scrollY, max, "clamped at the content edge");
+  noteWheel(-100000);
+  assert.equal(inst.scrollY, 0, "clamped back at the top");
+});
+
+check("Notes flex editor: typing and Enter reveal the caret", () => {
+  // autoFocus put the caret at the end of the note, below the fold;
+  // the field opened at the top, so typing must scroll the caret
+  // into view instead of editing invisibly.
+  const inst = flexNoteInst();
+  assert.equal(inst.scrollY, 0);
+  key(30); // 'a' at the end of the note
+  assert.ok(flexNoteValue.endsWith("a"), "typed at the caret");
+  const max = inst.contentHeight - 428;
+  assert.ok(inst.scrollY > 0, "typing scrolled toward the caret");
+  assert.ok(inst.scrollY <= max, "scroll within bounds");
+  let c = caret();
+  assert.ok(c, "caret painted");
+  assert.ok(c.y >= 72 && c.y < 500, "caret inside the frame, got " + c.y);
+  key(28); // Enter inserts a newline at the caret
+  assert.ok(flexNoteValue.endsWith("a\n"), "Enter inserted a newline");
+  c = caret();
+  assert.ok(c && c.y >= 72 && c.y < 500, "caret still visible after Enter");
+});
+
+check("Notes flex editor: wheel away from the caret sticks", () => {
+  const inst = flexNoteInst();
+  noteWheel(-120);
+  const after = inst.scrollY;
+  renderer._presentRoot();
+  assert.equal(inst.scrollY, after, "repaint does not snap back to the caret");
+});
+
+check("Notes flex editor: drag-select past the bottom edge autoscrolls", () => {
+  const inst = flexNoteInst();
+  noteWheel(-100000);
+  assert.equal(inst.scrollY, 0);
+  const hit = hitRect(428, "#030712");
+  pressAt(20, 100, 0x110, hit.nodeId);
+  moveTo(20, 520); // below the frame's bottom edge
+  moveTo(20, 520);
+  assert.ok(inst.scrollY > 0, "drag autoscrolled, scrollY=" + inst.scrollY);
+  const sel = selectionOf(inst);
+  assert.ok(sel.end > sel.start, "selection extended while autoscrolling");
+  releaseAt(20, 520, 0x110);
+});
+
+check("multiline fixed-height field still scrolls internally", () => {
+  const events = [];
+  let fixedNoteValue = NOTE_LINES;
+  function FixedNoteApp() {
+    return h(
+      "View",
+      { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+      h("TextInput", {
+        value: fixedNoteValue,
+        onChangeText: (v) => {
+          fixedNoteValue = v;
+        },
+        placeholder: "fixed note",
+        multiline: true,
+        onScroll: (e) => events.push(e.nativeEvent.contentOffset.y),
+        style: {
+          width: 300,
+          height: 120,
+          padding: 12,
+          backgroundColor: "#030712",
+          fontSize: 16,
+          color: "#ffffff",
+        },
+      }),
+    );
+  }
+  renderer.update(h(FixedNoteApp));
+  const inst = inputInstByPlaceholder("fixed note");
+  Sevyn._handlers.scroll({ x: 100, y: 60, dx: 0, dy: 120 });
+  assert.equal(inst.scrollY, 120, "fixed-height field scrolled");
+  assert.deepEqual(events, [120], "onScroll fired with the offset");
+  // An external value change (a toolbar edit) keeps the offset,
+  // clamped — it must not jump to the top. Apps that swap
+  // documents key the field by session to start at the top.
+  fixedNoteValue = Array.from(
+    { length: 30 },
+    (_, i) => "other line " + (i + 1),
+  ).join("\n");
+  renderer.update(h(FixedNoteApp));
+  assert.equal(
+    inputInstByPlaceholder("fixed note").scrollY,
+    120,
+    "external value change keeps the scroll offset",
+  );
 });
 
 // Restore the shell tree for a clean end state.
