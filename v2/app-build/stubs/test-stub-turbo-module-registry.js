@@ -225,54 +225,76 @@ async function main() {
     });
     assert.deepEqual(sevyn._mapCalls[0], ["setCamera", 7, 17.98, -76.79, 12]);
   });
-  check("half-built SevynMaps falls back to the no-op Proxy", () => {
+  await checkAsync("half-built SevynMaps falls back to loud unsupported", async () => {
     globalThis.Sevyn = {
       getTurboModule: (name) =>
         name === "SevynMaps" ? { setCamera: () => true } : undefined,
     };
     const maps = registry.getEnforcing("SevynMaps");
-    // The Proxy answers every method with a no-op function; the
-    // half-built host object would have returned true above.
-    assert.equal(maps.setCamera(7, 0, 0, 0, 0, 0), undefined);
+    // Classified partial: method calls reject loudly, never fake
+    // success; the half-built host object would have returned true.
+    await assert.rejects(
+      () => maps.setCamera(7, 0, 0, 0, 0, 0),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
     globalThis.Sevyn = sevyn;
   });
 
-  // --- without a host: the old no-op behaviour is preserved -------------
+  // --- without a host: loud unsupported, never fake success (P0) --------
   delete globalThis.Sevyn;
-  check("no host: getEnforcing('Clipboard') still resolves", () => {
+  await checkAsync("no host: Clipboard rejects loudly, never fake success", async () => {
     const noHost = registry.getEnforcing("Clipboard");
-    assert.equal(noHost.getString(), undefined);
-    assert.doesNotThrow(() => noHost.setString("hello"));
+    await assert.rejects(
+      () => noHost.getString(),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
+    await assert.rejects(
+      () => noHost.setString("hello"),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
   });
 
-  // --- old host (no getTurboModule): falls back to the no-op Proxy ------
+  // --- old host (no getTurboModule): loud unsupported -------------------
   globalThis.Sevyn = {
     clipboardRead: () => "",
     clipboardWrite: () => true,
   };
-  check("host without getTurboModule: falls back to the no-op Proxy", () => {
+  await checkAsync("host without getTurboModule: Clipboard rejects loudly", async () => {
     const oldHost = registry.getEnforcing("Clipboard");
-    assert.equal(oldHost.getString(), undefined);
-    assert.doesNotThrow(() => oldHost.setString("hello"));
+    await assert.rejects(
+      () => oldHost.getString(),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
+    await assert.rejects(
+      () => oldHost.setString("hello"),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
   });
 
-  // --- host that does not provide Clipboard: same fallback --------------
+  // --- host that does not provide Clipboard: same loud failure -----------
   globalThis.Sevyn = { getTurboModule: () => undefined };
-  check("host without Clipboard: falls back to the no-op Proxy", () => {
+  await checkAsync("host without Clipboard: rejects loudly", async () => {
     const missing = registry.getEnforcing("Clipboard");
-    assert.equal(missing.getString(), undefined);
+    await assert.rejects(
+      () => missing.getString(),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
   });
 
   // --- other modules are untouched by the host lookup --------------------
   globalThis.Sevyn = sevyn;
-  check("other modules still get the no-op Proxy", () => {
+  check("classified partial keeps Dimensions; unclassified is null/throws", () => {
     const deviceInfo = registry.getEnforcing("NativeDeviceInfo");
     assert.equal(
       deviceInfo.getConstants().Dimensions.window.width,
       800,
       "Dimensions getConstants answer unchanged",
     );
-    assert.equal(registry.get("AnythingElse").foo(), undefined);
+    assert.equal(registry.get("AnythingElse"), null);
+    assert.throws(
+      () => registry.getEnforcing("AnythingElse"),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED" && /unclassified/.test(e.message),
+    );
   });
 
   // --- Appearance: real module, light default, override honoured -------
