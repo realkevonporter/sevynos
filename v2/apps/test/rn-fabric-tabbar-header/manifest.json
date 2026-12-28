@@ -1,0 +1,8 @@
+{
+  "color": "#0EA5A5",
+  "glyph": "T",
+  "id": "rn-fabric-tabbar-header",
+  "name": "Fabric TabBar Header",
+  "renderer": "fabric",
+  "version": "1.0.0"
+}

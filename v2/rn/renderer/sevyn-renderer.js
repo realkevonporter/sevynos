@@ -509,7 +509,7 @@ function shadowsOf(st, insetWanted = false) {
 // instead of ending in a hard offset copy of the box.
 function emitShadowOps(st, x, y, w, h, ops) {
   for (const sh of shadowsOf(st)) {
-    const layers = sh.blur > 0 ? 4 : 1;
+    const layers = sh.blur > 0 ? 8 : 1;
     for (let i = layers; i >= 1; i--) {
       const grow = sh.spread + (sh.blur * i) / layers;
       const alpha = (sh.opacity / layers) * (1 - (i - 1) / (layers + 1));
@@ -1814,6 +1814,29 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
   if (presentRanges) presentRanges.set(inst, [rangeStart, ops.length]);
 }
 
+// Sibling paint order honours zIndex (RN: higher zIndex paints
+// above, stable within equal zIndex) — the Fabric path gets this
+// from the differentiator's orderIndex, the reconciler must do it
+// itself or an absolute header overlay (zIndex 20) paints under
+// whichever sibling follows it in the tree. Tokrah feed header,
+// GF65 2026-12-28. Layout/hit order stay tree order; only paint
+// reorders, exactly like RN.
+function paintOrderedChildren(inst) {
+  const kids = inst.children;
+  let anyZ = false;
+  for (const c of kids) {
+    const z = flattenStyle(c.props && c.props.style).zIndex;
+    if (typeof z === "number" && z !== 0) { anyZ = true; break; }
+  }
+  if (!anyZ) return kids;
+  return kids
+    .map((c, i) => [c, i, Number(flattenStyle(c.props && c.props.style).zIndex) || 0])
+    .sort((a, b) => a[2] - b[2] || a[1] - b[1])
+    .map((e) => e[0]);
+}
+function emitChildren(inst, x, y, ops, clip, fx) {
+  for (const c of paintOrderedChildren(inst)) emitInstance(c, x, y, ops, clip, fx);
+}
 function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
   const own = styleFx(inst);
   const parentFx = fx || {
@@ -1991,7 +2014,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       : 0;
     dy += refreshShift;
     emitInsetShadowOps(st, x, y, w, h, ops);
-    for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true, fx);
+    emitChildren(inst, x + dx, y + dy, ops, true, fx);
     if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
       emitRefreshHeader(inst, rc, x, y, w, ops);
     ops.push({ type: "popClip" });
@@ -2686,12 +2709,12 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       radius: maxRadiusOf(st),
       radii: radiiOf(st),
     });
-    for (const c of inst.children) emitInstance(c, x, y, ops, true, fx);
+    emitChildren(inst, x, y, ops, true, fx);
     ops.push({ type: "popClip" });
     return;
   }
 
-  for (const c of inst.children) emitInstance(c, x, y, ops, clip, fx);
+  emitChildren(inst, x, y, ops, clip, fx);
 }
 
 // Free a Yoga node and its whole subtree (host deletions only — moves

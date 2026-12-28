@@ -346,7 +346,7 @@ const RN_EXPORTS = {
   View: {
     status: "real",
     limits:
-      "border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects clipped to corner radii R+F), shadow/elevation/boxShadow layered alpha + inset rings, per-corner radii R+F",
+      "border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects clipped to corner radii R+F), shadow/elevation/boxShadow layered alpha + inset rings (Fabric: SevynViewProps parses elevation, shadow-only wrappers form views; reconciler: zIndex sibling paint order), per-corner radii R+F",
   },
   VirtualViewMode: {
     status: "real",

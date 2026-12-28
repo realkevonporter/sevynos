@@ -6558,7 +6558,11 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
       char cbuf[16];
       snprintf(cbuf, sizeof(cbuf), "%02x%02x%02x", (op.color >> 24) & 0xff,
                (op.color >> 16) & 0xff, (op.color >> 8) & 0xff);
-      j << ",\"color\":\"#" << cbuf << "\"";
+      // alpha/radius/opacity: shadow layers are black rects whose
+      // whole signal is alpha + geometry (tab-bar/header probe).
+      j << ",\"color\":\"#" << cbuf << "\""
+        << ",\"alpha\":" << (op.color & 0xff) << ",\"radius\":" << op.radius
+        << ",\"opacity\":" << op.opacity;
     }
     if (op.kind == DrawOp::Kind::Text) {
       j << ",\"text\":\"" << jsonEscape(op.text)
