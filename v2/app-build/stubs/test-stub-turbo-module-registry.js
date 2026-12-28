@@ -84,10 +84,38 @@ function makeFakeSevyn() {
         };
       }
       if (name === "NativeDOMCxx") {
-        return {
+        // Full vendored Spec surface (the registry shape-validates
+        // every required method; a getParentNode-only fake is a
+        // half-built host and must fall back to optional null).
+        const dom = {
           getParentNode: (node) => {
             sevyn._domCalls.push(["getParentNode", node]);
             return node && node.parent ? node.parent : null;
+          },
+        };
+        for (const method of require("./rn-core.js").NATIVE_DOM_METHODS)
+          if (!dom[method]) dom[method] = () => null;
+        dom.getElementById = () => null;
+        dom.linkRootNode = () => null;
+        return dom;
+      }
+      if (name === "NativeIdleCallbacksCxx") {
+        return {
+          requestIdleCallback: (cb) => {
+            sevyn._idleCalls = (sevyn._idleCalls || 0) + 1;
+            return setTimeout(
+              () => cb({ didTimeout: false, timeRemaining: () => 50 }),
+              0,
+            );
+          },
+          cancelIdleCallback: (id) => clearTimeout(id),
+        };
+      }
+      if (name === "NativeMicrotasksCxx") {
+        return {
+          queueMicrotask: (cb) => {
+            sevyn._microCalls = (sevyn._microCalls || 0) + 1;
+            queueMicrotask(cb);
           },
         };
       }
@@ -184,10 +212,36 @@ async function main() {
     const animated = registry.get("NativeAnimatedModule");
     assert.equal(typeof animated.createAnimatedNode, "function");
   });
-  check("NativeReactNativeFeatureFlagsCxx passes through as-is", () => {
+  check("NativeReactNativeFeatureFlagsCxx host values merge over defaults", () => {
     const flags = registry.getEnforcing("NativeReactNativeFeatureFlagsCxx");
     assert.equal(flags.cxxNativeAnimatedEnabled(), true);
     assert.equal(flags.useSharedAnimatedBackend(), true);
+    // Full 88-getter surface even though the fake host carries two.
+    assert.equal(Object.keys(flags).length, 88);
+    assert.equal(flags.enableBridgelessArchitecture(), true);
+    assert.equal(flags.preparedTextCacheSize(), 200);
+    assert.equal(flags.commonTestFlagWithoutNativeImplementation(), false);
+  });
+  await checkAsync("host NativeIdleCallbacks/NativeMicrotasks pass through", async () => {
+    const idle = registry.getEnforcing("NativeIdleCallbacksCxx");
+    const deadline = await new Promise((resolve) => idle.requestIdleCallback(resolve));
+    assert.equal(deadline.didTimeout, false);
+    assert.equal(sevyn._idleCalls, 1);
+    const micro = registry.getEnforcing("NativeMicrotasksCxx");
+    const order = [];
+    setTimeout(() => order.push("timer"), 0);
+    micro.queueMicrotask(() => order.push("micro"));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ["micro", "timer"]);
+    assert.equal(sevyn._microCalls, 1);
+  });
+  check("half-built NativeDOMCxx falls back to optional null", () => {
+    globalThis.Sevyn = {
+      getTurboModule: (name) =>
+        name === "NativeDOMCxx" ? { getParentNode: () => null } : undefined,
+    };
+    assert.equal(registry.get("NativeDOMCxx"), null);
+    globalThis.Sevyn = sevyn;
   });
 
   // --- Fix 2: real NativeDOM pass-through -------------------------------

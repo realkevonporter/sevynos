@@ -1344,93 +1344,356 @@ function createRnCore(deps) {
   };
 }
 
-// NativeIdleCallbacksCxx: requestIdleCallback with a real idle
-// deadline. The JS thread has no idle signal, so callbacks run on
-// the next macrotask with a 50ms frame budget; timeRemaining()
-// counts down from that budget, didTimeout is true only when the
-// caller's timeout elapsed before the callback ran.
+// NativeIdleCallbacksCxx (JS fallback; on the host the registry
+// passes through Meta's real NativeIdleCallbacks, which schedules
+// on the RuntimeScheduler idle queue): FIFO queue drained on the
+// next macrotask, each callback with its own 50ms deadline — the
+// vendored C++ per-callback budget. Semantics mirror the C++
+// module: only a positive timeout arms didTimeout (timeout 0 /
+// absent never times out), didTimeout is true only when execution
+// starts after the timeout elapsed, timeRemaining() counts the
+// 50ms budget down and is 0 once timed out, cancel removes a
+// pending callback (unknown ids are a no-op), callbacks registered
+// during a drain run on a later macrotask, and a throwing callback
+// is reported on a fresh macrotask without starving the rest of
+// the queue. Honest limit: off-host there is no idle signal, so
+// the drain is next-macrotask even when the thread is busy.
+let idleQueue = null;
 function idleCallbacksModule() {
-  let nextId = 1;
-  const pending = new Map();
+  if (!idleQueue) {
+    idleQueue = { nextId: 1, pending: new Map(), scheduled: false };
+  }
+  const state = idleQueue;
+  function drain() {
+    state.scheduled = false;
+    const batch = Array.from(state.pending.entries());
+    state.pending.clear();
+    for (const [, entry] of batch) {
+      const frameStart = Date.now();
+      const didTimeout =
+        entry.timeout != null && frameStart - entry.startedAt > entry.timeout;
+      try {
+        entry.callback({
+          didTimeout,
+          timeRemaining() {
+            if (didTimeout) return 0;
+            return Math.max(0, 50 - (Date.now() - frameStart));
+          },
+        });
+      } catch (error) {
+        setTimeout(() => {
+          throw error;
+        }, 0);
+      }
+    }
+  }
   return {
     requestIdleCallback(callback, options) {
       if (typeof callback !== "function")
         throw new TypeError("requestIdleCallback: callback must be a function");
-      const id = nextId++;
-      const timeout =
+      const id = state.nextId++;
+      const rawTimeout =
         options && typeof options.timeout === "number" ? options.timeout : null;
-      const startedAt = Date.now();
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        const frameStart = Date.now();
-        callback({
-          didTimeout: timeout != null && frameStart - startedAt >= timeout,
-          timeRemaining() {
-            return Math.max(0, 50 - (Date.now() - frameStart));
-          },
-        });
-      }, 0);
-      pending.set(id, timer);
+      state.pending.set(id, {
+        callback,
+        timeout: rawTimeout != null && rawTimeout > 0 ? rawTimeout : null,
+        startedAt: Date.now(),
+      });
+      if (!state.scheduled) {
+        state.scheduled = true;
+        setTimeout(drain, 0);
+      }
       return id;
     },
     cancelIdleCallback(id) {
-      const timer = pending.get(id);
-      if (timer) {
-        clearTimeout(timer);
-        pending.delete(id);
-      }
+      state.pending.delete(id);
     },
   };
 }
 
-// NativeMicrotasksCxx: ALWAYS setTimeout(0) — never delegate to
-// globalThis.queueMicrotask. Vendored setUpTimers polyfillGlobal
-// replaces global queueMicrotask with THIS module's queueMicrotask,
-// so delegating to the global calls ourselves unboundedly (Tokrah
-// build46 black window: RangeError on first React scheduler flush,
-// before any Fabric commit; env.js had installed a Promise.then
-// queueMicrotask and the __sevynQueueMicrotaskShim marker was set
-// nowhere, host defines none). Also never a promise — the vendored
-// promise polyfill schedules through setImmediate, which delegates
-// back here and recurses (build6). setTimeout is the one timer
-// setUpTimers never replaces. A macrotask demotes microtask
-// batching by one tick: correct, just later.
+// NativeMicrotasksCxx (JS fallback; on the host the registry
+// passes through Meta's real NativeMicrotasks, which enqueues on
+// the Hermes job queue via runtime.queueMicrotask): a FIFO queue
+// drained as a real microtask wherever a native microtask channel
+// can be captured safely, so callbacks run before timers and
+// callbacks queued during a drain run in the same drain (WHATWG
+// queueMicrotask ordering). Capture rules, learned from the
+// Tokrah build46 black window: NEVER delegate to the live global
+// queueMicrotask — vendored setUpTimers polyfillGlobal replaces it
+// with THIS module's queueMicrotask, so delegation recursed
+// unboundedly. Instead capture, at rn-core load, (a) a global
+// queueMicrotask that is neither marked as the env.js shim
+// (__sevynQueueMicrotaskShim) nor as this module
+// (__sevynMicrotaskModule), and (b) the native Promise constructor
+// env.js captured before any polyfill could replace it
+// (__sevynNativePromise; on Hermes polyfillPromise keeps the
+// native Promise anyway). Scheduling is depth-guarded: if a
+// captured channel synchronously re-enters this module (it was
+// really the promise/setimmediate polyfill routing through
+// setImmediate -> global queueMicrotask -> here), that channel is
+// poisoned permanently and the drain falls back to setTimeout(0)
+// — exactly-once FIFO always, macrotask ordering only when no
+// native channel exists. A throwing callback is reported on a
+// fresh macrotask and never starves the rest of the queue.
+const capturedQueueMicrotask =
+  typeof globalThis !== "undefined" &&
+  typeof globalThis.queueMicrotask === "function" &&
+  !globalThis.queueMicrotask.__sevynQueueMicrotaskShim &&
+  !globalThis.queueMicrotask.__sevynMicrotaskModule
+    ? globalThis.queueMicrotask
+    : null;
+const capturedNativePromise =
+  typeof globalThis !== "undefined" &&
+  typeof globalThis.__sevynNativePromise === "function"
+    ? globalThis.__sevynNativePromise
+    : typeof Promise === "function"
+      ? Promise
+      : null;
+let microtaskState = null;
 function microtasksModule() {
-  return {
-    queueMicrotask(callback) {
-      if (typeof callback !== "function")
-        throw new TypeError("The argument to queueMicrotask must be a function.");
-      setTimeout(() => {
-        try {
-          callback();
-        } catch (error) {
-          setTimeout(() => {
-            throw error;
-          }, 0);
-        }
-      }, 0);
-    },
-  };
+  if (!microtaskState) {
+    microtaskState = {
+      queue: [],
+      scheduled: false,
+      schedulingDepth: 0,
+      channel: capturedQueueMicrotask
+        ? "queueMicrotask"
+        : capturedNativePromise
+          ? "promise"
+          : "timer",
+    };
+  }
+  const state = microtaskState;
+  function drain() {
+    state.scheduled = false;
+    while (state.queue.length > 0) {
+      const callback = state.queue.shift();
+      try {
+        callback();
+      } catch (error) {
+        setTimeout(() => {
+          throw error;
+        }, 0);
+      }
+    }
+  }
+  function schedule() {
+    if (state.scheduled) return;
+    state.scheduled = true;
+    if (state.channel === "timer") {
+      setTimeout(drain, 0);
+      return;
+    }
+    state.schedulingDepth++;
+    try {
+      if (state.channel === "queueMicrotask") capturedQueueMicrotask(drain);
+      else capturedNativePromise.resolve().then(drain);
+    } catch {
+      state.channel = "timer";
+      setTimeout(drain, 0);
+    } finally {
+      state.schedulingDepth--;
+    }
+  }
+  function queueMicrotask(callback) {
+    if (typeof callback !== "function")
+      throw new TypeError("The argument to queueMicrotask must be a function.");
+    if (state.schedulingDepth > 0) {
+      // Synchronous re-entry while scheduling through a captured
+      // channel proves the channel routes back into this module
+      // (polyfill Promise -> setImmediate -> global queueMicrotask).
+      // Poison it; the pending drain reschedules on a macrotask.
+      state.channel = "timer";
+      state.queue.push(callback);
+      if (!state.scheduled) {
+        state.scheduled = true;
+        setTimeout(drain, 0);
+      } else {
+        // The in-flight schedule call will not deliver a real
+        // microtask; make sure a timer drain is also armed. The
+        // scheduled flag keeps it to one extra no-op drain.
+        setTimeout(drain, 0);
+      }
+      return;
+    }
+    state.queue.push(callback);
+    schedule();
+  }
+  queueMicrotask.__sevynMicrotaskModule = true;
+  return { queueMicrotask };
 }
 
-// NativeReactNativeFeatureFlagsCxx: host module passthrough when
-// the host provides it (live C++ flags); off-host, the two flags
-// SevynOS flips answer their SevynOS values and every other flag
-// getter is absent so vendored createNativeFlagGetter falls back
-// to its JS default (the vendored contract).
+// NativeReactNativeFeatureFlagsCxx: the full vendored flag surface
+// (88 getters). Host values win per-flag and are read live on
+// every call (the host JSI object exposes all 87 C++ getters;
+// commonTestFlagWithoutNativeImplementation has no native
+// implementation by design). Flags the host does not provide
+// answer the vendored JS default from the table below — generated
+// from, and conformance-tested against, vendored
+// ReactNativeFeatureFlags.js createNativeFlagGetter defaults,
+// which match the C++ ReactNativeFeatureFlagsDefaults values.
+// The two flags SevynOS flips (cxxNativeAnimatedEnabled,
+// useSharedAnimatedBackend) answer the live host values, or
+// Sevyn.nativeAnimatedEnabled off-host.
+const FEATURE_FLAG_DEFAULTS = {
+  commonTestFlag: false,
+  commonTestFlagWithoutNativeImplementation: false,
+  cdpInteractionMetricsEnabled: false,
+  cxxNativeAnimatedEnabled: false,
+  defaultTextToOverflowHidden: true,
+  disableEarlyViewCommandExecution: false,
+  disableImageViewPreallocationAndroid: false,
+  disableMountItemReorderingAndroid: false,
+  disableSubviewClippingAndroid: false,
+  disableTextLayoutManagerCacheAndroid: false,
+  disableViewPreallocationAndroid: false,
+  enableAccessibilityOrder: false,
+  enableAccumulatedUpdatesInRawPropsAndroid: false,
+  enableAndroidTextMeasurementOptimizations: false,
+  enableBridgelessArchitecture: true,
+  enableBufferedCallInvoker: true,
+  enableCppPropsIteratorSetter: false,
+  enableCustomFocusSearchOnClippedElementsAndroid: true,
+  enableDestroyShadowTreeRevisionAsync: false,
+  enableDoubleMeasurementFixAndroid: false,
+  enableEagerRootViewAttachment: false,
+  enableExclusivePropsUpdateAndroid: false,
+  enableFabricCommitBranching: false,
+  enableFabricLogs: false,
+  enableFlexboxAutoMinSizeInStrictMode: false,
+  enableFontScaleChangesUpdatingLayout: true,
+  enableIOSCompressedTextFrameAdjustment: false,
+  enableIOSTextBaselineOffsetPerLine: false,
+  enableIOSViewClipToPaddingBox: false,
+  enableImagePrefetchingAndroid: false,
+  enableImageTransparentTintColor: false,
+  enableImmediateUpdateModeForContentOffsetChanges: false,
+  enableImperativeEvents: false,
+  enableImperativeFocus: false,
+  enableInteropViewManagerClassLookUpOptimizationIOS: false,
+  enableIntersectionObserverByDefault: false,
+  enableKeyEvents: false,
+  enableLayoutAnimationsOnAndroid: false,
+  enableLayoutAnimationsOnIOS: true,
+  enableModuleArgumentNSNullConversionIOS: false,
+  enableMountingCoordinatorPullModelAndroid: false,
+  enableMutationObserverByDefault: false,
+  enableNativeCSSParsing: false,
+  enablePreparedTextLayout: false,
+  enablePropsUpdateReconciliationAndroid: false,
+  enableResizeObserverByDefault: false,
+  enableSwiftUIBasedFilters: false,
+  enableViewCulling: false,
+  enableViewRecycling: false,
+  enableViewRecyclingForImage: true,
+  enableViewRecyclingForScrollView: false,
+  enableViewRecyclingForText: true,
+  enableViewRecyclingForView: true,
+  enableVirtualViewContainerStateExperimental: false,
+  fixDifferentiatorParentTagForUnflattenCase: true,
+  fixMappingOfEventPrioritiesBetweenFabricAndReact: false,
+  fixYogaFlexBasisFitContentInMainAxis: false,
+  fuseboxAssertSingleHostState: true,
+  fuseboxEnabledRelease: false,
+  fuseboxFrameRecordingEnabled: false,
+  fuseboxScreenshotCaptureEnabled: true,
+  fuseboxWebSocketEventsEnabled: false,
+  optimizedAnimatedPropUpdates: false,
+  overrideBySynchronousMountPropsAtMountingAndroid: true,
+  perfIssuesEnabled: false,
+  perfMonitorV2Enabled: false,
+  preparedTextCacheSize: 200,
+  preventShadowTreeCommitExhaustion: false,
+  redBoxV2Android: false,
+  redBoxV2IOS: false,
+  shouldPressibilityUseW3CPointerEventsForHover: false,
+  shouldTriggerResponderTransferOnScrollAndroid: false,
+  skipActivityIdentityAssertionOnHostPause: false,
+  syncAndroidClipBoundsWithOverflow: false,
+  traceTurboModulePromiseRejectionsOnAndroid: false,
+  updateRuntimeShadowNodeReferencesOnCommit: false,
+  updateRuntimeShadowNodeReferencesOnCommitThread: false,
+  useAlwaysAvailableJSErrorHandling: false,
+  useFabricInterop: true,
+  useNativeViewConfigsInBridgelessMode: false,
+  useNestedScrollViewAndroid: false,
+  useSharedAnimatedBackend: false,
+  useTraitHiddenOnAndroid: false,
+  useTurboModuleInterop: false,
+  viewCullingOutsetRatio: 0,
+  viewTransitionEnabled: false,
+  viewTransitionUseHardwareBitmapAndroid: false,
+  virtualViewPrerenderRatio: 5,
+};
 function featureFlagsModule(hostModule) {
-  if (
-    hostModule &&
-    typeof hostModule.cxxNativeAnimatedEnabled === "function" &&
-    typeof hostModule.useSharedAnimatedBackend === "function"
-  )
-    return hostModule;
   const h = host();
   const animatedOn = !!(h && h.nativeAnimatedEnabled);
-  return {
-    cxxNativeAnimatedEnabled: () => animatedOn,
-    useSharedAnimatedBackend: () => animatedOn,
-  };
+  const mod = {};
+  for (const name of Object.keys(FEATURE_FLAG_DEFAULTS)) {
+    const fallback =
+      name === "cxxNativeAnimatedEnabled" || name === "useSharedAnimatedBackend"
+        ? animatedOn
+        : FEATURE_FLAG_DEFAULTS[name];
+    mod[name] = () => {
+      if (hostModule && typeof hostModule[name] === "function") {
+        const value = hostModule[name]();
+        if (typeof value === typeof fallback) return value;
+      }
+      return fallback;
+    };
+  }
+  return mod;
+}
+
+// NativeDOMCxx / SevynMaps host-module shape validation: the full
+// spec surface, not one entry point. A half-built host module is
+// rejected whole (DOM: optional get() answers null and the
+// vendored fallback runs; Maps: loud unknown-module proxy) rather
+// than passing through to throw at first real use. DOM method
+// list is the vendored NativeDOM Spec interface; getElementById
+// and linkRootNode are optional in the spec, so they are only
+// required to be functions when present.
+const NATIVE_DOM_METHODS = [
+  "compareDocumentPosition",
+  "getChildNodes",
+  "getParentNode",
+  "isConnected",
+  "getBorderWidth",
+  "getBoundingClientRect",
+  "getInnerSize",
+  "getScrollPosition",
+  "getScrollSize",
+  "getTagName",
+  "getTextContent",
+  "hasPointerCapture",
+  "releasePointerCapture",
+  "setPointerCapture",
+  "getOffset",
+  "measure",
+  "measureInWindow",
+  "measureLayout",
+  "setNativeProps",
+];
+const NATIVE_DOM_OPTIONAL_METHODS = ["getElementById", "linkRootNode"];
+function validateNativeDOMModule(mod) {
+  if (!mod || typeof mod !== "object") return null;
+  for (const name of NATIVE_DOM_METHODS) if (typeof mod[name] !== "function") return null;
+  for (const name of NATIVE_DOM_OPTIONAL_METHODS)
+    if (mod[name] !== undefined && typeof mod[name] !== "function") return null;
+  return mod;
+}
+const SEVYN_MAPS_METHODS = [
+  "setCamera",
+  "setMarkers",
+  "setRoute",
+  "getCamera",
+  "coordinateForPoint",
+  "pointForCoordinate",
+];
+function validateSevynMapsModule(mod) {
+  if (!mod || typeof mod !== "object") return null;
+  for (const name of SEVYN_MAPS_METHODS) if (typeof mod[name] !== "function") return null;
+  return mod;
 }
 
 // ------------------------------------------------------------------
@@ -1855,6 +2118,11 @@ module.exports = {
   idleCallbacksModule,
   microtasksModule,
   featureFlagsModule,
+  FEATURE_FLAG_DEFAULTS,
+  NATIVE_DOM_METHODS,
+  validateNativeDOMModule,
+  SEVYN_MAPS_METHODS,
+  validateSevynMapsModule,
   hostDimensions,
   hostPlatformConstants,
   hostTurboModule,

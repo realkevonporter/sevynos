@@ -3401,31 +3401,42 @@ function specialTurboModule(name) {
     case "Networking": {
       return require("./rn-core.js").networkingTurboModule();
     }
-    case "NativeIdleCallbacksCxx":
-      return require("./rn-core.js").idleCallbacksModule();
-    case "NativeMicrotasksCxx":
-      return require("./rn-core.js").microtasksModule();
+    case "NativeIdleCallbacksCxx": {
+      // Host passthrough (Meta's real NativeIdleCallbacks on the
+      // RuntimeScheduler idle queue), shape-validated; JS FIFO
+      // fallback off-host.
+      const core = require("./rn-core.js");
+      const mod = core.hostTurboModule(name);
+      return mod &&
+        typeof mod.requestIdleCallback === "function" &&
+        typeof mod.cancelIdleCallback === "function"
+        ? mod
+        : core.idleCallbacksModule();
+    }
+    case "NativeMicrotasksCxx": {
+      // Host passthrough (Meta's real NativeMicrotasks on the
+      // Hermes job queue), shape-validated; captured-native JS
+      // fallback off-host.
+      const core = require("./rn-core.js");
+      const mod = core.hostTurboModule(name);
+      return mod && typeof mod.queueMicrotask === "function"
+        ? mod
+        : core.microtasksModule();
+    }
     case "NativeReactNativeFeatureFlagsCxx": {
       const core = require("./rn-core.js");
       return core.featureFlagsModule(core.hostTurboModule(name));
     }
     case "NativeDOMCxx": {
       // Host passthrough (Meta's real NativeDOM JSI object),
-      // shape-validated; absent host = optional null upstream.
-      const mod = require("./rn-core.js").hostTurboModule(name);
-      return mod && typeof mod.getParentNode === "function" ? mod : null;
+      // full-spec shape-validated; absent/half-built host =
+      // optional null upstream.
+      const core = require("./rn-core.js");
+      return core.validateNativeDOMModule(core.hostTurboModule(name));
     }
     case "SevynMaps": {
-      const mod = require("./rn-core.js").hostTurboModule(name);
-      return mod &&
-        typeof mod.setCamera === "function" &&
-        typeof mod.setMarkers === "function" &&
-        typeof mod.setRoute === "function" &&
-        typeof mod.getCamera === "function" &&
-        typeof mod.coordinateForPoint === "function" &&
-        typeof mod.pointForCoordinate === "function"
-        ? mod
-        : null;
+      const core = require("./rn-core.js");
+      return core.validateSevynMapsModule(core.hostTurboModule(name));
     }
     case "DeviceInfo":
     case "NativeDeviceInfo": {

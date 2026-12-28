@@ -50,6 +50,74 @@ async function main() {
     console.log("ok - no queueMicrotask recursion after polyfillGlobal: " + rel);
   }
 
+  // --- 1b. captured-channel safety: fresh rn-core loads --------------
+  // (a) Only a promise/setimmediate-style polyfill Promise exists at
+  // load and setUpTimers then installs the module as the global:
+  // scheduling must poison the channel and degrade to a macrotask,
+  // exactly-once, never recurse. (b) env.js captured the native
+  // Promise and marked its shim: real microtask ordering (before
+  // timers) with no recursion.
+  for (const rel of ["v2/tokrah/shim/rn-core.js", "v2/app-build/stubs/rn-core.js"]) {
+    const corePath = path.join(root, rel);
+    const savedQM = globalThis.queueMicrotask;
+    const savedPromise = globalThis.Promise;
+    const savedNative = globalThis.__sevynNativePromise;
+    try {
+      for (const scenario of ["polyfill", "env-capture"]) {
+        delete require.cache[corePath];
+        delete globalThis.__sevynNativePromise;
+        if (scenario === "polyfill") {
+          delete globalThis.queueMicrotask;
+          const RealPromise = savedPromise;
+          globalThis.Promise = class extends RealPromise {
+            static resolve(v) {
+              const p = super.resolve(v);
+              p.then = (cb) => {
+                setImmediate(() => cb(v));
+                return p;
+              };
+              return p;
+            }
+          };
+        } else {
+          globalThis.__sevynNativePromise = savedPromise;
+          const shim = (fn) => savedPromise.resolve().then(fn);
+          shim.__sevynQueueMicrotaskShim = true;
+          globalThis.queueMicrotask = shim;
+          globalThis.Promise = savedPromise;
+        }
+        const core = require(corePath);
+        const mod = core.microtasksModule();
+        globalThis.queueMicrotask = mod.queueMicrotask;
+        globalThis.setImmediate = (cb) => globalThis.queueMicrotask(cb);
+        let fired = 0;
+        const order = [];
+        setTimeout(() => order.push("timer"), 0);
+        mod.queueMicrotask(() => {
+          fired++;
+          order.push("micro");
+        });
+        mod.queueMicrotask(() => {
+          fired++;
+        });
+        await sleep(50);
+        assert.equal(fired, 2, rel + " " + scenario + ": exactly-once");
+        assert.deepEqual(
+          order,
+          scenario === "env-capture" ? ["micro", "timer"] : ["timer", "micro"],
+          rel + " " + scenario + ": ordering",
+        );
+        console.log("ok - microtask channel " + scenario + ": " + rel);
+      }
+    } finally {
+      globalThis.queueMicrotask = savedQM;
+      globalThis.Promise = savedPromise;
+      if (savedNative) globalThis.__sevynNativePromise = savedNative;
+      else delete globalThis.__sevynNativePromise;
+      delete require.cache[corePath];
+    }
+  }
+
   // --- 2. expo-updates stub, both copies byte-identical -------------
   const a = fs.readFileSync(path.join(__dirname, "stub-expo-updates.js"));
   const b = fs.readFileSync(
