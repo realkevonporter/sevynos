@@ -878,6 +878,53 @@ function makeAppStateModule() {
 }
 
 function specialModule(name) {
+  // RN core Track 3 specs: DeviceInfo/NativeDeviceInfo,
+  // PlatformConstants, Networking, UIManager, idle/microtask/
+  // feature-flags — real modules from rn-core.js (host constants,
+  // env XHR transport), replacing the loud unknown-module proxy.
+  if (
+    name === "DeviceInfo" ||
+    name === "NativeDeviceInfo" ||
+    name === "PlatformConstants" ||
+    name === "Networking" ||
+    name === "UIManager" ||
+    name === "NativeIdleCallbacksCxx" ||
+    name === "NativeMicrotasksCxx" ||
+    name === "NativeReactNativeFeatureFlagsCxx"
+  ) {
+    const core = require("./rn-core.js");
+    let mod = null;
+    if (name === "DeviceInfo" || name === "NativeDeviceInfo") {
+      mod = {
+        getConstants: () => ({
+          Dimensions: core.hostDimensions(),
+          isIPhoneX_deprecated: false,
+          isEdgeToEdge: false,
+        }),
+      };
+    } else if (name === "PlatformConstants") {
+      mod = { getConstants: () => core.hostPlatformConstants() };
+    } else if (name === "Networking") {
+      mod = core.networkingTurboModule();
+    } else if (name === "UIManager") {
+      const hostMod = hostModule(name) || core.hostTurboModule(name);
+      mod =
+        hostMod && typeof hostMod.measure === "function"
+          ? hostMod
+          : core.createUIManager({});
+    } else if (name === "NativeIdleCallbacksCxx") {
+      mod = core.idleCallbacksModule();
+    } else if (name === "NativeMicrotasksCxx") {
+      mod = core.microtasksModule();
+    } else if (name === "NativeReactNativeFeatureFlagsCxx") {
+      mod = core.featureFlagsModule(hostModule(name) || core.hostTurboModule(name));
+    }
+    if (mod) {
+      Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+      Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+      return mod;
+    }
+  }
   // RN P3 native specs (rn-p3.js): Vibration, ToastAndroid,
   // AccessibilityInfo, AccessibilityManager, I18nManager,
   // DeviceEventManager, PermissionsAndroid — real SevynOS

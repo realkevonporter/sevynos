@@ -110,6 +110,8 @@ async function main() {
     "stub-native-module.js",
     "stub-turbo-module-registry.js",
     "rn-p3.js",
+    "rn-core.js",
+    "rn-complete.js",
     "rn-p3-back-handler.js",
     "rn-p3-toast-android.js",
     "rn-p3-permissions-android.js",

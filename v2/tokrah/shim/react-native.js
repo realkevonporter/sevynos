@@ -20,6 +20,7 @@ const React = require("react");
 // codegen, Animated, PanResponder, Clipboard, real-or-loud
 // components. This file wires it to the reconciler renderer.
 const p3 = require("./rn-p3.js");
+const rnCoreLib = require("./rn-core.js");
 const rnComplete = require("./rn-complete.js").createRnComplete({
   getColorScheme: () => Appearance.getColorScheme(),
 });
@@ -165,16 +166,31 @@ Object.defineProperties(Platform, {
       return !!(h && (h.isTV === true || h.formFactor === "tv"));
     },
   },
+  isTesting: {
+    enumerable: true,
+    get() {
+      return false;
+    },
+  },
+  isDisableAnimations: {
+    enumerable: true,
+    get() {
+      return false;
+    },
+  },
   constants: {
     enumerable: true,
     get() {
       return {
         isTesting: false,
+        isDisableAnimations: false,
         // The API level this shim targets (the vendored RN tree).
-        reactNativeVersion: { major: 0, minor: 88, patch: 1 },
-        osVersion: Platform.Version,
+        reactNativeVersion: { major: 0, minor: 88, patch: 1, prerelease: null },
+        forceTouchAvailable: false,
+        osVersion: String(Platform.Version),
         systemName: "SevynOS",
         interfaceIdiom: Platform.isPad ? "pad" : Platform.isTV ? "tv" : "desktop",
+        isMacCatalyst: false,
       };
     },
   },
@@ -221,12 +237,73 @@ function pollDimensions() {
     } catch {}
   });
 }
+// Dimensions.set (vendored): native didUpdateDimensions payload;
+// physical-pixel payloads convert by scale, screen defaults to
+// window, change fires except on the first set. An explicit set
+// overrides host polling until the host value changes again.
+let dimensionOverride = null;
+let dimensionOverrideHostKey = null;
+let dimensionsInitialized = false;
 const Dimensions = {
   get(dim) {
+    if (dim !== "window" && dim !== "screen")
+      throw new Error("No dimension set for key " + dim);
+    if (dimensionOverride) {
+      const hostKey =
+        dimensionKey(dimensionValue("window")) +
+        "|" +
+        dimensionKey(dimensionValue("screen"));
+      if (hostKey === dimensionOverrideHostKey) return dimensionOverride[dim];
+      dimensionOverride = null;
+      dimensionOverrideHostKey = null;
+    }
     return dimensionValue(dim);
   },
+  set(dims) {
+    const payload = dims || {};
+    let win = payload.window;
+    let screen = payload.screen;
+    if (payload.windowPhysicalPixels) {
+      const pp = payload.windowPhysicalPixels;
+      win = {
+        width: pp.width / pp.scale,
+        height: pp.height / pp.scale,
+        scale: pp.scale,
+        fontScale: pp.fontScale,
+      };
+    }
+    if (payload.screenPhysicalPixels) {
+      const pp = payload.screenPhysicalPixels;
+      screen = {
+        width: pp.width / pp.scale,
+        height: pp.height / pp.scale,
+        scale: pp.scale,
+        fontScale: pp.fontScale,
+      };
+    } else if (screen == null) {
+      screen = win;
+    }
+    if (!win) throw new Error("Dimensions.set requires window dimensions");
+    dimensionOverride = { window: win, screen };
+    dimensionOverrideHostKey =
+      dimensionKey(dimensionValue("window")) +
+      "|" +
+      dimensionKey(dimensionValue("screen"));
+    if (dimensionsInitialized) {
+      const event = { window: win, screen };
+      dimensionListeners.forEach((fn) => {
+        try {
+          fn(event);
+        } catch {}
+      });
+    } else {
+      dimensionsInitialized = true;
+    }
+  },
   addEventListener(type, fn) {
-    if (type === "change" && typeof fn === "function") {
+    if (type !== "change")
+      throw new Error('Trying to subscribe to unknown event: "' + type + '"');
+    if (typeof fn === "function") {
       dimensionListeners.add(fn);
       if (dimensionTimer === null) {
         dimensionSnapshot =
@@ -254,7 +331,8 @@ const Dimensions = {
 };
 const PixelRatio = {
   get: () => displayScale(),
-  getFontScale: () => displayFontScale(),
+  // Vendored: fontScale || PixelRatio.get().
+  getFontScale: () => Dimensions.get("window").fontScale || displayScale(),
   getPixelSizeForLayoutSize: (n) => Math.round(n * displayScale()),
   roundToNearestPixel: (n) => Math.round(n * displayScale()) / displayScale(),
 };
@@ -465,61 +543,91 @@ function makeNativeModuleProxy(moduleName) {
 // safe for load-time enumeration, calls reject with
 // ERR_SEVYNOS_UNSUPPORTED, money/auth hard-throws. The old proxy
 // resolved every call to undefined (silent fake success).
+let rnCore = null;
+function coreSpecialModule(name) {
+  if (!rnCore) return null;
+  switch (name) {
+    case "DeviceInfo":
+    case "NativeDeviceInfo":
+      return rnCore.deviceInfoModule();
+    case "PlatformConstants":
+      return rnCore.platformConstantsModule();
+    case "UIManager":
+      return UIManager;
+    default:
+      return null;
+  }
+}
 const NativeModules = new Proxy(
   {},
   {
     get(_t, moduleName) {
       if (moduleName === "__esModule") return undefined;
       if (typeof moduleName !== "string") return undefined;
-      return p3.specialTurboModule(moduleName) || p3.unknownModule(moduleName);
+      return (
+        coreSpecialModule(moduleName) ||
+        p3.specialTurboModule(moduleName) ||
+        p3.unknownModule(moduleName)
+      );
+    },
+    has(_t, moduleName) {
+      return !!(
+        typeof moduleName === "string" &&
+        (coreSpecialModule(moduleName) || p3.specialTurboModule(moduleName))
+      );
+    },
+    ownKeys() {
+      return [
+        "DeviceInfo",
+        "NativeDeviceInfo",
+        "PlatformConstants",
+        "UIManager",
+        "Networking",
+        "Clipboard",
+        "Vibration",
+        "ToastAndroid",
+        "AccessibilityInfo",
+        "I18nManager",
+        "PermissionsAndroid",
+      ];
+    },
+    getOwnPropertyDescriptor(_t, moduleName) {
+      if (typeof moduleName !== "string") return undefined;
+      const mod = coreSpecialModule(moduleName) || p3.specialTurboModule(moduleName);
+      if (!mod) return undefined;
+      return { enumerable: true, configurable: true, value: mod };
     },
   },
 );
 
-class NativeEventEmitter {
-  constructor() {}
-  addListener() {
-    return { remove() {} };
-  }
-  removeListener() {}
-  removeAllListeners() {}
-}
+// NativeEventEmitter (Track 3): real emitter over the shared
+// device bus with the native counting surface — the old stub
+// accepted listeners and never fired them.
+const NativeEventEmitter = rnCoreLib.NativeEventEmitter;
 
-const UIManager = {
-  hasViewManagerConfig: (name) => p3.HOST_COMPONENTS.has(name),
-  getViewManagerConfig: (name) =>
-    p3.HOST_COMPONENTS.has(name) ? { Commands: {}, Constants: {} } : undefined,
-  measure: (node, cb) => {
-    if (
-      typeof renderer.measureInstance === "function" &&
-      renderer.measureInstance(node, cb)
-    )
-      return;
-    if (cb) cb(0, 0, 0, 0, 0, 0);
+// UIManager (Track 3): shared factory — measure family with real
+// relative layout, view-manager config, JS-responder tracking,
+// layout-animation forwarding; paper mount APIs loud.
+const UIManager = rnCoreLib.createUIManager({
+  measureInstance: (node, cb) =>
+    typeof renderer.measureInstance === "function"
+      ? renderer.measureInstance(node, cb)
+      : false,
+  dispatchCommand: (tag, command, args) =>
+    typeof renderer.dispatchCommand === "function"
+      ? renderer.dispatchCommand(tag, command, args)
+      : false,
+  findSubviewIn:
+    typeof renderer.findSubviewIn === "function"
+      ? (node, point, cb) => renderer.findSubviewIn(node, point, cb)
+      : null,
+  hostComponents: p3.HOST_COMPONENTS,
+  layoutAnimation: {
+    configureNext: (config, onEnd, onFail) =>
+      LayoutAnimation.configureNext(config, onEnd, onFail),
+    setEnabled: (enabled) => LayoutAnimation.setEnabled(enabled),
   },
-  measureInWindow: (node, cb) => {
-    if (
-      typeof renderer.measureInstance === "function" &&
-      renderer.measureInstance(
-        node,
-        (_x, _y, w, h, pageX, pageY) => cb && cb(pageX, pageY, w, h),
-      )
-    )
-      return;
-    if (cb) cb(0, 0, 0, 0);
-  },
-  measureLayout: (node, _rel, _err, cb) => {
-    if (
-      typeof renderer.measureInstance === "function" &&
-      renderer.measureInstance(node, (x, y, w, h) => cb && cb(x, y, w, h))
-    )
-      return;
-    if (cb) cb(0, 0, 0, 0);
-  },
-  configureNextLayoutAnimation: (config, onEnd, onFail) =>
-    LayoutAnimation.configureNext(config, onEnd, onFail),
-  setLayoutAnimationEnabledExperimental: (enabled) => LayoutAnimation.setEnabled(enabled),
-};
+});
 const findNodeHandle = (node) => {
   if (node && typeof node === "object" && typeof node.yogaId === "number")
     return node.yogaId;
@@ -1360,6 +1468,7 @@ if (typeof renderer.setFocusChangeHandler === "function") {
 const PanResponder = p3.createPanResponder();
 const Easing = p3.Easing;
 const Animated = p3.createAnimated(React);
+rnCore = rnCoreLib.createRnCore({ React, Animated, Dimensions, Platform });
 const LayoutAnimation = p3.createLayoutAnimation({
   schedule: (config, onEnd) =>
     typeof renderer.animateNextLayout === "function"
@@ -2198,8 +2307,21 @@ const exportsObj = {
   // modules reject on call, unclassified get() is null and
   // getEnforcing() throws naming rn-inventory.js. The old proxy
   // answered every module with a no-op stand-in.
-  TurboModuleRegistry: p3.createTurboModuleRegistry(),
+  TurboModuleRegistry: p3.createTurboModuleRegistry(coreSpecialModule),
   NativeEventEmitter,
+  NativeAppEventEmitter: rnCore.NativeAppEventEmitter,
+  DeviceEventEmitter: rnCore.DeviceEventEmitter,
+  EventEmitter: rnCore.EventEmitter,
+  AssetRegistry: rnCore.AssetRegistry,
+  DeviceInfo: rnCore.DeviceInfo,
+  Networking: rnCore.Networking,
+  Touchable: rnCore.Touchable,
+  TouchableNativeFeedback: rnCore.TouchableNativeFeedback,
+  registerCallableModule: rnCore.registerCallableModule,
+  useAnimatedValue: rnCore.useAnimatedValue,
+  useAnimatedValueXY: rnCore.useAnimatedValueXY,
+  useAnimatedColor: rnCore.useAnimatedColor,
+  usePressability: rnCore.usePressability,
   UIManager,
   findNodeHandle,
   Alert,
