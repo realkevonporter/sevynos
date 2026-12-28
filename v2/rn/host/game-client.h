@@ -86,7 +86,7 @@ class GameClient {
     return frameMsEmaX100_.load() / 100.0;
   }
   std::string status() const {
-    std::string reply = roundtrip("STATUS");
+    std::string reply = roundtrip("STATUS", true);
     if (reply.size() < 2 || reply.back() != '}')
       return reply;
     char extra[320];
@@ -110,7 +110,7 @@ class GameClient {
     if (json.empty() || json.size() > 64 * 1024 ||
         json.find('\n') != std::string::npos)
       return errorJson("bad-argument", "Bad net payload.");
-    return roundtrip("NET " + json);
+    return roundtrip("NET " + json, true);
   }
 
   // Direct swapchain: PRESENT <json> — start/stop/status.
@@ -121,7 +121,7 @@ class GameClient {
     if (json.empty() || json.size() > 4096 ||
         json.find('\n') != std::string::npos)
       return errorJson("bad-argument", "Bad present payload.");
-    return roundtrip("PRESENT " + json);
+    return roundtrip("PRESENT " + json, true);
   }
 
   // Render one draw-list frame onto surface `id` (1..4). `json`
@@ -176,6 +176,8 @@ class GameClient {
       if (poll(&pfd, 1, timeoutMs_) <= 0 ||
           getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) != 0 ||
           soError != 0) {
+        lastConnectErrno_.store(soError != 0 ? soError
+                                             : (errno != 0 ? errno : ETIMEDOUT));
         close(fd);
         return -1;
       }
@@ -194,54 +196,75 @@ class GameClient {
   // rate-limited per process. Only for the default socket (or
   // an explicit SEVYN_GAMED_BIN override, the test seam) — a
   // custom SEVYN_GAME_SOCK test daemon is never second-guessed.
-  bool spawnDaemon() const {
+  // Supervisor pidfile: "<pid> <starttime>" (starttime = field
+  // 22 of /proc/<pid>/stat, written by the supervisor itself).
+  // A reused pid has a different starttime, so the host does
+  // not refuse to spawn forever after the supervisor dies.
+  // Legacy pid-only files fall back to kill(pid,0); EPERM is
+  // alive (owned by another uid), ESRCH is dead.
+  bool supervisorAlive() const {
     const char* binEnv = getenv("SEVYN_GAMED_BIN");
     bool customBin = binEnv != nullptr && binEnv[0] != '\0';
-    if (!customBin && socketPath_ != kDefaultSocketPath) return false;
-    // Supervisor-owned respawn (2026-12-27 layer three): the
-    // init supervisor writes its pid to
-    // /run/sevyn-gamed-supervisor.pid. The busybox flock applet
-    // is not guaranteed in the image, so the flock below cannot
-    // exclude the supervisor — a host-spawned duplicate steals
-    // the socket path (daemon unlinks before bind) and if it
-    // dies the supervisor's daemon is listening on an unlinked
-    // inode, unreachable forever. If the supervisor is alive it
-    // owns respawn (<=5s backoff); never spawn a duplicate.
-    // Return true so the caller retries connect while it
-    // respawns. SEVYN_GAMED_SUPERVISOR_PIDFILE is the test seam.
-    {
-      const char* pidEnv = getenv("SEVYN_GAMED_SUPERVISOR_PIDFILE");
-      if (customBin && (pidEnv == nullptr || pidEnv[0] == '\0')) {
-        // test seam without pidfile: fall through to spawn
-      } else {
-      const char* pidPath =
-          (pidEnv != nullptr && pidEnv[0] != '\0')
-              ? pidEnv
-              : "/run/sevyn-gamed-supervisor.pid";
-      FILE* pf = fopen(pidPath, "r");
-      if (pf != nullptr) {
-        long supPid = 0;
-        bool read = fscanf(pf, "%ld", &supPid) == 1;
-        fclose(pf);
-        if (read && supPid > 1 && kill((pid_t)supPid, 0) == 0)
-          return true;
-      }
-      }
-    }
+    const char* pidEnv = getenv("SEVYN_GAMED_SUPERVISOR_PIDFILE");
+    if (customBin && (pidEnv == nullptr || pidEnv[0] == '\0'))
+      return false;  // test seam without pidfile: spawn path
+    const char* pidPath =
+        (pidEnv != nullptr && pidEnv[0] != '\0')
+            ? pidEnv
+            : "/run/sevyn-gamed-supervisor.pid";
+    FILE* pf = fopen(pidPath, "r");
+    if (pf == nullptr) return false;
+    long supPid = 0;
+    long long supStart = 0;
+    int fields = fscanf(pf, "%ld %lld", &supPid, &supStart);
+    fclose(pf);
+    if (fields < 1 || supPid <= 1) return false;
+    if (kill((pid_t)supPid, 0) != 0 && errno != EPERM) return false;
+    if (fields < 2 || supStart <= 0) return true;
+    char statPath[64];
+    snprintf(statPath, sizeof(statPath), "/proc/%ld/stat", supPid);
+    FILE* sf = fopen(statPath, "r");
+    if (sf == nullptr) return false;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, sf);
+    fclose(sf);
+    if (n == 0) return false;
+    buf[n] = '\0';
+    // comm (field 2) may contain spaces/parens: fields after the
+    // last ')' start at field 3, so starttime (22) is token 20.
+    char* rp = strrchr(buf, ')');
+    if (rp == nullptr) return false;
+    char* tok = strtok(rp + 2, " ");
+    for (int i = 3; tok != nullptr && i < 22; i++)
+      tok = strtok(nullptr, " ");
+    return tok != nullptr && atoll(tok) == supStart;
+  }
+
+  // 0 = nobody respawning, 1 = supervisor owns respawn,
+  // 2 = host spawned (or another host is spawning).
+  int spawnDaemon() const {
+    const char* binEnv = getenv("SEVYN_GAMED_BIN");
+    bool customBin = binEnv != nullptr && binEnv[0] != '\0';
+    if (!customBin && socketPath_ != kDefaultSocketPath) return 0;
+    // Supervisor-owned respawn (layer three): if the init
+    // supervisor is alive it owns respawn; never spawn a
+    // duplicate (it steals the socket path and can orphan the
+    // supervisor's daemon on an unlinked inode).
+    if (supervisorAlive()) return 1;
     static std::atomic<long long> lastSpawnMs{-10000};  // steady_clock epoch is boot: 0 would block spawns in first 10s
     long long nowMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count();
     long long prev = lastSpawnMs.load();
-    if (nowMs - prev < 10000) return false;
-    if (!lastSpawnMs.compare_exchange_strong(prev, nowMs)) return false;
+    if (nowMs - prev < 10000) return 0;
+    if (!lastSpawnMs.compare_exchange_strong(prev, nowMs)) return 0;
     std::string lockPath = socketPath_ + ".spawn.lock";
     int lockFd = open(lockPath.c_str(), O_CREAT | O_RDWR, 0666);
-    if (lockFd < 0) return false;
+    if (lockFd < 0) return 0;
     if (flock(lockFd, LOCK_EX | LOCK_NB) != 0) {
       close(lockFd);
-      return true;  // another host is spawning; caller retries
+      return 2;  // another host is spawning; caller retries
     }
     pid_t pid = fork();
     if (pid == 0) {
@@ -266,26 +289,42 @@ class GameClient {
     // flock stays held for the daemon's lifetime and no second
     // host spawns a duplicate; it releases when the daemon dies.
     close(lockFd);
-    if (pid < 0) return false;
+    if (pid < 0) return 0;
     // Daemon is our direct child: SIG_IGN auto-reaps it when
     // it dies instead of leaving a zombie in the host.
     signal(SIGCHLD, SIG_IGN);
     int status = 0;
     waitpid(pid, &status, WNOHANG);
-    return true;
+    return 2;
   }
 
-  std::string roundtrip(const std::string& line) const {
+  // probe=true (STATUS/NET/PRESENT): wait out a respawn (up to
+  // ~2s; supervisor first respawn is immediate, then 2-5s
+  // backoff). probe=false (per-frame RENDER): fail fast with
+  // game-restarting while the supervisor respawns — blocking
+  // the JS thread 2s per tick turned a daemon restart into a
+  // frozen sim + refused HUD (2026-12-27 flash->dark). Apps
+  // keep rendering each tick and recover the frame it returns.
+  std::string roundtrip(const std::string& line, bool probe = false) const {
     int fd = tryConnect();
-    if (fd < 0 && spawnDaemon()) {
-      // Daemon binds before GPU probe, so the socket should
-      // answer within a few hundred ms; bound the wait.
-      for (int i = 0; i < 20 && fd < 0; i++) {
+    int spawner = 0;
+    if (fd < 0) spawner = spawnDaemon();
+    if (fd < 0 && spawner == 1 && !probe) {
+      return errorJson("game-restarting",
+                       "Game service restarting (sevyn-gamed respawn).");
+    }
+    if (fd < 0 && spawner != 0) {
+      int tries = probe ? 20 : 5;
+      for (int i = 0; i < tries && fd < 0; i++) {
         usleep(100 * 1000);
         fd = tryConnect();
       }
     }
     if (fd < 0) {
+      if (spawner == 1 || supervisorAlive()) {
+        return errorJson("game-restarting",
+                         "Game service restarting (sevyn-gamed respawn).");
+      }
       char msg[160];
       snprintf(msg, sizeof(msg),
                "Cannot reach the game service (%s). Log: "

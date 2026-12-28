@@ -84,15 +84,29 @@ int main() {
   {
     GameClient guarded(sock, 200);
     std::string r = guarded.status();
-    check(r.find("\"ok\":false") != std::string::npos,
-          "supervisor alive: no duplicate spawn, honest unreachable");
+    check(r.find("game-restarting") != std::string::npos,
+          "supervisor alive: status reports game-restarting");
+    r = guarded.render(1, "{\"w\":320,\"h\":240,\"quads\":[]}");
+    check(r.find("game-restarting") != std::string::npos,
+          "supervisor alive: render fails fast game-restarting");
     struct stat st0 {};
     check(stat(countFile.c_str(), &st0) != 0,
           "supervisor alive: zero spawns");
   }
+  // Pid reuse: same pid, wrong starttime => supervisor is
+  // gone; host must spawn instead of refusing forever.
+  f = fopen(pidFile.c_str(), "w");
+  fprintf(f, "%ld 1\n", (long)getpid());
+  fclose(f);
+  {
+    GameClient reused(sock, 1000);
+    std::string r = reused.status();
+    check(r.find("\"ok\":true") != std::string::npos,
+          "pid reuse (starttime mismatch): host spawns daemon");
+  }
   unsetenv("SEVYN_GAMED_SUPERVISOR_PIDFILE");
 
-  // Daemon absent: status() spawns it and succeeds.
+  // Daemon now live (spawned above): status succeeds.
   GameClient client(sock, 1000);
   std::string reply = client.status();
   check(reply.find("\"ok\":true") != std::string::npos,

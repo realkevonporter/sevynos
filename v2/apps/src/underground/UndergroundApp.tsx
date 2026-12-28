@@ -1083,6 +1083,13 @@ export function UndergroundApp(): React.ReactElement {
             staticCenterRef.current = { x: focusVehicle.x, z: focusVehicle.z };
           } else if ((reply.error ?? "").includes("static scene")) {
             staticDirtyRef.current = true;
+          } else if (!reply.ok && reply.code === "game-restarting") {
+            // Daemon respawning: keep the gate open, render
+            // fails fast each tick and recovers on return.
+            setSurface({ wgpu: true, label: "Game service restarting…" });
+            setPresentText("Present: restarting sevyn-gamed…");
+            presentRectRef.current = "";
+            staticDirtyRef.current = true;
           } else if (!reply.ok) {
             const label = surfaceLabel(reply);
             setSurface({ wgpu: false, label });
