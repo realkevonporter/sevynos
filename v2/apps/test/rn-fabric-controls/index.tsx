@@ -238,20 +238,40 @@ function App(): React.ReactElement {
           Safe area
         </Text>
       </SafeAreaView>
+      {/* No style size: the descriptor's intrinsic measure must
+          lay these out (Horizontal 200x12, Normal 36x36). */}
       <AndroidProgressBar
         styleAttr="Horizontal"
         indeterminate={false}
         progress={0.5}
         animating={false}
         color="#ff8800"
-        style={{ width: 200, height: 12 }}
+        style={{ alignSelf: "flex-start" }}
+        onLayout={(event) => {
+          const layout = event.nativeEvent.layout;
+          log(
+            "progress horizontal layout w=" +
+              Math.round(layout.width) +
+              " h=" +
+              Math.round(layout.height),
+          );
+        }}
       />
       <AndroidProgressBar
         styleAttr="Normal"
         indeterminate={true}
         animating={true}
         color="#0088ff"
-        style={{ width: 40, height: 40 }}
+        style={{ alignSelf: "flex-start" }}
+        onLayout={(event) => {
+          const layout = event.nativeEvent.layout;
+          log(
+            "progress normal layout w=" +
+              Math.round(layout.width) +
+              " h=" +
+              Math.round(layout.height),
+          );
+        }}
       />
       <VirtualViewNative
         renderState={1}
@@ -297,6 +317,34 @@ function App(): React.ReactElement {
         ref={overlayRef}
         style={{ position: "absolute", top: 0, left: 0, width: 10, height: 10 }}
       />
+      {/* Edge-swipe drawer at a known frame (absolute, bottom):
+          the probe drags from x=8 rightward to open, then taps
+          the scrim at x=500 to close. */}
+      <AndroidDrawerLayout
+        drawerWidth={200}
+        drawerPosition="left"
+        drawerBackgroundColor="#ffffff"
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 760,
+          width: 800,
+          height: 100,
+          backgroundColor: "#fafafa",
+        }}
+        onDrawerOpen={() => log("drawer gesture open")}
+        onDrawerClose={() => log("drawer gesture close")}
+        onDrawerStateChanged={(event) =>
+          log("drawer gesture state " + event.nativeEvent.drawerState)
+        }
+      >
+        <View style={{ flex: 1 }}>
+          <Text>Gesture drawer content</Text>
+        </View>
+        <View style={{ width: 200, backgroundColor: "#ffffff" }}>
+          <Text>Gesture drawer nav</Text>
+        </View>
+      </AndroidDrawerLayout>
     </View>
   );
 }

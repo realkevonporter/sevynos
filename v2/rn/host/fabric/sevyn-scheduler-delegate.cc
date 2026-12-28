@@ -277,6 +277,17 @@ bool SevynSchedulerDelegate::setDrawerOpen(
   represent();
   return true;
 }
+facebook::react::Tag SevynSchedulerDelegate::drawerGestureTagAt(
+    float x, float y) const {
+  return mount_ ? mount_->drawerGestureTagAt(x, y) : 0;
+}
+bool SevynSchedulerDelegate::drawerDrag(
+    facebook::react::Tag tag, int phase, float x, float y) {
+  if (!mount_ || !mount_->drawerDrag(tag, phase, x, y))
+    return false;
+  represent();
+  return true;
+}
 bool SevynSchedulerDelegate::setOverlayHighlights(
     facebook::react::Tag tag, std::vector<SevynMount::OverlayRect> rects) {
   if (!mount_ || !mount_->setOverlayHighlights(tag, std::move(rects)))

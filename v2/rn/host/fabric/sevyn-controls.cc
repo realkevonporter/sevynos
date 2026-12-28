@@ -321,6 +321,20 @@ void SevynDebuggingOverlayComponentDescriptor::adopt(
       SevynDebuggingOverlayShadowNode>::adopt(shadowNode);
 }
 
+facebook::react::Size SevynProgressBarShadowNode::measureContent(
+    const facebook::react::LayoutContext& /*layoutContext*/,
+    const facebook::react::LayoutConstraints& layoutConstraints) const {
+  const std::string& styleAttr = getConcreteProps().styleAttr;
+  facebook::react::Size intrinsic{36, 36}; // Normal / Inverse
+  if (styleAttr.find("Horizontal") != std::string::npos)
+    intrinsic = facebook::react::Size{200, 12};
+  else if (styleAttr.find("Small") != std::string::npos)
+    intrinsic = facebook::react::Size{20, 20};
+  else if (styleAttr.find("Large") != std::string::npos)
+    intrinsic = facebook::react::Size{48, 48};
+  return layoutConstraints.clamp(intrinsic);
+}
+
 bool isDrawerLayoutComponentName(const char* name) {
   return name != nullptr &&
       std::strcmp(name, SevynDrawerLayoutComponentName) == 0;

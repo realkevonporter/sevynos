@@ -109,6 +109,8 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // Track F commands: drawer open/close, debugging-overlay
   // highlights. Re-present when paint changed.
   bool setDrawerOpen(facebook::react::Tag tag, bool open);
+  facebook::react::Tag drawerGestureTagAt(float x, float y) const;
+  bool drawerDrag(facebook::react::Tag tag, int phase, float x, float y);
   bool setOverlayHighlights(
       facebook::react::Tag tag,
       std::vector<SevynMount::OverlayRect> rects);

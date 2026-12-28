@@ -2509,7 +2509,27 @@ function createCodegen(React, hooks) {
     TextEffect,
   };
 
+  // Stable component identity per codegen name: a spec module
+  // that calls codegenNativeComponent / requireNativeComponent /
+  // NativeComponentRegistry.get more than once (or a render path
+  // that re-requires it) must get the same component type back,
+  // or React remounts the subtree on every identity change.
+  const componentCache = new Map();
+  function assertComponentName(name, api) {
+    if (typeof name !== "string" || name.length === 0)
+      throw new TypeError(
+        api + ": component name must be a non-empty string, got " + String(name),
+      );
+    return name;
+  }
   function componentFor(name) {
+    assertComponentName(name, "codegenNativeComponent");
+    if (componentCache.has(name)) return componentCache.get(name);
+    const component = buildComponentFor(name);
+    componentCache.set(name, component);
+    return component;
+  }
+  function buildComponentFor(name) {
     const canonical = HOST_COMPONENT_ALIASES[name];
     if (canonical) {
       const impl =
@@ -2563,7 +2583,15 @@ function createCodegen(React, hooks) {
   }
 
   function codegenNativeComponent(name, options) {
+    assertComponentName(name, "codegenNativeComponent");
+    if (options != null && typeof options !== "object")
+      throw new TypeError("codegenNativeComponent: options must be an object");
     const opts = options || {};
+    // interfaceOnly / excludedPlatforms are codegen-time markers
+    // (no native impl expected / not generated for a platform);
+    // SevynOS hosts the component regardless when a real
+    // implementation exists, and stays loud when none does —
+    // the options are recorded in the registry, never a fake.
     let componentName = opts.paperComponentName || name;
     if (opts.paperComponentNameDeprecated != null) {
       // Vendored semantics: prefer the current name when a view
@@ -2585,16 +2613,44 @@ function createCodegen(React, hooks) {
   }
   function codegenNativeCommands(options) {
     const supported = (options && options.supportedCommands) || [];
+    if (!Array.isArray(supported))
+      throw new TypeError(
+        "codegenNativeCommands: supportedCommands must be an array of command names",
+      );
     const commands = {};
     for (const command of supported) {
+      if (typeof command !== "string" || command.length === 0)
+        throw new TypeError(
+          "codegenNativeCommands: command names must be non-empty strings, got " +
+            String(command),
+        );
       commands[command] = (ref, ...args) => {
-        if (ref && typeof ref.dispatchCommand === "function") {
-          ref.dispatchCommand(command, args);
+        // Vendored dispatchCommand(ref, ...) takes the host
+        // instance (ref.current). Accept that, a ref object
+        // wrapping it, a hosted handle exposing dispatchCommand,
+        // a handle exposing the command as a method
+        // (openDrawer/closeDrawer on the drawer handle), and a
+        // numeric tag / renderer instance via the hook.
+        let target = ref;
+        if (
+          target &&
+          typeof target === "object" &&
+          typeof target.dispatchCommand !== "function" &&
+          typeof target[command] !== "function" &&
+          "current" in target
+        )
+          target = target.current;
+        if (target && typeof target.dispatchCommand === "function") {
+          target.dispatchCommand(command, args);
+          return;
+        }
+        if (target && typeof target[command] === "function") {
+          target[command](...args);
           return;
         }
         if (
           typeof h.dispatchCommand === "function" &&
-          h.dispatchCommand(ref, command, args)
+          h.dispatchCommand(target, command, args)
         )
           return;
         throw unsupportedError(
@@ -2606,6 +2662,7 @@ function createCodegen(React, hooks) {
   }
   const NativeComponentRegistry = {
     get(name, viewConfigProvider) {
+      assertComponentName(name, "NativeComponentRegistry.get");
       const descriptor =
         typeof viewConfigProvider === "function" ? viewConfigProvider() : {};
       register(name, {}, descriptor);
@@ -2636,8 +2693,16 @@ function createCodegen(React, hooks) {
     },
     __sevynRegistry: codegenRegistry,
   };
-  function requireNativeComponent(name) {
-    register(name, {}, null);
+  // The vendored export spelling (Libraries/NativeComponent/
+  // NativeComponentRegistry.js) — same function, both names.
+  NativeComponentRegistry.getWithFallback_DEPRECATED =
+    NativeComponentRegistry.getWithFallback;
+  function requireNativeComponent(name, viewConfig) {
+    assertComponentName(name, "requireNativeComponent");
+    // The legacy second argument (a static view config) is
+    // recorded; hosted components render their real SevynOS
+    // implementation, unknown names stay loud on render.
+    register(name, {}, viewConfig || null);
     return componentFor(name);
   }
   return {
@@ -2823,12 +2888,14 @@ function createP3Components(React, deps) {
   // drawerLockMode, keyboardDismissMode, onDrawerSlide/StateChanged.
   function DrawerLayoutAndroid(props) {
     const p = props || {};
-    const [fraction, setFraction] = React.useState(0);
-    const fractionRef = React.useRef(0);
+    const lockMode = p.drawerLockMode || "unlocked";
+    // locked-open starts open (Fabric mount parity).
+    const initialFraction = lockMode === "locked-open" ? 1 : 0;
+    const [fraction, setFraction] = React.useState(initialFraction);
+    const fractionRef = React.useRef(initialFraction);
     const dragRef = React.useRef(null);
     const width = typeof p.drawerWidth === "number" ? p.drawerWidth : 300;
     const position = p.drawerPosition || "left";
-    const lockMode = p.drawerLockMode || "unlocked";
     const win = Dimensions ? Dimensions.get("window") : { width: 800, height: 500 };
     const setFractionAndNotify = (next, notify) => {
       const clamped = Math.max(0, Math.min(1, next));
@@ -2845,14 +2912,16 @@ function createP3Components(React, deps) {
     const stateChanged = (state) => {
       if (typeof p.onDrawerStateChanged === "function") p.onDrawerStateChanged(state);
     };
+    // Android DrawerLayout lock semantics: the lock blocks the
+    // user's gesture, not the app — openDrawer/closeDrawer still
+    // work while locked (the gesture handlers below are the
+    // ones gated on lockMode).
     const openDrawer = () => {
-      if (lockMode === "locked-closed") return;
       stateChanged("Settling");
       setFractionAndNotify(1);
       stateChanged("Idle");
     };
     const closeDrawer = () => {
-      if (lockMode === "locked-open") return;
       stateChanged("Settling");
       setFractionAndNotify(0);
       stateChanged("Idle");

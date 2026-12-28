@@ -450,6 +450,12 @@ struct FabricRuntime::Impl {
   int webGestureButton = 1;
   double webGestureOriginX = 0, webGestureOriginY = 0;
   facebook::react::Tag webFocusedTag = 0;
+  // DrawerLayoutAndroid edge-swipe / scrim gesture ownership
+  // (Track 4): a left down the mount's drawerGestureTagAt claims
+  // (closed edge strip / open scrim) owns the whole stream; the
+  // mount tracks the fraction and settles on release.
+  bool drawerGestureActive = false;
+  facebook::react::Tag drawerGestureTag = 0;
   // Click-count tracking for the daemon's pressCount (WPE needs
   // the real count on down for double-click selection): a down
   // within 500 ms and 4 px of the previous one increments it.
@@ -2340,6 +2346,50 @@ void FabricRuntime::dispatchPointer(
     }
   }
 
+  // DrawerLayoutAndroid gesture ownership (Track 4), the map/web
+  // shape: a claimed down (closed edge strip / open scrim, lock
+  // modes excluded in the mount) owns the stream — content under
+  // the edge/scrim never sees the press, exactly as Android's
+  // DrawerLayout intercepts it. Touch streams route here through
+  // dispatchTouch's routed-to-pointer path.
+  if (impl_->drawerGestureActive) {
+    const facebook::react::Tag tag = impl_->drawerGestureTag;
+    if (move && leftHeld) {
+      if (impl_->delegate)
+        impl_->delegate->drawerDrag(tag, 1, (float)x, (float)y);
+      return;
+    }
+    if (leftUp) {
+      if (impl_->delegate)
+        impl_->delegate->drawerDrag(tag, 2, (float)x, (float)y);
+      impl_->drawerGestureActive = false;
+      impl_->drawerGestureTag = 0;
+      impl_->dragActive = false;
+      impl_->dragScrolling = false;
+      impl_->pointerCaptureTag = 0;
+      impl_->dragScrollSuppressed = false;
+      return;
+    }
+    if (down)
+      return; // a second down mid-gesture: single-pointer host
+  }
+  if (leftDown && impl_->delegate) {
+    facebook::react::Tag drawerTag =
+        impl_->delegate->drawerGestureTagAt((float)x, (float)y);
+    if (drawerTag != 0 &&
+        impl_->delegate->drawerDrag(drawerTag, 0, (float)x, (float)y)) {
+      blurFocusedTextInput(*impl_);
+      blurWebFocus(*impl_);
+      impl_->drawerGestureActive = true;
+      impl_->drawerGestureTag = drawerTag;
+      impl_->dragActive = false;
+      impl_->dragScrolling = false;
+      impl_->pointerCaptureTag = 0;
+      impl_->dragScrollSuppressed = true;
+      return;
+    }
+  }
+
   // W6 (TextInput focus): a tap on a TextInput focuses it; a tap
   // anywhere else blurs the focused field. The responder system
   // below still runs (so an onPress on the same tap fires), and the
@@ -2811,7 +2861,11 @@ void FabricRuntime::dispatchTouch(const std::string& type, int id, double x,
     // ignored until the stream ends. Two-finger map pinch is a
     // follow-up on the session transforms, not faked here.
     if (isMapViewComponentName(target->getComponentName()) ||
-        isWebViewComponentName(target->getComponentName())) {
+        isWebViewComponentName(target->getComponentName()) ||
+        (impl_->delegate &&
+         impl_->delegate->drawerGestureTagAt((float)x, (float)y) != 0)) {
+      // Drawer edge/scrim fingers route the same way (Track 4):
+      // dispatchPointer's drawer claim owns the stream.
       impl_->touchRoutedToPointer = true;
     }
     if (isTextInputComponentName(target->getComponentName())) {

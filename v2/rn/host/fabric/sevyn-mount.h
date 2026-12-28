@@ -304,6 +304,20 @@ class SevynMount {
   // and onDrawerOpen/onDrawerClose on settle (tickControls
   // advances). True when the tag is a drawer.
   bool setDrawerOpen(facebook::react::Tag tag, bool open);
+  // Drawer edge-swipe / scrim gesture (Track 4): the drawer a
+  // pointer down at (x, y) should claim, or 0. Closed + unlocked:
+  // the 24px strip at the drawerPosition edge. Open: the scrim
+  // (outside the nav rect). Locked drawers never claim — the lock
+  // blocks the gesture, not the openDrawer/closeDrawer commands
+  // (Android DrawerLayout semantics).
+  facebook::react::Tag drawerGestureTagAt(float x, float y) const;
+  // phase 0 begin / 1 move / 2 end / 3 cancel at surface (x, y),
+  // the switchDrag shape. The fraction follows the pointer
+  // (onDrawerSlide per move, onDrawerStateChanged 1 Dragging ->
+  // 2 Settling -> 0 Idle); release settles by flick velocity,
+  // else midpoint; a scrim tap closes. True when claimed.
+  bool drawerDrag(
+      facebook::react::Tag tag, int phase, float x, float y);
   // DebuggingOverlay commands: highlight rects (surface coords)
   // painted as outlines until cleared. Trace updates carry an
   // ARGB colour per rect (0 = default red).
@@ -622,6 +636,16 @@ class SevynMount {
     bool animating = false;
     bool opened = false; // onDrawerOpen fired for this opening
     std::chrono::steady_clock::time_point lastTick{};
+    std::string lastLockMode; // lock-mode transitions force state
+    bool hasLockMode = false;
+    // Edge-swipe / scrim drag (drawerDrag).
+    bool dragging = false;
+    bool dragMoved = false;
+    float dragStartX = 0;
+    float dragStartFraction = 0;
+    float dragLastX = 0;
+    float dragVx = 0; // px/ms, signed surface velocity
+    std::chrono::steady_clock::time_point dragLastT{};
   };
   std::unordered_map<facebook::react::Tag, DrawerState> drawerStates_;
   std::unordered_map<facebook::react::Tag, std::vector<OverlayRect>>
