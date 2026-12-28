@@ -1,6 +1,10 @@
 // SevynOS — Fabric descriptors for the RN core controls:
-// Switch / AndroidSwitch, ActivityIndicatorView, and
-// PullToRefreshView / AndroidSwipeRefreshLayout.
+// Switch / AndroidSwitch, ActivityIndicatorView,
+// PullToRefreshView / AndroidSwipeRefreshLayout, and (Track F)
+// AndroidDrawerLayout, AndroidProgressBar, InputAccessory,
+// DebuggingOverlay, VirtualView / VirtualViewExperimental.
+// SafeAreaView's descriptor is the vendored one; its insets are
+// applied in the mount (sevyn-mount.cc).
 //
 // Metro builds Fabric bundles with platform "ios", so the vendored
 // JS renders Switch (src/private/components/switch/specs/
@@ -49,6 +53,12 @@ extern const char SevynAndroidSwitchComponentName[]; // "AndroidSwitch"
 extern const char SevynActivityIndicatorComponentName[];
 extern const char SevynPullToRefreshComponentName[];
 extern const char SevynAndroidSwipeRefreshComponentName[];
+extern const char SevynDrawerLayoutComponentName[]; // "AndroidDrawerLayout"
+extern const char SevynProgressBarComponentName[]; // "AndroidProgressBar"
+extern const char SevynInputAccessoryComponentName[]; // "InputAccessory"
+extern const char SevynDebuggingOverlayComponentName[];
+extern const char SevynVirtualViewComponentName[]; // "VirtualView"
+extern const char SevynVirtualViewExperimentalComponentName[];
 
 // Union of the three components' props (each node only receives
 // its own spec's props; the rest stay at defaults). One props
@@ -94,6 +104,24 @@ class SevynControlProps final : public facebook::react::ViewProps {
   // AndroidSwipeRefreshLayout.
   std::vector<facebook::react::SharedColor> colors;
   facebook::react::SharedColor progressBackgroundColor{};
+
+  // AndroidDrawerLayout.
+  facebook::react::SharedColor drawerBackgroundColor{};
+  facebook::react::SharedColor statusBarBackgroundColor{};
+  std::string drawerPosition = "left"; // left | right
+  std::string drawerLockMode = "unlocked";
+  std::string keyboardDismissMode = "none";
+  double drawerWidth = 0; // 0 = nav child frame / default
+
+  // AndroidProgressBar.
+  std::string styleAttr; // Normal|Small|Large|Inverse|Horizontal|...
+  std::string typeAttr;
+  bool indeterminate = true;
+  double progress = 0; // 0..1 determinate
+
+  // VirtualView.
+  bool initialHidden = false;
+  int renderState = 0; // 0 unknown, 1 rendered, 2 none
 };
 
 class SevynControlEventEmitter final
@@ -105,6 +133,20 @@ class SevynControlEventEmitter final
   void onSwitchChange(bool value, int target) const;
   // RefreshControl onRefresh (direct).
   void onRefresh() const;
+  // AndroidDrawerLayout direct events.
+  void onDrawerSlide(double offset) const;
+  void onDrawerStateChanged(int drawerState) const;
+  void onDrawerOpen() const;
+  void onDrawerClose() const;
+  // VirtualView onModeChange (direct): {mode, targetRect,
+  // thresholdRect} — rects relative to the surface (the nearest
+  // scroll container on SevynOS is the surface for mode purposes;
+  // the mount computes visibility against it).
+  void onVirtualViewModeChange(
+      int mode,
+      double targetX, double targetY, double targetW, double targetH,
+      double thresholdX, double thresholdY, double thresholdW,
+      double thresholdH) const;
 };
 
 template <const char* Name>
@@ -132,6 +174,18 @@ using SevynPullToRefreshShadowNode =
     SevynControlShadowNode<SevynPullToRefreshComponentName>;
 using SevynAndroidSwipeRefreshShadowNode =
     SevynControlShadowNode<SevynAndroidSwipeRefreshComponentName>;
+using SevynDrawerLayoutShadowNode =
+    SevynControlShadowNode<SevynDrawerLayoutComponentName>;
+using SevynProgressBarShadowNode =
+    SevynControlShadowNode<SevynProgressBarComponentName>;
+using SevynInputAccessoryShadowNode =
+    SevynControlShadowNode<SevynInputAccessoryComponentName>;
+using SevynDebuggingOverlayShadowNode =
+    SevynControlShadowNode<SevynDebuggingOverlayComponentName>;
+using SevynVirtualViewShadowNode =
+    SevynControlShadowNode<SevynVirtualViewComponentName>;
+using SevynVirtualViewExperimentalShadowNode =
+    SevynControlShadowNode<SevynVirtualViewExperimentalComponentName>;
 
 // Switch descriptor: adopt() pins the iOS intrinsic size (51x31)
 // — the JS sets no width/height, so a plain Yoga leaf would lay
@@ -177,8 +231,49 @@ using SevynAndroidSwipeRefreshComponentDescriptor =
     facebook::react::ConcreteComponentDescriptor<
         SevynAndroidSwipeRefreshShadowNode>;
 
+using SevynDrawerLayoutComponentDescriptor =
+    facebook::react::ConcreteComponentDescriptor<
+        SevynDrawerLayoutShadowNode>;
+using SevynProgressBarComponentDescriptor =
+    facebook::react::ConcreteComponentDescriptor<
+        SevynProgressBarShadowNode>;
+using SevynVirtualViewComponentDescriptor =
+    facebook::react::ConcreteComponentDescriptor<
+        SevynVirtualViewShadowNode>;
+using SevynVirtualViewExperimentalComponentDescriptor =
+    facebook::react::ConcreteComponentDescriptor<
+        SevynVirtualViewExperimentalShadowNode>;
+
+// InputAccessory / DebuggingOverlay descriptors: adopt() makes
+// them absolute so they never displace layout content (the iOS
+// accessory floats above the keyboard; the overlay floats above
+// the app). The mount paints their children / highlight rects.
+class SevynInputAccessoryComponentDescriptor final
+    : public facebook::react::ConcreteComponentDescriptor<
+          SevynInputAccessoryShadowNode> {
+ public:
+  using facebook::react::ConcreteComponentDescriptor<
+      SevynInputAccessoryShadowNode>::ConcreteComponentDescriptor;
+  void adopt(facebook::react::ShadowNode& shadowNode) const override;
+};
+
+class SevynDebuggingOverlayComponentDescriptor final
+    : public facebook::react::ConcreteComponentDescriptor<
+          SevynDebuggingOverlayShadowNode> {
+ public:
+  using facebook::react::ConcreteComponentDescriptor<
+      SevynDebuggingOverlayShadowNode>::ConcreteComponentDescriptor;
+  void adopt(facebook::react::ShadowNode& shadowNode) const override;
+};
+
 bool isSwitchComponentName(const char* name);
 bool isActivityIndicatorComponentName(const char* name);
 bool isRefreshControlComponentName(const char* name);
+bool isDrawerLayoutComponentName(const char* name);
+bool isProgressBarComponentName(const char* name);
+bool isInputAccessoryComponentName(const char* name);
+bool isDebuggingOverlayComponentName(const char* name);
+bool isVirtualViewComponentName(const char* name);
+bool isSafeAreaViewComponentName(const char* name);
 
 } // namespace sevyn::fabric

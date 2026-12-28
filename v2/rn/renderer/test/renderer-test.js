@@ -4934,6 +4934,55 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(!renderer._paperInstancesByTag.has(7002));
     assert.ok(!lastPresent().ops.some((o) => o.color === "#fedcba"));
   });
+  // Paint-time dynamic/platform colours: same marker, scheme
+  // flip recolours on re-present with no style change.
+  {
+    const dynTree = () =>
+      h(
+        "View",
+        { style: { width: 200, height: 100 } },
+        h("View", {
+          style: {
+            width: 50,
+            height: 20,
+            backgroundColor: { dynamic: { light: "#12ab34", dark: "#0000ff" } },
+          },
+        }),
+        h("View", {
+          style: {
+            width: 50,
+            height: 20,
+            backgroundColor: { semantic: ["systemBlue"] },
+          },
+        }),
+      );
+    Sevyn.colorScheme = "light";
+    renderer.update(dynTree());
+    check("paint-time dynamic colour light", () => {
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#12ab34"),
+        "dynamic light painted",
+      );
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#007aff"),
+        "platform systemBlue light painted",
+      );
+    });
+    Sevyn.colorScheme = "dark";
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    renderer.update(dynTree());
+    check("paint-time dynamic colour dark after flip", () => {
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#0000ff"),
+        "dynamic dark painted",
+      );
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#0a84ff"),
+        "platform systemBlue dark painted",
+      );
+    });
+    Sevyn.colorScheme = "light";
+  }
 
     // Track R: LayoutAnimation delete ghost + create scale
     {

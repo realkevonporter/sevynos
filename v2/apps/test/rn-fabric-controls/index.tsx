@@ -12,13 +12,81 @@ import * as React from "react";
 import {
   ActivityIndicator,
   AppRegistry,
+  DynamicColorIOS,
   Image,
+  PlatformColor,
   RefreshControl,
+  SafeAreaView,
   ScrollView,
   Switch,
   Text,
   View,
+  NativeComponentRegistry,
+  codegenNativeCommands,
 } from "react-native";
+
+// Track F descriptors, exercised through the vendored registry
+// surface with the spec view configs (the same shape the codegen
+// babel transform emits for the vendored spec files).
+const AndroidDrawerLayout = NativeComponentRegistry.get(
+  "AndroidDrawerLayout",
+  () => ({
+    uiViewClassName: "AndroidDrawerLayout",
+    validAttributes: {
+      keyboardDismissMode: true,
+      drawerBackgroundColor: true,
+      drawerPosition: true,
+      drawerWidth: true,
+      drawerLockMode: true,
+      statusBarBackgroundColor: true,
+    },
+    directEventTypes: {
+      topDrawerSlide: { registrationName: "onDrawerSlide" },
+      topDrawerStateChanged: { registrationName: "onDrawerStateChanged" },
+      topDrawerOpen: { registrationName: "onDrawerOpen" },
+      topDrawerClose: { registrationName: "onDrawerClose" },
+    },
+  }),
+);
+const AndroidProgressBar = NativeComponentRegistry.get(
+  "AndroidProgressBar",
+  () => ({
+    uiViewClassName: "AndroidProgressBar",
+    validAttributes: {
+      styleAttr: true,
+      typeAttr: true,
+      indeterminate: true,
+      progress: true,
+      animating: true,
+      color: true,
+    },
+  }),
+);
+const InputAccessory = NativeComponentRegistry.get("InputAccessory", () => ({
+  uiViewClassName: "InputAccessory",
+  validAttributes: { backgroundColor: true },
+}));
+const DebuggingOverlay = NativeComponentRegistry.get(
+  "DebuggingOverlay",
+  () => ({ uiViewClassName: "DebuggingOverlay", validAttributes: {} }),
+);
+const VirtualViewNative = NativeComponentRegistry.get("VirtualView", () => ({
+  uiViewClassName: "VirtualView",
+  validAttributes: { initialHidden: true, renderState: true },
+  directEventTypes: {
+    topModeChange: { registrationName: "onModeChange" },
+  },
+}));
+const DrawerCommands = codegenNativeCommands({
+  supportedCommands: ["openDrawer", "closeDrawer"],
+});
+const OverlayCommands = codegenNativeCommands({
+  supportedCommands: [
+    "highlightElements",
+    "highlightTraceUpdates",
+    "clearElementsHighlights",
+  ],
+});
 
 declare const Sevyn: { log: (message: string) => void };
 
@@ -32,6 +100,19 @@ function App(): React.ReactElement {
   const [switchValue, setSwitchValue] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [imageState, setImageState] = React.useState("idle");
+  const drawerRef = React.useRef(null);
+  const overlayRef = React.useRef(null);
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      if (drawerRef.current) DrawerCommands.openDrawer(drawerRef.current);
+      if (overlayRef.current)
+        OverlayCommands.highlightElements(overlayRef.current, [
+          { x: 600, y: 700, width: 50, height: 30 },
+        ]);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, []);
 
   React.useEffect(() => {
     Image.getSize(
@@ -124,6 +205,98 @@ function App(): React.ReactElement {
         </View>
       </ScrollView>
       <Text>Refreshing: {refreshing ? "yes" : "no"}</Text>
+      {/* Track F: paint-time dynamic/platform colours (light
+          scheme in the probe: #12ab34 + systemBlue #007aff). */}
+      <View
+        style={{
+          width: 60,
+          height: 20,
+          backgroundColor: DynamicColorIOS({
+            light: "#12ab34",
+            dark: "#0000ff",
+          }),
+        }}
+      />
+      <View
+        style={{
+          width: 60,
+          height: 20,
+          backgroundColor: PlatformColor("systemBlue"),
+        }}
+      />
+      <SafeAreaView style={{ backgroundColor: "#eeeeee" }}>
+        <Text
+          onLayout={(event) =>
+            log(
+              "safeArea child y=" +
+                Math.round(event.nativeEvent.layout.y) +
+                " x=" +
+                Math.round(event.nativeEvent.layout.x),
+            )
+          }
+        >
+          Safe area
+        </Text>
+      </SafeAreaView>
+      <AndroidProgressBar
+        styleAttr="Horizontal"
+        indeterminate={false}
+        progress={0.5}
+        animating={false}
+        color="#ff8800"
+        style={{ width: 200, height: 12 }}
+      />
+      <AndroidProgressBar
+        styleAttr="Normal"
+        indeterminate={true}
+        animating={true}
+        color="#0088ff"
+        style={{ width: 40, height: 40 }}
+      />
+      <VirtualViewNative
+        renderState={1}
+        style={{ width: 100, height: 20, backgroundColor: "#dddddd" }}
+        onModeChange={(event) =>
+          log("virtualView mode=" + event.nativeEvent.mode)
+        }
+      >
+        <Text>Virtual visible</Text>
+      </VirtualViewNative>
+      <AndroidDrawerLayout
+        ref={drawerRef}
+        drawerWidth={200}
+        drawerPosition="left"
+        drawerBackgroundColor="#ffffff"
+        style={{ height: 100, backgroundColor: "#fafafa" }}
+        onDrawerOpen={() => log("drawer open")}
+        onDrawerClose={() => log("drawer close")}
+        onDrawerSlide={(event) =>
+          log("drawer slide " + event.nativeEvent.offset.toFixed(2))
+        }
+      >
+        <View style={{ flex: 1 }}>
+          <Text>Drawer content</Text>
+        </View>
+        <View style={{ width: 200, backgroundColor: "#ffffff" }}>
+          <Text>Drawer nav</Text>
+        </View>
+      </AndroidDrawerLayout>
+      <InputAccessory
+        style={{
+          position: "absolute",
+          top: 700,
+          left: 16,
+          width: 300,
+          height: 40,
+          backgroundColor: "#f0f0f0",
+        }}
+      >
+        <Text>Accessory toolbar</Text>
+      </InputAccessory>
+      <DebuggingOverlay
+        ref={overlayRef}
+        style={{ position: "absolute", top: 0, left: 0, width: 10, height: 10 }}
+      />
     </View>
   );
 }

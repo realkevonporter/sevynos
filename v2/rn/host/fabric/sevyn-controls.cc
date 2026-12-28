@@ -19,6 +19,13 @@ const char SevynActivityIndicatorComponentName[] = "ActivityIndicatorView";
 const char SevynPullToRefreshComponentName[] = "PullToRefreshView";
 const char SevynAndroidSwipeRefreshComponentName[] =
     "AndroidSwipeRefreshLayout";
+const char SevynDrawerLayoutComponentName[] = "AndroidDrawerLayout";
+const char SevynProgressBarComponentName[] = "AndroidProgressBar";
+const char SevynInputAccessoryComponentName[] = "InputAccessory";
+const char SevynDebuggingOverlayComponentName[] = "DebuggingOverlay";
+const char SevynVirtualViewComponentName[] = "VirtualView";
+const char SevynVirtualViewExperimentalComponentName[] =
+    "VirtualViewExperimental";
 
 SevynControlProps::SevynControlProps(
     const facebook::react::PropsParserContext& context,
@@ -95,7 +102,49 @@ SevynControlProps::SevynControlProps(
           rawProps,
           "progressBackgroundColor",
           sourceProps.progressBackgroundColor,
-          facebook::react::SharedColor{})) {}
+          facebook::react::SharedColor{})),
+      drawerBackgroundColor(facebook::react::convertRawProp(
+          context,
+          rawProps,
+          "drawerBackgroundColor",
+          sourceProps.drawerBackgroundColor,
+          facebook::react::SharedColor{})),
+      statusBarBackgroundColor(facebook::react::convertRawProp(
+          context,
+          rawProps,
+          "statusBarBackgroundColor",
+          sourceProps.statusBarBackgroundColor,
+          facebook::react::SharedColor{})),
+      drawerPosition(facebook::react::convertRawProp(
+          context, rawProps, "drawerPosition", sourceProps.drawerPosition,
+          std::string{"left"})),
+      drawerLockMode(facebook::react::convertRawProp(
+          context, rawProps, "drawerLockMode", sourceProps.drawerLockMode,
+          std::string{"unlocked"})),
+      keyboardDismissMode(facebook::react::convertRawProp(
+          context,
+          rawProps,
+          "keyboardDismissMode",
+          sourceProps.keyboardDismissMode,
+          std::string{"none"})),
+      drawerWidth(facebook::react::convertRawProp(
+          context, rawProps, "drawerWidth", sourceProps.drawerWidth, 0.0)),
+      styleAttr(facebook::react::convertRawProp(
+          context, rawProps, "styleAttr", sourceProps.styleAttr,
+          std::string{})),
+      typeAttr(facebook::react::convertRawProp(
+          context, rawProps, "typeAttr", sourceProps.typeAttr,
+          std::string{})),
+      indeterminate(facebook::react::convertRawProp(
+          context, rawProps, "indeterminate", sourceProps.indeterminate,
+          true)),
+      progress(facebook::react::convertRawProp(
+          context, rawProps, "progress", sourceProps.progress, 0.0)),
+      initialHidden(facebook::react::convertRawProp(
+          context, rawProps, "initialHidden", sourceProps.initialHidden,
+          false)),
+      renderState(facebook::react::convertRawProp(
+          context, rawProps, "renderState", sourceProps.renderState, 0)) {}
 
 void SevynControlProps::setProp(
     const facebook::react::PropsParserContext& context,
@@ -127,6 +176,18 @@ void SevynControlProps::setProp(
     RAW_SET_PROP_SWITCH_CASE_BASIC(refreshing);
     RAW_SET_PROP_SWITCH_CASE_BASIC(colors);
     RAW_SET_PROP_SWITCH_CASE_BASIC(progressBackgroundColor);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(drawerBackgroundColor);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(statusBarBackgroundColor);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(drawerPosition);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(drawerLockMode);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(keyboardDismissMode);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(drawerWidth);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(styleAttr);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(typeAttr);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(indeterminate);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(progress);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(initialHidden);
+    RAW_SET_PROP_SWITCH_CASE_BASIC(renderState);
   }
 }
 
@@ -143,6 +204,59 @@ void SevynControlEventEmitter::onSwitchChange(bool value, int target) const {
 
 void SevynControlEventEmitter::onRefresh() const {
   dispatchEvent("refresh");
+}
+
+void SevynControlEventEmitter::onDrawerSlide(double offset) const {
+  dispatchEvent("drawerSlide", [offset](facebook::jsi::Runtime& runtime) {
+    facebook::jsi::Object payload(runtime);
+    payload.setProperty(runtime, "offset", offset);
+    return facebook::jsi::Value(std::move(payload));
+  });
+}
+
+void SevynControlEventEmitter::onDrawerStateChanged(int drawerState) const {
+  dispatchEvent(
+      "drawerStateChanged",
+      [drawerState](facebook::jsi::Runtime& runtime) {
+        facebook::jsi::Object payload(runtime);
+        payload.setProperty(runtime, "drawerState", drawerState);
+        return facebook::jsi::Value(std::move(payload));
+      });
+}
+
+void SevynControlEventEmitter::onDrawerOpen() const {
+  dispatchEvent("drawerOpen");
+}
+
+void SevynControlEventEmitter::onDrawerClose() const {
+  dispatchEvent("drawerClose");
+}
+
+void SevynControlEventEmitter::onVirtualViewModeChange(
+    int mode,
+    double targetX, double targetY, double targetW, double targetH,
+    double thresholdX, double thresholdY, double thresholdW,
+    double thresholdH) const {
+  dispatchEvent(
+      "modeChange",
+      [=](facebook::jsi::Runtime& runtime) {
+        auto rect = [&](double x, double y, double w, double h) {
+          facebook::jsi::Object r(runtime);
+          r.setProperty(runtime, "x", x);
+          r.setProperty(runtime, "y", y);
+          r.setProperty(runtime, "width", w);
+          r.setProperty(runtime, "height", h);
+          return r;
+        };
+        facebook::jsi::Object payload(runtime);
+        payload.setProperty(runtime, "mode", mode);
+        payload.setProperty(
+            runtime, "targetRect", rect(targetX, targetY, targetW, targetH));
+        payload.setProperty(
+            runtime, "thresholdRect",
+            rect(thresholdX, thresholdY, thresholdW, thresholdH));
+        return facebook::jsi::Value(std::move(payload));
+      });
 }
 
 void SevynSwitchComponentDescriptor::adopt(
@@ -187,6 +301,54 @@ bool isRefreshControlComponentName(const char* name) {
   return name != nullptr &&
       (std::strcmp(name, SevynPullToRefreshComponentName) == 0 ||
        std::strcmp(name, SevynAndroidSwipeRefreshComponentName) == 0);
+}
+
+void SevynInputAccessoryComponentDescriptor::adopt(
+    facebook::react::ShadowNode& shadowNode) const {
+  auto& layoutable =
+      static_cast<facebook::react::YogaLayoutableShadowNode&>(shadowNode);
+  layoutable.setPositionType(YGPositionTypeAbsolute);
+  facebook::react::ConcreteComponentDescriptor<
+      SevynInputAccessoryShadowNode>::adopt(shadowNode);
+}
+
+void SevynDebuggingOverlayComponentDescriptor::adopt(
+    facebook::react::ShadowNode& shadowNode) const {
+  auto& layoutable =
+      static_cast<facebook::react::YogaLayoutableShadowNode&>(shadowNode);
+  layoutable.setPositionType(YGPositionTypeAbsolute);
+  facebook::react::ConcreteComponentDescriptor<
+      SevynDebuggingOverlayShadowNode>::adopt(shadowNode);
+}
+
+bool isDrawerLayoutComponentName(const char* name) {
+  return name != nullptr &&
+      std::strcmp(name, SevynDrawerLayoutComponentName) == 0;
+}
+
+bool isProgressBarComponentName(const char* name) {
+  return name != nullptr &&
+      std::strcmp(name, SevynProgressBarComponentName) == 0;
+}
+
+bool isInputAccessoryComponentName(const char* name) {
+  return name != nullptr &&
+      std::strcmp(name, SevynInputAccessoryComponentName) == 0;
+}
+
+bool isDebuggingOverlayComponentName(const char* name) {
+  return name != nullptr &&
+      std::strcmp(name, SevynDebuggingOverlayComponentName) == 0;
+}
+
+bool isVirtualViewComponentName(const char* name) {
+  return name != nullptr &&
+      (std::strcmp(name, SevynVirtualViewComponentName) == 0 ||
+       std::strcmp(name, SevynVirtualViewExperimentalComponentName) == 0);
+}
+
+bool isSafeAreaViewComponentName(const char* name) {
+  return name != nullptr && std::strcmp(name, "SafeAreaView") == 0;
 }
 
 } // namespace sevyn::fabric

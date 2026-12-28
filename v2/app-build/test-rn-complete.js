@@ -42,10 +42,29 @@ async function main() {
     ok(c.LogBox.shouldIgnore("anything"), "logbox all");
     c.LogBox.ignoreAllLogs(false);
     // Colors
-    ok(c.DynamicColorIOS({ light: "#fff", dark: "#000" }) === "#fff", "dynamic light");
+    // Paint-time markers: DynamicColorIOS/PlatformColor return
+    // opaque native-colour objects; resolvePaintColor picks the
+    // scheme variant at paint time (same marker, flip recolours).
+    const dyn = c.DynamicColorIOS({ light: "#fff", dark: "#000" });
+    ok(dyn.dynamic.light === "#fff" && dyn.dynamic.dark === "#000", "dynamic marker");
+    ok(c.resolvePaintColor(dyn) === "#fff", "dynamic paint light");
     scheme = "dark";
-    ok(c.DynamicColorIOS({ light: "#fff", dark: "#000" }) === "#000", "dynamic dark");
-    ok(c.PlatformColor("systemBackground") === "#000000", "platform color dark");
+    ok(c.resolvePaintColor(dyn) === "#000", "dynamic paint dark after flip");
+    const sem = c.PlatformColor("systemBackground");
+    ok(sem.semantic[0] === "systemBackground", "platform marker");
+    ok(c.resolvePaintColor(sem) === "#000000", "platform paint dark");
+    ok(
+      c.resolvePaintColor(c.PlatformColor("nope", { fallback: "#123456" })) ===
+        "#123456",
+      "platform fallback",
+    );
+    const processed = c.processColor(dyn);
+    ok(
+      processed.dynamic.light === 0xffffffff &&
+        processed.dynamic.dark === 0xff000000,
+      "processColor dynamic variants",
+    );
+    ok(c.processColor(sem) === sem, "processColor semantic passthrough");
     assert.throws(() => c.PlatformColor("nope"), /UNSUPPORTED/);
     n++;
     ok(c.processColor("#ff0000") === 0xffff0000, "processColor hex");
@@ -99,7 +118,7 @@ async function main() {
     ok(c.processColor("transparent") === 0, "processColor transparent");
     ok(c.processColor("hsl(120,100%,50%)") === 0xff00ff00, "processColor hsl");
     ok(c.processColor("rgb(100%,0%,0%)") === 0xffff0000, "processColor percent");
-    ok(c.PlatformColor("systemGray6") === "#1c1c1e", "platform gray6 dark");
+    ok(c.resolvePaintColor(c.PlatformColor("systemGray6")) === "#1c1c1e", "platform gray6 dark");
     // Systrace measure
     c.Systrace._clear();
     ok(c.Systrace.measure("work", () => 42) === 42, "systrace measure returns");

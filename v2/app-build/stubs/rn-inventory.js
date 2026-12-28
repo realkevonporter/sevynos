@@ -98,9 +98,9 @@ const RN_EXPORTS = {
       "ref open/close, edge-swipe gesture with slide/state callbacks, scrim, position/width, drawerLockMode, keyboardDismissMode on-drag, statusBarBackgroundColor",
   },
   DynamicColorIOS: {
-    status: "partial",
+    status: "real",
     limits:
-      "light/dark/high-contrast (a11y setting) fallback chain resolved against live Appearance scheme at call time; blocker: no paint-time dynamic color resolution in renderer, scheme flip needs re-render",
+      "vendored {dynamic:{light,dark,highContrastLight,highContrastDark}} marker; paint-time resolution in reconciler renderer (flattenStyle + scheme-flip re-present) and Fabric (SevynOS PlatformColorParser sentinel table + mount resolution + scheme-flip re-present); high-contrast from accessibilityHighContrast setting; fallback chain HC/scheme/other-scheme",
   },
   Easing: {
     status: "real",
@@ -214,9 +214,9 @@ const RN_EXPORTS = {
       "Track U audit: OS sevyn, select sevyn/native/default/ios/android precedence, constants shape, isPad/isTV/isVision/isMacCatalyst/isTesting/isDisableAnimations; blocker: OS is not ios/android, direct OS-branching libraries need sevyn/select support",
   },
   PlatformColor: {
-    status: "partial",
+    status: "real",
     limits:
-      "expanded SevynOS system color table + @android:color names, variadic fallback list, resolved by scheme at call time; unknown loud; blocker: no paint-time re-resolution",
+      "vendored {semantic:[names],fallback?} marker; expanded SevynOS system color table + @android:color names identical in JS resolver, reconciler renderer, and Fabric parser; variadic fallback list + {fallback} arg; paint-time scheme resolution both renderers; unknown name loud at call time",
   },
   Pressable: {
     status: "real",
@@ -246,9 +246,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   SafeAreaView: {
-    status: "partial",
+    status: "real",
     limits:
-      "host insets live-polled in SafeAreaView, edges array/object additive/maximum/off, padding/margin; provider/hooks live subscription; Fabric SafeAreaView descriptor mounts as plain view",
+      "host insets live-polled in SafeAreaView, edges array/object additive/maximum/off, padding/margin; provider/hooks live subscription; Fabric vendored descriptor + mount pads children by host-published insets (window mode, env override for probe)",
   },
   ScrollView: {
     status: "real",
@@ -369,7 +369,7 @@ const RN_EXPORTS = {
   codegenNativeComponent: {
     status: "partial",
     limits:
-      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView viewport modes Visible/Prerender/Hidden from layout rect vs window (children unmount when Hidden), LayoutConformance strict/compatibility switched, named text effects loud; F: vendored requireNativeComponent + Fabric descriptors for core controls, Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView Fabric descriptors not yet registered",
+      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView viewport modes Visible/Prerender/Hidden from layout rect vs window (children unmount when Hidden), LayoutConformance strict/compatibility switched, named text effects loud; F: vendored requireNativeComponent + SevynOS Fabric descriptors for Switch/Activity/Refresh/Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView(+Experimental) with mount paint/events/commands (drawer open/close animation + slide/state/open/close events, progress determinate/indeterminate paint, overlay highlight commands, VirtualView mode evaluation vs surface); Fabric drawer edge-swipe gesture not wired (commands only), ProgressBar no intrinsic size (style size required)",
   },
   experimental_LayoutConformance: {
     status: "real",

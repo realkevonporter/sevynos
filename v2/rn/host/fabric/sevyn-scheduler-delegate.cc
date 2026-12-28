@@ -260,8 +260,41 @@ bool SevynSchedulerDelegate::setNativeRefreshing(
   return true;
 }
 void SevynSchedulerDelegate::tickControls() {
-  if (mount_ && mount_->tickControls())
+  if (!mount_)
+    return;
+  bool dirty = mount_->tickControls();
+  // Paint-time colour: a scheme flip recolours dynamic colours
+  // with no JS commit — re-present the retained tree.
+  if (mount_->tickColorScheme())
+    dirty = true;
+  if (dirty)
     represent();
+}
+bool SevynSchedulerDelegate::setDrawerOpen(
+    facebook::react::Tag tag, bool open) {
+  if (!mount_ || !mount_->setDrawerOpen(tag, open))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::setOverlayHighlights(
+    facebook::react::Tag tag, std::vector<SevynMount::OverlayRect> rects) {
+  if (!mount_ || !mount_->setOverlayHighlights(tag, std::move(rects)))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::clearOverlayHighlights(
+    facebook::react::Tag tag) {
+  if (!mount_ || !mount_->clearOverlayHighlights(tag))
+    return false;
+  represent();
+  return true;
+}
+void SevynSchedulerDelegate::setSafeAreaInsets(
+    float top, float right, float bottom, float left) {
+  if (mount_)
+    mount_->setSafeAreaInsets(top, right, bottom, left);
 }
 
 facebook::react::Tag SevynSchedulerDelegate::hitTest(float x, float y) const {

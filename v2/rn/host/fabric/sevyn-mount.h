@@ -298,6 +298,31 @@ class SevynMount {
   // Called from the host tick (induceBeat).
   bool tickControls();
 
+  // Track F components (sevyn-controls.h).
+  // DrawerLayoutAndroid openDrawer/closeDrawer commands: animate
+  // the native fraction, firing onDrawerSlide/onDrawerStateChanged
+  // and onDrawerOpen/onDrawerClose on settle (tickControls
+  // advances). True when the tag is a drawer.
+  bool setDrawerOpen(facebook::react::Tag tag, bool open);
+  // DebuggingOverlay commands: highlight rects (surface coords)
+  // painted as outlines until cleared. Trace updates carry an
+  // ARGB colour per rect (0 = default red).
+  struct OverlayRect {
+    float x = 0, y = 0, w = 0, h = 0;
+    uint32_t color = 0;
+  };
+  bool setOverlayHighlights(
+      facebook::react::Tag tag, std::vector<OverlayRect> rects);
+  bool clearOverlayHighlights(facebook::react::Tag tag);
+  // SafeAreaView insets (host window mode): the delegate/host
+  // publishes them; emitNode pads SafeAreaView children by them.
+  // Env SEVYN_SAFE_AREA_INSETS="t,r,b,l" overrides (probe).
+  void setSafeAreaInsets(float top, float right, float bottom, float left);
+  // Paint-time colour scheme flip: true once when the scheme
+  // changed since the last check AND dynamic colours are
+  // registered, so the delegate re-presents (no JS commit).
+  bool tickColorScheme();
+
  private:
   struct MountedView {
     facebook::react::ShadowView view;
@@ -588,6 +613,28 @@ class SevynMount {
     bool hasProps = false;
   };
   std::unordered_map<facebook::react::Tag, RefreshState> refreshStates_;
+  // Track F native state: drawer fraction/animation, debugging
+  // overlay highlights, VirtualView last reported mode (-1 =
+  // never reported), SafeAreaView insets, colour-scheme tick.
+  struct DrawerState {
+    float fraction = 0; // 0 closed .. 1 open
+    float target = 0;
+    bool animating = false;
+    bool opened = false; // onDrawerOpen fired for this opening
+    std::chrono::steady_clock::time_point lastTick{};
+  };
+  std::unordered_map<facebook::react::Tag, DrawerState> drawerStates_;
+  std::unordered_map<facebook::react::Tag, std::vector<OverlayRect>>
+      overlayHighlights_;
+  std::unordered_map<facebook::react::Tag, int> virtualViewModes_;
+  float safeAreaTop_ = 0, safeAreaRight_ = 0, safeAreaBottom_ = 0,
+        safeAreaLeft_ = 0;
+  bool lastDarkScheme_ = false;
+  bool schemeKnown_ = false;
+  // Evaluate every mounted VirtualView against the surface and
+  // fire onModeChange on change. Called after apply() and from
+  // tickControls (scroll offsets move frames without a commit).
+  void evaluateVirtualViews();
   // Pull-to-refresh accumulation per ScrollView tag: overscroll
   // distance past the top (px) in the current burst. At 64 the
   // refresh fires once and the accumulation resets.

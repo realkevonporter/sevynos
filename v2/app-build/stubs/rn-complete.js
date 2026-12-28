@@ -322,26 +322,63 @@ function createRnComplete(deps) {
     _menuItems: menuItems,
   };
 
-  // Colors: DynamicColorIOS/PlatformColor resolve against the live
-  // scheme to a concrete color string painters already understand.
+  // Colors: DynamicColorIOS/PlatformColor return the vendored
+  // opaque native-colour markers ({dynamic:{...}} /
+  // {semantic:[...]}). Painters resolve them at PAINT time against
+  // the live scheme — the reconciler renderer via
+  // resolvePaintColor below, Fabric via the SevynOS
+  // PlatformColorParser + mount sentinel resolution — so a
+  // light/dark flip recolours without a JS re-render.
   function DynamicColorIOS(spec) {
     if (!spec || typeof spec !== "object")
       throw loud("DynamicColorIOS requires {light, dark}");
     if (spec.light == null && spec.dark == null)
       throw loud("DynamicColorIOS requires at least one of {light, dark}");
+    return {
+      dynamic: {
+        light: spec.light,
+        dark: spec.dark,
+        highContrastLight: spec.highContrastLight,
+        highContrastDark: spec.highContrastDark,
+      },
+    };
+  }
+  // Resolve a colour value at paint time: markers pick the
+  // current scheme/high-contrast variant (fallback chain:
+  // high-contrast, scheme, other scheme — a one-sided spec still
+  // paints); semantic names pick the system table; anything else
+  // passes through unchanged.
+  function resolvePaintColor(color) {
+    if (!color || typeof color !== "object") return color;
     const dark = scheme() === "dark";
     const hc = deps.isHighContrast && deps.isHighContrast();
-    // Fallback chain: high-contrast variant, then scheme variant,
-    // then the other scheme (a one-sided spec still paints).
-    const chain = hc
-      ? dark
-        ? [spec.highContrastDark, spec.dark, spec.highContrastLight, spec.light]
-        : [spec.highContrastLight, spec.light, spec.highContrastDark, spec.dark]
-      : dark
-        ? [spec.dark, spec.light]
-        : [spec.light, spec.dark];
-    for (const pick of chain) if (pick != null) return pick;
-    throw loud("DynamicColorIOS requires {light, dark}");
+    if (color.dynamic) {
+      const spec = color.dynamic;
+      const chain = hc
+        ? dark
+          ? [spec.highContrastDark, spec.dark, spec.highContrastLight, spec.light]
+          : [spec.highContrastLight, spec.light, spec.highContrastDark, spec.dark]
+        : dark
+          ? [spec.dark, spec.light]
+          : [spec.light, spec.dark];
+      for (const pick of chain)
+        if (pick != null) return resolvePaintColor(pick);
+      return undefined;
+    }
+    const names = color.semantic || color.resource_paths;
+    if (Array.isArray(names)) {
+      for (const name of names) {
+        const entry = PLATFORM_COLORS[name] || ANDROID_COLORS[name];
+        if (entry) return dark ? entry.dark : entry.light;
+      }
+      if (color.fallback != null) return resolvePaintColor(color.fallback);
+      throw loud(
+        "PlatformColor '" +
+          names.join("', '") +
+          "' — unknown SevynOS system color",
+      );
+    }
+    return color;
   }
   const PLATFORM_COLORS = {
     label: { light: "#000000", dark: "#ffffff" },
@@ -398,22 +435,60 @@ function createRnComplete(deps) {
     "@android:color/holo_orange_dark": { light: "#ff8800", dark: "#ff8800" },
   };
   function PlatformColor() {
-    // Vendored: PlatformColor(...names) — first resolvable name
-    // wins (fallback list). Unknown names stay loud when no
-    // fallback resolves.
-    const names = Array.prototype.slice.call(arguments);
+    // Vendored: PlatformColor(...names, {fallback}?) — first
+    // resolvable name wins at paint time. Unknown names stay loud
+    // when no fallback resolves (validated here, at call time, so
+    // a typo fails where it was written, not at paint).
+    const args = Array.prototype.slice.call(arguments);
+    let fallback;
+    if (
+      args.length > 0 &&
+      args[args.length - 1] &&
+      typeof args[args.length - 1] === "object"
+    )
+      fallback = args.pop().fallback;
+    const names = args;
     if (names.length === 0) throw loud("PlatformColor requires a color name");
-    for (const name of names) {
-      const entry = PLATFORM_COLORS[name] || ANDROID_COLORS[name];
-      if (entry) return scheme() === "dark" ? entry.dark : entry.light;
-    }
-    throw loud(
-      "PlatformColor '" + names.join("', '") + "' — unknown SevynOS system color",
+    const known = names.some(
+      (name) => PLATFORM_COLORS[name] || ANDROID_COLORS[name],
     );
+    if (!known && fallback == null)
+      throw loud(
+        "PlatformColor '" +
+          names.join("', '") +
+          "' — unknown SevynOS system color",
+      );
+    return fallback == null
+      ? { semantic: names }
+      : { semantic: names, fallback };
   }
   function processColor(color) {
     if (color == null) return null;
     if (typeof color === "number") return color >>> 0;
+    // Opaque native colours: vendored processColorObject processes
+    // each dynamic variant and passes semantic names through —
+    // the platform resolves them at paint time.
+    if (typeof color === "object") {
+      if (color.dynamic) {
+        const d = color.dynamic;
+        return {
+          dynamic: {
+            light: d.light == null ? null : processColor(d.light),
+            dark: d.dark == null ? null : processColor(d.dark),
+            highContrastLight:
+              d.highContrastLight == null
+                ? null
+                : processColor(d.highContrastLight),
+            highContrastDark:
+              d.highContrastDark == null
+                ? null
+                : processColor(d.highContrastDark),
+          },
+        };
+      }
+      if (color.semantic || color.resource_paths) return color;
+      throw loud("processColor — unparseable color object");
+    }
     const str = String(color).trim();
     let m = str.match(/^#([0-9a-f]{3,8})$/i);
     if (m) {
@@ -952,6 +1027,7 @@ function createRnComplete(deps) {
     DynamicColorIOS,
     PlatformColor,
     processColor,
+    resolvePaintColor,
     Systrace,
     PushNotificationIOS,
     VirtualViewMode,

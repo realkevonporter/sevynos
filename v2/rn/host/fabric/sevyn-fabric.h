@@ -95,6 +95,11 @@ class FabricRuntime {
   // the host's main loop each tick; a no-op when no beat was requested.
   __attribute__((weak)) void induceBeat();
 
+  // SafeAreaView insets from the host window mode (Track F):
+  // forwarded to the mount, which pads SafeAreaView children.
+  __attribute__((weak)) void setSafeAreaInsets(
+      float top, float right, float bottom, float left);
+
   // Drain the deferred RuntimeExecutor queue: run every event-loop
   // callback the executor posted since the last drain. Called by
   // the host's main loop each tick; a no-op when the queue is

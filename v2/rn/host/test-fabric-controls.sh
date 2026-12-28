@@ -92,7 +92,8 @@ EOF
 # --- Run the host headless ---
 LOG="$WORK/host.log"
 SEVYN_IMAGE_CACHE_DIR="$WORK/imgcache" \
-  "$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 500 \
+SEVYN_SAFE_AREA_INSETS="24,0,0,12" SEVYN_COLOR_SCHEME=light \
+  "$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 900 \
   --app rn-fabric-controls --name "Fabric Controls" --color "#5B5BD6" --glyph C \
   --headless --headless-seconds 8 --headless-input "$INPUT" >"$LOG" 2>&1 || {
   echo "error: host exited non-zero; log:" >&2; cat "$LOG" >&2; exit 1; }
@@ -119,6 +120,24 @@ grep -q "CONTROLS prefetch ok" "$LOG" || fail "Image.prefetch did not resolve"
 # Pull-to-refresh fired through JS.
 grep -q "FABRIC refresh .*pull=" "$LOG" || fail "pull did not reach the refresh threshold"
 grep -q "CONTROLS refresh onRefresh" "$LOG" || fail "pull did not fire RefreshControl onRefresh"
-echo "PASS: fabric controls (switch drag, inline text attachment, activity paint, image load/getSize/prefetch, pull-to-refresh)"
+# Track F descriptors mounted (not unimplemented boxes).
+grep -q "FABRIC mount drawer" "$LOG" || fail "no drawer mount (descriptor missing)"
+grep -q "FABRIC mount progress" "$LOG" || fail "no progress mount (descriptor missing)"
+grep -q "FABRIC mount inputAccessory" "$LOG" || fail "no inputAccessory mount"
+grep -q "FABRIC mount debuggingOverlay" "$LOG" || fail "no debuggingOverlay mount"
+grep -q "FABRIC mount virtualView" "$LOG" || fail "no virtualView mount"
+# Drawer command animated open through JS events.
+grep -q "CONTROLS drawer open" "$LOG" || fail "openDrawer did not fire onDrawerOpen"
+# DebuggingOverlay highlight command landed in the mount.
+grep -q "FABRIC overlay .*highlights=1" "$LOG" || fail "highlightElements did not reach mount"
+# VirtualView reported Visible (mode 0) for the on-screen frame.
+grep -q "CONTROLS virtualView mode=0" "$LOG" || fail "VirtualView did not report Visible"
+# SafeAreaView mounted with host insets (env 24 top / 12 left).
+grep -q "FABRIC mount safeArea .*insets=24,0,0,12" "$LOG" || fail "SafeAreaView insets not applied"
+# Paint-time colours resolved in the ops dump (light scheme):
+# DynamicColorIOS light #12ab34, PlatformColor systemBlue #007aff.
+grep -q '"color":"#12ab34"' "$LOG" || fail "DynamicColorIOS light colour not painted"
+grep -q '"color":"#007aff"' "$LOG" || fail "PlatformColor systemBlue not painted"
+echo "PASS: fabric controls (switch drag, inline text attachment, activity paint, image load/getSize/prefetch, pull-to-refresh, drawer/progress/accessory/overlay/virtualView descriptors, safe-area insets, paint-time dynamic/platform colours)"
 
 # CI retrigger: previous run hit the arm64 Hermes cache link failure also present on main.

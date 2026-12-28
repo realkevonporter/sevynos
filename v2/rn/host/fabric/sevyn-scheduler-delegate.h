@@ -106,6 +106,14 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
   bool setNativeRefreshing(facebook::react::Tag tag, bool refreshing);
   void tickControls();
+  // Track F commands: drawer open/close, debugging-overlay
+  // highlights. Re-present when paint changed.
+  bool setDrawerOpen(facebook::react::Tag tag, bool open);
+  bool setOverlayHighlights(
+      facebook::react::Tag tag,
+      std::vector<SevynMount::OverlayRect> rects);
+  bool clearOverlayHighlights(facebook::react::Tag tag);
+  void setSafeAreaInsets(float top, float right, float bottom, float left);
   // Native Modal: advance animations, re-present on change.
   void tickModals();
   bool requestCloseTopModal();
