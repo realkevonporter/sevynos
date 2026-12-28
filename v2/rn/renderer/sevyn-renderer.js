@@ -158,6 +158,30 @@
 // and typing/Enter/arrows reveal the caret. Its measure clamps to
 // the Yoga height constraint, so a flex:1 editor keeps the frame
 // its parent gave it instead of growing to the note's full height.
+//
+// ScrollView paging/snap (RN props): pagingEnabled stops at
+// viewport multiples, snapToInterval at interval multiples
+// (snapToAlignment start/center/end), snapToOffsets at the given
+// offsets (snapToStart/snapToEnd, both default true, add the list
+// edges as snap points; false leaves that edge free-scrolling).
+// Precedence is RN's: snapToOffsets over snapToInterval over
+// pagingEnabled. There is no momentum physics here — a wheel /
+// trackpad axis event is one discrete gesture, so the snap is
+// applied as that gesture ends (inside scrollBy, which scrollAt
+// drives) and decelerationRate is accepted but has no effect.
+// A gesture that would snap back to where it started instead
+// advances one snap point in the gesture's direction, so a small
+// wheel tick still turns the page. Programmatic scrollTo is exact
+// (never snapped), as in RN. A wheel gesture that moves the
+// offset synthesizes the RN lifecycle around the one onScroll:
+// onScrollBeginDrag (starting offset), onScroll, onScrollEndDrag,
+// onMomentumScrollBegin, onMomentumScrollEnd (all at the final,
+// snapped offset — the glide is the snap, there is no separate
+// momentum phase to observe). contentOffset sets the starting
+// offset only; later prop changes do not move the scroll position.
+// showsVerticalScrollIndicator / showsHorizontalScrollIndicator
+// (both default true, as in RN) paint a thumb on the scroll axis
+// when the content overflows the viewport.
 
 const Reconciler = require("react-reconciler");
 const { tokens } = require("./tokens");
@@ -182,6 +206,118 @@ function flattenStyle(style) {
   return style;
 }
 
+// ---------------------------------------------------------------- scroll
+// A ScrollView scrolls horizontally when it declares the RN
+// `horizontal` prop, or (the shell's older spelling, e.g. the dock)
+// when its style lays its children out in a row.
+function isHorizontalScrollView(inst) {
+  if (!inst || inst.type !== "ScrollView") return false;
+  if (inst.props && inst.props.horizontal) return true;
+  return flattenStyle(inst.props && inst.props.style).flexDirection === "row";
+}
+
+// Pure snap math for one scroll axis. Given the raw (post-gesture)
+// offset and the ScrollView's snap props, returns where the scroll
+// stops: clamped to [0, maxOffset], then snapped to the nearest
+// snap point when pagingEnabled / snapToInterval / snapToOffsets
+// is set (RN precedence: offsets over interval over paging).
+// snapToStart / snapToEnd (default true) make the list edges snap
+// points alongside snapToOffsets; false leaves the stretch between
+// that edge and the nearest listed offset free-scrolling.
+// snapToAlignment shifts interval snap points so the snapped item
+// aligns to the viewport start (default), center, or end; the
+// edges 0 and maxOffset are always reachable under interval /
+// paging snapping so the content end is never stranded.
+// options.fromOffset + options.delta describe the gesture: when
+// the nearest snap point is at or behind where the gesture
+// started, the scroll advances one snap point in the gesture's
+// direction instead of snapping back — a wheel tick smaller than
+// half a page still turns the page. Without them, nearest wins.
+function snapScrollOffset(offset, options) {
+  const opts = options || {};
+  const maxOffset = Number.isFinite(opts.maxOffset)
+    ? Math.max(0, opts.maxOffset)
+    : 0;
+  const clamp = (v) => Math.max(0, Math.min(maxOffset, v));
+  const clamped = Number.isFinite(offset) ? clamp(offset) : 0;
+  if (maxOffset === 0) return 0;
+
+  let points = null;
+  const offsets = Array.isArray(opts.snapToOffsets)
+    ? opts.snapToOffsets.filter((v) => Number.isFinite(v))
+    : [];
+  if (offsets.length) {
+    const provided = offsets.map(clamp).sort((a, b) => a - b);
+    // Free-scroll zones at an edge whose snap point is disabled.
+    if (opts.snapToStart === false && clamped < provided[0]) return clamped;
+    if (opts.snapToEnd === false && clamped > provided[provided.length - 1])
+      return clamped;
+    points = provided.slice();
+    if (opts.snapToStart !== false) points.push(0);
+    if (opts.snapToEnd !== false) points.push(maxOffset);
+  } else {
+    const viewport =
+      Number.isFinite(opts.viewport) && opts.viewport > 0 ? opts.viewport : 0;
+    const interval =
+      Number.isFinite(opts.snapToInterval) && opts.snapToInterval > 0
+        ? opts.snapToInterval
+        : opts.pagingEnabled && viewport > 0
+          ? viewport
+          : 0;
+    if (!interval) return clamped;
+    // Alignment only applies to snapToInterval; paging stops at
+    // viewport multiples from the start.
+    let base = 0;
+    if (interval === opts.snapToInterval) {
+      if (opts.snapToAlignment === "center")
+        base = -(viewport - interval) / 2;
+      else if (opts.snapToAlignment === "end") base = -(viewport - interval);
+    }
+    points = [0, maxOffset];
+    const from = Number.isFinite(opts.fromOffset)
+      ? clamp(opts.fromOffset)
+      : clamped;
+    for (const anchor of [clamped, from]) {
+      const k0 = Math.round((anchor - base) / interval);
+      for (let k = k0 - 2; k <= k0 + 2; k++) {
+        if (k >= 0) points.push(clamp(k * interval + base));
+      }
+    }
+  }
+
+  points = Array.from(new Set(points)).sort((a, b) => a - b);
+  let nearest = points[0];
+  for (const p of points) {
+    if (Math.abs(p - clamped) < Math.abs(nearest - clamped)) nearest = p;
+  }
+  if (Number.isFinite(opts.fromOffset) && Number.isFinite(opts.delta)) {
+    const from = clamp(opts.fromOffset);
+    if (opts.delta > 0 && clamped > from && nearest <= from) {
+      const next = points.find((p) => p > from);
+      if (next != null) return next;
+    }
+    if (opts.delta < 0 && clamped < from && nearest >= from) {
+      const prev = points.filter((p) => p < from).pop();
+      if (prev != null) return prev;
+    }
+  }
+  return nearest;
+}
+
+// Scroll-indicator thumb geometry for one axis: length and
+// position along the viewport, or null when the content fits.
+// Mirrors the multiline TextInput thumb (min length 24).
+function scrollIndicatorThumb(viewport, content, offset) {
+  if (!(viewport > 0) || !(content > viewport)) return null;
+  const maxOffset = content - viewport;
+  const length = Math.min(
+    viewport,
+    Math.max(24, (viewport * viewport) / content),
+  );
+  const ratio = Math.max(0, Math.min(1, (offset || 0) / maxOffset));
+  return { length, position: (viewport - length) * ratio };
+}
+
 // ---------------------------------------------------------------- instances
 // Instance: {type, props, yogaId, children, parent, text, hidden,
 //            scrollX, scrollY, contentWidth, contentHeight}
@@ -197,8 +333,23 @@ function makeInstance(type, props) {
     parent: null,
     text: "",
     hidden: false,
-    scrollX: 0,
-    scrollY: 0,
+    // contentOffset is the starting offset only (RN): read once at
+    // mount, never re-applied on prop updates. Paint clamps it to
+    // the content extent once that is known.
+    scrollX:
+      type === "ScrollView" &&
+      props &&
+      props.contentOffset &&
+      Number.isFinite(props.contentOffset.x)
+        ? Math.max(0, props.contentOffset.x)
+        : 0,
+    scrollY:
+      type === "ScrollView" &&
+      props &&
+      props.contentOffset &&
+      Number.isFinite(props.contentOffset.y)
+        ? Math.max(0, props.contentOffset.y)
+        : 0,
     contentWidth: 0,
     contentHeight: 0,
   };
@@ -392,7 +543,18 @@ function measureFont(text, font, maxW) {
 }
 
 function applyStyleToNode(inst) {
-  const st = flattenStyle(inst.props && inst.props.style);
+  let st = flattenStyle(inst.props && inst.props.style);
+  // RN `horizontal` arranges a ScrollView's children in a row; the
+  // renderer has one node for the viewport and its content, so the
+  // row direction goes on that node (without mutating the props).
+  if (
+    inst.type === "ScrollView" &&
+    inst.props &&
+    inst.props.horizontal &&
+    st.flexDirection !== "row"
+  ) {
+    st = Object.assign({}, st, { flexDirection: "row" });
+  }
   Sevyn.yogaSetStyle(inst.yogaId, st);
 }
 
@@ -1059,11 +1221,57 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     contentExtent(inst, 0, 0);
     inst.contentWidth = cw;
     inst.contentHeight = ch;
-    const horizontal = st.flexDirection === "row";
+    const horizontal = isHorizontalScrollView(inst);
+    // Clamp the offset to the known content extent: an initial
+    // contentOffset past the end (or content that shrank under a
+    // scrolled position) must not paint blank space. Skipped while
+    // the content extent is still 0 so a starting offset survives
+    // until its content exists.
+    if (horizontal && cw > 0)
+      inst.scrollX = Math.max(0, Math.min(Math.max(0, cw - w), inst.scrollX));
+    if (!horizontal && ch > 0)
+      inst.scrollY = Math.max(0, Math.min(Math.max(0, ch - h), inst.scrollY));
     const dx = horizontal ? -inst.scrollX : 0;
     const dy = horizontal ? 0 : -inst.scrollY;
     for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true);
     ops.push({ type: "popClip" });
+    // Scroll indicator thumb on the scroll axis (RN defaults both
+    // shows*ScrollIndicator props to true), painted over the
+    // content edge like the multiline TextInput thumb and never
+    // hit-testable.
+    const p = inst.props || {};
+    const thumb = horizontal
+      ? p.showsHorizontalScrollIndicator !== false
+        ? scrollIndicatorThumb(w, cw, inst.scrollX)
+        : null
+      : p.showsVerticalScrollIndicator !== false
+        ? scrollIndicatorThumb(h, ch, inst.scrollY)
+        : null;
+    if (thumb) {
+      ops.push(
+        horizontal
+          ? {
+              type: "rect",
+              x: x + thumb.position,
+              y: y + h - 6,
+              w: thumb.length,
+              h: 4,
+              radius: 2,
+              color: "#8e8e9388",
+              nodeId: -1,
+            }
+          : {
+              type: "rect",
+              x: x + w - 6,
+              y: y + thumb.position,
+              w: 4,
+              h: thumb.length,
+              radius: 2,
+              color: "#8e8e9388",
+              nodeId: -1,
+            },
+      );
+    }
     return;
   }
 
@@ -4344,13 +4552,22 @@ function unmount() {
 // virtualized lists window from these events, and pagination /
 // viewability depend on them. Previously the reconciler never
 // fired onScroll, so a windowed list could not follow scrolling.
-function emitScroll(instance) {
-  const onScroll = instance.props && instance.props.onScroll;
-  if (typeof onScroll !== "function") return;
+// One RN scroll event (onScroll and the drag/momentum lifecycle
+// share the nativeEvent shape). axisOffset, when given, replaces
+// the scroll-axis component of contentOffset — onScrollBeginDrag
+// reports where the gesture started, not where it landed.
+function emitScrollEvent(instance, propName, axisOffset) {
+  const handler = instance.props && instance.props[propName];
+  if (typeof handler !== "function") return;
   const l = Sevyn.yogaGetLayout(instance.yogaId);
-  onScroll({
+  const contentOffset = { x: instance.scrollX, y: instance.scrollY };
+  if (axisOffset != null) {
+    if (isHorizontalScrollView(instance)) contentOffset.x = axisOffset;
+    else contentOffset.y = axisOffset;
+  }
+  handler({
     nativeEvent: {
-      contentOffset: { x: instance.scrollX, y: instance.scrollY },
+      contentOffset,
       contentSize: {
         width: instance.contentWidth,
         height: instance.contentHeight,
@@ -4358,6 +4575,10 @@ function emitScroll(instance) {
       layoutMeasurement: { width: l.width, height: l.height },
     },
   });
+}
+
+function emitScroll(instance) {
+  emitScrollEvent(instance, "onScroll");
 }
 
 // Max scroll offsets for a scroll container: a ScrollView clamps
@@ -4383,28 +4604,62 @@ function maxScrollFor(instance) {
   return null;
 }
 
-function scrollBy(instance, dx, dy) {
+// Move a scroll container by (dx, dy) on its scroll axis. A
+// ScrollView with pagingEnabled / snapToInterval / snapToOffsets
+// snaps as the move ends — a wheel/trackpad axis event is one
+// discrete gesture with no separate release to wait for, and
+// there is no momentum phase for decelerationRate to shape, so
+// the snap lands immediately (snapScrollOffset). A user gesture
+// (scrollAt) that actually moves the offset also synthesizes the
+// RN drag/momentum lifecycle around the onScroll; a programmatic
+// scrollBy fires onScroll only.
+function scrollByGesture(instance, dx, dy, gesture) {
   const max = maxScrollFor(instance);
   if (!max) return;
-  const horizontal =
-    instance.type === "ScrollView" &&
-    flattenStyle(instance.props.style).flexDirection === "row";
-  if (horizontal) {
-    instance.scrollX = Math.max(0, Math.min(max.x, instance.scrollX + dx));
-  } else {
-    instance.scrollY = Math.max(0, Math.min(max.y, instance.scrollY + dy));
+  const horizontal = isHorizontalScrollView(instance);
+  const delta = horizontal ? dx : dy;
+  const maxOffset = horizontal ? max.x : max.y;
+  const start = horizontal ? instance.scrollX : instance.scrollY;
+  let next = Math.max(0, Math.min(maxOffset, start + delta));
+  if (instance.type === "ScrollView" && delta) {
+    const l = Sevyn.yogaGetLayout(instance.yogaId);
+    const p = instance.props || {};
+    next = snapScrollOffset(next, {
+      pagingEnabled: p.pagingEnabled,
+      snapToInterval: p.snapToInterval,
+      snapToOffsets: p.snapToOffsets,
+      snapToStart: p.snapToStart,
+      snapToEnd: p.snapToEnd,
+      snapToAlignment: p.snapToAlignment,
+      viewport: horizontal ? l.width : l.height,
+      maxOffset,
+      fromOffset: start,
+      delta,
+    });
   }
+  if (horizontal) instance.scrollX = next;
+  else instance.scrollY = next;
   presentRoot();
+  const moved = gesture && next !== start;
+  if (moved) emitScrollEvent(instance, "onScrollBeginDrag", start);
   emitScroll(instance);
+  if (moved) {
+    emitScrollEvent(instance, "onScrollEndDrag");
+    emitScrollEvent(instance, "onMomentumScrollBegin");
+    emitScrollEvent(instance, "onMomentumScrollEnd");
+  }
 }
 
+function scrollBy(instance, dx, dy) {
+  scrollByGesture(instance, dx, dy, false);
+}
+
+// Programmatic scroll to an exact offset: clamped, never snapped
+// and no drag/momentum lifecycle, as in RN.
 function scrollTo(instance, x, y) {
   const max = maxScrollFor(instance);
   if (!max) return;
-  const horizontal =
-    instance.type === "ScrollView" &&
-    flattenStyle(instance.props.style).flexDirection === "row";
-  if (horizontal) {
+  if (isHorizontalScrollView(instance)) {
     instance.scrollX = Math.max(0, Math.min(max.x, x));
   } else {
     instance.scrollY = Math.max(0, Math.min(max.y, y));
@@ -4440,7 +4695,7 @@ function scrollAt(ev) {
     if (ev.x < x || ev.y < y || ev.x >= x + l.width || ev.y >= y + l.height) return;
     if (inst.type === "ScrollView") {
       candidates.push(inst);
-      const horizontal = flattenStyle(inst.props.style).flexDirection === "row";
+      const horizontal = isHorizontalScrollView(inst);
       const dx = horizontal ? -inst.scrollX : 0;
       const dy = horizontal ? 0 : -inst.scrollY;
       for (const c of inst.children) walk(c, x + dx, y + dy);
@@ -4469,9 +4724,7 @@ function scrollAt(ev) {
   for (let i = candidates.length - 1; i >= 0; i--) {
     const inst = candidates[i];
     const max = maxScrollFor(inst);
-    const horizontal =
-      inst.type === "ScrollView" &&
-      flattenStyle(inst.props.style).flexDirection === "row";
+    const horizontal = isHorizontalScrollView(inst);
     const canScroll = horizontal
       ? (dx > 0 && inst.scrollX < max.x) || (dx < 0 && inst.scrollX > 0)
       : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0);
@@ -4481,7 +4734,10 @@ function scrollAt(ev) {
     }
   }
   const before = target.scrollY;
-  scrollBy(target, ev.dx || 0, ev.dy || 0);
+  // A wheel/trackpad axis event is a user gesture: snap applies
+  // as it ends and the drag/momentum lifecycle fires (scrollBy
+  // alone is the programmatic path).
+  scrollByGesture(target, ev.dx || 0, ev.dy || 0, true);
   Sevyn.log(
     "SCROLL (" +
       ev.x +
@@ -4526,7 +4782,10 @@ module.exports = {
   getSurfaceSizeSnapshot,
   setContextMenuKeyHandler,
   setAppKeyHandler,
-  // Exposed for tests: the live instance map and present pass.
+  // Exposed for tests: the live instance map, present pass, and
+  // the pure scroll snap / indicator geometry helpers.
+  _snapScrollOffset: snapScrollOffset,
+  _scrollIndicatorThumb: scrollIndicatorThumb,
   _instancesByYogaId: instancesByYogaId,
   _presentRoot: presentRoot,
   _opsCacheStats: () => ({ hits: opsCacheHits, misses: opsCacheMisses }),

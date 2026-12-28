@@ -227,8 +227,8 @@ const RN_EXPORTS = {
     limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
   },
   StatusBar: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits: "P2: state recorded + Sevyn.setStatus forwarded; shell does not consume statusBar.* keys yet, no stack-entry API",
   },
   StyleSheet: {
     status: "real",
@@ -406,7 +406,7 @@ const RN_EXPORTS = {
 
 const TURBO_SPECS = {
   AppState: { status: "partial", limits: "active state only, no host event stream" },
-  Appearance: { status: "partial", limits: "light default + override; OS theme P2" },
+  Appearance: { status: "partial", limits: "P2 JS: OS mode setting + override + change polling; Fabric native module system scheme not fed yet" },
   CPUTimeCxx: {
     status: "loud-unsupported",
     limits: "no real SevynOS implementation yet; calls fail loudly",
@@ -460,7 +460,7 @@ const TURBO_SPECS = {
   },
   NativePermissionsAndroid: { status: "partial", limits: "manifest grants" },
   NativeReactNativeFeatureFlagsCxx: { status: "partial", limits: "two flags" },
-  Networking: { status: "partial", limits: "text fetch/XHR; binary P2" },
+  Networking: { status: "partial", limits: "P2 env fetch/XHR binary/Abort/Headers; CLI transport 64KiB, no NUL, binary response UTF-8-bound" },
   PermissionsAndroid: { status: "partial", limits: "manifest grants" },
   PlatformConstants: {
     status: "partial",
@@ -480,7 +480,7 @@ const TURBO_SPECS = {
     status: "loud-unsupported",
     limits: "no real SevynOS implementation yet; calls fail loudly",
   },
-  StatusBarManager: { status: "loud-unsupported", limits: "P2" },
+  StatusBarManager: { status: "partial", limits: "P2 JS StatusBar state/setStatus; no Fabric native module" },
   ToastAndroid: { status: "loud-unsupported", limits: "P3" },
   UIManager: {
     status: "partial",

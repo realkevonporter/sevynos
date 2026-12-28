@@ -1555,6 +1555,310 @@ check("ScrollView: a point outside it does not scroll it", () => {
 // Restore the shell tree for a clean end state.
 renderer.update(h(App));
 
+// --- ScrollView paging / snap / indicators / lifecycle -----------------
+// Pure snap math first: nearest snap point, RN precedence
+// (snapToOffsets > snapToInterval > pagingEnabled), alignment, and
+// the free-scroll edges snapToStart/snapToEnd=false leave behind.
+const snapOffset = renderer._snapScrollOffset;
+check("snap: no snap props clamps only", () => {
+  assert.equal(snapOffset(120, { maxOffset: 1000 }), 120);
+  assert.equal(snapOffset(1200, { maxOffset: 1000 }), 1000);
+  assert.equal(snapOffset(-5, { maxOffset: 1000 }), 0);
+  assert.equal(snapOffset(120, { maxOffset: 0 }), 0);
+});
+check("snap: pagingEnabled stops at viewport multiples", () => {
+  const opts = { pagingEnabled: true, viewport: 500, maxOffset: 1500 };
+  assert.equal(snapOffset(240, opts), 0, "nearest page below half");
+  assert.equal(snapOffset(260, opts), 500, "nearest page past half");
+  assert.equal(snapOffset(1400, opts), 1500, "content end is reachable");
+  // A gesture smaller than half a page still turns the page.
+  assert.equal(
+    snapOffset(120, { ...opts, fromOffset: 0, delta: 120 }),
+    500,
+    "small wheel down advances one page",
+  );
+  assert.equal(
+    snapOffset(880, { ...opts, fromOffset: 1000, delta: -120 }),
+    500,
+    "small wheel up goes back one page",
+  );
+});
+check("snap: snapToInterval honours snapToAlignment", () => {
+  const base = { snapToInterval: 200, viewport: 500, maxOffset: 1500 };
+  assert.equal(snapOffset(240, base), 200, "start alignment (default)");
+  assert.equal(
+    snapOffset(240, { ...base, snapToAlignment: "center" }),
+    250,
+    "center alignment shifts points by (viewport-interval)/2",
+  );
+  assert.equal(
+    snapOffset(240, { ...base, snapToAlignment: "end" }),
+    300,
+    "end alignment shifts points by viewport-interval",
+  );
+  assert.equal(snapOffset(1490, base), 1500, "content end is reachable");
+});
+check("snap: snapToOffsets wins, edges snap by default", () => {
+  const opts = {
+    snapToOffsets: [0, 700],
+    snapToInterval: 200,
+    pagingEnabled: true,
+    viewport: 500,
+    maxOffset: 1500,
+  };
+  assert.equal(snapOffset(600, opts), 700, "offsets override interval/paging");
+  assert.equal(
+    snapOffset(50, { snapToOffsets: [200, 400], maxOffset: 1000 }),
+    0,
+    "snapToStart defaults true: the start counts as a snap offset",
+  );
+  assert.equal(
+    snapOffset(900, { snapToOffsets: [200, 400], maxOffset: 1000 }),
+    1000,
+    "snapToEnd defaults true: the end counts as a snap offset",
+  );
+  assert.equal(
+    snapOffset(50, {
+      snapToOffsets: [200, 400],
+      snapToStart: false,
+      maxOffset: 1000,
+    }),
+    50,
+    "snapToStart=false scrolls freely before the first offset",
+  );
+  assert.equal(
+    snapOffset(900, {
+      snapToOffsets: [200, 400],
+      snapToEnd: false,
+      maxOffset: 1000,
+    }),
+    900,
+    "snapToEnd=false scrolls freely after the last offset",
+  );
+});
+check("scroll indicator thumb geometry", () => {
+  assert.deepEqual(renderer._scrollIndicatorThumb(500, 2000, 750), {
+    length: 125,
+    position: 187.5,
+  });
+  assert.equal(renderer._scrollIndicatorThumb(500, 400, 0), null, "fits");
+  assert.equal(
+    renderer._scrollIndicatorThumb(100, 100000, 0).length,
+    24,
+    "minimum thumb length",
+  );
+});
+
+// Integration: 50 rows x 40px = 2000 of content in a 500 viewport
+// (maxOffset 1500). Each scenario remounts via a fresh key.
+let pagingProps = {};
+const pagingEvents = [];
+function recordPaging(name) {
+  return (e) => pagingEvents.push(name + ":" + e.nativeEvent.contentOffset.y);
+}
+function PagingApp() {
+  const rows = [];
+  for (let i = 0; i < 50; i++) {
+    rows.push(
+      h("View", { key: i, style: { height: 40, backgroundColor: "#ffffff" } }),
+    );
+  }
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#f9fafb" } },
+    h(
+      "ScrollView",
+      {
+        style: { flex: 1 },
+        ...pagingProps,
+        onScroll: recordPaging("scroll"),
+        onScrollBeginDrag: recordPaging("beginDrag"),
+        onScrollEndDrag: recordPaging("endDrag"),
+        onMomentumScrollBegin: recordPaging("momentumBegin"),
+        onMomentumScrollEnd: recordPaging("momentumEnd"),
+      },
+      ...rows,
+    ),
+  );
+}
+function indicatorThumb() {
+  return lastPresent().ops.find(
+    (o) => o.type === "rect" && o.color === "#8e8e9388",
+  );
+}
+
+pagingProps = { key: "paging", pagingEnabled: true };
+pagingEvents.length = 0;
+renderer.update(h(PagingApp));
+check("paging: vertical indicator thumb paints by default", () => {
+  const sv = scrollViewInstance();
+  assert.equal(sv.contentHeight, 2000);
+  assert.equal(sv.scrollY, 0);
+  const thumb = indicatorThumb();
+  assert.ok(thumb, "thumb painted (showsVerticalScrollIndicator default)");
+  assert.equal(thumb.x, 794);
+  assert.equal(thumb.y, 0);
+  assert.equal(thumb.w, 4);
+  assert.equal(thumb.h, 125);
+  assert.equal(thumb.nodeId, -1, "thumb is not hit-testable");
+});
+check("paging: wheel tick turns one page, lifecycle fires in order", () => {
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 500);
+  assert.deepEqual(pagingEvents, [
+    "beginDrag:0",
+    "scroll:500",
+    "endDrag:500",
+    "momentumBegin:500",
+    "momentumEnd:500",
+  ]);
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 1000);
+  wheel(0, -120);
+  assert.equal(scrollViewInstance().scrollY, 500);
+  wheel(0, 10000);
+  assert.equal(scrollViewInstance().scrollY, 1500, "clamps at content end");
+  assert.equal(indicatorThumb().y, 375, "thumb tracks to the bottom");
+});
+check("paging: wheel at the edge fires no lifecycle", () => {
+  pagingEvents.length = 0;
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 1500);
+  assert.deepEqual(pagingEvents, ["scroll:1500"]);
+});
+check("paging: scrollTo is exact, scrollBy snaps, neither drags", () => {
+  const sv = scrollViewInstance();
+  pagingEvents.length = 0;
+  renderer.scrollTo(sv, 0, 123);
+  assert.equal(sv.scrollY, 123, "programmatic scrollTo is never snapped");
+  assert.deepEqual(pagingEvents, ["scroll:123"]);
+  pagingEvents.length = 0;
+  renderer.scrollBy(sv, 0, 120);
+  assert.equal(sv.scrollY, 500, "scrollBy ends snapped to the next page");
+  assert.deepEqual(pagingEvents, ["scroll:500"], "no drag/momentum lifecycle");
+});
+
+pagingProps = {
+  key: "interval",
+  snapToInterval: 200,
+  decelerationRate: "fast",
+};
+renderer.update(h(PagingApp));
+check("snapToInterval: wheel stops at interval multiples", () => {
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 200);
+  wheel(0, 30);
+  assert.equal(scrollViewInstance().scrollY, 400, "small tick advances");
+  wheel(0, -30);
+  assert.equal(scrollViewInstance().scrollY, 200, "small tick back");
+});
+
+pagingProps = {
+  key: "offsets",
+  snapToOffsets: [0, 250, 700],
+  snapToEnd: false,
+};
+renderer.update(h(PagingApp));
+check("snapToOffsets: stops at offsets, free past the last", () => {
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 250);
+  wheel(0, 10000);
+  assert.equal(
+    scrollViewInstance().scrollY,
+    1500,
+    "snapToEnd=false: the end does not snap back to 700",
+  );
+  wheel(0, -120);
+  assert.equal(scrollViewInstance().scrollY, 1380, "still free-scrolling");
+});
+
+pagingProps = {
+  key: "offsets-free-start",
+  snapToOffsets: [250, 700],
+  snapToStart: false,
+  snapToEnd: false,
+};
+renderer.update(h(PagingApp));
+check("snapToOffsets: snapToStart=false scrolls freely at the start", () => {
+  wheel(0, 50);
+  assert.equal(scrollViewInstance().scrollY, 50);
+  wheel(0, 300);
+  assert.equal(scrollViewInstance().scrollY, 250, "snaps once past the zone");
+  wheel(0, -100);
+  assert.equal(scrollViewInstance().scrollY, 150, "back into the free zone");
+});
+
+pagingProps = { key: "no-indicator", showsVerticalScrollIndicator: false };
+renderer.update(h(PagingApp));
+check("showsVerticalScrollIndicator=false paints no thumb", () => {
+  assert.equal(indicatorThumb(), undefined);
+});
+
+// Horizontal paging via the RN `horizontal` prop (children in a
+// row, 6 pages-worth of 400px panels = 2400 in an 800 viewport).
+let horizontalProps = {};
+function HorizontalPagingApp() {
+  const pages = [];
+  for (let i = 0; i < 6; i++) {
+    pages.push(
+      h("View", {
+        key: i,
+        style: { width: 400, height: 100, backgroundColor: "#ffffff" },
+      }),
+    );
+  }
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#f9fafb" } },
+    h(
+      "ScrollView",
+      { style: { flex: 1 }, horizontal: true, pagingEnabled: true, ...horizontalProps },
+      ...pages,
+    ),
+  );
+}
+renderer.update(h(HorizontalPagingApp));
+check("horizontal paging: wheel turns a page, horizontal thumb paints", () => {
+  const sv = scrollViewInstance();
+  assert.equal(sv.contentWidth, 2400);
+  assert.equal(sv.scrollX, 0);
+  let thumb = indicatorThumb();
+  assert.ok(thumb, "thumb painted (showsHorizontalScrollIndicator default)");
+  assert.equal(thumb.y, 494);
+  assert.equal(thumb.h, 4);
+  assert.ok(Math.abs(thumb.w - 800 * 800 / 2400) < 0.01, "thumb length");
+  assert.equal(thumb.x, 0);
+  wheel(120, 0);
+  assert.equal(sv.scrollX, 800, "one viewport page");
+  thumb = indicatorThumb();
+  assert.ok(Math.abs(thumb.x - 800 * 800 / 2400) < 0.01, "thumb tracked");
+});
+horizontalProps = { key: "h-no-indicator", showsHorizontalScrollIndicator: false };
+renderer.update(h(HorizontalPagingApp));
+check("showsHorizontalScrollIndicator=false paints no thumb", () => {
+  assert.equal(indicatorThumb(), undefined);
+});
+
+// contentOffset: starting offset only, clamped to the content.
+pagingProps = { key: "offset", contentOffset: { y: 240 } };
+renderer.update(h(PagingApp));
+check("contentOffset sets the starting offset", () => {
+  assert.equal(scrollViewInstance().scrollY, 240);
+});
+pagingProps = { key: "offset", contentOffset: { y: 0 } };
+renderer.update(h(PagingApp));
+check("contentOffset changes after mount do not move the scroll", () => {
+  assert.equal(scrollViewInstance().scrollY, 240);
+});
+pagingProps = { key: "offset-clamp", contentOffset: { y: 10000 } };
+renderer.update(h(PagingApp));
+check("contentOffset past the end clamps to the content", () => {
+  assert.equal(scrollViewInstance().scrollY, 1500);
+});
+
+// Restore the shell tree for a clean end state.
+renderer.update(h(App));
+
 // --- Multiline TextInput scroll (Notes scroll layer 2) -----------------
 // Notes is a reconciler app (App.tsx imports sevyn-renderer), so the
 // Fabric host multiline fix (#816, fixed-height probe) never ran for
