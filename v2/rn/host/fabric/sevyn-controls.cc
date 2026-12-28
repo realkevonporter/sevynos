@@ -29,8 +29,8 @@ SevynControlProps::SevynControlProps(
           context, rawProps, "disabled", sourceProps.disabled, false)),
       enabled(facebook::react::convertRawProp(
           context, rawProps, "enabled", sourceProps.enabled, true)),
-      value(facebook::react::convertRawProp(
-          context, rawProps, "value", sourceProps.value, false)),
+      switchValue(facebook::react::convertRawProp(
+          context, rawProps, "value", sourceProps.switchValue, false)),
       on(facebook::react::convertRawProp(
           context, rawProps, "on", sourceProps.on, false)),
       tintColor(facebook::react::convertRawProp(
@@ -108,7 +108,7 @@ void SevynControlProps::setProp(
   switch (hash) {
     RAW_SET_PROP_SWITCH_CASE_BASIC(disabled);
     RAW_SET_PROP_SWITCH_CASE_BASIC(enabled);
-    RAW_SET_PROP_SWITCH_CASE_BASIC(value);
+    RAW_SET_PROP_SWITCH_CASE(switchValue, "value");
     RAW_SET_PROP_SWITCH_CASE_BASIC(on);
     RAW_SET_PROP_SWITCH_CASE_BASIC(tintColor);
     RAW_SET_PROP_SWITCH_CASE_BASIC(onTintColor);

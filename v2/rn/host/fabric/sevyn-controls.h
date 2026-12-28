@@ -70,7 +70,7 @@ class SevynControlProps final : public facebook::react::ViewProps {
   // Switch / AndroidSwitch.
   bool disabled = false;
   bool enabled = true; // AndroidSwitch
-  bool value = false;
+  bool switchValue = false; // prop "value" (field renamed: the setProp macro uses a local named value)
   bool on = false; // AndroidSwitch spelling of value
   facebook::react::SharedColor tintColor{}; // off track (iOS) / refresh tint
   facebook::react::SharedColor onTintColor{}; // on track (iOS)

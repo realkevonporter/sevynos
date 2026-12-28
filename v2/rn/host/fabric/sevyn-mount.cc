@@ -1140,7 +1140,7 @@ void SevynMount::syncControlProps(const facebook::react::ShadowView& view) {
     // AndroidSwitch spells the controlled value `on`.
     bool propsValue = nameIs(view.componentName, "AndroidSwitch")
         ? props->on
-        : props->value;
+        : props->switchValue;
     SwitchState& state = switchStates_[view.tag];
     if (!state.hasProps)
       logLine(
@@ -1174,7 +1174,7 @@ bool SevynMount::switchEffectiveValue(
   auto it = switchStates_.find(tag);
   if (it != switchStates_.end() && it->second.hasNative)
     return it->second.nativeValue;
-  return props.value || props.on;
+  return props.switchValue || props.on;
 }
 
 bool SevynMount::refreshEffective(
