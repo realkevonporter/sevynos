@@ -63,4 +63,22 @@ assert.match(
   "fabric build must drop wrong-arch cached build dirs",
 );
 
+// 3. GF65 dark games (2026-12-27): Underground/Hero import
+// ../game-world, outside their Metro SRC_DIR. Without the parent
+// in watchFolders Metro emitted a null dependency id and the
+// bundle threw "Cannot find module" at runtime. The parent must
+// be watched and build-metro must fail on a null dependency id.
+const metroConfig = read("v2/app-build/metro.config.js");
+assert.match(
+  metroConfig,
+  /config\.watchFolders = \[SRC_DIR, path\.dirname\(SRC_DIR\), TOOLCHAIN, VENDOR\]/,
+  "metro.config.js must watch the app source parent (../game-world)",
+);
+const buildMetro = read("v2/app-build/build-metro.mjs");
+assert.match(
+  buildMetro,
+  /null Metro dependency id/,
+  "build-metro.mjs must fail the build on a null dependency id",
+);
+
 console.log("build-config regression: ok");

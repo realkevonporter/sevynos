@@ -228,7 +228,19 @@ const config = getDefaultConfig(TOOLCHAIN);
 // bridge-free.
 config.serializer.getModulesRunBeforeMainModule = () => [];
 config.serializer.getPolyfills = () => [ENV_JS];
-config.watchFolders = [SRC_DIR, TOOLCHAIN, VENDOR];
+// Watch the app source's PARENT too: an import that reaches
+// outside SRC_DIR (the games' `../game-world`, shared by
+// Underground + Hero) resolves to a real file, but a file
+// outside every watchFolder is not in Metro's dependency graph,
+// so the serializer emits a null dependency id for it and the
+// bundle throws "Cannot find module" (metroRequire(null)) the
+// first time that import is touched at runtime — the GF65
+// dark-games HUD, 2026-12-27. Watching the parent (the project
+// root for a user app, apps/src for the stock games) puts
+// sibling shared modules in the graph; only reachable imports
+// are bundled. build-metro.mjs also fails the build if a null
+// dependency id survives, so this class cannot ship silently.
+config.watchFolders = [SRC_DIR, path.dirname(SRC_DIR), TOOLCHAIN, VENDOR];
 if (process.env.SEVYN_GAME_ENGINE_SRC) {
   // @sevynos/game-engine resolves into the pinned fetched tree
   // (see resolveRequest); Metro must watch it to bundle it.

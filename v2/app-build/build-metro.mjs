@@ -17,7 +17,7 @@
 // Exit 0 on success (prints the output path). Any failure exits 1
 // with a clear "metro: ..." error line.
 import { createRequire } from "module";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -105,5 +105,31 @@ try {
   });
 } catch (e) {
   fail(`Metro bundling failed: ${e.message}`);
+}
+// Null-dependency guard (GF65 dark games, 2026-12-27): an import
+// that resolves to a file outside every watchFolder is not in
+// Metro's dependency graph, so the serializer emits a null id in
+// that module's dependency map and metroRequire(null) throws
+// "Cannot find module" at runtime — inside whatever try/catch
+// first touches the import, far from the cause. Metro reports
+// success, so scan the emitted bundle: a dependency map is
+// `},<moduleId>,[<id|null>,...]);` at the end of each __d call.
+// Any null there fails the build loudly instead of shipping a
+// bundle that dies on the device.
+{
+  const bundle = readFileSync(outAbs, "utf8");
+  const bad = [];
+  for (const m of bundle.matchAll(
+    /\},(\d+),\[((?:\d+|null)(?:,(?:\d+|null))*)\]\);/g,
+  )) {
+    if (m[2].split(",").includes("null")) bad.push(m[1]);
+  }
+  if (bad.length > 0) {
+    fail(
+      `bundle has null Metro dependency id(s) in module(s) ${bad.join(", ")} ` +
+        `— an import resolved outside the watchFolders and would throw ` +
+        `"Cannot find module" at runtime; widen watchFolders in metro.config.js`,
+    );
+  }
 }
 console.log(`bundled ${entry} -> ${outAbs} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
