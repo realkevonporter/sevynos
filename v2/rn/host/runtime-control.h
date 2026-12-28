@@ -180,6 +180,14 @@ class RuntimeControlServer {
   // bridgeMutex_ the same way.
   bool textInputActive(bool active, std::string& error);
   bool windowResize(int w, int h, std::string& error);
+  // Window status / move (off-screen self-heal): the bridge
+  // window-status / window-move ops, addressed to this host's
+  // own session. Both return the reply JSON itself (the nested
+  // "window" object — window-self-heal.h parses it). Serialised
+  // through bridgeMutex_ the same way as the other window ops.
+  bool windowStatus(std::string& replyJson, std::string& error);
+  bool windowMove(int x, int y, std::string& replyJson,
+                  std::string& error);
 
   // Workspaces (gap unit 34): the bridge workspace ops, for the
   // shell's top-bar indicator. Both return the reply JSON itself

@@ -13,7 +13,7 @@
  *     could not update itself (the bootstrap trap),
  *   - serves the app socket /run/sevyn-apps.sock for the shell host
  *     (LIST / LAUNCH / CLOSE / FOCUS / INSTALL / UNINSTALL /
- *     REINSTALL / SUBSCRIBE for EVENT lines),
+ *     REINSTALL / RESTORE / SUBSCRIBE for EVENT lines),
  *   - reads the harness control serial /dev/ttyS2 for the same verbs
  *     (replies go to the console as APPD log lines),
  *   - spawns one sevyn-rn-host process per running app (windowed,
@@ -54,12 +54,21 @@
  * targets the most recently launched instance.
  *
  * The loader does the registry + signature work; appd forks it for
- * INSTALL / UNINSTALL / REINSTALL / LIST and parses the list output.
- * The host binary is forked directly for LAUNCH.
+ * INSTALL / UNINSTALL / REINSTALL / RESTORE / LIST and parses the
+ * list output. The host binary is forked directly for LAUNCH.
  *
  * Single-threaded poll loop; no threads. The loader runs are
- * synchronous fork + waitpid, so the reaper (waitpid WNOHANG in the
- * poll loop) can never steal a loader child's status.
+ * synchronous, so the reaper (waitpid WNOHANG in the poll loop) can
+ * never steal a loader child's status — but every loader run has a
+ * hard deadline (LIST 10 s; install/refresh/restore/seed 30 s;
+ * SEVYN_LOADER_TIMEOUT_MS overrides all of them, for tests). A
+ * loader that outlives its deadline is killed (SIGTERM to its
+ * process group, then SIGKILL) and the verb replies ERR loader
+ * timeout: a hung loader must never hang appd or swallow a reply
+ * (GF65: relay LIST got no reply at all). Captured stdout is read
+ * with poll against the same deadline, never a blocking read, so a
+ * loader (or a grandchild holding the pipe) cannot stall the loop
+ * by keeping the pipe open.
  *
  * Socket protocol (newline-terminated ASCII, one reply per command):
  *   SUBSCRIBE            -> OK subscribed (this connection then also
@@ -78,6 +87,13 @@
  *   INSTALL <path>       -> OK installed <id> / ERR <reason>
  *   UNINSTALL <id>       -> OK uninstalled <id> / ERR <reason>
  *   REINSTALL <id>       -> OK reinstalled <id> / ERR <reason>
+ *   RESTORE              -> OK restored / ERR <reason>
+ *                           (loader refresh-pristine on demand:
+ *                           refreshes newer stock and self-heals
+ *                           missing stock apps)
+ * Every line gets exactly one reply — unknown verbs and empty
+ * lines included (ERR unknown command / ERR empty command); a
+ * CRLF pair is one terminator, not a command plus an empty one.
  * Events (subscribers only):
  *   EVENT LAUNCHED <id>
  *   EVENT OPEN <id> <path>       (a file delivered to a running
@@ -96,11 +112,16 @@
  *   APPD INSTALL OK <id> / APPD INSTALL FAIL <reason>
  *   APPD UNINSTALL OK <id> / APPD UNINSTALL FAIL <reason>
  *   APPD REINSTALL OK <id> / APPD REINSTALL FAIL <reason>
+ *   APPD RESTORE OK / APPD RESTORE FAIL <reason>
  *   APPD LAUNCH OK <id> / APPD LAUNCH FAIL <reason>
  *   APPD CLOSE OK <id> / APPD CLOSE FAIL <reason>
  *   APPD FOCUS OK <id> / APPD FOCUS FAIL <reason>
- *   APPD LIST <loader list line> (one per app)
+ *   APPD LIST <loader list line> (one per app), then APPD LIST OK
+ *     (or APPD LIST FAIL <reason>)
+ *   APPD SUBSCRIBE FAIL socket-only (events need a socket client)
  *   APPD PONG
+ *   APPD unknown command: <verb> / APPD EMPTY FAIL empty command
+ * Every control line logs exactly one reply — silence is a bug.
  *
  * Per-app logs (Sevyn Code dev loop): every launched app's
  * stdout/stderr is teed by appd to /data/logs/<id>.log
@@ -117,6 +138,7 @@
  *   SEVYN_APP_CTL (default /dev/ttyS2),
  *   SEVYN_SESSION_PATH (default /data/session.json),
  *   SEVYN_SETTINGS_PATH (default /data/settings.json),
+ *   SEVYN_LOADER_TIMEOUT_MS (loader deadline override, tests),
  *   SEVYN_SHELL_RUN_DIR (default /run/sevyn-shell; slot ready
  *   files live there).
  *
@@ -149,6 +171,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "json.h"
@@ -551,6 +574,9 @@ struct client {
     int subscribed;
     char in[LINE_CAP];
     size_t in_len;
+    int crlf_pending; /* last byte was a CR terminator: a following
+                       * LF is the same CRLF line ending, not an
+                       * extra empty command */
     char *out; /* pending output bytes */
     size_t out_len, out_off;
     int dead;
@@ -651,16 +677,106 @@ static void flush_clients(void)
 
 /* --- loader invocations --- */
 
-/* Run the loader with argv (NULL-terminated, argv[0] = loader path).
- * If capture is non-NULL, the loader's stdout is captured into a
- * malloc'd buffer (caller frees). Returns the loader's exit code, or
- * -1 if it could not be run. The loader's own console logging still
- * reaches the serial log (its stderr is inherited). */
-static int run_loader(char *const argv[], char **capture)
+/* Loader deadlines. LIST is a registry read (LAUNCH goes through it
+ * too), so it gets the short bound; installs and pristine refresh
+ * unzip + verify bundles, so they get the long one.
+ * SEVYN_LOADER_TIMEOUT_MS overrides every deadline (the host tests
+ * set it small so a hung fake loader fails fast). */
+#define LOADER_LIST_TIMEOUT_MS 10000
+#define LOADER_LONG_TIMEOUT_MS 30000
+/* run_loader return when the deadline fired and the loader was
+ * killed. Distinct from -1 (could not run / died by signal) so
+ * verbs can reply "loader timeout" instead of a bare rc. */
+#define LOADER_RC_TIMEOUT (-2)
+/* Captured stdout cap: a list line per app is a few hundred bytes;
+ * a spewing loader must not grow the daemon's heap without bound.
+ * Output past the cap is drained and discarded. */
+#define LOADER_CAPTURE_CAP (1024 * 1024)
+
+static long long monotonic_ms(void)
 {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int loader_timeout_ms(int default_ms)
+{
+    const char *env = getenv("SEVYN_LOADER_TIMEOUT_MS");
+    if (env && *env) {
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(env, &end, 10);
+        if (errno == 0 && end != env && *end == '\0' && v >= 1 &&
+            v <= 600000)
+            return (int)v;
+    }
+    return default_ms;
+}
+
+/* Kill a hung loader: SIGTERM its whole process group (the loader
+ * runs in its own group, so grandchildren it spawned — e.g. a
+ * helper holding the capture pipe — die with it), give it a short
+ * grace to exit, then SIGKILL the group. Reaping is bounded too:
+ * even a loader stuck in uninterruptible sleep must not hang appd
+ * forever (the poll loop's reaper collects it later if it ever
+ * exits). Returns 1 when the child was reaped (*status set). */
+static int kill_loader(pid_t pid, int *status)
+{
+    kill(-pid, SIGTERM);
+    kill(pid, SIGTERM);
+    long long grace_end = monotonic_ms() + 250;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid)
+            return 1;
+        if (r < 0 && errno != EINTR)
+            return 0;
+        if (monotonic_ms() >= grace_end)
+            break;
+        struct pollfd none = { .fd = -1, .events = 0 };
+        (void)!poll(&none, 1, 10);
+    }
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    long long kill_end = monotonic_ms() + 2000;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid)
+            return 1;
+        if (r < 0 && errno != EINTR)
+            return 0;
+        if (monotonic_ms() >= kill_end)
+            return 0;
+        struct pollfd none = { .fd = -1, .events = 0 };
+        (void)!poll(&none, 1, 10);
+    }
+}
+
+/* Run the loader with argv (NULL-terminated, argv[0] = loader path)
+ * under a hard deadline of timeout_ms (SEVYN_LOADER_TIMEOUT_MS
+ * overrides). If capture is non-NULL, the loader's stdout is
+ * captured into a malloc'd buffer (caller frees; NULL on failure).
+ * Returns the loader's exit code, LOADER_RC_TIMEOUT when the
+ * deadline fired and the loader was killed, or -1 if it could not
+ * be run / died by signal / appd itself is shutting down. The
+ * loader's own console logging still reaches the serial log (its
+ * stderr is inherited).
+ *
+ * Nothing here blocks past the deadline: the capture pipe is
+ * non-blocking and read via poll in short slices (so child exit is
+ * noticed even while a grandchild holds the pipe open), and the
+ * child is waited on with WNOHANG against the same deadline. The
+ * old blocking read + waitpid let one hung loader wedge the whole
+ * daemon — every later verb, LIST included, got no reply at all. */
+static int run_loader(char *const argv[], char **capture, int timeout_ms)
+{
+    if (capture)
+        *capture = NULL;
+    int deadline_ms = loader_timeout_ms(timeout_ms);
     int pipefd[2] = { -1, -1 };
     if (capture) {
-        if (pipe(pipefd) != 0)
+        if (pipe2(pipefd, O_CLOEXEC) != 0)
             return -1;
     }
     pid_t pid = fork();
@@ -672,6 +788,13 @@ static int run_loader(char *const argv[], char **capture)
         return -1;
     }
     if (pid == 0) {
+        /* Own session/group so a timeout kill reaches the whole
+         * tree, and default signal dispositions: the inherited
+         * on_signal handler would swallow the SIGTERM that is
+         * supposed to stop a hung loader. */
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        setsid();
         if (capture) {
             close(pipefd[0]);
             dup2(pipefd[1], STDOUT_FILENO);
@@ -680,36 +803,147 @@ static int run_loader(char *const argv[], char **capture)
         execv(g_loader, argv);
         _exit(127);
     }
-    if (capture)
+    /* Establish the group from the parent side too: whichever of
+     * setpgid/setsid wins, the group id is the child's pid, so
+     * kill(-pid) works even if the deadline fires before the
+     * child gets scheduled. Losing the race is fine. */
+    (void)!setpgid(pid, pid);
+    int pipe_open = 0;
+    if (capture) {
         close(pipefd[1]);
+        fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+        pipe_open = 1;
+    }
     char *buf = NULL;
     size_t len = 0, cap = 0;
-    if (capture) {
-        char tmp[4096];
-        ssize_t r;
-        while ((r = read(pipefd[0], tmp, sizeof(tmp))) > 0) {
+    int discard = 0; /* capture cap hit or OOM: drain, don't store */
+    int status = 0;
+    int reaped = 0;
+    int timed_out = 0;
+    int aborted = 0; /* appd shutting down: don't wait out the loader */
+    long long deadline = monotonic_ms() + deadline_ms;
+    while (!reaped) {
+        if (g_stop) {
+            aborted = 1;
+            break;
+        }
+        long long remaining = deadline - monotonic_ms();
+        if (remaining <= 0) {
+            timed_out = 1;
+            break;
+        }
+        /* Short poll slices: wake for pipe data, but re-check the
+         * child and the deadline at least every 50 ms. */
+        int slice = remaining < 50 ? (int)remaining : 50;
+        if (pipe_open) {
+            struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
+            int pr = poll(&pfd, 1, slice);
+            if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+                /* Bounded drain per slice so a spewing loader
+                 * cannot starve the deadline check. */
+                size_t budget = 262144;
+                while (budget > 0) {
+                    char tmp[4096];
+                    size_t want = budget < sizeof(tmp) ? budget
+                                                       : sizeof(tmp);
+                    ssize_t r = read(pipefd[0], tmp, want);
+                    if (r > 0) {
+                        budget -= (size_t)r;
+                        if (discard)
+                            continue;
+                        if (len + (size_t)r > LOADER_CAPTURE_CAP) {
+                            discard = 1;
+                            continue;
+                        }
+                        if (len + (size_t)r + 1 > cap) {
+                            size_t ncap = (len + (size_t)r + 1) * 2;
+                            char *nb = (char *)realloc(buf, ncap);
+                            if (!nb) {
+                                discard = 1;
+                                continue;
+                            }
+                            buf = nb;
+                            cap = ncap;
+                        }
+                        memcpy(buf + len, tmp, (size_t)r);
+                        len += (size_t)r;
+                        continue;
+                    }
+                    if (r == 0) {
+                        close(pipefd[0]);
+                        pipe_open = 0;
+                    }
+                    break; /* EAGAIN: drained for now */
+                }
+            }
+        } else {
+            struct pollfd none = { .fd = -1, .events = 0 };
+            (void)!poll(&none, 1, slice);
+        }
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid)
+            reaped = 1;
+        else if (r < 0 && errno != EINTR)
+            break; /* already reaped elsewhere: treat as failure */
+    }
+    if (timed_out || aborted) {
+        log_line("APPD loader %s %s after %d ms (pid %ld), killing it",
+                 argv[1] ? argv[1] : "?",
+                 timed_out ? "timed out" : "aborted for shutdown",
+                 deadline_ms, (long)pid);
+        (void)kill_loader(pid, &status);
+        if (pipe_open)
+            close(pipefd[0]);
+        free(buf);
+        return timed_out ? LOADER_RC_TIMEOUT : -1;
+    }
+    if (pipe_open) {
+        /* Child exited: take whatever is already in the pipe, but
+         * never wait for EOF — a grandchild may hold the write end
+         * open long after the loader itself is done. */
+        for (;;) {
+            char tmp[4096];
+            ssize_t r = read(pipefd[0], tmp, sizeof(tmp));
+            if (r <= 0)
+                break;
+            if (discard || len + (size_t)r > LOADER_CAPTURE_CAP) {
+                discard = 1;
+                continue;
+            }
             if (len + (size_t)r + 1 > cap) {
-                cap = (len + (size_t)r + 1) * 2;
-                char *nb = (char *)realloc(buf, cap);
+                size_t ncap = (len + (size_t)r + 1) * 2;
+                char *nb = (char *)realloc(buf, ncap);
                 if (!nb) {
-                    free(buf);
-                    buf = NULL;
-                    break;
+                    discard = 1;
+                    continue;
                 }
                 buf = nb;
+                cap = ncap;
             }
             memcpy(buf + len, tmp, (size_t)r);
             len += (size_t)r;
         }
         close(pipefd[0]);
-        if (buf)
-            buf[len] = '\0';
-        *capture = buf;
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR)
+    if (!reaped) {
+        free(buf);
+        return -1;
+    }
+    if (capture) {
+        if (discard) {
+            /* Truncated capture (cap or OOM): never present a
+             * partial list as complete — that reads as "apps
+             * missing from the registry". Fail the run instead. */
+            free(buf);
+            *capture = NULL;
             return -1;
+        } else {
+            if (!buf)
+                buf = strdup("");
+            if (buf)
+                buf[len] = '\0';
+            *capture = buf;
+        }
     }
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
@@ -718,12 +952,17 @@ static int run_loader(char *const argv[], char **capture)
 
 /* List installed apps via the loader. Returns a malloc'd buffer of
  * "id|name|version|color|glyph|system=..|protected=..|perms=..|key=.."
- * lines (caller frees), or NULL on failure. */
-static char *loader_list(void)
+ * lines (caller frees), or NULL on failure (*rc_out, when given,
+ * carries the loader rc — LOADER_RC_TIMEOUT included — so callers
+ * can tell "loader hung" from "app not installed"). */
+static char *loader_list(int *rc_out)
 {
     char *argv[] = { (char *)g_loader, "list", NULL };
     char *out = NULL;
-    if (run_loader(argv, &out) != 0) {
+    int rc = run_loader(argv, &out, LOADER_LIST_TIMEOUT_MS);
+    if (rc_out)
+        *rc_out = rc;
+    if (rc != 0) {
         free(out);
         return NULL;
     }
@@ -731,10 +970,11 @@ static char *loader_list(void)
 }
 
 /* Find one app's list line by id. Returns a malloc'd copy of the line
- * (without the newline), or NULL when not installed. */
-static char *loader_list_one(const char *id)
+ * (without the newline), or NULL when not installed / the loader
+ * failed (*rc_out distinguishes the two). */
+static char *loader_list_one(const char *id, int *rc_out)
 {
-    char *list = loader_list();
+    char *list = loader_list(rc_out);
     if (!list)
         return NULL;
     char *found = NULL;
@@ -1036,9 +1276,15 @@ static int manifest_pwa_start_url(const char *id, char *out, size_t cap)
 static int launch_app(const char *id, const char *path, int *opened,
                       char *err, size_t errcap)
 {
-    char *line = loader_list_one(id);
+    int list_rc = 0;
+    char *line = loader_list_one(id, &list_rc);
     if (!line) {
-        snprintf(err, errcap, "not-installed");
+        /* A hung/failed loader is not "not installed": say which,
+         * or a wedged registry reads as every app deleted. */
+        snprintf(err, errcap, "%s",
+                 list_rc == LOADER_RC_TIMEOUT ? "loader timeout"
+                 : list_rc != 0               ? "loader error"
+                                              : "not-installed");
         return -1;
     }
     int single = list_line_single(line);
@@ -1510,20 +1756,34 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                      int from_ctl)
 {
     char line[LINE_CAP];
+    /* Leading blanks are not part of the verb. An empty or
+     * all-blank line still gets a reply: a caller waiting on one
+     * must never hang on silence (the relay LIST failure mode). */
+    while (*verb_line == ' ' || *verb_line == '\t')
+        verb_line++;
     snprintf(line, sizeof(line), "%s", verb_line);
-    /* Split verb + arg. */
-    char *sp = strchr(line, ' ');
+    char err[256];
+    char out[LINE_CAP];
+    if (line[0] == '\0') {
+        if (from_ctl)
+            log_line("APPD EMPTY FAIL empty command");
+        else if (reply)
+            reply(ctx, "ERR empty command\n");
+        return;
+    }
+    /* Split verb + arg (space or tab separated). */
+    char *sp = line;
+    while (*sp && *sp != ' ' && *sp != '\t')
+        sp++;
     char *arg = NULL;
-    if (sp) {
+    if (*sp) {
         *sp = '\0';
         arg = sp + 1;
-        while (*arg == ' ')
+        while (*arg == ' ' || *arg == '\t')
             arg++;
         if (!*arg)
             arg = NULL;
     }
-    char err[256];
-    char out[LINE_CAP];
 
     if (strcmp(line, "PING") == 0) {
         if (from_ctl)
@@ -1533,7 +1793,12 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "SUBSCRIBE") == 0) {
-        if (!from_ctl && reply) {
+        if (from_ctl) {
+            /* Events go to socket subscribers; the control serial
+             * has no event stream. Say so — this used to be the
+             * one verb that answered with silence. */
+            log_line("APPD SUBSCRIBE FAIL socket-only");
+        } else if (reply) {
             /* Mark the calling client subscribed. The ctx is the
              * client pointer; see handle_client_line. */
             struct client *c = (struct client *)ctx;
@@ -1546,12 +1811,18 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "LIST") == 0) {
-        char *list = loader_list();
+        int list_rc = 0;
+        char *list = loader_list(&list_rc);
         if (!list) {
+            const char *why = list_rc == LOADER_RC_TIMEOUT
+                                  ? "loader timeout"
+                                  : "loader error";
             if (from_ctl)
-                log_line("APPD LIST FAIL loader error");
-            else if (reply)
-                reply(ctx, "ERR loader error\n");
+                log_line("APPD LIST FAIL %s", why);
+            else if (reply) {
+                snprintf(out, sizeof(out), "ERR %s\n", why);
+                reply(ctx, out);
+            }
             return;
         }
         if (from_ctl) {
@@ -1727,7 +1998,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             argv[2] = arg;
         }
         argv[3] = NULL;
-        int rc = run_loader(argv, NULL);
+        int rc = run_loader(argv, NULL, LOADER_LONG_TIMEOUT_MS);
         const char *id_for_event = arg;
         char idbuf[65];
         if (strcmp(line, "INSTALL") == 0) {
@@ -1764,9 +2035,57 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 broadcast_event("EVENT INSTALLED %s\n", id_for_event);
         } else {
             if (from_ctl)
-                log_line("APPD %s FAIL %s rc=%d", what, arg, rc);
+                log_line("APPD %s FAIL %s %s rc=%d", what, arg,
+                         rc == LOADER_RC_TIMEOUT ? "loader timeout"
+                                                 : "loader error",
+                         rc);
             else if (reply) {
-                snprintf(out, sizeof(out), "ERR loader rc=%d\n", rc);
+                if (rc == LOADER_RC_TIMEOUT)
+                    snprintf(out, sizeof(out), "ERR loader timeout\n");
+                else
+                    snprintf(out, sizeof(out), "ERR loader rc=%d\n", rc);
+                reply(ctx, out);
+            }
+        }
+        return;
+    }
+    if (strcmp(line, "RESTORE") == 0) {
+        /* On-demand pristine refresh: the loader's
+         * refresh-pristine refreshes newer stock and self-heals
+         * stock apps missing from the registry. This is the
+         * recovery verb for a registry that lost its stock apps
+         * without a reboot (boot already runs the same refresh).
+         * Like the boot refresh, the volatile-install refusal is
+         * bypassed: restoring stock into a volatile apps dir is
+         * harmless (it re-seeds next boot), and refusing would
+         * leave the user with no apps at all. */
+        if (arg) {
+            if (from_ctl)
+                log_line("APPD RESTORE FAIL usage");
+            else if (reply)
+                reply(ctx, "ERR usage: RESTORE\n");
+            return;
+        }
+        char *argv[] = { (char *)g_loader, "refresh-pristine", NULL };
+        setenv("SEVYN_ALLOW_VOLATILE_INSTALL", "1", 1);
+        int rc = run_loader(argv, NULL, LOADER_LONG_TIMEOUT_MS);
+        unsetenv("SEVYN_ALLOW_VOLATILE_INSTALL");
+        if (rc == 0) {
+            if (from_ctl)
+                log_line("APPD RESTORE OK");
+            else if (reply)
+                reply(ctx, "OK restored\n");
+        } else {
+            if (from_ctl)
+                log_line("APPD RESTORE FAIL %s rc=%d",
+                         rc == LOADER_RC_TIMEOUT ? "loader timeout"
+                                                 : "loader error",
+                         rc);
+            else if (reply) {
+                if (rc == LOADER_RC_TIMEOUT)
+                    snprintf(out, sizeof(out), "ERR loader timeout\n");
+                else
+                    snprintf(out, sizeof(out), "ERR loader rc=%d\n", rc);
                 reply(ctx, out);
             }
         }
@@ -1855,7 +2174,7 @@ static void seed_from_pristine(void)
          * newer — the OS-update path, Store included. */
         setenv("SEVYN_ALLOW_VOLATILE_INSTALL", "1", 1);
         char *argv[] = { (char *)g_loader, "refresh-pristine", NULL };
-        int rc = run_loader(argv, NULL);
+        int rc = run_loader(argv, NULL, LOADER_LONG_TIMEOUT_MS);
         unsetenv("SEVYN_ALLOW_VOLATILE_INSTALL");
         log_line("APPD pristine refresh rc=%d", rc);
         return;
@@ -1886,17 +2205,31 @@ static void seed_from_pristine(void)
      * volatile dir is harmless (they re-seed every boot anyway), so
      * allow it for the seed only. User installs stay refused. */
     setenv("SEVYN_ALLOW_VOLATILE_INSTALL", "1", 1);
+    size_t seeded = 0;
     for (size_t i = 0; i < n; i++) {
         char *bundle = path_join(g_pristine_dir, names[i]);
         char *argv[] = { (char *)g_loader, "install", bundle, NULL };
-        int rc = bundle ? run_loader(argv, NULL) : -1;
-        if (rc == 0)
+        int rc = bundle ? run_loader(argv, NULL, LOADER_LONG_TIMEOUT_MS)
+                        : -1;
+        if (rc == 0) {
             log_line("APPD seeded %s", names[i]);
-        else
+            seeded++;
+        } else {
             log_line("APPD seed failed %s rc=%d", names[i], rc);
+        }
         free(bundle);
-        free(names[i]);
+        if (rc == LOADER_RC_TIMEOUT || g_stop) {
+            /* A loader that hangs on one bundle will hang on the
+             * rest: stop seeding instead of stalling boot for
+             * deadline x bundles. appd still comes up and answers
+             * verbs (RESTORE retries the refresh on demand). */
+            log_line("APPD seed aborted after %s (%zu/%zu seeded)",
+                     names[i], seeded, n);
+            break;
+        }
     }
+    for (size_t i = 0; i < n; i++)
+        free(names[i]);
     unsetenv("SEVYN_ALLOW_VOLATILE_INSTALL");
     log_line("APPD seed complete (%zu bundles)", n);
 }
@@ -2020,6 +2353,9 @@ int main(int argc, char **argv)
 
     char ctl_buf[LINE_CAP];
     size_t ctl_len = 0;
+    int ctl_crlf_pending = 0; /* CR seen: a following LF is the
+                               * same CRLF terminator, not an
+                               * extra empty command */
 
     while (!g_stop) {
         struct pollfd pfds[2 + MAX_CLIENTS + MAX_APPS];
@@ -2085,12 +2421,17 @@ int main(int argc, char **argv)
             if (nread > 0) {
                 for (ssize_t i = 0; i < nread; i++) {
                     char ch = tmp[i];
+                    if (ch == '\n' && ctl_crlf_pending) {
+                        ctl_crlf_pending = 0;
+                        continue; /* second half of a CRLF */
+                    }
+                    ctl_crlf_pending = (ch == '\r');
                     if (ch == '\n' || ch == '\r') {
-                        if (ctl_len > 0) {
-                            ctl_buf[ctl_len] = '\0';
-                            run_verb(ctl_buf, NULL, NULL, 1);
-                            ctl_len = 0;
-                        }
+                        /* Dispatch even when empty: every line
+                         * logs a reply, empty ones included. */
+                        ctl_buf[ctl_len] = '\0';
+                        run_verb(ctl_buf, NULL, NULL, 1);
+                        ctl_len = 0;
                     } else if (ctl_len + 1 < sizeof(ctl_buf)) {
                         ctl_buf[ctl_len++] = ch;
                     }
@@ -2127,14 +2468,19 @@ int main(int argc, char **argv)
                 } else {
                     for (ssize_t j = 0; j < nread; j++) {
                         char ch = tmp[j];
+                        if (ch == '\n' && c->crlf_pending) {
+                            c->crlf_pending = 0;
+                            continue; /* second half of a CRLF */
+                        }
+                        c->crlf_pending = (ch == '\r');
                         if (ch == '\n' || ch == '\r') {
-                            if (c->in_len > 0) {
-                                c->in[c->in_len] = '\0';
-                                /* SUBSCRIBE needs the client pointer
-                                 * as ctx; other verbs ignore ctx. */
-                                run_verb(c->in, socket_reply, c, 0);
-                                c->in_len = 0;
-                            }
+                            /* Dispatch even when empty: every
+                             * line gets exactly one reply. */
+                            c->in[c->in_len] = '\0';
+                            /* SUBSCRIBE needs the client pointer
+                             * as ctx; other verbs ignore ctx. */
+                            run_verb(c->in, socket_reply, c, 0);
+                            c->in_len = 0;
                         } else if (c->in_len + 1 < sizeof(c->in)) {
                             c->in[c->in_len++] = ch;
                         }

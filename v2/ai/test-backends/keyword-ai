@@ -5,6 +5,7 @@
 # Keyword parsing, one task line on stdin, action lines on stdout,
 # then END. Understands:
 #   "launch <id>"      -> LAUNCH <id>
+#   "focus <id>"       -> FOCUS <id>
 #   "close <id>"       -> CLOSE <id>
 #   "set <key> <value>" -> SET <key> <value>
 #   "list"             -> LIST
@@ -18,10 +19,11 @@ task=$(printf '%s' "$task" | tr 'A-Z' 'a-z')
 set -- $task
 while [ $# -gt 0 ]; do
   case "$1" in
-    launch|close|uninstall|install)
+    launch|focus|close|uninstall|install)
       if [ -n "$2" ]; then
         case "$1" in
           launch) echo "LAUNCH $2" ;;
+          focus) echo "FOCUS $2" ;;
           close) echo "CLOSE $2" ;;
           uninstall) echo "UNINSTALL $2" ;;
           install) echo "INSTALL $2" ;;

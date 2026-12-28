@@ -582,7 +582,8 @@ def main():
     # installed store 1.0.0/0, pristine now carries 1.0.2/2 (OS
     # update) -> refresh installs it; a second refresh is a no-op;
     # pristine older than installed never downgrades; a deleted
-    # stock app is not resurrected.
+    # stock app is not resurrected (uninstall tombstone, section
+    # 37 covers the heal side).
     b20 = tmp / "store-old.sevyn"
     make_bundle(b20, app_id="store", name="Store", version="1.0.0")
     rc, out = run_loader(env, "install", str(b20))
@@ -846,6 +847,118 @@ def main():
     check("pwa system claim refused", rc != 0, out)
     rc, out = run_loader(env, "uninstall", "pwa-tokrah-app-abc123")
     check("pwa uninstall removes it", rc == 0, out)
+
+    # 37. Registry self-heal: refresh-pristine reinstalls stock
+    # apps missing from the registry and entries whose app
+    # dir/manifest is gone, but a stock app the user uninstalled
+    # leaves a tombstone in removed-stock.json and stays deleted
+    # across refreshes until install/reinstall clears it.
+    def registry_ids():
+        reg = json.loads((apps / "registry.json").read_text())
+        return [a["id"] for a in reg["apps"]]
+
+    def tombstones():
+        p = apps / "removed-stock.json"
+        if not p.exists():
+            return []
+        return json.loads(p.read_text())["removed"]
+
+    # Missing stock app is healed (the GF65 6-apps trap: registry
+    # exists, stock entries absent, refresh used to skip them).
+    make_bundle(pristine / "healapp.sevyn", app_id="healapp",
+                name="Heal", version="1.2.3")
+    check("healapp starts missing", "healapp" not in registry_ids())
+    rc, out = run_loader(env, "refresh-pristine")
+    check("missing stock app healed",
+          rc == 0 and
+          "LOADER healed missing stock app healapp 1.2.3/0" in out,
+          out)
+    check("healed app dir + registry entry",
+          (apps / "healapp" / "app.hbc").exists() and
+          "healapp" in registry_ids())
+    check("heal wrote no tombstone", "healapp" not in tombstones())
+
+    # Uninstalled stock app stays deleted across refreshes.
+    make_bundle(pristine / "goneapp.sevyn", app_id="goneapp",
+                name="Gone", version="1.0.0")
+    rc, out = run_loader(env, "refresh-pristine")
+    check("goneapp healed in first",
+          rc == 0 and "healed missing stock app goneapp" in out, out)
+    rc, out = run_loader(env, "uninstall", "goneapp")
+    check("goneapp uninstalls", rc == 0, out)
+    check("uninstall wrote tombstone", "goneapp" in tombstones(),
+          str(tombstones()))
+    # Section 27's deleted store left one too.
+    check("store tombstone from section 27", "store" in tombstones(),
+          str(tombstones()))
+    for attempt in (1, 2):
+        rc, out = run_loader(env, "refresh-pristine")
+        check(f"uninstalled stock stays deleted (refresh {attempt})",
+              rc == 0 and "goneapp stays removed" in out and
+              not (apps / "goneapp").exists() and
+              "goneapp" not in registry_ids() and
+              not (apps / "store").exists(), out)
+
+    # Reinstall clears the tombstone; a later registry loss heals.
+    rc, out = run_loader(env, "reinstall", "goneapp")
+    check("goneapp reinstalls from pristine",
+          rc == 0 and (apps / "goneapp" / "app.hbc").exists(), out)
+    check("reinstall cleared tombstone",
+          "goneapp" not in tombstones(), str(tombstones()))
+    reg = json.loads((apps / "registry.json").read_text())
+    reg["apps"] = [a for a in reg["apps"] if a["id"] != "goneapp"]
+    (apps / "registry.json").write_text(json.dumps(reg))
+    shutil.rmtree(apps / "goneapp")
+    rc, out = run_loader(env, "refresh-pristine")
+    check("registry loss after reinstall heals again",
+          rc == 0 and "healed missing stock app goneapp" in out and
+          (apps / "goneapp" / "app.hbc").exists() and
+          "goneapp" in registry_ids(), out)
+
+    # Damaged entry (manifest missing) is healed from pristine,
+    # even when pristine is older than the registry stamp: the
+    # installed copy cannot run, pristine is the recovery path.
+    make_bundle(pristine / "damagedapp.sevyn", app_id="damagedapp",
+                name="Damaged", version="2.0.0")
+    rc, out = run_loader(env, "install",
+                         str(pristine / "damagedapp.sevyn"))
+    check("damagedapp installs", rc == 0, out)
+    make_bundle(pristine / "damagedapp.sevyn", app_id="damagedapp",
+                name="Damaged", version="1.0.0")
+    (apps / "damagedapp" / "manifest.json").unlink()
+    rc, out = run_loader(env, "refresh-pristine")
+    check("damaged entry (manifest gone) healed",
+          rc == 0 and
+          "LOADER healed damaged stock app damagedapp "
+          "2.0.0/0 -> 1.0.0/0" in out and
+          (apps / "damagedapp" / "manifest.json").exists(), out)
+
+    # Damaged entry (whole app dir missing) is healed too.
+    make_bundle(pristine / "brokendir.sevyn", app_id="brokendir",
+                name="BrokenDir", version="1.0.0")
+    rc, out = run_loader(env, "install",
+                         str(pristine / "brokendir.sevyn"))
+    check("brokendir installs", rc == 0, out)
+    shutil.rmtree(apps / "brokendir")
+    rc, out = run_loader(env, "refresh-pristine")
+    check("damaged entry (dir gone) healed",
+          rc == 0 and "healed damaged stock app brokendir" in out and
+          (apps / "brokendir" / "app.hbc").exists() and
+          "brokendir" in registry_ids(), out)
+
+    # Uninstalling a non-stock app writes no tombstone (refresh
+    # only ever installs pristine bundles, so none is needed).
+    b31 = tmp / "plainapp.sevyn"
+    make_bundle(b31, app_id="plainapp", name="Plain")
+    rc, out = run_loader(env, "install", str(b31))
+    check("plainapp installs", rc == 0, out)
+    rc, out = run_loader(env, "uninstall", "plainapp")
+    check("plainapp uninstalls, no tombstone",
+          rc == 0 and "plainapp" not in tombstones(),
+          str(tombstones()))
+    rc, out = run_loader(env, "refresh-pristine")
+    check("plainapp not healed back (not stock)",
+          rc == 0 and not (apps / "plainapp").exists(), out)
 
     print()
     if FAILURES:

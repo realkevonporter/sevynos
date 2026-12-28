@@ -25,6 +25,11 @@
 //      display-output, including the fail-fast without a compositor.
 //   9. windows (P6, mini player): window-always-on-top /
 //      window-resize, including the fail-fast without a compositor.
+//  10. window off-screen self-heal: window-status / window-move
+//      round-trips + the pure parse/decision in
+//      window-self-heal.h (off-screen centers on the primary,
+//      on-screen/maximized/fullscreen/tiled/minimized skip,
+//      non-origin primary origins are honored).
 //
 // Build: g++ -O2 -std=c++17 -Wall -Wextra -I. -o /tmp/test-stage5
 //        compositor-bridge.cc runtime-control.cc common.cc
@@ -53,6 +58,7 @@
 #include "compositor-bridge.h"
 #include "menu-json.h"
 #include "runtime-control.h"
+#include "window-self-heal.h"
 
 using namespace sevyn;
 
@@ -238,6 +244,36 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return windowLines_;
   }
+  // Self-heal: the fake window's surface location + state flags
+  // (window-status reports them, window-move sets the location),
+  // and the primary output's global origin (display-status
+  // reports it — a non-origin primary is the extend case).
+  void setWindowLocation(int x, int y) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    windowX_ = x;
+    windowY_ = y;
+  }
+  void setWindowFlags(bool minimized, bool maximized, bool fullscreen,
+                      bool tiled) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    winMinimized_ = minimized;
+    winMaximized_ = maximized;
+    winFullscreen_ = fullscreen;
+    winTiled_ = tiled;
+  }
+  int windowX() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return windowX_;
+  }
+  int windowY() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return windowY_;
+  }
+  void setPrimaryOrigin(int x, int y) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    primaryX_ = x;
+    primaryY_ = y;
+  }
   // Text input (gap unit 18): the flag the fake is in, and the raw
   // text-input lines received.
   bool textInputActive() {
@@ -393,7 +429,10 @@ class FakeCompositor {
       std::string reply =
           "{\"v\":1,\"ok\":true,\"op\":\"display-status\",\"mode\":\"" +
           displayMode_ + "\",\"side\":\"" + displaySide_ +
-          "\",\"outputs\":[{\"name\":\"SEVYN-1\",\"x\":0,\"y\":0,\"w\":1920,"
+          "\",\"outputs\":[{\"name\":\"SEVYN-1\",\"x\":" +
+          std::to_string(primaryX_) + ",\"y\":" +
+          std::to_string(primaryY_) +
+          ",\"w\":1920,"
           "\"h\":1080,\"primary\":true,\"mode_w\":1920,\"mode_h\":1080,"
           "\"refresh\":60,\"scale\":1,\"modes\":[{\"w\":1920,\"h\":1080,"
           "\"refresh\":60,\"preferred\":true}]},{\"name\":\"SEVYN-2\","
@@ -489,6 +528,51 @@ class FakeCompositor {
       windowW_ = w;
       windowH_ = h;
       return ok;
+    }
+    // Self-heal: window-status reports the fake window's state
+    // in Genesis's nested "window" shape; window-move sets the
+    // surface location (refusing maximized/fullscreen like
+    // Genesis) and replies the resulting state.
+    if (op == "window-status" || op == "window-move") {
+      windowLines_.push_back(line);
+      std::string sess = field(line, "session");
+      if (sess.empty()) {
+        snprintf(buf, sizeof(buf), err.c_str(), "unknown window");
+        return buf;
+      }
+      if (op == "window-move") {
+        if (winMaximized_) {
+          snprintf(buf, sizeof(buf), err.c_str(), "window maximized");
+          return buf;
+        }
+        if (winFullscreen_) {
+          snprintf(buf, sizeof(buf), err.c_str(), "window fullscreen");
+          return buf;
+        }
+        if (line.find("\"x\":") == std::string::npos ||
+            line.find("\"y\":") == std::string::npos) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        windowX_ = fieldInt(line, "x");
+        windowY_ = fieldInt(line, "y");
+      }
+      auto flag = [](bool v) { return v ? "true" : "false"; };
+      return std::string("{\"v\":1,\"ok\":true,\"op\":\"") + op +
+             "\",\"session\":\"" + sess +
+             "\",\"window\":{\"surface_id\":7,\"session\":\"" + sess +
+             "\",\"app_id\":\"files\",\"title\":\"Files\",\"x\":" +
+             std::to_string(windowX_) + ",\"y\":" +
+             std::to_string(windowY_) + ",\"w\":" +
+             std::to_string(windowW_) + ",\"h\":" +
+             std::to_string(windowH_) + ",\"minimized\":" +
+             flag(winMinimized_) + ",\"maximized\":" +
+             flag(winMaximized_) + ",\"fullscreen\":" +
+             flag(winFullscreen_) + ",\"activated\":true,\"urgent\":false,"
+             "\"always_on_top\":" +
+             flag(alwaysOnTop_) +
+             ",\"animating\":false,\"tiling\":false,\"tiled\":" +
+             flag(winTiled_) + ",\"floating\":false}}";
     }
     // Text input (gap unit 18): the flag is a JSON bool, not a
     // string, so field() cannot read it — match the literal (the
@@ -777,6 +861,16 @@ class FakeCompositor {
   int windowW_ = 800;
   int windowH_ = 500;
   std::vector<std::string> windowLines_;
+  // Self-heal fake state: surface location + state flags, and
+  // the primary output's global origin.
+  int windowX_ = 100;
+  int windowY_ = 100;
+  bool winMinimized_ = false;
+  bool winMaximized_ = false;
+  bool winFullscreen_ = false;
+  bool winTiled_ = false;
+  int primaryX_ = 0;
+  int primaryY_ = 0;
   // Text input (gap unit 18): the flag, and the raw text-input
   // lines received.
   bool textInputActive_ = false;
@@ -1548,10 +1642,151 @@ int main() {
     check(!srv->windowResize(420, 172, error) &&
               error == "compositor unavailable",
           "window-resize without a compositor fails fast", error);
+    error.clear();
+    std::string reply;
+    check(!srv->windowStatus(reply, error) &&
+              error == "compositor unavailable",
+          "window-status without a compositor fails fast", error);
+    error.clear();
+    check(!srv->windowMove(10, 10, reply, error) &&
+              error == "compositor unavailable",
+          "window-move without a compositor fails fast", error);
     srv->stop();
   }
 
-  // 10c. Text input (gap unit 18): the flag goes out as a v1 op
+  // 10c. Window off-screen self-heal: window-status/window-move
+  // round-trip on this session, and the pure parse/decision
+  // (window-self-heal.h) centers an off-screen frame on the
+  // primary — honoring a non-origin primary — while on-screen
+  // and maximized/fullscreen/tiled/minimized windows stay put.
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    std::string reply;
+    // The audit's marched-to-the-corner window, with the primary
+    // on the right of an extend pair (origin 1920,0).
+    f.fake.setWindowLocation(3800, 1000);
+    f.fake.setPrimaryOrigin(1920, 0);
+    check(srv->windowStatus(reply, error), "window-status", error);
+    WindowGeometry win;
+    check(parseWindowStatus(reply, win) && win.x == 3800 &&
+              win.y == 1000 && win.w == 800 && win.h == 500 &&
+              !win.maximized && !win.fullscreen && !win.tiled &&
+              !win.minimized,
+          "window-status reply parses (surface loc + size + flags)",
+          reply);
+    std::string displayJson;
+    check(srv->displayStatus(displayJson, error), "display-status",
+          error);
+    OutputRect primary;
+    check(parsePrimaryOutput(displayJson, primary) &&
+              primary.x == 1920 && primary.y == 0 && primary.w == 1920 &&
+              primary.h == 1080 && primary.primary,
+          "display-status primary carries its global origin",
+          displayJson);
+    // Frame 802x542 centered in the 1920x1048 work area at
+    // (1920,32): frame (2479,285), surface (2480,326).
+    SelfHealDecision d = decideWindowSelfHeal(win, primary);
+    check(d.move && d.x == 2480 && d.y == 326,
+          "off-screen window centers on the non-origin primary",
+          std::to_string(d.x) + "," + std::to_string(d.y));
+    check(srv->windowMove(d.x, d.y, reply, error), "window-move", error);
+    check(f.fake.windowX() == 2480 && f.fake.windowY() == 326,
+          "fake window moved to the centered surface location");
+    check(parseWindowStatus(reply, win) && win.x == 2480 &&
+              win.y == 326,
+          "window-move reply carries the resulting state", reply);
+    std::vector<std::string> wlines = f.fake.windowLines();
+    check(wlines.size() == 2 &&
+              wlines[0].find("\"op\":\"window-status\"") !=
+                  std::string::npos &&
+              wlines[0].find("\"session\":\"runtime:424242\"") !=
+                  std::string::npos &&
+              wlines[1].find("\"op\":\"window-move\"") !=
+                  std::string::npos &&
+              wlines[1].find("\"x\":2480") != std::string::npos &&
+              wlines[1].find("\"y\":326") != std::string::npos,
+          "window-status/move lines are v1 ops with the session");
+    // A maximized window refuses the move (Genesis's refusal
+    // surfaces as the error, never a silent ok).
+    f.fake.setWindowFlags(false, true, false, false);
+    check(!srv->windowMove(10, 10, reply, error) &&
+              error == "window maximized",
+          "window-move of a maximized window is refused", error);
+    f.fake.setWindowFlags(false, false, false, false);
+    srv->stop();
+
+    // Pure decision cases (no compositor): primary at origin.
+    OutputRect p0{0, 0, 1920, 1080, true, true};
+    WindowGeometry g;
+    g.w = 800;
+    g.h = 500;
+    g.x = 100;
+    g.y = 100;
+    d = decideWindowSelfHeal(g, p0);
+    check(!d.move && std::string(d.skipReason) == "on-screen",
+          "on-screen window is left alone");
+    // Exactly half the frame visible still counts as
+    // substantially on-screen; a pixel less heals.
+    g.x = -400;  // frame -401..401: 401 of 802 px visible
+    g.y = 100;
+    d = decideWindowSelfHeal(g, p0);
+    check(!d.move, "half-visible frame is substantially on-screen");
+    g.x = -401;
+    d = decideWindowSelfHeal(g, p0);
+    check(d.move && d.x == 560 && d.y == 326,
+          "under-half-visible frame centers on the primary",
+          std::to_string(d.x) + "," + std::to_string(d.y));
+    // State skips win over geometry, forced or not.
+    g.x = 3800;
+    g.y = 1000;
+    g.maximized = true;
+    check(!decideWindowSelfHeal(g, p0).move &&
+              !decideWindowSelfHeal(g, p0, true).move,
+          "maximized window never heals");
+    g.maximized = false;
+    g.fullscreen = true;
+    check(!decideWindowSelfHeal(g, p0).move,
+          "fullscreen window never heals");
+    g.fullscreen = false;
+    g.tiled = true;
+    check(!decideWindowSelfHeal(g, p0).move, "tiled window never heals");
+    g.tiled = false;
+    g.minimized = true;
+    check(!decideWindowSelfHeal(g, p0).move,
+          "minimized window never heals");
+    g.minimized = false;
+    g.w = 0;
+    check(!decideWindowSelfHeal(g, p0).move,
+          "size-less window never heals");
+    // Forced (Sevyn.centerWindow) centers an on-screen window.
+    g.w = 800;
+    g.x = 100;
+    g.y = 100;
+    d = decideWindowSelfHeal(g, p0, true);
+    check(d.move && d.x == 560 && d.y == 326,
+          "forced center moves an on-screen window");
+    // A disabled primary is not a heal target: the first
+    // enabled output wins. Garbage parses as unknown.
+    OutputRect parsed;
+    check(parsePrimaryOutput(
+              "{\"v\":1,\"ok\":true,\"op\":\"display-status\","
+              "\"outputs\":[{\"name\":\"SEVYN-1\",\"x\":0,\"y\":0,"
+              "\"w\":1920,\"h\":1080,\"primary\":true,"
+              "\"enabled\":false,\"modes\":[]},{\"name\":\"SEVYN-2\","
+              "\"x\":1920,\"y\":0,\"w\":1280,\"h\":720,"
+              "\"primary\":false,\"enabled\":true,\"modes\":[]}]}",
+              parsed) &&
+              parsed.x == 1920 && parsed.w == 1280 && !parsed.primary,
+          "disabled primary falls back to the first enabled output");
+    check(!parsePrimaryOutput("{\"ok\":true}", parsed),
+          "display reply without outputs does not parse");
+    check(!parseWindowStatus("{\"ok\":true}", win),
+          "window reply without a window object does not parse");
+  }
+
+  // 10d. Text input (gap unit 18): the flag goes out as a v1 op
   // on this session, and the fake records it; without a compositor
   // it fails fast.
   {
