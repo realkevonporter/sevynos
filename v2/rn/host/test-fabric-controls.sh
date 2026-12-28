@@ -82,7 +82,7 @@ INPUT="$WORK/input.txt"
 cat >"$INPUT" <<'EOF'
 1500 tap 41 31
 3000 scroll 400 300 0 -40
-3400 scroll 400 300 0 -40
+3100 scroll 400 300 0 -40
 EOF
 
 # --- Run the host headless ---
