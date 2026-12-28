@@ -402,14 +402,15 @@ class Painter {
     LiveSurface() = default;
     LiveSurface(std::string name, uint64_t magic, int maxW, int maxH,
                 size_t shmSize, bool staticFrame = false,
-                bool allowOddDims = false)
+                bool allowOddDims = false, bool expireStale = false)
         : name(std::move(name)),
           magic(magic),
           maxW(maxW),
           maxH(maxH),
           shmSize(shmSize),
           staticFrame(staticFrame),
-          allowOddDims(allowOddDims) {}
+          allowOddDims(allowOddDims),
+          expireStale(expireStale) {}
     std::string name; // SHM name, e.g. "/sevyn-camera-frame"
     uint64_t magic = 0;
     int maxW = 0, maxH = 0;
@@ -430,6 +431,19 @@ class Painter {
     // surfaces keep the even-dimension rule their producers
     // guarantee; a browser viewport has no such guarantee.
     bool allowOddDims = false;
+    // Game surfaces: a frame already in the segment at mount is
+    // a previous game's/session's (ids are shared, segment has
+    // no owner) — never paint it; require seq to advance past
+    // the mount baseline. Staging also expires after 2s with no
+    // seq advance, so a dead daemon cannot leave a stale frame
+    // up forever (2026-12-27 flash->dark). Map/web keep the
+    // static-frame behaviour above.
+    bool expireStale = false;
+    bool mountBaselineSet = false;
+    uint64_t mountSeq = 0;
+    long long lastSeqAdvanceMs = 0;
+    long long lastRequestMs = 0;
+    uint64_t lastRequestSeq = 0;
   };
   // The camera is one instance (behaviour unchanged from the old
   // single LiveFrame client: same lazy open, same <=2/s retry,

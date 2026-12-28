@@ -263,6 +263,7 @@ declare global {
       effectiveQuality?: Record<string, unknown>;
       error?: string;
       code?: string;
+      code?: string;
     };
     gameRender(
       surfaceId: number,

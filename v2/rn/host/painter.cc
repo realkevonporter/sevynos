@@ -1328,6 +1328,7 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
   if (seq != s.seqSeen) {
     s.seqSeen = seq;
     s.lastAdvanceMs = now;
+    s.lastSeqAdvanceMs = now;
   } else if (s.lastAdvanceMs != 0 && now - s.lastAdvanceMs > 1000) {
     if (s.staticFrame) {
       // A still map is the normal state, not a stall: dropping the
@@ -1340,8 +1341,16 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
       // in place (no seq-0 blip, no blank present).
       s.lastAdvanceMs = now;
       int fd = shm_open(s.name.c_str(), O_RDONLY, 0);
-      if (fd < 0)
+      if (fd < 0) {
+        if (s.expireStale && s.lastSeqAdvanceMs != 0 &&
+            now - s.lastSeqAdvanceMs > 2000) {
+          s.current = -1;
+          s.seq = 0;
+          s.mountBaselineSet = false;
+          return 0;
+        }
         return seq; // unmounted, not yet remounted: keep last frame
+      }
       struct stat cur {};
       struct stat nxt {};
       bool same = s.fd >= 0 && fstat(s.fd, &cur) == 0 &&
@@ -1362,6 +1371,8 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
       s.seqSeen = 0;
       s.seq = 0;
       s.current = -1;
+      s.mountBaselineSet = false;
+      s.lastSeqAdvanceMs = 0;
       return liveSurfaceSeq(s);
     }
     // No new frame for a second: the segment may have been replaced
@@ -1389,10 +1400,55 @@ const Painter::ImagePixels* Painter::liveSurfaceScratch(LiveSurface& s) {
 }
 
 const Painter::ImagePixels* Painter::liveSurfacePixels(LiveSurface& s) {
-  if (!liveSurfaceOpen(s))
+  if (!liveSurfaceOpen(s)) {
+    if (s.expireStale && s.lastSeqAdvanceMs != 0 &&
+        nowMs() - s.lastSeqAdvanceMs > 2000) {
+      s.current = -1;
+      s.seq = 0;
+      s.mountBaselineSet = false;
+    }
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
+  }
   const cam_frame_header* h = static_cast<const cam_frame_header*>(s.map);
   uint32_t s1 = cam_frame_read_seq(h);
+  if (s.expireStale && h->magic == s.magic && (s1 & 1u) == 0) {
+    long long now = nowMs();
+    if (!s.mountBaselineSet) {
+      // First frame seen on this mount may predate the app
+      // (previous game, same surface id): baseline it, paint
+      // only once seq advances past it.
+      s.mountBaselineSet = true;
+      s.mountSeq = s1;
+      if (s1 != 0 && s.current < 0)
+        return nullptr;
+    } else if (s1 == s.mountSeq && s.current < 0) {
+      return nullptr;
+    }
+    // Remount after an absence (app switch, same surface id):
+    // a seq that has not moved since the last request >1s ago
+    // is the previous game's frame, not this app's.
+    if (s.lastRequestMs != 0 && now - s.lastRequestMs > 1000 &&
+        s1 != 0 && s1 == s.lastRequestSeq) {
+      s.current = -1;
+      s.seq = 0;
+      s.mountBaselineSet = true;
+      s.mountSeq = s1;
+      s.lastRequestMs = now;
+      return nullptr;
+    }
+    s.lastRequestMs = now;
+    s.lastRequestSeq = s1;
+    if (s1 != s.seq && s.current >= 0)
+      s.lastSeqAdvanceMs = now;
+    if (s.current >= 0 && s1 == s.seq && s.lastSeqAdvanceMs != 0 &&
+        now - s.lastSeqAdvanceMs > 2000) {
+      s.current = -1;
+      s.seq = 0;
+      s.mountBaselineSet = true;
+      s.mountSeq = s1;
+      return nullptr;
+    }
+  }
   if ((s1 & 1u) != 0)
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   if (s1 == s.seq && s.current >= 0)
@@ -1417,6 +1473,7 @@ const Painter::ImagePixels* Painter::liveSurfacePixels(LiveSurface& s) {
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   s.current = next;
   s.seq = s1;
+  s.lastSeqAdvanceMs = nowMs();
   return liveSurfaceScratch(s);
 }
 
@@ -1547,7 +1604,8 @@ Painter::LiveSurface* Painter::liveGameSurface(const std::string& name) {
   auto inserted = liveGames_.emplace(
       name, LiveSurface(name, GAME_FRAME_MAGIC, GAME_FRAME_MAX_W,
                         GAME_FRAME_MAX_H, GAME_SHM_SIZE,
-                        /*staticFrame=*/true, /*allowOddDims=*/true));
+                        /*staticFrame=*/true, /*allowOddDims=*/true,
+                        /*expireStale=*/true));
   return &inserted.first->second;
 }
 

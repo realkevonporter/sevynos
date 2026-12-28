@@ -26,6 +26,7 @@ declare global {
       frames?: number;
       error?: string;
       code?: string;
+      code?: string;
     };
     gameRender(
       surfaceId: number,

@@ -4098,8 +4098,8 @@ echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
 # back to RN Views, labeled.
 # Supervised (2026-12-26 GF65: "Cannot reach the game service" —
 # a one-shot gamed that died at startup stayed dead all session
-# with no log): respawn with backoff (2s doubling to 30s, reset
-# after a >60s run, the webd_supervisor shape), stderr+stdout to
+# with no log): respawn immediately once, then backoff 2s doubling to 5s
+# (reset after a >60s run), stderr+stdout to
 # /data/logs/sevyn-gamed.log so the death reason survives reboot.
 # Env: XDG_RUNTIME_DIR/WAYLAND_DISPLAY are already exported above
 # (Genesis socket wayland-0, direct-present path); deliberately
@@ -4115,12 +4115,16 @@ if ! ( >>"$GAMED_LOG" ) 2>/dev/null; then
   GAMED_LOG=/tmp/sevyn-gamed.log
 fi
 gamed_supervisor() {
-  _backoff=2
+  _backoff=0
+  # Pidfile from inside, before first exec (no boot race), with
+  # /proc starttime so the host can tell this supervisor from a
+  # reused pid (game-client.h supervisorAlive).
+  echo "$$ $(cut -d' ' -f22 /proc/$$/stat 2>/dev/null)" >/run/sevyn-gamed-supervisor.pid 2>/dev/null || true
   # Hold the host self-heal spawn lock for the supervisor's
   # lifetime: host and supervisor must never run two daemons
   # fighting over /run/sevyn-game.sock (2026-12-27 layer two).
   exec 9>/run/sevyn-game.sock.spawn.lock
-  /bin/busybox flock 9 2>/dev/null || true
+  /bin/busybox flock 9 2>/dev/null || echo "GAMED supervisor: flock unavailable, pidfile guard only" >>"$GAMED_LOG" 2>/dev/null
   while true; do
     rm -f /run/sevyn-game.sock
     echo "GAMED supervisor starting @ $(cut -d' ' -f1 /proc/uptime)s" >>"$GAMED_LOG" 2>/dev/null
@@ -4128,19 +4132,19 @@ gamed_supervisor() {
     /usr/local/bin/sevyn-gamed >>"$GAMED_LOG" 2>&1
     _rc=$?
     _ran=$(( $(date +%s) - _start ))
+    # Unlink the dead socket BEFORE backoff: a stale socket file
+    # makes connects ECONNREFUSED verbatim in the HUD for the
+    # whole respawn window (2026-12-27 flash->dark); ENOENT lets
+    # the host report game-restarting instead.
+    rm -f /run/sevyn-game.sock
+    if [ "$_ran" -gt 60 ]; then _backoff=0; fi
     echo "GAMED supervisor: sevyn-gamed exited rc=$_rc after ${_ran}s; respawn in ${_backoff}s" >>"$GAMED_LOG" 2>/dev/null
-    if [ "$_ran" -gt 60 ]; then _backoff=2; fi
     sleep "$_backoff"
-    _backoff=$(( _backoff * 2 ))
+    if [ "$_backoff" -eq 0 ]; then _backoff=2; else _backoff=$(( _backoff * 2 )); fi
     if [ "$_backoff" -gt 5 ]; then _backoff=5; fi
   done
 }
 gamed_supervisor &
-# Pidfile for the host self-heal guard (game-client.h): while
-# this supervisor lives, hosts must not spawn a duplicate daemon
-# (busybox flock applet is not guaranteed, so flock alone cannot
-# exclude it; a duplicate steals the socket path).
-echo $! >/run/sevyn-gamed-supervisor.pid 2>/dev/null || true
 echo "M4 init: sevyn-gamed supervisor started @ $(cut -d" " -f1 /proc/uptime)s (log /data/logs/sevyn-gamed.log)"
 # Tell statusd the link state (M5): `net announce` reads eth0's
 # operstate and SETs wifi on/off, so the shell's tray shows Wi-Fi
