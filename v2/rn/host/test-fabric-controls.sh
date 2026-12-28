@@ -112,3 +112,5 @@ grep -q "CONTROLS prefetch ok" "$LOG" || fail "Image.prefetch did not resolve"
 grep -q "FABRIC refresh .*pull=" "$LOG" || fail "pull did not reach the refresh threshold"
 grep -q "CONTROLS refresh onRefresh" "$LOG" || fail "pull did not fire RefreshControl onRefresh"
 echo "PASS: fabric controls (switch toggle, activity paint, image load/getSize/prefetch, pull-to-refresh)"
+
+# CI retrigger: previous run hit the arm64 Hermes cache link failure also present on main.
