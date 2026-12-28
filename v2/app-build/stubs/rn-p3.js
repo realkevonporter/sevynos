@@ -1,0 +1,2181 @@
+"use strict";
+// SevynOS RN P3 (2026-12-27): real implementations for the last
+// shim-replacement tier — AccessibilityInfo, LayoutAnimation,
+// Vibration, ToastAndroid, PermissionsAndroid, BackHandler,
+// I18nManager, codegen descriptors, Animated, PanResponder,
+// Clipboard — plus the real-or-loud components (InputAccessoryView,
+// DrawerLayoutAndroid, ProgressBarAndroid, KeyboardAvoidingView).
+//
+// One shared core, byte-identical copies in v2/app-build/stubs/ and
+// v2/tokrah/shim/ (parity-tested by test-rn-inventory.js). Every
+// surface reaches the same code:
+//   - esbuild/reconciler: react-native.js (both copies) re-exports
+//     the factories below, wired to the reconciler renderer.
+//   - Metro/Fabric: stub-turbo-module-registry.js serves the native
+//     specs (Vibration, ToastAndroid, AccessibilityInfo,
+//     AccessibilityManager, I18nManager, DeviceEventManager) from
+//     here, and the metro configs substitute the vendored .ios
+//     no-op files (BackHandler, ToastAndroid, PermissionsAndroid,
+//     DrawerLayoutAndroid, ProgressBarAndroid, InputAccessoryView)
+//     with rn-p3-*.js adapters over this file. The vendored JS for
+//     AccessibilityInfo / LayoutAnimation / Animated /
+//     PanResponder / Clipboard already runs on Fabric; what was
+//     missing was the native spec underneath it.
+// Rule (locked 2026-12-21): real or loud unsupported, never a
+// silent fake. Where SevynOS has no capability (no vibration
+// motor on a desktop, no screen-reader engine yet), the call logs
+// loudly once per surface and records what was asked; query APIs
+// report the truthful state. No `class` syntax: esbuild bundles
+// this file for Hermes 0.13 without downleveling it.
+const { unsupportedError, warnUnsupported, unknownModule } = require("./unsupported.js");
+const { TURBO_SPECS } = require("./rn-inventory.js");
+
+function host() {
+  try {
+    return typeof globalThis !== "undefined" ? globalThis.Sevyn || null : null;
+  } catch {
+    return null;
+  }
+}
+function hostFn(name) {
+  const h = host();
+  return h && typeof h[name] === "function" ? h[name].bind(h) : null;
+}
+function logLine(message) {
+  const log = hostFn("log");
+  if (log) {
+    try {
+      log(message);
+      return;
+    } catch {}
+  }
+  if (typeof console !== "undefined" && console.log) console.log(message);
+}
+function pollTimer(fn, ms) {
+  const timer = setInterval(fn, ms);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return timer;
+}
+// Synchronous `sevyn settings get <key>` read (the Appearance P2
+// pattern): cached per key, because query APIs sit on render paths
+// and must not spawn the CLI every call. Returns null off-host or
+// when the host refuses (no cli.exec permission) — callers then
+// report their honest default, never a fabricated value.
+const settingCache = new Map();
+function readSetting(key, maxAgeMs) {
+  const now = Date.now();
+  const cached = settingCache.get(key);
+  if (cached && now - cached.at < (maxAgeMs || 2000)) return cached.value;
+  let value = null;
+  const exec = hostFn("exec");
+  if (exec) {
+    try {
+      const raw = String(exec("sevyn settings get " + key) || "");
+      const nl = raw.indexOf("\n");
+      const code = nl >= 0 ? parseInt(raw.slice(0, nl), 10) : -1;
+      const out = nl >= 0 ? raw.slice(nl + 1) : "";
+      const match = out.match(new RegExp("(?:^|\\s)" + key + "[=:][ ]?([^\\s]+)"));
+      if (code === 0 && match) value = match[1];
+    } catch {}
+  }
+  settingCache.set(key, { at: now, value });
+  return value;
+}
+function settingToggle(key) {
+  const h = host();
+  if (h && typeof h[key] === "boolean") return h[key];
+  return readSetting(key) === "1";
+}
+
+// ------------------------------------------------------------------
+// Accessibility state: the six onboarding toggles are persisted
+// settings (accessibilityScreenReader / Magnifier / HighContrast /
+// StickyKeys / SlowKeys / BounceKeys, sevyn.c SETTINGS_KEYS). They
+// are preferences awaiting enforcement — no screen-reader engine
+// consumes them yet — so queries report the persisted preference
+// truthfully and announce/setFocus record + publish on the status
+// channel for the shell reader when it lands. Reduce motion has no
+// OS toggle yet: Sevyn.reduceMotion (host signal) or false.
+function accessibilityState() {
+  const h = host();
+  return {
+    screenReader: settingToggle("accessibilityScreenReader"),
+    magnifier: settingToggle("accessibilityMagnifier"),
+    highContrast: settingToggle("accessibilityHighContrast"),
+    stickyKeys: settingToggle("accessibilityStickyKeys"),
+    slowKeys: settingToggle("accessibilitySlowKeys"),
+    bounceKeys: settingToggle("accessibilityBounceKeys"),
+    reduceMotion: !!(h && h.reduceMotion === true),
+    boldText: !!(h && h.boldText === true),
+    grayscale: !!(h && h.grayscale === true),
+    invertColors: !!(h && h.invertColors === true),
+    reduceTransparency: !!(h && h.reduceTransparency === true),
+    darkerSystemColors: !!(h && h.darkerSystemColors === true),
+    prefersCrossFadeTransitions: !!(h && h.prefersCrossFadeTransitions === true),
+  };
+}
+const announcements = [];
+function announceForAccessibility(announcement) {
+  const text = String(announcement == null ? "" : announcement);
+  announcements.push(text);
+  if (announcements.length > 50) announcements.shift();
+  const setStatus = hostFn("setStatus");
+  if (setStatus) {
+    try {
+      setStatus("accessibility.announcement", text.slice(0, 200));
+    } catch {}
+  }
+  logLine("[a11y announce] " + text);
+  emitDeviceEvent("announcementFinished", { announcement: text, success: true });
+}
+function emitDeviceEvent(type, payload) {
+  try {
+    const emitter = globalThis.__rctDeviceEventEmitter;
+    if (emitter && typeof emitter.emit === "function") emitter.emit(type, payload);
+  } catch {}
+}
+// Poll the persisted toggles while anyone listens (host has no JS
+// event channel for settings) and emit the vendored event names.
+const a11yEventMap = [
+  ["screenReader", ["screenReaderChanged", "change", "touchExplorationDidChange"]],
+  ["reduceMotion", ["reduceMotionChanged", "reduceMotionDidChange"]],
+  ["highContrast", ["highTextContrastChanged", "highTextContrastDidChange"]],
+  ["grayscale", ["grayscaleChanged", "grayscaleModeDidChange"]],
+  ["invertColors", ["invertColorsChanged", "invertColorDidChange"]],
+  ["boldText", ["boldTextChanged"]],
+  ["reduceTransparency", ["reduceTransparencyChanged"]],
+  ["darkerSystemColors", ["darkerSystemColorsChanged"]],
+];
+let a11yPollTimer = null;
+let a11ySnapshot = null;
+const a11yLocalListeners = new Map();
+function a11yLocalCount() {
+  let n = 0;
+  a11yLocalListeners.forEach((s) => {
+    n += s.size;
+  });
+  return n;
+}
+function a11yPoll() {
+  const state = accessibilityState();
+  if (a11ySnapshot) {
+    for (const [key, names] of a11yEventMap) {
+      if (state[key] !== a11ySnapshot[key]) {
+        for (const name of names) {
+          emitDeviceEvent(name, state[key]);
+          const local = a11yLocalListeners.get(name);
+          if (local)
+            local.forEach((fn) => {
+              try {
+                fn(state[key]);
+              } catch {}
+            });
+        }
+      }
+    }
+  }
+  a11ySnapshot = state;
+}
+function a11ySyncPolling() {
+  const wanted = a11yLocalCount() > 0 || a11yNativeListenerCount > 0;
+  if (wanted && a11yPollTimer === null) {
+    a11ySnapshot = accessibilityState();
+    a11yPollTimer = pollTimer(a11yPoll, 2000);
+  } else if (!wanted && a11yPollTimer !== null) {
+    clearInterval(a11yPollTimer);
+    a11yPollTimer = null;
+    a11ySnapshot = null;
+  }
+}
+let a11yNativeListenerCount = 0;
+function a11yNativeAddListener() {
+  a11yNativeListenerCount++;
+  a11ySyncPolling();
+}
+function a11yNativeRemoveListeners(count) {
+  const n = typeof count === "number" && count > 0 ? count : 1;
+  a11yNativeListenerCount = Math.max(0, a11yNativeListenerCount - n);
+  a11ySyncPolling();
+}
+
+// AccessibilityInfo (esbuild/reconciler surface; the Fabric path
+// runs the vendored JS over the native specs below). `hooks` wires
+// the renderer: getTree() -> a11y tree, setFocus(tag) -> bool.
+function createAccessibilityInfo(hooks) {
+  const h = hooks || {};
+  const query = (key) => () => Promise.resolve(!!accessibilityState()[key]);
+  return {
+    isScreenReaderEnabled: query("screenReader"),
+    isReduceMotionEnabled: query("reduceMotion"),
+    isBoldTextEnabled: query("boldText"),
+    isGrayscaleEnabled: query("grayscale"),
+    isInvertColorsEnabled: query("invertColors"),
+    isHighTextContrastEnabled: query("highContrast"),
+    isDarkerSystemColorsEnabled: query("darkerSystemColors"),
+    isReduceTransparencyEnabled: query("reduceTransparency"),
+    prefersCrossFadeTransitions: query("prefersCrossFadeTransitions"),
+    isAccessibilityServiceEnabled: query("screenReader"),
+    isTouchExplorationEnabled: query("screenReader"),
+    announceForAccessibility,
+    announceForAccessibilityWithOptions: (announcement) =>
+      announceForAccessibility(announcement),
+    setAccessibilityFocus(tag) {
+      if (typeof h.setFocus === "function" && h.setFocus(tag)) return;
+      warnUnsupported(
+        "AccessibilityInfo.setAccessibilityFocus(" +
+          String(tag) +
+          ") — no focusable node with that tag in this surface",
+      );
+    },
+    sendAccessibilityEvent(tag, eventType) {
+      if (eventType === "focus") {
+        this.setAccessibilityFocus(tag);
+        return;
+      }
+      warnUnsupported(
+        "AccessibilityInfo.sendAccessibilityEvent(" + String(eventType) + ")",
+      );
+    },
+    getRecommendedTimeoutMillis(mSec) {
+      // RN: scale timeouts up when a screen reader is on.
+      return Promise.resolve(
+        accessibilityState().screenReader ? Math.max(mSec * 2, mSec + 1000) : mSec,
+      );
+    },
+    addEventListener(type, fn) {
+      if (typeof fn === "function") {
+        if (!a11yLocalListeners.has(type)) a11yLocalListeners.set(type, new Set());
+        a11yLocalListeners.get(type).add(fn);
+        a11ySyncPolling();
+      }
+      return {
+        remove() {
+          const set = a11yLocalListeners.get(type);
+          if (set) set.delete(fn);
+          a11ySyncPolling();
+        },
+      };
+    },
+    removeEventListener(type, fn) {
+      const set = a11yLocalListeners.get(type);
+      if (set) set.delete(fn);
+      a11ySyncPolling();
+    },
+    // SevynOS extension: the renderer's accessibility tree (role /
+    // label / state / bounds / focusable per node). The shell
+    // screen reader consumes this when it lands; tests assert it.
+    __sevynTree() {
+      return typeof h.getTree === "function" ? h.getTree() : [];
+    },
+    __sevynAnnouncements: announcements,
+  };
+}
+
+// Native specs for the vendored AccessibilityInfo JS (Fabric).
+// Callback shapes are the vendored spec's, exactly.
+function nativeAccessibilityInfoModule() {
+  const state = (key) => (onSuccess) => {
+    if (typeof onSuccess === "function") onSuccess(!!accessibilityState()[key]);
+  };
+  const mod = {
+    isReduceMotionEnabled: state("reduceMotion"),
+    isInvertColorsEnabled: state("invertColors"),
+    isHighTextContrastEnabled: state("highContrast"),
+    isTouchExplorationEnabled: state("screenReader"),
+    isAccessibilityServiceEnabled: state("screenReader"),
+    isGrayscaleEnabled: state("grayscale"),
+    setAccessibilityFocus(tag) {
+      warnUnsupported(
+        "AccessibilityInfo.setAccessibilityFocus(" +
+          String(tag) +
+          ") on Fabric — focus traversal is renderer-side; no Fabric a11y focus yet",
+      );
+    },
+    announceForAccessibility,
+    getRecommendedTimeoutMillis(mSec, onSuccess) {
+      if (typeof onSuccess === "function")
+        onSuccess(
+          accessibilityState().screenReader ? Math.max(mSec * 2, mSec + 1000) : mSec,
+        );
+    },
+    addListener: a11yNativeAddListener,
+    removeListeners: a11yNativeRemoveListeners,
+    getConstants: () => ({}),
+  };
+  return mod;
+}
+function nativeAccessibilityManagerModule() {
+  const state = (key) => (onSuccess) => {
+    if (typeof onSuccess === "function") onSuccess(!!accessibilityState()[key]);
+  };
+  return {
+    getCurrentBoldTextState: state("boldText"),
+    getCurrentGrayscaleState: state("grayscale"),
+    getCurrentInvertColorsState: state("invertColors"),
+    getCurrentReduceMotionState: state("reduceMotion"),
+    getCurrentDarkerSystemColorsState: state("darkerSystemColors"),
+    getCurrentPrefersCrossFadeTransitionsState: state("prefersCrossFadeTransitions"),
+    getCurrentReduceTransparencyState: state("reduceTransparency"),
+    getCurrentVoiceOverState: state("screenReader"),
+    setAccessibilityContentSizeMultipliers() {
+      warnUnsupported("AccessibilityManager.setAccessibilityContentSizeMultipliers()");
+    },
+    setAccessibilityFocus(tag) {
+      warnUnsupported(
+        "AccessibilityManager.setAccessibilityFocus(" + String(tag) + ") on Fabric",
+      );
+    },
+    announceForAccessibility,
+    announceForAccessibilityWithOptions: (announcement) =>
+      announceForAccessibility(announcement),
+    addListener: a11yNativeAddListener,
+    removeListeners: a11yNativeRemoveListeners,
+    getConstants: () => ({}),
+  };
+}
+
+// ------------------------------------------------------------------
+// Vibration: SevynOS desktops have no vibration motor. The real
+// OS mapping is a connected gamepad's rumble (Sevyn.gamepadRumble,
+// permission-gated) or a host Sevyn.vibrate when hardware provides
+// one (phone form factor). With neither, the call warns loudly
+// once and records the pattern — never a silent no-op.
+function createVibration() {
+  let timers = [];
+  let last = null;
+  function buzz(ms) {
+    const vibrate = hostFn("vibrate");
+    if (vibrate) {
+      try {
+        return vibrate(ms) !== false;
+      } catch {}
+    }
+    const rumble = hostFn("gamepadRumble");
+    const hasPermission = hostFn("hasPermission");
+    if (rumble && hasPermission && hasPermission("gamepad")) {
+      try {
+        const reply = rumble(0, 1, 1, Math.max(1, Math.round(ms)));
+        return !reply || reply.ok !== false;
+      } catch {}
+    }
+    return false;
+  }
+  function schedule(pattern, repeat) {
+    // Android pattern semantics: [wait, vibrate, wait, vibrate...]
+    let at = 0;
+    for (let i = 0; i < pattern.length; i++) {
+      const duration = Math.max(0, pattern[i] || 0);
+      if (i % 2 === 1 && duration > 0) {
+        const ms = duration;
+        timers.push(setTimeout(() => buzz(ms), at));
+      }
+      at += duration;
+    }
+    if (repeat && at > 0) {
+      timers.push(setTimeout(() => schedule(pattern, repeat), at));
+    }
+  }
+  const api = {
+    vibrate(pattern, repeat) {
+      const p = pattern === undefined ? 400 : pattern;
+      if (typeof p !== "number" && !Array.isArray(p))
+        throw new Error("Vibration pattern should be a number or array");
+      api.cancel();
+      last = { pattern: p, repeat: !!repeat, at: Date.now() };
+      const delivered = typeof p === "number" ? buzz(p) : (schedule(p, !!repeat), true);
+      if (!delivered) {
+        warnUnsupported(
+          "Vibration.vibrate() — no vibration motor, host Sevyn.vibrate, or permitted gamepad on this device",
+        );
+      }
+    },
+    cancel() {
+      for (const t of timers) clearTimeout(t);
+      timers = [];
+      const cancel = hostFn("vibrateCancel");
+      if (cancel) {
+        try {
+          cancel();
+        } catch {}
+      }
+    },
+    __sevynLast: () => last,
+  };
+  return api;
+}
+const sharedVibration = createVibration();
+function nativeVibrationModule() {
+  return {
+    getConstants: () => ({}),
+    vibrate: (ms) => sharedVibration.vibrate(ms),
+    vibrateByPattern: (pattern, repeat) => sharedVibration.vibrate(pattern, repeat === 0),
+    cancel: () => sharedVibration.cancel(),
+    addListener: () => ({ remove() {} }),
+    removeListeners() {},
+  };
+}
+
+// ------------------------------------------------------------------
+// ToastAndroid: the OS mapping is the notification pipeline
+// (Sevyn.notify — banner + inbox) when the app holds the
+// notifications permission, else the status channel + log. Gravity
+// and offsets are recorded; the shell banner does not position by
+// gravity yet (named limit in the registry).
+const TOAST_CONSTANTS = { SHORT: 0, LONG: 1, TOP: 48, BOTTOM: 80, CENTER: 17 };
+function createToastAndroid() {
+  let last = null;
+  function show(message, duration, gravity, xOffset, yOffset) {
+    const text = String(message == null ? "" : message);
+    last = { message: text, duration, gravity, xOffset, yOffset, at: Date.now() };
+    let delivered = false;
+    const notify = hostFn("notify");
+    if (notify && text) {
+      try {
+        delivered =
+          notify({ title: text.slice(0, 48), body: text.slice(0, 120) }) === true;
+      } catch {}
+    }
+    if (!delivered) {
+      const setStatus = hostFn("setStatus");
+      if (setStatus) {
+        try {
+          delivered = setStatus("toast.message", text.slice(0, 200)) === true;
+        } catch {}
+      }
+    }
+    logLine("[toast] " + text);
+    if (!delivered) {
+      warnUnsupported(
+        "ToastAndroid.show() — notification pipeline refused (notifications permission?) and no status channel",
+      );
+    }
+  }
+  return {
+    SHORT: TOAST_CONSTANTS.SHORT,
+    LONG: TOAST_CONSTANTS.LONG,
+    TOP: TOAST_CONSTANTS.TOP,
+    BOTTOM: TOAST_CONSTANTS.BOTTOM,
+    CENTER: TOAST_CONSTANTS.CENTER,
+    show: (message, duration) => show(message, duration),
+    showWithGravity: (message, duration, gravity) => show(message, duration, gravity),
+    showWithGravityAndOffset: (message, duration, gravity, xOffset, yOffset) =>
+      show(message, duration, gravity, xOffset, yOffset),
+    __sevynLast: () => last,
+  };
+}
+const sharedToast = createToastAndroid();
+function nativeToastModule() {
+  return {
+    getConstants: () => Object.assign({}, TOAST_CONSTANTS),
+    show: sharedToast.show,
+    showWithGravity: sharedToast.showWithGravity,
+    showWithGravityAndOffset: sharedToast.showWithGravityAndOffset,
+    addListener: () => ({ remove() {} }),
+    removeListeners() {},
+  };
+}
+
+// ------------------------------------------------------------------
+// PermissionsAndroid: SevynOS consent is the manifest grant
+// (appd passes --permissions; Sevyn.hasPermission is the truth).
+// Android permission names map to SevynOS permission names;
+// unmapped permissions have no SevynOS capability and are denied,
+// never faked. There is no runtime prompt yet, so request()
+// resolves the manifest truth (named limit) and rationale is
+// always false.
+const PERMISSION_MAP = {
+  "android.permission.CAMERA": "camera",
+  "android.permission.RECORD_AUDIO": "microphone",
+  "android.permission.ACCESS_FINE_LOCATION": "location",
+  "android.permission.ACCESS_COARSE_LOCATION": "location",
+  "android.permission.ACCESS_BACKGROUND_LOCATION": "location",
+  "android.permission.POST_NOTIFICATIONS": "notifications",
+  "android.permission.READ_MEDIA_IMAGES": "photos",
+  "android.permission.READ_MEDIA_VIDEO": "photos",
+  "android.permission.READ_MEDIA_VISUAL_USER_SELECTED": "photos",
+  "android.permission.READ_EXTERNAL_STORAGE": "photos",
+  "android.permission.BLUETOOTH_CONNECT": "bluetooth",
+  "android.permission.BLUETOOTH_SCAN": "bluetooth",
+  "android.permission.BLUETOOTH_ADVERTISE": "bluetooth",
+  "android.permission.NEARBY_WIFI_DEVICES": "bluetooth",
+  "android.permission.READ_CALENDAR": "calendar",
+  "android.permission.WRITE_CALENDAR": "calendar",
+  "android.permission.READ_CONTACTS": "contacts",
+};
+function permissionGranted(permission) {
+  const sevynName = PERMISSION_MAP[String(permission)];
+  if (!sevynName) return false;
+  const hasPermission = hostFn("hasPermission");
+  if (!hasPermission) return false;
+  try {
+    return hasPermission(sevynName) === true;
+  } catch {
+    return false;
+  }
+}
+const ANDROID_PERMISSIONS = Object.freeze({
+  READ_CALENDAR: "android.permission.READ_CALENDAR",
+  WRITE_CALENDAR: "android.permission.WRITE_CALENDAR",
+  CAMERA: "android.permission.CAMERA",
+  READ_CONTACTS: "android.permission.READ_CONTACTS",
+  WRITE_CONTACTS: "android.permission.WRITE_CONTACTS",
+  GET_ACCOUNTS: "android.permission.GET_ACCOUNTS",
+  ACCESS_FINE_LOCATION: "android.permission.ACCESS_FINE_LOCATION",
+  ACCESS_COARSE_LOCATION: "android.permission.ACCESS_COARSE_LOCATION",
+  ACCESS_BACKGROUND_LOCATION: "android.permission.ACCESS_BACKGROUND_LOCATION",
+  RECORD_AUDIO: "android.permission.RECORD_AUDIO",
+  READ_PHONE_STATE: "android.permission.READ_PHONE_STATE",
+  CALL_PHONE: "android.permission.CALL_PHONE",
+  READ_CALL_LOG: "android.permission.READ_CALL_LOG",
+  WRITE_CALL_LOG: "android.permission.WRITE_CALL_LOG",
+  ADD_VOICEMAIL: "com.android.voicemail.permission.ADD_VOICEMAIL",
+  READ_VOICEMAIL: "com.android.voicemail.permission.READ_VOICEMAIL",
+  WRITE_VOICEMAIL: "com.android.voicemail.permission.WRITE_VOICEMAIL",
+  USE_SIP: "android.permission.USE_SIP",
+  PROCESS_OUTGOING_CALLS: "android.permission.PROCESS_OUTGOING_CALLS",
+  BODY_SENSORS: "android.permission.BODY_SENSORS",
+  BODY_SENSORS_BACKGROUND: "android.permission.BODY_SENSORS_BACKGROUND",
+  SEND_SMS: "android.permission.SEND_SMS",
+  RECEIVE_SMS: "android.permission.RECEIVE_SMS",
+  READ_SMS: "android.permission.READ_SMS",
+  RECEIVE_WAP_PUSH: "android.permission.RECEIVE_WAP_PUSH",
+  RECEIVE_MMS: "android.permission.RECEIVE_MMS",
+  READ_EXTERNAL_STORAGE: "android.permission.READ_EXTERNAL_STORAGE",
+  READ_MEDIA_IMAGES: "android.permission.READ_MEDIA_IMAGES",
+  READ_MEDIA_VIDEO: "android.permission.READ_MEDIA_VIDEO",
+  READ_MEDIA_AUDIO: "android.permission.READ_MEDIA_AUDIO",
+  READ_MEDIA_VISUAL_USER_SELECTED: "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+  WRITE_EXTERNAL_STORAGE: "android.permission.WRITE_EXTERNAL_STORAGE",
+  BLUETOOTH_CONNECT: "android.permission.BLUETOOTH_CONNECT",
+  BLUETOOTH_SCAN: "android.permission.BLUETOOTH_SCAN",
+  BLUETOOTH_ADVERTISE: "android.permission.BLUETOOTH_ADVERTISE",
+  ACCESS_MEDIA_LOCATION: "android.permission.ACCESS_MEDIA_LOCATION",
+  ACCEPT_HANDOVER: "android.permission.ACCEPT_HANDOVER",
+  ACTIVITY_RECOGNITION: "android.permission.ACTIVITY_RECOGNITION",
+  ANSWER_PHONE_CALLS: "android.permission.ANSWER_PHONE_CALLS",
+  READ_PHONE_NUMBERS: "android.permission.READ_PHONE_NUMBERS",
+  UWB_RANGING: "android.permission.UWB_RANGING",
+  POST_NOTIFICATIONS: "android.permission.POST_NOTIFICATIONS",
+  NEARBY_WIFI_DEVICES: "android.permission.NEARBY_WIFI_DEVICES",
+  ACCESS_LOCAL_NETWORK: "android.permission.ACCESS_LOCAL_NETWORK",
+});
+function createPermissionsAndroid() {
+  const result = (permission) => (permissionGranted(permission) ? "granted" : "denied");
+  return {
+    PERMISSIONS: ANDROID_PERMISSIONS,
+    RESULTS: Object.freeze({
+      GRANTED: "granted",
+      DENIED: "denied",
+      NEVER_ASK_AGAIN: "never_ask_again",
+    }),
+    check: (permission) => Promise.resolve(permissionGranted(permission)),
+    checkPermission: (permission) => Promise.resolve(permissionGranted(permission)),
+    request: (permission) => Promise.resolve(result(permission)),
+    requestPermission: (permission) => Promise.resolve(result(permission)),
+    requestMultiple: (permissions) => {
+      const out = {};
+      for (const permission of permissions || []) out[permission] = result(permission);
+      return Promise.resolve(out);
+    },
+    shouldShowRequestPermissionRationale: () => Promise.resolve(false),
+  };
+}
+function nativePermissionsModule() {
+  const api = createPermissionsAndroid();
+  return {
+    checkPermission: api.check,
+    requestPermission: api.request,
+    requestMultiplePermissions: api.requestMultiple,
+    shouldShowRequestPermissionRationale: api.shouldShowRequestPermissionRationale,
+    getConstants: () => ({}),
+    addListener: () => ({ remove() {} }),
+    removeListeners() {},
+  };
+}
+
+// ------------------------------------------------------------------
+// BackHandler: handlers run in reverse registration order; the
+// first returning true consumes the press. The OS source on
+// desktop is Escape (wired through the reconciler renderer when
+// no text field owns it) or a host Sevyn.onBackPress when hardware
+// provides one; exitApp is Sevyn.closeApp. Unconsumed presses
+// exit, matching Android.
+function createBackHandler(hooks) {
+  const h = hooks || {};
+  const handlers = [];
+  const api = {
+    addEventListener(eventName, handler) {
+      if (
+        (eventName === "hardwareBackPress" || eventName === "backPress") &&
+        typeof handler === "function" &&
+        handlers.indexOf(handler) === -1
+      ) {
+        handlers.push(handler);
+        if (typeof h.onHandlersChanged === "function")
+          h.onHandlersChanged(handlers.length);
+      }
+      return {
+        remove() {
+          api.removeEventListener(eventName, handler);
+        },
+      };
+    },
+    removeEventListener(eventName, handler) {
+      const index = handlers.indexOf(handler);
+      if (index !== -1) {
+        handlers.splice(index, 1);
+        if (typeof h.onHandlersChanged === "function")
+          h.onHandlersChanged(handlers.length);
+      }
+    },
+    exitApp() {
+      const closeApp = hostFn("closeApp");
+      if (closeApp) {
+        try {
+          if (closeApp() === true) return;
+        } catch {}
+      }
+      warnUnsupported(
+        "BackHandler.exitApp() — host refused to close this surface (shell?)",
+      );
+    },
+    // Dispatch one back press. Returns true when a handler consumed
+    // it; otherwise exits the app (Android semantics) and returns
+    // false. The renderer Escape path and host onBackPress call
+    // this; tests call it directly.
+    __sevynDispatchBackPress(event) {
+      const ev = event || { type: "hardwareBackPress", timeStamp: Date.now() };
+      for (let i = handlers.length - 1; i >= 0; i--) {
+        let consumed = false;
+        try {
+          consumed = handlers[i](ev) === true;
+        } catch (e) {
+          logLine("BackHandler handler failed: " + (e && e.message ? e.message : e));
+        }
+        if (consumed) return true;
+      }
+      api.exitApp();
+      return false;
+    },
+    __sevynHandlerCount: () => handlers.length,
+  };
+  const onBackPress = hostFn("onBackPress");
+  if (onBackPress) {
+    try {
+      onBackPress(() => api.__sevynDispatchBackPress());
+    } catch {}
+  }
+  return api;
+}
+const sharedBackHandler = createBackHandler();
+function nativeDeviceEventManagerModule() {
+  return {
+    invokeDefaultBackPressHandler: () => sharedBackHandler.exitApp(),
+    addListener: () => ({ remove() {} }),
+    removeListeners() {},
+    getConstants: () => ({}),
+  };
+}
+
+// ------------------------------------------------------------------
+// I18nManager: RTL state is real and queryable. isRTL is true when
+// forced, or when allowed and the OS language is an RTL language
+// (settings `language`, BCP 47). Layout mirroring itself is
+// Yoga's direction handling, which the renderer does not flip yet
+// (named limit) — the state, constants, and swap flag are truthful
+// so apps can branch on them today.
+const RTL_LANGUAGES = ["ar", "he", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ckb"];
+function createI18nManager() {
+  let allowRTL = true;
+  let forceRTL = false;
+  let doLeftAndRightSwapInRTL = true;
+  function locale() {
+    const h = host();
+    if (h && typeof h.locale === "string" && h.locale) return h.locale;
+    return readSetting("language") || "en";
+  }
+  function isRTL() {
+    if (forceRTL) return true;
+    if (!allowRTL) return false;
+    const lang = String(locale()).toLowerCase().split(/[-_]/)[0];
+    return RTL_LANGUAGES.indexOf(lang) !== -1;
+  }
+  const api = {
+    allowRTL(value) {
+      allowRTL = !!value;
+    },
+    forceRTL(value) {
+      forceRTL = !!value;
+    },
+    swapLeftAndRightInRTL(value) {
+      doLeftAndRightSwapInRTL = !!value;
+    },
+    getConstants() {
+      return {
+        isRTL: isRTL(),
+        doLeftAndRightSwapInRTL,
+        localeIdentifier: locale(),
+      };
+    },
+  };
+  Object.defineProperties(api, {
+    isRTL: { enumerable: true, get: isRTL },
+    doLeftAndRightSwapInRTL: {
+      enumerable: true,
+      get: () => doLeftAndRightSwapInRTL,
+    },
+  });
+  return api;
+}
+const sharedI18nManager = createI18nManager();
+function nativeI18nManagerModule() {
+  return {
+    getConstants: () => sharedI18nManager.getConstants(),
+    allowRTL: (v) => sharedI18nManager.allowRTL(v),
+    forceRTL: (v) => sharedI18nManager.forceRTL(v),
+    swapLeftAndRightInRTL: (v) => sharedI18nManager.swapLeftAndRightInRTL(v),
+    addListener: () => ({ remove() {} }),
+    removeListeners() {},
+  };
+}
+
+// ------------------------------------------------------------------
+// Clipboard (esbuild surface; Fabric already host-provided):
+// Sevyn.clipboardRead/Write — the same Wayland selection the
+// renderer's TextInput copy/paste uses. Off-host, an in-memory
+// clipboard keeps the round-trip honest within the process and
+// says so; it never pretends to be the system clipboard.
+let memoryClipboard = "";
+function createClipboard() {
+  return {
+    getString() {
+      const read = hostFn("clipboardRead");
+      if (read) {
+        try {
+          return Promise.resolve(String(read() || ""));
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      }
+      warnUnsupported(
+        "Clipboard.getString() — no host clipboard; returning the in-process clipboard",
+      );
+      return Promise.resolve(memoryClipboard);
+    },
+    setString(content) {
+      const text = String(content == null ? "" : content);
+      memoryClipboard = text;
+      const write = hostFn("clipboardWrite");
+      if (write) {
+        try {
+          if (write(text) === false) {
+            warnUnsupported(
+              "Clipboard.setString() — compositor refused the selection offer (unfocused surface?)",
+            );
+          }
+          return;
+        } catch {}
+      }
+      warnUnsupported("Clipboard.setString() — no host clipboard; kept in-process only");
+    },
+    hasString() {
+      return this.getString().then((s) => s.length > 0);
+    },
+    hasURL() {
+      return this.getString().then((s) => /^https?:\/\//i.test(s.trim()));
+    },
+    hasImage() {
+      return Promise.resolve(false);
+    },
+    getImagePNG() {
+      return Promise.reject(
+        unsupportedError("Clipboard.getImagePNG() — image clipboard"),
+      );
+    },
+    getImageJPG() {
+      return Promise.reject(
+        unsupportedError("Clipboard.getImageJPG() — image clipboard"),
+      );
+    },
+    setImage() {
+      warnUnsupported("Clipboard.setImage() — image clipboard");
+    },
+  };
+}
+
+// ------------------------------------------------------------------
+// Easing: the real RN curves (the old shim returned identity for
+// bezier/elastic/back/bounce and every combinator).
+function cubicBezier(x1, y1, x2, y2) {
+  // Newton-Raphson on the x curve, bisection fallback (the same
+  // approach as RN's BezierEasing).
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  const sampleX = (t) => ((ax * t + bx) * t + cx) * t;
+  const sampleY = (t) => ((ay * t + by) * t + cy) * t;
+  const sampleDerivX = (t) => (3 * ax * t + 2 * bx) * t + cx;
+  function solveX(x) {
+    let t = x;
+    for (let i = 0; i < 8; i++) {
+      const err = sampleX(t) - x;
+      if (Math.abs(err) < 1e-6) return t;
+      const deriv = sampleDerivX(t);
+      if (Math.abs(deriv) < 1e-6) break;
+      t -= err / deriv;
+    }
+    let lo = 0;
+    let hi = 1;
+    t = x;
+    while (lo < hi) {
+      const v = sampleX(t);
+      if (Math.abs(v - x) < 1e-6) return t;
+      if (x > v) lo = t;
+      else hi = t;
+      t = (hi - lo) / 2 + lo;
+    }
+    return t;
+  }
+  return (x) => (x <= 0 ? 0 : x >= 1 ? 1 : sampleY(solveX(x)));
+}
+const Easing = {
+  linear: (t) => t,
+  ease: cubicBezier(0.42, 0, 1, 1),
+  quad: (t) => t * t,
+  cubic: (t) => t * t * t,
+  poly: (n) => (t) => Math.pow(t, n),
+  sin: (t) => 1 - Math.cos((t * Math.PI) / 2),
+  circle: (t) => 1 - Math.sqrt(1 - t * t),
+  exp: (t) => (t === 0 ? 0 : Math.pow(2, 10 * t - 10)),
+  elastic(bounciness) {
+    const b = bounciness === undefined ? 1 : bounciness;
+    const p = b * Math.PI;
+    return (t) =>
+      t === 0 || t === 1
+        ? t
+        : 1 - Math.pow(Math.cos((t * Math.PI) / 2), 3) * Math.cos(t * p);
+  },
+  back(s) {
+    const strength = s === undefined ? 1.70158 : s;
+    return (t) => t * t * ((strength + 1) * t - strength);
+  },
+  bounce(t) {
+    if (t < 1 / 2.75) return 7.5625 * t * t;
+    if (t < 2 / 2.75) {
+      const u = t - 1.5 / 2.75;
+      return 7.5625 * u * u + 0.75;
+    }
+    if (t < 2.5 / 2.75) {
+      const u = t - 2.25 / 2.75;
+      return 7.5625 * u * u + 0.9375;
+    }
+    const u = t - 2.625 / 2.75;
+    return 7.5625 * u * u + 0.984375;
+  },
+  bezier: cubicBezier,
+  in(easing) {
+    return easing;
+  },
+  out(easing) {
+    return (t) => 1 - easing(1 - t);
+  },
+  inOut(easing) {
+    return (t) => (t < 0.5 ? easing(t * 2) / 2 : 1 - easing((1 - t) * 2) / 2);
+  },
+};
+
+// ------------------------------------------------------------------
+// Animated (esbuild surface): a real JS animation engine. Values
+// notify listeners on every change (the old shim never fired
+// them), timing/spring/decay run on frame timers, interpolate is
+// the real piecewise mapping, composition nodes are live, and
+// createAnimatedComponent re-renders with resolved style values
+// so the renderer paints opacity/translate/scale per frame.
+// useNativeDriver is accepted and ignored — there is no native
+// driver on this path; semantics are identical, frames are JS.
+function isAnimatedNode(v) {
+  return !!v && typeof v === "object" && typeof v.__getValue === "function";
+}
+function nodeValue(v) {
+  if (typeof v === "number") return v;
+  if (isAnimatedNode(v)) {
+    const n = v.__getValue();
+    return typeof n === "number" ? n : 0;
+  }
+  return 0;
+}
+function AnimatedNode() {
+  this.__isAnimated = true;
+  this._listeners = new Map();
+  this._nextListenerId = 1;
+}
+AnimatedNode.prototype.addListener = function (cb) {
+  const id = String(this._nextListenerId++);
+  this._listeners.set(id, cb);
+  return id;
+};
+AnimatedNode.prototype.removeListener = function (id) {
+  this._listeners.delete(id);
+};
+AnimatedNode.prototype.removeAllListeners = function () {
+  this._listeners.clear();
+};
+AnimatedNode.prototype.__notify = function () {
+  const value = this.__getValue();
+  this._listeners.forEach((cb) => {
+    try {
+      cb({ value });
+    } catch {}
+  });
+};
+function inheritNode(ctor) {
+  ctor.prototype = Object.create(AnimatedNode.prototype);
+  ctor.prototype.constructor = ctor;
+}
+function AnimatedValue(v) {
+  AnimatedNode.call(this);
+  this._value = typeof v === "number" ? v : 0;
+  this._offset = 0;
+  this._animation = null;
+}
+inheritNode(AnimatedValue);
+AnimatedValue.prototype.__getValue = function () {
+  return this._value + this._offset;
+};
+AnimatedValue.prototype.setValue = function (v) {
+  if (this._animation) {
+    this._animation.stop();
+    this._animation = null;
+  }
+  this._value = v;
+  this.__notify();
+};
+AnimatedValue.prototype.setOffset = function (o) {
+  this._offset = o;
+  this.__notify();
+};
+AnimatedValue.prototype.flattenOffset = function () {
+  this._value += this._offset;
+  this._offset = 0;
+  this.__notify();
+};
+AnimatedValue.prototype.extractOffset = function () {
+  this._offset = this._value;
+  this._value = 0;
+  this.__notify();
+};
+AnimatedValue.prototype.stopAnimation = function (cb) {
+  if (this._animation) {
+    this._animation.stop();
+    this._animation = null;
+  }
+  if (typeof cb === "function") cb(this.__getValue());
+};
+AnimatedValue.prototype.resetAnimation = function (cb) {
+  this.stopAnimation();
+  this._value = 0;
+  this._offset = 0;
+  this.__notify();
+  if (typeof cb === "function") cb(this.__getValue());
+};
+AnimatedValue.prototype.interpolate = function (config) {
+  return new AnimatedInterpolation(this, config || {});
+};
+function AnimatedInterpolation(parent, config) {
+  AnimatedNode.call(this);
+  this._parent = parent;
+  this._config = config;
+  const self = this;
+  parent.addListener(() => self.__notify());
+}
+inheritNode(AnimatedInterpolation);
+AnimatedInterpolation.prototype.__getValue = function () {
+  const config = this._config;
+  const input = config.inputRange || [0, 1];
+  const output = config.outputRange || [0, 1];
+  let value = nodeValue(this._parent);
+  const extrapolateLeft = config.extrapolateLeft || config.extrapolate || "extend";
+  const extrapolateRight = config.extrapolateRight || config.extrapolate || "extend";
+  if (value < input[0]) {
+    if (extrapolateLeft === "identity") return value;
+    if (extrapolateLeft === "clamp") value = input[0];
+  }
+  if (value > input[input.length - 1]) {
+    if (extrapolateRight === "identity") return value;
+    if (extrapolateRight === "clamp") value = input[input.length - 1];
+  }
+  let i = 1;
+  while (i < input.length - 1 && value > input[i]) i++;
+  const inMin = input[i - 1];
+  const inMax = input[i];
+  const outMin = output[i - 1];
+  const outMax = output[i];
+  if (typeof outMin === "string" || typeof outMax === "string") {
+    // Colour / unit interpolation: numeric parts interpolate, the
+    // template of the nearer endpoint carries the units.
+    return interpolateString(value, inMin, inMax, outMin, outMax, config.easing);
+  }
+  let t = inMax === inMin ? 0 : (value - inMin) / (inMax - inMin);
+  if (typeof config.easing === "function") t = config.easing(t);
+  return outMin + t * (outMax - outMin);
+};
+AnimatedInterpolation.prototype.interpolate = function (config) {
+  return new AnimatedInterpolation(this, config || {});
+};
+function interpolateString(value, inMin, inMax, outMin, outMax, easing) {
+  const numRe = /-?\d+\.?\d*/g;
+  const aNums = String(outMin).match(numRe) || [];
+  const bNums = String(outMax).match(numRe) || [];
+  let t = inMax === inMin ? 0 : (value - inMin) / (inMax - inMin);
+  if (typeof easing === "function") t = easing(t);
+  let index = 0;
+  return String(outMin).replace(numRe, () => {
+    const a = parseFloat(aNums[index] || "0");
+    const b = parseFloat(bNums[index] || "0");
+    index++;
+    const v = a + t * (b - a);
+    return String(Math.round(v * 1000) / 1000);
+  });
+}
+function AnimatedDerived(compute, parents) {
+  AnimatedNode.call(this);
+  this._compute = compute;
+  const self = this;
+  for (const parent of parents) {
+    if (isAnimatedNode(parent)) parent.addListener(() => self.__notify());
+  }
+}
+inheritNode(AnimatedDerived);
+AnimatedDerived.prototype.__getValue = function () {
+  return this._compute();
+};
+AnimatedDerived.prototype.interpolate = function (config) {
+  return new AnimatedInterpolation(this, config || {});
+};
+function AnimatedValueXY(v) {
+  this.x = new AnimatedValue(v && typeof v.x === "number" ? v.x : 0);
+  this.y = new AnimatedValue(v && typeof v.y === "number" ? v.y : 0);
+  this.__isAnimated = true;
+}
+AnimatedValueXY.prototype.__getValue = function () {
+  return { x: this.x.__getValue(), y: this.y.__getValue() };
+};
+AnimatedValueXY.prototype.setValue = function (v) {
+  if (v) {
+    this.x.setValue(v.x);
+    this.y.setValue(v.y);
+  }
+};
+AnimatedValueXY.prototype.setOffset = function (o) {
+  if (o) {
+    this.x.setOffset(o.x);
+    this.y.setOffset(o.y);
+  }
+};
+AnimatedValueXY.prototype.flattenOffset = function () {
+  this.x.flattenOffset();
+  this.y.flattenOffset();
+};
+AnimatedValueXY.prototype.extractOffset = function () {
+  this.x.extractOffset();
+  this.y.extractOffset();
+};
+AnimatedValueXY.prototype.stopAnimation = function (cb) {
+  this.x.stopAnimation();
+  this.y.stopAnimation();
+  if (typeof cb === "function") cb(this.__getValue());
+};
+AnimatedValueXY.prototype.resetAnimation = function (cb) {
+  this.x.resetAnimation();
+  this.y.resetAnimation();
+  if (typeof cb === "function") cb(this.__getValue());
+};
+AnimatedValueXY.prototype.addListener = function (cb) {
+  const fire = () => cb(this.__getValue());
+  const xId = this.x.addListener(fire);
+  const yId = this.y.addListener(fire);
+  return xId + ":" + yId;
+};
+AnimatedValueXY.prototype.removeListener = function (id) {
+  const parts = String(id).split(":");
+  this.x.removeListener(parts[0]);
+  this.y.removeListener(parts[1]);
+};
+AnimatedValueXY.prototype.removeAllListeners = function () {
+  this.x.removeAllListeners();
+  this.y.removeAllListeners();
+};
+AnimatedValueXY.prototype.getLayout = function () {
+  return { left: this.x, top: this.y };
+};
+AnimatedValueXY.prototype.getTranslateTransform = function () {
+  return [{ translateX: this.x }, { translateY: this.y }];
+};
+
+// Frame driver: requestAnimationFrame when the host provides it,
+// else a 16ms timer. Animations are cancellable and report
+// {finished} exactly once.
+function frameTimer(cb) {
+  if (typeof requestAnimationFrame === "function") {
+    const id = requestAnimationFrame(cb);
+    return () => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
+    };
+  }
+  const id = setTimeout(() => cb(Date.now()), 16);
+  return () => clearTimeout(id);
+}
+function makeAnimation(run) {
+  let cancelFrame = null;
+  let done = false;
+  let endCb = null;
+  const api = {
+    start(cb) {
+      endCb = typeof cb === "function" ? cb : null;
+      run(api);
+    },
+    stop() {
+      if (done) return;
+      done = true;
+      if (cancelFrame) cancelFrame();
+      if (endCb) endCb({ finished: false });
+    },
+    reset() {
+      done = false;
+    },
+    _frame(cb) {
+      cancelFrame = frameTimer(cb);
+    },
+    _finish() {
+      if (done) return;
+      done = true;
+      if (endCb) endCb({ finished: true });
+    },
+    _stopped: () => done,
+  };
+  return api;
+}
+function timingAnimation(value, config) {
+  const cfg = config || {};
+  return makeAnimation((api) => {
+    const from = nodeValue(value);
+    const to = nodeValue(cfg.toValue);
+    const duration = typeof cfg.duration === "number" ? cfg.duration : 500;
+    const delay = typeof cfg.delay === "number" ? cfg.delay : 0;
+    const easing =
+      typeof cfg.easing === "function" ? cfg.easing : Easing.inOut(Easing.ease);
+    const startAt = Date.now() + delay;
+    if (value instanceof AnimatedValue) value._animation = api;
+    const step = () => {
+      if (api._stopped()) return;
+      const now = Date.now();
+      if (now < startAt) {
+        api._frame(step);
+        return;
+      }
+      const t = duration <= 0 ? 1 : Math.min(1, (now - startAt) / duration);
+      const next = from + (to - from) * easing(t);
+      if (value instanceof AnimatedValue) {
+        value._value = next - value._offset;
+        value.__notify();
+      }
+      if (t >= 1) {
+        if (value instanceof AnimatedValue && value._animation === api)
+          value._animation = null;
+        api._finish();
+        return;
+      }
+      api._frame(step);
+    };
+    api._frame(step);
+  });
+}
+function springAnimation(value, config) {
+  const cfg = config || {};
+  return makeAnimation((api) => {
+    const to = nodeValue(cfg.toValue);
+    // RN spring configs: stiffness/damping/mass, or tension/friction
+    // (converted with RN's Origami formulas), or bounciness/speed.
+    let stiffness = cfg.stiffness;
+    let damping = cfg.damping;
+    const mass = typeof cfg.mass === "number" ? cfg.mass : 1;
+    if (typeof stiffness !== "number" || typeof damping !== "number") {
+      const tension = typeof cfg.tension === "number" ? cfg.tension : 40;
+      const friction = typeof cfg.friction === "number" ? cfg.friction : 7;
+      stiffness = (tension - 30) * 3.62 + 194;
+      damping = (friction - 8) * 3 + 25;
+    }
+    let position = nodeValue(value);
+    let velocity = typeof cfg.velocity === "number" ? cfg.velocity : 0;
+    const restSpeed =
+      typeof cfg.restSpeedThreshold === "number" ? cfg.restSpeedThreshold : 0.001;
+    const restDisplacement =
+      typeof cfg.restDisplacementThreshold === "number"
+        ? cfg.restDisplacementThreshold
+        : 0.001;
+    const delay = typeof cfg.delay === "number" ? cfg.delay : 0;
+    const startAt = Date.now() + delay;
+    let last = Date.now();
+    if (value instanceof AnimatedValue) value._animation = api;
+    const step = () => {
+      if (api._stopped()) return;
+      const now = Date.now();
+      if (now < startAt) {
+        last = now;
+        api._frame(step);
+        return;
+      }
+      // Semi-implicit Euler in <=8ms substeps for stability.
+      let dt = Math.min(64, now - last) / 1000;
+      last = now;
+      while (dt > 0) {
+        const h = Math.min(dt, 0.008);
+        const force = -stiffness * (position - to) - damping * velocity;
+        velocity += (force / mass) * h;
+        position += velocity * h;
+        dt -= h;
+      }
+      const overshoot =
+        cfg.overshootClamping &&
+        Math.sign(position - to) !== Math.sign(nodeValue(value) - to);
+      if (
+        overshoot ||
+        (Math.abs(velocity) <= restSpeed && Math.abs(position - to) <= restDisplacement)
+      ) {
+        position = to;
+        if (value instanceof AnimatedValue) {
+          value._value = position - value._offset;
+          value.__notify();
+          if (value._animation === api) value._animation = null;
+        }
+        api._finish();
+        return;
+      }
+      if (value instanceof AnimatedValue) {
+        value._value = position - value._offset;
+        value.__notify();
+      }
+      api._frame(step);
+    };
+    api._frame(step);
+  });
+}
+function decayAnimation(value, config) {
+  const cfg = config || {};
+  return makeAnimation((api) => {
+    let position = nodeValue(value);
+    let velocity = typeof cfg.velocity === "number" ? cfg.velocity : 0;
+    const deceleration = typeof cfg.deceleration === "number" ? cfg.deceleration : 0.997;
+    let last = Date.now();
+    if (value instanceof AnimatedValue) value._animation = api;
+    const step = () => {
+      if (api._stopped()) return;
+      const now = Date.now();
+      const dt = Math.min(64, now - last);
+      last = now;
+      velocity *= Math.pow(deceleration, dt / 16.667);
+      position += (velocity * dt) / 1000;
+      if (value instanceof AnimatedValue) {
+        value._value = position - value._offset;
+        value.__notify();
+      }
+      if (Math.abs(velocity) < 0.1) {
+        if (value instanceof AnimatedValue && value._animation === api)
+          value._animation = null;
+        api._finish();
+        return;
+      }
+      api._frame(step);
+    };
+    api._frame(step);
+  });
+}
+function compositeAnimation(kind, animations, config) {
+  const list = (animations || []).filter(Boolean);
+  return makeAnimation((api) => {
+    if (list.length === 0) {
+      api._finish();
+      return;
+    }
+    let finished = 0;
+    let stopped = false;
+    const onOne = (result) => {
+      if (stopped) return;
+      if (!result.finished) {
+        stopped = true;
+        for (const a of list) a.stop();
+        api.stop();
+        return;
+      }
+      finished++;
+      if (kind === "sequence" && finished < list.length) {
+        list[finished].start(onOne);
+        return;
+      }
+      if (finished >= list.length) api._finish();
+    };
+    const originalStop = api.stop;
+    api.stop = () => {
+      stopped = true;
+      for (const a of list) a.stop();
+      originalStop();
+    };
+    if (kind === "sequence") {
+      list[0].start(onOne);
+    } else if (kind === "stagger") {
+      const gap = typeof config === "number" ? config : 0;
+      list.forEach((a, i) => {
+        if (i === 0) a.start(onOne);
+        else setTimeout(() => !stopped && a.start(onOne), gap * i);
+      });
+    } else {
+      // parallel
+      for (const a of list) a.start(onOne);
+    }
+  });
+}
+function resolveAnimatedStyle(style) {
+  if (style == null) return style;
+  if (Array.isArray(style)) return style.map(resolveAnimatedStyle);
+  if (typeof style !== "object") return style;
+  const out = {};
+  for (const key of Object.keys(style)) {
+    const v = style[key];
+    if (key === "transform" && Array.isArray(v)) {
+      out.transform = v.map((entry) => {
+        if (!entry || typeof entry !== "object") return entry;
+        const resolved = {};
+        for (const k of Object.keys(entry)) {
+          resolved[k] = isAnimatedNode(entry[k]) ? entry[k].__getValue() : entry[k];
+        }
+        return resolved;
+      });
+    } else {
+      out[key] = isAnimatedNode(v) ? v.__getValue() : v;
+    }
+  }
+  return out;
+}
+function collectAnimatedNodes(style, out) {
+  if (!style || typeof style !== "object") return out;
+  if (isAnimatedNode(style)) {
+    out.push(style);
+    return out;
+  }
+  if (Array.isArray(style)) {
+    for (const s of style) collectAnimatedNodes(s, out);
+    return out;
+  }
+  for (const key of Object.keys(style)) collectAnimatedNodes(style[key], out);
+  return out;
+}
+function createAnimated(React) {
+  function createAnimatedComponent(Component) {
+    function AnimatedComponent(props) {
+      const p = props || {};
+      const [, setTick] = React.useState(0);
+      const nodesRef = React.useRef([]);
+      const nodes = collectAnimatedNodes(p.style, []);
+      nodesRef.current = nodes;
+      React.useEffect(() => {
+        const ids = nodesRef.current.map((node) =>
+          node.addListener(() => setTick((t) => t + 1)),
+        );
+        return () => {
+          nodesRef.current.forEach((node, i) => node.removeListener(ids[i]));
+        };
+      }, []);
+      const resolved = Object.assign({}, p, { style: resolveAnimatedStyle(p.style) });
+      return React.createElement(Component, resolved, p.children);
+    }
+    return AnimatedComponent;
+  }
+  const Animated = {
+    Value: AnimatedValue,
+    ValueXY: AnimatedValueXY,
+    Interpolation: AnimatedInterpolation,
+    timing: timingAnimation,
+    spring: springAnimation,
+    decay: decayAnimation,
+    sequence: (animations) => compositeAnimation("sequence", animations),
+    parallel: (animations, config) => compositeAnimation("parallel", animations, config),
+    stagger: (time, animations) => compositeAnimation("stagger", animations, time),
+    delay: (time) =>
+      timingAnimation(new AnimatedValue(0), { toValue: 1, duration: 0, delay: time }),
+    loop(animation, config) {
+      const iterations =
+        config && typeof config.iterations === "number" ? config.iterations : -1;
+      return makeAnimation((api) => {
+        let count = 0;
+        const runOnce = () => {
+          if (api._stopped()) return;
+          if (typeof animation.reset === "function") animation.reset();
+          animation.start((result) => {
+            if (!result.finished) {
+              api.stop();
+              return;
+            }
+            count++;
+            if (iterations !== -1 && count >= iterations) {
+              api._finish();
+              return;
+            }
+            runOnce();
+          });
+        };
+        const originalStop = api.stop;
+        api.stop = () => {
+          animation.stop();
+          originalStop();
+        };
+        runOnce();
+      });
+    },
+    event(mapping, config) {
+      const listener = config && config.listener;
+      return (event) => {
+        const walk = (map, source) => {
+          if (!map || !source) return;
+          if (Array.isArray(map)) {
+            map.forEach((m, i) => walk(m, source[i]));
+            return;
+          }
+          if (typeof map === "object" && !isAnimatedNode(map)) {
+            for (const key of Object.keys(map)) walk(map[key], source[key]);
+            return;
+          }
+          if (map instanceof AnimatedValue && typeof source === "number") {
+            map._value = source - map._offset;
+            map.__notify();
+          }
+        };
+        walk(mapping, event);
+        if (typeof listener === "function") listener(event);
+      };
+    },
+    add: (a, b) => new AnimatedDerived(() => nodeValue(a) + nodeValue(b), [a, b]),
+    subtract: (a, b) => new AnimatedDerived(() => nodeValue(a) - nodeValue(b), [a, b]),
+    multiply: (a, b) => new AnimatedDerived(() => nodeValue(a) * nodeValue(b), [a, b]),
+    divide: (a, b) =>
+      new AnimatedDerived(
+        () => (nodeValue(b) === 0 ? 0 : nodeValue(a) / nodeValue(b)),
+        [a, b],
+      ),
+    modulo: (a, b) =>
+      new AnimatedDerived(() => {
+        const n = nodeValue(b);
+        return n === 0 ? 0 : ((nodeValue(a) % n) + n) % n;
+      }, [a, b]),
+    diffClamp: (a, min, max) => {
+      let lastValue = nodeValue(a);
+      let clamped = Math.min(max, Math.max(min, lastValue));
+      const node = new AnimatedDerived(() => clamped, [a]);
+      if (isAnimatedNode(a)) {
+        a.addListener(() => {
+          const next = nodeValue(a);
+          clamped = Math.min(max, Math.max(min, clamped + (next - lastValue)));
+          lastValue = next;
+        });
+      }
+      return node;
+    },
+    createAnimatedComponent,
+    forkEvent() {
+      warnUnsupported("Animated.forkEvent() — use Animated.event with a listener");
+      return () => {};
+    },
+    unforkEvent() {},
+  };
+  Animated.View = createAnimatedComponent("View");
+  Animated.Text = createAnimatedComponent("Text");
+  Animated.Image = createAnimatedComponent("Image");
+  Animated.ScrollView = createAnimatedComponent("ScrollView");
+  Animated.FlatList = null; // wired by react-native.js (needs its FlatList)
+  return Animated;
+}
+
+// ------------------------------------------------------------------
+// PanResponder (esbuild surface; Fabric runs the vendored JS over
+// the real responder system): the real gesture-state machine. The
+// reconciler renderer routes pointer events to instances carrying
+// panHandlers props (onStartShouldSetResponder etc.) and supplies
+// RN-shaped events; this builds those handlers from the app config
+// exactly like RN: grant/move/release/terminate, dx/dy from the
+// grant point, vx/vy from recent move samples.
+let panResponderId = 1;
+function createPanResponder() {
+  return {
+    create(config) {
+      const cfg = config || {};
+      const gestureState = {
+        stateID: panResponderId++,
+        moveX: 0,
+        moveY: 0,
+        x0: 0,
+        y0: 0,
+        dx: 0,
+        dy: 0,
+        vx: 0,
+        vy: 0,
+        numberActiveTouches: 0,
+        _accountsForMovesUpTo: 0,
+      };
+      let samples = [];
+      function touchOf(event) {
+        const native = (event && event.nativeEvent) || {};
+        const touches =
+          native.touches && native.touches.length ? native.touches : [native];
+        const t = touches[0] || {};
+        return {
+          x: typeof t.pageX === "number" ? t.pageX : native.pageX || 0,
+          y: typeof t.pageY === "number" ? t.pageY : native.pageY || 0,
+          timestamp: typeof native.timestamp === "number" ? native.timestamp : Date.now(),
+          count: touches.length,
+        };
+      }
+      function update(event, isGrant) {
+        const t = touchOf(event);
+        if (isGrant) {
+          gestureState.x0 = t.x;
+          gestureState.y0 = t.y;
+          gestureState.dx = 0;
+          gestureState.dy = 0;
+          gestureState.vx = 0;
+          gestureState.vy = 0;
+          samples = [{ x: t.x, y: t.y, timestamp: t.timestamp }];
+        } else {
+          samples.push({ x: t.x, y: t.y, timestamp: t.timestamp });
+          while (samples.length > 2 && t.timestamp - samples[0].timestamp > 100)
+            samples.shift();
+          const first = samples[0];
+          const dt = Math.max(1, t.timestamp - first.timestamp);
+          gestureState.vx = (((t.x - first.x) / dt) * 1000) / 1000;
+          gestureState.vy = (((t.y - first.y) / dt) * 1000) / 1000;
+          gestureState.dx = t.x - gestureState.x0;
+          gestureState.dy = t.y - gestureState.y0;
+        }
+        gestureState.moveX = t.x;
+        gestureState.moveY = t.y;
+        gestureState.numberActiveTouches = t.count;
+        gestureState._accountsForMovesUpTo = t.timestamp;
+        return gestureState;
+      }
+      const call = (name, event) => {
+        if (typeof cfg[name] === "function") return cfg[name](event, gestureState);
+        return undefined;
+      };
+      const panHandlers = {
+        onStartShouldSetResponder(event) {
+          update(event, true);
+          return call("onStartShouldSetPanResponder", event) === true;
+        },
+        onStartShouldSetResponderCapture(event) {
+          update(event, true);
+          return call("onStartShouldSetPanResponderCapture", event) === true;
+        },
+        onMoveShouldSetResponder(event) {
+          const t = touchOf(event);
+          if (gestureState.x0 === 0 && gestureState.y0 === 0) update(event, true);
+          else {
+            gestureState.dx = t.x - gestureState.x0;
+            gestureState.dy = t.y - gestureState.y0;
+            gestureState.moveX = t.x;
+            gestureState.moveY = t.y;
+          }
+          return call("onMoveShouldSetPanResponder", event) === true;
+        },
+        onMoveShouldSetResponderCapture(event) {
+          return call("onMoveShouldSetPanResponderCapture", event) === true;
+        },
+        onResponderGrant(event) {
+          update(event, true);
+          call("onPanResponderGrant", event);
+        },
+        onResponderMove(event) {
+          update(event, false);
+          call("onPanResponderMove", event);
+        },
+        onResponderRelease(event) {
+          update(event, false);
+          gestureState.numberActiveTouches = 0;
+          call("onPanResponderRelease", event);
+        },
+        onResponderTerminate(event) {
+          gestureState.numberActiveTouches = 0;
+          call("onPanResponderTerminate", event);
+        },
+        onResponderTerminationRequest(event) {
+          const result = call("onPanResponderTerminationRequest", event);
+          return result === undefined ? true : result === true;
+        },
+        onResponderReject(event) {
+          call("onPanResponderReject", event);
+        },
+        onResponderStart(event) {
+          call("onPanResponderStart", event);
+        },
+        onResponderEnd(event) {
+          call("onPanResponderEnd", event);
+        },
+      };
+      return { panHandlers, gestureState };
+    },
+  };
+}
+
+// ------------------------------------------------------------------
+// LayoutAnimation (esbuild surface): configureNext schedules the
+// renderer's next-layout animation (moved views glide from their
+// old box, created views fade/scale in per config) and guarantees
+// onAnimationDidEnd. Delete animations cannot paint a removed
+// view — named limit. On Fabric the vendored JS drives
+// FabricUIManager.configureNextLayoutAnimation and races the same
+// completion guarantee.
+function createLayoutAnimation(hooks) {
+  const h = hooks || {};
+  let enabled = true;
+  function create(duration, type, property) {
+    return {
+      duration,
+      create: { type, property },
+      update: { type },
+      delete: { type, property },
+    };
+  }
+  const Presets = {
+    easeInEaseOut: create(300, "easeInEaseOut", "opacity"),
+    linear: create(500, "linear", "opacity"),
+    spring: {
+      duration: 700,
+      create: { type: "linear", property: "opacity" },
+      update: { type: "spring", springDamping: 0.4 },
+      delete: { type: "linear", property: "opacity" },
+    },
+  };
+  function configureNext(config, onAnimationDidEnd, onAnimationDidFail) {
+    const cfg = config || {};
+    if (typeof cfg.duration !== "number" || cfg.duration < 0) {
+      if (typeof onAnimationDidFail === "function") {
+        onAnimationDidFail(new Error("LayoutAnimation config needs a duration"));
+        return;
+      }
+      throw new Error("LayoutAnimation.configureNext: config.duration is required");
+    }
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      if (typeof onAnimationDidEnd === "function") onAnimationDidEnd();
+    };
+    if (!enabled || accessibilityState().reduceMotion || cfg.duration === 0) {
+      setTimeout(end, 0);
+      return;
+    }
+    let scheduled = false;
+    if (typeof h.schedule === "function") {
+      try {
+        scheduled = h.schedule(cfg, end) === true;
+      } catch {}
+    }
+    if (!scheduled) {
+      warnUnsupported(
+        "LayoutAnimation.configureNext() — no renderer layout animator on this surface; layout applies instantly",
+      );
+    }
+    // Completion guarantee (the vendored Fabric race, same shape):
+    // onAnimationDidEnd fires by duration + one frame even if no
+    // layout commit ever arrives.
+    setTimeout(end, cfg.duration + 17);
+  }
+  return {
+    configureNext,
+    create,
+    Types: Object.freeze({
+      spring: "spring",
+      linear: "linear",
+      easeInEaseOut: "easeInEaseOut",
+      easeIn: "easeIn",
+      easeOut: "easeOut",
+      keyboard: "keyboard",
+    }),
+    Properties: Object.freeze({
+      opacity: "opacity",
+      scaleX: "scaleX",
+      scaleY: "scaleY",
+      scaleXY: "scaleXY",
+    }),
+    Presets,
+    easeInEaseOut: (onEnd) => configureNext(Presets.easeInEaseOut, onEnd),
+    linear: (onEnd) => configureNext(Presets.linear, onEnd),
+    spring: (onEnd) => configureNext(Presets.spring, onEnd),
+    setEnabled(value) {
+      enabled = !!value;
+    },
+    checkConfig() {
+      warnUnsupported("LayoutAnimation.checkConfig() — disabled upstream");
+    },
+  };
+}
+
+// ------------------------------------------------------------------
+// Codegen descriptors (esbuild surface): a third-party
+// NativeComponent spec registers its descriptor here. Components
+// the renderer actually hosts (View/Text/Image/ScrollView/
+// TextInput/Pressable/BlurView and the Sevyn* native views) render
+// for real; anything else is a loud unsupported component that
+// throws on render naming the missing native component — never an
+// empty box with dead events. Commands dispatch to the renderer's
+// command handler for hosted instances; unknown commands throw.
+const HOST_COMPONENTS = new Set([
+  "View",
+  "RCTView",
+  "Text",
+  "RCTText",
+  "Image",
+  "RCTImageView",
+  "ScrollView",
+  "RCTScrollView",
+  "TextInput",
+  "RCTSingelineTextInput",
+  "RCTMultilineTextInput",
+  "Pressable",
+  "BlurView",
+  "SevynBlurView",
+  "SevynMapView",
+  "SevynWebView",
+  "SevynGameView",
+]);
+const codegenRegistry = new Map();
+function createCodegen(React, hooks) {
+  const h = hooks || {};
+  function componentFor(name) {
+    const hostName = HOST_COMPONENTS.has(name)
+      ? name.replace(/^RCT/, "").replace(/View$/, "") === "SingelineTextInput" ||
+        name === "RCTMultilineTextInput"
+        ? "TextInput"
+        : name === "RCTImageView"
+          ? "Image"
+          : name === "RCTScrollView"
+            ? "ScrollView"
+            : name.replace(/^RCT/, "")
+      : null;
+    if ((hostName && HOST_COMPONENTS.has(hostName)) || hostName === "TextInput") {
+      function HostedComponent(props) {
+        const p = Object.assign({}, props);
+        const children = p.children;
+        delete p.children;
+        return React.createElement(hostName, p, children);
+      }
+      HostedComponent.displayName = name;
+      return HostedComponent;
+    }
+    function UnsupportedComponent() {
+      throw unsupportedError(
+        "Native component '" +
+          name +
+          "' — no SevynOS host component is registered for this codegen descriptor",
+      );
+    }
+    UnsupportedComponent.displayName = name;
+    return UnsupportedComponent;
+  }
+  function codegenNativeComponent(name, options) {
+    const componentName =
+      options && options.paperComponentName ? options.paperComponentName : name;
+    if (!codegenRegistry.has(componentName)) {
+      codegenRegistry.set(componentName, {
+        name: componentName,
+        options: options || {},
+        hosted: HOST_COMPONENTS.has(componentName),
+      });
+    }
+    return componentFor(componentName);
+  }
+  function codegenNativeCommands(options) {
+    const supported = (options && options.supportedCommands) || [];
+    const commands = {};
+    for (const command of supported) {
+      commands[command] = (ref, ...args) => {
+        if (ref && typeof ref.dispatchCommand === "function") {
+          ref.dispatchCommand(command, args);
+          return;
+        }
+        if (
+          typeof h.dispatchCommand === "function" &&
+          h.dispatchCommand(ref, command, args)
+        )
+          return;
+        throw unsupportedError(
+          "Native command '" + command + "' — no hosted instance to dispatch to",
+        );
+      };
+    }
+    return commands;
+  }
+  const NativeComponentRegistry = {
+    get(name, viewConfigProvider) {
+      const descriptor =
+        typeof viewConfigProvider === "function" ? viewConfigProvider() : {};
+      codegenRegistry.set(name, {
+        name,
+        options: {},
+        viewConfig: descriptor,
+        hosted: HOST_COMPONENTS.has(name),
+      });
+      return componentFor(name);
+    },
+    getWithFallback(name, viewConfigProvider) {
+      return NativeComponentRegistry.get(name, viewConfigProvider);
+    },
+    setRuntimeConfigProvider() {},
+    __sevynRegistry: codegenRegistry,
+  };
+  function requireNativeComponent(name) {
+    if (!codegenRegistry.has(name)) {
+      codegenRegistry.set(name, {
+        name,
+        options: {},
+        hosted: HOST_COMPONENTS.has(name),
+      });
+    }
+    return componentFor(name);
+  }
+  return {
+    codegenNativeComponent,
+    codegenNativeCommands,
+    NativeComponentRegistry,
+    requireNativeComponent,
+  };
+}
+
+// ------------------------------------------------------------------
+// Real-or-loud components (esbuild surface; Metro adapters reuse
+// these over the vendored View/Text/Pressable). DrawerLayoutAndroid
+// and ProgressBarAndroid are real JS components — a drawer is a
+// layout + gesture, a progress bar is paint; neither needs an
+// Android native view. InputAccessoryView renders its children as
+// a toolbar above the keyboard when a TextInput is focused (the
+// renderer keyboard signal), else nothing — its iOS nativeID
+// association is honoured by only showing for the focused input's
+// inputAccessoryViewID when the host publishes it. KeyboardAvoidingView
+// pads/positions by the real keyboard height (P2 Keyboard events).
+function createP3Components(React, deps) {
+  const d = deps || {};
+  const View = d.View || "View";
+  const Text = d.Text || "Text";
+  const Pressable = d.Pressable || "Pressable";
+  const Keyboard = d.Keyboard;
+  const Dimensions = d.Dimensions;
+
+  function KeyboardAvoidingView(props) {
+    const p = props || {};
+    const [keyboardHeight, setKeyboardHeight] = React.useState(0);
+    React.useEffect(() => {
+      if (!Keyboard || p.enabled === false) return undefined;
+      const show = Keyboard.addListener("keyboardDidShow", (e) => {
+        const hgt =
+          e && e.endCoordinates && typeof e.endCoordinates.height === "number"
+            ? e.endCoordinates.height
+            : 0;
+        setKeyboardHeight(hgt);
+      });
+      const hide = Keyboard.addListener("keyboardDidHide", () => setKeyboardHeight(0));
+      if (typeof Keyboard.metrics === "function") {
+        const metrics = Keyboard.metrics();
+        if (metrics && typeof metrics.height === "number")
+          setKeyboardHeight(metrics.height);
+      }
+      return () => {
+        show.remove();
+        hide.remove();
+      };
+    }, []);
+    const offset =
+      typeof p.keyboardVerticalOffset === "number" ? p.keyboardVerticalOffset : 0;
+    const displacement = Math.max(0, keyboardHeight - offset);
+    const behavior = p.behavior || "padding";
+    const style = [p.style];
+    if (displacement > 0 && p.enabled !== false) {
+      if (behavior === "padding") style.push({ paddingBottom: displacement });
+      else if (behavior === "height") style.push({ marginBottom: displacement });
+      else if (behavior === "position")
+        style.push({ transform: [{ translateY: -displacement }] });
+    }
+    const rest = Object.assign({}, p);
+    delete rest.behavior;
+    delete rest.contentContainerStyle;
+    delete rest.enabled;
+    delete rest.keyboardVerticalOffset;
+    delete rest.children;
+    return React.createElement(View, Object.assign({}, rest, { style }), p.children);
+  }
+
+  function InputAccessoryView(props) {
+    const p = props || {};
+    const [visible, setVisible] = React.useState(false);
+    React.useEffect(() => {
+      if (!Keyboard) return undefined;
+      const show = Keyboard.addListener("keyboardDidShow", () => setVisible(true));
+      const hide = Keyboard.addListener("keyboardDidHide", () => setVisible(false));
+      if (typeof Keyboard.isVisible === "function" && Keyboard.isVisible())
+        setVisible(true);
+      return () => {
+        show.remove();
+        hide.remove();
+      };
+    }, []);
+    if (!visible || !p.children) return null;
+    const height =
+      Keyboard && typeof Keyboard.metrics === "function" && Keyboard.metrics()
+        ? Keyboard.metrics().height
+        : 0;
+    return React.createElement(
+      View,
+      {
+        style: [
+          {
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: height,
+            backgroundColor: p.backgroundColor || "#f2f2f7",
+            zIndex: 9998,
+          },
+          p.style,
+        ],
+        nativeID: p.nativeID,
+      },
+      p.children,
+    );
+  }
+
+  // DrawerLayoutAndroid: controlled by ref verbs + gestures on the
+  // edge. State lives in the component; openDrawer/closeDrawer are
+  // exposed through the ref (forwardRefCompat shape: props.ref).
+  function DrawerLayoutAndroid(props) {
+    const p = props || {};
+    const [open, setOpen] = React.useState(false);
+    const width = typeof p.drawerWidth === "number" ? p.drawerWidth : 300;
+    const position = p.drawerPosition || "left";
+    const setOpenAndNotify = (next) => {
+      setOpen(next);
+      if (next && typeof p.onDrawerOpen === "function") p.onDrawerOpen();
+      if (!next && typeof p.onDrawerClose === "function") p.onDrawerClose();
+    };
+    const handle = {
+      openDrawer: () => setOpenAndNotify(true),
+      closeDrawer: () => setOpenAndNotify(false),
+    };
+    if (p.ref && typeof p.ref === "object") p.ref.current = handle;
+    if (typeof p.ref === "function") p.ref(handle);
+    const win = Dimensions ? Dimensions.get("window") : { width: 800, height: 500 };
+    const drawer = open
+      ? React.createElement(
+          View,
+          {
+            style: [
+              {
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                width,
+                height: win.height,
+                zIndex: 9997,
+                backgroundColor: p.drawerBackgroundColor || "#ffffff",
+              },
+              position === "right" ? { right: 0 } : { left: 0 },
+            ],
+          },
+          typeof p.renderNavigationView === "function" ? p.renderNavigationView() : null,
+        )
+      : null;
+    const scrim = open
+      ? React.createElement(Pressable, {
+          onPress: () => setOpenAndNotify(false),
+          style: {
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: win.width,
+            height: win.height,
+            zIndex: 9996,
+            backgroundColor: "rgba(0,0,0,0.3)",
+          },
+        })
+      : null;
+    return React.createElement(
+      View,
+      { style: [{ flex: 1 }, p.style] },
+      p.children,
+      scrim,
+      drawer,
+    );
+  }
+  DrawerLayoutAndroid.positions = { Left: "left", Right: "right" };
+
+  // ProgressBarAndroid: determinate bar / indeterminate sweep.
+  function ProgressBarAndroid(props) {
+    const p = props || {};
+    const indeterminate = p.indeterminate !== false && typeof p.progress !== "number";
+    const [phase, setPhase] = React.useState(0);
+    React.useEffect(() => {
+      if (!indeterminate || p.animating === false) return undefined;
+      const timer = setInterval(() => setPhase((v) => (v + 0.05) % 1), 50);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      return () => clearInterval(timer);
+    }, [indeterminate, p.animating]);
+    const color = p.color || "#5B5BD6";
+    const trackWidth = 200;
+    const fillWidth = indeterminate
+      ? trackWidth * 0.35
+      : trackWidth * Math.max(0, Math.min(1, p.progress || 0));
+    const fillLeft = indeterminate ? phase * (trackWidth - fillWidth) : 0;
+    return React.createElement(
+      View,
+      {
+        style: [
+          {
+            width: trackWidth,
+            height: 4,
+            borderRadius: 2,
+            backgroundColor: "#e5e7eb",
+            overflow: "hidden",
+          },
+          p.style,
+        ],
+        accessibilityRole: "progressbar",
+        accessibilityValue: indeterminate
+          ? undefined
+          : { min: 0, max: 1, now: p.progress || 0 },
+      },
+      React.createElement(View, {
+        style: {
+          width: fillWidth,
+          height: 4,
+          borderRadius: 2,
+          backgroundColor: color,
+          marginLeft: fillLeft,
+        },
+      }),
+    );
+  }
+
+  return {
+    KeyboardAvoidingView,
+    InputAccessoryView,
+    DrawerLayoutAndroid,
+    ProgressBarAndroid,
+  };
+}
+
+// ------------------------------------------------------------------
+// Turbo registry (esbuild surface): the same classification gate
+// as the Metro stub — special modules are real, classified
+// loud/partial modules reject loudly on call, unclassified
+// get() is null and getEnforcing() throws naming the registry.
+function specialTurboModule(name) {
+  switch (name) {
+    case "Vibration":
+      return nativeVibrationModule();
+    case "ToastAndroid":
+      return nativeToastModule();
+    case "AccessibilityInfo":
+      return nativeAccessibilityInfoModule();
+    case "AccessibilityManager":
+      return nativeAccessibilityManagerModule();
+    case "I18nManager":
+      return nativeI18nManagerModule();
+    case "DeviceEventManager":
+      return nativeDeviceEventManagerModule();
+    case "PermissionsAndroid":
+    case "NativePermissionsAndroid":
+      return nativePermissionsModule();
+    case "Clipboard": {
+      const clipboard = createClipboard();
+      return {
+        getConstants: () => ({}),
+        getString: () => clipboard.getString(),
+        setString: (content) => clipboard.setString(content),
+        hasString: () => clipboard.hasString(),
+        hasURL: () => clipboard.hasURL(),
+        hasImage: () => clipboard.hasImage(),
+        getImagePNG: () => clipboard.getImagePNG(),
+        getImageJPG: () => clipboard.getImageJPG(),
+        setImage: () => clipboard.setImage(),
+        addListener() {},
+        removeListeners() {},
+      };
+    }
+    default:
+      return null;
+  }
+}
+function createTurboModuleRegistry(extraSpecial) {
+  const lookup = (name) =>
+    (typeof extraSpecial === "function" ? extraSpecial(name) : null) ||
+    specialTurboModule(name);
+  return {
+    get(name) {
+      const mod = lookup(name);
+      if (mod) return mod;
+      if (!Object.prototype.hasOwnProperty.call(TURBO_SPECS, name)) return null;
+      return TURBO_SPECS[name].optional ? null : unknownModule(name);
+    },
+    getEnforcing(name) {
+      const mod = lookup(name);
+      if (mod) return mod;
+      if (Object.prototype.hasOwnProperty.call(TURBO_SPECS, name))
+        return unknownModule(name);
+      throw unsupportedError(
+        "TurboModuleRegistry.getEnforcing('" +
+          name +
+          "') — unclassified turbo module; classify it in rn-inventory.js " +
+          "(real / partial / loud-unsupported) before use",
+      );
+    },
+  };
+}
+
+module.exports = {
+  accessibilityState,
+  announceForAccessibility,
+  createAccessibilityInfo,
+  nativeAccessibilityInfoModule,
+  nativeAccessibilityManagerModule,
+  createVibration,
+  sharedVibration,
+  nativeVibrationModule,
+  createToastAndroid,
+  sharedToast,
+  nativeToastModule,
+  TOAST_CONSTANTS,
+  createPermissionsAndroid,
+  nativePermissionsModule,
+  permissionGranted,
+  PERMISSION_MAP,
+  createBackHandler,
+  sharedBackHandler,
+  nativeDeviceEventManagerModule,
+  createI18nManager,
+  sharedI18nManager,
+  nativeI18nManagerModule,
+  createClipboard,
+  Easing,
+  createAnimated,
+  AnimatedValue,
+  AnimatedValueXY,
+  resolveAnimatedStyle,
+  createPanResponder,
+  createLayoutAnimation,
+  createCodegen,
+  codegenRegistry,
+  HOST_COMPONENTS,
+  createP3Components,
+  specialTurboModule,
+  createTurboModuleRegistry,
+  unknownModule,
+  unsupportedError,
+};

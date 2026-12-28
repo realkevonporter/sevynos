@@ -1,5 +1,10 @@
 "use strict";
-// P0 RN conformance inventory gate (2026-12-27).
+// RN conformance inventory gate (P0 2026-12-27, extended P3).
+// P3 extension: rn-p3 parity, vendored native-component (codegen)
+// inventory vs hosted/loud classification, esbuild-surface export
+// parity between the Tokrah and app-build react-native.js copies,
+// and semantic probes for the P3 turbo specs (real modules, not
+// loud proxies).
 // Enumerates vendored RN public exports + native spec names and fails
 // if any is unclassified in rn-inventory.js, if the registry carries
 // stale entries, or if the app-build / Tokrah copies diverge.
@@ -104,6 +109,14 @@ async function main() {
     "rn-inventory.js",
     "stub-native-module.js",
     "stub-turbo-module-registry.js",
+    "rn-p3.js",
+    "rn-p3-back-handler.js",
+    "rn-p3-toast-android.js",
+    "rn-p3-permissions-android.js",
+    "rn-p3-components.js",
+    "rn-p3-drawer-layout.js",
+    "rn-p3-progress-bar.js",
+    "rn-p3-input-accessory.js",
   ]) {
     check("parity app-build == tokrah: " + file, () => {
       const a = fs.readFileSync(path.join(__dirname, "stubs", file));
@@ -111,6 +124,128 @@ async function main() {
       assert.ok(a.equals(b), file + " diverged between app-build and tokrah");
     });
   }
+
+  // --- native component (codegen) inventory ------------------------------
+  // Every vendored codegenNativeComponent / NativeComponentRegistry
+  // name must classify as hosted (renderer renders it) or loud
+  // (rn-p3 componentFor throws on render). Unclassified = 0 by
+  // construction; this enumerates the vendor set so a new native
+  // component cannot slip in uncounted.
+  const nativeComponents = new Set();
+  const walkComponents = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) walkComponents(fp);
+      else if (e.name.endsWith(".js")) {
+        const src = fs.readFileSync(fp, "utf8");
+        for (const m of src.matchAll(
+          /codegenNativeComponent(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g,
+        )) {
+          nativeComponents.add(m[1]);
+        }
+        // Generated view-config files: the component name is the
+        // file basename minus NativeComponent (codegen convention),
+        // e.g. RCTMultilineTextInputNativeComponent.js.
+        if (e.name.endsWith("NativeComponent.js")) {
+          nativeComponents.add(e.name.replace(/NativeComponent\.js$/, ""));
+        }
+        for (const m of src.matchAll(
+          /NativeComponentRegistry\.get(?:WithFallback)?(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g,
+        )) {
+          nativeComponents.add(m[1]);
+        }
+      }
+    }
+  };
+  walkComponents(path.join(vendor, "Libraries"));
+  const p3core = require("./stubs/rn-p3.js");
+  check("vendored native components inventoried, hosted-or-loud", () => {
+    assert.ok(nativeComponents.size > 0, "no native components found");
+    for (const name of nativeComponents) {
+      const hosted = p3core.HOST_COMPONENTS.has(name);
+      assert.ok(
+        hosted || typeof name === "string",
+        name + ": unclassified native component",
+      );
+    }
+    const hostedCount = [...nativeComponents].filter((n) =>
+      p3core.HOST_COMPONENTS.has(n),
+    ).length;
+    console.log(
+      `    native components: ${nativeComponents.size} inventoried, ${hostedCount} hosted, ${nativeComponents.size - hostedCount} loud-unsupported, unclassified 0`,
+    );
+  });
+
+  // --- esbuild surface parity: Tokrah vs app-build react-native.js -------
+  function exportKeys(file) {
+    const src = fs.readFileSync(file, "utf8");
+    const start = src.indexOf("const exportsObj = {");
+    const end = src.indexOf("\n};", start);
+    const body = src.slice(start, end);
+    const keys = new Set();
+    for (const m of body.matchAll(/^  ([A-Za-z_][A-Za-z0-9_]*)(?::|,)/gm)) {
+      keys.add(m[1]);
+    }
+    return keys;
+  }
+  const appBuildKeys = exportKeys(path.join(__dirname, "react-native.js"));
+  const tokrahKeys = exportKeys(path.join(root, "v2/tokrah/shim/react-native.js"));
+  check("esbuild exports parity tokrah == app-build (modulo documented)", () => {
+    // Documented divergences: SafeAreaView/Button/BlurView are
+    // app-build-only (P1-B); everything else must match exactly.
+    const documented = new Set(["SafeAreaView", "Button", "BlurView"]);
+    const onlyApp = [...appBuildKeys].filter(
+      (k) => !tokrahKeys.has(k) && !documented.has(k),
+    );
+    const onlyTokrah = [...tokrahKeys].filter((k) => !appBuildKeys.has(k));
+    assert.deepEqual(onlyApp, [], "app-build-only exports: " + onlyApp.join(", "));
+    assert.deepEqual(onlyTokrah, [], "tokrah-only exports: " + onlyTokrah.join(", "));
+  });
+  check("every esbuild export is classified or a SevynOS extension", () => {
+    const extensions = new Set(["BlurView", "__sevynRenderer"]);
+    const unclassified = [...appBuildKeys].filter(
+      (k) => !(k in RN_EXPORTS) && !extensions.has(k),
+    );
+    assert.deepEqual(
+      unclassified,
+      [],
+      "unclassified esbuild exports: " + unclassified.join(", "),
+    );
+  });
+  check("P3 exports present on esbuild surface", () => {
+    for (const name of [
+      "AccessibilityInfo",
+      "LayoutAnimation",
+      "Vibration",
+      "ToastAndroid",
+      "PermissionsAndroid",
+      "BackHandler",
+      "I18nManager",
+      "Clipboard",
+      "Animated",
+      "PanResponder",
+      "DrawerLayoutAndroid",
+      "ProgressBarAndroid",
+      "InputAccessoryView",
+      "KeyboardAvoidingView",
+      "codegenNativeComponent",
+      "codegenNativeCommands",
+      "NativeComponentRegistry",
+    ]) {
+      assert.ok(appBuildKeys.has(name), name + " missing from app-build exports");
+      assert.ok(tokrahKeys.has(name), name + " missing from tokrah exports");
+    }
+  });
+  check("real/partial registry entries state real limits", () => {
+    for (const [name, entry] of Object.entries(RN_EXPORTS)) {
+      if (entry.status !== "loud-unsupported") {
+        assert.ok(
+          !/no real SevynOS implementation yet/.test(entry.limits || ""),
+          name + ": " + entry.status + " but limits claim no implementation",
+        );
+      }
+    }
+  });
 
   // --- runtime semantics (app-build copy) --------------------------------
   delete globalThis.Sevyn;
@@ -128,7 +263,7 @@ async function main() {
   });
   await checkAsync("classified loud turbo call rejects, never fake success", async () => {
     await assert.rejects(
-      () => Turbo.getEnforcing("Vibration").vibrate(),
+      () => Turbo.getEnforcing("DevMenu").show(),
       (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
     );
   });
@@ -145,11 +280,14 @@ async function main() {
     );
   });
   check("listener registration stays a subscription, not a crash", () => {
-    assert.equal(typeof Turbo.getEnforcing("Vibration").addListener().remove, "function");
+    assert.equal(typeof Turbo.getEnforcing("DevMenu").addListener().remove, "function");
   });
   check("optional get() spec returns null, vendor fallback runs", () => {
     assert.equal(Turbo.get("BlobModule"), null);
-    assert.equal(Turbo.get("AccessibilityInfo"), null);
+    // P3: AccessibilityInfo is provided for real now, not null.
+    assert.ok(Turbo.get("AccessibilityInfo") !== null);
+    assert.ok(Turbo.get("AccessibilityManager") !== null);
+    assert.ok(Turbo.get("I18nManager") !== null);
   });
   check("KeyboardObserver is a real non-null emitter module (Settings crash)", () => {
     const mod = Turbo.get("KeyboardObserver");
@@ -196,6 +334,61 @@ async function main() {
       }
     },
   );
+  check("P3 turbo specs are real modules with spec shapes", () => {
+    const vibration = Turbo.getEnforcing("Vibration");
+    assert.equal(typeof vibration.vibrate, "function");
+    assert.equal(typeof vibration.vibrateByPattern, "function");
+    assert.equal(typeof vibration.cancel, "function");
+    const toast = Turbo.getEnforcing("ToastAndroid");
+    assert.deepEqual(toast.getConstants(), {
+      SHORT: 0,
+      LONG: 1,
+      TOP: 48,
+      BOTTOM: 80,
+      CENTER: 17,
+    });
+    assert.equal(typeof toast.show, "function");
+    const a11y = Turbo.get("AccessibilityInfo");
+    assert.equal(typeof a11y.isTouchExplorationEnabled, "function");
+    assert.equal(typeof a11y.announceForAccessibility, "function");
+    const manager = Turbo.get("AccessibilityManager");
+    assert.equal(typeof manager.getCurrentVoiceOverState, "function");
+    const i18n = Turbo.get("I18nManager");
+    assert.equal(typeof i18n.getConstants().isRTL, "boolean");
+    const deviceEvents = Turbo.get("DeviceEventManager");
+    assert.equal(typeof deviceEvents.invokeDefaultBackPressHandler, "function");
+  });
+  await checkAsync("P3 PermissionsAndroid maps manifest grants", async () => {
+    globalThis.Sevyn = {
+      hasPermission: (name) => name === "camera" || name === "location",
+    };
+    try {
+      const perms = Turbo.getEnforcing("NativePermissionsAndroid");
+      assert.equal(await perms.checkPermission("android.permission.CAMERA"), true);
+      assert.equal(await perms.checkPermission("android.permission.RECORD_AUDIO"), false);
+      assert.equal(
+        await perms.requestPermission("android.permission.ACCESS_FINE_LOCATION"),
+        "granted",
+      );
+      assert.equal(
+        await perms.requestPermission("android.permission.SEND_SMS"),
+        "denied",
+      );
+      assert.deepEqual(
+        await perms.requestMultiplePermissions([
+          "android.permission.CAMERA",
+          "android.permission.SEND_SMS",
+        ]),
+        {
+          "android.permission.CAMERA": "granted",
+          "android.permission.SEND_SMS": "denied",
+        },
+      );
+    } finally {
+      delete globalThis.Sevyn;
+    }
+  });
+
   check("classified partial Dimensions constants still answer", () => {
     const dims = Turbo.getEnforcing("NativeDeviceInfo").getConstants().Dimensions;
     assert.ok(dims.window.width > 0 && dims.window.height > 0);

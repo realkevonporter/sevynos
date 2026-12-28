@@ -1303,8 +1303,75 @@ function gradientsOf(style, w, h) {
 let opsCacheHits = 0;
 let opsCacheMisses = 0;
 
+// RN P3: Animated / opacity / transform paint. Style values may be
+// Animated nodes (__getValue) — resolve them at emit time so a
+// JS-driven animation paints per frame. Opacity inherits as a
+// product down the subtree and rides each op (host parseOps reads
+// it into DrawOp.opacity); translate offsets the emit origin;
+// scale is recorded on ops for the host transform path. A subtree
+// carrying any of these is volatile: it never enters the ops
+// cache, or a cached frame would freeze the animation.
+function resolveStyleNumber(value, fallback) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof value.__getValue === "function") {
+    const n = value.__getValue();
+    if (typeof n === "number" && Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+function styleFx(inst) {
+  const st = flattenStyle(inst.props && inst.props.style);
+  let dx = 0;
+  let dy = 0;
+  let scaleX = 1;
+  let scaleY = 1;
+  let animated = false;
+  const opacity = resolveStyleNumber(st.opacity, 1);
+  if (st.opacity && typeof st.opacity === "object") animated = true;
+  if (Array.isArray(st.transform)) {
+    for (const entry of st.transform) {
+      if (!entry || typeof entry !== "object") continue;
+      for (const key of Object.keys(entry)) {
+        if (entry[key] && typeof entry[key] === "object") animated = true;
+        const n = resolveStyleNumber(entry[key], NaN);
+        if (!Number.isFinite(n)) continue;
+        if (key === "translateX") dx += n;
+        else if (key === "translateY") dy += n;
+        else if (key === "scale") {
+          scaleX *= n;
+          scaleY *= n;
+        } else if (key === "scaleX") scaleX *= n;
+        else if (key === "scaleY") scaleY *= n;
+      }
+    }
+  }
+  // LayoutAnimation in flight: per-instance glide offset + fade.
+  const layoutFx = layoutAnimationFxFor(inst);
+  if (layoutFx) {
+    dx += layoutFx.dx;
+    dy += layoutFx.dy;
+    animated = true;
+  }
+  return {
+    opacity: Math.max(0, Math.min(1, opacity * (layoutFx ? layoutFx.opacity : 1))),
+    dx,
+    dy,
+    scaleX,
+    scaleY,
+    animated,
+    active:
+      animated || opacity !== 1 || dx !== 0 || dy !== 0 || scaleX !== 1 || scaleY !== 1,
+  };
+}
+function subtreeHasFx(inst) {
+  if (styleFx(inst).active) return true;
+  for (const c of inst.children) if (subtreeHasFx(c)) return true;
+  return false;
+}
+
 function subtreeSnapshot(inst, out) {
   if (inst.type === "TextInput" || inst.type === "ScrollView") return false;
+  if (styleFx(inst).active) return false;
   if (inst === focusedInstance) return false;
   if (textDropCaret && textDropCaret.inst === inst) return false;
   if (inst.props && inst.props.selectable) return false;
@@ -1416,10 +1483,10 @@ function emitRefreshHeader(inst, rc, x, y, w, ops) {
     });
 }
 
-function emitInstance(inst, ox, oy, ops, clip) {
+function emitInstance(inst, ox, oy, ops, clip, fx) {
   if (inst.hidden) return;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
-  const cache = inst._opsCache;
+  const cache = fx && fx.active ? null : inst._opsCache;
   if (
     cache &&
     cache.ox === ox &&
@@ -1438,7 +1505,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
   }
   opsCacheMisses++;
   const start = ops.length;
-  emitInstanceBody(inst, ox, oy, ops, clip);
+  emitInstanceBody(inst, ox, oy, ops, clip, fx);
   const snapshot = [];
   if (subtreeSnapshot(inst, snapshot)) {
     inst._opsCache = {
@@ -1458,7 +1525,40 @@ function emitInstance(inst, ox, oy, ops, clip) {
   }
 }
 
-function emitInstanceBody(inst, ox, oy, ops, clip) {
+function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
+  const own = styleFx(inst);
+  const parentFx = fx || {
+    opacity: 1,
+    dx: 0,
+    dy: 0,
+    scaleX: 1,
+    scaleY: 1,
+    active: false,
+  };
+  const effective = {
+    opacity: parentFx.opacity * own.opacity,
+    dx: parentFx.dx + own.dx,
+    dy: parentFx.dy + own.dy,
+    scaleX: parentFx.scaleX * own.scaleX,
+    scaleY: parentFx.scaleY * own.scaleY,
+    active: parentFx.active || own.active,
+  };
+  const start = ops.length;
+  emitInstanceBodyInner(inst, ox + own.dx, oy + own.dy, ops, clip, effective);
+  // Stamp this subtree's ops with the inherited opacity / scale.
+  // Child wrappers already stamped theirs (with the same product),
+  // so only unstamped ops — this instance's own — are filled here.
+  if (effective.active) {
+    for (let i = start; i < ops.length; i++) {
+      if (ops[i].opacity === undefined) ops[i].opacity = effective.opacity;
+      if (ops[i].scaleX === undefined && effective.scaleX !== 1)
+        ops[i].scaleX = effective.scaleX;
+      if (ops[i].scaleY === undefined && effective.scaleY !== 1)
+        ops[i].scaleY = effective.scaleY;
+    }
+  }
+}
+function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
   if (inst.hidden) return;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   const x = ox + l.x;
@@ -1466,7 +1566,10 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
   const w = l.width;
   const h = l.height;
   const st = flattenStyle(inst.props && inst.props.style);
-  const pressable = inst.type === "Pressable" || !!(inst.props && inst.props.onPress);
+  const pressable =
+    inst.type === "Pressable" ||
+    !!(inst.props && inst.props.onPress) ||
+    hasResponderHandlers(inst);
   const nodeId = pressable ? inst.yogaId : -1;
 
   if (inst.type === "ScrollView") {
@@ -1587,7 +1690,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         : Math.min(inst._refreshPull || 0, REFRESH_PULL_THRESHOLD) * 0.75
       : 0;
     dy += refreshShift;
-    for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true);
+    for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true, fx);
     if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
       emitRefreshHeader(inst, rc, x, y, w, ops);
     ops.push({ type: "popClip" });
@@ -2201,7 +2304,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
   }
 
   // Focus ring: a thin outline around the focused pressable / input.
-  if (focusedInstance === inst && (pressable || inst.type === "TextInput")) {
+  if (focusedInstance === inst) {
     const c = "#f5c518";
     const t = 2;
     ops.push({
@@ -2239,12 +2342,12 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       radius: maxRadiusOf(st),
       radii: radiiOf(st),
     });
-    for (const c of inst.children) emitInstance(c, x, y, ops, true);
+    for (const c of inst.children) emitInstance(c, x, y, ops, true, fx);
     ops.push({ type: "popClip" });
     return;
   }
 
-  for (const c of inst.children) emitInstance(c, x, y, ops, clip);
+  for (const c of inst.children) emitInstance(c, x, y, ops, clip, fx);
 }
 
 // Free a Yoga node and its whole subtree (host deletions only — moves
@@ -2273,6 +2376,109 @@ function detachFromParent(inst) {
     const i = rootContainer.children.indexOf(inst);
     if (i >= 0) rootContainer.children.splice(i, 1);
   }
+}
+
+// -------------------------------------------------------------------
+// LayoutAnimation (RN P3): configureNext snapshots every instance's
+// absolute box; the next present diffs boxes, moved instances glide
+// from their old position, created instances fade/scale in per the
+// config's create property, over config.duration with the config's
+// easing. Deleted instances are already unmounted and cannot paint
+// (named limit). Frames re-present on a 16ms timer; the completion
+// callback fires once at the end (rn-p3.js also races a guarantee).
+let pendingLayoutAnimation = null;
+let activeLayoutAnimation = null;
+function snapshotBoxes() {
+  const boxes = new Map();
+  function walk(inst) {
+    if (inst.hidden) return;
+    boxes.set(inst, absoluteBox(inst));
+    for (const c of inst.children) walk(c);
+  }
+  if (rootContainer) for (const c of rootContainer.children) walk(c);
+  return boxes;
+}
+function layoutEasing(type, t) {
+  if (type === "linear") return t;
+  if (type === "easeIn") return t * t;
+  if (type === "easeOut") return 1 - (1 - t) * (1 - t);
+  if (type === "spring") {
+    // Damped spring approximation, settles at 1.
+    return 1 - Math.exp(-6 * t) * Math.cos(10 * t);
+  }
+  // easeInEaseOut / keyboard / default
+  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+}
+function animateNextLayout(config, onEnd) {
+  if (!rootContainer) return false;
+  pendingLayoutAnimation = {
+    config: config || {},
+    onEnd: typeof onEnd === "function" ? onEnd : null,
+    before: snapshotBoxes(),
+  };
+  return true;
+}
+function layoutAnimationFxFor(inst) {
+  const anim = activeLayoutAnimation;
+  if (!anim) return null;
+  const entry = anim.entries.get(inst);
+  if (!entry) return null;
+  const t = Math.min(1, (Date.now() - anim.startAt) / anim.duration);
+  const eased = layoutEasing(anim.type, t);
+  return {
+    dx: entry.dx * (1 - eased),
+    dy: entry.dy * (1 - eased),
+    opacity: entry.fade ? eased : 1,
+  };
+}
+function startLayoutAnimationIfPending() {
+  if (!pendingLayoutAnimation || activeLayoutAnimation) return;
+  const pending = pendingLayoutAnimation;
+  pendingLayoutAnimation = null;
+  const duration =
+    typeof pending.config.duration === "number" ? pending.config.duration : 300;
+  const after = snapshotBoxes();
+  const entries = new Map();
+  const createProperty = pending.config.create && pending.config.create.property;
+  after.forEach((box, inst) => {
+    const before = pending.before.get(inst);
+    if (!before) {
+      if (createProperty === "opacity" || createProperty === "scaleXY")
+        entries.set(inst, { dx: 0, dy: 0, fade: true });
+      return;
+    }
+    const dx = before.x - box.x;
+    const dy = before.y - box.y;
+    if (dx !== 0 || dy !== 0) entries.set(inst, { dx, dy, fade: false });
+  });
+  if (entries.size === 0 || duration <= 0) {
+    if (pending.onEnd) pending.onEnd();
+    return;
+  }
+  const updateType =
+    (pending.config.update && pending.config.update.type) || "easeInEaseOut";
+  activeLayoutAnimation = {
+    entries,
+    duration,
+    type: updateType,
+    startAt: Date.now(),
+    onEnd: pending.onEnd,
+  };
+  const tick = () => {
+    if (!activeLayoutAnimation) return;
+    if (Date.now() - activeLayoutAnimation.startAt >= duration) {
+      const onEnd = activeLayoutAnimation.onEnd;
+      activeLayoutAnimation = null;
+      presentRoot();
+      if (onEnd) onEnd();
+      return;
+    }
+    presentRoot();
+    const timer = setTimeout(tick, 16);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  };
+  const timer = setTimeout(tick, 16);
+  if (timer && typeof timer.unref === "function") timer.unref();
 }
 
 // Rebuild the Yoga child lists from the instance tree, lay out, present.
@@ -2317,6 +2523,7 @@ function presentRoot() {
   }
   syncYogaChildren(rootContainer);
   Sevyn.yogaCalculateLayout(rootContainer.yogaId, rootWidth, rootHeight);
+  startLayoutAnimationIfPending();
   const ops = [];
   for (const c of rootContainer.children) emitInstance(c, 0, 0, ops, false);
   // An empty ops list means the tree is gone — a render error with
@@ -2817,7 +3024,54 @@ function notifyTextInputActive() {
     );
 }
 
+// RN P3 focus + accessibility. Focusable: Pressable / TextInput
+// (as before), plus any node that opts in with tabIndex >= 0,
+// accessible + an interactive role, or onKeyDown. A plain View
+// with onPress stays a pointer affordance, not a Tab stop (gap
+// unit 13/14 — the shell's first Tab must land on the first dock
+// tile). Disabled / hidden / accessibilityElementsHidden nodes
+// are skipped. Order: positive tabIndex first (ascending), then
+// tree order. onFocus/onBlur fire on transitions; a focus-change
+// handler (AccessibilityInfo announce) observes every move.
+let focusChangeHandler = null;
+function setFocusChangeHandler(fn) {
+  focusChangeHandler = typeof fn === "function" ? fn : null;
+}
+function isDisabled(inst) {
+  const props = inst.props || {};
+  return !!(
+    props.disabled ||
+    (props.accessibilityState && props.accessibilityState.disabled)
+  );
+}
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "search",
+  "adjustable",
+]);
+function isFocusable(inst) {
+  if (!inst || inst.hidden || isDisabled(inst)) return false;
+  const props = inst.props || {};
+  if (props.accessibilityElementsHidden) return false;
+  if (
+    props.importantForAccessibility === "no" ||
+    props.importantForAccessibility === "no-hide-descendants"
+  )
+    return false;
+  if (typeof props.tabIndex === "number") return props.tabIndex >= 0;
+  if (inst.type === "Pressable" || inst.type === "TextInput") return true;
+  if (props.accessible && INTERACTIVE_ROLES.has(props.accessibilityRole)) return true;
+  if (typeof props.onKeyDown === "function") return true;
+  return false;
+}
 function focusInstance(inst) {
+  const previous = focusedInstance;
   focusedInstance = inst;
   notifyTextInputActive();
   if (inst && inst.type === "TextInput") {
@@ -2826,28 +3080,182 @@ function focusInstance(inst) {
     // after this, and a keyboard focus keeps the end position.
     setSelectionState(inst, textInputValue(inst).length, null);
   }
+  if (previous !== inst) {
+    if (previous && previous.props && typeof previous.props.onBlur === "function") {
+      try {
+        previous.props.onBlur({ nativeEvent: { target: previous.yogaId } });
+      } catch {}
+    }
+    if (inst && inst.props && typeof inst.props.onFocus === "function") {
+      try {
+        inst.props.onFocus({ nativeEvent: { target: inst.yogaId } });
+      } catch {}
+    }
+    if (focusChangeHandler) {
+      try {
+        focusChangeHandler(inst, previous);
+      } catch {}
+    }
+  }
+}
+function blurFocused() {
+  if (focusedInstance) focusInstance(null);
 }
 
 function focusables() {
   const out = [];
-  function walk(inst) {
+  function walk(inst, hiddenByAncestor) {
     if (inst.hidden) return;
-    // Only Pressable and TextInput are keyboard controls. A plain
-    // View with onPress (gap unit 13: the Files ScrollView, whose
-    // onPress clears the selection; gap unit 14: the desktop
-    // surface, whose onPress starts the marquee) is a pointer
-    // affordance, not a Tab stop — Tab must skip it, or the shell's
-    // first Tab would land on the desktop surface instead of the
-    // first dock tile and Enter would do nothing (M3 proved it:
-    // Tab + Enter must launch the first app). A View that wants
-    // keyboard activation must be a Pressable.
-    if (inst.type === "Pressable" || inst.type === "TextInput") {
-      out.push(inst);
-    }
-    for (const c of inst.children) walk(c);
+    const props = inst.props || {};
+    const hidden =
+      hiddenByAncestor ||
+      props.accessibilityElementsHidden ||
+      props.importantForAccessibility === "no-hide-descendants";
+    if (!hidden && isFocusable(inst)) out.push(inst);
+    for (const c of inst.children) walk(c, hidden);
   }
-  if (rootContainer) for (const c of rootContainer.children) walk(c);
-  return out;
+  if (rootContainer) for (const c of rootContainer.children) walk(c, false);
+  const tabIndexOf = (inst) =>
+    inst.props && typeof inst.props.tabIndex === "number" && inst.props.tabIndex > 0
+      ? inst.props.tabIndex
+      : 0;
+  return out
+    .map((inst, index) => ({ inst, index }))
+    .sort((a, b) => {
+      const ta = tabIndexOf(a.inst);
+      const tb = tabIndexOf(b.inst);
+      if (ta !== tb) return ta === 0 ? 1 : tb === 0 ? -1 : ta - tb;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.inst);
+}
+
+// Accessibility tree (RN P3): role / label / hint / value / state /
+// bounds / focusable per node, for AccessibilityInfo and the
+// future shell screen reader. An accessible node groups its
+// descendants (label falls back to descendant text); hidden
+// subtrees are omitted.
+function descendantText(inst) {
+  let out = "";
+  function walk(node) {
+    if (node.type === "#text") out += node.text || "";
+    for (const c of node.children) walk(c);
+  }
+  walk(inst);
+  return out.trim();
+}
+function accessibilityRoleOf(inst) {
+  const props = inst.props || {};
+  if (props.accessibilityRole) return props.accessibilityRole;
+  if (inst.type === "Pressable") return "button";
+  if (inst.type === "TextInput") return props.secureTextEntry ? "text" : "search";
+  if (inst.type === "Image") return "image";
+  if (inst.type === "Text") return "text";
+  if (inst.type === "ScrollView") return "scrollbar";
+  return "none";
+}
+function accessibilityLabelOf(inst) {
+  const props = inst.props || {};
+  if (typeof props.accessibilityLabel === "string" && props.accessibilityLabel)
+    return props.accessibilityLabel;
+  if (inst.type === "Text") return descendantText(inst);
+  if (inst.type === "TextInput") return props.placeholder || textInputValue(inst) || "";
+  if (typeof props.title === "string") return props.title;
+  if (props.accessible) return descendantText(inst);
+  return "";
+}
+function getAccessibilityTree() {
+  function build(inst, hiddenByAncestor) {
+    if (inst.hidden || inst.type === "#text") return null;
+    const props = inst.props || {};
+    const hidden =
+      hiddenByAncestor ||
+      props.accessibilityElementsHidden ||
+      props.importantForAccessibility === "no-hide-descendants";
+    if (hidden) return null;
+    const grouped = !!props.accessible;
+    const children = [];
+    if (!grouped) {
+      for (const c of inst.children) {
+        const node = build(c, hidden);
+        if (node) children.push(node);
+      }
+    }
+    const label = accessibilityLabelOf(inst);
+    const role = accessibilityRoleOf(inst);
+    const focusable = isFocusable(inst);
+    // Prune pure layout nodes with no semantics and no children.
+    if (!label && role === "none" && !focusable && children.length === 0) return null;
+    if (!label && role === "none" && !focusable && !grouped) {
+      return children.length === 1 ? children[0] : { children };
+    }
+    const state = props.accessibilityState || {};
+    return {
+      tag: inst.yogaId,
+      type: inst.type,
+      role,
+      label,
+      hint: props.accessibilityHint || "",
+      value: props.accessibilityValue || null,
+      state: {
+        disabled: isDisabled(inst),
+        selected: !!state.selected,
+        checked: state.checked === undefined ? undefined : !!state.checked,
+        expanded: state.expanded === undefined ? undefined : !!state.expanded,
+        busy: !!state.busy,
+      },
+      bounds: absoluteBox(inst),
+      focusable,
+      focused: focusedInstance === inst,
+      children,
+    };
+  }
+  const roots = [];
+  if (rootContainer) {
+    for (const c of rootContainer.children) {
+      const node = build(c, false);
+      if (node) {
+        if (node.children && !node.tag) roots.push(...node.children);
+        else roots.push(node);
+      }
+    }
+  }
+  return roots;
+}
+function setAccessibilityFocus(tag) {
+  const inst = instancesByYogaId.get(tag);
+  if (!inst || !isFocusable(inst)) return false;
+  focusInstance(inst);
+  presentRoot();
+  return true;
+}
+function measureInstance(inst, callback) {
+  if (!inst || typeof callback !== "function") return false;
+  const box = absoluteBox(inst);
+  const layout = Sevyn.yogaGetLayout(inst.yogaId);
+  callback(layout.x, layout.y, box.width, box.height, box.x, box.y);
+  return true;
+}
+function dispatchCommand(inst, command, args) {
+  const target =
+    inst && typeof inst === "object" && inst.yogaId !== undefined
+      ? inst
+      : instancesByYogaId.get(inst);
+  if (!target) return false;
+  if (command === "focus") {
+    focusInstance(target);
+    presentRoot();
+    return true;
+  }
+  if (command === "blur") {
+    if (focusedInstance === target) blurFocused();
+    presentRoot();
+    return true;
+  }
+  if (command === "measure") {
+    return measureInstance(target, args && args[0]);
+  }
+  return false;
 }
 
 // First autoFocus TextInput in tree order, if any.
@@ -3489,6 +3897,29 @@ let appKeyHandler = null;
 function setAppKeyHandler(fn) {
   appKeyHandler = typeof fn === "function" ? fn : null;
 }
+// BackHandler (RN P3): Escape is the desktop back press when no
+// text field owns it. The handler returns true when an app
+// BackHandler consumed the press; otherwise Escape blurs as before.
+let backPressHandler = null;
+function setBackPressHandler(fn) {
+  backPressHandler = typeof fn === "function" ? fn : null;
+}
+const KEY_NAMES = {
+  1: "Escape",
+  15: "Tab",
+  28: "Enter",
+  57: "Space",
+  14: "Backspace",
+  111: "Delete",
+  105: "ArrowLeft",
+  106: "ArrowRight",
+  103: "ArrowUp",
+  108: "ArrowDown",
+  102: "Home",
+  107: "End",
+  104: "PageUp",
+  109: "PageDown",
+};
 
 // Linux keycodes (evdev): Enter 28, Space 57, Tab 15, Left 105,
 // Right 106, Up 103, Down 108, Escape 1, Home 102, End 107,
@@ -3553,6 +3984,35 @@ function handleKey(ev) {
     presentRoot();
     return;
   }
+  // onKeyDown on the focused node (RN P3): a focusable View can
+  // handle keys directly; returning true consumes the key.
+  if (
+    focusedInstance &&
+    focusedInstance.props &&
+    typeof focusedInstance.props.onKeyDown === "function" &&
+    ev.key !== 15
+  ) {
+    let consumed = false;
+    try {
+      consumed =
+        focusedInstance.props.onKeyDown({
+          nativeEvent: {
+            key: KEY_NAMES[ev.key] || KEYMAP[ev.key]?.[ev.shift ? 1 : 0] || "",
+            keyCode: ev.key,
+            shiftKey: !!ev.shift,
+            ctrlKey: !!ev.ctrl,
+            altKey: !!ev.alt,
+            metaKey: !!(ev.meta || ev.super),
+            target: focusedInstance.yogaId,
+          },
+        }) === true;
+    } catch {}
+    if (consumed) {
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+      return;
+    }
+  }
   switch (ev.key) {
     case 28: // Enter
     case 57: // Space
@@ -3568,6 +4028,8 @@ function handleKey(ev) {
       moveFocus(-1);
       break;
     case 1: // Escape
+      // BackHandler (RN P3): an app handler gets the press first.
+      if (backPressHandler && backPressHandler()) break;
       // Read-only selection (fix 4d): Escape clears it (and blurs,
       // as before). A TextInput that owns Escape through onEscape
       // never reaches this switch — its selection stays.
@@ -3772,7 +4234,139 @@ function dispatchTextMenuPick(inst, item) {
   return true;
 }
 
+// -------------------------------------------------------------------
+// Responder system (RN P3, PanResponder): instances carrying
+// panHandlers props (onStartShouldSetResponder /
+// onMoveShouldSetResponder / onResponderGrant|Move|Release|
+// Terminate) claim the pointer. Capture handlers run root->target,
+// bubble handlers target->root; the first claim wins and receives
+// grant, then move events while the button is held, then release
+// (or terminate on leave). A claimed responder suppresses onPress
+// for that press. Events are RN-shaped for PanResponder.create.
+const RESPONDER_PROPS = [
+  "onStartShouldSetResponder",
+  "onStartShouldSetResponderCapture",
+  "onMoveShouldSetResponder",
+  "onMoveShouldSetResponderCapture",
+  "onResponderGrant",
+  "onResponderMove",
+  "onResponderRelease",
+  "onResponderTerminate",
+];
+function hasResponderHandlers(inst) {
+  const props = inst && inst.props;
+  if (!props) return false;
+  return RESPONDER_PROPS.some((name) => typeof props[name] === "function");
+}
+let responderInstance = null;
+let pointerButtonHeld = false;
+let pointerPressPoint = null;
+function responderEvent(inst, ev) {
+  const box = inst ? absoluteBox(inst) : { x: 0, y: 0 };
+  const nativeEvent = {
+    pageX: ev.x,
+    pageY: ev.y,
+    locationX: ev.x - box.x,
+    locationY: ev.y - box.y,
+    timestamp: Date.now(),
+    target: inst ? inst.yogaId : -1,
+    touches: [
+      {
+        pageX: ev.x,
+        pageY: ev.y,
+        locationX: ev.x - box.x,
+        locationY: ev.y - box.y,
+        identifier: 0,
+        target: inst ? inst.yogaId : -1,
+      },
+    ],
+    changedTouches: [],
+  };
+  nativeEvent.changedTouches = nativeEvent.touches;
+  return { nativeEvent, touchHistory: { touchBank: [] } };
+}
+function ancestorChain(inst) {
+  const chain = [];
+  let node = inst;
+  while (node && node !== rootContainer) {
+    chain.push(node);
+    node = node.parent;
+  }
+  return chain;
+}
+function claimResponder(inst, ev, phase) {
+  if (!inst) return false;
+  const chain = ancestorChain(inst);
+  const captureName =
+    phase === "start"
+      ? "onStartShouldSetResponderCapture"
+      : "onMoveShouldSetResponderCapture";
+  const bubbleName =
+    phase === "start" ? "onStartShouldSetResponder" : "onMoveShouldSetResponder";
+  const ordered = [
+    ...chain
+      .slice()
+      .reverse()
+      .map((node) => [node, captureName]),
+    ...chain.map((node) => [node, bubbleName]),
+  ];
+  for (const [node, name] of ordered) {
+    const handler = node.props && node.props[name];
+    if (typeof handler !== "function") continue;
+    let claimed = false;
+    try {
+      claimed = handler(responderEvent(node, ev)) === true;
+    } catch (e) {
+      Sevyn.log("responder claim failed: " + (e && e.message ? e.message : e));
+    }
+    if (claimed) {
+      responderInstance = node;
+      const grant = node.props && node.props.onResponderGrant;
+      if (typeof grant === "function") {
+        try {
+          grant(responderEvent(node, pointerPressPoint || ev));
+        } catch {}
+      }
+      return true;
+    }
+  }
+  return false;
+}
+function endResponder(ev, terminated) {
+  const inst = responderInstance;
+  responderInstance = null;
+  if (!inst) return;
+  const handler =
+    inst.props &&
+    (terminated ? inst.props.onResponderTerminate : inst.props.onResponderRelease);
+  if (typeof handler === "function") {
+    try {
+      handler(responderEvent(inst, ev));
+    } catch {}
+  }
+}
+
 function handlePointer(ev) {
+  // Responder (RN P3): release/leave ends a claimed gesture before
+  // the drag-select bookkeeping below; motion while held feeds it.
+  if (ev.type === "button" && ev.pressed) {
+    pointerButtonHeld = true;
+    pointerPressPoint = ev;
+  }
+  if (ev.type === "leave" && responderInstance) {
+    endResponder(ev, true);
+    SevynReconciler.flushSyncWork();
+    presentRoot();
+  }
+  if (ev.type === "button" && !ev.pressed) {
+    pointerButtonHeld = false;
+    if (responderInstance) {
+      endResponder(ev, false);
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+    }
+    pointerPressPoint = null;
+  }
   // Drag-select (gap unit 3): a left-button press on a TextInput
   // starts a drag; motion extends the selection from the press
   // anchor; release (or the pointer leaving the surface) ends it.
@@ -3949,6 +4543,22 @@ function handlePointer(ev) {
         );
       }
     }
+    if (pointerButtonHeld && moveEv.type !== "leave") {
+      if (responderInstance) {
+        const move = responderInstance.props && responderInstance.props.onResponderMove;
+        if (typeof move === "function") {
+          try {
+            move(responderEvent(responderInstance, moveEv));
+          } catch {}
+          changed = true;
+        }
+      } else if (pointerPressPoint) {
+        // Move-claim: a drag that starts on a panHandlers view
+        // claims on movement (PanResponder's common shape).
+        const hit = instancesByYogaId.get(pointerPressPoint.nodeId);
+        if (hit && claimResponder(hit, moveEv, "move")) changed = true;
+      }
+    }
     if (changed) {
       SevynReconciler.flushSyncWork();
       presentRoot();
@@ -4113,7 +4723,8 @@ function handlePointer(ev) {
         textDrag = null;
       }
     }
-    if (inst.props && inst.props.onPress) {
+    const responderClaimed = isLeftButton(ev) && claimResponder(inst, ev, "start");
+    if (inst.props && inst.props.onPress && !responderClaimed) {
       // A press carries the modifiers held at the moment of the
       // click (gap unit 13) — Ctrl/Cmd-click and Shift-click in the
       // Files list read them here.
@@ -5274,6 +5885,16 @@ module.exports = {
   getSurfaceSizeSnapshot,
   setContextMenuKeyHandler,
   setAppKeyHandler,
+  setBackPressHandler,
+  setFocusChangeHandler,
+  getAccessibilityTree,
+  setAccessibilityFocus,
+  animateNextLayout,
+  dispatchCommand,
+  measureInstance,
+  blurFocused,
+  _focusables: focusables,
+  _focusedInstance: () => focusedInstance,
   // Exposed for tests: the live instance map, present pass, and
   // the pure scroll snap / indicator geometry helpers.
   _snapScrollOffset: snapScrollOffset,

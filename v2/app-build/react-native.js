@@ -5,13 +5,14 @@
 // for user apps (`sevyn app build`) the way it already does for Tokrah
 // in the bring-up harness. The Tokrah original is the source of truth
 // — keep the two in sync until the Shape B cutover deletes this copy
-// along with the shim. It differs from the original in FIVE places:
+// along with the shim. It differs from the original in SIX places:
 // (1) the require() below: on-device this file lives at
 // /usr/share/sevyn/app-build/react-native.js, next to
 // renderer/sevyn-renderer.js, so the renderer is required by the
 // toolchain layout, not by the repo layout. (2) The three `class`
-// declarations (NativeEventEmitter, AnimatedValue, Animated.ValueXY)
-// are function constructors with prototype methods: Hermes 0.13 has
+// declarations (NativeEventEmitter; Animated now lives in the
+// shared rn-p3.js, also function constructors) are function
+// constructors with prototype methods: Hermes 0.13 has
 // no `class` syntax at all, and Metro's Babel downlevels it for
 // Tokrah while esbuild at target es2019 preserves it — the classes
 // were the three hermesc errors the app-build test caught in this PR.
@@ -27,7 +28,9 @@
 // without stubs/appearance.js beside it, so its Appearance
 // fallback is plain "light" with no forwarding (see
 // appearanceFallbackScheme). Platform/Dimensions/Keyboard/
-// StatusBar are identical in both copies.
+// StatusBar are identical in both copies. (6) P3 core path: this
+// copy requires ./stubs/rn-p3.js, the Tokrah copy ./rn-p3.js
+// (byte-identical files; image staging copies rn-p3*.js).
 //
 // Implements the React Native API surface Tokrah's mount path uses,
 // backed by the v2 renderer's host components (View/Text/Image/
@@ -43,6 +46,12 @@
 // so a missing export is a visible gap, never a load failure.
 const renderer = require("./renderer/sevyn-renderer.js");
 const React = require("react");
+// RN P3 shared core (byte-identical copies in app-build/stubs +
+// tokrah/shim): AccessibilityInfo, LayoutAnimation, Vibration,
+// ToastAndroid, PermissionsAndroid, BackHandler, I18nManager,
+// codegen, Animated, PanResponder, Clipboard, real-or-loud
+// components. This file wires it to the reconciler renderer.
+const p3 = require("./stubs/rn-p3.js");
 
 // ---------------------------------------------------------------- AppRegistry
 const registered = new Map();
@@ -308,6 +317,24 @@ function appearanceForwardSetColorScheme() {}
 // must not spawn the CLI every time; the system apps read the same
 // setting the same synchronous way on mount) > fallback. The
 // fallback/forward pair is the one documented divergence between
+// ---------------------------------------------------------------- Appearance
+// App-build divergence: this copy is staged on-device without
+// stubs/appearance.js beside it (image staging copies a named
+// stubs subset), so it cannot share the Tokrah registry state —
+// the fallback is plain "light" and setColorScheme forwards
+// nowhere. The Tokrah copy reads/forwards its shared
+// appearance.js state instead.
+function appearanceFallbackScheme() {
+  return "light";
+}
+function appearanceForwardSetColorScheme() {}
+
+// Effective scheme: app override (setColorScheme) > host system
+// scheme (Sevyn.colorScheme, else the `mode` setting read via exec
+// and cached 2s — getColorScheme is called on render paths, so it
+// must not spawn the CLI every time; the system apps read the same
+// setting the same synchronous way on mount) > fallback. The
+// fallback/forward pair is the one documented divergence between
 // the two copies of this file (see appearanceFallbackScheme below).
 let appearanceOverride = null;
 let appearanceSystem = null;
@@ -453,14 +480,18 @@ function makeNativeModuleProxy(moduleName) {
   );
 }
 
-// Any native module: property access returns a no-op function, so
-// `NativeModules.Foo.bar()` never throws at load or call time.
+// NativeModules (RN P3): P3 special modules are real; anything
+// else is the loud unknown-module proxy (S1) — property access is
+// safe for load-time enumeration, calls reject with
+// ERR_SEVYNOS_UNSUPPORTED, money/auth hard-throws. The old proxy
+// resolved every call to undefined (silent fake success).
 const NativeModules = new Proxy(
   {},
   {
     get(_t, moduleName) {
       if (moduleName === "__esModule") return undefined;
-      return makeNativeModuleProxy(moduleName);
+      if (typeof moduleName !== "string") return undefined;
+      return p3.specialTurboModule(moduleName) || p3.unknownModule(moduleName);
     },
   },
 );
@@ -476,13 +507,46 @@ NativeEventEmitter.prototype.removeListener = function () {};
 NativeEventEmitter.prototype.removeAllListeners = function () {};
 
 const UIManager = {
-  hasViewManagerConfig: () => false,
-  getViewManagerConfig: () => undefined,
-  measure: (_node, cb) => cb && cb(0, 0, 0, 0, 0, 0),
-  measureInWindow: (_node, cb) => cb && cb(0, 0, 0, 0),
-  measureLayout: (_node, _rel, _err, cb) => cb && cb(0, 0, 0, 0),
+  hasViewManagerConfig: (name) => p3.HOST_COMPONENTS.has(name),
+  getViewManagerConfig: (name) =>
+    p3.HOST_COMPONENTS.has(name) ? { Commands: {}, Constants: {} } : undefined,
+  measure: (node, cb) => {
+    if (
+      typeof renderer.measureInstance === "function" &&
+      renderer.measureInstance(node, cb)
+    )
+      return;
+    if (cb) cb(0, 0, 0, 0, 0, 0);
+  },
+  measureInWindow: (node, cb) => {
+    if (
+      typeof renderer.measureInstance === "function" &&
+      renderer.measureInstance(
+        node,
+        (_x, _y, w, h, pageX, pageY) => cb && cb(pageX, pageY, w, h),
+      )
+    )
+      return;
+    if (cb) cb(0, 0, 0, 0);
+  },
+  measureLayout: (node, _rel, _err, cb) => {
+    if (
+      typeof renderer.measureInstance === "function" &&
+      renderer.measureInstance(node, (x, y, w, h) => cb && cb(x, y, w, h))
+    )
+      return;
+    if (cb) cb(0, 0, 0, 0);
+  },
+  configureNextLayoutAnimation: (config, onEnd, onFail) =>
+    LayoutAnimation.configureNext(config, onEnd, onFail),
+  setLayoutAnimationEnabledExperimental: (enabled) => LayoutAnimation.setEnabled(enabled),
 };
-const findNodeHandle = () => null;
+const findNodeHandle = (node) => {
+  if (node && typeof node === "object" && typeof node.yogaId === "number")
+    return node.yogaId;
+  if (typeof node === "number") return node;
+  return null;
+};
 
 // ---------------------------------------------------------------- P1 modules
 // Alert / Share / Linking / AppState (RN P1 modules, 2026-12-27).
@@ -1010,11 +1074,15 @@ const AppState = {
     appStateSyncTimer();
   },
 };
-const BackHandler = {
-  addEventListener: () => ({ remove() {} }),
-  removeEventListener: () => {},
-  exitApp: () => {},
-};
+const BackHandler = p3.createBackHandler({
+  onHandlersChanged(count) {
+    if (typeof renderer.setBackPressHandler === "function") {
+      renderer.setBackPressHandler(
+        count > 0 ? () => BackHandler.__sevynDispatchBackPress() : null,
+      );
+    }
+  },
+});
 // Keyboard (RN P2): listeners for the four RN events, driven by
 // polling the host's keyboard signal (Sevyn.keyboardVisible /
 // keyboardHeight / keyboardMetrics) while anyone is subscribed.
@@ -1250,206 +1318,53 @@ Object.defineProperty(StatusBar, "currentHeight", {
 // Internal record, non-enumerable like the __sevynStub marker:
 // tests and diagnostics read what was requested; it is not RN API.
 Object.defineProperty(StatusBar, "__sevynState", { value: statusBarState });
-const I18nManager = {
-  isRTL: false,
-  allowRTL: () => {},
-  forceRTL: () => {},
-  swapLeftAndRightInRTL: (v) => v,
-  doLeftAndRightSwapInRTL: false,
-  // @react-navigation/native reads the RTL constants through
-  // getConstants() at NavigationContainer render time.
-  getConstants: () => ({ isRTL: false, doLeftAndRightSwapInRTL: false }),
-};
+const I18nManager = p3.sharedI18nManager;
 const LogBox = { ignoreLogs: () => {}, ignoreAllLogs: () => {} };
-const AccessibilityInfo = {
-  isScreenReaderEnabled: () => Promise.resolve(false),
-  isReduceMotionEnabled: () => Promise.resolve(false),
-  addEventListener: () => ({ remove() {} }),
-  removeEventListener: () => {},
-  announceForAccessibility: () => {},
-};
-const PanResponder = {
-  create: () => ({ panHandlers: {} }),
-};
-const Easing = {
-  linear: (t) => t,
-  ease: (t) => t,
-  quad: (t) => t * t,
-  cubic: (t) => t * t * t,
-  poly: (n) => (t) => Math.pow(t, n),
-  sin: (t) => 1 - Math.cos((t * Math.PI) / 2),
-  circle: (t) => 1 - Math.sqrt(1 - t * t),
-  exp: (t) => (t === 0 ? 0 : Math.pow(2, 10 * t - 10)),
-  elastic: (b) => (t) => t,
-  back: (s) => (t) => t,
-  bounce: (t) => t,
-  bezier: () => (t) => t,
-  in: (e) => e,
-  out: (e) => e,
-  inOut: (e) => e,
-};
-
-// Animated: values resolve to their initial value immediately; every
-// animation completes synchronously. UI that animates simply renders
-// its end state — correct for the mount proof, wrong for motion.
-function AnimatedValue(v) {
-  this._value = v;
-  this._offset = 0;
-  this.__isAnimated = true;
-  this._listeners = new Map();
-  this._nextListenerId = 1;
+const AccessibilityInfo = p3.createAccessibilityInfo({
+  getTree: () =>
+    typeof renderer.getAccessibilityTree === "function"
+      ? renderer.getAccessibilityTree()
+      : [],
+  setFocus: (tag) =>
+    typeof renderer.setAccessibilityFocus === "function"
+      ? renderer.setAccessibilityFocus(tag)
+      : false,
+});
+// Announce focus changes when the screen-reader preference is on.
+if (typeof renderer.setFocusChangeHandler === "function") {
+  renderer.setFocusChangeHandler((inst) => {
+    if (!inst || !p3.accessibilityState().screenReader) return;
+    const props = inst.props || {};
+    const label = props.accessibilityLabel || props.title || props.placeholder || "";
+    if (label) p3.announceForAccessibility(label);
+  });
 }
-AnimatedValue.prototype.setValue = function (v) {
-  this._value = v;
-};
-AnimatedValue.prototype.setOffset = function (o) {
-  this._offset = o;
-};
-AnimatedValue.prototype.flattenOffset = function () {
-  this._value += this._offset;
-  this._offset = 0;
-};
-AnimatedValue.prototype.extractOffset = function () {
-  this._offset = this._value;
-  this._value = 0;
-};
-AnimatedValue.prototype.stopAnimation = function () {};
-AnimatedValue.prototype.resetAnimation = function () {
-  this._value = 0;
-  this._offset = 0;
-};
-AnimatedValue.prototype.addListener = function (cb) {
-  const id = String(this._nextListenerId++);
-  this._listeners.set(id, cb);
-  return id;
-};
-AnimatedValue.prototype.removeListener = function (id) {
-  this._listeners.delete(id);
-};
-AnimatedValue.prototype.removeAllListeners = function () {
-  this._listeners.clear();
-};
-AnimatedValue.prototype.__getValue = function () {
-  return this._value + this._offset;
-};
-AnimatedValue.prototype.interpolate = function (config) {
-  return new AnimatedValue(config.outputRange ? config.outputRange[0] : this._value);
-};
-function animEnd(v) {
-  return {
-    start(cb) {
-      if (typeof cb === "function") cb({ finished: true });
-    },
-    stop() {},
-    reset() {},
-  };
-}
-// Numeric value of an Animated node or a plain number (composition
-// helpers evaluate once against the current static value).
-function numOf(v) {
-  if (v == null) return 0;
-  if (typeof v === "number") return v;
-  if (typeof v.__getValue === "function") return v.__getValue();
-  if (typeof v._value === "number") return v._value;
-  return 0;
-}
-function AnimatedValueXY(v) {
-  this.x = new AnimatedValue(v ? v.x : 0);
-  this.y = new AnimatedValue(v ? v.y : 0);
-}
-AnimatedValueXY.prototype.setValue = function (v) {
-  if (v) {
-    this.x.setValue(v.x);
-    this.y.setValue(v.y);
-  }
-};
-AnimatedValueXY.prototype.setOffset = function (o) {
-  if (o) {
-    this.x.setOffset(o.x);
-    this.y.setOffset(o.y);
-  }
-};
-AnimatedValueXY.prototype.flattenOffset = function () {
-  this.x.flattenOffset();
-  this.y.flattenOffset();
-};
-AnimatedValueXY.prototype.extractOffset = function () {
-  this.x.extractOffset();
-  this.y.extractOffset();
-};
-AnimatedValueXY.prototype.stopAnimation = function () {
-  this.x.stopAnimation();
-  this.y.stopAnimation();
-};
-AnimatedValueXY.prototype.resetAnimation = function () {
-  this.x.resetAnimation();
-  this.y.resetAnimation();
-};
-AnimatedValueXY.prototype.addListener = function (cb) {
-  const id = `xy:${this.x.addListener(({ value }) => cb({ x: value, y: this.y._value }))}`;
-  this.y.addListener(({ value }) => cb({ x: this.x._value, y: value }));
-  return id;
-};
-AnimatedValueXY.prototype.removeListener = function () {};
-AnimatedValueXY.prototype.removeAllListeners = function () {
-  this.x.removeAllListeners();
-  this.y.removeAllListeners();
-};
-AnimatedValueXY.prototype.getLayout = function () {
-  return { left: this.x, top: this.y };
-};
-AnimatedValueXY.prototype.getTranslateTransform = function () {
-  return [{ translateX: this.x }, { translateY: this.y }];
-};
-const Animated = {
-  Value: AnimatedValue,
-  ValueXY: AnimatedValueXY,
-  timing: (value, config) => {
-    if (
-      value &&
-      typeof value.setValue === "function" &&
-      config &&
-      config.toValue !== undefined
-    )
-      value.setValue(config.toValue);
-    return animEnd();
-  },
-  spring: (value, config) => {
-    if (
-      value &&
-      typeof value.setValue === "function" &&
-      config &&
-      config.toValue !== undefined
-    )
-      value.setValue(config.toValue);
-    return animEnd();
-  },
-  decay: () => animEnd(),
-  sequence: (anims) => animEnd(),
-  parallel: (anims, _config) => animEnd(),
-  stagger: (_t, anims) => animEnd(),
-  delay: () => animEnd(),
-  loop: (anim) => anim,
-  event: () => () => {},
-  // Composition: navigation interpolates screen progress with these.
-  // The stub evaluates them once against the current static values
-  // (animations complete instantly on the host), returning a plain
-  // AnimatedValue the caller can interpolate.
-  add: (a, b) => new AnimatedValue(numOf(a) + numOf(b)),
-  subtract: (a, b) => new AnimatedValue(numOf(a) - numOf(b)),
-  multiply: (a, b) => new AnimatedValue(numOf(a) * numOf(b)),
-  divide: (a, b) => new AnimatedValue(numOf(b) === 0 ? 0 : numOf(a) / numOf(b)),
-  modulo: (a, b) => new AnimatedValue(numOf(b) === 0 ? 0 : numOf(a) % numOf(b)),
-  diffClamp: (a, min, max) => {
-    const v = numOf(a);
-    return new AnimatedValue(Math.min(max, Math.max(min, v)));
-  },
-  createAnimatedComponent: (C) => C,
+const PanResponder = p3.createPanResponder();
+const Easing = p3.Easing;
+const Animated = p3.createAnimated(React);
+const LayoutAnimation = p3.createLayoutAnimation({
+  schedule: (config, onEnd) =>
+    typeof renderer.animateNextLayout === "function"
+      ? renderer.animateNextLayout(config, onEnd)
+      : false,
+});
+const Clipboard = p3.createClipboard();
+const Vibration = p3.sharedVibration;
+const ToastAndroid = p3.sharedToast;
+const PermissionsAndroid = p3.createPermissionsAndroid();
+const codegen = p3.createCodegen(React, {
+  dispatchCommand: (ref, command, args) =>
+    typeof renderer.dispatchCommand === "function"
+      ? renderer.dispatchCommand(ref, command, args)
+      : false,
+});
+const p3Components = p3.createP3Components(React, {
   View: "View",
   Text: "Text",
-  Image: "Image",
-  ScrollView: "ScrollView",
-};
+  Pressable: "Pressable",
+  Keyboard,
+  Dimensions,
+});
 
 // Components the renderer does not implement, mapped to the closest
 // host component. They render statically; interaction is a later
@@ -1623,13 +1538,7 @@ function Modal(props) {
     ),
   );
 }
-function KeyboardAvoidingView(props) {
-  return React.createElement(
-    "View",
-    { style: props && props.style },
-    props && props.children,
-  );
-}
+const KeyboardAvoidingView = p3Components.KeyboardAvoidingView;
 // SafeAreaView — real host insets (nav slice). The host publishes
 // Sevyn.safeAreaInsets from the window mode (see sevyn-rn-host.cc
 // truth table): zero for normal/maximized app windows (maximized
@@ -1846,6 +1755,7 @@ function renderFlatList(props, ref) {
   );
 }
 const FlatList = forwardRefCompat(renderFlatList);
+Animated.FlatList = Animated.createAnimatedComponent(FlatList);
 
 function renderSectionList(props, ref) {
   const sections = (props && props.sections) || [];
@@ -2195,10 +2105,11 @@ const exportsObj = {
   // host there are no turbo modules: return the same no-op module
   // Proxy as NativeModules so the call succeeds and the caller gets a
   // harmless stand-in instead of a load-time throw.
-  TurboModuleRegistry: {
-    get: (_name) => makeNativeModuleProxy(),
-    getEnforcing: (_name) => makeNativeModuleProxy(),
-  },
+  // RN P3: real registry — P3 special modules, classified loud
+  // modules reject on call, unclassified get() is null and
+  // getEnforcing() throws naming rn-inventory.js. The old proxy
+  // answered every module with a no-op stand-in.
+  TurboModuleRegistry: p3.createTurboModuleRegistry(),
   NativeEventEmitter,
   UIManager,
   findNodeHandle,
@@ -2215,18 +2126,40 @@ const exportsObj = {
   PanResponder,
   Easing,
   Animated,
+  LayoutAnimation,
+  Clipboard,
+  Vibration,
+  ToastAndroid,
+  PermissionsAndroid,
+  DrawerLayoutAndroid: p3Components.DrawerLayoutAndroid,
+  ProgressBarAndroid: p3Components.ProgressBarAndroid,
+  InputAccessoryView: p3Components.InputAccessoryView,
+  codegenNativeComponent: codegen.codegenNativeComponent,
+  codegenNativeCommands: codegen.codegenNativeCommands,
+  NativeComponentRegistry: codegen.NativeComponentRegistry,
+  requireNativeComponent: codegen.requireNativeComponent,
   // Re-exported so `require('react-native')` also serves as the
   // renderer's entry point for the SevynOS app entry.
   __sevynRenderer: renderer,
 };
 
-// Unknown exports resolve to a null-rendering stub component instead
-// of throwing — a missing export is a visible gap, never a crash.
+// Unknown exports (RN P3): import/probe stays safe (libraries
+// feature-detect), but rendering or calling one throws loudly
+// naming the export — the old null-rendering stub was a silent
+// fake. Every vendored export is classified in rn-inventory.js;
+// an unknown name here is unclassified by definition.
 module.exports = new Proxy(exportsObj, {
   get(target, prop) {
     if (prop in target) return target[prop];
-    if (prop === "__esModule") return undefined;
-    if (typeof prop === "string" && prop.startsWith("$$")) return undefined;
-    return NullComponent;
+    if (prop === "__esModule" || prop === "then" || prop === "default") return undefined;
+    if (typeof prop !== "string" || prop.startsWith("$$")) return undefined;
+    const name = prop;
+    return function UnknownRNExport() {
+      throw p3.unsupportedError(
+        "react-native export '" +
+          name +
+          "' — unclassified; classify it in rn-inventory.js",
+      );
+    };
   },
 });

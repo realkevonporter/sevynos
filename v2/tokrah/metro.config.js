@@ -315,6 +315,22 @@ config.resolver.nodeModulesPaths = [
   // that currently resolves changes.
   ...(IS_FABRIC ? [path.join(V2_DIR, "app-build", "node_modules")] : []),
 ];
+// RN P3 modules: same substitution as v2/app-build/metro.config.js
+// (platform 'ios' makes these vendored files no-ops / empty boxes).
+const P3_MODULES = {
+  "Libraries/Utilities/BackHandler.ios.js": "rn-p3-back-handler.js",
+  "Libraries/Utilities/BackHandler.android.js": "rn-p3-back-handler.js",
+  "Libraries/Components/ToastAndroid/ToastAndroid.ios.js": "rn-p3-toast-android.js",
+  "Libraries/Components/ToastAndroid/ToastAndroid.android.js": "rn-p3-toast-android.js",
+  "Libraries/PermissionsAndroid/PermissionsAndroid.js": "rn-p3-permissions-android.js",
+  "Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.ios.js":
+    "rn-p3-drawer-layout.js",
+  "Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.android.js":
+    "rn-p3-drawer-layout.js",
+  "Libraries/Components/ProgressBarAndroid/ProgressBarAndroid.js":
+    "rn-p3-progress-bar.js",
+  "Libraries/Components/TextInput/InputAccessoryView.js": "rn-p3-input-accessory.js",
+};
 const defaultResolve = config.resolver.resolveRequest;
 config.resolver.resolveRequest = (context, moduleName, platform) => {
   // Tokrah's tsconfig maps `@/*` -> `./*` (project root). Metro has
@@ -438,6 +454,12 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
     : fp.startsWith(vendorPrefix)
       ? fp.slice(vendorPrefix.length)
       : "";
+  if (P3_MODULES[tail]) {
+    return {
+      type: "sourceFile",
+      filePath: path.join(SHIM_DIR, P3_MODULES[tail]),
+    };
+  }
   if (tail === "Libraries/Core/InitializeCore.js") {
     return {
       type: "sourceFile",

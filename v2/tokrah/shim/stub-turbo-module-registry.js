@@ -170,25 +170,6 @@ function realQueueMicrotask(callback) {
   }, 0);
 }
 
-function androidPermissionGranted(permission) {
-  const map = {
-    "android.permission.CAMERA": "camera",
-    "android.permission.RECORD_AUDIO": "microphone",
-  };
-  const sevynName = map[String(permission)];
-  if (!sevynName) return false;
-  try {
-    const host = globalThis.Sevyn;
-    return (
-      !!host &&
-      typeof host.hasPermission === "function" &&
-      host.hasPermission(sevynName) === true
-    );
-  } catch {
-    return false;
-  }
-}
-
 // KeyboardObserver (Settings crash, 2026-12-27): the vendored
 // Keyboard module constructs `new NativeEventEmitter(
 // Platform.OS !== 'ios' ? null : NativeKeyboardObserver)` at load
@@ -829,27 +810,19 @@ function makeAppStateModule() {
 }
 
 function specialModule(name) {
-  if (name === "PermissionsAndroid" || name === "NativePermissionsAndroid") {
-    // PermissionsAndroid: Tokrah's Android permission calls map to
-    // the manifest camera/microphone grants. check/request resolve
-    // the host truth; unknown permissions are denied, never faked.
-    const mod = {
-      checkPermission: (permission) =>
-        Promise.resolve(androidPermissionGranted(permission)),
-      requestPermission: (permission) =>
-        Promise.resolve(androidPermissionGranted(permission) ? "granted" : "denied"),
-      requestMultiplePermissions: (permissions) => {
-        const out = {};
-        for (const permission of permissions || [])
-          out[permission] = androidPermissionGranted(permission) ? "granted" : "denied";
-        return Promise.resolve(out);
-      },
-      shouldShowRequestPermissionRationale: () => Promise.resolve(false),
-      getConstants: () => ({}),
-    };
-    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
-    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
-    return mod;
+  // RN P3 native specs (rn-p3.js): Vibration, ToastAndroid,
+  // AccessibilityInfo, AccessibilityManager, I18nManager,
+  // DeviceEventManager, PermissionsAndroid — real SevynOS
+  // mappings, replacing the loud unknown-module proxy / null
+  // optional fallback these specs had. PermissionsAndroid maps
+  // Android names to manifest grants (camera/microphone/location/
+  // notifications/photos/bluetooth/calendar/contacts); unmapped
+  // permissions are denied, never faked.
+  const p3 = require("./rn-p3.js").specialTurboModule(name);
+  if (p3) {
+    Object.defineProperty(p3, "exportedMethods", { value: {}, enumerable: false });
+    Object.defineProperty(p3, "modulesConstants", { value: {}, enumerable: false });
+    return p3;
   }
   if (name === "Appearance") {
     // Appearance (header-dark fix): the vendored real Appearance
