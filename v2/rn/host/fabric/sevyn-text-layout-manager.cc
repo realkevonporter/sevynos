@@ -454,14 +454,14 @@ SevynTextLayoutManager::paintLines(
       out.x = avail / 2;
     else if (align == Align::Right || align == Align::End)
       out.x = avail;
-    for (auto& att : out.attachments)
-      att.x += out.x;
     else if (align == Align::Justified && li + 1 < lines.size() &&
              out.segments.size() > 1 && avail > 0) {
       float gap = avail / (float)(out.segments.size() - 1);
       for (size_t si = 1; si < out.segments.size(); si++)
         out.segments[si].x += gap * (float)si;
     }
+    for (auto& att : out.attachments)
+      att.x += out.x;
     result.push_back(out);
     y += line.height;
   }
