@@ -26,12 +26,16 @@ Coverage:
   shape ("ok bytes=<n> sha256=<hex> path=<path>"), sha256 matches,
   parent dir created when missing, no temp file left behind;
   404 / untrusted-cert downloads fail with no file and no partial;
+- staged transport: stage-append/stage-read/stage-clear base64
+  chunks, fetch --data-stage/--out-stage exact binary (NUL,
+  >64 KiB both ways), stage-read-file, bad stage id refused;
 - usage errors: fetch without --method, download without --out,
   unsupported scheme; help lists the download verb.
 
 Run: python3 v2/update/test-net-tls.py
 Exit 0 = all checks pass.
 """
+import base64
 import hashlib
 import json
 import os
@@ -135,13 +139,18 @@ class MockStore(BaseHTTPRequestHandler):
             self._send(200, BIG, ctype="application/octet-stream")
         elif self.path == "/big-chunked":
             self._send_chunked(200, BIG)
+        elif self.path == "/big-bin":
+            self._send(200, bytes((i * 7) % 256 for i in range(150000)),
+                       ctype="application/octet-stream")
         else:
             self._send(404, b"{}")
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n) if n else b""
-        if self.path == "/echo":
+        if self.path == "/echo-bin":
+            self._send(200, body, ctype="application/octet-stream")
+        elif self.path == "/echo":
             self._send(200, json.dumps(
                 {"method": "POST", "body": body.decode()}).encode())
         else:
@@ -412,6 +421,60 @@ def main():
           "TLS certificate verification failed" in r.stderr and
           not dest5.exists(),
           f"rc={r.returncode} err={r.stderr[:160]}")
+
+
+    # --- staged-file transport (exact binary, >64 KiB) ---------------
+    stage_env = {"SEVYN_NET_STAGE_DIR": str(tmp / "stage")}
+    payload = bytes((i * 13) % 256 for i in range(200000))  # NULs incl.
+    ok = True
+    for off in range(0, len(payload), 24576):
+        chunk = base64.b64encode(payload[off:off + 24576]).decode()
+        r = run(binary, ["net", "stage-append", "req-1", chunk],
+                extra_env=stage_env)
+        ok = ok and r.returncode == 0
+    check("stage: append chunks ok", ok)
+    r = run(binary, ["net", "fetch", "--method", "POST",
+                     f"{http}/echo-bin", "--data-stage", "req-1",
+                     "--out-stage", "resp-1"], extra_env=stage_env)
+    check("stage: fetch --data-stage/--out-stage exit 0 + receipt",
+          r.returncode == 0 and r.stdout.startswith("200\n") and
+          "bytes=200000" in r.stdout,
+          f"rc={r.returncode} out={r.stdout[:160]} err={r.stderr[:160]}")
+    got = b""
+    total = None
+    while total is None or len(got) < total:
+        r = run(binary, ["net", "stage-read", "resp-1",
+                         str(len(got)), "32768"], extra_env=stage_env)
+        head, _, b64 = r.stdout.partition("\n")
+        total = int(head.split("=")[1])
+        got += base64.b64decode(b64.strip())
+    check("stage: echoed binary exact (NUL, 200 KB)", got == payload)
+    r = run(binary, ["net", "fetch", "--method", "GET",
+                     f"{http}/big-bin", "--out-stage", "resp-2"],
+            extra_env=stage_env)
+    staged_file = tmp / "stage" / "resp-2.bin"
+    check("stage: big binary response staged exact",
+          r.returncode == 0 and staged_file.exists() and
+          staged_file.read_bytes() ==
+          bytes((i * 7) % 256 for i in range(150000)),
+          f"rc={r.returncode} err={r.stderr[:160]}")
+    src = tmp / "photo.jpg"
+    src.write_bytes(b"\xff\xd8\x00\x01" * 10000)
+    import urllib.parse
+    r = run(binary, ["net", "stage-read-file",
+                     urllib.parse.quote(str(src), safe=""), "0", "32768"],
+            extra_env=stage_env)
+    head, _, b64 = r.stdout.partition("\n")
+    check("stage: stage-read-file exact chunk + total",
+          r.returncode == 0 and head == "bytes=40000" and
+          base64.b64decode(b64.strip()) == src.read_bytes()[:32768],
+          f"rc={r.returncode} head={head} err={r.stderr[:120]}")
+    r = run(binary, ["net", "stage-clear", "resp-1"], extra_env=stage_env)
+    check("stage: clear removes staged file",
+          r.returncode == 0 and not (tmp / "stage" / "resp-1.bin").exists())
+    r = run(binary, ["net", "stage-append", "../evil", "AAAA"],
+            extra_env=stage_env)
+    check("stage: path-traversal id refused", r.returncode == 1)
 
     # --- usage errors ------------------------------------------------
     r = run(binary, ["net", "fetch", f"{http}/catalog.json"])

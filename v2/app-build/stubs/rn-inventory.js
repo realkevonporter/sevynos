@@ -523,7 +523,7 @@ const TURBO_SPECS = {
   Networking: {
     status: "partial",
     limits:
-      "P2 env fetch/XHR binary/Abort/Headers; CLI transport 64KiB, no NUL, binary response UTF-8-bound",
+      "P2 env fetch/XHR binary/Abort/Headers; staged-file CLI transport exact binary both ways (64MiB cap), FormData {uri} file upload; no streaming body/progress, redirect final URL unreported",
   },
   PermissionsAndroid: {
     optional: true,

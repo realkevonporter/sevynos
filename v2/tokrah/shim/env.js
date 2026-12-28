@@ -669,21 +669,17 @@
   // binary; a string body with bodyEncoding:"latin1" is read as one
   // byte per char code, any other string as UTF-8 text.
   //
-  // Host transport limits (checked against `sevyn net fetch` in
-  // v2/update/sevyn.c, 2026-12-27): the CLI percent-decodes --data
-  // into a 64 KiB buffer and sends strlen(body) bytes, so request
-  // bytes travel percent-encoded exactly EXCEPT a NUL byte, which
-  // would silently truncate the body — execRequest rejects NUL and
-  // over-64 KiB bodies loudly instead. The reply is
-  // "<status>\n<headers-json>\n<body>" printed with printf("%s"),
-  // capped at 64 KiB, and the exec bridge hands JS a UTF-8-decoded
-  // string: a response body therefore survives exactly only when it
-  // is valid UTF-8 with no NUL (arrayBuffer() re-encodes it), and
-  // the CLI follows redirects internally without reporting the
-  // final URL, so Response.url/redirected reflect the request URL
-  // on the host. True binary download stays `sevyn net download`.
-  // The Node harness (__sevynHttpRequest) returns a UTF-8 string
-  // body today; it may return a Uint8Array for exact binary.
+  // Host transport: `sevyn net fetch` through the exec bridge.
+  // Small NUL-free request bodies ride --data percent-encoded;
+  // large/binary request bodies and every response stage through
+  // files (stage-append/stage-read base64 chunks, fetch
+  // --data-stage/--out-stage), so exact bytes — NUL included,
+  // multi-MB included — survive both directions. The CLI follows
+  // redirects internally without reporting the final URL, so
+  // Response.url/redirected reflect the request URL on the host.
+  // Staged cap is 64 MiB each way (CLI-enforced, loud over it).
+  // The Node harness (__sevynHttpRequest) may return a Uint8Array
+  // body / bodyBytes for exact binary.
 
   function utf8Encode(str) {
     const s = String(str);
@@ -1172,7 +1168,7 @@
           throw domError(
             "FormData file {uri:" +
               JSON.stringify(value._rnFile.uri) +
-              "} cannot be uploaded: env transport has no file-read path",
+              "} cannot be uploaded here: resolve it through fetch/XHR (no file-read path in a sync Request body)",
             "NotSupportedError",
           );
         if (value instanceof SevynBlob) {
@@ -1416,6 +1412,194 @@
   // (held open ~5 s by the server ping) would starve the app.
   // execAsync runs the CLI on a worker thread and resolves on the
   // main loop. Falls back to the synchronous exec on older hosts.
+
+  // ---- staged-file transport ---------------------------------------
+  // Exact binary / large bodies stage through files via the CLI
+  // (sevyn net stage-append/stage-read/stage-clear, fetch
+  // --data-stage/--out-stage): base64 chunks of 24 KiB raw bytes
+  // stay inside the 64 KiB exec bridge, NUL and multi-MB bodies
+  // travel byte-exact, and the response is read back as exact
+  // bytes (never UTF-8-mangled). Small text requests keep the
+  // one-exec --data fast path only when the body fits and has no
+  // NUL — but the response always stages, because its size and
+  // binary-ness are unknown before it arrives.
+  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function b64Encode(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const left = bytes.length - i;
+      let v = bytes[i] << 16;
+      if (left > 1) v |= bytes[i + 1] << 8;
+      if (left > 2) v |= bytes[i + 2];
+      out += B64[(v >> 18) & 63] + B64[(v >> 12) & 63];
+      out += left > 1 ? B64[(v >> 6) & 63] : "=";
+      out += left > 2 ? B64[v & 63] : "=";
+    }
+    return out;
+  }
+  function b64Decode(text) {
+    const clean = String(text).replace(/\s+/g, "");
+    const bytes = [];
+    for (let i = 0; i + 4 <= clean.length; i += 4) {
+      const pad = clean[i + 3] === "=" ? (clean[i + 2] === "=" ? 2 : 1) : 0;
+      let v = 0;
+      for (let j = 0; j < 4; j++) {
+        const idx = clean[i + j] === "=" ? 0 : B64.indexOf(clean[i + j]);
+        if (idx < 0) throw new Error("net stage: bad base64 from CLI");
+        v = (v << 6) | idx;
+      }
+      bytes.push((v >> 16) & 255);
+      if (pad < 2) bytes.push((v >> 8) & 255);
+      if (pad < 1) bytes.push(v & 255);
+    }
+    return new Uint8Array(bytes);
+  }
+  let stageCounter = 0;
+  function stageId() {
+    stageCounter++;
+    return (
+      "s" +
+      Date.now().toString(36) +
+      "-" +
+      stageCounter.toString(36) +
+      "-" +
+      Math.floor(Math.random() * 0xffffffff).toString(36)
+    );
+  }
+  function runCli(cmdline) {
+    const run = typeof Sevyn.execAsync === "function" ? Sevyn.execAsync : Sevyn.exec;
+    return Promise.resolve(run(cmdline)).then(function (raw) {
+      const text = String(raw);
+      const nl = text.indexOf("\n");
+      if (nl < 0) throw new Error("net fetch failed: " + text.slice(0, 120));
+      const exitCode = parseInt(text.slice(0, nl), 10);
+      if (Number.isNaN(exitCode))
+        throw new Error("net fetch failed: " + text.slice(0, 120));
+      const rest = text.slice(nl + 1);
+      if (exitCode !== 0)
+        throw new Error(
+          "net fetch failed (exit " + exitCode + "): " + rest.slice(0, 200),
+        );
+      return rest;
+    });
+  }
+  function stageClear(id) {
+    // Fire-and-forget: ids are unique, a leftover staged file is
+    // reaped by the next clear of the same id (never reused).
+    try {
+      runCli("sevyn net stage-clear " + id).catch(function () {});
+    } catch (e) {}
+  }
+  function stageAppendAll(id, bytes) {
+    let chain = Promise.resolve();
+    for (let off = 0; off < bytes.length; off += 24576) {
+      const chunk = bytes.subarray(off, Math.min(bytes.length, off + 24576));
+      chain = chain.then(function () {
+        return runCli("sevyn net stage-append " + id + " " + b64Encode(chunk));
+      });
+    }
+    return chain;
+  }
+  // Read a staged file (stage-read) or any file (stage-read-file
+  // with a percent-encoded absolute path) back as exact bytes.
+  function stageReadAll(readCmd) {
+    const parts = [];
+    let total = null;
+    const step = function (off) {
+      return runCli(readCmd + " " + off + " 32768").then(function (rest) {
+        const nl = rest.indexOf("\n");
+        const head = nl >= 0 ? rest.slice(0, nl) : rest;
+        const m = /^bytes=(\d+)$/.exec(head.trim());
+        if (!m) throw new Error("net stage: bad stage-read reply");
+        total = parseInt(m[1], 10);
+        const chunk = b64Decode(nl >= 0 ? rest.slice(nl + 1) : "");
+        if (chunk.length) parts.push(chunk);
+        const have = off + chunk.length;
+        if (have < total) {
+          if (chunk.length === 0) throw new Error("net stage: staged file truncated");
+          return step(have);
+        }
+        return concatBytes(parts);
+      });
+    };
+    return step(0);
+  }
+  // RN FormData {uri,name,type} file parts: read the file exact
+  // (host stage-read-file chunks; harness __sevynReadFileBytes)
+  // and swap in a Blob part so serializeFormData stays sync.
+  function formDataNeedsFiles(body) {
+    return (
+      body instanceof SevynFormData &&
+      body._entries.some(function (e) {
+        return e[1] && e[1]._rnFile;
+      })
+    );
+  }
+  function readUriFile(uri) {
+    let path = String(uri);
+    if (path.indexOf("file://") === 0) {
+      path = path.slice(7);
+      try {
+        path = decodeURIComponent(path);
+      } catch (e) {}
+    }
+    if (typeof globalThis.__sevynReadFileBytes === "function")
+      return Promise.resolve(globalThis.__sevynReadFileBytes(path)).then(function (b) {
+        return ArrayBuffer.isView(b) ? copyBytes(viewBytes(b)) : new Uint8Array(b);
+      });
+    if (
+      typeof Sevyn === "undefined" ||
+      (typeof Sevyn.exec !== "function" && typeof Sevyn.execAsync !== "function")
+    )
+      return Promise.reject(
+        domError(
+          "FormData file {uri:" +
+            JSON.stringify(uri) +
+            "} cannot be uploaded: no file-read path on this host",
+          "NotSupportedError",
+        ),
+      );
+    if (path[0] !== "/")
+      return Promise.reject(
+        domError(
+          "FormData file {uri:" +
+            JSON.stringify(uri) +
+            "} cannot be uploaded: uri is not an absolute file path",
+          "NotSupportedError",
+        ),
+      );
+    return stageReadAll("sevyn net stage-read-file " + encodeURIComponent(path));
+  }
+  function resolveFormDataFiles(body) {
+    const out = new SevynFormData();
+    let chain = Promise.resolve();
+    for (const entry of body._entries) {
+      const name = entry[0];
+      const value = entry[1];
+      if (value && value._rnFile) {
+        const file = value._rnFile;
+        chain = chain.then(function () {
+          return readUriFile(file.uri).then(function (bytes) {
+            const blob = new SevynBlob([], {
+              type: file.type || "application/octet-stream",
+            });
+            blob._bytes = bytes;
+            blob.size = bytes.length;
+            blob.name = file.name || String(file.uri).split("/").pop() || "file";
+            out.append(name, blob, blob.name);
+          });
+        });
+      } else {
+        chain = chain.then(function () {
+          out.append(name, value);
+        });
+      }
+    }
+    return chain.then(function () {
+      return out;
+    });
+  }
+
   function percentEncodeBytes(bytes) {
     let out = "";
     for (let i = 0; i < bytes.length; i++) {
@@ -1440,33 +1624,23 @@
         // Plain promise chain, not async/await: app-build/env.js is
         // emitted verbatim by Metro and the preset rewrites async
         // into a bare @babel/runtime/helpers require.
-        let p;
-        try {
-          // The exec bridge splits on whitespace with no quoting, so
-          // header values and the body travel percent-encoded (the
-          // CLI decodes %XX in --header values and --data). Binary
-          // bodies percent-encode byte-for-byte; the CLI then sends
-          // strlen(body) bytes, so NUL / over-64 KiB bodies are
-          // rejected here instead of truncating silently.
-          let dataArg = null;
-          if (body != null) {
-            const bytes = typeof body === "string" ? utf8Encode(body) : body;
-            if (bytes.length > 65535)
-              throw new Error(
-                "net fetch failed: request body over the CLI 64 KiB limit (" +
-                  bytes.length +
-                  " bytes)",
-              );
-            for (let i = 0; i < bytes.length; i++)
-              if (bytes[i] === 0)
-                throw new Error(
-                  "net fetch failed: request body contains a NUL byte, which the CLI transport cannot carry (strlen body)",
-                );
-            dataArg =
-              typeof body === "string"
-                ? encodeURIComponent(body)
-                : percentEncodeBytes(bytes);
-          }
+        const bytes =
+          body == null ? null : typeof body === "string" ? utf8Encode(body) : body;
+        const hasNul =
+          bytes != null &&
+          bytes.some(function (b) {
+            return b === 0;
+          });
+        // Fast path: small NUL-free body rides --data percent-
+        // encoded in the fetch exec itself. Anything else stages.
+        const stageRequest = bytes != null && (bytes.length > 24576 || hasNul);
+        const reqId = stageRequest ? stageId() : null;
+        const respId = stageId();
+        const cleanup = function () {
+          if (reqId) stageClear(reqId);
+          stageClear(respId);
+        };
+        const doFetch = function () {
           const args = [
             "sevyn",
             "net",
@@ -1477,71 +1651,52 @@
           ];
           for (const k of Object.keys(headers || {}))
             args.push("--header", k + ":" + encodeURIComponent(headers[k]));
-          if (dataArg != null) args.push("--data", dataArg);
-          const run =
-            typeof Sevyn.execAsync === "function" ? Sevyn.execAsync : Sevyn.exec;
-          p = run(args.join(" "));
-        } catch (e) {
-          reject(e);
-          return;
-        }
-        // `run` returns a Promise (execAsync) or a plain string
-        // (the synchronous exec fallback).
-        Promise.resolve(p).then(
-          (raw) => {
-            // The exec bridge prefixes the CLI's output with its own
-            // "<exit-code>\n" line, so raw is
-            // "<exit-code>\n<http-status>\n<headers-json>\n<body>".
-            const nl = raw.indexOf("\n");
-            if (nl < 0) {
-              reject(new Error("net fetch failed: " + raw.slice(0, 120)));
-              return;
-            }
-            const exitCode = parseInt(raw.slice(0, nl), 10);
-            if (Number.isNaN(exitCode)) {
-              reject(new Error("net fetch failed: " + raw.slice(0, 120)));
-              return;
-            }
-            if (exitCode !== 0) {
-              reject(
-                new Error(
-                  "net fetch failed (exit " +
-                    exitCode +
-                    "): " +
-                    raw.slice(nl + 1, nl + 121),
-                ),
-              );
-              return;
-            }
-            const rest = raw.slice(nl + 1);
-            const nl2 = rest.indexOf("\n");
-            if (nl2 < 0) {
-              reject(new Error("net fetch failed: no status line"));
-              return;
-            }
-            const status = parseInt(rest.slice(0, nl2), 10);
-            if (Number.isNaN(status)) {
-              reject(new Error("net fetch failed: bad status: " + rest.slice(0, 120)));
-              return;
-            }
-            const rest2 = rest.slice(nl2 + 1);
-            const nl3 = rest2.indexOf("\n");
+          if (stageRequest) args.push("--data-stage", reqId);
+          else if (body != null)
+            args.push(
+              "--data",
+              typeof body === "string"
+                ? encodeURIComponent(body)
+                : percentEncodeBytes(bytes),
+            );
+          args.push("--out-stage", respId);
+          return runCli(args.join(" "));
+        };
+        const start = stageRequest
+          ? stageAppendAll(reqId, bytes).then(doFetch)
+          : doFetch();
+        start
+          .then(function (rest) {
+            const nl = rest.indexOf("\n");
+            if (nl < 0) throw new Error("net fetch failed: no status line");
+            const status = parseInt(rest.slice(0, nl), 10);
+            if (Number.isNaN(status))
+              throw new Error("net fetch failed: bad status: " + rest.slice(0, 120));
+            const rest2 = rest.slice(nl + 1);
+            const nl2 = rest2.indexOf("\n");
             let respHeaders = {};
-            let respBody = rest2;
-            if (nl3 >= 0) {
+            if (nl2 >= 0) {
               try {
-                respHeaders = JSON.parse(rest2.slice(0, nl3));
+                respHeaders = JSON.parse(rest2.slice(0, nl2));
               } catch (e) {
                 respHeaders = {};
               }
-              respBody = rest2.slice(nl3 + 1);
             }
-            resolve({ status: status, headers: respHeaders, body: respBody });
-          },
-          (e) => {
+            return stageReadAll("sevyn net stage-read " + respId).then(
+              function (respBytes) {
+                cleanup();
+                resolve({
+                  status: status,
+                  headers: respHeaders,
+                  bodyBytes: respBytes,
+                });
+              },
+            );
+          })
+          .catch(function (e) {
+            cleanup();
             reject(e);
-          },
-        );
+          });
       }, 0);
     });
   }
@@ -1705,6 +1860,29 @@
   SevynXHR.prototype.send = function (body) {
     if (this.readyState !== 1 || this._sent)
       throw domError("send() requires an opened, unsent request", "InvalidStateError");
+    if (formDataNeedsFiles(body)) {
+      this._sent = true;
+      const xhrSelf = this;
+      const xhrSendId = ++this._sendId;
+      resolveFormDataFiles(body).then(
+        function (resolved) {
+          if (xhrSendId !== xhrSelf._sendId) return;
+          xhrSelf._sent = false;
+          xhrSelf.send(resolved);
+        },
+        function (e) {
+          if (xhrSendId !== xhrSelf._sendId) return;
+          xhrSelf._sent = false;
+          xhrSelf.status = 0;
+          xhrSelf._setState(4);
+          xhrSelf._emit("error", e instanceof Error ? e : new Error(String(e)));
+          emitEvent(xhrSelf.upload, "error");
+          xhrSelf._emit("loadend");
+          emitEvent(xhrSelf.upload, "loadend");
+        },
+      );
+      return;
+    }
     this._sent = true;
     const self = this;
     const sendId = ++this._sendId;
@@ -2022,6 +2200,14 @@
     return response;
   };
   function sevynFetch(input, init) {
+    if (init && formDataNeedsFiles(init.body)) {
+      return resolveFormDataFiles(init.body).then(function (resolved) {
+        const nextInit = {};
+        for (const k of Object.keys(init)) nextInit[k] = init[k];
+        nextInit.body = resolved;
+        return sevynFetch(input, nextInit);
+      });
+    }
     let request;
     try {
       request = new SevynRequest(input, init);

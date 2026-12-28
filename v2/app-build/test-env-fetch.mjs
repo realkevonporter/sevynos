@@ -6,7 +6,8 @@
 // XMLHttpRequest globals, so the Sevyn implementations install, and
 // a mocked transport: __sevynHttpRequest for the harness path, plus
 // a Sevyn.execAsync mock for the `sevyn net fetch` CLI path
-// (percent-encoded binary, NUL rejection).
+// (staged-file transport: stage-append/stage-read base64 chunks,
+// --data-stage/--out-stage, exact binary both ways).
 //
 // Run: node v2/app-build/test-env-fetch.mjs
 import { readFileSync } from "node:fs";
@@ -44,6 +45,10 @@ async function runSuite(file) {
   const calls = [];
   let handler = () => Promise.resolve({ status: 200, headers: {}, body: "{}" });
   const env = loadEnv(file, {
+    __sevynReadFileBytes: (path) =>
+      path === "/tmp/x.jpg"
+        ? Promise.resolve(new Uint8Array([0xff, 0xd8, 0x00, 0x01]))
+        : Promise.reject(new Error("no such file: " + path)),
     __sevynHttpRequest: (method, url, headers, body) => {
       calls.push({ method, url, headers, body });
       return handler(method, url, headers, body);
@@ -304,13 +309,29 @@ async function runSuite(file) {
   );
   const rnForm = new FormData();
   rnForm.append("photo", { uri: "file:///tmp/x.jpg", name: "x.jpg", type: "image/jpeg" });
-  let rnThrew = false;
-  await fetch("https://example.test/form", { method: "POST", body: rnForm }).catch(
-    (e) => {
-      rnThrew = /no file-read path/.test(String(e && e.message));
+  handler = () => Promise.resolve({ status: 200, headers: {}, body: "" });
+  await fetch("https://example.test/form", { method: "POST", body: rnForm });
+  const rnText = latin1(calls.at(-1).body);
+  check(
+    "FormData RN {uri} file uploads exact bytes",
+    rnText.includes(
+      'name="photo"; filename="x.jpg"\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\x00\x01\r\n',
+    ),
+    JSON.stringify(rnText),
+  );
+  const badForm = new FormData();
+  badForm.append("photo", {
+    uri: "file:///tmp/missing.jpg",
+    name: "m.jpg",
+    type: "image/jpeg",
+  });
+  let badThrew = false;
+  await fetch("https://example.test/form", { method: "POST", body: badForm }).catch(
+    () => {
+      badThrew = true;
     },
   );
-  check("FormData RN {uri} file rejects honestly", rnThrew);
+  check("FormData RN {uri} missing file rejects", badThrew);
 
   // URLSearchParams body
   await fetch("https://example.test/search", {
@@ -544,7 +565,11 @@ async function runSuite(file) {
   }
 
   // ---- CLI transport (Sevyn.execAsync, no __sevynHttpRequest) --------
+  // Mock CLI implementing the staged-file protocol in memory.
   const cliCalls = [];
+  const staged = new Map();
+  let cliResponse = Buffer.from("héllo", "utf8");
+  let cliStatus = 200;
   const cliEnv = loadEnv(file, {
     Sevyn: {
       log() {},
@@ -553,7 +578,47 @@ async function runSuite(file) {
       },
       execAsync(cmdline) {
         cliCalls.push(cmdline);
-        return Promise.resolve('0\n200\n{"content-type":"text/plain"}\nhéllo');
+        const parts = cmdline.split(" ");
+        const verb = parts[2];
+        if (verb === "stage-append") {
+          const prev = staged.get(parts[3]) || Buffer.alloc(0);
+          staged.set(parts[3], Buffer.concat([prev, Buffer.from(parts[4], "base64")]));
+          return Promise.resolve("0\nok bytes=" + staged.get(parts[3]).length + "\n");
+        }
+        if (verb === "stage-read" || verb === "stage-read-file") {
+          let data;
+          if (verb === "stage-read") data = staged.get(parts[3]) || Buffer.alloc(0);
+          else {
+            const path = decodeURIComponent(parts[3]);
+            if (path !== "/tmp/x.jpg")
+              return Promise.resolve(
+                "1\nerror: net stage-read: cannot open " + path + "\n",
+              );
+            data = Buffer.from([0xff, 0xd8, 0x00, 0x01]);
+          }
+          const off = Number(parts[4]);
+          const len = Number(parts[5]);
+          const chunk = data.subarray(off, off + len);
+          return Promise.resolve(
+            "0\nbytes=" + data.length + "\n" + chunk.toString("base64") + "\n",
+          );
+        }
+        if (verb === "stage-clear") {
+          staged.delete(parts[3]);
+          return Promise.resolve("0\nok\n");
+        }
+        if (verb === "fetch") {
+          const outIdx = parts.indexOf("--out-stage");
+          if (outIdx >= 0) staged.set(parts[outIdx + 1], cliResponse);
+          return Promise.resolve(
+            "0\n" +
+              cliStatus +
+              '\n{"content-type":"text/plain"}\nbytes=' +
+              cliResponse.length +
+              " path=/stage\n",
+          );
+        }
+        return Promise.resolve("1\nerror: unknown verb\n");
       },
     },
   });
@@ -567,31 +632,61 @@ async function runSuite(file) {
     (await cliRes.text()) === "héllo" && cliRes.status === 200,
   );
   check(
-    "CLI binary body percent-encoded byte-exact",
-    cliCalls.at(-1).includes("--data A%80%FF%20") &&
-      cliCalls.at(-1).includes("--header x-a:b%20c"),
-    cliCalls.at(-1),
+    "CLI small binary body percent-encoded byte-exact",
+    cliCalls.some(
+      (c) => c.includes("--data A%80%FF%20") && c.includes("--header x-a:b%20c"),
+    ),
+    cliCalls.join(" | "),
   );
-  let nulRejected = false;
-  await cliEnv
-    .fetch("https://example.test/cli", {
-      method: "POST",
-      body: new Uint8Array([1, 0, 2]),
-    })
-    .catch((e) => {
-      nulRejected = /NUL/.test(String(e && e.message));
-    });
-  check("CLI NUL body rejects instead of truncating", nulRejected);
-  let bigRejected = false;
-  await cliEnv
-    .fetch("https://example.test/cli", {
-      method: "POST",
-      body: "x".repeat(70000),
-    })
-    .catch((e) => {
-      bigRejected = /64 KiB/.test(String(e && e.message));
-    });
-  check("CLI over-64KiB body rejects", bigRejected);
+  // NUL body stages byte-exact instead of rejecting/truncating.
+  cliCalls.length = 0;
+  const nulBody = new Uint8Array([1, 0, 2, 0, 255]);
+  await cliEnv.fetch("https://example.test/cli", { method: "POST", body: nulBody });
+  const nulFetch = cliCalls.find((c) => c.includes(" net fetch "));
+  const nulStageId = /--data-stage (\S+)/.exec(nulFetch || "")?.[1];
+  check(
+    "CLI NUL body staged byte-exact",
+    !!nulStageId &&
+      cliCalls.some((c) => c.startsWith("sevyn net stage-append " + nulStageId + " ")),
+    cliCalls.join(" | "),
+  );
+  // Large body (>64 KiB, with NULs) stages in chunks.
+  const bigBody = new Uint8Array(200000);
+  for (let i = 0; i < bigBody.length; i++) bigBody[i] = i % 251;
+  let appended = 0;
+  const origPush = cliCalls.push.bind(cliCalls);
+  await cliEnv.fetch("https://example.test/cli", { method: "POST", body: bigBody });
+  const appends = cliCalls.filter((c) => c.includes("stage-append"));
+  check(
+    "CLI over-64KiB body staged in chunks",
+    appends.length >= 8,
+    String(appends.length),
+  );
+  void appended;
+  void origPush;
+  // Large binary response reads back exact (NUL + invalid UTF-8).
+  cliResponse = Buffer.alloc(150000);
+  for (let i = 0; i < cliResponse.length; i++) cliResponse[i] = (i * 7) % 256;
+  const bigRes = await cliEnv.fetch("https://example.test/big");
+  const bigBytes = new Uint8Array(await bigRes.arrayBuffer());
+  check(
+    "CLI large binary response exact",
+    bigBytes.length === 150000 && bigBytes.every((b, i) => b === (i * 7) % 256),
+  );
+  // FormData {uri} over the CLI file-read path.
+  cliResponse = Buffer.from("ok");
+  const cliForm = new cliEnv.FormData();
+  cliForm.append("photo", {
+    uri: "file:///tmp/x.jpg",
+    name: "x.jpg",
+    type: "image/jpeg",
+  });
+  await cliEnv.fetch("https://example.test/form", { method: "POST", body: cliForm });
+  check(
+    "CLI FormData {uri} reads file via stage-read-file",
+    cliCalls.some((c) => c.startsWith("sevyn net stage-read-file ")),
+    cliCalls.slice(-6).join(" | "),
+  );
 }
 
 for (const file of ENV_FILES) await runSuite(file);
