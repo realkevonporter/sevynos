@@ -149,7 +149,15 @@
 // focus list for keyboard activation. ScrollView scrolls via
 // scrollBy/scrollTo, driven by wheel/trackpad axis events from the
 // host (Wayland onPointerAxis -> dispatchScroll -> scrollAt) and by
-// the headless `scroll` input lines.
+// the headless `scroll` input lines. A multiline TextInput is its
+// own vertical scroll container (Notes scroll layer 2 — Notes is a
+// reconciler app, so the Fabric host fix in #816 never ran for it):
+// wheel/trackpad over it scrolls its wrapped text (scrollAt's
+// innermost candidate, falling through to an enclosing ScrollView
+// at its edge), a drag-select past its top/bottom edge autoscrolls,
+// and typing/Enter/arrows reveal the caret. Its measure clamps to
+// the Yoga height constraint, so a flex:1 editor keeps the frame
+// its parent gave it instead of growing to the note's full height.
 
 const Reconciler = require("react-reconciler");
 const { tokens } = require("./tokens");
@@ -449,18 +457,31 @@ function installTextInputMeasure(inst) {
     const wrapped = multiline ? wrapMultiline(display, font, maxW) : display;
     const lines = multiline ? wrapped.split("\n").length : 1;
     const m = measureFont(display, font, 0);
-    // A multiline input measured at-most sizes to its longest wrapped
-    // line, not its unwrapped width — the same measure contract as
-    // Text. A single-line input sizes to its full text, as before.
+    // A multiline input sizes to its longest wrapped line, not its
+    // unwrapped width — the same measure contract as Text. With no
+    // width constraint the wrapped lines are the logical (\n) lines;
+    // the old code returned the whole note's concatenated width
+    // there. A single-line input sizes to its full text, as before.
     let width = m.width;
-    if (multiline && maxW > 0) {
+    if (multiline) {
       width = 0;
       for (const line of wrapped.split("\n")) {
         width = Math.max(width, measureFont(line, font, 0).width);
       }
     }
     if (wm === 1) width = w;
-    return { width, height: font.lineHeight * lines };
+    else if (wm === 2) width = Math.min(width, w);
+    // Clamp to the height constraint (Notes scroll layer 2): the
+    // measure used to ignore h/hm and always report the full
+    // wrapped height, so a flex:1 multiline editor could grow its
+    // frame to the note's content height instead of keeping the
+    // bounded frame its parent gave it — and a field whose frame
+    // IS its content has nothing to scroll (maxOffset 0). Exactly
+    // returns the constraint; at-most caps the intrinsic height.
+    let height = font.lineHeight * lines;
+    if (hm === 1) height = h;
+    else if (hm === 2) height = Math.min(height, h);
+    return { width, height };
   });
 }
 
@@ -1334,11 +1355,43 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // content box, never flush against the well's border and never
     // past it. Multiline wraps at the content width; single-line
     // scrolls horizontally so the caret stays visible.
-    const { padL, padR } = textInputPadding(inst);
+    const { padL, padR, padT, padB } = textInputPadding(inst);
     const contentX = x + padL;
     const contentW = Math.max(0, w - padL - padR);
     const scrollX = textInputScrollX(inst, contentW);
     const display = multiline ? wrapMultiline(drawn, font, contentW) : drawn;
+    // Multiline vertical scroll (Notes scroll layer 2): the field
+    // is its own scroll container. scrollY is the instance offset
+    // scrollAt writes on wheel/trackpad; paint clamps it to the
+    // content and reveals the caret when an edit/caret move asked
+    // (requestCaretReveal — never on a wheel scroll, so reading
+    // away from the caret sticks). An external value change keeps
+    // the offset (clamped): a toolbar edit must not jump to the
+    // top — an app that swaps documents keys the field by session
+    // (Notes does) to start the new one at the top. Single-line
+    // fields keep their horizontal scroll and top-aligned paint
+    // exactly as before (padT/padB only inset the multiline
+    // viewport).
+    let ml = null;
+    let scrollY = 0;
+    if (multiline) {
+      ml = multilineTextMetrics(inst, w, h);
+      inst.contentWidth = w;
+      inst.contentHeight = ml.contentH + padT + padB;
+      scrollY = Math.max(0, Math.min(ml.maxOffset, inst.scrollY || 0));
+      if (inst._mlRevealCaret) {
+        inst._mlRevealCaret = false;
+        const row = caretRowInLines(ml.lines, caretOffsetFor(inst));
+        const top = row * ml.lineHeight;
+        const bottom = top + ml.lineHeight;
+        if (top < scrollY) scrollY = top;
+        else if (bottom > scrollY + ml.viewportH)
+          scrollY = bottom - ml.viewportH;
+        scrollY = Math.max(0, Math.min(ml.maxOffset, scrollY));
+      }
+      inst.scrollY = scrollY;
+    }
+    const textTop = multiline ? y + padT - scrollY : y;
     // Hit rect (background or transparent) so a click focuses the input.
     ops.push({
       type: "rect",
@@ -1354,7 +1407,11 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // single-line text must scroll inside the well, never paint past
     // it (the old code drew un-wrapped from the node's left edge with
     // no clip, so it spilled over the well's right border).
-    ops.push({ type: "pushClip", x: contentX, y, w: contentW, h });
+    ops.push(
+      multiline
+        ? { type: "pushClip", x: contentX, y: y + padT, w: contentW, h: ml.viewportH }
+        : { type: "pushClip", x: contentX, y, w: contentW, h },
+    );
     // Selection highlight (gap unit 3): the selected range, drawn
     // under the text so the glyphs stay readable — the painter
     // blends the alpha. One rect per visual line the range covers;
@@ -1382,7 +1439,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
           ops.push({
             type: "rect",
             x: contentX + x0 - scrollX,
-            y: y + row * lineH + 1,
+            y: textTop + row * lineH + 1,
             w: Math.max(0, x1 - x0),
             h: Math.max(1, lineH - 2),
             color: "#3b82f680",
@@ -1395,9 +1452,9 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       ops.push({
         type: "text",
         x: contentX - scrollX,
-        y,
+        y: textTop,
         w: contentW,
-        h,
+        h: multiline ? ml.contentH : h,
         text: display,
         fontSize: font.size,
         bold: font.bold,
@@ -1416,16 +1473,15 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     function caretRect(offset, color) {
       const caretText = textInputValueText(inst);
       const lines = visualLines(caretText, font, multiline ? contentW : 0);
-      let line = lines.find((l) => offset >= l.start && offset <= l.end);
-      if (!line) line = lines[lines.length - 1];
-      const row = lines.indexOf(line);
-      const colText = caretText.slice(line.start, offset);
+      const row = caretRowInLines(lines, offset);
+      const line = lines[row];
+      const colText = caretText.slice(line.start, Math.min(offset, line.end));
       const colW = colText ? measureFont(colText, font, 0).width : 0;
       const lineH = font.lineHeight;
       return {
         type: "rect",
         x: contentX + colW - scrollX + 1,
-        y: y + row * lineH + 1,
+        y: textTop + row * lineH + 1,
         w: 2,
         h: Math.max(1, lineH - 2),
         color,
@@ -1444,6 +1500,27 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       ops.push(caretRect(textDropCaret.offset, "#5B5BD6"));
     }
     ops.push({ type: "popClip" });
+    // Scrollbar thumb when the multiline content overflows: the
+    // affordance that there is more below (and where you are in
+    // it), matching the Fabric mount's thumb.
+    if (multiline && ml.maxOffset > 0) {
+      const thumbH = Math.max(
+        24,
+        (ml.viewportH * ml.viewportH) / ml.contentH,
+      );
+      const thumbY =
+        y + padT + (ml.viewportH - thumbH) * (scrollY / ml.maxOffset);
+      ops.push({
+        type: "rect",
+        x: x + w - 6,
+        y: thumbY,
+        w: 4,
+        h: thumbH,
+        radius: 2,
+        color: "#8e8e9388",
+        nodeId: -1,
+      });
+    }
   }
 
   // Focus ring: a thin outline around the focused pressable / input.
@@ -1727,6 +1804,9 @@ function applySelectionProp(inst) {
   if (inst.lastAppliedSelection === key) return;
   inst.lastAppliedSelection = key;
   setSelectionState(inst, sel.end, sel.start);
+  // A find jump must land visible: reveal the match in a
+  // multiline field even though the find field holds focus.
+  requestCaretReveal(inst);
 }
 
 // Move the caret, keeping (or starting) a selection: the anchor is
@@ -1785,6 +1865,7 @@ function applyUndoSnapshot(inst, snap) {
   inst.selectionAnchor = anchor;
   inst.selectionStart = anchor == null ? caret : Math.min(anchor, caret);
   inst.selectionEnd = anchor == null ? caret : Math.max(anchor, caret);
+  requestCaretReveal(inst);
   notifySelectionChange(inst, prev, {
     start: inst.selectionStart,
     end: inst.selectionEnd,
@@ -1877,7 +1958,74 @@ function textInputPadding(inst) {
   const st = flattenStyle(inst.props && inst.props.style);
   const padL = st.paddingLeft || st.paddingHorizontal || st.padding || 0;
   const padR = st.paddingRight || st.paddingHorizontal || st.padding || 0;
-  return { padL, padR };
+  const padT = st.paddingTop || st.paddingVertical || st.padding || 0;
+  const padB = st.paddingBottom || st.paddingVertical || st.padding || 0;
+  return { padL, padR, padT, padB };
+}
+
+function isMultilineInput(inst) {
+  return !!(
+    inst &&
+    inst.type === "TextInput" &&
+    inst.props &&
+    inst.props.multiline
+  );
+}
+
+// Multiline scroll metrics for a frame of w x h (Notes scroll
+// layer 2): the wrapped visual lines at the content width, the
+// viewport height inside the vertical padding, the full content
+// height, and the max scroll offset. Paint, scrollAt, drag
+// autoscroll, and caret reveal all read these, so they can never
+// disagree about how far the field can scroll. The placeholder
+// measures as its one line when the value is empty.
+function multilineTextMetrics(inst, w, h) {
+  const font = fontOf(inst);
+  const { padL, padR, padT, padB } = textInputPadding(inst);
+  const contentW = Math.max(0, w - padL - padR);
+  const viewportH = Math.max(0, h - padT - padB);
+  const value = textInputValue(inst);
+  const shown =
+    !value && inst.props && typeof inst.props.placeholder === "string"
+      ? inst.props.placeholder
+      : textInputValueText(inst);
+  const lines = visualLines(shown, font, contentW);
+  const lineHeight = font.lineHeight;
+  const contentH = lines.length * lineHeight;
+  return {
+    font,
+    padL,
+    padR,
+    padT,
+    padB,
+    contentW,
+    viewportH,
+    lines,
+    lineHeight,
+    contentH,
+    maxOffset: Math.max(0, contentH - viewportH),
+  };
+}
+
+// The visual row the caret paints on: the last line starting at or
+// before the offset (a caret in the wrap space between two lines
+// belongs to the line before it; a caret at a line start is on
+// that line).
+function caretRowInLines(lines, offset) {
+  let row = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].start <= offset) row = i;
+    else break;
+  }
+  return row;
+}
+
+// Ask the next paint to reveal the caret (typing, Enter, arrows,
+// undo, a controlled selection jump). Wheel scrolling never sets
+// this, so reading away from the caret sticks — the paint only
+// follows the caret when an edit or a caret move asked it to.
+function requestCaretReveal(inst) {
+  if (isMultilineInput(inst)) inst._mlRevealCaret = true;
 }
 
 // Horizontal scroll (px) for a single-line input: 0 while the caret
@@ -1917,11 +2065,21 @@ function offsetAtPoint(inst, px, py) {
   const isText = inst.type === "Text";
   const multiline = isText || !!(inst.props && inst.props.multiline);
   const text = isText ? textContent(inst) : textInputValueText(inst);
-  const { padL, padR } = isText ? { padL: 0, padR: 0 } : textInputPadding(inst);
+  const { padL, padR, padT } = isText
+    ? { padL: 0, padR: 0, padT: 0 }
+    : textInputPadding(inst);
   const contentW = Math.max(0, box.width - padL - padR);
   const lines = visualLines(text, font, multiline ? contentW : 0);
   const lineH = font.lineHeight;
-  let row = Math.floor((py - box.y) / lineH);
+  // A multiline field paints inside its vertical padding, shifted
+  // by its scroll offset — the click row must use the same origin
+  // or a click after scrolling lands lines away from the glyph
+  // under the pointer. Single-line/Text keep the frame origin.
+  const originY =
+    !isText && inst.props && inst.props.multiline
+      ? box.y + padT - (inst.scrollY || 0)
+      : box.y;
+  let row = Math.floor((py - originY) / lineH);
   row = Math.max(0, Math.min(lines.length - 1, row));
   const line = lines[row];
   // The glyphs start at the content box's left edge, shifted by the
@@ -2204,6 +2362,9 @@ function textInputChanger(inst) {
     inst.selectionAnchor = null;
     inst.selectionStart = caret;
     inst.selectionEnd = caret;
+    // Typing/Enter/paste/cut keep the caret visible in a
+    // multiline field (the paint reveals it).
+    requestCaretReveal(inst);
     notifySelectionChange(inst, prev, { start: caret, end: caret });
   };
 }
@@ -2420,13 +2581,20 @@ function handleTextInputKey(inst, ev) {
       return true;
     case 103: // Up
     case 108: // Down
+    case 104: // PageUp (multiline: ten visual lines, Fabric parity)
+    case 109: // PageDown
       if (!multiline) {
         // P1 (Terminal history): a single-line input that opts in
         // with onArrowUp/onArrowDown owns the arrow — the app
         // recalls instead of the key being swallowed. Without the
         // prop the key is swallowed exactly as before (the M4
         // behaviour, kept).
-        const arrowCb = ev.key === 103 ? props.onArrowUp : props.onArrowDown;
+        const arrowCb =
+          ev.key === 103
+            ? props.onArrowUp
+            : ev.key === 108
+              ? props.onArrowDown
+              : null;
         if (typeof arrowCb === "function") {
           arrowCb();
           return true;
@@ -2435,12 +2603,21 @@ function handleTextInputKey(inst, ev) {
       if (multiline) {
         const font = fontOf(inst);
         const box = measureBox(inst);
-        const lines = visualLines(textInputValueText(inst), font, box.width);
-        let i = lines.findIndex((l) => offset >= l.start && offset <= l.end);
-        if (i < 0) i = lines.length - 1;
+        // Wrap at the content width the paint uses (padding
+        // insets), not the frame width, or Up/Down rows drift
+        // from the painted rows in a padded editor.
+        const { padL, padR } = textInputPadding(inst);
+        const lines = visualLines(
+          textInputValueText(inst),
+          font,
+          Math.max(0, box.width - padL - padR),
+        );
+        const i = caretRowInLines(lines, offset);
         const col = offset - lines[i].start;
-        const j = ev.key === 103 ? i - 1 : i + 1;
-        if (j >= 0 && j < lines.length) {
+        const delta =
+          ev.key === 103 ? -1 : ev.key === 108 ? 1 : ev.key === 104 ? -10 : 10;
+        const j = Math.max(0, Math.min(lines.length - 1, i + delta));
+        if (j !== i) {
           const target = lines[j];
           const next = Math.min(target.start + col, target.end);
           if (ev.shift) extendCaretTo(inst, next);
@@ -2685,7 +2862,14 @@ function handleKey(ev) {
     }
   }
   if (focusedInstance && focusedInstance.type === "TextInput") {
+    const caretBefore = caretOffsetFor(focusedInstance);
     if (handleTextInputKey(focusedInstance, ev)) {
+      // A keyboard caret move (arrows/Home/End/Ctrl+A) reveals
+      // the caret in a multiline field; edits already asked via
+      // textInputChanger. A wheel scroll never reaches here, so
+      // it never fights the reader.
+      if (caretOffsetFor(focusedInstance) !== caretBefore)
+        requestCaretReveal(focusedInstance);
       SevynReconciler.flushSyncWork();
       presentRoot();
       return;
@@ -2813,6 +2997,7 @@ function applyInputValue(inst, next, caret) {
   inst.selectionAnchor = null;
   inst.selectionStart = c;
   inst.selectionEnd = c;
+  requestCaretReveal(inst);
   notifySelectionChange(inst, prev, { start: c, end: c });
   return c;
 }
@@ -3062,8 +3247,25 @@ function handlePointer(ev) {
     // Drag-select: motion while a TextInput drag is active extends
     // the selection from the press anchor to the char under the
     // pointer. Only a moved caret re-presents — motion that stays
-    // inside the same char is a no-op.
+    // inside the same char is a no-op. Dragging past a multiline
+    // field's top/bottom edge autoscrolls it a line per motion
+    // event (Notes scroll layer 2 — the touch-drag path into
+    // below-the-fold text), then the offset is read through the
+    // new scroll position.
     if (textDrag) {
+      if (isMultilineInput(textDrag.inst)) {
+        const box = absoluteBox(textDrag.inst);
+        const ml = multilineTextMetrics(textDrag.inst, box.width, box.height);
+        let next = textDrag.inst.scrollY || 0;
+        if (moveEv.y > box.y + box.height - ml.padB)
+          next = Math.min(ml.maxOffset, next + ml.lineHeight);
+        else if (moveEv.y < box.y + ml.padT)
+          next = Math.max(0, next - ml.lineHeight);
+        if (next !== (textDrag.inst.scrollY || 0)) {
+          textDrag.inst.scrollY = next;
+          changed = true;
+        }
+      }
       const off = offsetAtPoint(textDrag.inst, moveEv.x, moveEv.y);
       if (off !== caretOffsetFor(textDrag.inst)) {
         setSelectionState(textDrag.inst, off, textDrag.anchor);
@@ -4158,53 +4360,77 @@ function emitScroll(instance) {
   });
 }
 
-function scrollBy(instance, dx, dy) {
-  if (!instance || instance.type !== "ScrollView") return;
-  // Clamp against the viewport size from the last layout.
+// Max scroll offsets for a scroll container: a ScrollView clamps
+// against its content extent; a multiline TextInput against its
+// wrapped content (fresh metrics, so a value change since the
+// last paint cannot clamp against a stale height). Null for
+// anything that does not scroll.
+function maxScrollFor(instance) {
+  if (!instance) return null;
   const l = Sevyn.yogaGetLayout(instance.yogaId);
-  const horizontal = flattenStyle(instance.props.style).flexDirection === "row";
+  if (instance.type === "ScrollView") {
+    return {
+      x: Math.max(0, instance.contentWidth - l.width),
+      y: Math.max(0, instance.contentHeight - l.height),
+    };
+  }
+  if (isMultilineInput(instance)) {
+    const ml = multilineTextMetrics(instance, l.width, l.height);
+    instance.contentWidth = l.width;
+    instance.contentHeight = ml.contentH + ml.padT + ml.padB;
+    return { x: 0, y: ml.maxOffset };
+  }
+  return null;
+}
+
+function scrollBy(instance, dx, dy) {
+  const max = maxScrollFor(instance);
+  if (!max) return;
+  const horizontal =
+    instance.type === "ScrollView" &&
+    flattenStyle(instance.props.style).flexDirection === "row";
   if (horizontal) {
-    instance.scrollX = Math.max(
-      0,
-      Math.min(instance.contentWidth - l.width, instance.scrollX + dx),
-    );
+    instance.scrollX = Math.max(0, Math.min(max.x, instance.scrollX + dx));
   } else {
-    instance.scrollY = Math.max(
-      0,
-      Math.min(instance.contentHeight - l.height, instance.scrollY + dy),
-    );
+    instance.scrollY = Math.max(0, Math.min(max.y, instance.scrollY + dy));
   }
   presentRoot();
   emitScroll(instance);
 }
 
 function scrollTo(instance, x, y) {
-  if (!instance || instance.type !== "ScrollView") return;
-  const l = Sevyn.yogaGetLayout(instance.yogaId);
-  const horizontal = flattenStyle(instance.props.style).flexDirection === "row";
+  const max = maxScrollFor(instance);
+  if (!max) return;
+  const horizontal =
+    instance.type === "ScrollView" &&
+    flattenStyle(instance.props.style).flexDirection === "row";
   if (horizontal) {
-    instance.scrollX = Math.max(0, Math.min(instance.contentWidth - l.width, x));
+    instance.scrollX = Math.max(0, Math.min(max.x, x));
   } else {
-    instance.scrollY = Math.max(0, Math.min(instance.contentHeight - l.height, y));
+    instance.scrollY = Math.max(0, Math.min(max.y, y));
   }
   presentRoot();
   emitScroll(instance);
 }
 
-// Scroll the topmost ScrollView containing (ev.x, ev.y) — the
-// headless driver's way to reach below-the-fold controls (Tokrah's
-// Go Live screen flexes its preview with the viewport, so its Start
-// button is always below the fold). Walk mirrors emitInstance's
-// coordinate math; the last (topmost) match wins.
+// Scroll the innermost scroll container containing (ev.x, ev.y) —
+// a ScrollView, or a multiline TextInput scrolling its own text
+// (Notes scroll layer 2: scrollAt only knew ScrollViews, so the
+// wheel over a note went nowhere). Also the headless driver's way
+// to reach below-the-fold controls (Tokrah's Go Live screen flexes
+// its preview with the viewport, so its Start button is always
+// below the fold). Walk mirrors emitInstance's coordinate math;
+// the last (topmost) match wins.
 function scrollAt(ev) {
   if (!rootContainer) return;
-  // Collect every ScrollView containing the point, outermost first.
-  // The gesture goes to the INNERMOST one that can actually scroll
-  // in the requested direction: a nested scroller whose content fits
-  // (Tokrah's Go Live screen has a 740x549 nested ScrollView under
-  // the point) must not swallow the gesture — it bubbles to the
-  // outer screen scroller (content 1387) that can scroll. If none
-  // can scroll, the innermost still gets the (no-op) event.
+  // Collect every scroll container containing the point, outermost
+  // first. The gesture goes to the INNERMOST one that can actually
+  // move in the requested direction: a nested scroller whose
+  // content fits (Tokrah's Go Live screen has a 740x549 nested
+  // ScrollView under the point) or that already sits at its edge
+  // must not swallow the gesture — it bubbles to the outer
+  // scroller that can scroll. If none can move, the innermost
+  // still gets the (no-op) event.
   const candidates = [];
   function walk(inst, ox, oy) {
     if (inst.hidden) return;
@@ -4219,6 +4445,7 @@ function scrollAt(ev) {
       const dy = horizontal ? 0 : -inst.scrollY;
       for (const c of inst.children) walk(c, x + dx, y + dy);
     } else {
+      if (isMultilineInput(inst)) candidates.push(inst);
       for (const c of inst.children) walk(c, x, y);
     }
   }
@@ -4241,10 +4468,13 @@ function scrollAt(ev) {
   let target = candidates[candidates.length - 1];
   for (let i = candidates.length - 1; i >= 0; i--) {
     const inst = candidates[i];
-    const l = Sevyn.yogaGetLayout(inst.yogaId);
-    const canScroll =
-      (dy !== 0 && inst.contentHeight > l.height) ||
-      (dx !== 0 && inst.contentWidth > l.width);
+    const max = maxScrollFor(inst);
+    const horizontal =
+      inst.type === "ScrollView" &&
+      flattenStyle(inst.props.style).flexDirection === "row";
+    const canScroll = horizontal
+      ? (dx > 0 && inst.scrollX < max.x) || (dx < 0 && inst.scrollX > 0)
+      : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0);
     if (canScroll) {
       target = inst;
       break;

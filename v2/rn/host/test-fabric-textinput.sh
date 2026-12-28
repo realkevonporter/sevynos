@@ -134,9 +134,11 @@ grep -q "Typed: hello@sevyn.test" "$LOG" || fail "no Typed: hello@sevyn.test (on
 # field itself masks it: seven bullets (U+2022), one per character.
 grep -q "Submitted: password:secret1" "$LOG" || fail "no Submitted: password:secret1 (password submit did not commit)"
 grep -q "•••••••" "$LOG" || fail "no seven-bullet mask in headless ops (secureTextEntry did not mask)"
-# Notes scroll fix: the multiline note field (30 lines in a 120px
-# frame at y~200-320) scrolls its own wrapped text under the
-# headless wheel input — host log + JS onScroll status both move.
+# Notes scroll fix: the flex-sized multiline note field (30 lines
+# in the flex:1 frame under the status texts, y~200-460 — layer 2
+# replaced the fixed 120px probe frame) scrolls its own wrapped
+# text under the headless wheel input — host log + JS onScroll
+# status both move.
 grep -q "FABRIC textinput scroll" "$LOG" || \
   fail "no FABRIC textinput scroll (multiline field did not scroll)"
 grep -q "NoteScroll: 240" "$LOG" || \

@@ -618,6 +618,11 @@ function Notes(): React.ReactElement {
   // from the list, or any path Files opened — a .txt from anywhere
   // keeps its location, and save writes back to it).
   const [open, setOpen] = React.useState<string | null>(null);
+  // Editor session: bumped when a note is opened/created (never on
+  // rename) and used as the body field's key, so each note starts
+  // scrolled to the top with a fresh caret/undo stack instead of
+  // inheriting the previous note's scroll offset.
+  const [editorSession, setEditorSession] = React.useState(0);
   const [body, setBody] = React.useState<string>("");
   const [title, setTitle] = React.useState<string>("");
   const [savedAt, setSavedAt] = React.useState<number | null>(null);
@@ -846,6 +851,7 @@ function Notes(): React.ReactElement {
     flushSave();
     const { code, out } = runCli("sevyn files cat " + quotePath(path));
     resetFind();
+    setEditorSession((s) => s + 1);
     setOpen(path);
     setTitle(baseName(path));
     setSavedAt(null);
@@ -882,6 +888,7 @@ function Notes(): React.ReactElement {
     flushSave();
     const name = nextNoteName(names);
     resetFind();
+    setEditorSession((s) => s + 1);
     setOpen(NOTES_DIR + "/" + name);
     setBody("");
     setTitle(name);
@@ -1430,6 +1437,7 @@ function Notes(): React.ReactElement {
           style={{
             flex: 1,
             minWidth: 0,
+            minHeight: 0,
             backgroundColor: colors.surface,
           }}
         >
@@ -1452,7 +1460,7 @@ function Notes(): React.ReactElement {
               </Text>
             </View>
           ) : (
-            <View style={{ flex: 1 }}>
+            <View style={{ flex: 1, minHeight: 0 }}>
               <View
                 style={{
                   minHeight: 40,
@@ -1734,6 +1742,7 @@ function Notes(): React.ReactElement {
                 </View>
               ) : (
                 <TextInput
+                  key={editorSession}
                   value={body}
                   onChangeText={onNoteBodyChange}
                   placeholder="Start writing..."
@@ -1745,7 +1754,13 @@ function Notes(): React.ReactElement {
                   onSaveRequest={() => flushSave()}
                   onEscape={findOpen ? resetFind : undefined}
                   style={{
+                    // The editor is its own scroll container (the
+                    // renderer scrolls multiline text internally);
+                    // minHeight 0 lets flex shrink it below the
+                    // note's content height so there is a bounded
+                    // viewport to scroll within.
                     flex: 1,
+                    minHeight: 0,
                     padding: 16,
                     ...typeStyle("body"),
                     color: colors.textPrimary,
