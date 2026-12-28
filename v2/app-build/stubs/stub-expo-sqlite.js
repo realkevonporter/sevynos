@@ -1,0 +1,37 @@
+// SevynOS expo-sqlite: real per-app persisted relational store.
+// Supports CREATE/DROP TABLE, INSERT [OR REPLACE/IGNORE], SELECT
+// (WHERE =/!=/</>/<=/>=/IS NULL/AND, ORDER BY, LIMIT/OFFSET, COUNT(*)),
+// UPDATE, DELETE, PRAGMA user_version, transactions. Unsupported SQL
+// throws loud — never silently dropped (the old no-op outbox bug).
+"use strict";
+function host(){return typeof Sevyn!=="undefined"&&Sevyn?Sevyn:null;}
+function load(name){const S=host();try{if(S&&S.appFileRead){const r=S.appFileRead("expo-sqlite-"+name);if(r)return JSON.parse(r);}}catch{}return{tables:{},userVersion:0};}
+function save(name,db){const S=host();if(S&&S.appFileWrite)S.appFileWrite("expo-sqlite-"+name,JSON.stringify(db));}
+function splitTop(s,sep){const out=[];let d=0,q=null,cur="";for(const c of s){if(q){cur+=c;if(c===q)q=null;continue;}if(c==="'"||c==='"'){q=c;cur+=c;continue;}if(c==="(")d++;if(c===")")d--;if(c===sep&&d===0){out.push(cur.trim());cur="";continue;}cur+=c;}if(cur.trim())out.push(cur.trim());return out;}
+function val(tok,params,state){tok=tok.trim();if(tok==="?")return params[state.i++];if(/^'.*'$/.test(tok))return tok.slice(1,-1).replace(/''/g,"'");if(/^".*"$/.test(tok))return tok.slice(1,-1);if(/^-?\d+$/.test(tok))return parseInt(tok,10);if(/^-?\d*\.\d+$/.test(tok))return parseFloat(tok);if(/^null$/i.test(tok))return null;if(/^(true|false)$/i.test(tok))return /^true$/i.test(tok)?1:0;throw new Error("expo-sqlite: unsupported value "+tok);}
+function cond(row,where,params){if(!where)return true;const state={i:0};return where.split(/\s+AND\s+/i).every(part=>{const m=part.trim().match(/^"?(\w+)"?\s*(=|!=|<>|<=|>=|<|>)\s*(.+)$/);if(m){const v=val(m[3],params,state);const a=row[m[1]];switch(m[2]){case"=":return a===v;case"!=":case"<>":return a!==v;case"<":return a<v;case">":return a>v;case"<=":return a<=v;case">=":return a>=v;}}const n=part.trim().match(/^"?(\w+)"?\s+IS\s+(NOT\s+)?NULL$/i);if(n)return n[2]?row[n[1]]!=null:row[n[1]]==null;throw new Error("expo-sqlite: unsupported WHERE "+part);});}
+function exec(db,sql,params){params=params||[];const stmts=splitTop(String(sql),";").filter(Boolean);let last={changes:0,lastInsertRowId:0,rows:[]};
+ for(const st of stmts){let m;
+  if(m=st.match(/^CREATE TABLE (?:IF NOT EXISTS )?"?(\w+)"?\s*\(([\s\S]*)\)$/i)){if(!db.tables[m[1]])db.tables[m[1]]={cols:splitTop(m[2],",").map(c=>c.trim().split(/\s+/)[0].replace(/"/g,"")).filter(c=>!/^(PRIMARY|FOREIGN|UNIQUE|CHECK|CONSTRAINT)$/i.test(c)),rows:[],seq:0};last={changes:0,lastInsertRowId:0,rows:[]};}
+  else if(m=st.match(/^DROP TABLE (?:IF EXISTS )?"?(\w+)"?$/i)){delete db.tables[m[1]];last={changes:0,lastInsertRowId:0,rows:[]};}
+  else if(m=st.match(/^INSERT(?: OR (REPLACE|IGNORE))? INTO "?(\w+)"?\s*(?:\(([^)]*)\))?\s*VALUES\s*\(([\s\S]*)\)$/i)){const t=db.tables[m[2]];if(!t)throw new Error("expo-sqlite: no such table "+m[2]);const cols=m[3]?splitTop(m[3],",").map(c=>c.replace(/"/g,"")):t.cols;const state={i:0};const vals=splitTop(m[4],",").map(v=>val(v,params,state));const row={};cols.forEach((c,i)=>row[c]=vals[i]);if(row.id==null&&t.cols.includes("id"))row.id=++t.seq;else if(typeof row.id==="number")t.seq=Math.max(t.seq,row.id);const pk=t.cols.includes("id")?"id":cols[0];const ix=t.rows.findIndex(r=>r[pk]===row[pk]&&row[pk]!=null);if(ix>=0&&m[1]==="REPLACE")t.rows[ix]=row;else if(ix>=0&&m[1]==="IGNORE"){}else t.rows.push(row);last={changes:1,lastInsertRowId:row.id||t.rows.length,rows:[]};}
+  else if(m=st.match(/^SELECT ([\s\S]+?) FROM "?(\w+)"?(?:\s+WHERE ([\s\S]+?))?(?:\s+ORDER BY "?(\w+)"?( ASC| DESC)?)?(?:\s+LIMIT (\d+|\?)(?:\s+OFFSET (\d+))?)?$/i)){const t=db.tables[m[2]];if(!t)throw new Error("expo-sqlite: no such table "+m[2]);let rows=t.rows.filter(r=>cond(r,m[3],params));if(m[4])rows.sort((a,b)=>(a[m[4]]<b[m[4]]?-1:a[m[4]]>b[m[4]]?1:0)*(m[5]&&/DESC/i.test(m[5])?-1:1));if(m[6]){const lim=m[6]==="?"?params[params.length-1]:parseInt(m[6],10);rows=rows.slice(m[7]?parseInt(m[7],10):0,(m[7]?parseInt(m[7],10):0)+lim);}const sel=m[1].trim();let out;if(/^COUNT\(\*\)/i.test(sel)){const alias=(sel.match(/AS "?(\w+)"?/i)||[])[1]||"COUNT(*)";out=[{[alias]:rows.length}];}else if(sel==="*")out=rows.map(r=>({...r}));else{const cols=splitTop(sel,",").map(c=>c.trim().split(/\s+AS\s+/i));out=rows.map(r=>{const o={};for(const c of cols)o[(c[1]||c[0]).replace(/"/g,"")]=r[c[0].replace(/"/g,"")];return o;});}last={changes:0,lastInsertRowId:0,rows:out};}
+  else if(m=st.match(/^UPDATE "?(\w+)"? SET ([\s\S]+?)(?:\s+WHERE ([\s\S]+))?$/i)){const t=db.tables[m[1]];if(!t)throw new Error("expo-sqlite: no such table "+m[1]);const state={i:0};const sets=splitTop(m[2],",").map(s=>{const p=s.match(/^"?(\w+)"?\s*=\s*(.+)$/);return[p[1],val(p[2],params,state)];});let n=0;for(const r of t.rows)if(cond(r,m[3],params.slice(state.i))){for(const[k,v]of sets)r[k]=v;n++;}last={changes:n,lastInsertRowId:0,rows:[]};}
+  else if(m=st.match(/^DELETE FROM "?(\w+)"?(?:\s+WHERE ([\s\S]+))?$/i)){const t=db.tables[m[1]];if(!t)throw new Error("expo-sqlite: no such table "+m[1]);const before=t.rows.length;t.rows=t.rows.filter(r=>!cond(r,m[2],params));last={changes:before-t.rows.length,lastInsertRowId:0,rows:[]};}
+  else if(m=st.match(/^PRAGMA user_version\s*=\s*(\d+)$/i)){db.userVersion=parseInt(m[1],10);last={changes:0,lastInsertRowId:0,rows:[]};}
+  else if(/^PRAGMA user_version$/i.test(st)){last={changes:0,lastInsertRowId:0,rows:[{user_version:db.userVersion}]};}
+  else if(/^(BEGIN|COMMIT|ROLLBACK)/i.test(st)){last={changes:0,lastInsertRowId:0,rows:[]};}
+  else throw new Error("expo-sqlite: unsupported SQL (loud, not dropped): "+st.slice(0,80));
+ }return last;}
+function open(name){name=String(name||"main.db").replace(/[^A-Za-z0-9_.-]/g,"_");let db=load(name);
+ const run=(sql,params)=>{const r=exec(db,sql,params);save(name,db);return r;};
+ return{execAsync:async(sql)=>{run(sql,[]);},execSync:(sql)=>{run(sql,[]);},
+  runAsync:async(sql,...p)=>{const r=run(sql,p.flat());return{changes:r.changes,lastInsertRowId:r.lastInsertRowId};},
+  runSync:(sql,...p)=>{const r=run(sql,p.flat());return{changes:r.changes,lastInsertRowId:r.lastInsertRowId};},
+  getAllAsync:async(sql,...p)=>run(sql,p.flat()).rows,getAllSync:(sql,...p)=>run(sql,p.flat()).rows,
+  getFirstAsync:async(sql,...p)=>run(sql,p.flat()).rows[0]||null,getFirstSync:(sql,...p)=>run(sql,p.flat()).rows[0]||null,
+  prepareAsync:async(sql)=>({executeAsync:async(...p)=>{const r=run(sql,p.flat());return{changes:r.changes,lastInsertRowId:r.lastInsertRowId,getAllAsync:async()=>r.rows,getFirstAsync:async()=>r.rows[0]||null};},finalizeAsync:async()=>{}}),
+  withTransactionAsync:async(fn)=>{const snap=JSON.stringify(db);try{await fn();save(name,db);}catch(e){db=JSON.parse(snap);save(name,db);throw e;}},
+  withExclusiveTransactionAsync:async(fn)=>{const snap=JSON.stringify(db);try{await fn({execAsync:async(s)=>{exec(db,s,[]);},runAsync:async(s,...p)=>exec(db,s,p.flat()),getAllAsync:async(s,...p)=>exec(db,s,p.flat()).rows,getFirstAsync:async(s,...p)=>exec(db,s,p.flat()).rows[0]||null});save(name,db);}catch(e){db=JSON.parse(snap);save(name,db);throw e;}},
+  closeAsync:async()=>{save(name,db);},closeSync:()=>save(name,db),databasePath:name};}
+module.exports={openDatabaseAsync:async(n)=>open(n),openDatabaseSync:(n)=>open(n),deleteDatabaseAsync:async(n)=>{const S=host();if(S&&S.appFileDelete)S.appFileDelete("expo-sqlite-"+String(n).replace(/[^A-Za-z0-9_.-]/g,"_"));},SQLiteProvider:({children})=>children,useSQLiteContext:()=>{throw new Error("expo-sqlite useSQLiteContext: open via openDatabaseAsync");}};

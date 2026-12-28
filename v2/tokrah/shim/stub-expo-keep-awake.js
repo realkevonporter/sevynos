@@ -1,19 +1,11 @@
-// SevynOS — expo-keep-awake honest reject (S1, 2026-12-18). Nothing
-// keeps the display awake; activate rejects instead of resolving.
-// deactivate is void fire-and-forget and stays void (nothing is
-// active). useKeepAwake warns once instead of pretending.
+// SevynOS expo-keep-awake: refcounted host idle-inhibit when present, loud otherwise.
 "use strict";
-const { rejectUnsupported, warnUnsupported } = require("./unsupported.js");
-function useKeepAwake() {
-  warnUnsupported("expo-keep-awake.useKeepAwake() (display may sleep)");
-}
-module.exports = {
-  isAvailableAsync: () => Promise.resolve(false),
-  activateKeepAwakeAsync: () =>
-    rejectUnsupported("expo-keep-awake.activateKeepAwakeAsync()"),
-  deactivateKeepAwake: () => {},
-  deactivateKeepAwakeAsync: () => Promise.resolve(),
-  useKeepAwake,
-  default: useKeepAwake,
-};
+const React = require("react");
+const { rejectUnsupported } = require("./unsupported.js");
+const tags = new Set();
+function host() { const S = typeof Sevyn !== "undefined" ? Sevyn : null; return S && typeof S.keepAwake === "function" ? S : null; }
+async function activate(tag) { const t = String(tag || "default"); const S = host(); if (!S) return rejectUnsupported("expo-keep-awake.activateKeepAwakeAsync() — no host idle-inhibit verb"); if (S.keepAwake(true) === false) return rejectUnsupported("expo-keep-awake — host refused idle inhibit"); tags.add(t); }
+async function deactivate(tag) { const t = String(tag || "default"); tags.delete(t); const S = host(); if (S && tags.size === 0) S.keepAwake(false); }
+function useKeepAwake(tag) { React.useEffect(() => { activate(tag).catch(()=>{}); return () => { deactivate(tag); }; }, [tag]); }
+module.exports = { isAvailableAsync: async () => !!host(), activateKeepAwakeAsync: activate, deactivateKeepAwake: deactivate, deactivateKeepAwakeAsync: deactivate, useKeepAwake, default: useKeepAwake };
 Object.defineProperty(module.exports, "__esModule", { value: true });

@@ -1,0 +1,4 @@
+// SevynOS expo-widgets: snapshots/timelines persisted per-app for shell widget host.
+"use strict";
+function save(name, kind, payload) { const S=typeof Sevyn!=="undefined"?Sevyn:null; const rec={name:String(name||"widget"),kind,payload,updatedAt:Date.now()}; globalThis.__sevynWidgets=globalThis.__sevynWidgets||{}; globalThis.__sevynWidgets[rec.name]=rec; if(S&&S.appFileWrite) S.appFileWrite("expo-widget-"+rec.name.replace(/[^A-Za-z0-9_-]/g,"_")+".json", JSON.stringify(rec)); else if(S&&S.log) S.log("[expo-widgets] snapshot stored in memory only (no app file host)"); }
+module.exports = { createWidget: (name) => ({ name:String(name||"widget"), updateSnapshot:(p)=>save(name,"snapshot",p), updateTimeline:(p)=>save(name,"timeline",p), reload:()=>{}, getSnapshot:()=> (globalThis.__sevynWidgets||{})[String(name||"widget")] || null }) };

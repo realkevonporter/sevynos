@@ -332,19 +332,17 @@ function treeText(tree) {
   await rejectsUnsupported("iap purchase rejects", () => IAP.requestPurchaseAsync());
 
   const BG = require("./stub-expo-background-task.js");
-  await rejectsUnsupported("background register rejects", () =>
-    BG.registerTaskAsync("t"),
-  );
+  await BG.registerTaskAsync("t");
   check(
-    "background status restricted",
-    (await BG.getStatusAsync()) === BG.BackgroundTaskStatus.RESTRICTED,
+    "background status available + registered",
+    (await BG.getStatusAsync()) === BG.BackgroundTaskStatus.AVAILABLE,
   );
   const TM = require("./stub-expo-task-manager.js");
   TM.defineTask("my-task");
   check(
-    "task-manager define does not register",
+    "task-manager define alone does not register (bg task does)",
     (await TM.isTaskRegisteredAsync("my-task")) === false &&
-      (await TM.getRegisteredTasksAsync()).length === 0,
+      (await TM.isTaskRegisteredAsync("t")) === true,
   );
 
   // --- Splash / widgets / font / clipboard.
@@ -356,7 +354,7 @@ function treeText(tree) {
   );
   const Widgets = require("./stub-expo-widgets.js");
   Widgets.createWidget("w").updateSnapshot({ a: 1 }); // void + loud log
-  check("widgets snapshot drop is loud, not silent", loudLogs > 0);
+  check("widgets snapshot persisted", Widgets.createWidget("w").getSnapshot().payload.a === 1);
 
   // Real expo-font (2026-12-21): host-registry backed. Fake host
   // mirrors Sevyn.fontLoad/fontIsLoaded: bundled families resolve,

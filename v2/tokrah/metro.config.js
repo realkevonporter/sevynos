@@ -244,6 +244,10 @@ const DEDICATED = {
   // Real expo-updates throws at module scope (no ExpoUpdates native
   // module); Tokrah ErrorBoundary imports it in _layout — unmapped
   // was a fatal black window (build46). Disabled/embedded stub.
+  "expo-localization": "stub-expo-localization.js",
+  "expo-sqlite": "stub-expo-sqlite.js",
+  "expo-auth-session": "stub-expo-auth-session.js",
+  "expo-apple-authentication": "stub-expo-apple-authentication.js",
   "expo-updates": "stub-expo-updates.js",
   // NOTE (emoji + tab-icons integration): "@expo/vector-icons" is
   // deliberately NOT stubbed. The real createIconSet runs and renders

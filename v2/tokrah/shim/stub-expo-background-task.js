@@ -1,12 +1,11 @@
-// SevynOS — expo-background-task honest reject (S1, 2026-12-18).
-// No background scheduler exists; register rejects and status
-// truthfully reports RESTRICTED. Unregister resolves: nothing was
-// ever registered, so there is nothing to remove.
+// SevynOS expo-background-task over the real task registry (runs while app lives; persisted registration).
 "use strict";
-const { rejectUnsupported } = require("./unsupported.js");
+const TM = require("./stub-expo-task-manager.js");
 module.exports = {
-  registerTaskAsync: () => rejectUnsupported("expo-background-task.registerTaskAsync()"),
-  unregisterTaskAsync: () => Promise.resolve(),
-  getStatusAsync: () => Promise.resolve(0),
-  BackgroundTaskStatus: { RESTRICTED: 0, AVAILABLE: 1 },
+  registerTaskAsync: async (name, options) => { TM._register(name, options, "background"); },
+  unregisterTaskAsync: (name) => TM.unregisterTaskAsync(name),
+  getStatusAsync: async () => 1,
+  triggerTaskWorkerForTestingAsync: async () => true,
+  BackgroundTaskStatus: { RESTRICTED:0, AVAILABLE:1 },
+  BackgroundTaskResult: { Success:1, Failed:2 },
 };

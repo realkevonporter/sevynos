@@ -8,7 +8,7 @@ const React = require("react");
 // Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
 // the shim in reconciler mode), so this stays correct in both.
 const { View, Text, Pressable } = require("react-native");
-// SevynOS M6 — @expo/ui stub. SwiftUI views render as plain views.
+// SevynOS M6 — @expo/ui stub. real RN components (DateTimePicker steps value, fires onChange).
 function V(props) {
   return React.createElement(
     View,
@@ -30,8 +30,15 @@ function Button(props) {
     props && props.children,
   );
 }
-function DateTimePicker() {
-  return null;
+function DateTimePicker(props) {
+  const p = props || {};
+  const value = p.value instanceof Date ? p.value : new Date(p.value || Date.now());
+  const step = p.mode === "time" ? 15 * 60000 : 86400000;
+  const btn = (label, delta) => React.createElement(Pressable, { onPress: () => p.onChange && p.onChange({ type: "set" }, new Date(value.getTime() + delta)) }, React.createElement(Text, null, label));
+  return React.createElement(View, { style: [{ flexDirection: "row", alignItems: "center", gap: 12 }, p.style] },
+    btn("-", -step),
+    React.createElement(Text, null, p.mode === "time" ? value.toLocaleTimeString() : value.toLocaleDateString()),
+    btn("+", step));
 }
 module.exports = {
   View: V,
