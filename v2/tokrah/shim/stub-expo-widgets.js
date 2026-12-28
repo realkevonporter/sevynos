@@ -1,24 +1,4 @@
-// SevynOS — expo-widgets honest drop (S1, 2026-12-18). No widget
-// host exists. updateSnapshot is a synchronous void API, so it stays
-// void (throwing would crash fire-and-forget callers) but logs
-// loudly that the snapshot was dropped — never silently.
+// SevynOS expo-widgets: snapshots/timelines persisted per-app for shell widget host.
 "use strict";
-const { warnUnsupported } = require("./unsupported.js");
-module.exports = {
-  createWidget: (name) => ({
-    updateSnapshot: () => {
-      warnUnsupported(
-        "expo-widgets updateSnapshot(" +
-          String(name || "widget") +
-          ") (dropped, no widget host)",
-      );
-    },
-    updateTimeline: () => {
-      warnUnsupported(
-        "expo-widgets updateTimeline(" +
-          String(name || "widget") +
-          ") (dropped, no widget host)",
-      );
-    },
-  }),
-};
+function save(name, kind, payload) { const S=typeof Sevyn!=="undefined"?Sevyn:null; const rec={name:String(name||"widget"),kind,payload,updatedAt:Date.now()}; globalThis.__sevynWidgets=globalThis.__sevynWidgets||{}; globalThis.__sevynWidgets[rec.name]=rec; if(S&&S.appFileWrite) S.appFileWrite("expo-widget-"+rec.name.replace(/[^A-Za-z0-9_-]/g,"_")+".json", JSON.stringify(rec)); else if(S&&S.log) S.log("[expo-widgets] snapshot stored in memory only (no app file host)"); }
+module.exports = { createWidget: (name) => ({ name:String(name||"widget"), updateSnapshot:(p)=>save(name,"snapshot",p), updateTimeline:(p)=>save(name,"timeline",p), reload:()=>{}, getSnapshot:()=> (globalThis.__sevynWidgets||{})[String(name||"widget")] || null }) };

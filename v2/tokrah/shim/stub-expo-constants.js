@@ -1,22 +1,20 @@
-// SevynOS M6 — expo-constants stub.
+// SevynOS expo-constants: live host identity.
+"use strict";
+function host() { return typeof Sevyn !== "undefined" && Sevyn ? Sevyn : {}; }
+const started = Date.now();
 const Constants = {
-  expoConfig: {},
+  get expoConfig() { const S=host(); return { name: S.appId || "SevynOS app", slug: S.appId || "sevynos-app", version: S.version || null, platforms: ["sevyn"] }; },
   expoRuntimeVersion: null,
   deviceName: "SevynOS",
-  deviceYearClass: 2026,
+  deviceYearClass: new Date().getFullYear(),
   isDevice: true,
   platform: { sevyn: {} },
   systemFonts: [],
-  manifest: {},
-  manifest2: null,
-  sessionId: "sevynos",
-  appOwnership: "standalone",
-  executionEnvironment: "standalone",
-  statusBarHeight: 0,
+  manifest: {}, manifest2: null,
+  sessionId: "sevynos-" + started.toString(36),
+  appOwnership: "standalone", executionEnvironment: "standalone",
+  get statusBarHeight() { return host().statusBarHeight || 0; },
+  get installationId() { return host().appId || "sevynos"; },
 };
-module.exports = { default: Constants, Constants };
-
-// Mark as an ES module (the real package is ESM with a default
-// export): without this, Babel wraps the stub as { default: exports }
-// and `X.default` resolves to the exports object, not the default.
+module.exports = { default: Constants, Constants, ExecutionEnvironment: { Bare:"bare", Standalone:"standalone", StoreClient:"storeClient" }, AppOwnership: { Standalone:"standalone", Expo:"expo", Guest:"guest" } };
 Object.defineProperty(module.exports, "__esModule", { value: true });
