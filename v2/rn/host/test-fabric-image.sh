@@ -42,7 +42,7 @@ if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
 fi
 TOOLCHAIN="$WORK/rn-toolchain"
 mkdir -p "$TOOLCHAIN/stubs" "$TOOLCHAIN/rn"
-cp "$APP_BUILD_DIR/build-user-app.mjs" "$APP_BUILD_DIR/react-native.js" "$APP_BUILD_DIR/list-scroll.js" "$TOOLCHAIN/"
+cp "$APP_BUILD_DIR/build-user-app.mjs" "$APP_BUILD_DIR/react-native.js" "$APP_BUILD_DIR/list-scroll.js" "$APP_BUILD_DIR/shell-sdk.js" "$APP_BUILD_DIR/agent-sdk.js" "$TOOLCHAIN/"
 cp "$APP_BUILD_DIR/build-metro.mjs" "$APP_BUILD_DIR/metro.config.js" "$APP_BUILD_DIR/babel.config.js" "$APP_BUILD_DIR/env.js" "$TOOLCHAIN/"
 cp "$APP_BUILD_DIR/stubs/"*.js "$TOOLCHAIN/stubs/"
 cp "$APP_BUILD_DIR/rn/"*.js "$TOOLCHAIN/rn/"
