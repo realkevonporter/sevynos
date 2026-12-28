@@ -1047,6 +1047,37 @@ std::optional<size_t> SevynMount::textInputLineMove(
   return lines[(size_t)target].first + std::min(column, lineLen);
 }
 
+std::optional<size_t> SevynMount::textInputOffsetAtPoint(
+    facebook::react::Tag tag, float x, float y) const {
+  auto it = textInputPaintGeom_.find(tag);
+  if (it == textInputPaintGeom_.end() || it->second.lines.empty() ||
+      it->second.lineHeight <= 0)
+    return std::nullopt;
+  const auto& g = it->second;
+  long li = (long)std::floor((y - g.topY + g.offset) / g.lineHeight);
+  li = std::clamp(li, 0L, (long)g.lines.size() - 1);
+  size_t start = g.lines[(size_t)li].first;
+  size_t end = g.lines[(size_t)li].second;
+  float relX = x - g.textX;
+  if (relX <= 0)
+    return start;
+  // Nearest code-point boundary by measured prefix width.
+  size_t best = start;
+  float bestDist = relX;
+  size_t pos = start;
+  while (pos < end) {
+    size_t next = utf8NextCodePoint(g.shownText, pos);
+    if (next > end) next = end;
+    float w = measureTextWidth(
+        g.shownText.substr(start, next - start), g.fontSize, g.bold, g.family);
+    float d = std::fabs(w - relX);
+    if (d < bestDist) { bestDist = d; best = next; }
+    if (w > relX) break;
+    pos = next;
+  }
+  return best;
+}
+
 bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
   std::vector<ScrollTarget> chain;
   // A presenting modal blocks scrolling the app beneath: collect
@@ -1538,6 +1569,14 @@ void SevynMount::emitTextInput(
       }
     }
     textInputScrollOffsets_[view.tag] = offset;
+    {
+      auto& g = textInputPaintGeom_[view.tag];
+      g.textX = textX; g.topY = topY; g.lineHeight = lineHeight;
+      g.offset = offset; g.fontSize = fontSize; g.bold = bold;
+      g.family = family; g.multiline = true; g.shownText = shownText;
+      g.lines.clear();
+      for (const auto& line : lines) g.lines.emplace_back(line.start, line.end);
+    }
     auto widthOf = [&](size_t from, size_t to) {
       if (to <= from) return 0.0f;
       return measureTextWidth(shownText.substr(from, to - from), fontSize,
@@ -1628,6 +1667,14 @@ void SevynMount::emitTextInput(
     return;
   }
 
+  {
+    auto& g = textInputPaintGeom_[view.tag];
+    g.textX = textX - scrollOffset; g.topY = textY;
+    g.lineHeight = lineHeight; g.offset = 0; g.fontSize = fontSize;
+    g.bold = bold; g.family = family; g.multiline = false;
+    g.shownText = shownText;
+    g.lines = {{0, shownText.size()}};
+  }
   // Selection highlight (behind the text).
   if (focused && anchorCp != cursorCp) {
     size_t lo = std::min(anchorCp, cursorCp);

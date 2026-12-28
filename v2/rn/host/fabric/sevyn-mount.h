@@ -192,6 +192,14 @@ class SevynMount {
   std::optional<size_t> textInputLineMove(
       facebook::react::Tag tag, size_t cursorCp, int deltaLines) const;
 
+  // Mouse caret/selection: byte offset in the session text nearest
+  // surface point (x,y), from the last paint's geometry. Nullopt
+  // when the field never painted. Before this a click only focused
+  // (caret stayed wherever typing left it) and drag-select did not
+  // exist, so there was nothing to copy.
+  std::optional<size_t> textInputOffsetAtPoint(
+      facebook::react::Tag tag, float x, float y) const;
+
   // Scroll one ScrollView (by tag) by (dx, dy), clamped to its
   // content. Returns true when the offset changed. The horizontal
   // prop decides the axis: a horizontal ScrollView takes dx only,
@@ -470,6 +478,16 @@ class SevynMount {
       facebook::react::Tag,
       std::vector<std::pair<size_t, size_t>>>
       textInputWrappedLinesCp_;
+  // Last-paint geometry for mouse caret/selection mapping.
+  struct TextInputPaintGeom {
+    float textX = 0, topY = 0, lineHeight = 0, offset = 0;
+    float fontSize = 0;
+    bool bold = false, multiline = false;
+    std::string family, shownText;
+    std::vector<std::pair<size_t, size_t>> lines; // byte ranges
+  };
+  mutable std::unordered_map<facebook::react::Tag, TextInputPaintGeom>
+      textInputPaintGeom_;
 
   // One node of the hitTest walk (see hitTest above). `offsetX/Y`
   // is the absolute origin of `tag`'s mounted parent, including

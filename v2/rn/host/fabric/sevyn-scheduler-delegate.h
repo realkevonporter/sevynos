@@ -85,6 +85,8 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // lines (code-point offsets; see SevynMount::textInputLineMove).
   std::optional<size_t> textInputLineMove(
       facebook::react::Tag tag, size_t cursorCp, int deltaLines) const;
+  std::optional<size_t> textInputOffsetAtPoint(
+      facebook::react::Tag tag, float x, float y) const;
 
   // Programmatic scroll commands (2026-12-21): JS ScrollView
   // scrollTo/scrollToEnd land here via the command handler; the
