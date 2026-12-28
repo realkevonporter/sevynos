@@ -10,7 +10,7 @@
 // animation clips yet); AI is a state machine, not behaviour
 // trees. Labelled in-app.
 
-export const HERO_VERSION = "0.8.1";
+export const HERO_VERSION = "0.9.0";
 export const ARENA_RADIUS = 15.2;
 
 export interface Fighter {
@@ -684,4 +684,54 @@ export function characterSubsteps(fighter: Fighter, dt: number, tier: number): n
   const speed = Math.hypot(fighter.vx, fighter.vz);
   const needed = Math.max(1, Math.ceil((speed * dt) / 0.08));
   return Math.min(heroEngineKnobs(tier).character.maxSubsteps, needed);
+}
+
+// --- Perf (0.9.0): app-level DRS + sim substeps + HUD label.
+// Pure helpers, unit-tested. Engine adaptive/DRS still runs
+// daemon-side; these cover the SHM/software path where the
+// requested w/h itself is the readback cost, and low fps must
+// not become slow motion.
+
+/** Frame-time target from panel refresh: half refresh rate
+ * (60Hz -> 33.3ms baseline, 120Hz -> 16.7ms), clamped
+ * [16.7, 33.3]. Unknown refresh keeps 33.3. */
+export function heroDrsTargetMs(refreshMhz: number | null): number {
+  if (refreshMhz === null || !Number.isFinite(refreshMhz) || refreshMhz <= 0) return 33.3;
+  const half = 2000000 / refreshMhz;
+  return Math.round(Math.max(16.7, Math.min(33.3, half)) * 10) / 10;
+}
+
+/** Next app render scale (1.0 -> 0.5 floor) from measured
+ * gameRender roundtrip EMA vs target. Drops fast (one step
+ * can reach the floor at 4x over target), recovers slowly. */
+export function nextHeroRenderScale(scale: number, emaMs: number, targetMs: number): number {
+  const cur = Math.max(0.5, Math.min(1, scale));
+  if (!Number.isFinite(emaMs) || emaMs <= 0 || targetMs <= 0) return cur;
+  if (emaMs > targetMs * 1.15) {
+    const factor = Math.max(0.5, Math.min(0.9, Math.sqrt(targetMs / emaMs)));
+    return Math.max(0.5, Math.round(cur * factor * 100) / 100);
+  }
+  if (emaMs < targetMs * 0.7 && cur < 1) return Math.min(1, Math.round((cur + 0.02) * 100) / 100);
+  return cur;
+}
+
+/** Substep count for real dt: clamp to 0.1s, chunks <=1/30. */
+export function heroSubstepCount(dt: number): number {
+  if (!Number.isFinite(dt) || dt <= 0) return 1;
+  return Math.max(1, Math.ceil(Math.min(0.1, dt) / (1 / 30)));
+}
+
+export function stepHeroSubsteps(state: HeroState, input: HeroInput, dt: number): void {
+  const clamped = Math.max(0, Math.min(0.1, dt));
+  const n = heroSubstepCount(dt);
+  const chunk = clamped / n;
+  for (let i = 0; i < n; i++) stepHero(state, input, chunk);
+}
+
+export function heroPerfLabel(o: {
+  emaMs: number; scale: number; w: number; h: number;
+  software?: boolean; present: string;
+}): string {
+  const fps = o.emaMs > 0 ? Math.round(1000 / Math.max(o.emaMs, 1)) : 0;
+  return `Perf: ${fps} fps · ${o.emaMs.toFixed(1)}ms roundtrip · scale ${o.scale.toFixed(2)} (${o.w}x${o.h}) · ${o.software ? "software" : "wgpu"} · ${o.present}`;
 }

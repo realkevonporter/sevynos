@@ -19,6 +19,11 @@ import {
   ragdollBlend,
   clothSway,
   characterSubsteps,
+  heroDrsTargetMs,
+  heroPerfLabel,
+  heroSubstepCount,
+  nextHeroRenderScale,
+  stepHeroSubsteps,
 } from "../src/hero/hero.ts";
 
 test("cinematic intro has letterbox, title and camera move", () => {
@@ -96,7 +101,7 @@ test("clearing a wave advances and heals", () => {
 });
 
 test("0.2.0 archetypes: brute tanky/slow, skirmisher fast/frail", () => {
-  assert.equal(HERO_VERSION, "0.8.1");
+  assert.equal(HERO_VERSION, "0.9.0");
   assert.equal(archetypeFor(2, 3), "brute");
   assert.equal(archetypeFor(1, 2), "skirmisher");
   const wave = spawnWave(3);
@@ -177,4 +182,24 @@ test("0.3.0 engine v0.13 knobs: character/ragdoll/cloth/cinematic", () => {
   foe.vx = 60;
   assert.equal(characterSubsteps(foe, 1 / 60, 0), 4, "tier cap");
   assert.ok(characterSubsteps(foe, 1 / 60, 2) > 4);
+});
+
+test("perf: drs target, render scale, substeps, label", () => {
+  assert.equal(heroDrsTargetMs(null), 33.3);
+  assert.equal(heroDrsTargetMs(60000), 33.3);
+  assert.equal(heroDrsTargetMs(120000), 16.7);
+  assert.equal(nextHeroRenderScale(1, 370, 33.3), 0.5);
+  assert.ok(nextHeroRenderScale(1, 60, 33.3) < 1);
+  assert.equal(nextHeroRenderScale(0.5, 10, 33.3), 0.52);
+  assert.equal(nextHeroRenderScale(0.8, 33, 33.3), 0.8);
+  assert.equal(heroSubstepCount(0.016), 1);
+  assert.equal(heroSubstepCount(0.1), 3);
+  assert.equal(heroSubstepCount(5), 3);
+  const a = newHero(); a.phase = "fight";
+  const b = newHero(); b.phase = "fight";
+  stepHeroSubsteps(a, { ...NO_HERO_INPUT, moveX: 1 }, 0.1);
+  for (let i = 0; i < 6; i++) stepHero(b, { ...NO_HERO_INPUT, moveX: 1 }, 0.1 / 6);
+  assert.ok(Math.abs(a.time - b.time) < 1e-9);
+  assert.match(heroPerfLabel({ emaMs: 50, scale: 0.5, w: 960, h: 540, software: true, present: "shm" }), /20 fps.*50\.0ms.*0\.50.*960x540.*software.*shm/);
+  assert.equal(HERO_VERSION, "0.9.0");
 });
