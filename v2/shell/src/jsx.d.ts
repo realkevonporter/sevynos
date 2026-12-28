@@ -320,6 +320,11 @@ declare global {
     // fails (no compositor is a false, never a throw).
     textInputActive(active: boolean): boolean;
     closeApp(): boolean;
+    // Text clipboard: copy text onto the compositor selection.
+    // True only when the copy landed (the Share dialog honours
+    // the boolean instead of reporting a fake share).
+    clipboardWrite(text: string): boolean;
+    clipboardRead(): string;
     // Lock (P3, `sevyn-rn-host --lock` only): verify the entered
     // 6-digit code against the passcode record. Synchronous
     // (~100 ms: the hash runs in `sevyn lock verify-code`, forked

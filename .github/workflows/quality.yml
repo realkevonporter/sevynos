@@ -864,6 +864,8 @@ jobs:
         run: node v2/app-build/test-rn-p2-modules.js
       - name: Run the RN P1 components test (Switch/ActivityIndicator/RefreshControl/Image load events/SafeAreaView, both shim copies)
         run: node v2/app-build/test-rn-p1-components.js
+      - name: Run the RN P1 modules test (Alert/Share/Linking/AppState semantics, both shim copies + Fabric registry)
+        run: node v2/app-build/test-rn-p1-modules.js
       - name: Run the env fetch/XHR test (Headers/Request/Response/Abort/FormData/binary, both env copies)
         run: node v2/app-build/test-env-fetch.mjs
       - name: Run the build-config regression test (vector-icons mainFields + arch-namespaced fabric cache)
