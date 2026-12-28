@@ -129,6 +129,12 @@ const COMPONENT_ADAPTERS = {
   "Libraries/Lists/VirtualizedSectionList.js": "section-list.js",
   "Libraries/Lists/VirtualizedList.js": "virtualized-list.js",
   "Libraries/Modal/Modal.js": "modal.js",
+  // P1 components: real implementations in the shim (Switch
+  // toggle, animated ActivityIndicator, RefreshControl pull
+  // gesture in the renderer) until Fabric descriptors exist.
+  "Libraries/Components/Switch/Switch.js": "switch.js",
+  "Libraries/Components/ActivityIndicator/ActivityIndicator.js": "activity-indicator.js",
+  "Libraries/Components/RefreshControl/RefreshControl.js": "refresh-control.js",
 };
 
 // Deep native-module machinery: no bridge on the host — serve the

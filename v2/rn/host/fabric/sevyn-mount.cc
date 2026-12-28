@@ -1783,18 +1783,74 @@ void SevynMount::emitNode(
   // animated borderRadius rounds the image and the clip too, not
   // just the background.
   float radius = 0;
+  float radii[4] = {0, 0, 0, 0}; // TL TR BR BL (P1 per-corner)
   bool clipsContent = false;
   if (componentName != "Text" && componentName != "RawText" &&
       componentName != "Root") {
     auto* props = dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
     if (props != nullptr && frame.size.width > 0 && frame.size.height > 0) {
-      radius = props->resolveBorderMetrics(view.layoutMetrics)
-                   .borderRadii.topLeft.horizontal;
+      auto borderMetrics =
+          props->resolveBorderMetrics(view.layoutMetrics);
+      radii[0] = borderMetrics.borderRadii.topLeft.horizontal;
+      radii[1] = borderMetrics.borderRadii.topRight.horizontal;
+      radii[2] = borderMetrics.borderRadii.bottomRight.horizontal;
+      radii[3] = borderMetrics.borderRadii.bottomLeft.horizontal;
+      radius = std::max(std::max(radii[0], radii[1]),
+                        std::max(radii[2], radii[3]));
       clipsContent = props->getClipsContentToBounds();
       auto radiusOverrideIt = animatedOverrides_.find(view.tag);
       if (radiusOverrideIt != animatedOverrides_.end() &&
-          radiusOverrideIt->second.hasBorderRadius)
+          radiusOverrideIt->second.hasBorderRadius) {
         radius = radiusOverrideIt->second.borderRadius;
+        radii[0] = radii[1] = radii[2] = radii[3] = radius;
+      }
+      // Shadow (P1): shadow* props / boxShadow, layered alpha
+      // rects under the background — same approximation as the
+      // reconciler renderer. Inset box shadows are not painted.
+      {
+        struct ShadowSpec { float dx, dy, blur, spread; uint32_t color; float opacity; };
+        std::vector<ShadowSpec> shadows;
+        for (const auto& bs : props->boxShadow) {
+          if (bs.inset)
+            continue;
+          shadows.push_back({(float)bs.offsetX, (float)bs.offsetY,
+                             std::max(0.0f, (float)bs.blurRadius),
+                             (float)bs.spreadDistance,
+                             bs.color ? colorToRgba(*bs.color) : 0x0000004d,
+                             1.0f});
+        }
+        if (shadows.empty() && props->shadowOpacity > 0) {
+          shadows.push_back({(float)props->shadowOffset.width,
+                             (float)props->shadowOffset.height,
+                             std::max(0.0f, (float)props->shadowRadius), 0,
+                             props->shadowColor
+                                 ? colorToRgba(*props->shadowColor)
+                                 : 0x000000ff,
+                             (float)props->shadowOpacity});
+        }
+        for (const auto& sh : shadows) {
+          int layers = sh.blur > 0 ? 4 : 1;
+          for (int i = layers; i >= 1; i--) {
+            float grow = sh.spread + sh.blur * i / layers;
+            float alpha = sh.opacity / layers *
+                          (1.0f - (float)(i - 1) / (layers + 1));
+            sevyn::DrawOp op;
+            op.kind = sevyn::DrawOp::Kind::Rect;
+            op.x = absX + sh.dx - grow;
+            op.y = absY + sh.dy - grow;
+            op.w = (float)frame.size.width + grow * 2;
+            op.h = (float)frame.size.height + grow * 2;
+            uint32_t a = (uint32_t)std::lround(
+                (float)(sh.color & 0xff) * std::max(0.0f, std::min(1.0f, alpha)));
+            op.color = (sh.color & 0xffffff00u) | a;
+            op.radius = radius + grow;
+            for (int k = 0; k < 4; k++)
+              op.radii[k] = radii[k] + grow;
+            op.nodeId = -1;
+            ops.push_back(op);
+          }
+        }
+      }
       // Background rect (a View is a rect; an Image is an image rect
       // whose pixels the Image branch below emits — the rect is the
       // background behind the image, as in CSS). W5: an animated
@@ -1822,15 +1878,37 @@ void SevynMount::emitNode(
             rgba = propsRgba;
         }
       }
-      if (hasColor && ((rgba >> 0) & 0xff) != 0) {
+      // Border (P1): uniform solid -> stroke ring on the bg
+      // rect (host SDF, follows per-corner radii); per-side /
+      // dashed / dotted -> side rects after the gradient layers
+      // below. A border with no background still paints.
+      const auto& bw = borderMetrics.borderWidths;
+      const auto& bc = borderMetrics.borderColors;
+      const auto& bst = borderMetrics.borderStyles;
+      using BorderStyle = facebook::react::BorderStyle;
+      bool anyBorder = bw.left > 0 || bw.top > 0 || bw.right > 0 ||
+                       bw.bottom > 0;
+      bool uniformBorder =
+          anyBorder && bw.isUniform() && bc.isUniform() &&
+          bst.left == BorderStyle::Solid &&
+          bst.top == BorderStyle::Solid &&
+          bst.right == BorderStyle::Solid &&
+          bst.bottom == BorderStyle::Solid;
+      if ((hasColor && ((rgba >> 0) & 0xff) != 0) || uniformBorder) {
         sevyn::DrawOp op;
         op.kind = sevyn::DrawOp::Kind::Rect;
         op.x = absX;
         op.y = absY;
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
-        op.color = rgba;
+        op.color = hasColor ? rgba : 0x00000000;
         op.radius = radius;
+        for (int k = 0; k < 4; k++)
+          op.radii[k] = radii[k];
+        if (uniformBorder) {
+          op.strokeWidth = (float)bw.top;
+          op.strokeColor = bc.top ? colorToRgba(*bc.top) : 0x000000ff;
+        }
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         ops.push_back(op);
       }
@@ -1949,6 +2027,7 @@ void SevynMount::emitNode(
           op.gradientRx = rx / fw;
           op.gradientRy = ry / fh;
           op.radius = radius;
+          for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
           op.nodeId = isPressable(view) ? (int)view.tag : -1;
           ops.push_back(std::move(op));
           continue;
@@ -2018,8 +2097,79 @@ void SevynMount::emitNode(
         op.color = op.gradientStops.front().color;
         op.gradientAngleDeg = angleDeg;
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         ops.push_back(std::move(op));
+      }
+    }
+
+    // Per-side / dashed / dotted border side rects (P1),
+    // painted over background + gradients, under content.
+    if (componentName != "Text" && componentName != "RawText" &&
+        componentName != "Root" && frame.size.width > 0 &&
+        frame.size.height > 0) {
+      auto* props =
+          dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
+      if (props != nullptr) {
+        auto bm = props->resolveBorderMetrics(view.layoutMetrics);
+        const auto& bw2 = bm.borderWidths;
+        const auto& bc2 = bm.borderColors;
+        const auto& bst2 = bm.borderStyles;
+        using BorderStyle = facebook::react::BorderStyle;
+        bool any = bw2.left > 0 || bw2.top > 0 || bw2.right > 0 ||
+                   bw2.bottom > 0;
+        bool uniform = any && bw2.isUniform() && bc2.isUniform() &&
+                       bst2.left == BorderStyle::Solid &&
+                       bst2.top == BorderStyle::Solid &&
+                       bst2.right == BorderStyle::Solid &&
+                       bst2.bottom == BorderStyle::Solid;
+        if (any && !uniform) {
+          float fw = (float)frame.size.width;
+          float fh = (float)frame.size.height;
+          auto side = [&](float sx, float sy, float sw, float sh,
+                          const facebook::react::SharedColor& c,
+                          BorderStyle style, bool horizontal) {
+            if (sw <= 0 || sh <= 0)
+              return;
+            uint32_t color = c ? colorToRgba(*c) : 0x000000ff;
+            if (style == BorderStyle::Solid) {
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Rect;
+              op.x = sx; op.y = sy; op.w = sw; op.h = sh;
+              op.color = color;
+              op.nodeId = -1;
+              ops.push_back(op);
+              return;
+            }
+            float dash = style == BorderStyle::Dotted
+                ? std::max(1.0f, horizontal ? sh : sw)
+                : 6.0f;
+            float gap = style == BorderStyle::Dotted ? dash : 4.0f;
+            float len = horizontal ? sw : sh;
+            for (float at = 0; at < len; at += dash + gap) {
+              float take = std::min(dash, len - at);
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Rect;
+              op.x = horizontal ? sx + at : sx;
+              op.y = horizontal ? sy : sy + at;
+              op.w = horizontal ? take : sw;
+              op.h = horizontal ? sh : take;
+              op.color = color;
+              op.nodeId = -1;
+              ops.push_back(op);
+            }
+          };
+          side(absX, absY, fw, (float)bw2.top, bc2.top, bst2.top, true);
+          side(absX, absY + fh - (float)bw2.bottom, fw,
+               (float)bw2.bottom, bc2.bottom, bst2.bottom, true);
+          side(absX, absY + (float)bw2.top, (float)bw2.left,
+               std::max(0.0f, fh - (float)bw2.top - (float)bw2.bottom),
+               bc2.left, bst2.left, false);
+          side(absX + fw - (float)bw2.right, absY + (float)bw2.top,
+               (float)bw2.right,
+               std::max(0.0f, fh - (float)bw2.top - (float)bw2.bottom),
+               bc2.right, bst2.right, false);
+        }
       }
     }
 
@@ -2094,6 +2244,7 @@ void SevynMount::emitNode(
         // live preview) — dropping it here is what rendered
         // every Tokrah image square.
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.cover = cover;
         op.imageFit = imageFit;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
@@ -2188,21 +2339,59 @@ void SevynMount::emitNode(
         for (const auto& line : lines) {
           if (line.text.empty())
             continue;
-          sevyn::DrawOp op;
-          op.kind = sevyn::DrawOp::Kind::Text;
-          op.x = absX + line.x;
-          op.y = absY + line.y;
-          op.w = line.width;
-          op.h = line.height;
-          op.text = line.text;
-          op.fontSize = line.fontSize > 0 ? line.fontSize : kDefaultFontSize;
-          op.fontBold = line.bold;
-          op.fontFamily = line.family;
-          op.letterSpacing = line.letterSpacing;
-          op.color = color;
-          op.align = 0;
-          op.nodeId = -1;
-          ops.push_back(op);
+          if (line.segments.empty()) {
+            sevyn::DrawOp op;
+            op.kind = sevyn::DrawOp::Kind::Text;
+            op.x = absX + line.x;
+            op.y = absY + line.y;
+            op.w = line.width;
+            op.h = line.height;
+            op.text = line.text;
+            op.fontSize = line.fontSize > 0 ? line.fontSize : kDefaultFontSize;
+            op.fontBold = line.bold;
+            op.fontFamily = line.family;
+            op.letterSpacing = line.letterSpacing;
+            op.color = color;
+            op.align = 0;
+            op.nodeId = -1;
+            ops.push_back(op);
+            continue;
+          }
+          // Per-run paint (nested Text): each segment its own
+          // font/colour at its line offset (alignment already
+          // folded into line.x / segment x by paintLines).
+          for (const auto& seg : line.segments) {
+            if (!seg.text.empty() &&
+                seg.text.find_first_not_of(" ") != std::string::npos) {
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Text;
+              op.x = absX + line.x + seg.x;
+              op.y = absY + line.y;
+              op.w = seg.width;
+              op.h = line.height;
+              op.text = seg.text;
+              op.fontSize = seg.fontSize > 0 ? seg.fontSize : kDefaultFontSize;
+              op.fontBold = seg.bold;
+              op.fontFamily = seg.family;
+              op.letterSpacing = seg.letterSpacing;
+              op.color = seg.hasColor ? seg.color : color;
+              op.align = 0;
+              op.nodeId = -1;
+              ops.push_back(op);
+            }
+            if (seg.underline || seg.strikethrough) {
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Rect;
+              op.x = absX + line.x + seg.x;
+              op.y = absY + line.y +
+                     (seg.underline ? line.height - 2 : line.height / 2);
+              op.w = seg.width;
+              op.h = 1;
+              op.color = seg.decorationColor;
+              op.nodeId = -1;
+              ops.push_back(op);
+            }
+          }
         }
         sevyn::DrawOp pop;
         pop.kind = sevyn::DrawOp::Kind::PopClip;
@@ -2239,6 +2428,7 @@ void SevynMount::emitNode(
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.asset = session->shmName;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         logLine(
@@ -2270,6 +2460,7 @@ void SevynMount::emitNode(
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.asset = session->shmName;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         logLine(
@@ -2304,6 +2495,7 @@ void SevynMount::emitNode(
       op.w = (float)frame.size.width;
       op.h = (float)frame.size.height;
       op.radius = radius;
+      for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
       op.asset = "/sevyn-game-" + std::to_string(surfaceId);
       op.nodeId = isPressable(view) ? (int)view.tag : -1;
       ops.push_back(op);
@@ -2335,6 +2527,7 @@ void SevynMount::emitNode(
       op.w = (float)frame.size.width;
       op.h = (float)frame.size.height;
       op.radius = radius;
+      for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
       op.blurRadius = (float)(2.0 + intensity * 0.32);
       op.color = (dark ? 0x00000000u : 0xffffff00u) | alpha;
       op.nodeId = isPressable(view) ? (int)view.tag : -1;
@@ -2356,6 +2549,7 @@ void SevynMount::emitNode(
     clip.w = (float)frame.size.width;
     clip.h = (float)frame.size.height;
     clip.radius = radius;
+    for (int k = 0; k < 4; k++) clip.radii[k] = radii[k];
     ops.push_back(clip);
     stampOwn();
     auto offset = scrollOffsetFor(view.tag);
@@ -2382,6 +2576,7 @@ void SevynMount::emitNode(
     clip.w = (float)frame.size.width;
     clip.h = (float)frame.size.height;
     clip.radius = radius;
+    for (int k = 0; k < 4; k++) clip.radii[k] = radii[k];
     ops.push_back(clip);
     stampOwn();
     for (auto child : it->second.children)

@@ -119,9 +119,25 @@ struct DrawOp {
   // ignores it. Painters clamp it to half the smaller side, so an
   // oversized radius (borderRadius: 999 on a 40px avatar, already
   // clamped by Fabric's ensureNoOverlap) can never invert the SDF.
-  // Per-corner radii are not carried yet: the mount collapses to
-  // the top-left corner (see sevyn-mount.cc).
   float radius = 0;
+  // Per-corner radii (P1): topLeft, topRight, bottomRight,
+  // bottomLeft. -1 = use the uniform radius above (legacy ops);
+  // producers that know per-corner values set all four, and
+  // radius carries the max for older consumers. Painters clamp
+  // each corner to half the smaller side.
+  float radii[4] = {-1, -1, -1, -1};
+  float cornerRadius(int i) const {
+    return radii[i] >= 0 ? radii[i] : radius;
+  }
+  bool hasPerCornerRadii() const {
+    return radii[0] >= 0 || radii[1] >= 0 || radii[2] >= 0 || radii[3] >= 0;
+  }
+  // Uniform solid border (RN borderWidth/borderColor): a ring
+  // inside the rect edge, cut by the same corner radii (inner
+  // radii shrink by the stroke width). Per-side/dashed/dotted
+  // borders arrive as side rects from the producers instead.
+  float strokeWidth = 0;
+  uint32_t strokeColor = 0x000000ff; // 0xRRGGBBAA
   // Rect linear-gradient fill (backgroundImage / expo-linear-
   // gradient): when gradientStops is non-empty the rect paints the
   // gradient instead of the solid colour, clipped by the same

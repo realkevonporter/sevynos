@@ -66,6 +66,11 @@ size_t utf8Floor(const std::string& text, size_t n) {
     --n;
   return n;
 }
+uint32_t colorToRgba(facebook::react::Color color) {
+  uint32_t argb = static_cast<uint32_t>(color);
+  return (((argb >> 16) & 0xff) << 24) | (((argb >> 8) & 0xff) << 16) |
+      ((argb & 0xff) << 8) | ((argb >> 24) & 0xff);
+}
 size_t utf8Ceil(const std::string& text, size_t n) {
   while (n < text.size() &&
          (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
@@ -112,7 +117,8 @@ SevynTextLayoutManager::wrapLinesScaled(
   // line by itself (it overflows, matching the painter's wrap).
   auto addWord = [&](const std::string& word, float size, bool bold,
                      float lineHeight, float tracking, bool mono,
-                     const std::string& family) {
+                     const std::string& family,
+                     const PaintSegment& style) {
     float wordW =
         painter_->measureTextWidth(word, size, bold, tracking, mono, family);
     float spaceW = 0;
@@ -122,12 +128,39 @@ SevynTextLayoutManager::wrapLinesScaled(
     bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
     if (!noWrap && !cur.text.empty() && cur.width + spaceW + wordW > maxWidth)
       flushLine();
+    float segX = cur.width;
+    std::string segText = word;
     if (!cur.text.empty()) {
       cur.text += " ";
       cur.width += spaceW;
+      segText = " " + word;
+      wordW += spaceW;
     }
     cur.text += word;
-    cur.width += wordW;
+    cur.width = segX + wordW;
+    // Styled run segment (nested Text paint): merge with the
+    // previous segment when the style is identical.
+    bool merged = false;
+    if (!cur.segments.empty()) {
+      PaintSegment& last = cur.segments.back();
+      if (last.fontSize == style.fontSize && last.bold == style.bold &&
+          last.letterSpacing == style.letterSpacing &&
+          last.family == style.family && last.color == style.color &&
+          last.hasColor == style.hasColor &&
+          last.underline == style.underline &&
+          last.strikethrough == style.strikethrough) {
+        last.text += segText;
+        last.width += wordW;
+        merged = true;
+      }
+    }
+    if (!merged) {
+      PaintSegment seg = style;
+      seg.text = segText;
+      seg.x = segX;
+      seg.width = wordW;
+      cur.segments.push_back(seg);
+    }
     if (size > curMaxFont) {
       curMaxFont = size;
       cur.bold = bold;
@@ -151,6 +184,27 @@ SevynTextLayoutManager::wrapLinesScaled(
     float tracking = trackingOf(fragment.textAttributes, size / scale) * scale;
     bool mono = isMonoFamily(fragment.textAttributes.fontFamily);
     const std::string& family = fragment.textAttributes.fontFamily;
+    PaintSegment style;
+    style.fontSize = size;
+    style.bold = bold;
+    style.letterSpacing = tracking;
+    style.family = family;
+    if (fragment.textAttributes.foregroundColor) {
+      style.color = colorToRgba(*fragment.textAttributes.foregroundColor);
+      style.hasColor = true;
+    }
+    using Deco = facebook::react::TextDecorationLineType;
+    auto deco = fragment.textAttributes.textDecorationLineType;
+    style.underline =
+        deco && (*deco == Deco::Underline ||
+                 *deco == Deco::UnderlineStrikethrough);
+    style.strikethrough =
+        deco && (*deco == Deco::Strikethrough ||
+                 *deco == Deco::UnderlineStrikethrough);
+    style.decorationColor =
+        fragment.textAttributes.textDecorationColor
+            ? colorToRgba(*fragment.textAttributes.textDecorationColor)
+            : style.color;
     const std::string& text = fragment.string;
     std::string word;
     for (size_t i = 0; i < text.size(); i++) {
@@ -159,13 +213,13 @@ SevynTextLayoutManager::wrapLinesScaled(
         // Explicit line break: flush the pending word, then the line
         // (even when empty — "a\n\nb" has an empty middle line).
         if (!word.empty()) {
-          addWord(word, size, bold, lineHeight, tracking, mono, family);
+          addWord(word, size, bold, lineHeight, tracking, mono, family, style);
           word.clear();
         }
         flushLine();
       } else if (c == ' ') {
         if (!word.empty()) {
-          addWord(word, size, bold, lineHeight, tracking, mono, family);
+          addWord(word, size, bold, lineHeight, tracking, mono, family, style);
           word.clear();
         }
         // Consecutive spaces collapse to one (the reconciler does not
@@ -175,7 +229,7 @@ SevynTextLayoutManager::wrapLinesScaled(
       }
     }
     if (!word.empty()) {
-      addWord(word, size, bold, lineHeight, tracking, mono, family);
+      addWord(word, size, bold, lineHeight, tracking, mono, family, style);
       word.clear();
     }
   }
@@ -289,6 +343,20 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     }
     line.text = text;
     line.width = std::min(widthOf(text), maxWidth);
+    // Ellipsized text no longer matches the run segments:
+    // collapse to one segment in the line's dominant style.
+    PaintSegment seg;
+    seg.text = text;
+    seg.width = line.width;
+    seg.fontSize = line.fontSize;
+    seg.bold = line.bold;
+    seg.letterSpacing = line.letterSpacing;
+    seg.family = line.family;
+    if (!line.segments.empty()) {
+      seg.color = line.segments.front().color;
+      seg.hasColor = line.segments.front().hasColor;
+    }
+    line.segments = {seg};
   };
   for (size_t i = 0; i < lines.size(); i++)
     ellipsize(lines[i], truncated && i + 1 == lines.size());
@@ -304,10 +372,21 @@ SevynTextLayoutManager::paintLines(
   if (attributedStringBox.getMode() !=
       facebook::react::AttributedStringBox::Mode::Value)
     return result;
-  auto lines =
-      wrapLines(attributedStringBox.getValue(), size.width, paragraphAttributes);
+  const auto& attributed = attributedStringBox.getValue();
+  auto lines = wrapLines(attributed, size.width, paragraphAttributes);
+  // Paragraph alignment (textAlign) rides the fragments'
+  // TextAttributes; the first fragment that names one wins.
+  using Align = facebook::react::TextAlignment;
+  Align align = Align::Natural;
+  for (const auto& fragment : attributed.getFragments()) {
+    if (fragment.textAttributes.alignment) {
+      align = *fragment.textAttributes.alignment;
+      break;
+    }
+  }
   float y = 0;
-  for (const auto& line : lines) {
+  for (size_t li = 0; li < lines.size(); li++) {
+    const auto& line = lines[li];
     PaintLine out;
     out.text = line.text;
     out.y = y;
@@ -317,6 +396,20 @@ SevynTextLayoutManager::paintLines(
     out.bold = line.bold;
     out.letterSpacing = line.letterSpacing;
     out.family = line.family;
+    out.segments = line.segments;
+    float avail = size.width > 0 && !std::isinf(size.width)
+        ? std::max(0.0f, size.width - line.width)
+        : 0;
+    if (align == Align::Center)
+      out.x = avail / 2;
+    else if (align == Align::Right || align == Align::End)
+      out.x = avail;
+    else if (align == Align::Justified && li + 1 < lines.size() &&
+             out.segments.size() > 1 && avail > 0) {
+      float gap = avail / (float)(out.segments.size() - 1);
+      for (size_t si = 1; si < out.segments.size(); si++)
+        out.segments[si].x += gap * (float)si;
+    }
     result.push_back(out);
     y += line.height;
   }

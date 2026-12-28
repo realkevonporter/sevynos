@@ -192,6 +192,9 @@ inline Rect opBounds(const DrawOp& op, int pad) {
 inline bool opsEqual(const DrawOp& a, const DrawOp& b) {
   if (a.kind != b.kind || a.x != b.x || a.y != b.y || a.w != b.w ||
       a.h != b.h || a.color != b.color || a.radius != b.radius ||
+      a.radii[0] != b.radii[0] || a.radii[1] != b.radii[1] ||
+      a.radii[2] != b.radii[2] || a.radii[3] != b.radii[3] ||
+      a.strokeWidth != b.strokeWidth || a.strokeColor != b.strokeColor ||
       a.gradientAngleDeg != b.gradientAngleDeg || a.text != b.text ||
       a.fontSize != b.fontSize || a.fontBold != b.fontBold ||
       a.lineHeight != b.lineHeight ||
@@ -559,6 +562,7 @@ class GenesisPresenter {
   uint32_t vbo_ = 0;
   // Uniform/attribute locations, -1 until the programs compile.
   int rectProj_ = -1, rectColor_ = -1, rectRect_ = -1, rectRadius_ = -1;
+  int rectStrokeWidth_ = -1, rectStrokeColor_ = -1;
   int rectPos_ = -1;
   // Linear-gradient rect fill (backgroundImage / expo-linear-
   // gradient): stop count (0 = solid u_color), axis (dir x/y +
@@ -671,6 +675,7 @@ class GenesisPresenter {
   struct Clip {
     float x, y, w, h; // layout rect (shader SDF, layout space)
     float radius = 0;
+    float radii[4] = {-1, -1, -1, -1}; // per-corner, -1 = radius
     float sx, sy, sw, sh; // screen bounds (scissor)
   };
   std::vector<Clip> clips_;

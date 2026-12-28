@@ -182,6 +182,18 @@
 // showsVerticalScrollIndicator / showsHorizontalScrollIndicator
 // (both default true, as in RN) paint a thumb on the scroll axis
 // when the content overflows the viewport.
+//
+// P1 components (2026-12-27): nested Text runs paint per-run
+// (inherited font props merge root->leaf, textAlign incl.
+// center/right/justify positions each wrapped line, underline /
+// line-through paint as rects; italic has no host face and stays
+// upright — named limit), border width/color/style (uniform via
+// the host stroke SDF, per-side/dashed/dotted as side rects),
+// shadow/elevation/boxShadow (layered alpha rects), per-corner
+// border radii (radii on every op; host painter+presenter cut
+// each corner), and RefreshControl (the ScrollView refreshControl
+// prop: pull past 64px at the top fires onRefresh once, the
+// header spinner paints while refreshing/pulling).
 
 const Reconciler = require("react-reconciler");
 const { tokens } = require("./tokens");
@@ -204,6 +216,217 @@ function flattenStyle(style) {
     return out;
   }
   return style;
+}
+
+// ------------------------------------------------------------ box paint
+// Per-corner radii (RN borderTopLeftRadius etc., start/end are
+// LTR here), border and shadow resolution shared by every paint
+// branch. Ops carry BOTH radius (max corner, the legacy uniform
+// field older consumers read) and radii (the per-corner truth
+// the host painter/presenter cut with).
+function radiiOf(st) {
+  const base = Number(st.borderRadius) || 0;
+  const pick = (...keys) => {
+    for (const k of keys) if (st[k] != null) return Math.max(0, Number(st[k]) || 0);
+    return base;
+  };
+  return {
+    topLeft: pick("borderTopLeftRadius", "borderTopStartRadius"),
+    topRight: pick("borderTopRightRadius", "borderTopEndRadius"),
+    bottomRight: pick("borderBottomRightRadius", "borderBottomEndRadius"),
+    bottomLeft: pick("borderBottomLeftRadius", "borderBottomStartRadius"),
+  };
+}
+function maxRadiusOf(st) {
+  const r = radiiOf(st);
+  return Math.max(r.topLeft, r.topRight, r.bottomRight, r.bottomLeft);
+}
+function borderOf(st) {
+  const side = (wKey, cKey) => ({
+    width: Math.max(0, Number(st[wKey] != null ? st[wKey] : st.borderWidth) || 0),
+    color: st[cKey] || st.borderColor || "#000000",
+  });
+  const sides = {
+    top: side("borderTopWidth", "borderTopColor"),
+    right: side("borderRightWidth", "borderRightColor"),
+    bottom: side("borderBottomWidth", "borderBottomColor"),
+    left: side("borderLeftWidth", "borderLeftColor"),
+  };
+  const style = st.borderStyle || "solid";
+  const any = Object.values(sides).some((sd) => sd.width > 0);
+  const uniform =
+    any &&
+    style === "solid" &&
+    sides.top.width === sides.right.width &&
+    sides.top.width === sides.bottom.width &&
+    sides.top.width === sides.left.width &&
+    sides.top.color === sides.right.color &&
+    sides.top.color === sides.bottom.color &&
+    sides.top.color === sides.left.color;
+  return { sides, style, any, uniform };
+}
+// Colour with its alpha scaled (shadow layers). Handles the
+// hex/rgba forms RN styles carry; anything else passes through.
+function colorWithAlpha(color, factor) {
+  const c = String(color || "#000000");
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(c);
+  if (hex) {
+    let h = hex[1];
+    if (h.length === 3 || h.length === 4)
+      h = h
+        .split("")
+        .map((ch) => ch + ch)
+        .join("");
+    if (h.length === 6) h += "ff";
+    if (h.length === 8) {
+      const a = Math.max(0, Math.min(255, Math.round(parseInt(h.slice(6), 16) * factor)));
+      return "#" + h.slice(0, 6) + a.toString(16).padStart(2, "0");
+    }
+    return c;
+  }
+  const rgba =
+    /^rgba?\(\s*([\d.]+)[, ]+([\d.]+)[, ]+([\d.]+)(?:[,/ ]+([\d.]+))?\s*\)$/i.exec(c);
+  if (rgba) {
+    const a = (rgba[4] != null ? Number(rgba[4]) : 1) * factor;
+    return `rgba(${rgba[1]},${rgba[2]},${rgba[3]},${Math.max(0, Math.min(1, a))})`;
+  }
+  return c;
+}
+// Shadow specs from RN shadow* props, Android elevation, and
+// boxShadow (string or array of {offsetX,offsetY,blurRadius,
+// spreadDistance,color,inset}). Inset shadows are not painted
+// (named limit); a shadow with zero opacity/elevation paints
+// nothing, as in RN.
+function shadowsOf(st) {
+  const out = [];
+  const bs = st.boxShadow;
+  const list = Array.isArray(bs) ? bs : bs ? [bs] : [];
+  for (const item of list) {
+    if (typeof item === "string") {
+      if (/\binset\b/.test(item)) continue;
+      const nums = item.match(/-?[\d.]+(?:px)?/g) || [];
+      const colorMatch = item.match(/#[0-9a-f]{3,8}|rgba?\([^)]*\)/i);
+      if (nums.length >= 2)
+        out.push({
+          dx: parseFloat(nums[0]) || 0,
+          dy: parseFloat(nums[1]) || 0,
+          blur: Math.max(0, parseFloat(nums[2]) || 0),
+          spread: parseFloat(nums[3]) || 0,
+          color: colorMatch ? colorMatch[0] : "rgba(0,0,0,0.3)",
+          opacity: 1,
+        });
+    } else if (item && typeof item === "object" && !item.inset) {
+      out.push({
+        dx: Number(item.offsetX) || 0,
+        dy: Number(item.offsetY) || 0,
+        blur: Math.max(0, Number(item.blurRadius) || 0),
+        spread: Number(item.spreadDistance) || 0,
+        color: item.color || "rgba(0,0,0,0.3)",
+        opacity: 1,
+      });
+    }
+  }
+  if (out.length) return out;
+  const elev = Number(st.elevation) || 0;
+  if (elev > 0)
+    out.push({
+      dx: 0,
+      dy: elev / 2,
+      blur: elev,
+      spread: 0,
+      color: st.shadowColor || "#000000",
+      opacity: st.shadowOpacity != null ? Number(st.shadowOpacity) : 0.3,
+    });
+  else if (Number(st.shadowOpacity) > 0)
+    out.push({
+      dx: st.shadowOffset ? Number(st.shadowOffset.width) || 0 : 0,
+      dy: st.shadowOffset ? Number(st.shadowOffset.height) || 0 : 0,
+      blur: Math.max(0, Number(st.shadowRadius) || 0),
+      spread: 0,
+      color: st.shadowColor || "#000000",
+      opacity: Number(st.shadowOpacity),
+    });
+  return out;
+}
+// Layered alpha rects approximating the blurred shadow: each
+// layer expands by blur and fades, so the edge falls off
+// instead of ending in a hard offset copy of the box.
+function emitShadowOps(st, x, y, w, h, ops) {
+  for (const sh of shadowsOf(st)) {
+    const layers = sh.blur > 0 ? 4 : 1;
+    for (let i = layers; i >= 1; i--) {
+      const grow = sh.spread + (sh.blur * i) / layers;
+      const alpha = (sh.opacity / layers) * (1 - (i - 1) / (layers + 1));
+      ops.push({
+        type: "rect",
+        x: x + sh.dx - grow,
+        y: y + sh.dy - grow,
+        w: w + grow * 2,
+        h: h + grow * 2,
+        color: colorWithAlpha(sh.color, alpha),
+        radius: maxRadiusOf(st) + grow,
+        radii: {
+          topLeft: radiiOf(st).topLeft + grow,
+          topRight: radiiOf(st).topRight + grow,
+          bottomRight: radiiOf(st).bottomRight + grow,
+          bottomLeft: radiiOf(st).bottomLeft + grow,
+        },
+        nodeId: -1,
+      });
+    }
+  }
+}
+// Per-side / dashed / dotted border as side rects (dashed and
+// dotted segment along each side; corners are square on this
+// path — uniform solid borders take the host stroke SDF and
+// follow the corner radii exactly).
+function emitBorderSideOps(st, x, y, w, h, ops) {
+  const { sides, style } = borderOf(st);
+  const seg = (sx, sy, sw, sh, color, horizontal) => {
+    if (style === "solid") {
+      ops.push({ type: "rect", x: sx, y: sy, w: sw, h: sh, color, nodeId: -1 });
+      return;
+    }
+    const dash = style === "dotted" ? Math.max(1, horizontal ? sh : sw) : 6;
+    const gap = style === "dotted" ? dash : 4;
+    const len = horizontal ? sw : sh;
+    for (let at = 0; at < len; at += dash + gap) {
+      const take = Math.min(dash, len - at);
+      ops.push({
+        type: "rect",
+        x: horizontal ? sx + at : sx,
+        y: horizontal ? sy : sy + at,
+        w: horizontal ? take : sw,
+        h: horizontal ? sh : take,
+        color,
+        nodeId: -1,
+      });
+    }
+  };
+  const t = sides.top,
+    r = sides.right,
+    b = sides.bottom,
+    l = sides.left;
+  if (t.width > 0) seg(x, y, w, t.width, t.color, true);
+  if (b.width > 0) seg(x, y + h - b.width, w, b.width, b.color, true);
+  if (l.width > 0)
+    seg(x, y + t.width, l.width, Math.max(0, h - t.width - b.width), l.color, false);
+  if (r.width > 0)
+    seg(
+      x + w - r.width,
+      y + t.width,
+      r.width,
+      Math.max(0, h - t.width - b.width),
+      r.color,
+      false,
+    );
+}
+// Stroke fields for a uniform solid border, merged into the
+// background rect op (host cuts the ring with the same radii).
+function strokeFields(st) {
+  const bd = borderOf(st);
+  if (!bd.uniform) return {};
+  return { strokeWidth: bd.sides.top.width, strokeColor: bd.sides.top.color };
 }
 
 // ---------------------------------------------------------------- scroll
@@ -235,9 +458,7 @@ function isHorizontalScrollView(inst) {
 // half a page still turns the page. Without them, nearest wins.
 function snapScrollOffset(offset, options) {
   const opts = options || {};
-  const maxOffset = Number.isFinite(opts.maxOffset)
-    ? Math.max(0, opts.maxOffset)
-    : 0;
+  const maxOffset = Number.isFinite(opts.maxOffset) ? Math.max(0, opts.maxOffset) : 0;
   const clamp = (v) => Math.max(0, Math.min(maxOffset, v));
   const clamped = Number.isFinite(offset) ? clamp(offset) : 0;
   if (maxOffset === 0) return 0;
@@ -269,14 +490,11 @@ function snapScrollOffset(offset, options) {
     // viewport multiples from the start.
     let base = 0;
     if (interval === opts.snapToInterval) {
-      if (opts.snapToAlignment === "center")
-        base = -(viewport - interval) / 2;
+      if (opts.snapToAlignment === "center") base = -(viewport - interval) / 2;
       else if (opts.snapToAlignment === "end") base = -(viewport - interval);
     }
     points = [0, maxOffset];
-    const from = Number.isFinite(opts.fromOffset)
-      ? clamp(opts.fromOffset)
-      : clamped;
+    const from = Number.isFinite(opts.fromOffset) ? clamp(opts.fromOffset) : clamped;
     for (const anchor of [clamped, from]) {
       const k0 = Math.round((anchor - base) / interval);
       for (let k = k0 - 2; k <= k0 + 2; k++) {
@@ -310,10 +528,7 @@ function snapScrollOffset(offset, options) {
 function scrollIndicatorThumb(viewport, content, offset) {
   if (!(viewport > 0) || !(content > viewport)) return null;
   const maxOffset = content - viewport;
-  const length = Math.min(
-    viewport,
-    Math.max(24, (viewport * viewport) / content),
-  );
+  const length = Math.min(viewport, Math.max(24, (viewport * viewport) / content));
   const ratio = Math.max(0, Math.min(1, (offset || 0) / maxOffset));
   return { length, position: (viewport - length) * ratio };
 }
@@ -414,6 +629,86 @@ function textContent(inst) {
   return s;
 }
 
+// Nested-Text runs: each #text leaf with the font it inherits
+// through its nested Text ancestors. Inline non-Text elements
+// inside a Text contribute their text (inline View/Image layout
+// inside a paragraph is a named limit).
+function textRuns(inst) {
+  const runs = [];
+  (function walk(node) {
+    for (const c of node.children) {
+      if (c.type === "#text") {
+        if (c.text) runs.push({ text: c.text, font: fontOf(c) });
+      } else if (c.type === "Text") walk(c);
+      else {
+        const t = textContent(c);
+        if (t) runs.push({ text: t, font: fontOf(c) });
+      }
+    }
+  })(inst);
+  return runs;
+}
+function fontKey(font) {
+  return [
+    font.size,
+    font.bold,
+    font.color,
+    font.lineHeight,
+    font.tracking,
+    font.mono,
+    font.family,
+    font.decoration,
+    font.decorationColor,
+  ].join("|");
+}
+// Wrap runs into visual lines: [{segments:[{text,font,width}],
+// width, height}]. Greedy word wrap across run boundaries — a
+// bold word mid-sentence wraps with its neighbours, it does not
+// get its own paragraph. Spaces at a wrap point are dropped;
+// explicit newlines break lines.
+function layoutTextRuns(runs, maxWidth) {
+  const lines = [];
+  let line = { segments: [], width: 0, height: 0 };
+  const pushLine = () => {
+    lines.push(line);
+    line = { segments: [], width: 0, height: 0 };
+  };
+  const addSegment = (text, font) => {
+    if (!text) return;
+    const width = measureFont(text, font, 0).width;
+    const last = line.segments[line.segments.length - 1];
+    if (last && fontKey(last.font) === fontKey(font)) {
+      last.text += text;
+      last.width += width;
+    } else line.segments.push({ text, font, width });
+    line.width += width;
+    line.height = Math.max(line.height, font.lineHeight);
+  };
+  for (const run of runs) {
+    const parts = run.text.split(/(\n|\s+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part === "\n") {
+        pushLine();
+        continue;
+      }
+      const isSpace = /^\s+$/.test(part);
+      const w = measureFont(part, run.font, 0).width;
+      if (maxWidth > 0 && line.width > 0 && line.width + w > maxWidth + 0.5) {
+        pushLine();
+        if (isSpace) continue;
+      }
+      if (isSpace && line.width === 0 && maxWidth > 0) continue;
+      addSegment(part, run.font);
+    }
+  }
+  if (line.segments.length || !lines.length) pushLine();
+  for (const l of lines)
+    if (!l.height)
+      l.height = runs.length ? runs[0].font.lineHeight : tokens.type.body.size;
+  return lines;
+}
+
 // SF tracking (letter spacing) by point size, from Apple's HIG
 // Typography tracking table (SF Pro; the same curve serves macOS):
 // tight through the teens (17pt: -0.43), neutral at 12pt, opening
@@ -464,65 +759,49 @@ const MONO_FAMILIES = new Set([
 ]);
 
 function fontOf(inst) {
-  // Font for a text leaf: nearest ancestor Text (or View) style.
-  let n = inst;
-  while (n) {
-    const st = flattenStyle(n.props && n.props.style);
-    if (
-      st.fontSize != null ||
-      st.fontWeight != null ||
-      st.color != null ||
-      st.lineHeight != null ||
-      st.letterSpacing != null ||
-      st.fontFamily != null
-    ) {
-      const size = st.fontSize != null ? Number(st.fontSize) : tokens.type.body.size;
-      // Line height: an explicit style lineHeight is absolute points
-      // (RN semantics); otherwise the macOS body leading ratio
-      // (16/13) scaled to the text's size — so the token scale is
-      // real, not decorative. Tracking: an explicit letterSpacing
-      // wins, else the SF curve at the text's size.
-      // Weight: semibold (600) renders on the bold face — the stack
-      // has regular + bold only, no semibold face yet.
-      return {
-        size,
-        bold:
-          st.fontWeight != null &&
-          (st.fontWeight === "bold" ||
-            st.fontWeight === "semibold" ||
-            Number(st.fontWeight) >= 600),
-        color: st.color || "#ffffff",
-        align: st.textAlign || "left",
-        lineHeight:
-          st.lineHeight != null
-            ? Number(st.lineHeight)
-            : size * tokens.type.body.lineHeight,
-        tracking:
-          st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
-        mono:
-          st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
-        // Raw family, passed through to the host: the painter's
-        // registry resolves it to a face (bundled icon fonts);
-        // "" is the system faces. mono above stays the only thing
-        // the layout path collapses the family to.
-        family: st.fontFamily != null ? String(st.fontFamily) : "",
-      };
-    }
-    n = n.parent;
+  // Font for a text leaf: text style props INHERIT root->leaf
+  // (RN nested-Text semantics): a nested Text that sets only
+  // fontWeight keeps the parent color/size/align, and a style
+  // carrying only textAlign still counts (the old nearest-style
+  // walk required a font prop, so textAlign-only styles were
+  // silently dropped — audit P1).
+  const chain = [];
+  for (let n = inst; n; n = n.parent) chain.unshift(n);
+  const st = {};
+  const TEXT_PROPS = [
+    "fontSize",
+    "fontWeight",
+    "fontStyle",
+    "color",
+    "lineHeight",
+    "letterSpacing",
+    "fontFamily",
+    "textAlign",
+    "textDecorationLine",
+    "textDecorationColor",
+  ];
+  for (const n of chain) {
+    const ns = flattenStyle(n.props && n.props.style);
+    for (const k of TEXT_PROPS) if (ns[k] != null) st[k] = ns[k];
   }
-  // No font anywhere up the tree: the system body style (13pt,
-  // macOS body). The #ffffff default stays — the manifest's dark
-  // textPrimary is #FAFAFA, a value change for a later surface,
-  // not this PR.
+  const size = st.fontSize != null ? Number(st.fontSize) : tokens.type.body.size;
   return {
-    size: tokens.type.body.size,
-    bold: false,
-    color: "#ffffff",
-    align: "left",
-    lineHeight: tokens.type.body.size * tokens.type.body.lineHeight,
-    tracking: trackingForSize(tokens.type.body.size),
-    mono: false,
-    family: "",
+    size,
+    bold:
+      st.fontWeight != null &&
+      (st.fontWeight === "bold" ||
+        st.fontWeight === "semibold" ||
+        Number(st.fontWeight) >= 600),
+    italic: st.fontStyle === "italic" || st.fontStyle === "oblique",
+    color: st.color || "#ffffff",
+    align: st.textAlign || "left",
+    decoration: st.textDecorationLine || "none",
+    decorationColor: st.textDecorationColor || null,
+    lineHeight:
+      st.lineHeight != null ? Number(st.lineHeight) : size * tokens.type.body.lineHeight,
+    tracking: st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
+    mono: st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
+    family: st.fontFamily != null ? String(st.fontFamily) : "",
   };
 }
 
@@ -563,35 +842,17 @@ function applyStyleToNode(inst) {
 // expects {width, height} back. measureText wraps for us.
 function installTextMeasure(inst) {
   Sevyn.yogaSetMeasureFunc(inst.yogaId, (w, wm, h, hm) => {
-    const font = fontOf(inst);
-    const text = textContent(inst);
-    // widthMode: 0 undefined, 1 exactly, 2 at-most (matches Yoga).
-    // An exact width is a wrap constraint, not a free pass: the
-    // height must be the WRAPPED height at that width. The old code
-    // passed maxW = 0 for exactly, so a Text stretched to an exact
-    // width reported single-line height while the painter wrapped it
-    // into several lines — the extra lines painted outside the node's
-    // box (the AI sidebar bubble: text spilled below the pill, and
-    // wrapped AI prose overlapped the next row). At-most needs the
-    // wrapped width too: measureText returns the unwrapped width even
-    // when it wrapped, so a Text measured at-most sized to its full
-    // single-line width and overflowed its parent horizontally.
     const maxW = wm === 2 || wm === 1 ? w : 0;
-    const m = measureFont(text, font, maxW);
-    // Wrapped width: the longest wrapped line (maxW > 0), else the
-    // full width. Wrap here and measure each line — the painter draws
-    // exactly this wrap, so measure and paint agree.
-    let width = m.width;
-    if (maxW > 0) {
-      const wrapped = wrapText(text, font, maxW);
-      width = 0;
-      for (const line of wrapped.split("\n")) {
-        width = Math.max(width, measureFont(line, font, 0).width);
-      }
+    const lines = layoutTextRuns(textRuns(inst), maxW);
+    let width = 0;
+    let height = 0;
+    for (const l of lines) {
+      width = Math.max(width, l.width);
+      height += l.height;
     }
-    // Exactly-constrained width wins; otherwise the measured width.
     if (wm === 1) width = w;
-    return { width, height: m.height };
+    else if (wm === 2) width = Math.min(width, w);
+    return { width, height };
   });
 }
 
@@ -671,7 +932,7 @@ function wrapLogicalLine(line, font, maxWidth) {
   let cur = "";
   for (const word of words) {
     const trial = cur ? cur + " " + word : word;
-    if (measureFont(trial, font, 0).width <= maxWidth) {
+    if (measureFont(trial, font, 0).width <= maxWidth + 0.5) {
       cur = trial;
     } else {
       if (cur) lines.push(cur);
@@ -1095,7 +1356,64 @@ function fontKeyOf(inst) {
     f.tracking,
     f.mono,
     f.family,
+    f.decoration,
   ].join("|");
+}
+
+// RefreshControl: the element passed as ScrollView's
+// refreshControl prop (RN shape). Its props carry refreshing /
+// onRefresh / enabled / tintColor / title / colors.
+function refreshControlProps(inst) {
+  const rc = inst.props && inst.props.refreshControl;
+  if (!rc || typeof rc !== "object") return null;
+  const p = rc.props || rc;
+  if (!p || (p.onRefresh == null && p.refreshing == null)) return null;
+  return p;
+}
+const REFRESH_PULL_THRESHOLD = 64;
+const REFRESH_HEADER_H = 48;
+// Spinner header: 8 dots fading around a circle (phase from
+// pull distance, or wall clock while refreshing) + title.
+function emitRefreshHeader(inst, rc, x, y, w, ops) {
+  const pull = inst._refreshPull || 0;
+  const phase = rc.refreshing
+    ? Math.floor(Date.now() / 100) % 8
+    : Math.min(7, Math.floor((pull / REFRESH_PULL_THRESHOLD) * 8));
+  const color = rc.tintColor || (Array.isArray(rc.colors) && rc.colors[0]) || "#8e8e93";
+  const cx = x + w / 2;
+  const cy = y + REFRESH_HEADER_H / 2 - (rc.title ? 8 : 0);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const fade = 1 - ((phase - i + 8) % 8) / 8;
+    ops.push({
+      type: "rect",
+      x: cx + Math.cos(a) * 10 - 2,
+      y: cy + Math.sin(a) * 10 - 2,
+      w: 4,
+      h: 4,
+      radius: 2,
+      color: colorWithAlpha(color, 0.25 + 0.75 * fade),
+      nodeId: -1,
+    });
+  }
+  if (rc.title)
+    ops.push({
+      type: "text",
+      x,
+      y: y + REFRESH_HEADER_H - 18,
+      w,
+      h: 16,
+      text: String(rc.title),
+      fontSize: 12,
+      bold: false,
+      lineHeight: 16,
+      letterSpacing: 0,
+      mono: false,
+      family: "",
+      color: rc.titleColor || color,
+      align: "center",
+      nodeId: -1,
+    });
 }
 
 function emitInstance(inst, ox, oy, ops, clip) {
@@ -1152,6 +1470,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
   const nodeId = pressable ? inst.yogaId : -1;
 
   if (inst.type === "ScrollView") {
+    emitShadowOps(st, x, y, w, h, ops);
     // Clip to the viewport; children shift by the scroll offset.
     ops.push({ type: "pushClip", x, y, w, h, radius: st.borderRadius || 0 });
     if (st.backgroundColor) {
@@ -1165,19 +1484,42 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       // -1, as before — no other ScrollView changes behaviour.
       // Children are emitted after this rect, so a row still wins
       // the hit-test where it overlaps the list surface.
-      ops.push({
-        type: "rect",
-        x,
-        y,
-        w,
-        h,
-        color: st.backgroundColor,
-        radius: st.borderRadius || 0,
-        nodeId:
-          inst.props && (inst.props.onContextMenu || inst.props.onPress)
-            ? inst.yogaId
-            : -1,
-      });
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: st.backgroundColor,
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId:
+              inst.props && (inst.props.onContextMenu || inst.props.onPress)
+                ? inst.yogaId
+                : -1,
+          },
+          strokeFields(st),
+        ),
+      );
+    } else if (borderOf(st).uniform) {
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: "#00000000",
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId: -1,
+          },
+          strokeFields(st),
+        ),
+      );
     }
     // Gradient layers over the colour rect, CSS order (first
     // listed paints on top, so emit in reverse).
@@ -1188,7 +1530,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         y,
         w,
         h,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
         gradient,
         nodeId:
           inst.props && (inst.props.onContextMenu || inst.props.onPress)
@@ -1232,9 +1575,23 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     if (!horizontal && ch > 0)
       inst.scrollY = Math.max(0, Math.min(Math.max(0, ch - h), inst.scrollY));
     const dx = horizontal ? -inst.scrollX : 0;
-    const dy = horizontal ? 0 : -inst.scrollY;
+    let dy = horizontal ? 0 : -inst.scrollY;
+    const rc = horizontal ? null : refreshControlProps(inst);
+    if (rc && !rc.refreshing && inst.scrollY > 0) {
+      inst._refreshPull = 0;
+      inst._refreshFired = false;
+    }
+    const refreshShift = rc
+      ? rc.refreshing
+        ? REFRESH_HEADER_H
+        : Math.min(inst._refreshPull || 0, REFRESH_PULL_THRESHOLD) * 0.75
+      : 0;
+    dy += refreshShift;
     for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true);
+    if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
+      emitRefreshHeader(inst, rc, x, y, w, ops);
     ops.push({ type: "popClip" });
+    if (borderOf(st).any && !borderOf(st).uniform) emitBorderSideOps(st, x, y, w, h, ops);
     // Scroll indicator thumb on the scroll axis (RN defaults both
     // shows*ScrollIndicator props to true), painted over the
     // content edge like the multiline TextInput thumb and never
@@ -1298,7 +1655,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       y,
       w,
       h,
-      radius: st.borderRadius || 0,
+      radius: maxRadiusOf(st),
+      radii: radiiOf(st),
       blurRadius: 2 + intensity * 0.32,
       color: tintHex,
       nodeId,
@@ -1316,17 +1674,24 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // the desktop surface.
     const menuId = inst.props && inst.props.onContextMenu ? inst.yogaId : -1;
     const hitId = nodeId >= 0 ? nodeId : menuId;
-    if (st.backgroundColor) {
-      ops.push({
-        type: "rect",
-        x,
-        y,
-        w,
-        h,
-        color: st.backgroundColor,
-        radius: st.borderRadius || 0,
-        nodeId: hitId,
-      });
+    emitShadowOps(st, x, y, w, h, ops);
+    if (st.backgroundColor || borderOf(st).uniform) {
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: st.backgroundColor || "#00000000",
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId: hitId,
+          },
+          strokeFields(st),
+        ),
+      );
     } else if (pressable || menuId >= 0) {
       // Pressable with no background still needs a hit rect — and
       // so does a View with onContextMenu and no background.
@@ -1342,11 +1707,13 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         y,
         w,
         h,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
         gradient,
         nodeId: hitId,
       });
     }
+    if (borderOf(st).any && !borderOf(st).uniform) emitBorderSideOps(st, x, y, w, h, ops);
   } else if (inst.type === "WebView") {
     // A WebView paints its background rect like a View; the adopted
     // Chromium surface is composited on top of it by Genesis, so the
@@ -1362,7 +1729,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         w,
         h,
         color: st.backgroundColor,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
         nodeId: -1,
       });
     }
@@ -1409,27 +1777,103 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       }
     }
     if (raw) {
-      const text = wrapText(raw, font, w);
-      ops.push({
-        type: "text",
-        x,
-        y,
-        w,
-        h,
-        text,
-        fontSize: font.size,
-        bold: font.bold,
-        lineHeight: font.lineHeight,
-        letterSpacing: font.tracking,
-        mono: font.mono,
-        family: font.family,
-        color: font.color,
-        align: font.align,
-        nodeId,
-      });
+      const runs = textRuns(inst);
+      const uniform =
+        runs.length <= 1 || runs.every((r) => fontKey(r.font) === fontKey(runs[0].font));
+      if (uniform && runs.every((r) => r.font.decoration === "none")) {
+        // Legacy single-op path: one style for the whole
+        // paragraph, host aligns within (x, w).
+        ops.push({
+          type: "text",
+          x,
+          y,
+          w,
+          h,
+          text: wrapText(raw, font, w),
+          fontSize: font.size,
+          bold: font.bold,
+          lineHeight: font.lineHeight,
+          letterSpacing: font.tracking,
+          mono: font.mono,
+          family: font.family,
+          color: font.color,
+          align: font.align,
+          nodeId,
+        });
+      } else {
+        // Per-run paint: each wrapped line is positioned by the
+        // paragraph textAlign, each segment by its own font.
+        const lines = layoutTextRuns(runs, w);
+        let ly = y;
+        lines.forEach((line, row) => {
+          let lx = x;
+          let gap = 0;
+          if (font.align === "center") lx = x + Math.max(0, (w - line.width) / 2);
+          else if (font.align === "right") lx = x + Math.max(0, w - line.width);
+          else if (
+            font.align === "justify" &&
+            row < lines.length - 1 &&
+            line.segments.length > 1 &&
+            line.width < w
+          )
+            gap = (w - line.width) / (line.segments.length - 1);
+          for (const seg of line.segments) {
+            if (seg.text.trim()) {
+              ops.push({
+                type: "text",
+                x: lx,
+                y: ly,
+                w: seg.width,
+                h: line.height,
+                text: seg.text,
+                fontSize: seg.font.size,
+                bold: seg.font.bold,
+                lineHeight: seg.font.lineHeight,
+                letterSpacing: seg.font.tracking,
+                mono: seg.font.mono,
+                family: seg.font.family,
+                color: seg.font.color,
+                align: "left",
+                nodeId,
+              });
+            }
+            const deco = seg.font.decoration || "none";
+            if (deco.includes("underline") || deco.includes("line-through")) {
+              const dy = deco.includes("underline")
+                ? ly + line.height - 2
+                : ly + line.height / 2;
+              ops.push({
+                type: "rect",
+                x: lx,
+                y: dy,
+                w: seg.width,
+                h: 1,
+                color: seg.font.decorationColor || seg.font.color,
+                nodeId: -1,
+              });
+            }
+            lx += seg.width + gap;
+          }
+          ly += line.height;
+        });
+      }
     }
   } else if (inst.type === "Image") {
-    const src = inst.props && inst.props.source;
+    emitShadowOps(st, x, y, w, h, ops);
+    // RN source shapes: string path, {uri}, Metro asset number,
+    // or an array of candidates (first wins here; the shim's
+    // load-event path owns fallback selection).
+    const rawSrc = inst.props && inst.props.source;
+    const src =
+      typeof rawSrc === "number"
+        ? `asset:${rawSrc}`
+        : Array.isArray(rawSrc)
+          ? rawSrc[0] && typeof rawSrc[0] === "object"
+            ? rawSrc[0].uri
+            : rawSrc[0]
+          : rawSrc && typeof rawSrc === "object"
+            ? rawSrc.uri
+            : rawSrc;
     // Cover-fit (CSS object-fit: cover): when the app asks for it,
     // the host crops the source to the target aspect instead of
     // stretching the full source onto the full target rect. Opt-in —
@@ -1488,7 +1932,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
       });
     } else if (src === "video:remote") {
       // Live remote-video frame (calls): the host paints the current
@@ -1507,7 +1952,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
       });
     } else if (typeof src === "string" && src.startsWith("video:live:")) {
       // Live video frame (videod): the id is the part after the
@@ -1527,7 +1973,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
       });
     } else if (src) {
       ops.push({
@@ -1542,9 +1989,28 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
       });
     }
+    if (borderOf(st).uniform)
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: "#00000000",
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId: -1,
+          },
+          strokeFields(st),
+        ),
+      );
+    else if (borderOf(st).any) emitBorderSideOps(st, x, y, w, h, ops);
   } else if (inst.type === "TextInput") {
     const font = fontOf(inst);
     const value =
@@ -1593,24 +2059,31 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         const top = row * ml.lineHeight;
         const bottom = top + ml.lineHeight;
         if (top < scrollY) scrollY = top;
-        else if (bottom > scrollY + ml.viewportH)
-          scrollY = bottom - ml.viewportH;
+        else if (bottom > scrollY + ml.viewportH) scrollY = bottom - ml.viewportH;
         scrollY = Math.max(0, Math.min(ml.maxOffset, scrollY));
       }
       inst.scrollY = scrollY;
     }
     const textTop = multiline ? y + padT - scrollY : y;
+    emitShadowOps(st, x, y, w, h, ops);
     // Hit rect (background or transparent) so a click focuses the input.
-    ops.push({
-      type: "rect",
-      x,
-      y,
-      w,
-      h,
-      color: st.backgroundColor || "#00000000",
-      radius: st.borderRadius || 0,
-      nodeId: inst.yogaId,
-    });
+    ops.push(
+      Object.assign(
+        {
+          type: "rect",
+          x,
+          y,
+          w,
+          h,
+          color: st.backgroundColor || "#00000000",
+          radius: maxRadiusOf(st),
+          radii: radiiOf(st),
+          nodeId: inst.yogaId,
+        },
+        strokeFields(st),
+      ),
+    );
+    if (borderOf(st).any && !borderOf(st).uniform) emitBorderSideOps(st, x, y, w, h, ops);
     // Clip the text, highlight, and caret to the content box: long
     // single-line text must scroll inside the well, never paint past
     // it (the old code drew un-wrapped from the node's left edge with
@@ -1712,12 +2185,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // affordance that there is more below (and where you are in
     // it), matching the Fabric mount's thumb.
     if (multiline && ml.maxOffset > 0) {
-      const thumbH = Math.max(
-        24,
-        (ml.viewportH * ml.viewportH) / ml.contentH,
-      );
-      const thumbY =
-        y + padT + (ml.viewportH - thumbH) * (scrollY / ml.maxOffset);
+      const thumbH = Math.max(24, (ml.viewportH * ml.viewportH) / ml.contentH);
+      const thumbY = y + padT + (ml.viewportH - thumbH) * (scrollY / ml.maxOffset);
       ops.push({
         type: "rect",
         x: x + w - 6,
@@ -1767,7 +2236,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       y,
       w,
       h,
-      radius: st.borderRadius || 0,
+      radius: maxRadiusOf(st),
+      radii: radiiOf(st),
     });
     for (const c of inst.children) emitInstance(c, x, y, ops, true);
     ops.push({ type: "popClip" });
@@ -2172,12 +2642,7 @@ function textInputPadding(inst) {
 }
 
 function isMultilineInput(inst) {
-  return !!(
-    inst &&
-    inst.type === "TextInput" &&
-    inst.props &&
-    inst.props.multiline
-  );
+  return !!(inst && inst.type === "TextInput" && inst.props && inst.props.multiline);
 }
 
 // Multiline scroll metrics for a frame of w x h (Notes scroll
@@ -2798,11 +3263,7 @@ function handleTextInputKey(inst, ev) {
         // prop the key is swallowed exactly as before (the M4
         // behaviour, kept).
         const arrowCb =
-          ev.key === 103
-            ? props.onArrowUp
-            : ev.key === 108
-              ? props.onArrowDown
-              : null;
+          ev.key === 103 ? props.onArrowUp : ev.key === 108 ? props.onArrowDown : null;
         if (typeof arrowCb === "function") {
           arrowCb();
           return true;
@@ -3467,8 +3928,7 @@ function handlePointer(ev) {
         let next = textDrag.inst.scrollY || 0;
         if (moveEv.y > box.y + box.height - ml.padB)
           next = Math.min(ml.maxOffset, next + ml.lineHeight);
-        else if (moveEv.y < box.y + ml.padT)
-          next = Math.max(0, next - ml.lineHeight);
+        else if (moveEv.y < box.y + ml.padT) next = Math.max(0, next - ml.lineHeight);
         if (next !== (textDrag.inst.scrollY || 0)) {
           textDrag.inst.scrollY = next;
           changed = true;
@@ -4614,6 +5074,35 @@ function maxScrollFor(instance) {
 // RN drag/momentum lifecycle around the onScroll; a programmatic
 // scrollBy fires onScroll only.
 function scrollByGesture(instance, dx, dy, gesture) {
+  // Pull-to-refresh: a user gesture pulling down at the top of
+  // a vertical ScrollView with a refreshControl accumulates
+  // pull instead of scrolling; crossing the threshold fires
+  // onRefresh once until the pull resets.
+  if (
+    gesture &&
+    instance.type === "ScrollView" &&
+    !isHorizontalScrollView(instance) &&
+    instance.scrollY <= 0 &&
+    dy !== 0
+  ) {
+    const rc = refreshControlProps(instance);
+    if (rc && rc.enabled !== false && !rc.refreshing) {
+      if (dy < 0) {
+        instance._refreshPull = (instance._refreshPull || 0) + -dy;
+        if (instance._refreshPull >= REFRESH_PULL_THRESHOLD && !instance._refreshFired) {
+          instance._refreshFired = true;
+          if (rc.onRefresh) rc.onRefresh();
+        }
+        presentRoot();
+        return;
+      }
+      if ((instance._refreshPull || 0) > 0) {
+        instance._refreshPull = 0;
+        instance._refreshFired = false;
+        presentRoot();
+      }
+    }
+  }
   const max = maxScrollFor(instance);
   if (!max) return;
   const horizontal = isHorizontalScrollView(instance);
@@ -4725,9 +5214,12 @@ function scrollAt(ev) {
     const inst = candidates[i];
     const max = maxScrollFor(inst);
     const horizontal = isHorizontalScrollView(inst);
+    const rc = horizontal ? null : refreshControlProps(inst);
+    const canRefresh =
+      !!rc && rc.enabled !== false && !rc.refreshing && dy < 0 && inst.scrollY <= 0;
     const canScroll = horizontal
       ? (dx > 0 && inst.scrollX < max.x) || (dx < 0 && inst.scrollX > 0)
-      : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0);
+      : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0) || canRefresh;
     if (canScroll) {
       target = inst;
       break;
@@ -4786,6 +5278,12 @@ module.exports = {
   // the pure scroll snap / indicator geometry helpers.
   _snapScrollOffset: snapScrollOffset,
   _scrollIndicatorThumb: scrollIndicatorThumb,
+  _radiiOf: radiiOf,
+  _borderOf: borderOf,
+  _shadowsOf: shadowsOf,
+  _layoutTextRuns: layoutTextRuns,
+  _textRuns: textRuns,
+  _refreshControlProps: refreshControlProps,
   _instancesByYogaId: instancesByYogaId,
   _presentRoot: presentRoot,
   _opsCacheStats: () => ({ hits: opsCacheHits, misses: opsCacheMisses }),

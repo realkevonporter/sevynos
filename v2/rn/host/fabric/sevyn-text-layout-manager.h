@@ -68,6 +68,21 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
   // metrics layout measured with (size after adjustsFontSizeToFit
   // scaling, weight, family, tracking). Paint and measure must agree
   // or small text overflows its frame.
+  // One styled run inside a line (nested Text): its own font,
+  // colour and decoration, positioned at x within the line.
+  struct PaintSegment {
+    std::string text;
+    float x = 0, width = 0;
+    float fontSize = 0;
+    bool bold = false;
+    float letterSpacing = 0;
+    std::string family;
+    uint32_t color = 0x000000ff; // 0xRRGGBBAA
+    bool hasColor = false;
+    bool underline = false;
+    bool strikethrough = false;
+    uint32_t decorationColor = 0x000000ff;
+  };
   struct PaintLine {
     std::string text;
     float x = 0, y = 0, width = 0, height = 0;
@@ -75,6 +90,7 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     bool bold = false;
     float letterSpacing = 0;
     std::string family;
+    std::vector<PaintSegment> segments;
   };
   std::vector<PaintLine> paintLines(
       const facebook::react::AttributedStringBox& attributedStringBox,
@@ -119,6 +135,7 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     bool mono = false;
     float letterSpacing = 0;
     std::string family;
+    std::vector<PaintSegment> segments;
   };
 
   // Greedy word-wrap of the attributed string at maxWidth (<= 0 or
