@@ -2053,6 +2053,11 @@
       return this._overrideMime;
     return this._respHeaders.get(name);
   };
+  SevynXHR.prototype.getSetCookie = function () {
+    return this._respHeaders && typeof this._respHeaders.getSetCookie === "function"
+      ? this._respHeaders.getSetCookie()
+      : [];
+  };
   SevynXHR.prototype.getAllResponseHeaders = function () {
     if (!this._respHeaders) return "";
     let out = "";

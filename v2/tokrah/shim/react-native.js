@@ -142,7 +142,8 @@ const Platform = {
     if ("sevyn" in obj) return obj.sevyn;
     if ("native" in obj) return obj.native;
     if ("default" in obj) return obj.default;
-    return obj.ios;
+    if ("ios" in obj) return obj.ios;
+    return obj.android;
   },
 };
 // Getters, not snapshots: the host may publish version/form factor
@@ -171,6 +172,19 @@ Object.defineProperties(Platform, {
     get() {
       const h = p2Host();
       return !!(h && (h.isTV === true || h.formFactor === "tv"));
+    },
+  },
+  isVision: {
+    enumerable: true,
+    get() {
+      const h = p2Host();
+      return !!(h && h.formFactor === "vision");
+    },
+  },
+  isMacCatalyst: {
+    enumerable: true,
+    get() {
+      return false;
     },
   },
   isTesting: {
@@ -596,7 +610,18 @@ const NativeModules = new Proxy(
         "AccessibilityInfo",
         "I18nManager",
         "PermissionsAndroid",
-      ];
+        "DevMenu",
+        "DevSettings",
+        "SettingsManager",
+        "PushNotificationManager",
+        "AlertManager",
+        "ActionSheetManager",
+        "ShareModule",
+        "LinkingManager",
+        "AppState",
+        "KeyboardObserver",
+        "Appearance",
+      ].filter((name) => coreSpecialModule(name) || p3.specialTurboModule(name));
     },
     getOwnPropertyDescriptor(_t, moduleName) {
       if (typeof moduleName !== "string") return undefined;
@@ -629,6 +654,28 @@ const UIManager = rnCoreLib.createUIManager({
       ? (node, point, cb) => renderer.findSubviewIn(node, point, cb)
       : null,
   hostComponents: p3.HOST_COMPONENTS,
+  paperCreateView: (tag, name, root, props) =>
+    typeof renderer.paperCreateView === "function"
+      ? renderer.paperCreateView(tag, name, root, props)
+      : false,
+  paperUpdateView: (tag, name, props) =>
+    typeof renderer.paperUpdateView === "function"
+      ? renderer.paperUpdateView(tag, name, props)
+      : false,
+  paperSetChildren: (tag, tags) =>
+    typeof renderer.paperSetChildren === "function"
+      ? renderer.paperSetChildren(tag, tags)
+      : false,
+  paperManageChildren: (tag, mf, mt, add, at, rm) =>
+    typeof renderer.paperManageChildren === "function"
+      ? renderer.paperManageChildren(tag, mf, mt, add, at, rm)
+      : false,
+  sendAccessibilityEvent: (tag, type) =>
+    typeof renderer.paperSendAccessibilityEvent === "function"
+      ? renderer.paperSendAccessibilityEvent(tag, type)
+      : false,
+  setJSResponder: (tag) =>
+    typeof renderer.setJSResponder === "function" ? renderer.setJSResponder(tag) : false,
   layoutAnimation: {
     configureNext: (config, onEnd, onFail) =>
       LayoutAnimation.configureNext(config, onEnd, onFail),
@@ -1503,7 +1550,11 @@ StatusBar.setBarStyle = (style, animated) =>
 StatusBar.setBackgroundColor = (color, animated) =>
   applyStatusBar({ backgroundColor: color, animated: !!animated });
 StatusBar.setHidden = (hidden, animation) =>
-  applyStatusBar({ hidden: !!hidden, hiddenAnimation: animation || "none", animated: !!animation });
+  applyStatusBar({
+    hidden: !!hidden,
+    hiddenAnimation: animation || "none",
+    animated: !!animation,
+  });
 StatusBar.setTranslucent = (translucent) =>
   applyStatusBar({ translucent: !!translucent });
 StatusBar.setNetworkActivityIndicatorVisible = (visible) =>

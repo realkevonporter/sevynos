@@ -595,6 +595,28 @@ function scrollIndicatorThumb(viewport, content, offset) {
 // Instance: {type, props, yogaId, children, parent, text, hidden,
 //            scrollX, scrollY, contentWidth, contentHeight}
 const instancesByYogaId = new Map();
+// Paper UIManager tags are caller-allocated and distinct from Yoga ids.
+const paperInstancesByTag = new Map();
+function resolveInstance(input) {
+  if (input && typeof input === "object") {
+    if (input.yogaId !== undefined) return input;
+    if (typeof input._nativeTag === "number")
+      return (
+        paperInstancesByTag.get(input._nativeTag) ||
+        instancesByYogaId.get(input._nativeTag) ||
+        null
+      );
+    if (typeof input.nativeTag === "number")
+      return (
+        paperInstancesByTag.get(input.nativeTag) ||
+        instancesByYogaId.get(input.nativeTag) ||
+        null
+      );
+    if (input.current && input.current !== input) return resolveInstance(input.current);
+    return null;
+  }
+  return paperInstancesByTag.get(input) || instancesByYogaId.get(input) || null;
+}
 
 function makeInstance(type, props) {
   const yogaId = Sevyn.yogaCreateNode();
@@ -2520,6 +2542,8 @@ function freeSubtree(inst) {
     Sevyn.yogaFreeNode(inst.yogaId);
     instancesByYogaId.delete(inst.yogaId);
   }
+  if (inst._paperTag != null && paperInstancesByTag.get(inst._paperTag) === inst)
+    paperInstancesByTag.delete(inst._paperTag);
 }
 
 function detachFromParent(inst) {
@@ -3399,9 +3423,9 @@ function readableAccessibilityNodes() {
   return out;
 }
 function setAccessibilityFocus(tag) {
-  const inst = instancesByYogaId.get(tag);
+  const inst = resolveInstance(tag);
   if (!inst || inst.hidden || isDisabled(inst)) return false;
-  const readable = readableAccessibilityNodes().some((n) => n.tag === tag);
+  const readable = readableAccessibilityNodes().some((n) => n.tag === inst.yogaId);
   if (!readable && !isFocusable(inst)) return false;
   accessibilityFocusedInstance = inst;
   if (isFocusable(inst)) focusInstance(inst);
@@ -3453,7 +3477,151 @@ function activateAccessibilityFocus() {
   } catch {}
   return false;
 }
-function measureInstance(inst, callback) {
+// -------------------------------------------------------------------
+// Paper UIManager mount APIs against the real reconciler tree.
+// createView allocates a real Yoga-backed instance under the
+// caller tag; setChildren/manageChildren mutate that same tree and
+// present. This is not a parallel fake tree: paper views paint,
+// measure, hit-test and focus through the renderer paths above.
+const PAPER_TYPE_ALIASES = {
+  RCTView: "View",
+  RCTText: "Text",
+  RCTVirtualText: "Text",
+  RCTImageView: "Image",
+  RCTScrollView: "ScrollView",
+  AndroidHorizontalScrollView: "ScrollView",
+  RCTTextField: "TextInput",
+  RCTTextView: "TextInput",
+  AndroidTextInput: "TextInput",
+  RCTModalHostView: "View",
+  ModalHostView: "View",
+};
+function paperProps(props) {
+  const out = Object.assign({}, props || {});
+  if (!out.style) {
+    const style = {};
+    for (const k of Object.keys(out)) {
+      if (
+        /^(width|height|minWidth|maxWidth|minHeight|maxHeight|flex|flexDirection|flexWrap|alignItems|alignSelf|alignContent|justifyContent|position|left|right|top|bottom|margin|marginTop|marginBottom|marginLeft|marginRight|marginHorizontal|marginVertical|padding|paddingTop|paddingBottom|paddingLeft|paddingRight|paddingHorizontal|paddingVertical|backgroundColor|opacity|borderRadius|borderWidth|borderColor|overflow|gap|rowGap|columnGap|aspectRatio|zIndex|display)$/.test(
+          k,
+        )
+      )
+        style[k] = out[k];
+    }
+    if (Object.keys(style).length) out.style = style;
+  }
+  if (typeof out.text === "string" && out.children == null) out.children = out.text;
+  return out;
+}
+function paperInstall(inst) {
+  applyStyleToNode(inst);
+  if (inst.type === "Text") installTextMeasure(inst);
+  if (inst.type === "Image") installImageMeasure(inst);
+  if (inst.type === "TextInput") installTextInputMeasure(inst);
+}
+function paperCreateView(tag, viewName, rootTag, props) {
+  if (typeof tag !== "number")
+    throw new TypeError("UIManager.createView: reactTag must be a number");
+  const existing = paperInstancesByTag.get(tag);
+  if (existing) {
+    paperUpdateView(tag, viewName, props);
+    return existing;
+  }
+  const type = PAPER_TYPE_ALIASES[viewName] || String(viewName || "View");
+  const inst = makeInstance(type, paperProps(props));
+  inst._paperTag = tag;
+  inst._paperRootTag = rootTag;
+  inst._paperViewName = viewName;
+  if (typeof inst.props.text === "string") inst.text = inst.props.text;
+  paperInstancesByTag.set(tag, inst);
+  paperInstall(inst);
+  return inst;
+}
+function paperUpdateView(tag, viewName, props) {
+  const inst = resolveInstance(tag);
+  if (!inst) throw new Error("UIManager.updateView: unknown reactTag " + tag);
+  inst.props = Object.assign({}, inst.props, paperProps(props));
+  if (typeof inst.props.text === "string") inst.text = inst.props.text;
+  paperInstall(inst);
+  if (rootContainer) presentRoot();
+  return inst;
+}
+function paperDetach(inst) {
+  detachFromParent(inst);
+}
+function paperAttach(parent, child, index) {
+  paperDetach(child);
+  const at =
+    typeof index === "number"
+      ? Math.max(0, Math.min(index, parent.children.length))
+      : parent.children.length;
+  parent.children.splice(at, 0, child);
+  child.parent = parent === rootContainer ? null : parent;
+}
+function paperSetChildren(containerTag, reactTags) {
+  const parent = resolveInstance(containerTag) || rootContainer;
+  if (!parent) throw new Error("UIManager.setChildren: no root container");
+  const next = (reactTags || []).map((tag) => {
+    const child = resolveInstance(tag);
+    if (!child) throw new Error("UIManager.setChildren: unknown reactTag " + tag);
+    return child;
+  });
+  for (const child of Array.from(parent.children))
+    if (!next.includes(child)) paperDetach(child);
+  parent.children = [];
+  next.forEach((child, i) => paperAttach(parent, child, i));
+  presentRoot();
+  return true;
+}
+function paperManageChildren(containerTag, moveFrom, moveTo, addTags, addAt, removeAt) {
+  const parent = resolveInstance(containerTag) || rootContainer;
+  if (!parent) throw new Error("UIManager.manageChildren: no root container");
+  const removed = [];
+  // Removals first, descending so indices stay valid; removed paper
+  // views are freed (paper semantics), moves keep identity.
+  for (const i of Array.from(removeAt || []).sort((a, b) => b - a)) {
+    const child = parent.children[i];
+    if (child) {
+      parent.children.splice(i, 1);
+      child.parent = null;
+      removed.push(child);
+    }
+  }
+  const moves = (moveFrom || [])
+    .map((from, i) => ({ child: parent.children[from], to: (moveTo || [])[i] }))
+    .filter((m) => m.child);
+  for (const m of moves) {
+    const i = parent.children.indexOf(m.child);
+    if (i >= 0) parent.children.splice(i, 1);
+  }
+  for (const m of moves.sort((a, b) => a.to - b.to)) paperAttach(parent, m.child, m.to);
+  (addTags || []).forEach((tag, i) => {
+    const child = resolveInstance(tag);
+    if (!child) throw new Error("UIManager.manageChildren: unknown reactTag " + tag);
+    paperAttach(parent, child, (addAt || [])[i]);
+  });
+  for (const child of removed) freeSubtree(child);
+  presentRoot();
+  return true;
+}
+function paperSendAccessibilityEvent(tag, eventType) {
+  const inst = resolveInstance(tag);
+  if (!inst) return false;
+  // Android AccessibilityEvent types: viewClicked=1, viewFocused=8,
+  // viewAccessibilityFocused=32768. Focus events take real focus;
+  // click activates onPress; others publish on the status channel
+  // via present (tree state) and are recorded on the instance.
+  inst._lastAccessibilityEvent = eventType;
+  if (eventType === 8 || eventType === 32768) {
+    if (isFocusable(inst)) focusInstance(inst);
+  } else if (eventType === 1 && inst.props && typeof inst.props.onPress === "function")
+    inst.props.onPress(pressEventFrom(null));
+  presentRoot();
+  return true;
+}
+
+function measureInstance(input, callback) {
+  const inst = resolveInstance(input);
   if (!inst || typeof callback !== "function") return false;
   const box = absoluteBox(inst);
   const layout = Sevyn.yogaGetLayout(inst.yogaId);
@@ -3461,10 +3629,7 @@ function measureInstance(inst, callback) {
   return true;
 }
 function dispatchCommand(inst, command, args) {
-  const target =
-    inst && typeof inst === "object" && inst.yogaId !== undefined
-      ? inst
-      : instancesByYogaId.get(inst);
+  const target = resolveInstance(inst);
   if (!target) return false;
   if (command === "focus") {
     focusInstance(target);
@@ -5896,6 +6061,7 @@ function unmount() {
     Sevyn.yogaFreeNode(rootContainer.yogaId);
     instancesByYogaId.delete(rootContainer.yogaId);
   }
+  paperInstancesByTag.clear();
   currentRoot = null;
   rootContainer = null;
   currentElement = null;
@@ -6363,11 +6529,15 @@ module.exports = {
   animateNextLayout,
   dispatchCommand,
   measureInstance,
+  paperCreateView,
+  paperUpdateView,
+  paperSetChildren,
+  paperManageChildren,
+  paperSendAccessibilityEvent,
+  _paperInstancesByTag: paperInstancesByTag,
+  _resolveInstance: resolveInstance,
   findSubviewIn(inst, point, callback) {
-    const target =
-      inst && typeof inst === "object" && inst.yogaId !== undefined
-        ? inst
-        : instancesByYogaId.get(inst);
+    const target = resolveInstance(inst);
     if (!target || typeof callback !== "function") return false;
     const box = absoluteBox(target);
     const px = box.x + (point && point[0] ? point[0] : 0);
@@ -6393,7 +6563,7 @@ module.exports = {
       if (responderInstance) endResponder(pointerPressPoint || { x: 0, y: 0 }, true);
       return;
     }
-    const inst = instancesByYogaId.get(tag);
+    const inst = resolveInstance(tag);
     if (inst) responderInstance = inst;
   },
   blurFocused,

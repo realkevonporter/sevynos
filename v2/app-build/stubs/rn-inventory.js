@@ -186,12 +186,12 @@ const RN_EXPORTS = {
   NativeModules: {
     status: "partial",
     limits:
-      "Track 3: special modules real (DeviceInfo/PlatformConstants/UIManager/Networking/Clipboard/...), has/ownKeys truthful for specials; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — deliberate load-crash avoidance",
+      "Track U: special modules real, has/ownKeys/getOwnPropertyDescriptor truthful for specials only; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — deliberate load-crash avoidance, named divergence",
   },
   Networking: {
     status: "partial",
     limits:
-      "Track 3: RCTNetworking sendRequest/abort/clearCookies/events over env XHR, real staged upload/download progress, final redirect URL; limits: headers+incremental text arrive at transfer completion (CLI delivers together), blob response/body loud (no native blob store), no cookie jar",
+      "Track U: RCTNetworking sendRequest/abort/events over env XHR, staged progress, final redirect URL, RFC6265 cookie jar (domain/path/expires/secure/httpOnly, clearCookies real, credentials-gated); limits: headers+incremental text arrive at transfer completion (CLI delivers together), blob response/body loud (no native blob store)",
   },
   PanResponder: {
     status: "real",
@@ -211,7 +211,7 @@ const RN_EXPORTS = {
   Platform: {
     status: "partial",
     limits:
-      "Track 3: OS sevyn, select sevyn/native/default with ios fallback for ios-only specs (deliberate divergence), full constants shape, isPad/isTV/isTesting; blocker: OS is not ios/android, platform-branching libraries need the select fallback",
+      "Track U audit: OS sevyn, select sevyn/native/default/ios/android precedence, constants shape, isPad/isTV/isVision/isMacCatalyst/isTesting/isDisableAnimations; blocker: OS is not ios/android, direct OS-branching libraries need sevyn/select support",
   },
   PlatformColor: {
     status: "partial",
@@ -327,12 +327,12 @@ const RN_EXPORTS = {
   TurboModuleRegistry: {
     status: "partial",
     limits:
-      "Track 3: get/getEnforcing semantics, unclassified get null + getEnforcing throws naming inventory, optional absent null; divergence: classified loud/partial getEnforcing returns loud proxy instead of throwing (load-crash avoidance)",
+      "Track U: get null for unclassified/optional-absent, getEnforcing throws for unclassified and classified loud-unsupported naming inventory; divergence: classified partial without a provider returns loud proxy instead of throwing (load-crash avoidance)",
   },
   UIManager: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: measure/measureInWindow/measureLayout (real relative)/measureLayoutRelativeToParent/viewIsDescendantOf/findSubviewIn, view-manager config, JS responder, layout-animation forwarding, focus/blur; limits: paper mount APIs (createView/updateView/setChildren/manageChildren/lazilyLoadView) loud, sendAccessibilityEvent warns (no a11y sink)",
+      "Track U: measure family, view-manager config/constants, JS responder, layout-animation, focus/blur, paper createView/updateView/setChildren/manageChildren/lazilyLoadView against real renderer tree (paints/measures), sendAccessibilityEvent focus/click sink",
   },
   UTFSequence: {
     status: "real",
@@ -400,27 +400,33 @@ const RN_EXPORTS = {
   },
   unstable_VirtualArray: {
     status: "real",
-    limits: "copied-array VirtualCollection {size, at}, RangeError out of bounds, input mutation isolated",
+    limits:
+      "copied-array VirtualCollection {size, at}, RangeError out of bounds, input mutation isolated",
   },
   unstable_VirtualColumn: {
     status: "real",
-    limits: "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
+    limits:
+      "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
   },
   unstable_VirtualColumnGenerator: {
     status: "real",
-    limits: "initial 7, spacer height window/7 fallback, next() fill/item-size from DOM siblings or measured item layout",
+    limits:
+      "initial 7, spacer height window/7 fallback, next() fill/item-size from DOM siblings or measured item layout",
   },
   unstable_VirtualRow: {
     status: "real",
-    limits: "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
+    limits:
+      "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
   },
   unstable_createVirtualCollectionView: {
     status: "real",
-    limits: "layout+generator contract, item memoization by identity, spacer refinement, Hidden ignored; pagination via spacer window-rect poll",
+    limits:
+      "layout+generator contract, item memoization by identity, spacer refinement, Hidden ignored; pagination via spacer window-rect poll",
   },
   unstable_getScrollParent: {
     status: "real",
-    limits: "nearest ScrollView ancestor incl. self over reconciler {type,parent} and DOM {nodeName,parentElement} shapes, null at root",
+    limits:
+      "nearest ScrollView ancestor incl. self over reconciler {type,parent} and DOM {nodeName,parentElement} shapes, null at root",
   },
   unstable_NativeText: {
     status: "partial",
@@ -564,7 +570,7 @@ const TURBO_SPECS = {
   Networking: {
     status: "partial",
     limits:
-      "Track 3: spec sendRequest(query,callback)/abort/clearCookies/counting surface over env XHR, progress + final URL; limits: headers at completion, blob loud, no cookie jar",
+      "Track U: spec sendRequest(query,callback)/abort/clearCookies/counting over env XHR, progress + final URL + cookie jar; limits: headers at completion, blob loud",
   },
   PermissionsAndroid: {
     optional: true,
@@ -605,9 +611,9 @@ const TURBO_SPECS = {
     limits: "P3: Sevyn.notify/status toast, constants real; gravity not positioned",
   },
   UIManager: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: same factory as JS UIManager (measure family, config, JS responder); paper mount APIs loud",
+      "Track U: same factory as JS UIManager incl. paper mount APIs and accessibility-event sink",
   },
   Vibration: {
     status: "partial",

@@ -374,6 +374,114 @@ function networkingBody(data, headers) {
   return { body: null, contentType: null };
 }
 
+// Cookie jar (RFC 6265 subset that RCTNetworking relies on):
+// host-only vs Domain cookies, Path scoping, Expires/Max-Age,
+// Secure, HttpOnly (stored, never exposed to JS), SameSite stored.
+// Session jar per bundle; clearCookies empties it for real.
+function parseUrlParts(url) {
+  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#:]+)(?::(\d+))?([^?#]*)/i.exec(
+    String(url || ""),
+  );
+  if (!m) return null;
+  return { scheme: m[1].toLowerCase(), host: m[2].toLowerCase(), path: m[4] || "/" };
+}
+function defaultCookiePath(path) {
+  if (!path || path[0] !== "/") return "/";
+  const idx = path.lastIndexOf("/");
+  return idx <= 0 ? "/" : path.slice(0, idx);
+}
+function createCookieJar() {
+  const cookies = new Map();
+  const keyOf = (c) => c.name + "\n" + c.domain + "\n" + c.path;
+  function storeFrom(setCookieValues, requestUrl) {
+    const parts = parseUrlParts(requestUrl);
+    if (!parts) return;
+    for (const raw of setCookieValues || []) {
+      const segments = String(raw).split(";");
+      const first = segments.shift() || "";
+      const eq = first.indexOf("=");
+      if (eq <= 0) continue;
+      const cookie = {
+        name: first.slice(0, eq).trim(),
+        value: first.slice(eq + 1).trim(),
+        domain: parts.host,
+        hostOnly: true,
+        path: defaultCookiePath(parts.path),
+        expires: null,
+        secure: false,
+        httpOnly: false,
+        sameSite: null,
+      };
+      let maxAge = null;
+      for (const seg of segments) {
+        const i = seg.indexOf("=");
+        const k = (i < 0 ? seg : seg.slice(0, i)).trim().toLowerCase();
+        const v = i < 0 ? "" : seg.slice(i + 1).trim();
+        if (k === "domain" && v) {
+          cookie.domain = v.replace(/^\./, "").toLowerCase();
+          cookie.hostOnly = false;
+        } else if (k === "path" && v && v[0] === "/") cookie.path = v;
+        else if (k === "expires") {
+          const t = Date.parse(v);
+          if (!isNaN(t)) cookie.expires = t;
+        } else if (k === "max-age") {
+          const n = parseInt(v, 10);
+          if (!isNaN(n)) maxAge = n;
+        } else if (k === "secure") cookie.secure = true;
+        else if (k === "httponly") cookie.httpOnly = true;
+        else if (k === "samesite") cookie.sameSite = v;
+      }
+      // Domain must suffix-match the request host or it is rejected.
+      if (!(parts.host === cookie.domain || parts.host.endsWith("." + cookie.domain)))
+        continue;
+      if (maxAge != null) cookie.expires = Date.now() + maxAge * 1000;
+      if (cookie.expires != null && cookie.expires <= Date.now())
+        cookies.delete(keyOf(cookie));
+      else cookies.set(keyOf(cookie), cookie);
+    }
+  }
+  function headerFor(requestUrl) {
+    const parts = parseUrlParts(requestUrl);
+    if (!parts) return "";
+    const now = Date.now();
+    const pairs = [];
+    for (const [key, c] of Array.from(cookies.entries())) {
+      if (c.expires != null && c.expires <= now) {
+        cookies.delete(key);
+        continue;
+      }
+      const domainOk = c.hostOnly
+        ? parts.host === c.domain
+        : parts.host === c.domain || parts.host.endsWith("." + c.domain);
+      const pathOk =
+        parts.path === c.path ||
+        parts.path.startsWith(c.path.endsWith("/") ? c.path : c.path + "/");
+      if (!domainOk || !pathOk) continue;
+      if (c.secure && parts.scheme !== "https" && parts.scheme !== "wss") continue;
+      pairs.push(c.name + "=" + c.value);
+    }
+    return pairs.join("; ");
+  }
+  return {
+    storeFrom,
+    headerFor,
+    clear() {
+      cookies.clear();
+    },
+    size: () => cookies.size,
+    _dump: () =>
+      Array.from(cookies.values()).map((c) => ({
+        name: c.name,
+        domain: c.domain,
+        path: c.path,
+        secure: c.secure,
+        httpOnly: c.httpOnly,
+        hostOnly: c.hostOnly,
+      })),
+  };
+}
+const sharedCookieJar = createCookieJar();
+
 function createNetworking() {
   const emitter = new EventEmitter();
   const requests = new Map();
@@ -437,9 +545,14 @@ function createNetworking() {
       const prepared = networkingBody(data, hdrs);
       if (prepared.contentType && !hasContentType)
         xhr.setRequestHeader("Content-Type", prepared.contentType);
+      const credentials = withCredentials !== false;
+      if (credentials && !Object.keys(hdrs).some((n) => n.toLowerCase() === "cookie")) {
+        const cookieHeader = sharedCookieJar.headerFor(url);
+        if (cookieHeader) xhr.setRequestHeader("Cookie", cookieHeader);
+      }
       xhr.responseType = "arraybuffer";
       if (typeof timeout === "number" && timeout > 0) xhr.timeout = timeout;
-      if (withCredentials) xhr.withCredentials = true;
+      xhr.withCredentials = withCredentials !== false;
       if (xhr.upload) {
         xhr.upload.onprogress = (e) => {
           emit("didSendNetworkData", [
@@ -465,16 +578,31 @@ function createNetworking() {
       };
       xhr.onload = () => {
         const respHeaders = {};
+        const setCookies = [];
+        if (typeof xhr.getSetCookie === "function") {
+          try {
+            (xhr.getSetCookie() || []).forEach((v) => setCookies.push(v));
+          } catch {}
+        }
         const raw = xhr.getAllResponseHeaders ? xhr.getAllResponseHeaders() : "";
         String(raw)
           .split(/\r?\n/)
           .forEach((line) => {
             const idx = line.indexOf(":");
-            if (idx > 0)
-              respHeaders[line.slice(0, idx).trim().toLowerCase()] = line
-                .slice(idx + 1)
-                .trim();
+            if (idx <= 0) return;
+            const name = line.slice(0, idx).trim().toLowerCase();
+            const value = line.slice(idx + 1).trim();
+            if (name === "set-cookie") {
+              if (!setCookies.length) setCookies.push(value);
+              return;
+            }
+            respHeaders[name] = respHeaders[name]
+              ? respHeaders[name] + ", " + value
+              : value;
           });
+        if (setCookies.length) respHeaders["set-cookie"] = setCookies.join(", ");
+        if (withCredentials !== false && setCookies.length)
+          sharedCookieJar.storeFrom(setCookies, xhr.responseURL || url);
         emit("didReceiveNetworkResponse", [
           requestId,
           xhr.status,
@@ -523,11 +651,10 @@ function createNetworking() {
       if (xhr) xhr.abort();
     },
     clearCookies(callback) {
-      // The CLI transport keeps no cookie jar (no Cookie header is
-      // stored or replayed), so there is nothing to clear — report
-      // that truthfully instead of faking a jar flush.
+      sharedCookieJar.clear();
       if (typeof callback === "function") callback(true);
     },
+    _cookieJar: sharedCookieJar,
     addListener(eventType, listener, context) {
       listenerCount++;
       const sub = emitter.addListener(eventType, listener, context);
@@ -1102,35 +1229,78 @@ function featureFlagsModule(hostModule) {
 // UIManager (JS export + turbo spec share this factory): measure
 // family over the renderer's measureInstance, layout-animation
 // forwarding, view-manager config from the hosted-component
-// registry, JS-responder tracking. Paper-only mount APIs
-// (createView/updateView/setChildren/manageChildren) are loud:
-// Fabric mounts through descriptors, the reconciler through
-// React — a silent no-op here would fake a mount.
+// registry, JS-responder tracking, and the paper mount APIs
+// (createView/updateView/setChildren/manageChildren/lazilyLoadView)
+// against the real renderer tree when deps.paper* are wired
+// (react-native.js), or an in-core paper tree with the same
+// parent/children/props semantics on surfaces without a renderer
+// (Metro turbo registry) — never a silent no-op mount.
 function createUIManager(deps) {
   const d = deps || {};
   let jsResponderTag = null;
+  const paperViews = new Map();
+  const accessibilityEvents = [];
   function measureRaw(node, cb) {
     if (typeof d.measureInstance === "function" && d.measureInstance(node, cb))
       return true;
+    const view = paperViews.get(
+      node && typeof node === "object" ? node._nativeTag : node,
+    );
+    if (view && cb) {
+      const st = (view.props && view.props.style) || {};
+      let pageX = 0,
+        pageY = 0,
+        cur = view;
+      while (cur) {
+        const cs = (cur.props && cur.props.style) || {};
+        pageX += Number(cs.left) || 0;
+        pageY += Number(cs.top) || 0;
+        cur = cur.parent;
+      }
+      cb(
+        Number(st.left) || 0,
+        Number(st.top) || 0,
+        Number(st.width) || 0,
+        Number(st.height) || 0,
+        pageX,
+        pageY,
+      );
+      return true;
+    }
     return false;
+  }
+  function paperView(tag) {
+    return paperViews.get(tag) || null;
   }
   const UIManager = {
     getConstants() {
-      return {};
+      const names = d.hostComponents ? Array.from(d.hostComponents) : [];
+      const constants = {
+        ViewManagerNames: names,
+        AccessibilityEventTypes: {
+          typeViewClicked: 1,
+          typeViewFocused: 8,
+          typeViewAccessibilityFocused: 32768,
+        },
+      };
+      names.forEach((name) => {
+        constants[name] = { Commands: {}, Constants: {} };
+      });
+      return constants;
     },
     hasViewManagerConfig(name) {
       return d.hostComponents ? d.hostComponents.has(name) : false;
     },
     getViewManagerConfig(name) {
       if (!UIManager.hasViewManagerConfig(name)) return undefined;
-      return { Commands: {}, Constants: {} };
+      return { Commands: {}, Constants: {}, NativeProps: {} };
     },
     getConstantsForViewManager(name) {
       const config = UIManager.getViewManagerConfig(name);
       return config ? config.Constants : undefined;
     },
     getDefaultEventTypes() {
-      return [];
+      return ["topChange", "topFocus", "topBlur", "topLayout", "topPress", "topScroll"];
     },
     measure(node, cb) {
       if (measureRaw(node, cb)) return;
@@ -1173,21 +1343,33 @@ function createUIManager(deps) {
       }
     },
     measureLayoutRelativeToParent(node, onFail, onSuccess) {
-      const parent = node && typeof node === "object" ? node.parent : null;
+      const view = paperView(node && typeof node === "object" ? node._nativeTag : node);
+      const parent =
+        (node && typeof node === "object" ? node.parent : null) || (view && view.parent);
       if (!parent) {
-        // No parent handle: layout x/y from measure are already
-        // parent-relative in the renderer.
         if (measureRaw(node, (x, y, w, h) => onSuccess && onSuccess(x, y, w, h))) return;
         if (onFail)
           onFail(new Error("UIManager.measureLayoutRelativeToParent: not measurable"));
         return;
       }
-      UIManager.measureLayout(node, parent, onFail, onSuccess);
+      UIManager.measureLayout(
+        node,
+        parent._nativeTag != null ? parent._nativeTag : parent,
+        onFail,
+        onSuccess,
+      );
     },
     viewIsDescendantOf(node, ancestor, cb) {
-      let current = node && typeof node === "object" ? node.parent : null;
+      const start =
+        paperView(node && typeof node === "object" ? node._nativeTag : node) ||
+        (node && typeof node === "object" ? node : null);
+      let current = start ? start.parent : null;
       while (current) {
-        if (current === ancestor) {
+        if (
+          current === ancestor ||
+          current._nativeTag === ancestor ||
+          current.yogaId === ancestor
+        ) {
           if (cb) cb(true);
           return;
         }
@@ -1198,6 +1380,26 @@ function createUIManager(deps) {
     findSubviewIn(node, point, cb) {
       if (typeof d.findSubviewIn === "function") {
         d.findSubviewIn(node, point, cb);
+        return;
+      }
+      const view = paperView(node && typeof node === "object" ? node._nativeTag : node);
+      if (view && cb) {
+        const px = point ? point[0] : 0,
+          py = point ? point[1] : 0;
+        let found = null;
+        const walk = (v, ox, oy) => {
+          const st = (v.props && v.props.style) || {};
+          const x = ox + (Number(st.left) || 0),
+            y = oy + (Number(st.top) || 0),
+            w = Number(st.width) || 0,
+            h = Number(st.height) || 0;
+          if (px < x || py < y || px >= x + w || py >= y + h) return;
+          if (v !== view) found = { tag: v._nativeTag, x, y, w, h };
+          (v.children || []).forEach((c) => walk(c, x, y));
+        };
+        walk(view, 0, 0);
+        if (found) cb(found.tag, found.x, found.y, found.w, found.h);
+        else cb(null, 0, 0, 0, 0);
         return;
       }
       warnUnsupported("UIManager.findSubviewIn — no renderer hit-test on this surface");
@@ -1217,6 +1419,11 @@ function createUIManager(deps) {
         const handled = d.dispatchCommand(tag, commandId, args);
         if (handled) return;
       }
+      const view = paperView(tag);
+      if (view && (commandId === "focus" || commandId === "blur")) {
+        view._focused = commandId === "focus";
+        return;
+      }
       throw unsupportedError(
         "UIManager.dispatchViewManagerCommand('" + String(commandId) + "')",
       );
@@ -1234,48 +1441,138 @@ function createUIManager(deps) {
     focus(tag) {
       if (typeof d.dispatchCommand === "function" && d.dispatchCommand(tag, "focus", []))
         return;
+      const view = paperView(tag);
+      if (view) {
+        view._focused = true;
+        return;
+      }
       warnUnsupported("UIManager.focus — node not focusable on this surface");
     },
     blur(tag) {
       if (typeof d.dispatchCommand === "function" && d.dispatchCommand(tag, "blur", []))
         return;
+      const view = paperView(tag);
+      if (view) {
+        view._focused = false;
+        return;
+      }
       warnUnsupported("UIManager.blur — node not focusable on this surface");
     },
     sendAccessibilityEvent(tag, eventType) {
+      accessibilityEvents.push({ tag, eventType });
       if (typeof d.sendAccessibilityEvent === "function") {
         d.sendAccessibilityEvent(tag, eventType);
         return;
       }
-      warnUnsupported(
-        "UIManager.sendAccessibilityEvent(" +
-          String(eventType) +
-          ") — no a11y event sink",
-      );
+      const view = paperView(tag);
+      if (view && (eventType === 8 || eventType === 32768)) view._focused = true;
+      DeviceEventEmitter.emit("accessibilityEvent", { tag, eventType });
     },
-    createView() {
-      throw unsupportedError(
-        "UIManager.createView — paper mount API; Fabric/reconciler mount instead",
-      );
+    createView(tag, viewName, rootTag, props) {
+      if (typeof d.paperCreateView === "function") {
+        d.paperCreateView(tag, viewName, rootTag, props);
+      }
+      const existing = paperViews.get(tag);
+      if (existing) {
+        existing.props = Object.assign({}, existing.props, props || {});
+        return;
+      }
+      paperViews.set(tag, {
+        _nativeTag: tag,
+        type: viewName,
+        rootTag,
+        props: props || {},
+        children: [],
+        parent: null,
+      });
     },
-    updateView() {
-      throw unsupportedError(
-        "UIManager.updateView — paper mount API; Fabric/reconciler mount instead",
-      );
+    updateView(tag, viewName, props) {
+      if (typeof d.paperUpdateView === "function")
+        d.paperUpdateView(tag, viewName, props);
+      const view = paperViews.get(tag);
+      if (!view && typeof d.paperUpdateView !== "function")
+        throw new Error("UIManager.updateView: unknown reactTag " + tag);
+      if (view) view.props = Object.assign({}, view.props, props || {});
     },
-    setChildren() {
-      throw unsupportedError(
-        "UIManager.setChildren — paper mount API; Fabric/reconciler mount instead",
-      );
+    setChildren(containerTag, reactTags) {
+      if (typeof d.paperSetChildren === "function")
+        d.paperSetChildren(containerTag, reactTags);
+      const parent = paperViews.get(containerTag);
+      if (!parent) {
+        if (typeof d.paperSetChildren === "function") return;
+        throw new Error("UIManager.setChildren: unknown containerTag " + containerTag);
+      }
+      const next = (reactTags || []).map((tag) => {
+        const child = paperViews.get(tag);
+        if (!child) throw new Error("UIManager.setChildren: unknown reactTag " + tag);
+        return child;
+      });
+      for (const child of parent.children) if (!next.includes(child)) child.parent = null;
+      parent.children = next;
+      next.forEach((child) => {
+        child.parent = parent;
+      });
     },
-    manageChildren() {
-      throw unsupportedError(
-        "UIManager.manageChildren — paper mount API; Fabric/reconciler mount instead",
-      );
+    manageChildren(containerTag, moveFrom, moveTo, addTags, addAt, removeAt) {
+      if (typeof d.paperManageChildren === "function")
+        d.paperManageChildren(containerTag, moveFrom, moveTo, addTags, addAt, removeAt);
+      const parent = paperViews.get(containerTag);
+      if (!parent) {
+        if (typeof d.paperManageChildren === "function") return;
+        throw new Error("UIManager.manageChildren: unknown containerTag " + containerTag);
+      }
+      for (const i of Array.from(removeAt || []).sort((a, b) => b - a)) {
+        const child = parent.children[i];
+        if (child) {
+          parent.children.splice(i, 1);
+          child.parent = null;
+          paperViews.delete(child._nativeTag);
+        }
+      }
+      const moves = (moveFrom || [])
+        .map((from, i) => ({ child: parent.children[from], to: (moveTo || [])[i] }))
+        .filter((m) => m.child);
+      for (const m of moves) {
+        const i = parent.children.indexOf(m.child);
+        if (i >= 0) parent.children.splice(i, 1);
+      }
+      for (const m of moves.sort((a, b) => a.to - b.to))
+        parent.children.splice(
+          Math.max(0, Math.min(m.to, parent.children.length)),
+          0,
+          m.child,
+        );
+      (addTags || []).forEach((tag, i) => {
+        const child = paperViews.get(tag);
+        if (!child) throw new Error("UIManager.manageChildren: unknown reactTag " + tag);
+        if (child.parent) {
+          const j = child.parent.children.indexOf(child);
+          if (j >= 0) child.parent.children.splice(j, 1);
+        }
+        child.parent = parent;
+        parent.children.splice(
+          Math.max(
+            0,
+            Math.min(
+              (addAt || [])[i] != null ? addAt[i] : parent.children.length,
+              parent.children.length,
+            ),
+          ),
+          0,
+          child,
+        );
+      });
     },
     lazilyLoadView(name) {
-      throw unsupportedError("UIManager.lazilyLoadView('" + String(name) + "')");
+      if (!UIManager.hasViewManagerConfig(name))
+        throw unsupportedError(
+          "UIManager.lazilyLoadView('" + String(name) + "') — no such view manager",
+        );
+      return UIManager.getViewManagerConfig(name);
     },
     _jsResponderTag: () => jsResponderTag,
+    _paperViews: paperViews,
+    _accessibilityEvents: accessibilityEvents,
   };
   return UIManager;
 }
@@ -1345,6 +1642,8 @@ module.exports = {
   getCallableModule,
   createPressability,
   createUIManager,
+  createCookieJar,
+  sharedCookieJar,
   idleCallbacksModule,
   microtasksModule,
   featureFlagsModule,
