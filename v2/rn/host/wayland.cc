@@ -2920,12 +2920,21 @@ void Wayland::onDataDeviceSelection(void* data, wl_data_device* device,
   if (pipe(fds) != 0)
     return;
   wl_data_offer_receive(offer, mime.c_str(), fds[1]);
+  // Flush BEFORE the blocking read (the drag-drop fix, missed here):
+  // this handler runs inside wl_display_dispatch, so without the
+  // flush the receive sits in the outgoing buffer, the source is
+  // never asked, the read times out empty, and paste saw nothing —
+  // copy/paste across apps never worked. 
+  wl_display_flush(self->display_);
   close(fds[1]);
-  // Bounded read (200 ms, 1 MiB cap): a source that never answers
-  // cannot stall the dispatch loop.
-  std::string text = readTextFromFd(fds[0], kClipboardMaxBytes, 200);
+  // Bounded read (2000 ms like drop, 1 MiB cap): cross-process
+  // roundtrip under load; a source that never answers cannot stall
+  // the dispatch loop beyond the bound.
+  std::string text = readTextFromFd(fds[0], kClipboardMaxBytes, 2000);
   close(fds[0]);
-  self->clipboard_.set(text);
+  // Never clobber a good cache with a timed-out empty read.
+  if (!text.empty())
+    self->clipboard_.set(text);
   logLine("WAYLAND clipboard selection received mime=%s", mime.c_str());
 }
 

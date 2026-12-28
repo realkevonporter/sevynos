@@ -326,6 +326,7 @@ struct FabricRuntime::Impl {
   // Cleared when the drag ends (left up / last finger up).
   facebook::react::Tag pointerCaptureTag = 0;
   bool dragScrollSuppressed = false;
+  facebook::react::Tag textSelectTag = 0;
   // Mouse buttons currently held (W3C bitmask: 1 left, 2 right,
   // 4 middle). Touch synthesis is left-button only: a right/middle
   // press is a pointer event, never a tap/pan for JS recognisers,
@@ -2059,10 +2060,40 @@ void FabricRuntime::dispatchPointer(
   if (leftDown) {
     if (isTextInputComponentName(target->getComponentName())) {
       focusTextInput(*impl_, target->getTag());
+      // Mouse caret placement + drag selection (was missing: click
+      // only focused, so no selection existed to copy). Shift-click
+      // extends from the anchor.
+      if (impl_->delegate) {
+        if (auto off = impl_->delegate->textInputOffsetAtPoint(
+                target->getTag(), (float)x, (float)y)) {
+          if (auto* session =
+                  impl_->textInputSessions->sessionFor(target->getTag())) {
+            size_t clamped = std::min(*off, session->text.size());
+            session->cursor = clamped;
+            if (!shift)
+              session->anchor = clamped;
+            impl_->textSelectTag = target->getTag();
+            commitSelection(*impl_, *target, *session);
+          }
+        }
+      }
     } else {
       blurFocusedTextInput(*impl_);
     }
   }
+  if (move && leftHeld && impl_->textSelectTag != 0 && impl_->delegate) {
+    if (auto off = impl_->delegate->textInputOffsetAtPoint(
+            impl_->textSelectTag, (float)x, (float)y)) {
+      if (auto* session =
+              impl_->textInputSessions->sessionFor(impl_->textSelectTag)) {
+        session->cursor = std::min(*off, session->text.size());
+        if (auto node = findNodeByTag(root, impl_->textSelectTag))
+          commitSelection(*impl_, *node, *session);
+      }
+    }
+  }
+  if (leftUp)
+    impl_->textSelectTag = 0;
   // Right-click on a TextInput: focus it (keeping any selection)
   // and open the Cut/Copy/Paste/Select All menu through the host's
   // Genesis inline popup. Disabled states are honest: Paste needs
@@ -2265,7 +2296,8 @@ void FabricRuntime::dispatchPointer(
     // drag-scroll when the press landed on a slider-like control.
     impl_->pointerCaptureTag = target->getTag();
     impl_->dragScrollSuppressed =
-        pathHasAdjustable(root, target->getTag());
+        pathHasAdjustable(root, target->getTag()) ||
+        isTextInputComponentName(target->getComponentName());
   } else if (move && impl_->dragActive && leftHeld) {
     double stepX = x - impl_->dragLastX;
     double stepY = y - impl_->dragLastY;

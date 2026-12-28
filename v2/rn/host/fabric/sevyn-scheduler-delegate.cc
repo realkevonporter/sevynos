@@ -198,6 +198,13 @@ std::optional<size_t> SevynSchedulerDelegate::textInputLineMove(
   return mount_->textInputLineMove(tag, cursorCp, deltaLines);
 }
 
+std::optional<size_t> SevynSchedulerDelegate::textInputOffsetAtPoint(
+    facebook::react::Tag tag, float x, float y) const {
+  if (!mount_)
+    return std::nullopt;
+  return mount_->textInputOffsetAtPoint(tag, x, y);
+}
+
 bool SevynSchedulerDelegate::scrollToTag(
     facebook::react::Tag tag, float x, float y, bool animated) {
   if (!mount_ || !mount_->scrollToTag(tag, x, y, animated))
