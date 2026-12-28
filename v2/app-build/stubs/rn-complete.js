@@ -1,6 +1,19 @@
 "use strict";
 // RN completion track: formerly loud-unsupported exports, real JS
 // implementations. Byte-identical copies in app-build/stubs + tokrah/shim.
+//
+// Settings defaults database (Track 2): module-level shared store.
+// The registry (SettingsManager turbo spec) and react-native.js
+// (Settings export) each createRnComplete() separately — with a
+// per-instance store the two diverged: a value set through the
+// turbo spec was invisible to Settings.get and vice versa. One
+// shared store + watcher registry, persisted to rn-settings.json
+// in the app's files dir, is the NSUserDefaults equivalent.
+const sharedSettingsStore = {};
+const sharedSettingsWatchers = new Map();
+let sharedSettingsNextWatch = 1;
+let sharedSettingsLoadedRaw = null;
+const sharedSettingsSeededKeys = new Set();
 function createRnComplete(deps) {
   deps = deps || {};
   const scheme = () => (deps.getColorScheme ? deps.getColorScheme() : "light") || "light";
@@ -121,51 +134,122 @@ function createRnComplete(deps) {
     },
   };
 
-  // Settings (iOS NSUserDefaults shape): in-process store, watchers fire
-  // on set; persisted via host Sevyn.settingsSet when present.
-  const settingsStore = {};
-  // Persisted in the app's own files dir (host appFileRead/Write) so
-  // values survive restart; off-host the in-process store is truth.
-  try {
-    const s0 = host();
-    if (s0 && typeof s0.appFileRead === "function") {
-      const raw = s0.appFileRead("rn-settings.json");
-      if (typeof raw === "string" && raw) Object.assign(settingsStore, JSON.parse(raw));
+  // Settings (iOS NSUserDefaults shape): shared store (above),
+  // watchers fire on set/delete, changes emit `settingsUpdated`
+  // on the device bus (vendored Settings.ios listens there and
+  // fires its watchKeys), persisted via host app files.
+  const settingsStore = sharedSettingsStore;
+  const watchers = sharedSettingsWatchers;
+  function settingsHost() {
+    return host();
+  }
+  // Reload when the persisted file changed under us (another
+  // surface/process wrote it, or the host appeared after load):
+  // file values merge over the store; keys only in memory stay.
+  function settingsReload() {
+    const s = settingsHost();
+    // Host-registered defaults seed missing keys only, never
+    // override a persisted or set value (registerDefaults).
+    if (s && s.settingsDefaults && typeof s.settingsDefaults === "object") {
+      Object.keys(s.settingsDefaults).forEach((k) => {
+        if (!(k in settingsStore)) {
+          settingsStore[k] = s.settingsDefaults[k];
+          sharedSettingsSeededKeys.add(k);
+        }
+      });
     }
-  } catch (e) {}
-  const watchers = new Map();
-  let nextWatch = 1;
+    if (!s || typeof s.appFileRead !== "function") return;
+    try {
+      const raw = s.appFileRead("rn-settings.json");
+      if (typeof raw !== "string" || !raw || raw === sharedSettingsLoadedRaw)
+        return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object")
+        Object.assign(settingsStore, parsed);
+      sharedSettingsLoadedRaw = raw;
+    } catch (e) {}
+  }
+  function settingsPersist() {
+    const s = settingsHost();
+    // Registered defaults are not stored values: exclude seeded
+    // keys from the persisted database until explicitly set.
+    const stored = {};
+    Object.keys(settingsStore).forEach((k) => {
+      if (!sharedSettingsSeededKeys.has(k)) stored[k] = settingsStore[k];
+    });
+    const raw = JSON.stringify(stored);
+    sharedSettingsLoadedRaw = raw;
+    if (s && typeof s.appFileWrite === "function") {
+      try {
+        s.appFileWrite("rn-settings.json", raw);
+      } catch (e) {
+        /* in-process truth kept */
+      }
+    }
+    if (s && typeof s.settingsSet === "function") {
+      try {
+        s.settingsSet(raw);
+      } catch (e) {
+        /* in-process truth kept */
+      }
+    }
+  }
+  function settingsNotify(changedValues) {
+    const changedKeys = Object.keys(changedValues);
+    if (!changedKeys.length) return;
+    watchers.forEach((w) => {
+      if (w.keys.some((k) => changedKeys.indexOf(k) >= 0)) {
+        try {
+          w.cb();
+        } catch (e) {}
+      }
+    });
+    const emitter =
+      typeof globalThis !== "undefined" ? globalThis.__rctDeviceEventEmitter : null;
+    if (emitter && typeof emitter.emit === "function") {
+      try {
+        emitter.emit("settingsUpdated", changedValues);
+      } catch (e) {}
+    }
+  }
+  settingsReload();
   const Settings = {
     get(key) {
+      settingsReload();
       return settingsStore[key];
     },
     set(values) {
-      const changed = [];
+      settingsReload();
+      const changed = {};
       Object.keys(values || {}).forEach((k) => {
-        if (settingsStore[k] !== values[k]) changed.push(k);
+        if (values[k] === undefined) {
+          if (k in settingsStore) {
+            delete settingsStore[k];
+            changed[k] = undefined;
+          }
+          return;
+        }
+        if (settingsStore[k] !== values[k]) changed[k] = values[k];
         settingsStore[k] = values[k];
+        sharedSettingsSeededKeys.delete(k);
       });
-      const s = host();
-      if (s && typeof s.appFileWrite === "function") {
-        try {
-          s.appFileWrite("rn-settings.json", JSON.stringify(settingsStore));
-        } catch (e) {
-          /* in-process truth kept */
+      settingsPersist();
+      settingsNotify(changed);
+    },
+    delete(keys) {
+      settingsReload();
+      const changed = {};
+      (Array.isArray(keys) ? keys : [keys]).forEach((k) => {
+        if (k in settingsStore) {
+          delete settingsStore[k];
+          changed[k] = undefined;
         }
-      }
-      if (s && typeof s.settingsSet === "function") {
-        try {
-          s.settingsSet(JSON.stringify(settingsStore));
-        } catch (e) {
-          /* in-process truth kept */
-        }
-      }
-      watchers.forEach((w) => {
-        if (w.keys.some((k) => changed.indexOf(k) >= 0)) w.cb();
       });
+      settingsPersist();
+      settingsNotify(changed);
     },
     watchKeys(keys, cb) {
-      const id = nextWatch++;
+      const id = sharedSettingsNextWatch++;
       watchers.set(id, { keys: Array.isArray(keys) ? keys : [keys], cb });
       return id;
     },
@@ -173,6 +257,7 @@ function createRnComplete(deps) {
       watchers.delete(id);
     },
     _dump() {
+      settingsReload();
       return Object.assign({}, settingsStore);
     },
   };

@@ -440,6 +440,150 @@ async function main() {
     assert.ok(dims.window.width > 0 && dims.window.height > 0);
   });
 
+  // Track 2: SettingsManager / StatusBarManager / DeviceEventManager
+  check("Track 2 StatusBarManager native spec forwards to shell channel", () => {
+    const status = {};
+    const events = [];
+    globalThis.__rctDeviceEventEmitter = {
+      emit: (type, event) => events.push([type, event]),
+    };
+    globalThis.Sevyn = {
+      width: 400,
+      height: 800,
+      statusBarHeight: 24,
+      setStatus: (k, v) => {
+        status[k] = v;
+      },
+    };
+    try {
+      const mod = Turbo.getEnforcing("StatusBarManager");
+      assert.equal(Turbo.getEnforcing("StatusBarManager"), mod, "singleton");
+      assert.equal(mod.getConstants().HEIGHT, 24);
+      let got = null;
+      mod.getHeight((r) => {
+        got = r.height;
+      });
+      assert.equal(got, 24);
+      mod.setStyle("dark-content", true);
+      assert.equal(status["statusBar.barStyle"], "dark-content");
+      assert.throws(() => mod.setStyle("neon"), /unknown style/);
+      mod.setColor("#112233", false);
+      mod.setTranslucent(true);
+      assert.equal(status["statusBar.backgroundColor"], "#112233");
+      assert.equal(status["statusBar.translucent"], "true");
+      mod.setHidden(true, "fade");
+      assert.equal(status["statusBar.hidden"], "true");
+      assert.equal(mod.getConstants().HEIGHT, 0, "hidden height 0");
+      assert.ok(
+        events.some(
+          ([t, e]) => t === "statusBarFrameDidChange" && e.frame.height === 0,
+        ),
+        "frame change emitted on hide",
+      );
+      mod.setHidden(false, "none");
+      mod.setStyle("default", false);
+      assert.equal(mod.getConstants().HEIGHT, 24);
+    } finally {
+      delete globalThis.Sevyn;
+      delete globalThis.__rctDeviceEventEmitter;
+    }
+  });
+  check("Track 2 DeviceEventManager default back press exits", () => {
+    let closed = 0;
+    globalThis.Sevyn = {
+      closeApp: () => {
+        closed++;
+        return true;
+      },
+    };
+    try {
+      const mod = Turbo.get("DeviceEventManager");
+      assert.equal(Turbo.get("DeviceEventManager"), mod, "singleton");
+      const sub = mod.addListener("hardwareBackPress");
+      assert.equal(mod.__sevynListenerCount(), 1);
+      sub.remove();
+      assert.equal(mod.__sevynListenerCount(), 0);
+      mod.invokeDefaultBackPressHandler();
+      assert.equal(closed, 1);
+    } finally {
+      delete globalThis.Sevyn;
+    }
+  });
+  check("Track 2 SettingsManager shared persisted defaults database", () => {
+    const files = {};
+    const events = [];
+    globalThis.__rctDeviceEventEmitter = {
+      emit: (type, event) => events.push([type, event]),
+    };
+    globalThis.Sevyn = {
+      appFileRead: (name) => files[name] || null,
+      appFileWrite: (name, raw) => {
+        files[name] = raw;
+      },
+      settingsDefaults: { track2Default: "seeded", track2Volume: 1 },
+    };
+    try {
+      const mod = Turbo.getEnforcing("SettingsManager");
+      assert.equal(mod.getConstants().settings.track2Default, "seeded");
+      mod.setValues({ track2Volume: 7 });
+      assert.equal(mod.getConstants().settings.track2Volume, 7);
+      assert.ok(
+        events.some(
+          ([t, e]) => t === "settingsUpdated" && e.track2Volume === 7,
+        ),
+        "settingsUpdated observation emitted",
+      );
+      // Shared store: a fresh rn-complete instance (the Settings
+      // export surface) sees the turbo-spec write.
+      const c = require("./stubs/rn-complete.js").createRnComplete({});
+      assert.equal(c.Settings.get("track2Volume"), 7);
+      mod.deleteValues(["track2Volume"]);
+      // Registered-default semantics: deleting the stored value
+      // falls back to the host default, it does not resurrect 7.
+      assert.equal(mod.getConstants().settings.track2Volume, 1);
+      assert.equal(c.Settings.get("track2Volume"), 1);
+      assert.equal(
+        "track2Volume" in JSON.parse(files["rn-settings.json"]),
+        false,
+        "delete persisted",
+      );
+    } finally {
+      delete globalThis.Sevyn;
+      delete globalThis.__rctDeviceEventEmitter;
+    }
+  });
+  await checkAsync(
+    "Track 2 KeyboardObserver height change is frame-change only",
+    async () => {
+      const events = [];
+      globalThis.__rctDeviceEventEmitter = {
+        emit: (type, event) => events.push([type, event]),
+      };
+      globalThis.Sevyn = {
+        width: 1200,
+        height: 800,
+        keyboardVisible: true,
+        keyboardHeight: 300,
+      };
+      const mod = Turbo.get("KeyboardObserver");
+      mod.addListener("keyboardDidChangeFrame");
+      try {
+        globalThis.Sevyn.keyboardHeight = 360;
+        await new Promise((r) => setTimeout(r, 600));
+        assert.deepEqual(
+          events.map(([t]) => t),
+          ["keyboardWillChangeFrame", "keyboardDidChangeFrame"],
+        );
+        assert.equal(events[0][1].startCoordinates.height, 300);
+        assert.equal(events[0][1].endCoordinates.height, 360);
+      } finally {
+        mod.removeListeners(1);
+        delete globalThis.Sevyn;
+        delete globalThis.__rctDeviceEventEmitter;
+      }
+    },
+  );
+
   const counts = {};
   for (const e of Object.values(RN_EXPORTS))
     counts[e.status] = (counts[e.status] || 0) + 1;

@@ -835,13 +835,167 @@ function createBackHandler(hooks) {
   return api;
 }
 const sharedBackHandler = createBackHandler();
+// DeviceEventManager (Track 2): the vendored spec is exactly
+// invokeDefaultBackPressHandler() — Android calls it when no JS
+// hardwareBackPress handler consumed the press, and the default
+// is exit. Singleton so listener counts agree across importers;
+// addListener/removeListeners are the RCTEventEmitter counting
+// surface (this module emits no events of its own).
+let deviceEventManagerModule = null;
 function nativeDeviceEventManagerModule() {
-  return {
+  if (deviceEventManagerModule) return deviceEventManagerModule;
+  let listenerCount = 0;
+  deviceEventManagerModule = {
     invokeDefaultBackPressHandler: () => sharedBackHandler.exitApp(),
-    addListener: () => ({ remove() {} }),
-    removeListeners() {},
+    addListener: () => {
+      listenerCount++;
+      return {
+        remove() {
+          listenerCount = Math.max(0, listenerCount - 1);
+        },
+      };
+    },
+    removeListeners(count) {
+      const n = typeof count === "number" && count > 0 ? count : 1;
+      listenerCount = Math.max(0, listenerCount - n);
+    },
     getConstants: () => ({}),
+    __sevynListenerCount: () => listenerCount,
   };
+  return deviceEventManagerModule;
+}
+
+// StatusBarManager (Track 2): the native spec under vendored
+// StatusBar (iOS + Android shapes unioned). Before this, the
+// registry answered the loud unknown-module proxy, so vendored
+// StatusBar.getConstants().HEIGHT / setStyle / setHidden threw on
+// the Fabric surface. State forwards to the shell status channel
+// (Sevyn.setStatus dotted keys — the same keys react-native.js
+// StatusBar publishes and PhoneShell consumes: barStyle picks
+// dark/light glyphs, hidden removes the bar, backgroundColor +
+// translucent paint it). HEIGHT is the host's statusBarHeight,
+// else the top safe-area inset, else 0 (a desktop window sits
+// below the top bar and has no status bar of its own).
+// statusBarFrameDidChange emits on the device bus when the
+// effective frame changes (hidden toggles height to 0).
+let statusBarManagerModule = null;
+function nativeStatusBarManagerModule() {
+  if (statusBarManagerModule) return statusBarManagerModule;
+  const state = {
+    barStyle: "default",
+    hidden: false,
+    backgroundColor: undefined,
+    translucent: false,
+    networkActivityIndicatorVisible: false,
+    animated: false,
+  };
+  let listenerCount = 0;
+  function height() {
+    if (state.hidden) return 0;
+    const h = host();
+    if (h && typeof h.statusBarHeight === "number" && h.statusBarHeight >= 0)
+      return h.statusBarHeight;
+    const insets = h && h.safeAreaInsets;
+    if (insets && typeof insets.top === "number" && insets.top > 0) return insets.top;
+    return 0;
+  }
+  function publish() {
+    const setStatus = hostFn("setStatus");
+    if (!setStatus) return;
+    const entries = [
+      ["statusBar.barStyle", state.barStyle],
+      [
+        "statusBar.backgroundColor",
+        state.backgroundColor == null ? "" : String(state.backgroundColor),
+      ],
+      ["statusBar.hidden", state.hidden ? "true" : "false"],
+      ["statusBar.translucent", state.translucent ? "true" : "false"],
+      [
+        "statusBar.networkActivityIndicatorVisible",
+        state.networkActivityIndicatorVisible ? "true" : "false",
+      ],
+      ["statusBar.animated", state.animated ? "true" : "false"],
+    ];
+    for (const [key, value] of entries) {
+      try {
+        setStatus(key, String(value));
+      } catch {}
+    }
+  }
+  function emitFrameChange() {
+    const emitter =
+      typeof globalThis !== "undefined" ? globalThis.__rctDeviceEventEmitter : null;
+    if (!emitter || typeof emitter.emit !== "function") return;
+    const h = host();
+    emitter.emit("statusBarFrameDidChange", {
+      frame: {
+        x: 0,
+        y: 0,
+        width: h && typeof h.width === "number" ? h.width : 0,
+        height: height(),
+      },
+    });
+  }
+  function apply(patch) {
+    const before = height();
+    Object.assign(state, patch);
+    publish();
+    if (height() !== before) emitFrameChange();
+  }
+  statusBarManagerModule = {
+    getConstants: () => ({
+      HEIGHT: height(),
+      DEFAULT_BACKGROUND_COLOR: 0,
+    }),
+    getHeight(callback) {
+      if (typeof callback === "function") callback({ height: height() });
+    },
+    setStyle(style, animated) {
+      const resolved = style == null ? "default" : String(style);
+      if (
+        resolved !== "default" &&
+        resolved !== "dark-content" &&
+        resolved !== "light-content"
+      )
+        throw new TypeError(
+          "StatusBarManager.setStyle: unknown style '" +
+            resolved +
+            "' (expected default | dark-content | light-content)",
+        );
+      apply({ barStyle: resolved, animated: !!animated });
+    },
+    setHidden(hidden, withAnimation) {
+      apply({
+        hidden: !!hidden,
+        animated: !!withAnimation && withAnimation !== "none",
+      });
+    },
+    // Android spec surface (older vendored shape + direct callers).
+    setColor(color, animated) {
+      apply({ backgroundColor: color, animated: !!animated });
+    },
+    setTranslucent(translucent) {
+      apply({ translucent: !!translucent });
+    },
+    setNetworkActivityIndicatorVisible(visible) {
+      apply({ networkActivityIndicatorVisible: !!visible });
+    },
+    addListener: () => {
+      listenerCount++;
+      return {
+        remove() {
+          listenerCount = Math.max(0, listenerCount - 1);
+        },
+      };
+    },
+    removeListeners(count) {
+      const n = typeof count === "number" && count > 0 ? count : 1;
+      listenerCount = Math.max(0, listenerCount - n);
+    },
+    __sevynState: state,
+    __sevynListenerCount: () => listenerCount,
+  };
+  return statusBarManagerModule;
 }
 
 // ------------------------------------------------------------------
@@ -3185,6 +3339,8 @@ function specialTurboModule(name) {
       return nativeI18nManagerModule();
     case "DeviceEventManager":
       return nativeDeviceEventManagerModule();
+    case "StatusBarManager":
+      return nativeStatusBarManagerModule();
     case "PermissionsAndroid":
     case "NativePermissionsAndroid":
       return nativePermissionsModule();
@@ -3309,6 +3465,7 @@ module.exports = {
   createBackHandler,
   sharedBackHandler,
   nativeDeviceEventManagerModule,
+  nativeStatusBarManagerModule,
   createI18nManager,
   sharedI18nManager,
   nativeI18nManagerModule,
