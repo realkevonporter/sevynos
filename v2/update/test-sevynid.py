@@ -28,9 +28,13 @@ Coverage:
   expired/corrupt pending records fail closed;
 - status: signed_in=1 with the right handle/verified/expires_in,
   signed_in=0 with no record or a corrupt one, never prints a
-  secret;
+  secret; an expired/near-expiry access token still reads
+  signed_in=1 with needs_refresh=1 (the refresh token is the
+  session — access expiry alone never signs out);
 - refresh: rewrites the record with rotated tokens, keeps the old
-  refresh token when the server sends none, failure signs out
+  refresh token when the server sends none; a transport failure
+  (unreachable issuer) and a non-invalid_grant HTTP failure KEEP
+  the record/session, only HTTP 400/401 invalid_grant signs out
   (record deleted, display handle cleared);
 - signout: revokes the refresh token at the mock, deletes the
   record, clears the display handle; a dead IdP still signs out
@@ -105,7 +109,7 @@ def fake_jwt(handle, email, verified):
 class MockIdP(BaseHTTPRequestHandler):
     """Tiny mock IdP: token + revoke endpoints, controllable mode."""
     protocol_version = "HTTP/1.0"
-    mode = "ok"            # ok | token_400
+    mode = "ok"            # ok | token_400 | token_500
     mock_handle = "sevynid-test-7f3a@sevynid.com"
     email = "probe@example.com"
     verified = True
@@ -130,6 +134,9 @@ class MockIdP(BaseHTTPRequestHandler):
             MockIdP.last_token_body = body
             if MockIdP.mode == "token_400":
                 self._json(400, {"error": "invalid_grant"})
+                return
+            if MockIdP.mode == "token_500":
+                self._json(500, {"error": "server_error"})
                 return
             MockIdP.counter += 1
             i = MockIdP.counter
@@ -211,7 +218,8 @@ def main():
     r = run(binary, ["id", "status"], extra_env=base_env)
     check("status with no record: exit 0", r.returncode == 0, r.stderr)
     check("status with no record: signed_in=0",
-          r.stdout == "signed_in=0 handle= verified=0 expires_in=0\n",
+          r.stdout == "signed_in=0 handle= verified=0 expires_in=0 "
+          "needs_refresh=0\n",
           repr(r.stdout))
     r = run(binary, ["id", "bogus"], extra_env=base_env)
     check("id with unknown subverb: usage", r.returncode == 1)
@@ -219,7 +227,10 @@ def main():
     check("help lists the id verbs",
           "sevyn id begin" in r.stdout and
           "sevyn id exchange" in r.stdout and
-          "sevyn id signout" in r.stdout, r.stdout[:200])
+          "sevyn id signout" in r.stdout and
+          "sevyn comms crypto setup" in r.stdout and
+          "sevyn comms crypto verify-accept" in r.stdout,
+          r.stdout[:200])
 
     # --- begin with no client ID in the env -> registered default --
     # PR 2 wires the registered client as the build constant: an
@@ -364,7 +375,8 @@ def main():
     r = run(binary, ["id", "status"], extra_env=base_env)
     check("status after exchange: exit 0", r.returncode == 0, r.stderr)
     m = re.fullmatch(r"signed_in=1 handle=sevynid-test-7f3a@sevynid\.com "
-                     r"verified=1 expires_in=(\d+)\n", r.stdout)
+                     r"verified=1 expires_in=(\d+) needs_refresh=0\n",
+                     r.stdout)
     check("status after exchange: signed_in=1 + handle + verified",
           m is not None, repr(r.stdout))
     if m:
@@ -448,19 +460,69 @@ def main():
     check("refresh keeps the handle from the new ID token",
           data.get("handle") == "sevynid-test-7f3a@sevynid.com",
           str(data))
+    # Transport failure (unreachable issuer): the session is kept.
+    before = record.read_bytes()
+    r = run(binary, ["id", "refresh"], extra_env=env_dead)
+    check("refresh transport failure: exit 1", r.returncode == 1,
+          r.stderr)
+    check("refresh transport failure: kept-session message",
+          "kept the existing session" in r.stderr and
+          "signed out" not in r.stderr, r.stderr)
+    check("refresh transport failure: record kept unchanged",
+          record.exists() and record.read_bytes() == before)
+    r = run(binary, ["id", "status"], extra_env=base_env)
+    check("status after transport failure: still signed_in=1",
+          r.stdout.startswith("signed_in=1"), repr(r.stdout))
+    # Other HTTP failure (500, not invalid_grant): session kept.
+    MockIdP.mode = "token_500"
+    r = run(binary, ["id", "refresh"], extra_env=base_env)
+    check("refresh HTTP 500: exit 1", r.returncode == 1, r.stderr)
+    check("refresh HTTP 500: kept-session message",
+          "kept the existing session" in r.stderr and
+          "signed out" not in r.stderr, r.stderr)
+    check("refresh HTTP 500: record kept unchanged",
+          record.exists() and record.read_bytes() == before)
+    MockIdP.mode = "ok"
+    # Expired access token + valid refresh token: still signed in,
+    # needs_refresh=1, expires_in clamped at 0; refresh recovers.
+    data = json.loads(record.read_text())
+    data["expires_at"] = int(time.time()) + 30
+    record.write_text(json.dumps(data))
+    r = run(binary, ["id", "status"], extra_env=base_env)
+    check("status near expiry: signed_in=1 needs_refresh=1",
+          re.fullmatch(r"signed_in=1 handle=sevynid-test-7f3a@sevynid\.com "
+                       r"verified=0 expires_in=(\d+) needs_refresh=1\n",
+                       r.stdout) is not None, repr(r.stdout))
+    data["expires_at"] = int(time.time()) - 3600
+    record.write_text(json.dumps(data))
+    r = run(binary, ["id", "status"], extra_env=base_env)
+    check("status expired access: signed_in=1 expires_in=0 "
+          "needs_refresh=1",
+          r.stdout == "signed_in=1 "
+                      "handle=sevynid-test-7f3a@sevynid.com verified=0 "
+                      "expires_in=0 needs_refresh=1\n", repr(r.stdout))
+    r = run(binary, ["id", "refresh"], extra_env=base_env)
+    check("refresh after access expiry: exit 0", r.returncode == 0,
+          r.stderr)
+    r = run(binary, ["id", "status"], extra_env=base_env)
+    check("status after expiry refresh: needs_refresh=0",
+          r.stdout.startswith("signed_in=1") and
+          r.stdout.rstrip().endswith("needs_refresh=0"), repr(r.stdout))
+    # invalid_grant: the refresh token is dead — sign out locally.
     MockIdP.mode = "token_400"
     r = run(binary, ["id", "refresh"], extra_env=base_env)
-    check("refresh failure: exit 1", r.returncode == 1, r.stderr)
-    check("refresh failure: plain message",
+    check("refresh invalid_grant: exit 1", r.returncode == 1, r.stderr)
+    check("refresh invalid_grant: signed-out message",
           "signed out" in r.stderr, r.stderr)
-    check("refresh failure deletes the record", not record.exists())
+    check("refresh invalid_grant deletes the record", not record.exists())
     r = run(binary, ["settings", "get", "sevynIdHandle"],
             extra_env=base_env)
-    check("refresh failure clears the display handle",
+    check("refresh invalid_grant clears the display handle",
           r.stdout == "sevynIdHandle=\n", repr(r.stdout))
     r = run(binary, ["id", "status"], extra_env=base_env)
-    check("status after failed refresh: signed_in=0",
-          r.stdout == "signed_in=0 handle= verified=0 expires_in=0\n",
+    check("status after invalid_grant refresh: signed_in=0",
+          r.stdout == "signed_in=0 handle= verified=0 expires_in=0 "
+          "needs_refresh=0\n",
           repr(r.stdout))
     MockIdP.mode = "ok"
 
@@ -540,7 +602,8 @@ def main():
         r = run(binary, ["id", "status"], extra_env=base_env)
         check(f"{name}: status reports signed-out, exit 0",
               r.returncode == 0 and
-              r.stdout == "signed_in=0 handle= verified=0 expires_in=0\n",
+              r.stdout == "signed_in=0 handle= verified=0 expires_in=0 "
+              "needs_refresh=0\n",
               f"rc={r.returncode} out={r.stdout!r}")
     record.write_bytes(good)
     r = run(binary, ["id", "status"], extra_env=base_env)
@@ -626,6 +689,65 @@ def main():
               not record.exists())
         tls_mock.shutdown()
         tls_mock.server_close()
+
+    # --- comms crypto forwarder (mock commsd socket) ---------------------
+    import socket as socket_mod
+    crypto_lines = []
+    crypto_sock_path = str(tmp / "commsd.sock")
+    srv = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+    srv.bind(crypto_sock_path)
+    srv.listen(8)
+    srv.settimeout(30)
+
+    def crypto_daemon():
+        try:
+            while True:
+                conn, _ = srv.accept()
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                crypto_lines.append(data.decode().strip())
+                conn.sendall(b'{"ok":true}\n')
+                conn.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=crypto_daemon, daemon=True).start()
+    for args, expect in [
+            (["comms", "--socket", crypto_sock_path, "crypto", "status"],
+             "CRYPTO STATUS"),
+            (["comms", "--socket", crypto_sock_path, "crypto", "setup",
+              "alpha", "bravo", "charlie"],
+             "CRYPTO SETUP alpha bravo charlie"),
+            (["comms", "--socket", crypto_sock_path, "crypto", "setup"],
+             "CRYPTO SETUP"),
+            (["comms", "--socket", crypto_sock_path, "crypto",
+              "import-orphans"], "CRYPTO IMPORT-ORPHANS"),
+            (["comms", "--socket", crypto_sock_path, "crypto",
+              "verify-own"], "CRYPTO VERIFY-OWN"),
+            (["comms", "--socket", crypto_sock_path, "crypto",
+              "verifications"], "CRYPTO VERIFICATIONS"),
+            (["comms", "--socket", crypto_sock_path, "crypto",
+              "verify-accept", "v-1"], "CRYPTO VERIFY-ACCEPT v-1"),
+            (["comms", "--socket", crypto_sock_path, "crypto",
+              "verify-confirm", "v-2"], "CRYPTO VERIFY-CONFIRM v-2"),
+            (["comms", "--socket", crypto_sock_path, "crypto",
+              "verify-cancel", "v-3"], "CRYPTO VERIFY-CANCEL v-3")]:
+        r = run(binary, args, extra_env=base_env)
+        check(f"comms crypto forwards: {expect}",
+              r.returncode == 0 and crypto_lines and
+              crypto_lines[-1] == expect,
+              f"rc={r.returncode} lines={crypto_lines} err={r.stderr}")
+    r = run(binary, ["comms", "crypto", "bogus"], extra_env=base_env)
+    check("comms crypto unknown subverb: usage", r.returncode == 1)
+    r = run(binary, ["comms", "crypto", "verify-accept"],
+            extra_env=base_env)
+    check("comms crypto verify-accept without id: usage",
+          r.returncode == 1)
+    srv.close()
 
     # --- REPL dispatch ---------------------------------------------------
     r = run(binary, [], inp="id status\nexit\n", extra_env=base_env)

@@ -1695,9 +1695,19 @@ async function main() {
       );
       await sleep(2000); // let alice's initial sync land before the logout phase
 
-      // -- logout ---------------------------------------------------------------
+      // -- logout / stable-device re-login ------------------------------------
+      // LOGOUT forgets the account but KEEPS the device registry +
+      // crypto stores, and the next LOGIN passes the known
+      // device_id, so re-login is the SAME Matrix device with the
+      // SAME identity and history still decrypts. (Pre-2026-12-25
+      // every re-login minted a fresh device with an empty store:
+      // "Couldn't decrypt — key unavailable" after every update.)
       r = await alice.c.cmd("LOGOUT");
-      check("alice logout", r.ok === true);
+      check(
+        "alice logout keeps the device registry + crypto stores",
+        r.ok === true && r.keptDeviceRegistry === true && r.keptCryptoStores === true,
+        JSON.stringify(r),
+      );
       r = await alice.c.cmd("STATUS");
       check("alice logged out after logout", r.ok && r.loggedIn === false);
       r = await alice.c.cmd("RTCCALL !call:test.local --video");
@@ -1706,17 +1716,10 @@ async function main() {
         r.ok === false && String(r.error || "").includes("not logged in"),
         JSON.stringify(r),
       );
-      // P7 — re-login after logout allocates a NEW deviceId, and
-      // the durable store is per-device, so the fresh device
-      // starts clean instead of tripping the stored-account
-      // mismatch ("the account in the store doesn't match the
-      // account in the constructor"). The new device gets a new
-      // identity by design — what must NOT happen is a failed
-      // login or a reused fingerprint from the old device.
       r = await alice.c.cmd("LOGIN @alice:test.local testpass");
       check(
-        "alice re-login after logout (new device, per-device store)",
-        r.ok && !!r.deviceId && r.deviceId !== aliceDeviceBefore,
+        "alice re-login after logout reuses the SAME device",
+        r.ok && r.deviceId === aliceDeviceBefore,
         JSON.stringify(r),
       );
       const aliceRelogin = await waitFor(
@@ -1728,23 +1731,48 @@ async function main() {
         "re-logged-in alice to report a fingerprint",
       );
       check(
-        "re-logged-in alice has a fresh device fingerprint",
-        aliceRelogin.deviceEd25519 !== aliceFpBefore,
+        "re-logged-in alice keeps the same device fingerprint",
+        aliceRelogin.deviceEd25519 === aliceFpBefore,
         `old=${aliceFpBefore} new=${aliceRelogin.deviceEd25519}`,
+      );
+      const secretAfterRelogin = await waitFor(
+        async () => {
+          const m = await alice.c.cmd("MESSAGES !dm-enc:test.local 10");
+          return m.ok
+            ? m.messages.find(
+                (x) => x.body === "secret hello" && x.encrypted && x.decrypted,
+              )
+            : null;
+        },
+        20000,
+        "re-logged-in alice to decrypt the pre-logout encrypted message",
+      );
+      check(
+        "re-logged-in alice still decrypts the pre-logout encrypted message",
+        !!secretAfterRelogin,
+        JSON.stringify(secretAfterRelogin),
       );
       await sleep(2000); // let the re-logged-in sync land
 
       // -- Phase 2 Step 1: decryption-failure readout -------------------
-      // The re-logged-in alice is a NEW device: the pre-relogin
-      // encrypted "secret hello" was sent under a Megolm session her
-      // old device held, and the SDK disables room key requests and
-      // no key backup is configured, so no path can rescue it for
-      // her now. What Step 1 must prove is that MESSAGES now NAMES
-      // the failure instead of collapsing it into the same
-      // body:null / decrypted:false as a still-pending decryption.
+      // A daemon with a FRESH data dir has no registry, so its
+      // login allocates a genuinely new device: the encrypted
+      // "secret hello" was sent under a Megolm session that device
+      // never held, the SDK disables room key requests and no key
+      // backup is configured yet, so no path can rescue it. What
+      // Step 1 must prove is that MESSAGES now NAMES the failure
+      // instead of collapsing it into the same body:null /
+      // decrypted:false as a still-pending decryption.
+      const aliceFresh = await spawnDaemon("alice-fresh");
+      r = await aliceFresh.c.cmd("LOGIN @alice:test.local testpass");
+      check(
+        "fresh-data-dir alice login allocates a new device",
+        r.ok && !!r.deviceId && r.deviceId !== aliceDeviceBefore,
+        JSON.stringify(r),
+      );
       const undecryptable = await waitFor(
         async () => {
-          const m = await alice.c.cmd("MESSAGES !dm-enc:test.local 10");
+          const m = await aliceFresh.c.cmd("MESSAGES !dm-enc:test.local 10");
           if (!m.ok) return null;
           const failed = m.messages.filter(
             (x) =>
@@ -1756,10 +1784,10 @@ async function main() {
           return failed.length ? failed : null;
         },
         20000,
-        "re-logged-in alice to report a decryption failure reason for the pre-relogin message",
+        "fresh alice to report a decryption failure reason for the encrypted message",
       );
       check(
-        "MESSAGES names the decryption failure reason for the pre-relogin encrypted message",
+        "MESSAGES names the decryption failure reason for the undecryptable encrypted message",
         Array.isArray(undecryptable) && undecryptable.length > 0,
         JSON.stringify(undecryptable?.[0]),
       );
@@ -1784,10 +1812,11 @@ async function main() {
       );
       check(
         "commsd logs the decryption failure (reason + session identifiers, no plaintext)",
-        alice.logBuf.text.includes('"kind":"decryption-failed"') &&
-          alice.logBuf.text.includes(failedMsg.decryptionFailureReason),
+        aliceFresh.logBuf.text.includes('"kind":"decryption-failed"') &&
+          aliceFresh.logBuf.text.includes(failedMsg.decryptionFailureReason),
         `reason=${failedMsg.decryptionFailureReason}`,
       );
+      await stopDaemon(aliceFresh);
       // Happy-path control: bob still holds the session, so the same
       // message decrypts for him — and the new fields ride along
       // with no failure reason.
@@ -1910,11 +1939,22 @@ async function main() {
           scope,
         );
       }
-      // A second BEGIN overwrites the pending login (single pending).
+      // A second BEGIN overwrites the pending login (single pending)
+      // but reuses the SAME deviceId: the first BEGIN recorded its
+      // mint in the registry, so the device identity is stable
+      // even before any login completes.
       const begin2 = await sevynid.c.cmd("SEVYNID BEGIN");
       check(
         "a second SEVYNID BEGIN issues a fresh state",
         begin2.ok && begin2.state && begin2.state !== begin1.state,
+      );
+      check(
+        "a second SEVYNID BEGIN reuses the same device ID",
+        begin2.deviceId === begin1.deviceId &&
+          new URL(begin2.authorizeUrl).searchParams
+            .get("scope")
+            .includes(`urn:matrix:org.matrix.msc2967.client:device:${begin1.deviceId}`),
+        `begin1=${begin1.deviceId} begin2=${begin2.deviceId}`,
       );
       const cb2 = await fetchCallback(begin2.authorizeUrl);
       check(
@@ -2118,9 +2158,249 @@ async function main() {
         );
       }
       r = await sevynid.c.cmd("LOGOUT");
-      check("sevynid logout", r.ok === true);
+      check(
+        "sevynid logout keeps the device registry + crypto stores",
+        r.ok === true && r.keptDeviceRegistry === true && r.keptCryptoStores === true,
+        JSON.stringify(r),
+      );
       r = await sevynid.c.cmd("STATUS");
       check("sevynid logged out after logout", r.ok && r.loggedIn === false);
+      check(
+        "STATUS exposes crypto.orphanStores",
+        Array.isArray(r.crypto?.orphanStores),
+        JSON.stringify(r.crypto),
+      );
+      // The next BEGIN must request the SAME device the exchange
+      // landed on (SEVYNMASALICE in the mock), not a fresh random
+      // one — that mint-every-time was the re-login bug.
+      const beginAfterLogout = await sevynid.c.cmd("SEVYNID BEGIN");
+      check(
+        "SEVYNID BEGIN after logout reuses the last device ID",
+        beginAfterLogout.ok && beginAfterLogout.deviceId === "SEVYNMASALICE",
+        JSON.stringify(beginAfterLogout).slice(0, 200),
+      );
+      // -- Crypto: cross-signing, secret storage, backup, orphans -------
+      // A dedicated daemon + data dir. Password-login alice (device
+      // D1), send encrypted, CRYPTO SETUP (new secret storage +
+      // cross-signing + key backup against the mock's
+      // device_signing/account_data/room_keys endpoints), logout,
+      // Sevyn ID login (mock whoami lands on SEVYNMASALICE, so D1's
+      // store becomes a same-user orphan), IMPORT-ORPHANS rescues
+      // its room keys, SETUP again unlocks the existing secret
+      // storage with the persisted recovery key and cross-signs
+      // the new device, VERIFY-OWN tracks + cancels, and a final
+      // logout/login cycle proves the device is stable.
+      {
+        const cryptoDir = path.join(TMP, "crypto");
+        let crypto = await spawnDaemon("crypto", [
+          "--mas-issuer",
+          `http://127.0.0.1:${MAS_PORT}`,
+          "--mas-client-id",
+          MAS_CLIENT_ID,
+          "--mas-homeserver",
+          `http://127.0.0.1:${MATRIX_PORT}`,
+        ]);
+        r = await crypto.c.cmd("LOGIN @alice:test.local testpass");
+        check("crypto daemon alice login", r.ok && !!r.deviceId, JSON.stringify(r));
+        const cryptoDevice1 = r.deviceId;
+        const accMode =
+          (await fs.stat(path.join(cryptoDir, "account.json"))).mode & 0o777;
+        check(
+          "account.json is 0600 (atomic write)",
+          accMode === 0o600,
+          `mode=${accMode.toString(8)}`,
+        );
+        const devMode =
+          (await fs.stat(path.join(cryptoDir, "devices.json"))).mode & 0o777;
+        check(
+          "devices.json registry is 0600",
+          devMode === 0o600,
+          `mode=${devMode.toString(8)}`,
+        );
+        const registry1 = JSON.parse(
+          await fs.readFile(path.join(cryptoDir, "devices.json"), "utf8"),
+        );
+        check(
+          "registry remembers the last device + its store",
+          registry1.last?.deviceId === cryptoDevice1 &&
+            registry1.stores.some(
+              (x) => x.deviceId === cryptoDevice1 && x.userId === "@alice:test.local",
+            ),
+          JSON.stringify(registry1),
+        );
+        await sleep(2000); // initial sync
+        r = await crypto.c.cmd("SEND !dm-enc:test.local crypto orphan secret");
+        check("crypto daemon sends encrypted", r.ok && !!r.eventId, JSON.stringify(r));
+        r = await crypto.c.cmd("CRYPTO STATUS");
+        check(
+          "CRYPTO STATUS shape before setup",
+          r.ok &&
+            r.crossSigningReady === false &&
+            r.secretStorageReady === false &&
+            r.backupVersion === null &&
+            r.ownDeviceVerified === false &&
+            Array.isArray(r.orphanStores),
+          JSON.stringify(r).slice(0, 400),
+        );
+        r = await crypto.c.cmd("CRYPTO SETUP");
+        check(
+          "CRYPTO SETUP bootstraps cross-signing + secret storage + backup",
+          r.ok === true && typeof r.recoveryKey === "string" && r.recoveryKey.length > 0,
+          JSON.stringify({
+            ...r,
+            recoveryKey: r.recoveryKey ? "<redacted>" : null,
+          }).slice(0, 600),
+        );
+        const cryptoReady = await waitFor(
+          async () => {
+            const s = await crypto.c.cmd("CRYPTO STATUS");
+            return s.ok &&
+              s.crossSigningReady === true &&
+              s.secretStorageReady === true &&
+              s.backupVersion !== null &&
+              s.ownDeviceVerified === true
+              ? s
+              : null;
+          },
+          20000,
+          "crypto status to report cross-signing + secret storage + backup + verified device",
+        );
+        check(
+          "CRYPTO STATUS after setup: ready, backup version, own device verified",
+          !!cryptoReady,
+          JSON.stringify(cryptoReady).slice(0, 400),
+        );
+        check(
+          "recovery key persisted 0600 on disk",
+          ((await fs.stat(path.join(cryptoDir, "recovery-key.json"))).mode & 0o777) ===
+            0o600,
+        );
+        // Second SETUP: secret storage exists, persisted key unlocks
+        // it, no new recovery key is minted or returned.
+        r = await crypto.c.cmd("CRYPTO SETUP");
+        check(
+          "CRYPTO SETUP again unlocks existing secret storage (no new key)",
+          r.ok === true && !r.recoveryKey && r.steps?.restoreKeyBackup !== undefined,
+          JSON.stringify(r).slice(0, 600),
+        );
+        r = await crypto.c.cmd("LOGOUT");
+        check(
+          "crypto logout keeps registry + stores",
+          r.ok === true && r.keptDeviceRegistry === true && r.deviceId === cryptoDevice1,
+          JSON.stringify(r),
+        );
+        // Sevyn ID login: BEGIN reuses D1, but the mock MAS whoami
+        // lands on SEVYNMASALICE — D1's store is now an orphan.
+        const cBegin = await crypto.c.cmd("SEVYNID BEGIN");
+        check(
+          "crypto SEVYNID BEGIN reuses the password-login device",
+          cBegin.ok && cBegin.deviceId === cryptoDevice1,
+          `begin=${cBegin.deviceId} device1=${cryptoDevice1}`,
+        );
+        const cCb = await fetchCallback(cBegin.authorizeUrl);
+        r = await crypto.c.cmd(`SEVYNID EXCHANGE ${cCb.code} ${cCb.state}`);
+        check(
+          "crypto SEVYNID EXCHANGE logs in (mock device SEVYNMASALICE)",
+          r.ok && r.deviceId === "SEVYNMASALICE",
+          JSON.stringify(r),
+        );
+        await sleep(2000); // sync: learn own cross-signing identity
+        r = await crypto.c.cmd("STATUS");
+        const orphan = r.crypto?.orphanStores?.find((o) => o.deviceId === cryptoDevice1);
+        check(
+          "STATUS names the orphaned D1 store with its known user",
+          !!orphan && orphan.knownUser === "@alice:test.local",
+          JSON.stringify(r.crypto),
+        );
+        r = await crypto.c.cmd("CRYPTO IMPORT-ORPHANS");
+        const imported = r.results?.find((x) => x.deviceId === cryptoDevice1);
+        check(
+          "CRYPTO IMPORT-ORPHANS imports the orphan store's room keys",
+          r.ok === true && imported?.ok === true && imported.imported >= 1,
+          JSON.stringify(r).slice(0, 600),
+        );
+        // Existing secret storage + persisted recovery key: SETUP
+        // imports the cross-signing private keys, cross-signs this
+        // device, loads the backup key and restores the backup.
+        r = await crypto.c.cmd("CRYPTO SETUP");
+        check(
+          "CRYPTO SETUP on the new device unlocks secret storage + restores backup",
+          r.ok === true &&
+            typeof r.steps?.restoreKeyBackup?.total === "number" &&
+            typeof r.steps?.restoreKeyBackup?.imported === "number",
+          JSON.stringify(r).slice(0, 800),
+        );
+        const verified2 = await waitFor(
+          async () => {
+            const s = await crypto.c.cmd("CRYPTO STATUS");
+            return s.ok && s.ownDeviceVerified === true && s.secretStorageReady === true
+              ? s
+              : null;
+          },
+          20000,
+          "new device to report verified after SETUP",
+        );
+        check("new device is cross-signed (ownDeviceVerified)", !!verified2);
+        // Own-device verification request tracking (no peer answers
+        // in the mock run; cancel cleans it up).
+        r = await crypto.c.cmd("CRYPTO VERIFY-OWN");
+        check(
+          "CRYPTO VERIFY-OWN creates a tracked self-verification",
+          r.ok === true && !!r.verification?.id && r.verification.isSelf === true,
+          JSON.stringify(r).slice(0, 400),
+        );
+        const verifyId = r.verification?.id;
+        r = await crypto.c.cmd("CRYPTO VERIFICATIONS");
+        check(
+          "CRYPTO VERIFICATIONS lists the request with phase + sas shape",
+          r.ok &&
+            r.verifications.some(
+              (v) => v.id === verifyId && typeof v.phase === "string" && "sas" in v,
+            ),
+          JSON.stringify(r).slice(0, 400),
+        );
+        r = await crypto.c.cmd(`CRYPTO VERIFY-CANCEL ${verifyId}`);
+        check(
+          "CRYPTO VERIFY-CANCEL cancels it",
+          r.ok === true,
+          JSON.stringify(r).slice(0, 300),
+        );
+        // Stable device across a full logout/login cycle, with the
+        // same fingerprint (same store reopened).
+        const fpBefore = (await crypto.c.cmd("STATUS")).deviceEd25519;
+        r = await crypto.c.cmd("LOGOUT");
+        check("crypto second logout", r.ok === true);
+        const cBegin2 = await crypto.c.cmd("SEVYNID BEGIN");
+        check(
+          "SEVYNID BEGIN after logout reuses SEVYNMASALICE",
+          cBegin2.ok && cBegin2.deviceId === "SEVYNMASALICE",
+          JSON.stringify(cBegin2).slice(0, 200),
+        );
+        const cCb2 = await fetchCallback(cBegin2.authorizeUrl);
+        r = await crypto.c.cmd(`SEVYNID EXCHANGE ${cCb2.code} ${cCb2.state}`);
+        check(
+          "re-login lands on the SAME device",
+          r.ok && r.deviceId === "SEVYNMASALICE",
+          JSON.stringify(r),
+        );
+        const fpAfter = await waitFor(
+          async () => {
+            const s = await crypto.c.cmd("STATUS");
+            return s.ok && s.loggedIn === true && s.deviceEd25519
+              ? s.deviceEd25519
+              : null;
+          },
+          15000,
+          "re-logged-in crypto daemon to report a fingerprint",
+        );
+        check(
+          "re-login keeps the same device fingerprint",
+          fpAfter === fpBefore,
+          `before=${fpBefore} after=${fpAfter}`,
+        );
+        await stopDaemon(crypto);
+      }
+
       // The mock MAS must enforce the scope like real MAS: a code
       // grant without offline_access in the requested scope gets NO
       // refresh_token. The old mock returned one unconditionally
