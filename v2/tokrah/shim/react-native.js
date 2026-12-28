@@ -521,9 +521,13 @@ const UIManager = {
   setLayoutAnimationEnabledExperimental: (enabled) => LayoutAnimation.setEnabled(enabled),
 };
 const findNodeHandle = (node) => {
-  if (node && typeof node === "object" && typeof node.yogaId === "number")
-    return node.yogaId;
   if (typeof node === "number") return node;
+  if (!node || typeof node !== "object") return null;
+  if (typeof node.yogaId === "number") return node.yogaId;
+  if (typeof node._nativeTag === "number") return node._nativeTag;
+  if (typeof node.nativeTag === "number") return node.nativeTag;
+  if (typeof node.tag === "number") return node.tag;
+  if (node.current && node.current !== node) return findNodeHandle(node.current);
   return null;
 };
 
@@ -1279,9 +1283,12 @@ function StatusBar(props) {
   ]);
   return null;
 }
-StatusBar.setBarStyle = (style) => applyStatusBar({ barStyle: style });
-StatusBar.setBackgroundColor = (color) => applyStatusBar({ backgroundColor: color });
-StatusBar.setHidden = (hidden) => applyStatusBar({ hidden: !!hidden });
+StatusBar.setBarStyle = (style, animated) =>
+  applyStatusBar({ barStyle: style, animated: !!animated });
+StatusBar.setBackgroundColor = (color, animated) =>
+  applyStatusBar({ backgroundColor: color, animated: !!animated });
+StatusBar.setHidden = (hidden, animation) =>
+  applyStatusBar({ hidden: !!hidden, hiddenAnimation: animation || "none" });
 StatusBar.setTranslucent = (translucent) =>
   applyStatusBar({ translucent: !!translucent });
 StatusBar.setNetworkActivityIndicatorVisible = (visible) =>
@@ -1382,6 +1389,7 @@ const p3Components = p3.createP3Components(React, {
 // hoist, so ActivityIndicator/Modal/SafeAreaView/Switch/
 // RefreshControl/SevynImage are in scope here).
 const codegen = p3.createCodegen(React, {
+  Dimensions,
   dispatchCommand: (ref, command, args) =>
     typeof renderer.dispatchCommand === "function"
       ? renderer.dispatchCommand(ref, command, args)
@@ -1591,28 +1599,62 @@ function safeAreaInsets() {
 }
 function SafeAreaView(props) {
   const p = props || {};
-  const edges = p.edges || ["top", "bottom", "left", "right"];
-  const mode = p.mode || "padding";
-  const insets = safeAreaInsets();
+  const mode = p.mode === "margin" ? "margin" : "padding";
+  // Live insets: re-render on host window-metrics (fullscreen /
+  // top-edge reveal) and poll as fallback for hosts that mutate
+  // Sevyn.safeAreaInsets without an event.
+  const [insets, setInsets] = React.useState(() => safeAreaInsets());
+  React.useEffect(() => {
+    const update = (ev) => {
+      if (ev && ev.insets && typeof ev.insets === "object") {
+        const next = {};
+        for (const edge of ["top", "bottom", "left", "right"])
+          next[edge] =
+            typeof ev.insets[edge] === "number" && ev.insets[edge] > 0
+              ? ev.insets[edge]
+              : 0;
+        setInsets(next);
+      } else setInsets(safeAreaInsets());
+    };
+    update();
+    // No onWindowMetrics registration here: the host has a single
+    // slot owned by the safe-area provider fan-out; polling the
+    // published insets avoids stealing that stream.
+    const timer = setInterval(update, 1000);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    return () => clearInterval(timer);
+  }, []);
+  // edges: array (additive) or object map {top:'additive'|'maximum'|'off'}
+  const edgeModes = {};
+  if (Array.isArray(p.edges)) for (const e of p.edges) edgeModes[e] = "additive";
+  else if (p.edges && typeof p.edges === "object") Object.assign(edgeModes, p.edges);
+  else for (const e of ["top", "bottom", "left", "right"]) edgeModes[e] = "additive";
+  const flatStyle = {};
+  const collect = (style) => {
+    if (!style) return;
+    if (Array.isArray(style)) return style.forEach(collect);
+    if (typeof style === "object") Object.assign(flatStyle, style);
+  };
+  collect(p.style);
   const inset = {};
-  for (const edge of edges) {
-    const key =
-      mode +
-      (edge === "top"
-        ? "Top"
-        : edge === "bottom"
-          ? "Bottom"
-          : edge === "left"
-            ? "Left"
-            : "Right");
-    inset[key] = insets[edge] || 0;
+  let hasMaximum = false;
+  for (const edge of Object.keys(edgeModes)) {
+    if (edgeModes[edge] === "off") continue;
+    const key = mode + edge.charAt(0).toUpperCase() + edge.slice(1);
+    if (edgeModes[edge] === "maximum") {
+      hasMaximum = true;
+      inset[key] = Math.max(
+        typeof flatStyle[key] === "number" ? flatStyle[key] : 0,
+        insets[edge] || 0,
+      );
+    } else inset[key] = insets[edge] || 0;
   }
   const rest = Object.assign({}, p);
   delete rest.edges;
   delete rest.mode;
   return React.createElement(
     "View",
-    Object.assign({}, rest, { style: [inset, p.style] }),
+    Object.assign({}, rest, { style: hasMaximum ? [p.style, inset] : [inset, p.style] }),
     p.children,
   );
 }
@@ -2237,6 +2279,7 @@ const exportsObj = {
   codegenNativeCommands: codegen.codegenNativeCommands,
   NativeComponentRegistry: codegen.NativeComponentRegistry,
   requireNativeComponent: codegen.requireNativeComponent,
+  experimental_LayoutConformance: codegen.codegenNativeComponent("LayoutConformance"),
   // Re-exported so `require('react-native')` also serves as the
   // renderer's entry point for the SevynOS app entry.
   __sevynRenderer: renderer,

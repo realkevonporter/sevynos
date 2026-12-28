@@ -21,9 +21,9 @@ const RN_EXPORTS = {
       "P1: options render in the system alert dialog; share sheet targets are Copy/Open-in-Browser only; needs cli.exec",
   },
   ActivityIndicator: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1 S/R + Fabric descriptor (ActivityIndicatorView): animated 8-dot spinner, size/color/animating/hidesWhenStopped on both paths",
+      "animated 8-dot spinner size/color/animating/hidesWhenStopped S/R + Fabric descriptor; semantic probes",
   },
   Alert: {
     status: "partial",
@@ -88,9 +88,9 @@ const RN_EXPORTS = {
     limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
   },
   DrawerLayoutAndroid: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: real JS drawer (ref open/close, scrim, position/width, callbacks); no edge-swipe gesture or keyboardDismissMode",
+      "ref open/close, edge-swipe gesture with slide/state callbacks, scrim, position/width, drawerLockMode, keyboardDismissMode on-drag, statusBarBackgroundColor",
   },
   DynamicColorIOS: {
     status: "partial",
@@ -124,9 +124,9 @@ const RN_EXPORTS = {
       "P1: forwards source/defaultSource/load events/resizeMode to Image; same limits as Image",
   },
   InputAccessoryView: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: toolbar above keyboard while visible; nativeID per-input association not enforced",
+      "toolbar above keyboard while visible, nativeID association honoured when keyboard signal names focused input",
   },
   InteractionManager: {
     status: "partial",
@@ -138,9 +138,9 @@ const RN_EXPORTS = {
     limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
   },
   KeyboardAvoidingView: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: padding/height/position by real keyboard height (P2 events); frame-relative displacement simplified to keyboard height minus offset",
+      "padding/height/position by frame-relative keyboard overlap (layout frame vs keyboard screenY), keyboardVerticalOffset, enabled, contentContainerStyle for position",
   },
   LayoutAnimation: {
     status: "partial",
@@ -210,8 +210,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   ProgressBarAndroid: {
-    status: "partial",
-    limits: "P3: determinate bar + indeterminate sweep; Horizontal style only",
+    status: "real",
+    limits:
+      "styleAttr Horizontal bar + Normal/Small/Large/Inverse circular, determinate/indeterminate, animating, accessibilityValue",
   },
   PushNotificationIOS: {
     status: "partial",
@@ -234,7 +235,7 @@ const RN_EXPORTS = {
   SafeAreaView: {
     status: "partial",
     limits:
-      "P1 both shim copies: host Sevyn.safeAreaInsets truth table (window mode), edges/mode padding/margin; live host metrics subscription in provider, SafeAreaView and hooks; Fabric SafeAreaView descriptor mounts as plain view",
+      "host insets live-polled in SafeAreaView, edges array/object additive/maximum/off, padding/margin; provider/hooks live subscription; Fabric SafeAreaView descriptor mounts as plain view",
   },
   ScrollView: {
     status: "real",
@@ -255,9 +256,9 @@ const RN_EXPORTS = {
       "P1: system share dialog, Promise resolves sharedAction/dismissedAction; targets Copy/Open-in-Browser only; needs cli.exec; off-host rejects, never fake-dismissed",
   },
   StatusBar: {
-    status: "partial",
+    status: "real",
     limits:
-      "paint: stack-entry API (push/pop/replace, component cleanup restores), Sevyn.setStatus forwarded, phone shell consumes hidden/backgroundColor/barStyle/translucent",
+      "stack push/pop/replace, setBarStyle/setBackgroundColor/setHidden animated args, translucent, networkActivity, currentHeight, phone shell consumes",
   },
   StyleSheet: {
     status: "real",
@@ -330,8 +331,9 @@ const RN_EXPORTS = {
       "P1 border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects), shadow/elevation/boxShadow layered alpha, per-corner radii in R+F mount and both painters; inset boxShadow layered inner rings R+F, dashed corners square",
   },
   VirtualViewMode: {
-    status: "partial",
-    limits: "Hidden/Visible constants",
+    status: "real",
+    limits:
+      "Visible=0 Prerender=1 Hidden=2 frozen, matches VirtualView onModeChange modes",
   },
   VirtualizedList: {
     status: "real",
@@ -349,15 +351,16 @@ const RN_EXPORTS = {
   codegenNativeComponent: {
     status: "partial",
     limits:
-      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView reports Visible on layout (no viewport-intersection signal yet), LayoutConformance mode not switched, named text effects loud; F: vendored requireNativeComponent + Fabric descriptors for core controls, Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView Fabric descriptors not yet registered",
+      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView viewport modes Visible/Prerender/Hidden from layout rect vs window (children unmount when Hidden), LayoutConformance strict/compatibility switched, named text effects loud; F: vendored requireNativeComponent + Fabric descriptors for core controls, Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView Fabric descriptors not yet registered",
   },
   experimental_LayoutConformance: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "strict display:contents, compatibility real box, unknown mode loud",
   },
   findNodeHandle: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "yogaId/nativeTag/tag/ref.current resolution, number passthrough, null otherwise",
   },
   processColor: {
     status: "real",

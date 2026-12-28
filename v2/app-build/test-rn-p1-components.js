@@ -262,7 +262,10 @@ async function runSuite(label, RN) {
   // ---- SafeAreaView host insets
   {
     global.Sevyn = { safeAreaInsets: { top: 32, bottom: 10, left: 4, right: 6 } };
-    const el = RN.SafeAreaView({ style: { flex: 1 }, children: "x" });
+    const safeInst = makeInstance();
+    const el = render(safeInst, () =>
+      RN.SafeAreaView({ style: { flex: 1 }, children: "x" }),
+    );
     const st = flat(el.props.style);
     check(
       at("SafeAreaView pads host insets"),
@@ -273,14 +276,38 @@ async function runSuite(label, RN) {
         st.paddingRight === 6 &&
         st.flex === 1,
     );
-    const topOnly = RN.SafeAreaView({ edges: ["top"], mode: "margin" });
+    const topOnly = render(makeInstance(), () =>
+      RN.SafeAreaView({ edges: ["top"], mode: "margin" }),
+    );
+    const maximum = render(makeInstance(), () =>
+      RN.SafeAreaView({
+        edges: { top: "maximum", bottom: "off" },
+        style: { paddingTop: 40 },
+      }),
+    );
+    check(
+      at("SafeAreaView edges maximum/off"),
+      flat(maximum.props.style).paddingTop === 40 &&
+        flat(maximum.props.style).paddingBottom === undefined,
+    );
+    // Live: host insets change, re-render after poll interval slot
+    // update via effect re-run is not needed — state setter from
+    // the 1s poll; assert a fresh mount reads new insets and the
+    // mounted instance updates after the poll fires.
+    global.Sevyn.safeAreaInsets = { top: 0, bottom: 0, left: 0, right: 0 };
+    await sleep(1100);
+    const liveEl = render(safeInst, () =>
+      RN.SafeAreaView({ style: { flex: 1 }, children: "x" }),
+    );
+    check(at("SafeAreaView live insets poll"), flat(liveEl.props.style).paddingTop === 0);
+    safeInst.dispose();
     const st2 = flat(topOnly.props.style);
     check(
       at("SafeAreaView edges+margin mode"),
       st2.marginTop === 32 && st2.paddingBottom === undefined,
     );
     delete global.Sevyn;
-    const zero = flat(RN.SafeAreaView({}).props.style);
+    const zero = flat(render(makeInstance(), () => RN.SafeAreaView({})).props.style);
     check(at("SafeAreaView off-host zero insets"), zero.paddingTop === 0);
   }
 

@@ -604,7 +604,8 @@ async function runSuite(label, RN) {
     },
     children: "x",
   });
-  const virtualOut = virtualEl.type(virtualEl.props);
+  const virtualInst = makeInstance();
+  const virtualOut = render(virtualInst, () => virtualEl.type(virtualEl.props));
   virtualOut.props.onLayout({
     nativeEvent: { layout: { x: 0, y: 5, width: 100, height: 50 } },
   });
@@ -612,6 +613,37 @@ async function runSuite(label, RN) {
     at("virtualview visible mode"),
     modeEvent.nativeEvent.mode === 0 && modeEvent.nativeEvent.targetRect.height === 50,
   );
+  // VirtualView offscreen -> Hidden (children unmount), near -> Prerender.
+  virtualOut.props.onLayout({
+    nativeEvent: { layout: { x: 0, y: 5000, width: 100, height: 50 } },
+  });
+  check(at("virtualview hidden mode"), modeEvent.nativeEvent.mode === 2);
+  const virtualHidden = render(virtualInst, () => virtualEl.type(virtualEl.props));
+  check(at("virtualview hidden children unmounted"), virtualHidden.children[0] === null);
+  virtualHidden.props.onLayout({
+    nativeEvent: { layout: { x: 0, y: 700, width: 100, height: 50 } },
+  });
+  check(at("virtualview prerender mode"), modeEvent.nativeEvent.mode === 1);
+  virtualInst.dispose();
+  // LayoutConformance strict vs compatibility + loud unknown mode.
+  const LC = RN.codegenNativeComponent("LayoutConformance");
+  const lcStrictEl = LC({ mode: "strict", children: "x" });
+  const lcStrict = lcStrictEl.type(lcStrictEl.props);
+  check(
+    at("layoutconformance strict display contents"),
+    JSON.stringify(lcStrict.props.style).indexOf("contents") !== -1,
+  );
+  const lcCompatEl = LC({ mode: "compatibility", children: "x" });
+  const lcCompat = lcCompatEl.type(lcCompatEl.props);
+  check(
+    at("layoutconformance compatibility real box"),
+    JSON.stringify(lcCompat.props.style).indexOf("contents") === -1,
+  );
+  assert.throws(
+    () => LC({ mode: "bogus" }).type(LC({ mode: "bogus" }).props),
+    (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+  );
+  passed++;
   // TextEffect: no effect renders Text, a named effect is loud.
   check(
     at("texteffect plain renders Text"),
@@ -689,6 +721,66 @@ async function runSuite(label, RN) {
   check(at("drawer close callback"), drawerEvents.join() === "open,close");
   drawerInst.dispose();
 
+  // Drawer edge-swipe gesture + lock mode + slide/state callbacks.
+  {
+    const gInst = makeInstance();
+    const gRef = { current: null };
+    const gEvents = [];
+    const gProps = {
+      ref: gRef,
+      drawerWidth: 200,
+      renderNavigationView: () => "nav",
+      onDrawerOpen: () => gEvents.push("open"),
+      onDrawerClose: () => gEvents.push("close"),
+      onDrawerSlide: (e) => gEvents.push("slide:" + e.nativeEvent.offset),
+      onDrawerStateChanged: (st) => gEvents.push("state:" + st),
+      children: "main",
+    };
+    let gOut = render(gInst, () => RN.DrawerLayoutAndroid(gProps));
+    check(
+      at("drawer edge responder claims"),
+      gOut.props.onStartShouldSetResponder({ nativeEvent: { pageX: 4 } }) === true,
+    );
+    check(
+      at("drawer non-edge no claim"),
+      gOut.props.onStartShouldSetResponder({ nativeEvent: { pageX: 400 } }) === false,
+    );
+    gOut.props.onResponderGrant({ nativeEvent: { pageX: 4 } });
+    gOut.props.onResponderMove({ nativeEvent: { pageX: 164 } });
+    gOut = render(gInst, () => RN.DrawerLayoutAndroid(gProps));
+    check(at("drawer drag shows partial"), gOut.children.filter(Boolean).length === 3);
+    gOut.props.onResponderRelease({ nativeEvent: { pageX: 164 } });
+    check(
+      at("drawer drag past half opens"),
+      gEvents.indexOf("open") !== -1 && gEvents.some((e) => e.indexOf("slide:") === 0),
+    );
+    gInst.dispose();
+    const lockInst = makeInstance();
+    const lockRef = { current: null };
+    render(lockInst, () =>
+      RN.DrawerLayoutAndroid({
+        ref: lockRef,
+        drawerLockMode: "locked-closed",
+        renderNavigationView: () => "nav",
+        children: "main",
+      }),
+    );
+    lockRef.current.openDrawer();
+    const lockOut = render(lockInst, () =>
+      RN.DrawerLayoutAndroid({
+        ref: lockRef,
+        drawerLockMode: "locked-closed",
+        renderNavigationView: () => "nav",
+        children: "main",
+      }),
+    );
+    check(
+      at("drawer locked-closed stays closed"),
+      lockOut.children.filter(Boolean).length === 1,
+    );
+    lockInst.dispose();
+  }
+
   const progressInst = makeInstance();
   const progressOut = render(progressInst, () =>
     RN.ProgressBarAndroid({ progress: 0.5, indeterminate: false }),
@@ -698,6 +790,13 @@ async function runSuite(label, RN) {
     progressOut.children[0].props.style.width === 100,
   );
   progressInst.dispose();
+  const circularOut = render(makeInstance(), () =>
+    RN.ProgressBarAndroid({ styleAttr: "Large", progress: 0.5, indeterminate: false }),
+  );
+  check(
+    at("progress circular Large styleAttr"),
+    circularOut.props.style[0].width === 48 && circularOut.children.length === 8,
+  );
 
   const accessoryInst = makeInstance();
   let accessoryOut = render(accessoryInst, () =>
