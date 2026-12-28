@@ -511,12 +511,14 @@ const TURBO_SPECS = {
       "reportException/reportFatal/reportSoft log message+stack via Sevyn.log; dismissRedbox no-op (no redbox surface)",
   },
   FileReaderModule: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "real",
+    limits:
+      "readAsDataURL/readAsText over env Blob _bytes/arrayBuffer/text/base64 + utf8/utf16/latin1 decode; bare native blobId rejects loud (no native blob store)",
   },
   ImageEditingManager: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "partial",
+    limits:
+      "cropImage PNG decode/crop/displaySize resize/re-encode via stub-skia codec, result in image store; non-PNG/interlaced/16-bit and non-data/store/http uris error via callback",
   },
   ImageLoader: {
     status: "real",
@@ -524,8 +526,9 @@ const TURBO_SPECS = {
       "Track R: getSize/getSizeWithHeaders/prefetchImage/queryCache over SevynImageManager + reconciler probe; headers forwarded to host fetch (validated, cross-origin redirect strips Authorization/Cookie), remote/data warm header-keyed disk cache",
   },
   ImageStoreManager: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "real",
+    limits:
+      "in-memory addImageFromBase64/getBase64ForTag/hasImageForTag/removeImageForTag, data: uri passthrough, unknown tag error callback",
   },
   NativeAnimatedModule: {
     optional: true,
@@ -555,8 +558,9 @@ const TURBO_SPECS = {
       "Track 3: host queueMicrotask when present, else setTimeout fallback (promise path recurses through setImmediate); blocker: macrotask ordering without host microtask queue",
   },
   NativePerformanceCxx: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "partial",
+    limits:
+      "now/timeOrigin/reportMark/reportMeasure/getMarkTime/clearMarks/clearMeasures/entries/observers real (mark+measure); event/longtask/resource entries, event counts and memory info have no host source (supported types [mark,measure], empty counts/memory), ms resolution",
   },
   NativePermissionsAndroid: {
     status: "partial",
@@ -585,8 +589,9 @@ const TURBO_SPECS = {
   },
   SampleTurboModule: { status: "loud-unsupported", limits: "sample only" },
   SegmentFetcher: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "partial",
+    limits:
+      "load-safe spec; fetchSegment/getSegment callback ERR_SEVYNOS_UNSUPPORTED (no segment server/split bundles on SevynOS), never fake success",
   },
   SettingsManager: {
     status: "partial",

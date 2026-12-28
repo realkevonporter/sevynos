@@ -304,6 +304,29 @@ async function main() {
     assert.equal(typeof mod.removeListeners, "function");
     assert.equal(Turbo.get("KeyboardObserver"), mod, "singleton across get()");
   });
+  check("eager getEnforcing specs are never loud-unsupported (Tokrah build44/45)", () => {
+    // Vendored code getEnforcing()s these at import/setup, before
+    // error handling: loud here = silent startup death for every
+    // Fabric bundle importing the surface. Keep this list growing
+    // whenever a new eager spec is found.
+    const eager = [
+      "SourceCode",
+      "ExceptionsManager",
+      "NativePerformanceCxx",
+      "FileReaderModule",
+      "ImageStoreManager",
+      "ImageEditingManager",
+      "SegmentFetcher",
+    ];
+    for (const name of eager) {
+      assert.notEqual(
+        TURBO_SPECS[name].status,
+        "loud-unsupported",
+        name + " is eager-reachable and must not be loud-unsupported",
+      );
+      assert.ok(Turbo.getEnforcing(name), name + " must resolve");
+    }
+  });
   await checkAsync(
     "KeyboardObserver emits keyboard events from host signal",
     async () => {
