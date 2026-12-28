@@ -35,29 +35,35 @@
 // frame's commit+present inside the outer present, recursing one
 // nested present per frame at burst speed (each nested present
 // captures a fresh nowMs() microseconds apart) instead of frame
-// cadence. So onFramePresented RECORDS only — it appends the
-// timestamp to a pending queue. FabricRuntime::drainAnimationFrames(),
-// called from the host main loop next to induceBeat(), pops ONE
-// queued timestamp per tick and delivers it via onAnimationFrame —
-// outside any present, on the main-loop tick. When the queue is empty
-// and the choreographer is resumed, the drain delivers ONE seed frame
-// with a fresh timestamp, which covers the cold-start stall (an
-// animation started while the app is static records no present to
-// drain). The clock's external behaviour — one backend frame per
-// present, timestamps from presents — is preserved; only the delivery
-// point moves.
+// cadence. So onFramePresented RECORDS only, and
+// FabricRuntime::drainAnimationFrames(), called from the host main
+// loop next to induceBeat(), delivers one frame per tick — outside
+// any present, on the main-loop tick.
+//
+// Header-lag fix (2026-12-28): the record is a COALESCED latest
+// timestamp, not a FIFO queue. The queue version delivered the
+// OLDEST queued present per tick; presents outnumber ticks during a
+// scroll (every commit presents), so the backlog grew unboundedly
+// and a native-driver animation starting after a scroll was fed
+// timestamps seconds stale — Tokrah's 180ms feed-header timing
+// crawled. FrameScheduler (sevyn-frame-scheduler.h, unit-tested)
+// keeps only the newest present, drops presents recorded while
+// paused, clears on resume/pause, seeds fresh when nothing is
+// pending, and paces the host loop to the next 60Hz deadline
+// (frameTimeoutMs) instead of a flat 16ms poll stacked on the tick's
+// own work + vsync-blocking swap.
 //
 // Threading: everything runs on the host's single JS/main thread (the
 // RuntimeExecutor is immediate-invoke; the main loop and the present
-// path are the same thread), so the resumed flag, the frame count and
-// the last timestamp need no lock — matching the rest of the fabric
-// layer, which carries no locking either.
+// path are the same thread), so no lock is needed — matching the
+// rest of the fabric layer, which carries no locking either.
 #pragma once
 
 #include <cstdint>
-#include <deque>
 
 #include <react/renderer/animationbackend/AnimationChoreographer.h>
+
+#include "sevyn-frame-scheduler.h"
 
 namespace sevyn::fabric {
 
@@ -74,6 +80,8 @@ class SevynFrameClock final : public facebook::react::AnimationChoreographer {
   // the last one unregisters — the clock only forwards frames while
   // something is animating, exactly like Android's Choreographer
   // (which posts a frame callback only while animations are active).
+  // Both clear any pending present: a frame recorded before this
+  // animation existed must never be delivered to it.
   void resume() override;
   void pause() override;
 
@@ -85,37 +93,31 @@ class SevynFrameClock final : public facebook::react::AnimationChoreographer {
 
   // One presented frame. Called by FabricRuntime::onFramePresented on
   // the presenting thread, once per doPresent, with the present
-  // timestamp. RECORDS the frame only (appends to the pending queue)
-  // — it does NOT forward to the backend here (see the header: a
-  // synchronous forward would recurse the commit path inside the
-  // outer present). A no-op beyond the record when paused or when no
-  // backend is attached.
+  // timestamp. RECORDS only (coalesced to the latest — see the
+  // header) — it does NOT forward to the backend here. Presents
+  // while paused update now()/frameCount but are not queued.
   void onFramePresented(facebook::react::AnimationTimestamp timestamp);
 
-  // Deliver one pending frame to the attached backend, outside any
+  // Deliver one animation frame to the attached backend, outside any
   // present. Called by FabricRuntime::drainAnimationFrames from the
-  // host main loop (one call per 16ms tick). Pops the oldest queued
-  // timestamp and forwards it via onAnimationFrame; when the queue is
-  // empty and the clock is resumed, delivers one seed frame with a
-  // fresh timestamp (cold-start: an animation started while the app
-  // is static records no present to drain). No-op when paused with
-  // an empty queue, or when no backend is attached.
+  // host main loop (one call per tick). Delivers the latest recorded
+  // present timestamp, or a fresh seed when none is pending and the
+  // clock is resumed (cold-start). No-op when paused.
   void drainPendingFrames();
+
+  // Host-loop poll/sleep budget in ms while an animation runs (time
+  // to the next 60Hz frame deadline, 0 = due now); -1 when paused,
+  // so the caller keeps its idle cadence.
+  int frameTimeoutMs() const;
 
   // Frames presented since construction (== presents for a fabric app;
   // the reconciler never touches this clock). For the host log / checks.
   uint64_t frameCount() const {
-    return frameCount_;
+    return scheduler_.frameCount();
   }
 
  private:
-  bool resumed_ = false;
-  uint64_t frameCount_ = 0;
-  // Last presented timestamp; the zero duration = no frame yet.
-  facebook::react::AnimationTimestamp lastTimestamp_{};
-  // Presented timestamps not yet delivered to the backend. Bounded in
-  // practice: one present per commit, one drain per main-loop tick.
-  std::deque<facebook::react::AnimationTimestamp> pendingFrames_;
+  FrameScheduler scheduler_;
 };
 
 } // namespace sevyn::fabric

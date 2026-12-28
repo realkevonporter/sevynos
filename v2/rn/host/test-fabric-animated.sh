@@ -132,6 +132,9 @@ grep -qE "SEVYN_FABRIC_MOUNT Update View .* (10[0-9]|11[0-9]|12[0-9]|130)x100" "
   fail "no Update frame near the animation start (width 100-130)"
 grep -qE "SEVYN_FABRIC_MOUNT Update View .* (27[0-9]|28[0-9]|29[0-9]|300)x100" "$LOG" || \
   fail "no Update frame near the animation end (width 270-300)"
+# Cadence (header-lag fix): each 2s animation must yield >= 8
+# distinct values — a stale-timestamp backlog or half-rate pacing
+# collapses that to a handful of steps.
 # Sync-update path: the backend delivered advancing backgroundColor
 # values through schedulerShouldSynchronouslyUpdateViewOnUIThread.
 # The colour runs AFTER the width (sequenced) on its own view, so
@@ -141,18 +144,18 @@ grep -qE "SEVYN_FABRIC_MOUNT Update View .* (27[0-9]|28[0-9]|29[0-9]|300)x100" "
 # not just that the path fired once.
 grep -q "SEVYN_FABRIC_SYNC_UPDATE" "$LOG" || fail "no SEVYN_FABRIC_SYNC_UPDATE (sync-update path never fired)"
 COLORS="$(grep -o "SEVYN_FABRIC_SYNC_UPDATE tag=[0-9]* color=#[0-9a-f]*" "$LOG" | sort -u | wc -l)"
-[ "$COLORS" -ge 3 ] || fail "only $COLORS distinct sync-update colours (expected >= 3 — backgroundColor did not advance frame-by-frame)"
+[ "$COLORS" -ge 8 ] || fail "only $COLORS distinct sync-update colours (expected >= 8 — backgroundColor did not advance frame-by-frame)"
 # Opacity path: advancing opacity values, near 0 and near 1.
 OPACITIES="$(grep -oE "SEVYN_FABRIC_SYNC_UPDATE .*opacity=[0-9]+\.[0-9]+" "$LOG" | grep -oE "opacity=[0-9]+\.[0-9]+" | sort -u | wc -l)"
-[ "$OPACITIES" -ge 3 ] || fail "only $OPACITIES distinct sync-update opacities (expected >= 3 — opacity did not advance frame-by-frame)"
+[ "$OPACITIES" -ge 8 ] || fail "only $OPACITIES distinct sync-update opacities (expected >= 8 — opacity did not advance frame-by-frame)"
 grep -qE "opacity=0\.[0-2][0-9][0-9]" "$LOG" || fail "no sync-update opacity near 0 (fade-in start missing)"
 grep -qE "opacity=(0\.9[0-9][0-9]|1\.000)" "$LOG" || fail "no sync-update opacity near 1 (fade-in end missing)"
 # Transform path: advancing translateX + scale, reaching the end.
 TXS="$(grep -oE "tx=[0-9]+\.[0-9]" "$LOG" | sort -u | wc -l)"
-[ "$TXS" -ge 3 ] || fail "only $TXS distinct sync-update tx values (expected >= 3 — translateX did not advance frame-by-frame)"
+[ "$TXS" -ge 8 ] || fail "only $TXS distinct sync-update tx values (expected >= 8 — translateX did not advance frame-by-frame)"
 grep -qE "tx=(1[0-9][0-9]\.[0-9])" "$LOG" || fail "no sync-update tx >= 100 (translateX end missing)"
 SCALES="$(grep -oE "scale=[0-9]+\.[0-9]+" "$LOG" | sort -u | wc -l)"
-[ "$SCALES" -ge 3 ] || fail "only $SCALES distinct sync-update scale values (expected >= 3 — scale did not advance frame-by-frame)"
+[ "$SCALES" -ge 8 ] || fail "only $SCALES distinct sync-update scale values (expected >= 8 — scale did not advance frame-by-frame)"
 grep -qE "scale=1\.[45][0-9][0-9]" "$LOG" || fail "no sync-update scale >= 1.4 (scale end missing)"
 grep -q "dropped=opacity/transform" "$LOG" && fail "opacity/transform still dropped in sync-update"
 echo "PASS: fabric animated ran natively (backend + clock drain + layout and sync-update paths incl. opacity/transform)"

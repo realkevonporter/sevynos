@@ -7472,7 +7472,12 @@ int RnHost::run() {
         logLine("HOST headless beat %llds (%lld presents)", elapsed / 1000,
                 headlessPresents_);
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+      // Animation pacing (header-lag fix): while a native animation
+      // runs, sleep only to its next 60Hz frame deadline — a flat
+      // 16ms stacked on the tick's work halves the frame rate.
+      int animTimeout = fabric_ ? fabric_->animationFrameTimeoutMs() : -1;
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(animTimeout >= 0 ? animTimeout : 16));
     }
     return 0;
   }
@@ -7505,7 +7510,13 @@ int RnHost::run() {
               lockDieAfterMs_);
       _exit(1);
     }
-    if (!wayland_->dispatch(16)) {
+    // Animation pacing (header-lag fix): while a native animation
+    // runs, poll only to its next 60Hz frame deadline. A flat 16ms
+    // poll stacked on the tick's work + the vsync-blocking swap made
+    // a ~32ms period — animations at half rate. -1 = no animation,
+    // keep the idle 16ms cadence.
+    int animTimeout = fabric_ ? fabric_->animationFrameTimeoutMs() : -1;
+    if (!wayland_->dispatch(animTimeout >= 0 ? animTimeout : 16)) {
       logLine("HOST Wayland display lost, exiting");
       stopOwnedMediaOnExit();
       return failOpenLock(1, "wayland display lost");

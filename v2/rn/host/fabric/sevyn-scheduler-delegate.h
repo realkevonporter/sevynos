@@ -74,6 +74,16 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // presents nothing (same teardown guard as the commit path).
   void represent();
 
+  // Header-lag fix: sync updates (native Animated) only store their
+  // override and mark this pending; the present is batched here, once
+  // per animation frame, instead of a full buildOps + present copy
+  // per animated node per frame. Called by
+  // FabricRuntime::drainAnimationFrames after the backend frame (and
+  // every host tick, so a pushAnimationMutations outside a frame
+  // still paints within a tick). represent() and the commit path
+  // clear the flag — their presents already include the overrides.
+  void flushAnimatedPresent();
+
   // Fix 1 — scroll the ScrollView under (x, y) by (dx, dy) (the
   // mount's scrollAt, the Fabric equivalent of the reconciler's
   // scrollAt) and re-present when an offset changed. Runs on the JS
@@ -180,6 +190,7 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // runtime mutates them on keys, taps and commands.
   std::unique_ptr<SevynMount> mount_;
   PresentCallback present_;
+  bool animatedPresentPending_ = false;
   // The command handler (W6 TextInput, Sevyn Maps S3 setCamera),
   // set by the runtime; empty
   // until then (commands are dropped, not queued).

@@ -1750,8 +1750,20 @@ void FabricRuntime::onFramePresented(double timestampMs) {
 }
 
 void FabricRuntime::drainAnimationFrames() {
-  if (impl_ && impl_->frameClock)
+  if (!impl_)
+    return;
+  if (impl_->frameClock)
     impl_->frameClock->drainPendingFrames();
+  // One batched present for every sync update the frame produced
+  // (plus any pushAnimationMutations since the last tick).
+  if (impl_->delegate)
+    impl_->delegate->flushAnimatedPresent();
+}
+
+int FabricRuntime::animationFrameTimeoutMs() const {
+  if (impl_ && impl_->frameClock)
+    return impl_->frameClock->frameTimeoutMs();
+  return -1;
 }
 
 void FabricRuntime::loadBundledFonts(const std::string& bundleDir) {

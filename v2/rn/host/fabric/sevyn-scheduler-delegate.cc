@@ -180,8 +180,20 @@ void SevynSchedulerDelegate::represent() {
   auto ops = mount_->buildOps(bg);
   if (ops.empty())
     return; // teardown guard, same as the commit path below
+  animatedPresentPending_ = false;
   present_(ops, bg);
   logLine("FABRIC mount represent ops=%zu", ops.size());
+}
+
+void SevynSchedulerDelegate::flushAnimatedPresent() {
+  if (!animatedPresentPending_ || !mount_ || !present_)
+    return;
+  animatedPresentPending_ = false;
+  uint32_t bg = 0x0b0b0fff;
+  auto ops = mount_->buildOps(bg);
+  if (ops.empty())
+    return;
+  present_(ops, bg);
 }
 
 bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
@@ -377,6 +389,7 @@ void SevynSchedulerDelegate::schedulerShouldRenderTransactions(
               transaction->getSurfaceId());
       return;
     }
+    animatedPresentPending_ = false;
     present_(ops, bg);
     logLine("FABRIC mount committed surface %d ops=%zu", transaction->getSurfaceId(),
             ops.size());
@@ -437,7 +450,8 @@ void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
   // packs non-layout animated props (packAnimatedProps) and the
   // UIManager forwards them here via the Scheduler — the shadow tree
   // never sees them, so they land as per-tag overrides in the mount
-  // and the mount re-presents immediately. Expressible in the current
+  // and the mount re-presents once per frame (batched — see
+  // flushAnimatedPresent). Expressible in the current
   // DrawOp vocabulary: backgroundColor (packed int32 ARGB),
   // borderRadius (packed double; per-corner keys fall back to the
   // top-left corner, the only radius the mount's rect op carries),
@@ -525,11 +539,12 @@ void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
   if (!haveOverride)
     return;
   mount_->setAnimatedOverride(tag, override);
-  uint32_t bg = 0x0b0b0fff;
-  auto ops = mount_->buildOps(bg);
-  if (ops.empty())
-    return;
-  present_(ops, bg);
+  // Batched present (header-lag fix): the backend calls this once
+  // per animated node per frame; rebuilding the whole op list and
+  // presenting per node made frame cost scale with the number of
+  // simultaneous animations. Store + mark; flushAnimatedPresent()
+  // presents once after the backend frame (drainAnimationFrames).
+  animatedPresentPending_ = true;
   char colorBuf[16] = "";
   if (override.hasBackgroundColor) {
     snprintf(

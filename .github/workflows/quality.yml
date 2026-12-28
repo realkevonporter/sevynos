@@ -820,6 +820,15 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-file-drag v2/rn/host/test-file-drag.cc
           && /tmp/test-file-drag
+      # Animation frame scheduler (header-lag fix): present
+      # coalescing + 60Hz deadline pacing behind SevynFrameClock.
+      # Replays the Tokrah scroll-then-header scenario: a FIFO clock
+      # took ~4.2s for the 180ms timing, coalesced takes ~11 ticks.
+      - name: Compile + run the frame-scheduler unit test (no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-frame-scheduler v2/rn/host/test-frame-scheduler.cc
+          && /tmp/test-frame-scheduler
       - name: Compile + run the resize-coalescer unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
