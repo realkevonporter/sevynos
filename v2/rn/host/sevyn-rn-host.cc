@@ -2174,6 +2174,25 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.strokeColor = c;
     }
     op.nodeId = (int)num("nodeId", -1);
+    // RN P3: inherited opacity / scale from the reconciler
+    // renderer's Animated + LayoutAnimation paint (styleFx). The
+    // painters already honour DrawOp.opacity / transform (the
+    // Fabric mount emits them); the JS op path now carries them
+    // too. Scale is about the op centre, matching RN transform
+    // origin. Absent fields keep the identity defaults.
+    op.opacity = std::max(0.0f, std::min(1.0f, num("opacity", 1)));
+    {
+      const float scaleX = num("scaleX", 1);
+      const float scaleY = num("scaleY", 1);
+      if (scaleX != 1 || scaleY != 1) {
+        const float cx = op.x + op.w / 2;
+        const float cy = op.y + op.h / 2;
+        op.transform.a = scaleX;
+        op.transform.d = scaleY;
+        op.transform.tx = cx - scaleX * cx;
+        op.transform.ty = cy - scaleY * cy;
+      }
+    }
     if (op.kind == DrawOp::Kind::BackdropBlur) {
       op.blurRadius = num("blurRadius", 18);
       uint32_t c = 0xffffff80;

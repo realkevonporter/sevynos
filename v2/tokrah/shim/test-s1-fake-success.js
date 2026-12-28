@@ -266,8 +266,14 @@ function treeText(tree) {
   check("generic provider still renders children", providerTree.children.includes("kid"));
 
   const Turbo = require("./stub-turbo-module-registry.js");
+  // P3: Vibration is a real module now (host/gamepad/loud warn);
+  // the classified-loud example is DevMenu.
+  check(
+    "turbo Vibration is real (P3)",
+    typeof Turbo.get("Vibration").vibrate === "function",
+  );
   await rejectsUnsupported("turbo unknown method rejects", () =>
-    Turbo.get("Vibration").vibrate(),
+    Turbo.get("DevMenu").show(),
   );
   let turboMoneyThrew = false;
   try {

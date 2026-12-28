@@ -144,6 +144,28 @@ const COMPONENT_ADAPTERS = {
 // is B2's work, and its Clipboard module is now host-provided through
 // Sevyn.getTurboModule; the stub still substitutes the registry file
 // and consults the host for the modules it provides).
+// RN P3 modules: Metro bundles platform 'ios', so these vendored
+// files resolve to iOS no-ops / UnimplementedView fallbacks
+// (BackHandler.ios empty, ToastAndroid warn-only, PermissionsAndroid
+// resolving false for every permission, Drawer/ProgressBar/InputAccessory
+// empty boxes). Substitute the real SevynOS implementations
+// (stubs/rn-p3*.js, byte-identical to v2/tokrah/shim) in BOTH
+// renderers.
+const P3_MODULES = {
+  "Libraries/Utilities/BackHandler.ios.js": "rn-p3-back-handler.js",
+  "Libraries/Utilities/BackHandler.android.js": "rn-p3-back-handler.js",
+  "Libraries/Components/ToastAndroid/ToastAndroid.ios.js": "rn-p3-toast-android.js",
+  "Libraries/Components/ToastAndroid/ToastAndroid.android.js": "rn-p3-toast-android.js",
+  "Libraries/PermissionsAndroid/PermissionsAndroid.js": "rn-p3-permissions-android.js",
+  "Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.ios.js":
+    "rn-p3-drawer-layout.js",
+  "Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.android.js":
+    "rn-p3-drawer-layout.js",
+  "Libraries/Components/ProgressBarAndroid/ProgressBarAndroid.js":
+    "rn-p3-progress-bar.js",
+  "Libraries/Components/TextInput/InputAccessoryView.js": "rn-p3-input-accessory.js",
+};
+
 const MACHINERY = {
   "Libraries/Core/InitializeCore.js": "stub-empty.js",
   "Libraries/TurboModule/TurboModuleRegistry.js": "stub-turbo-module-registry.js",
@@ -400,6 +422,9 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       type: "sourceFile",
       filePath: path.join(RN_ADAPTERS, COMPONENT_ADAPTERS[tail]),
     };
+  }
+  if (tail && P3_MODULES[tail]) {
+    return { type: "sourceFile", filePath: path.join(STUBS, P3_MODULES[tail]) };
   }
   if (tail && MACHINERY[tail]) {
     return { type: "sourceFile", filePath: path.join(STUBS, MACHINERY[tail]) };

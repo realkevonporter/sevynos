@@ -4571,6 +4571,216 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         "content shifted by header, y=" + (content && content.y),
       );
     });
+  // --- RN P3: a11y tree + focus, responder, FX paint, LayoutAnimation --
+  {
+    const focusEvents = [];
+    const keyEvents = [];
+    renderer.update(
+      h(
+        "View",
+        { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+        h(
+          "Pressable",
+          {
+            accessibilityRole: "button",
+            accessibilityLabel: "Save",
+            accessibilityHint: "Saves the file",
+            onFocus: () => focusEvents.push("focus:save"),
+            onBlur: () => focusEvents.push("blur:save"),
+            style: { width: 120, height: 44, backgroundColor: "#1f2937" },
+          },
+          h("Text", { style: { fontSize: 14, color: "#fff" } }, "Save"),
+        ),
+        h(
+          "View",
+          {
+            accessible: true,
+            accessibilityRole: "switch",
+            accessibilityLabel: "Wi-Fi",
+            accessibilityState: { checked: true },
+            tabIndex: 0,
+            onKeyDown: (e) => {
+              keyEvents.push(e.nativeEvent.key);
+              return true;
+            },
+            style: { width: 120, height: 44, backgroundColor: "#111827" },
+          },
+          h("Text", { style: { fontSize: 14, color: "#fff" } }, "Wi-Fi on"),
+        ),
+        h("View", {
+          accessibilityElementsHidden: true,
+          style: { width: 50, height: 20, backgroundColor: "#000000" },
+        }),
+      ),
+    );
+    check("P3 a11y tree: roles/labels/state, hidden pruned", () => {
+      const tree = renderer.getAccessibilityTree();
+      const flat = [];
+      const walk = (nodes) =>
+        nodes.forEach((n) => {
+          flat.push(n);
+          walk(n.children);
+        });
+      walk(tree);
+      const save = flat.find((n) => n.label === "Save");
+      const wifi = flat.find((n) => n.label === "Wi-Fi");
+      assert.ok(
+        save &&
+          save.role === "button" &&
+          save.hint === "Saves the file" &&
+          save.focusable,
+      );
+      assert.ok(
+        wifi && wifi.role === "switch" && wifi.state.checked === true && wifi.focusable,
+      );
+      assert.ok(!flat.some((n) => n.bounds.width === 50), "hidden node pruned");
+      assert.ok(save.bounds.width === 120, "bounds absolute");
+    });
+    check("P3 focus traversal fires onFocus/onBlur, onKeyDown consumes", () => {
+      focusEvents.length = 0;
+      Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Save
+      assert.deepEqual(focusEvents, ["focus:save"]);
+      Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Wi-Fi
+      assert.deepEqual(focusEvents, ["focus:save", "blur:save"]);
+      Sevyn._handlers.key({ key: 57, pressed: true, char: " " }); // Space
+      assert.deepEqual(keyEvents, ["Space"]);
+    });
+    check("P3 setAccessibilityFocus by tag", () => {
+      const tree = renderer.getAccessibilityTree();
+      const flat = [];
+      const walk = (nodes) =>
+        nodes.forEach((n) => {
+          flat.push(n);
+          walk(n.children);
+        });
+      walk(tree);
+      const save = flat.find((n) => n.label === "Save");
+      assert.equal(renderer.setAccessibilityFocus(save.tag), true);
+      assert.equal(renderer._focusedInstance().yogaId, save.tag);
+    });
+    check("P3 Escape consults BackHandler before blur", () => {
+      let backs = 0;
+      renderer.setBackPressHandler(() => {
+        backs++;
+        return true;
+      });
+      Sevyn._handlers.key({ key: 1, pressed: true }); // Escape
+      assert.equal(backs, 1);
+      assert.ok(renderer._focusedInstance(), "focus kept when back consumed");
+      renderer.setBackPressHandler(null);
+    });
+    // Responder routing + PanResponder-shaped props
+    const responderEvents = [];
+    renderer.update(
+      h(
+        "View",
+        {
+          style: { width: 800, height: 600, backgroundColor: "#0b0b0f" },
+          onStartShouldSetResponder: () => {
+            responderEvents.push("parent-should");
+            return false;
+          },
+        },
+        h("View", {
+          onStartShouldSetResponder: () => true,
+          onResponderGrant: (e) => responderEvents.push("grant:" + e.nativeEvent.pageX),
+          onResponderMove: () => responderEvents.push("move"),
+          onResponderRelease: () => responderEvents.push("release"),
+          style: { width: 200, height: 200, backgroundColor: "#1f2937" },
+        }),
+      ),
+    );
+    check("P3 responder claim/grant/move/release", () => {
+      const hit = lastPresent().ops.find(
+        (o) => o.nodeId != null && o.nodeId >= 0 && o.w === 200,
+      );
+      assert.ok(hit, "responder hit rect emitted");
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: 50,
+        y: 50,
+        button: 1,
+        pressed: true,
+        nodeId: hit.nodeId,
+      });
+      Sevyn._handlers.pointer({ type: "motion", x: 80, y: 60, button: 1, pressed: true });
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: 80,
+        y: 60,
+        button: 1,
+        pressed: false,
+      });
+      assert.deepEqual(responderEvents, ["grant:50", "move", "release"]);
+    });
+    // FX paint: opacity + translate + scale reach ops
+    renderer.update(
+      h(
+        "View",
+        { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+        h("View", {
+          style: {
+            width: 100,
+            height: 100,
+            backgroundColor: "#ff0000",
+            opacity: 0.5,
+            transform: [{ translateX: 30 }, { scale: 2 }],
+          },
+        }),
+      ),
+    );
+    check("P3 opacity/translate/scale stamp ops", () => {
+      const op = lastPresent().ops.find(
+        (o) => o.type === "rect" && o.color === "#ff0000",
+      );
+      assert.ok(op, "rect present");
+      assert.equal(op.opacity, 0.5);
+      assert.equal(op.x, 30);
+      assert.equal(op.scaleX, 2);
+      assert.equal(op.scaleY, 2);
+    });
+    // LayoutAnimation glide
+    const layoutTree = (left) =>
+      h(
+        "View",
+        {
+          style: {
+            width: 800,
+            height: 600,
+            flexDirection: "row",
+            backgroundColor: "#0b0b0f",
+          },
+        },
+        h("View", { style: { width: left, height: 100 } }),
+        h("View", {
+          style: { width: 100, height: 100, backgroundColor: "#00ff00" },
+        }),
+      );
+    renderer.update(layoutTree(0));
+    let layoutDone = false;
+    renderer.animateNextLayout(
+      { duration: 120, update: { type: "linear", property: "opacity" } },
+      () => {
+        layoutDone = true;
+      },
+    );
+    renderer.update(layoutTree(200));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    check("P3 LayoutAnimation glides moved view", () => {
+      const op = lastPresent().ops.find(
+        (o) => o.type === "rect" && o.color === "#00ff00",
+      );
+      assert.ok(op && op.x > 0 && op.x < 200, "mid-glide x=" + (op && op.x));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    check("P3 LayoutAnimation completes at target", () => {
+      const op = lastPresent().ops.find(
+        (o) => o.type === "rect" && o.color === "#00ff00",
+      );
+      assert.equal(op.x, 200);
+      assert.equal(layoutDone, true);
+    });
+  }
   }
 
   console.log(`\n${passed} renderer checks passed`);

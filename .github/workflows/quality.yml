@@ -874,6 +874,8 @@ jobs:
         run: node v2/tokrah/shim/test-s1-fake-success.js
       - name: Run the RN conformance inventory gate (every vendored export/spec classified; app-build/tokrah parity; unclassified getEnforcing throws)
         run: node v2/app-build/test-rn-inventory.js
+      - name: Run the RN P3 modules test (a11y/LayoutAnimation/Vibration/Toast/Permissions/BackHandler/I18n/codegen/Animated/PanResponder/Clipboard, both shim copies)
+        run: node v2/app-build/test-rn-p3-modules.js
       - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)
         run: node v2/tokrah/shim/test-stub-appearance.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)
