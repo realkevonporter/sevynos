@@ -117,6 +117,30 @@ const rendererStub = {
     cb(7, 101, 202, 30, 40);
     return true;
   },
+  paperCalls: [],
+  paperCreateView(tag, name) {
+    this.paperCalls.push(["create", tag, name]);
+    return true;
+  },
+  paperUpdateView(tag, name) {
+    this.paperCalls.push(["update", tag, name]);
+    return true;
+  },
+  paperSetChildren(tag, tags) {
+    this.paperCalls.push(["setChildren", tag, tags]);
+    return true;
+  },
+  paperManageChildren(tag) {
+    this.paperCalls.push(["manage", tag]);
+    return true;
+  },
+  paperSendAccessibilityEvent(tag, type) {
+    this.paperCalls.push(["a11y", tag, type]);
+    return true;
+  },
+  setJSResponder(tag) {
+    this.paperCalls.push(["responder", tag]);
+  },
 };
 const originalLoad = Module._load;
 Module._load = function (request, ...args) {
@@ -155,7 +179,14 @@ function installFakeXHR() {
       this._headers[name] = value;
     }
     getAllResponseHeaders() {
-      return "content-type: text/plain\r\nx-test: yes\r\n";
+      return "content-type: text/plain\r\nx-test: yes\r\nset-cookie: sid=abc; Path=/; HttpOnly\r\nset-cookie: theme=dark; Path=/\r\n";
+    }
+    getSetCookie() {
+      return [
+        "sid=abc; Path=/; HttpOnly",
+        "theme=dark; Path=/",
+        "gone=1; Path=/; Max-Age=0",
+      ];
     }
     send(body) {
       this.body = body;
@@ -296,6 +327,18 @@ async function runSuite(label, RN) {
   );
   check(at("Platform isTesting false"), RN.Platform.isTesting === false);
   check(at("Platform Version from host"), RN.Platform.Version === "1.2.3");
+  check(
+    at("Platform select ios fallback"),
+    RN.Platform.select({ ios: 2, android: 5 }) === 2,
+  );
+  check(
+    at("Platform select android last resort"),
+    RN.Platform.select({ android: 5 }) === 5,
+  );
+  check(
+    at("Platform isVision/isMacCatalyst false"),
+    RN.Platform.isVision === false && RN.Platform.isMacCatalyst === false,
+  );
 
   // ---- DynamicColorIOS / PlatformColor
   check(
@@ -447,6 +490,11 @@ async function runSuite(label, RN) {
     /unclassified turbo module/,
   );
   passed++;
+  assert.throws(
+    () => RN.TurboModuleRegistry.getEnforcing("BlobModule"),
+    /loud-unsupported/,
+  );
+  passed++;
   check(
     at("Turbo optional absent null"),
     RN.TurboModuleRegistry.get("NativeDOMCxx") === null,
@@ -516,7 +564,7 @@ async function runSuite(label, RN) {
           }
         }, 1);
       },
-      false,
+      true,
     );
   });
   const responseEvent = netEvents.find(([n]) => n === "didReceiveNetworkResponse");
@@ -539,11 +587,42 @@ async function runSuite(label, RN) {
     netEvents.some(([n]) => n === "didReceiveNetworkDataProgress"),
   );
   netSubs.forEach((s) => s.remove());
+  check(at("Networking cookie jar stored"), RN.Networking._cookieJar.size() === 2);
+  const cookieRequests = installFakeXHR();
+  await new Promise((resolve) => {
+    RN.Networking.sendRequest(
+      "GET",
+      undefined,
+      "https://example.com/next",
+      {},
+      null,
+      "text",
+      false,
+      0,
+      () => {
+        const wait = setInterval(() => {
+          if (cookieRequests[0] && cookieRequests[0].status === 200) {
+            clearInterval(wait);
+            resolve();
+          }
+        }, 1);
+      },
+      true,
+    );
+  });
+  check(
+    at("Networking sends stored cookies"),
+    /sid=abc/.test(cookieRequests[0]._headers.Cookie || "") &&
+      /theme=dark/.test(cookieRequests[0]._headers.Cookie || ""),
+  );
   let cookiesCleared = null;
   RN.Networking.clearCookies((result) => {
     cookiesCleared = result;
   });
-  check(at("Networking clearCookies truthful"), cookiesCleared === true);
+  check(
+    at("Networking clearCookies truthful"),
+    cookiesCleared === true && RN.Networking._cookieJar.size() === 0,
+  );
 
   // ---- Animated
   const A = RN.Animated;
@@ -882,8 +961,64 @@ async function runSuite(label, RN) {
   RN.UIManager.setLayoutAnimationEnabledExperimental(false);
   RN.UIManager.setLayoutAnimationEnabledExperimental(true);
   check(at("UIManager setLayoutAnimationEnabledExperimental"), true);
-  assert.throws(() => RN.UIManager.createView(), /paper mount API/);
+  const baseTag = label === "app-build" ? 9001 : 9101;
+  RN.UIManager.createView(baseTag, "RCTView", 1, {
+    style: { width: 100, height: 80, left: 0, top: 0 },
+  });
+  RN.UIManager.createView(baseTag + 1, "RCTView", 1, {
+    style: { width: 30, height: 40, left: 1, top: 2 },
+  });
+  RN.UIManager.createView(baseTag + 2, "RCTText", 1, {
+    text: "hi",
+    style: { width: 20, height: 10 },
+  });
+  RN.UIManager.setChildren(baseTag, [baseTag + 1, baseTag + 2]);
+  check(
+    at("UIManager paper setChildren tree"),
+    RN.UIManager._paperViews.get(baseTag).children.length === 2 &&
+      RN.UIManager._paperViews.get(baseTag + 1).parent._nativeTag === baseTag,
+  );
+  RN.UIManager.updateView(baseTag + 1, "RCTView", {
+    style: { width: 31, height: 40, left: 1, top: 2 },
+  });
+  check(
+    at("UIManager paper updateView props"),
+    RN.UIManager._paperViews.get(baseTag + 1).props.style.width === 31,
+  );
+  RN.UIManager.manageChildren(baseTag, [0], [1], [], [], []);
+  check(
+    at("UIManager paper manageChildren move"),
+    RN.UIManager._paperViews.get(baseTag).children[1]._nativeTag === baseTag + 1,
+  );
+  RN.UIManager.manageChildren(baseTag, [], [], [], [], [0]);
+  check(
+    at("UIManager paper manageChildren remove frees"),
+    !RN.UIManager._paperViews.has(baseTag + 2),
+  );
+  let paperMeasured = null;
+  RN.UIManager.measure(baseTag + 1, (x, y, w, h, px, py) => {
+    paperMeasured = [x, y, w, h, px, py];
+  });
+  check(at("UIManager paper measure"), paperMeasured.join() === "1,2,31,40,1,2");
+  let paperDesc = null;
+  RN.UIManager.viewIsDescendantOf(baseTag + 1, baseTag, (v) => {
+    paperDesc = v;
+  });
+  check(at("UIManager paper descendant"), paperDesc === true);
+  RN.UIManager.sendAccessibilityEvent(baseTag + 1, 8);
+  check(
+    at("UIManager sendAccessibilityEvent sink"),
+    RN.UIManager._accessibilityEvents.some(
+      (e) => e.tag === baseTag + 1 && e.eventType === 8,
+    ),
+  );
+  check(at("UIManager lazilyLoadView hosted"), !!RN.UIManager.lazilyLoadView("View"));
+  assert.throws(() => RN.UIManager.lazilyLoadView("NopeViewXYZ"), /no such view manager/);
   passed++;
+  check(
+    at("UIManager getConstants view managers"),
+    RN.UIManager.getConstants().ViewManagerNames.includes("View"),
+  );
   RN.UIManager.setJSResponder(7, true);
   RN.UIManager.clearJSResponder();
   check(at("UIManager JS responder set/clear"), true);

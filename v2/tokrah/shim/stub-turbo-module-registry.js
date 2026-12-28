@@ -1122,7 +1122,16 @@ module.exports = {
   getEnforcing: (name) => {
     const mod = hostModule(name) || specialModule(name);
     if (mod) return mod;
-    if (classified(name)) return unknownModule(name);
+    if (classified(name)) {
+      if (TURBO_SPECS[name].status === "loud-unsupported")
+        throw unsupportedError(
+          "TurboModuleRegistry.getEnforcing('" +
+            name +
+            "') — classified loud-unsupported in rn-inventory.js: " +
+            TURBO_SPECS[name].limits,
+        );
+      return unknownModule(name);
+    }
     throw unsupportedError(
       "TurboModuleRegistry.getEnforcing('" +
         name +

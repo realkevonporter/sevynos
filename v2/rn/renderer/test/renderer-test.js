@@ -4904,5 +4904,36 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     }
   }
 
+  // Paper UIManager mount APIs paint through the real tree.
+  renderer.paperCreateView(7001, "RCTView", 1, {
+    style: { width: 200, height: 100, backgroundColor: "#123456" },
+  });
+  renderer.paperCreateView(7002, "RCTView", 1, {
+    style: { width: 40, height: 30, backgroundColor: "#abcdef" },
+  });
+  renderer.paperSetChildren(999999, [7001]);
+  renderer.paperSetChildren(7001, [7002]);
+  check("paper UIManager create/setChildren paints", () => {
+    assert.ok(lastPresent().ops.some((o) => o.type === "rect" && o.color === "#abcdef"));
+  });
+  let paperBox = null;
+  renderer.measureInstance(7002, (x, y, w, h, px, py) => {
+    paperBox = [x, y, w, h, px, py];
+  });
+  check("paper UIManager measure by tag", () =>
+    assert.deepEqual(paperBox.slice(2), [40, 30, 0, 0]),
+  );
+  renderer.paperUpdateView(7002, "RCTView", {
+    style: { width: 50, height: 30, backgroundColor: "#fedcba" },
+  });
+  check("paper UIManager updateView repaints", () => {
+    assert.ok(lastPresent().ops.some((o) => o.type === "rect" && o.color === "#fedcba"));
+  });
+  renderer.paperManageChildren(7001, [], [], [], [], [0]);
+  check("paper UIManager manageChildren remove", () => {
+    assert.ok(!renderer._paperInstancesByTag.has(7002));
+    assert.ok(!lastPresent().ops.some((o) => o.color === "#fedcba"));
+  });
+
   console.log(`\n${passed} renderer checks passed`);
 })();

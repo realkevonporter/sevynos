@@ -3192,8 +3192,16 @@ function createTurboModuleRegistry(extraSpecial) {
     getEnforcing(name) {
       const mod = lookup(name);
       if (mod) return mod;
-      if (Object.prototype.hasOwnProperty.call(TURBO_SPECS, name))
+      if (Object.prototype.hasOwnProperty.call(TURBO_SPECS, name)) {
+        if (TURBO_SPECS[name].status === "loud-unsupported")
+          throw unsupportedError(
+            "TurboModuleRegistry.getEnforcing('" +
+              name +
+              "') — classified loud-unsupported in rn-inventory.js: " +
+              TURBO_SPECS[name].limits,
+          );
         return unknownModule(name);
+      }
       throw unsupportedError(
         "TurboModuleRegistry.getEnforcing('" +
           name +
