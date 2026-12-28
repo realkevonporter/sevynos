@@ -1058,11 +1058,79 @@ const Animated = {
 function NullComponent() {
   return null;
 }
+// ActivityIndicator — real animated spinner (P1): 8 dots
+// fading around a circle, phase advancing on a 100ms interval
+// while animating. size small=20 / large=36 / number, color,
+// animating, hidesWhenStopped (layout box is kept, as in RN).
+function alphaColor(color, factor) {
+  const c = String(color || "#8e8e93");
+  if (factor >= 1) return c;
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(c);
+  if (hex) {
+    let h = hex[1];
+    if (h.length === 3 || h.length === 4)
+      h = h
+        .split("")
+        .map((ch) => ch + ch)
+        .join("");
+    if (h.length === 6) h += "ff";
+    if (h.length === 8) {
+      const a = Math.max(0, Math.min(255, Math.round(parseInt(h.slice(6), 16) * factor)));
+      return "#" + h.slice(0, 6) + a.toString(16).padStart(2, "0");
+    }
+    return c;
+  }
+  const rgba =
+    /^rgba?\(\s*([\d.]+)[, ]+([\d.]+)[, ]+([\d.]+)(?:[,/ ]+([\d.]+))?\s*\)$/i.exec(c);
+  if (rgba) {
+    const a = (rgba[4] != null ? Number(rgba[4]) : 1) * factor;
+    return `rgba(${rgba[1]},${rgba[2]},${rgba[3]},${Math.max(0, Math.min(1, a))})`;
+  }
+  return c;
+}
 function ActivityIndicator(props) {
+  const p = props || {};
+  const animating = p.animating !== false;
+  const size = p.size === "large" ? 36 : typeof p.size === "number" ? p.size : 20;
+  const color = p.color || "#8e8e93";
+  const [phase, setPhase] = React.useState(0);
+  React.useEffect(() => {
+    if (!animating) return undefined;
+    const id = setInterval(() => setPhase((v) => (v + 1) % 8), 100);
+    return () => clearInterval(id);
+  }, [animating]);
+  const hidden = !animating && p.hidesWhenStopped !== false;
+  const dot = Math.max(2, Math.round(size / 6));
+  const orbit = size / 2 - dot / 2 - 1;
+  const dots = [];
+  if (!hidden) {
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const fade = animating ? 1 - ((phase - i + 8) % 8) / 8 : 0.6;
+      dots.push(
+        React.createElement("View", {
+          key: i,
+          style: {
+            position: "absolute",
+            left: size / 2 + Math.cos(a) * orbit - dot / 2,
+            top: size / 2 + Math.sin(a) * orbit - dot / 2,
+            width: dot,
+            height: dot,
+            borderRadius: dot / 2,
+            backgroundColor: alphaColor(color, 0.25 + 0.75 * fade),
+          },
+        }),
+      );
+    }
+  }
   return React.createElement(
-    "Text",
-    { style: [{ color: "#9ca3af", fontSize: 20 }, props && props.style] },
-    "●",
+    "View",
+    {
+      accessibilityRole: "progressbar",
+      accessibilityLabel: p.accessibilityLabel,
+      style: [{ width: size, height: size }, p.style],
+    },
+    dots,
   );
 }
 function Modal(props) {
@@ -1163,33 +1231,133 @@ function KeyboardAvoidingView(props) {
     props && props.children,
   );
 }
-function TouchableOpacity(props) {
-  return React.createElement("Pressable", props, props && props.children);
+// SafeAreaView — real host insets (nav slice). The host publishes
+// Sevyn.safeAreaInsets from the window mode (see sevyn-rn-host.cc
+// truth table): zero for normal/maximized app windows (maximized
+// fills the work area below the 32px top bar), top=32 only while
+// fullscreen top-edge reveal overlaps content, top=32 on the shell
+// surface. The old copy padded 32px unconditionally — a blank
+// strip on every windowed app. Off-host/older host: zero, honest.
+function safeAreaInsets() {
+  const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
+  const raw = sevyn && sevyn.safeAreaInsets;
+  if (!raw || typeof raw !== "object") return { top: 0, bottom: 0, left: 0, right: 0 };
+  const out = {};
+  for (const edge of ["top", "bottom", "left", "right"]) {
+    out[edge] = typeof raw[edge] === "number" && raw[edge] > 0 ? raw[edge] : 0;
+  }
+  return out;
 }
-function Switch(props) {
-  const on = props && props.value;
+function SafeAreaView(props) {
+  const p = props || {};
+  const edges = p.edges || ["top", "bottom", "left", "right"];
+  const mode = p.mode || "padding";
+  const insets = safeAreaInsets();
+  const inset = {};
+  for (const edge of edges) {
+    const key =
+      mode +
+      (edge === "top"
+        ? "Top"
+        : edge === "bottom"
+          ? "Bottom"
+          : edge === "left"
+            ? "Left"
+            : "Right");
+    inset[key] = insets[edge] || 0;
+  }
+  const rest = Object.assign({}, p);
+  delete rest.edges;
+  delete rest.mode;
+  return React.createElement(
+    "View",
+    Object.assign({}, rest, { style: [inset, p.style] }),
+    p.children,
+  );
+}
+// Button — real in this copy (P1-B). A Pressable with a Text label:
+// violet accent background (#5B5BD6, the SevynOS accent), white
+// label, 8px radius. `color` overrides the background. Disabled
+// renders gray and never fires onPress — the renderer has no
+// `disabled` on Pressable yet, so the gate lives here.
+function Button(props) {
+  const p = props || {};
+  const disabled = !!p.disabled;
   return React.createElement(
     "Pressable",
     {
-      onPress: () => props && props.onValueChange && props.onValueChange(!on),
+      onPress: disabled ? undefined : p.onPress,
+      accessibilityLabel: p.accessibilityLabel,
       style: [
         {
-          width: 48,
-          height: 28,
-          borderRadius: 14,
-          backgroundColor: on ? "#111827" : "#d1d5db",
+          backgroundColor: disabled ? "#d1d5db" : p.color || "#5B5BD6",
+          paddingVertical: 10,
+          paddingHorizontal: 16,
+          borderRadius: 8,
+          alignItems: "center",
+          justifyContent: "center",
         },
-        props && props.style,
+      ],
+    },
+    React.createElement(
+      "Text",
+      { style: { color: "#ffffff", fontSize: 16, textAlign: "center" } },
+      p.title || "",
+    ),
+  );
+}
+function TouchableOpacity(props) {
+  return React.createElement("Pressable", props, props && props.children);
+}
+// Switch — real toggle (P1): value/disabled/trackColor
+// {false,true}/thumbColor/ios_backgroundColor, onValueChange
+// and onChange({nativeEvent:{value}}) both fire, disabled
+// never fires. Controlled, as in RN: the thumb follows value.
+function Switch(props) {
+  const p = props || {};
+  const on = !!p.value;
+  const disabled = !!p.disabled;
+  const track = p.trackColor || {};
+  const trackColor = on
+    ? track.true || "#34c759"
+    : track.false || p.ios_backgroundColor || "#d1d5db";
+  return React.createElement(
+    "Pressable",
+    {
+      accessibilityRole: "switch",
+      accessibilityLabel: p.accessibilityLabel,
+      accessibilityState: { checked: on, disabled },
+      disabled,
+      onPress: disabled
+        ? undefined
+        : () => {
+            const next = !on;
+            if (p.onChange) p.onChange({ nativeEvent: { value: next } });
+            if (p.onValueChange) p.onValueChange(next);
+          },
+      style: [
+        {
+          width: 51,
+          height: 31,
+          borderRadius: 16,
+          backgroundColor: alphaColor(trackColor, disabled ? 0.5 : 1),
+        },
+        p.style,
       ],
     },
     React.createElement("View", {
       style: {
-        width: 22,
-        height: 22,
-        borderRadius: 11,
-        backgroundColor: "#ffffff",
-        margin: 3,
-        marginLeft: on ? 23 : 3,
+        width: 27,
+        height: 27,
+        borderRadius: 14,
+        backgroundColor: alphaColor(p.thumbColor || "#ffffff", disabled ? 0.7 : 1),
+        margin: 2,
+        marginLeft: on ? 22 : 2,
+        shadowColor: "#000000",
+        shadowOffset: { width: 0, height: 1 },
+        shadowOpacity: 0.25,
+        shadowRadius: 2,
+        elevation: 2,
       },
     }),
   );
@@ -1398,13 +1566,21 @@ function renderVirtualizedList(props, ref) {
 const VirtualizedList = forwardRefCompat(renderVirtualizedList);
 
 function ImageBackground(props) {
-  const { source, children, style, imageStyle } = props || {};
+  const p = props || {};
+  const { source, children, style, imageStyle } = p;
   return React.createElement(
     "View",
     { style },
     source
-      ? React.createElement("Image", {
+      ? React.createElement(SevynImage, {
           source,
+          defaultSource: p.defaultSource,
+          loadingIndicatorSource: p.loadingIndicatorSource,
+          resizeMode: p.resizeMode,
+          onLoadStart: p.onLoadStart,
+          onLoad: p.onLoad,
+          onLoadEnd: p.onLoadEnd,
+          onError: p.onError,
           style: [
             { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
             imageStyle,
@@ -1414,35 +1590,174 @@ function ImageBackground(props) {
     children,
   );
 }
-function RefreshControl() {
-  return null;
+// RefreshControl — real (P1). As a ScrollView refreshControl
+// prop the renderer owns the pull gesture + header paint and
+// fires onRefresh (see sevyn-renderer.js); rendered standalone
+// it shows the spinner header while refreshing.
+function RefreshControl(props) {
+  const p = props || {};
+  if (!p.refreshing)
+    return React.createElement("View", { style: [{ height: 0 }, p.style] });
+  return React.createElement(
+    "View",
+    {
+      style: [{ height: 48, alignItems: "center", justifyContent: "center" }, p.style],
+    },
+    React.createElement(ActivityIndicator, {
+      animating: true,
+      color: p.tintColor || (Array.isArray(p.colors) && p.colors[0]) || undefined,
+    }),
+    p.title
+      ? React.createElement(
+          "Text",
+          {
+            style: {
+              color: p.titleColor || p.tintColor || "#8e8e93",
+              fontSize: 12,
+              textAlign: "center",
+            },
+          },
+          String(p.title),
+        )
+      : null,
+  );
 }
 
-// Image: the v2 renderer paints a PNG from the bundle's assets by
-// name. Remote URIs have no local file (no image fetch in the host
-// yet), so they render as a tinted placeholder rect with the same
-// layout — the screen's structure stays true while the pixels are
-// honest about what loaded.
+// Image — load events are real (P1): onLoadStart fires on
+// mount/source change, then exactly one of onLoad/onError,
+// then onLoadEnd. The verdict comes from the host probe
+// (Sevyn.imageInfo — the same decode the painter uses), so
+// onLoad means pixels will paint. Remote/data URIs have no
+// reconciler paint path and report onError honestly (the
+// Fabric path loads them through SevynImageManager);
+// defaultSource paints after an error, loadingIndicatorSource
+// while loading. getSize/prefetch share the probe.
+function imageUriOf(source) {
+  if (source == null) return null;
+  if (typeof source === "number") return `asset:${source}`;
+  if (typeof source === "string") return source;
+  if (Array.isArray(source)) return imageUriOf(source[0]);
+  if (typeof source === "object" && typeof source.uri === "string") return source.uri;
+  return null;
+}
+function probeImage(uri) {
+  const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
+  if (sevyn && typeof sevyn.imageInfo === "function") {
+    try {
+      const info = sevyn.imageInfo(uri);
+      if (info && typeof info.then === "function") return info;
+      return Promise.resolve(info);
+    } catch (e) {
+      return Promise.resolve({ ok: false, error: String((e && e.message) || e) });
+    }
+  }
+  return Promise.resolve({
+    ok: false,
+    error: "host image probe unavailable (Sevyn.imageInfo missing)",
+  });
+}
 function SevynImage(props) {
-  const source = props && props.source;
-  const uri = source && typeof source === "object" ? source.uri : null;
-  const asset =
-    source && typeof source === "number"
-      ? `asset:${source}`
-      : uri && uri.startsWith("asset:")
-        ? uri
-        : null;
-  if (asset) return React.createElement("Image", props);
+  const p = props || {};
+  const uri = imageUriOf(p.source);
+  const defaultUri = imageUriOf(p.defaultSource);
+  const loadingUri = imageUriOf(p.loadingIndicatorSource);
+  const [state, setState] = React.useState({ uri: null, status: "idle" });
+  React.useEffect(() => {
+    let cancelled = false;
+    setState({ uri, status: "loading" });
+    if (p.onLoadStart) p.onLoadStart();
+    const finish = (ok, info) => {
+      if (cancelled) return;
+      setState({ uri, status: ok ? "loaded" : "error" });
+      if (ok) {
+        if (p.onLoad)
+          p.onLoad({
+            nativeEvent: {
+              source: {
+                uri,
+                width: (info && info.width) || 0,
+                height: (info && info.height) || 0,
+              },
+            },
+          });
+      } else if (p.onError) {
+        p.onError({
+          nativeEvent: { error: (info && info.error) || "image failed to load" },
+        });
+      }
+      if (p.onLoadEnd) p.onLoadEnd();
+    };
+    if (!uri) {
+      finish(false, { error: "no image source" });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (/^(https?|data):/i.test(uri)) {
+      finish(false, {
+        error:
+          "remote/data images do not paint in the reconciler renderer; " +
+          "the Fabric path loads them via SevynImageManager",
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    probeImage(uri).then(
+      (info) => finish(!!(info && info.ok), info),
+      (e) => finish(false, { error: String((e && e.message) || e) }),
+    );
+    return () => {
+      cancelled = true;
+    };
+    // Callbacks are read at fire time from this render's props;
+    // the load itself is keyed by uri only, as in RN.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uri]);
+  const status = state.uri === uri ? state.status : "loading";
+  const paintUri =
+    status === "error" && defaultUri
+      ? defaultUri
+      : status === "loading" && loadingUri
+        ? loadingUri
+        : uri;
+  if (paintUri && !/^(https?|data):/i.test(paintUri)) {
+    const rest = Object.assign({}, p);
+    delete rest.defaultSource;
+    delete rest.loadingIndicatorSource;
+    delete rest.onLoadStart;
+    delete rest.onLoad;
+    delete rest.onLoadEnd;
+    delete rest.onError;
+    delete rest.onProgress;
+    return React.createElement("Image", Object.assign({}, rest, { source: paintUri }));
+  }
   return React.createElement("View", {
-    style: [{ backgroundColor: "#e5e7eb" }, props && props.style],
+    style: [{ backgroundColor: "#e5e7eb" }, p.style],
   });
 }
 SevynImage.resolveAssetSource = (source) => {
   if (source == null) return null;
   if (typeof source === "number") return { uri: `asset:${source}`, width: 0, height: 0 };
+  if (typeof source === "string") return { uri: source, width: 0, height: 0 };
   return source;
 };
-SevynImage.prefetch = () => Promise.resolve(true);
+SevynImage.getSize = (uri, success, failure) => {
+  probeImage(uri).then((info) => {
+    if (info && info.ok) {
+      if (success) success(info.width || 0, info.height || 0);
+    } else if (failure) {
+      failure(new Error((info && info.error) || "image failed to load"));
+    }
+  });
+};
+SevynImage.getSizeWithHeaders = (uri, _headers, success, failure) =>
+  SevynImage.getSize(uri, success, failure);
+SevynImage.prefetch = (uri) =>
+  probeImage(uri).then((info) => {
+    if (info && info.ok) return true;
+    throw new Error((info && info.error) || "image prefetch failed");
+  });
 SevynImage.queryCache = () => Promise.resolve({});
 
 const exportsObj = {
@@ -1455,6 +1770,8 @@ const exportsObj = {
   ActivityIndicator,
   Modal,
   KeyboardAvoidingView,
+  SafeAreaView,
+  Button,
   TouchableOpacity,
   Switch,
   FlatList,

@@ -99,6 +99,7 @@
 #include "fabric/sevyn-fabric.h"
 #include "game-client.h"
 #include "gamepad-client.h"
+#include "image-decode.h"
 #include "media-ownership.h"
 #include "menu-json.h"
 #include "painter.h"
@@ -2150,6 +2151,28 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
     op.w = num("w");
     op.h = num("h");
     op.radius = num("radius");
+    // Per-corner radii + uniform border (P1): radii object
+    // {topLeft,topRight,bottomRight,bottomLeft}, strokeWidth /
+    // strokeColor on rect ops.
+    if (hasProp(rt, o, "radii")) {
+      jsi::Value rv = jsProp(rt, o, "radii");
+      if (rv.isObject()) {
+        jsi::Object radii = rv.asObject(rt);
+        const char* keys[4] = {"topLeft", "topRight", "bottomRight",
+                               "bottomLeft"};
+        for (int i = 0; i < 4; i++)
+          if (hasProp(rt, radii, keys[i]))
+            op.radii[i] =
+                (float)jsNumber(rt, jsProp(rt, radii, keys[i]), -1);
+      }
+    }
+    if (op.kind == DrawOp::Kind::Rect && hasProp(rt, o, "strokeWidth")) {
+      op.strokeWidth = num("strokeWidth");
+      uint32_t c = 0x000000ff;
+      if (hasProp(rt, o, "strokeColor"))
+        parseColor(jsString(rt, jsProp(rt, o, "strokeColor")), c);
+      op.strokeColor = c;
+    }
     op.nodeId = (int)num("nodeId", -1);
     if (op.kind == DrawOp::Kind::BackdropBlur) {
       op.blurRadius = num("blurRadius", 18);
@@ -2524,6 +2547,51 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                 lowerRel.compare(lowerRel.size() - 4, 4, ".otf") != 0))
              return jsi::Value(false);
            return jsi::Value(loadAs(dir + "/" + rel));
+         });
+  // Sevyn.imageInfo(uri) -> {ok, width, height, error}: the
+  // Image load-event probe (P1). Same decode the painter uses
+  // (decodeImageFile), same path rules (the asset string IS a
+  // filesystem path; file:// strips). Live sources paint from
+  // SHM and report ok. asset:<id> (Metro numeric require) has
+  // no reconciler paint path yet and reports that honestly
+  // instead of a fake load.
+  hostFn("imageInfo", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           jsi::Object o(rt);
+           std::string uri = count >= 1 ? jsString(rt, args[0]) : "";
+           auto fail = [&](const std::string& why) {
+             o.setProperty(rt, "ok", false);
+             o.setProperty(rt, "width", 0.0);
+             o.setProperty(rt, "height", 0.0);
+             o.setProperty(rt, "error", why.c_str());
+             return jsi::Value(rt, o);
+           };
+           if (uri.empty())
+             return fail("no image source");
+           if (uri == "camera:live" || uri == "video:remote" ||
+               uri.rfind("video:live:", 0) == 0) {
+             o.setProperty(rt, "ok", true);
+             o.setProperty(rt, "width", 0.0);
+             o.setProperty(rt, "height", 0.0);
+             return jsi::Value(rt, o);
+           }
+           if (uri.rfind("asset:", 0) == 0)
+             return fail("numeric Metro assets do not paint in the "
+                         "reconciler renderer yet");
+           std::string path = uri;
+           if (path.rfind("file://", 0) == 0) {
+             path = path.substr(7);
+             if (path.rfind("localhost/", 0) == 0)
+               path = path.substr(9);
+           }
+           DecodedImage decoded;
+           if (!decodeImageFile(path, decoded))
+             return fail("image failed to decode: " + uri);
+           o.setProperty(rt, "ok", true);
+           o.setProperty(rt, "width", (double)decoded.w);
+           o.setProperty(rt, "height", (double)decoded.h);
+           return jsi::Value(rt, o);
          });
   hostFn("present", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,

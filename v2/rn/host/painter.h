@@ -207,6 +207,8 @@ class Painter {
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
                 float radius);
+  // Rect op fill + uniform border ring (per-corner radii).
+  void fillRectOp(const DrawOp& op);
   // Linear-gradient rect fill (backgroundImage / expo-linear-
   // gradient): CSS gradient-line geometry — the line runs through
   // the rect centre at gradientAngleDeg (0 = to top, clockwise),
@@ -267,6 +269,7 @@ class Painter {
   struct Clip {
     float x, y, w, h; // layout-space rect
     float radius = 0;
+    float radii[4] = {-1, -1, -1, -1}; // per-corner, -1 = radius
     // Inverse of the clip op's inherited transform: clipCoverage
     // maps each destination pixel back to layout space and tests
     // the rect there, so a translated/scaled/rotated clip cuts

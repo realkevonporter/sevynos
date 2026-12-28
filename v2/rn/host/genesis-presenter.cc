@@ -103,9 +103,14 @@ const char* kVertexShader =
 // rounded clips (square clips ride the scissor instead).
 const char* kRoundedSdfGlsl =
     "uniform vec4 u_clipRect[8];\n"
-    "uniform float u_clipRadius[8];\n"
+    "uniform vec4 u_clipRadius[8];\n"
     "uniform float u_clipCount;\n"
-    "float roundedCov(vec2 p, vec4 rect, float radius) {\n"
+    // Per-corner radii (TL,TR,BR,BL): quadrant picks the corner,
+    // then the identical SDF the CPU painter runs.
+    "float roundedCov(vec2 p, vec4 rect, vec4 radii) {\n"
+    "  float radius = p.y < rect.y + rect.w * 0.5\n"
+    "      ? (p.x < rect.x + rect.z * 0.5 ? radii.x : radii.y)\n"
+    "      : (p.x < rect.x + rect.z * 0.5 ? radii.w : radii.z);\n"
     "  vec2 c = rect.xy + rect.zw * 0.5;\n"
     "  vec2 q = abs(p - c) - (rect.zw * 0.5 - vec2(radius));\n"
     "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
@@ -141,7 +146,9 @@ const char* kRectFragmentShader =
     "varying vec2 v_pos;\n"
     "uniform vec4 u_color;\n"
     "uniform vec4 u_rect;\n"
-    "uniform float u_radius;\n"
+    "uniform vec4 u_radius;\n"
+    "uniform float u_strokeWidth;\n"
+    "uniform vec4 u_strokeColor;\n"
     "uniform float u_linear;\n"
     "uniform int u_grad_count;\n"
     "uniform vec3 u_grad_axis;\n"
@@ -191,6 +198,17 @@ const char* kRectFragmentMain =
     "    }\n"
     "    col = sampleGradient(t);\n"
     "  }\n"
+    // Uniform border ring: inside the inner rounded rect the
+    // fill/gradient wins, in the ring the stroke colour does.
+    "  if (u_strokeWidth > 0.0) {\n"
+    "    vec4 innerRect = vec4(u_rect.xy + u_strokeWidth,\n"
+    "                          u_rect.zw - 2.0 * u_strokeWidth);\n"
+    "    float inner = roundedCov(v_pos, innerRect,\n"
+    "                             max(u_radius - u_strokeWidth, 0.0));\n"
+    "    float outer = roundedCov(v_pos, u_rect, u_radius);\n"
+    "    float f = clamp(inner / max(outer, 0.001), 0.0, 1.0);\n"
+    "    col = mix(u_strokeColor, col, f);\n"
+    "  }\n"
     "  vec3 rgb = u_linear > 0.5 ? srgbToLin(col.rgb) : col.rgb;\n"
     "  gl_FragColor = vec4(rgb, col.a * a);\n"
     "}\n";
@@ -221,7 +239,7 @@ const char* kTexFragmentShader =
     "uniform float u_mode;\n"
     "uniform float u_linear;\n"
     "uniform vec4 u_rect;\n"
-    "uniform float u_radius;\n"
+    "uniform vec4 u_radius;\n"
     "uniform vec2 u_blur_step;\n"
     "vec3 srgbToLin(vec3 c) {\n"
     "  vec3 lo = c / 12.92;\n"
@@ -243,8 +261,7 @@ const char* kTexFragmentMain =
     "  } else if (u_mode < 1.5) {\n"
     "    vec4 tex = texture2D(u_tex, v_uv);\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(tex.rgb) : tex.rgb;\n"
-    "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius)"
-    " : 1.0;\n"
+    "    float mask = roundedCov(v_pos, u_rect, u_radius);\n"
     "    gl_FragColor = vec4(rgb, tex.a * mask * clip * u_opacity);\n"
     "  } else if (u_mode < 2.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
@@ -277,7 +294,7 @@ const char* kTexFragmentMain =
     "    float lum = dot(acc, vec3(0.299, 0.587, 0.114));\n"
     "    acc = clamp(mix(vec3(lum), acc, 1.25), 0.0, 1.0);\n"
     "    vec3 tint = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
-    "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius) : 1.0;\n"
+    "    float mask = roundedCov(v_pos, u_rect, u_radius);\n"
     "    gl_FragColor = vec4(mix(acc, tint, u_tint.a), mask * clip * u_opacity);\n"
     "  }\n"
     "}\n";
@@ -560,6 +577,8 @@ bool GenesisPresenter::initGl() {
   rectColor_ = glGetUniformLocation(progRect_, "u_color");
   rectRect_ = glGetUniformLocation(progRect_, "u_rect");
   rectRadius_ = glGetUniformLocation(progRect_, "u_radius");
+  rectStrokeWidth_ = glGetUniformLocation(progRect_, "u_strokeWidth");
+  rectStrokeColor_ = glGetUniformLocation(progRect_, "u_strokeColor");
   rectLinear_ = glGetUniformLocation(progRect_, "u_linear");
   rectGradCount_ = glGetUniformLocation(progRect_, "u_grad_count");
   rectGradAxis_ = glGetUniformLocation(progRect_, "u_grad_axis");
@@ -1075,6 +1094,12 @@ float clampRadius(float radius, float w, float h) {
     return 0;
   return std::min(radius, std::min(w, h) * 0.5f);
 }
+void setRadiiUniform(int loc, const DrawOp& op) {
+  glUniform4f(loc, clampRadius(op.cornerRadius(0), op.w, op.h),
+              clampRadius(op.cornerRadius(1), op.w, op.h),
+              clampRadius(op.cornerRadius(2), op.w, op.h),
+              clampRadius(op.cornerRadius(3), op.w, op.h));
+}
 } // namespace
 
 void GenesisPresenter::applyClip() {
@@ -1119,11 +1144,12 @@ void GenesisPresenter::applyClip() {
   // corners, which are the restrictive ones in practice. The
   // caller's program binding is restored.
   float rects[kMaxRoundedClips * 4] = {};
-  float radii[kMaxRoundedClips] = {};
+  float radii[kMaxRoundedClips * 4] = {};
   int count = 0;
   for (size_t i = clips_.size(); i-- > 0 && count < kMaxRoundedClips;) {
     const Clip& c = clips_[i];
-    if (c.radius <= 0)
+    if (c.radius <= 0 && c.radii[0] <= 0 && c.radii[1] <= 0 &&
+        c.radii[2] <= 0 && c.radii[3] <= 0)
       continue;
     // Fill from the end so the array stays outermost-first.
     int slot = kMaxRoundedClips - 1 - count;
@@ -1131,27 +1157,30 @@ void GenesisPresenter::applyClip() {
     rects[slot * 4 + 1] = c.y;
     rects[slot * 4 + 2] = c.w;
     rects[slot * 4 + 3] = c.h;
-    radii[slot] = clampRadius(c.radius, c.w, c.h);
+    for (int k = 0; k < 4; k++)
+      radii[slot * 4 + k] =
+          clampRadius(c.radii[k] >= 0 ? c.radii[k] : c.radius, c.w, c.h);
     count++;
   }
   // Shift the filled tail to the front (shader reads [0, count)).
   if (count > 0 && count < kMaxRoundedClips) {
     int shift = kMaxRoundedClips - count;
     for (int i = 0; i < count; i++) {
-      for (int k = 0; k < 4; k++)
+      for (int k = 0; k < 4; k++) {
         rects[i * 4 + k] = rects[(i + shift) * 4 + k];
-      radii[i] = radii[i + shift];
+        radii[i * 4 + k] = radii[(i + shift) * 4 + k];
+      }
     }
   }
   GLint current = 0;
   glGetIntegerv(GL_CURRENT_PROGRAM, &current);
   glUseProgram(progRect_);
   glUniform4fv(rectClipRect_, kMaxRoundedClips, rects);
-  glUniform1fv(rectClipRadius_, kMaxRoundedClips, radii);
+  glUniform4fv(rectClipRadius_, kMaxRoundedClips, radii);
   glUniform1f(rectClipCount_, (float)count);
   glUseProgram(progTex_);
   glUniform4fv(texClipRect_, kMaxRoundedClips, rects);
-  glUniform1fv(texClipRadius_, kMaxRoundedClips, radii);
+  glUniform4fv(texClipRadius_, kMaxRoundedClips, radii);
   glUniform1f(texClipCount_, (float)count);
   glUseProgram((GLuint)current);
 }
@@ -1210,7 +1239,7 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
   // in the tex shader (avatars / photos / live previews / map
   // frames round exactly like a View background).
   glUniform4f(texRect_, op.x, op.y, op.w, op.h);
-  glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
+  setRadiiUniform(texRadius_, op);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, liveTex_);
   applyClip();
@@ -1353,7 +1382,13 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         ca *= op.opacity;
         glUniform4f(rectColor_, cr, cg, cb, ca);
         glUniform4f(rectRect_, op.x, op.y, op.w, op.h);
-        glUniform1f(rectRadius_, clampRadius(op.radius, op.w, op.h));
+        setRadiiUniform(rectRadius_, op);
+        glUniform1f(rectStrokeWidth_, op.strokeWidth);
+        {
+          float sr = 0, sg = 0, sb = 0, sa = 0;
+          rgba01(op.strokeColor, sr, sg, sb, sa);
+          glUniform4f(rectStrokeColor_, sr, sg, sb, sa * op.opacity);
+        }
         // Linear gradient (backgroundImage / expo-linear-gradient):
         // axis + resolved stops, computed exactly as the CPU
         // painter's fillGradientRect computes them. Count 0 keeps
@@ -1485,7 +1520,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
                           lcdGlyph ? ca * op.opacity : op.opacity);
               glUniform4f(texTint_, cr, cg, cb, ca * op.opacity);
               glUniform4f(texRect_, gx, gy, (float)gw, (float)gh);
-              glUniform1f(texRadius_, 0.0f);
+              glUniform4f(texRadius_, 0.0f, 0.0f, 0.0f, 0.0f);
               // Color glyphs draw from the RGBA atlas through the
               // mode-1 (untinted RGBA) path — the glyph's own
               // colors, never the text tint — exactly like a static
@@ -1544,7 +1579,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         // rounded rect in the tex shader (avatars / photos /
         // live previews round exactly like a View background).
         glUniform4f(texRect_, op.x, op.y, op.w, op.h);
-        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
+        setRadiiUniform(texRadius_, op);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         applyClip();
@@ -1658,7 +1693,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniform4f(texTint_, cr, cg, cb, ca);
         glUniform1f(texMode_, 4.0f);
         glUniform4f(texRect_, op.x, op.y, op.w, op.h);
-        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
+        setRadiiUniform(texRadius_, op);
         glUniform2f(texBlurStep_, step / (float)width_,
                     step / (float)height_);
         glActiveTexture(GL_TEXTURE0);
@@ -1688,7 +1723,9 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         float cbx, cby, cbw, cbh;
         op.transform.bounds(op.x, op.y, op.w, op.h, cbx, cby, cbw, cbh);
         clips_.push_back(
-            Clip{op.x, op.y, op.w, op.h, op.radius, cbx, cby, cbw, cbh});
+            Clip{op.x, op.y, op.w, op.h, op.radius,
+                         {op.radii[0], op.radii[1], op.radii[2], op.radii[3]},
+                         cbx, cby, cbw, cbh});
         applyClip();
         break;
       }

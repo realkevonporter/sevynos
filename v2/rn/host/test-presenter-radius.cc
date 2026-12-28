@@ -13,10 +13,11 @@
 //      image: sevyn-mount.cc never sets op.radius on the Image branch).
 //   D. Image op 40x40, radius 20 (a circular avatar: Tokrah's
 //      borderRadius: 999 clamped by ensureNoOverlap to 20).
-//   E. Rect op 120x60, radius 28 (a bottom sheet with ONLY top
-//      corners rounded in Tokrah: the mount collapses all corners to
-//      topLeft, so the bottom corners round too — per-corner radii
-//      are a follow-up, this check pins the current contract).
+//   E. Rect op 120x60, per-corner radii TL/TR 28, BR/BL 0 (a
+//      bottom sheet with ONLY top corners rounded — P1: top
+//      corners cut, bottom corners square, both painters).
+//   J. Rect op with a uniform border stroke (P1): edge pixels
+//      are the stroke colour, centre is the fill.
 //   F. Rounded PushClip (radius 20) over a square image — the
 //      overflow:"hidden" rounded card: the photo must be cut to
 //      the card's corners.
@@ -366,7 +367,7 @@ int main(int argc, char** argv) {
   // A: rounded rect control. B: image with radius (fixed mount).
   // C: image radius 0 (today's mount). D: 40x40 circular avatar.
   // E: sheet, top-only design (uniform-radius collapse).
-  const std::vector<DrawOp> ops = {
+  std::vector<DrawOp> ops = {
       rectOp(20, 20, 100, 100, 20, kRed),          // A
       imageOp(160, 20, 100, 100, 20, bluePng),     // B
       imageOp(300, 20, 100, 100, 0, bluePng),      // C
@@ -385,6 +386,17 @@ int main(int argc, char** argv) {
       popOp(),
       imageOp(560, 20, 40, 40, 999, bluePng),      // I clamp
   };
+  // E becomes per-corner (top-only sheet); J is the stroke case.
+  ops[4].radii[0] = 28;
+  ops[4].radii[1] = 28;
+  ops[4].radii[2] = 0;
+  ops[4].radii[3] = 0;
+  {
+    DrawOp j = rectOp(560, 160, 60, 60, 12, kGreen);
+    j.strokeWidth = 6;
+    j.strokeColor = kRed;
+    ops.push_back(j);
+  }
 
   // ---- CPU painter ----
   Painter cpu(W, H);
@@ -415,8 +427,10 @@ int main(int argc, char** argv) {
     check(r == 0 && g == 0 && b == 255, "[cpu] D avatar centre blue");
     pxCpu(cpuPx, cpuStride, 162, 218, r, g, b);
     printf("  E sheet bottom corner (162,218): rgb %d %d %d\n", r, g, b);
-    check(isWhite(r, g, b),
-          "[cpu] E sheet bottom corner cut (uniform radius)");
+    check(r == 0 && g == 170 && b == 0,
+          "[cpu] E sheet bottom corner square (per-corner)");
+    pxCpu(cpuPx, cpuStride, 162, 162, r, g, b);
+    check(isWhite(r, g, b), "[cpu] E sheet top corner cut (per-corner)");
     pxCpu(cpuPx, cpuStride, 302, 162, r, g, b);
     printf("  F rounded-clip corner (302,162): rgb %d %d %d\n", r, g, b);
     check(isWhite(r, g, b), "[cpu] F rounded clip cuts photo corner");
@@ -438,6 +452,12 @@ int main(int argc, char** argv) {
     check(isWhite(r, g, b), "[cpu] I radius 999 clamps to circle");
     pxCpu(cpuPx, cpuStride, 580, 40, r, g, b);
     check(r == 0 && g == 0 && b == 255, "[cpu] I centre blue");
+    pxCpu(cpuPx, cpuStride, 590, 163, r, g, b);
+    check(r == 255 && g == 0 && b == 0, "[cpu] J border stroke edge red");
+    pxCpu(cpuPx, cpuStride, 590, 190, r, g, b);
+    check(r == 0 && g == 170 && b == 0, "[cpu] J fill centre green");
+    pxCpu(cpuPx, cpuStride, 561, 161, r, g, b);
+    check(isWhite(r, g, b), "[cpu] J rounded corner cut");
   }
   check(writePngCpu((outdir + "/cpu-radius.png").c_str(), cpuPx, W, H,
                     cpuStride),
@@ -487,8 +507,10 @@ int main(int argc, char** argv) {
     check(r == 0 && g == 0 && b == 255, "[gpu] D avatar centre blue");
     pxGl(fb.data(), stride, 162, 218, r, g, b);
     printf("  E sheet bottom corner (162,218): rgb %d %d %d\n", r, g, b);
-    check(isWhite(r, g, b),
-          "[gpu] E sheet bottom corner cut (uniform radius)");
+    check(r == 0 && g == 170 && b == 0,
+          "[gpu] E sheet bottom corner square (per-corner)");
+    pxGl(fb.data(), stride, 162, 162, r, g, b);
+    check(isWhite(r, g, b), "[gpu] E sheet top corner cut (per-corner)");
     pxGl(fb.data(), stride, 302, 162, r, g, b);
     printf("  F rounded-clip corner (302,162): rgb %d %d %d\n", r, g, b);
     check(isWhite(r, g, b), "[gpu] F rounded clip cuts photo corner");
@@ -510,6 +532,12 @@ int main(int argc, char** argv) {
     check(isWhite(r, g, b), "[gpu] I radius 999 clamps to circle");
     pxGl(fb.data(), stride, 580, 40, r, g, b);
     check(r == 0 && g == 0 && b == 255, "[gpu] I centre blue");
+    pxGl(fb.data(), stride, 590, 163, r, g, b);
+    check(r == 255 && g == 0 && b == 0, "[gpu] J border stroke edge red");
+    pxGl(fb.data(), stride, 590, 190, r, g, b);
+    check(r == 0 && g == 170 && b == 0, "[gpu] J fill centre green");
+    pxGl(fb.data(), stride, 561, 161, r, g, b);
+    check(isWhite(r, g, b), "[gpu] J rounded corner cut");
   }
   check(writePng((outdir + "/presenter-radius.png").c_str(), fb.data(), W, H,
                  stride),

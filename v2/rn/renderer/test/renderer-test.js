@@ -1659,9 +1659,7 @@ function recordPaging(name) {
 function PagingApp() {
   const rows = [];
   for (let i = 0; i < 50; i++) {
-    rows.push(
-      h("View", { key: i, style: { height: 40, backgroundColor: "#ffffff" } }),
-    );
+    rows.push(h("View", { key: i, style: { height: 40, backgroundColor: "#ffffff" } }));
   }
   return h(
     "View",
@@ -1682,9 +1680,7 @@ function PagingApp() {
   );
 }
 function indicatorThumb() {
-  return lastPresent().ops.find(
-    (o) => o.type === "rect" && o.color === "#8e8e9388",
-  );
+  return lastPresent().ops.find((o) => o.type === "rect" && o.color === "#8e8e9388");
 }
 
 pagingProps = { key: "paging", pagingEnabled: true };
@@ -1826,12 +1822,12 @@ check("horizontal paging: wheel turns a page, horizontal thumb paints", () => {
   assert.ok(thumb, "thumb painted (showsHorizontalScrollIndicator default)");
   assert.equal(thumb.y, 494);
   assert.equal(thumb.h, 4);
-  assert.ok(Math.abs(thumb.w - 800 * 800 / 2400) < 0.01, "thumb length");
+  assert.ok(Math.abs(thumb.w - (800 * 800) / 2400) < 0.01, "thumb length");
   assert.equal(thumb.x, 0);
   wheel(120, 0);
   assert.equal(sv.scrollX, 800, "one viewport page");
   thumb = indicatorThumb();
-  assert.ok(Math.abs(thumb.x - 800 * 800 / 2400) < 0.01, "thumb tracked");
+  assert.ok(Math.abs(thumb.x - (800 * 800) / 2400) < 0.01, "thumb tracked");
 });
 horizontalProps = { key: "h-no-indicator", showsHorizontalScrollIndicator: false };
 renderer.update(h(HorizontalPagingApp));
@@ -1866,10 +1862,9 @@ renderer.update(h(App));
 // offset. This is the flex-sized probe #816 missed — the exact Notes
 // editor shape: bounded parent, header, flex:1 multiline TextInput
 // with padding 16 and NO fixed height, holding a 30-line note.
-const NOTE_LINES = Array.from(
-  { length: 30 },
-  (_, i) => "note line " + (i + 1),
-).join("\n");
+const NOTE_LINES = Array.from({ length: 30 }, (_, i) => "note line " + (i + 1)).join(
+  "\n",
+);
 const noteScrollEvents = [];
 let flexNoteValue = "";
 function FlexNoteApp() {
@@ -2029,10 +2024,9 @@ check("multiline fixed-height field still scrolls internally", () => {
   // An external value change (a toolbar edit) keeps the offset,
   // clamped — it must not jump to the top. Apps that swap
   // documents key the field by session to start at the top.
-  fixedNoteValue = Array.from(
-    { length: 30 },
-    (_, i) => "other line " + (i + 1),
-  ).join("\n");
+  fixedNoteValue = Array.from({ length: 30 }, (_, i) => "other line " + (i + 1)).join(
+    "\n",
+  );
   renderer.update(h(FixedNoteApp));
   assert.equal(
     inputInstByPlaceholder("fixed note").scrollY,
@@ -4398,6 +4392,186 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const textIdx = ops.findIndex((o) => o.type === "text" && o.text === "glass");
     assert.ok(ops.indexOf(blur) < textIdx, "blur paints before children");
   });
+
+  // ---- P1 components: nested Text runs + textAlign ----------
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h(
+        "Text",
+        { style: { width: 400, fontSize: 16, color: "#ffffff", textAlign: "center" } },
+        "plain ",
+        h("Text", { style: { fontWeight: "bold", color: "#ff0000" } }, "bold"),
+        " tail",
+      ),
+    ),
+  );
+  check("P1 nested Text runs paint per-run with inherited size", () => {
+    const texts = lastPresent().ops.filter((o) => o.type === "text");
+    const bold = texts.find((o) => o.text.includes("bold"));
+    const plain = texts.find((o) => o.text.includes("plain"));
+    assert.ok(bold && plain, "both runs painted: " + JSON.stringify(texts));
+    assert.equal(bold.bold, true);
+    assert.equal(bold.color, "#ff0000");
+    assert.equal(bold.fontSize, 16, "nested run inherits fontSize");
+    assert.equal(plain.bold, false);
+    assert.ok(bold.x > plain.x, "runs advance left to right");
+    assert.ok(plain.x > 0, "centered paragraph starts inset, x=" + plain.x);
+  });
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h(
+        "Text",
+        { style: { width: 400, fontSize: 16, color: "#ffffff", textAlign: "right" } },
+        "right",
+      ),
+      h(
+        "Text",
+        {
+          style: {
+            width: 400,
+            fontSize: 16,
+            color: "#ffffff",
+            textDecorationLine: "underline",
+          },
+        },
+        h("Text", { style: { color: "#00ff00" } }, "under"),
+      ),
+    ),
+  );
+  check("P1 textAlign right + underline decoration rect", () => {
+    const ops = lastPresent().ops;
+    const right = ops.find((o) => o.type === "text" && o.text === "right");
+    assert.ok(right, "right text painted");
+    assert.equal(right.align, "right");
+    const under = ops.find((o) => o.type === "text" && o.text.includes("under"));
+    assert.ok(under, "underlined run painted");
+    assert.ok(
+      ops.some((o) => o.type === "rect" && o.h === 1 && o.color === "#00ff00"),
+      "underline rect in run colour",
+    );
+  });
+
+  // ---- P1 border / shadow / per-corner radii ----------------
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h("View", {
+        style: {
+          width: 120,
+          height: 60,
+          backgroundColor: "#222222",
+          borderWidth: 3,
+          borderColor: "#ff8800",
+          borderTopLeftRadius: 20,
+          borderBottomRightRadius: 8,
+          shadowColor: "#000000",
+          shadowOffset: { width: 0, height: 4 },
+          shadowOpacity: 0.4,
+          shadowRadius: 8,
+        },
+      }),
+      h("View", {
+        style: {
+          width: 100,
+          height: 40,
+          backgroundColor: "#333333",
+          borderTopWidth: 2,
+          borderTopColor: "#00ffff",
+          borderBottomWidth: 4,
+          borderBottomColor: "#ff00ff",
+          borderStyle: "dashed",
+        },
+      }),
+    ),
+  );
+  check("P1 uniform border stroke + per-corner radii + shadow layers", () => {
+    const ops = lastPresent().ops;
+    const card = ops.find((o) => o.type === "rect" && o.color === "#222222");
+    assert.ok(card, "card rect");
+    assert.equal(card.strokeWidth, 3);
+    assert.equal(card.strokeColor, "#ff8800");
+    assert.equal(card.radii.topLeft, 20);
+    assert.equal(card.radii.topRight, 0);
+    assert.equal(card.radii.bottomRight, 8);
+    assert.equal(card.radius, 20, "legacy radius is max corner");
+    const shadows = ops.filter(
+      (o) => o.type === "rect" && /^#000000[0-9a-f]{2}$/.test(o.color) && o.w > 120,
+    );
+    assert.ok(shadows.length >= 2, "layered shadow rects: " + shadows.length);
+    assert.ok(ops.indexOf(shadows[0]) < ops.indexOf(card), "shadow under card");
+  });
+  check("P1 per-side dashed border segments", () => {
+    const ops = lastPresent().ops;
+    const top = ops.filter((o) => o.type === "rect" && o.color === "#00ffff");
+    const bottom = ops.filter((o) => o.type === "rect" && o.color === "#ff00ff");
+    assert.ok(top.length > 3, "dashed top segments: " + top.length);
+    assert.ok(bottom.length > 3, "dashed bottom segments: " + bottom.length);
+    assert.ok(top.every((o) => o.h === 2) && bottom.every((o) => o.h === 4));
+  });
+
+  // ---- P1 RefreshControl pull gesture -----------------------
+  {
+    let refreshes = 0;
+    const rcElement = {
+      type: function RefreshControl() {},
+      props: {
+        refreshing: false,
+        title: "Pull",
+        tintColor: "#123456",
+        onRefresh: () => refreshes++,
+      },
+    };
+    renderer.update(
+      h(
+        "ScrollView",
+        {
+          style: { width: 400, height: 300, backgroundColor: "#101014" },
+          refreshControl: rcElement,
+        },
+        h("View", { style: { width: 400, height: 900, backgroundColor: "#202028" } }),
+      ),
+    );
+    check("P1 RefreshControl pull past threshold fires onRefresh once", () => {
+      Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -30 });
+      assert.equal(refreshes, 0, "below threshold");
+      const pulling = lastPresent().ops;
+      assert.ok(
+        pulling.some((o) => o.type === "text" && o.text === "Pull"),
+        "header title paints while pulling",
+      );
+      Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -50 });
+      assert.equal(refreshes, 1, "crossed threshold");
+      Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -50 });
+      assert.equal(refreshes, 1, "no refire within one pull");
+    });
+    renderer.update(
+      h(
+        "ScrollView",
+        {
+          style: { width: 400, height: 300, backgroundColor: "#101014" },
+          refreshControl: {
+            type: rcElement.type,
+            props: { refreshing: true, title: "Loading", onRefresh: () => refreshes++ },
+          },
+        },
+        h("View", { style: { width: 400, height: 900, backgroundColor: "#202028" } }),
+      ),
+    );
+    check("P1 RefreshControl refreshing header paints + content shifts", () => {
+      const ops = lastPresent().ops;
+      assert.ok(ops.some((o) => o.type === "text" && o.text === "Loading"));
+      const content = ops.find((o) => o.type === "rect" && o.color === "#202028");
+      assert.ok(
+        content && content.y >= 48,
+        "content shifted by header, y=" + (content && content.y),
+      );
+    });
+  }
 
   console.log(`\n${passed} renderer checks passed`);
 })();

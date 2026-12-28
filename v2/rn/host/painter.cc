@@ -122,6 +122,20 @@ float roundedRectCoverage(float px, float py, float x, float y, float w,
 
 
 
+// Per-corner radii: the corner radius is chosen by quadrant
+// (topLeft, topRight, bottomRight, bottomLeft), then the same
+// SDF. Identical math to the presenter's roundedCov vec4 form.
+float roundedRectCoverage(float px, float py, float x, float y, float w,
+                          float h, const float radii[4]) {
+  int i = py < y + h * 0.5f ? (px < x + w * 0.5f ? 0 : 1)
+                            : (px < x + w * 0.5f ? 3 : 2);
+  return roundedRectCoverage(px, py, x, y, w, h, radii[i]);
+}
+void opRadii(const DrawOp& op, float out[4]) {
+  for (int i = 0; i < 4; i++)
+    out[i] = op.cornerRadius(i);
+}
+
 // Scale a 0xRRGGBBAA colour's alpha by opacity (0..1).
 uint32_t withOpacity(uint32_t color, float opacity) {
   if (opacity >= 1.0f)
@@ -722,8 +736,12 @@ float Painter::clipCoverage(int px, int py) const {
     // historical untransformed clip).
     float lx, ly;
     c.inverse.apply(px + 0.5f, py + 0.5f, lx, ly);
-    if (c.radius > 0) {
-      cov *= roundedRectCoverage(lx, ly, c.x, c.y, c.w, c.h, c.radius);
+    if (c.radius > 0 || c.radii[0] > 0 || c.radii[1] > 0 ||
+        c.radii[2] > 0 || c.radii[3] > 0) {
+      float radii[4];
+      for (int i = 0; i < 4; i++)
+        radii[i] = c.radii[i] >= 0 ? c.radii[i] : c.radius;
+      cov *= roundedRectCoverage(lx, ly, c.x, c.y, c.w, c.h, radii);
     } else if (lx < c.x || ly < c.y || lx >= c.x + c.w ||
                ly >= c.y + c.h) {
       // Square clip: the historical hard pixel test, unchanged —
@@ -860,6 +878,43 @@ void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
   }
 }
 
+void Painter::fillRectOp(const DrawOp& op) {
+  if (op.w <= 0 || op.h <= 0 || !pixels_)
+    return;
+  float radii[4];
+  opRadii(op, radii);
+  uint32_t color = withOpacity(op.color, op.opacity);
+  uint32_t stroke = withOpacity(op.strokeColor, op.opacity);
+  int x0 = std::max(0, (int)floorf(op.x));
+  int y0 = std::max(0, (int)floorf(op.y));
+  int x1 = std::min(width_, (int)ceilf(op.x + op.w));
+  int y1 = std::min(height_, (int)ceilf(op.y + op.h));
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      float cov = roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y,
+                                      op.w, op.h, radii);
+      if (cov <= 0.0f)
+        continue;
+      if (op.strokeWidth > 0) {
+        float inner[4];
+        for (int i = 0; i < 4; i++)
+          inner[i] = std::max(0.0f, radii[i] - op.strokeWidth);
+        float innerCov = roundedRectCoverage(
+            x + 0.5f, y + 0.5f, op.x + op.strokeWidth,
+            op.y + op.strokeWidth, op.w - op.strokeWidth * 2,
+            op.h - op.strokeWidth * 2, inner);
+        float ring = std::max(0.0f, cov - innerCov);
+        if (innerCov > 0.0f)
+          blendPixel(x, y, color, (uint8_t)(innerCov * 255.0f));
+        if (ring > 0.0f)
+          blendPixel(x, y, stroke, (uint8_t)(ring * 255.0f));
+      } else {
+        blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+      }
+    }
+  }
+}
+
 void Painter::fillRectAffine(const DrawOp& op) {
   if (op.w <= 0 || op.h <= 0 || !pixels_ || op.opacity <= 0)
     return;
@@ -877,11 +932,27 @@ void Painter::fillRectAffine(const DrawOp& op) {
     for (int x = x0; x < x1; x++) {
       float lx, ly;
       inv.apply(x + 0.5f, y + 0.5f, lx, ly);
-      float cov = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h,
-                                      op.radius);
+      float radii[4];
+      opRadii(op, radii);
+      float cov = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h, radii);
       if (cov <= 0.0f)
         continue;
-      blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+      if (op.strokeWidth > 0) {
+        float inner[4];
+        for (int i = 0; i < 4; i++)
+          inner[i] = std::max(0.0f, radii[i] - op.strokeWidth);
+        float innerCov = roundedRectCoverage(
+            lx, ly, op.x + op.strokeWidth, op.y + op.strokeWidth,
+            op.w - op.strokeWidth * 2, op.h - op.strokeWidth * 2, inner);
+        if (innerCov > 0.0f)
+          blendPixel(x, y, color, (uint8_t)(innerCov * 255.0f));
+        float ring = std::max(0.0f, cov - innerCov);
+        if (ring > 0.0f)
+          blendPixel(x, y, withOpacity(op.strokeColor, op.opacity),
+                     (uint8_t)(ring * 255.0f));
+      } else {
+        blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+      }
     }
   }
 }
@@ -915,8 +986,9 @@ void Painter::fillGradientRect(const DrawOp& op) {
     for (int x = x0; x < x1; x++) {
       float px, py;
       inv.apply(x + 0.5f, y + 0.5f, px, py);
-      float cov = roundedRectCoverage(px, py, op.x, op.y, op.w, op.h,
-                                      op.radius);
+      float radii[4];
+      opRadii(op, radii);
+      float cov = roundedRectCoverage(px, py, op.x, op.y, op.w, op.h, radii);
       if (cov <= 0.0f)
         continue;
       float t;
@@ -2008,9 +2080,10 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       // = half its size paints as a circle, not a square. Radius
       // 0 keeps the historical full-rect blit.
       uint8_t cov = 255;
-      if (op.radius > 0) {
-        float rc = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h,
-                                       op.radius);
+      if (op.radius > 0 || op.hasPerCornerRadii()) {
+        float radii[4];
+        opRadii(op, radii);
+        float rc = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h, radii);
         if (rc <= 0.0f)
           continue;
         cov = (uint8_t)(rc * 255.0f);
@@ -2172,9 +2245,11 @@ void Painter::drawBackdropBlur(const DrawOp& op) {
   float ta = (float)(op.color & 0xff) / 255.0f;
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float cov = op.radius > 0
+      float radii[4];
+      opRadii(op, radii);
+      float cov = (op.radius > 0 || op.hasPerCornerRadii())
           ? roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y, op.w,
-                                op.h, op.radius)
+                                op.h, radii)
           : 1.0f;
       if (cov <= 0.0f)
         continue;
@@ -2204,8 +2279,7 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         if (!op.gradientStops.empty())
           fillGradientRect(op);
         else if (op.transform.isIdentity())
-          fillRect(op.x, op.y, op.w, op.h,
-                   withOpacity(op.color, op.opacity), op.radius);
+          fillRectOp(op);
         else
           fillRectAffine(op);
         break;
@@ -2278,6 +2352,8 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         t.w = bw;
         t.h = bh;
         t.radius = op.radius * sc;
+        for (int i = 0; i < 4; i++)
+          if (t.radii[i] >= 0) t.radii[i] *= sc;
         t.blurRadius = op.blurRadius * sc;
         t.transform = Affine{};
         drawBackdropBlur(t);
@@ -2290,7 +2366,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         // ScrollView clips to both shapes. A singular transform
         // clips everything (inverse stays identity but the rect
         // collapses — use an empty rect).
-        Clip clip{op.x, op.y, op.w, op.h, op.radius, Affine{}};
+        Clip clip{op.x, op.y, op.w, op.h, op.radius,
+                  {op.radii[0], op.radii[1], op.radii[2], op.radii[3]},
+                  Affine{}};
         if (!op.transform.inverse(clip.inverse)) {
           clip.w = 0;
           clip.h = 0;
