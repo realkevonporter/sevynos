@@ -52,6 +52,7 @@ const React = require("react");
 // codegen, Animated, PanResponder, Clipboard, real-or-loud
 // components. This file wires it to the reconciler renderer.
 const p3 = require("./stubs/rn-p3.js");
+const rnComplete = require("./stubs/rn-complete.js").createRnComplete({ getColorScheme: () => Appearance.getColorScheme() });
 
 // ---------------------------------------------------------------- AppRegistry
 const registered = new Map();
@@ -1319,7 +1320,7 @@ Object.defineProperty(StatusBar, "currentHeight", {
 // tests and diagnostics read what was requested; it is not RN API.
 Object.defineProperty(StatusBar, "__sevynState", { value: statusBarState });
 const I18nManager = p3.sharedI18nManager;
-const LogBox = { ignoreLogs: () => {}, ignoreAllLogs: () => {} };
+const LogBox = rnComplete.LogBox;
 const AccessibilityInfo = p3.createAccessibilityInfo({
   getTree: () =>
     typeof renderer.getAccessibilityTree === "function"
@@ -2122,6 +2123,16 @@ const exportsObj = {
   StatusBar,
   I18nManager,
   LogBox,
+  InteractionManager: rnComplete.InteractionManager,
+  Settings: rnComplete.Settings,
+  DevMenu: rnComplete.DevMenu,
+  DevSettings: rnComplete.DevSettings,
+  DynamicColorIOS: rnComplete.DynamicColorIOS,
+  PlatformColor: rnComplete.PlatformColor,
+  processColor: rnComplete.processColor,
+  Systrace: rnComplete.Systrace,
+  PushNotificationIOS: rnComplete.PushNotificationIOS,
+  VirtualViewMode: rnComplete.VirtualViewMode,
   AccessibilityInfo,
   PanResponder,
   Easing,
