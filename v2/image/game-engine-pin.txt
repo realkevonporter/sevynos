@@ -45,8 +45,12 @@
 #
 # Bumped 2026-12-27 to v0.19.0 (1328ee3f, daemon socket
 # ownership + renderer crash marker + surfaceLabel error).
+# Bumped 2026-12-27 to v0.19.1 (428460c9, daemon render-crash
+# fallback: marker covers render, real llvmpipe selection,
+# probe renders a frame, uncaptured-error handler). Digest
+# validated by reproducing v0.19.0 digest exactly.
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-1328ee3f2dc6389777e7897c8a80dbc02f47dbfc bfb6515c3fdb0bf2be69ce4aaff77ce2a74f2b543c3d521ce179a457066abd84
+428460c982d14aa57eaf7b9ed472e8264300f94a c5b25d0f9de85a846526ed7e1559b9165aac45d9e8c1844d73d890b6cb1774e6
