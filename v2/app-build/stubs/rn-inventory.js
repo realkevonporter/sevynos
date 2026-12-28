@@ -33,7 +33,7 @@ const RN_EXPORTS = {
   Animated: {
     status: "real",
     limits:
-      "Track 3: full JS engine (timing/spring/decay vendored formulas, ValueXY/Color, add/subtract/multiply/divide/modulo/diffClamp, event/forkEvent, tracking toValue, parallel stopTogether, loop reset) + Fabric native AnimatedModule; useNativeDriver is JS-driven on reconciler, renderer paints resolved style values",
+      "Track 3: full JS engine (timing/spring/decay vendored formulas, ValueXY/Color, add/subtract/multiply/divide/modulo/diffClamp, event/forkEvent, tracking toValue, parallel stopTogether, loop reset) + Fabric native AnimatedModule; useNativeDriver is JS-driven on reconciler, renderer paints resolved style values; Fabric native-driver frames coalesce to the latest present (no stale-timestamp backlog), deadline-paced ~60Hz, sync updates batch one present per frame",
   },
   AppRegistry: {
     status: "real",

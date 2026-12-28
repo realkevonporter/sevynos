@@ -117,15 +117,26 @@ class FabricRuntime {
   // drainAnimationFrames below. A no-op when no backend is attached.
   __attribute__((weak)) void onFramePresented(double timestampMs);
 
-  // Deliver one pending animation frame to the backend (W5). Called
-  // by the host's main loop each tick, next to induceBeat(). Pops the
-  // oldest frame the present path recorded and forwards it to the
-  // backend — outside any present, so a commit the frame causes runs
-  // on the main-loop tick, not nested inside the outer present. When
-  // no frame is pending and the choreographer is resumed, delivers one
-  // seed frame with a fresh timestamp (cold-start: an animation
-  // started while the app is static records no present to drain).
+  // Deliver one animation frame to the backend (W5). Called by the
+  // host's main loop each tick, next to induceBeat(). Forwards the
+  // LATEST present timestamp recorded since the last tick (coalesced
+  // — a FIFO of presents made post-scroll animations crawl on stale
+  // timestamps; see sevyn-frame-scheduler.h) — outside any present,
+  // so a commit the frame causes runs on the main-loop tick, not
+  // nested inside the outer present. When no present is pending and
+  // the choreographer is resumed, delivers one seed frame with a
+  // fresh timestamp (cold-start: an animation started while the app
+  // is static records no present to drain). Also flushes the
+  // delegate's batched animated present (one buildOps + present per
+  // frame, not per animated node).
   __attribute__((weak)) void drainAnimationFrames();
+
+  // Host-loop poll/sleep budget in ms while a native animation runs
+  // (time to the next 60Hz frame deadline; 0 = due now), or -1 when
+  // no animation is running and the caller keeps its idle cadence.
+  // Pacing to the deadline stops the flat 16ms poll stacking on the
+  // tick's own work + vsync-blocking swap (~32ms period, half rate).
+  __attribute__((weak)) int animationFrameTimeoutMs() const;
 
   // Load the bundle's fonts into the TextLayoutManager's measurement
   // painter (see SevynTextLayoutManager::loadBundledFonts). Called by
