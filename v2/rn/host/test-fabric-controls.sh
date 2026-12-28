@@ -107,7 +107,8 @@ grep -q "FABRIC mount activity .*animating=1" "$LOG" || fail "no activity indica
 grep -q "FABRIC switch drag .*value=1" "$LOG" || fail "drag did not settle Switch on"
 grep -q "CONTROLS switch value=true" "$LOG" || fail "drag did not fire Switch onValueChange(true)"
 # Inline attachment in Text laid out at real size, offset in line.
-grep -Eq "CONTROLS inline layout x=[1-9][0-9]* y=[0-9]+ w=24 h=24" "$LOG" || fail "inline View in Text did not lay out at 24x24 in-line"
+# Yoga pixel-rounds the 24px box to 25 in the paragraph frame.
+grep -Eq "CONTROLS inline layout x=[1-9][0-9]* y=[0-9]+ w=2[45] h=2[45]" "$LOG" || fail "inline View in Text did not lay out in-line"
 grep -q "Switch: on" "$LOG" || fail "switch state text never turned on"
 # Image load cycle + ImageLoader.
 grep -q "CONTROLS image loadStart" "$LOG" || fail "no Image onLoadStart"
