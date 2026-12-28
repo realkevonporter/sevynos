@@ -141,3 +141,37 @@ export function formatBytes(bytes: number): string {
   const rounded = Math.round(value * 10) / 10;
   return `${String(rounded)} ${units[unit] as string}`;
 }
+
+/**
+ * System mounts the Devices sidebar must never offer as browsable /
+ * ejectable volumes: the ESP and boot partitions. The CLI filters
+ * these at the source (collect_volumes in sevyn.c); this is the
+ * app-side half so an older CLI's listing cannot expose them either.
+ * Mountd mounts removable sticks under /media/<label>, so a stick
+ * whose label is an ESP name (a Windows ESP on a second disk, say)
+ * is a system partition wearing a volume's clothes.
+ */
+const SYSTEM_MOUNT_POINTS = new Set(["/esp", "/efi", "/boot", "/boot/efi"]);
+const SYSTEM_MOUNT_LABELS = new Set(["esp", "efi", "sevynesp", "boot"]);
+
+export function isSystemMount(mountPoint: string): boolean {
+  if (SYSTEM_MOUNT_POINTS.has(mountPoint)) return true;
+  if (mountPoint.startsWith("/boot/") || mountPoint.startsWith("/efi/")) return true;
+  const base = mountPoint.slice(mountPoint.lastIndexOf("/") + 1).toLowerCase();
+  return mountPoint.startsWith("/media/") && SYSTEM_MOUNT_LABELS.has(base);
+}
+
+/**
+ * Shape a raw `sevyn files volumes` listing for the sidebar: drop
+ * system mounts (ESP/boot), and never mark the running system's
+ * own mounts removable — booting from a USB stick makes / and
+ * /data sit on a removable device, but ejecting either is never
+ * on offer.
+ */
+export function volumesForSidebar(volumes: readonly Volume[]): Volume[] {
+  return volumes
+    .filter((v) => !isSystemMount(v.mountPoint))
+    .map((v) =>
+      v.mountPoint === "/" || v.mountPoint === "/data" ? { ...v, removable: false } : v,
+    );
+}

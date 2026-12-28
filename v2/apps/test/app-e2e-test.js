@@ -2312,14 +2312,15 @@ check("files: lists a real directory, navigates into it", () => {
   );
   assert.ok(texts.includes("slot-state.json"), "file entry shown");
   assert.ok(Sevyn._logs.includes("FILES listed /data (2)"), "initial listing logged");
-  // Focus order: [/, data, Search, View toggle, Info, Home,
-  // Internal Drive, .., m4-files-test, slot-state.json] — the
-  // breadcrumbs + search + toggles and the Favorites/Devices
-  // sidebar sit before the listing, so m4-files-test is the ninth
-  // Tab from no-focus (files are pressable now, so slot-state.json
-  // is tenth). The first Enter selects the directory; the second
-  // opens it (tap-to-select, tap-again-to-open).
-  pressTab(9);
+  // Focus order: [back, forward, /, data, Search, View toggle,
+  // Sort, New Folder, Info, Home, Trash, Internal Drive, ..,
+  // m4-files-test, slot-state.json] — the toolbar and the
+  // Favorites/Devices sidebar sit before the listing, so
+  // m4-files-test is the fourteenth Tab from no-focus (files are
+  // pressable now, so slot-state.json is fifteenth). The first
+  // Enter selects the directory; the second opens it
+  // (tap-to-select, tap-again-to-open).
+  pressTab(14);
   pressEnter();
   pressEnter();
   assert.ok(
@@ -2391,9 +2392,9 @@ check("files: grid toggle switches to icon cells and persists", () => {
   // List first: rows are 36 tall.
   let row = fileRowRect("m4-files-test");
   assert.equal(row.rect.h, 36, "list row is 36 tall");
-  // The view toggle is the fourth Tab from no-focus (two
-  // breadcrumb pills, Search, View toggle).
-  pressTab(4);
+  // The view toggle is the sixth Tab from no-focus (back, forward,
+  // two breadcrumb pills, Search, View toggle).
+  pressTab(6);
   pressEnter(); // flip to grid
   assert.deepEqual(
     sets,
@@ -2425,9 +2426,10 @@ check("files: grid toggle switches to icon cells and persists", () => {
   assert.ok(tile, "folder icon presented");
   assert.equal(tile.w, 76, "folder icon is 76 wide at 64 tall");
   assert.equal(tile.h, 64, "folder icon is 64 tall");
-  // Focus stayed on the toggle across the switch; five Tabs on is
-  // the directory cell (Info, Home, Internal Drive, .., m4-files-test).
-  pressTab(5);
+  // Focus stayed on the toggle across the switch; eight Tabs on is
+  // the directory cell (Sort, New Folder, Info, Home, Trash,
+  // Internal Drive, .., m4-files-test).
+  pressTab(8);
   pressEnter(); // first tap selects the cell
   cell = gridCellRect("m4-files-test");
   assert.equal(
@@ -2448,8 +2450,8 @@ check("files: grid toggle switches to icon cells and persists", () => {
   cell = gridCellRect("m4-files-test");
   assert.equal(cell.rect.w, 96, "reloaded in grid: cell is 96 wide");
   assert.equal(cell.rect.h, 108, "reloaded in grid: cell is 108 tall");
-  // And back to list through the toggle.
-  pressTab(4);
+  // And back to list through the toggle (sixth Tab, as above).
+  pressTab(6);
   pressEnter();
   assert.deepEqual(
     sets,
@@ -2512,7 +2514,8 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
     return line;
   }
   // Listing rows are the 36px pressables, top to bottom: "..",
-  // alpha, beta.txt, gamma.txt, delta.txt.
+  // alpha, beta.txt, delta.txt, gamma.txt (name sort, folders
+  // first — the Files update's default order).
   function rowRects() {
     const rows = lastOps()
       .filter((o) => o.type === "rect" && o.h === 36 && o.nodeId >= 0)
@@ -2551,11 +2554,11 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   pressRect(rowRects()[2]);
   assert.ok(statusText().includes("Selected beta.txt"), "plain click selects one");
   assert.equal(selectedRowCount(), 1, "one row highlighted");
-  // Ctrl-click on delta.txt toggles it in (anchor moves to it).
+  // Ctrl-click on gamma.txt toggles it in (anchor moves to it).
   pressRect(rowRects()[4], { ctrl: true });
   assert.ok(statusText().includes("Selected 2 items"), "Ctrl-click adds a second");
   assert.equal(selectedRowCount(), 2, "two rows highlighted");
-  // Shift-click on gamma.txt ranges from the anchor (delta) — the
+  // Shift-click on delta.txt ranges from the anchor (gamma) — the
   // range joins the existing selection.
   pressRect(rowRects()[3], { shift: true });
   assert.ok(statusText().includes("Selected 3 items"), "Shift-click ranges");
@@ -2586,14 +2589,14 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   });
   assert.ok(statusText().includes("Selection cleared."), "empty-space click clears");
   assert.equal(selectedRowCount(), 0, "no rows highlighted after clear");
-  // Multi-copy: select beta.txt + delta.txt, Copy stages one
+  // Multi-copy: select beta.txt + gamma.txt, Copy stages one
   // `clipboard set` per file through the existing protocol.
   pressRect(rowRects()[2]);
   pressRect(rowRects()[4], { ctrl: true });
   pressRect(actionButtonRect("Copy")); // Copy
   assert.deepEqual(clipboardSets, [
     'sevyn files clipboard set copy "/data/beta.txt" "beta.txt" file',
-    'sevyn files clipboard set copy "/data/delta.txt" "delta.txt" file',
+    'sevyn files clipboard set copy "/data/gamma.txt" "gamma.txt" file',
   ]);
   assert.ok(statusText().includes("Copied 2 items"), "multi-copy status");
   assert.ok(
@@ -2602,7 +2605,7 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   );
   // Multi-delete: Move to Trash trashes every selected file.
   pressRect(actionButtonRect("Move to Trash")); // Move to Trash
-  assert.deepEqual(deleted, ['"/data/beta.txt"', '"/data/delta.txt"']);
+  assert.deepEqual(deleted, ['"/data/beta.txt"', '"/data/gamma.txt"']);
   assert.ok(statusText().includes("Moved 2 items to Trash"), "multi-trash status");
   assert.equal(selectedRowCount(), 0, "selection cleared after delete");
 });
@@ -2721,8 +2724,9 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
 
   const rows = rowRects();
   const surface = surfaceRect();
-  // From empty space below delta, up into gamma: the band covers
-  // gamma + delta and nothing else (beta ends above the band top).
+  // From empty space below gamma, up into delta: the band covers
+  // delta + gamma and nothing else (beta ends above the band top;
+  // name sort puts delta before gamma).
   const x = surface.x + 50;
   const yStart = rows[4].y + rows[4].h + 40;
   const yEnd = rows[3].y + 10;
@@ -2737,11 +2741,11 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
   Sevyn._handlers.pointer({ type: "move", x, y: (yStart + yEnd) / 2 });
   assert.ok(bandPresent(), "rubber band draws during the drag");
   assert.ok(
-    statusText().includes("Selected delta.txt"),
+    statusText().includes("Selected gamma.txt"),
     "selection live-previews mid-drag",
   );
   Sevyn._handlers.pointer({ type: "move", x, y: yEnd });
-  assert.ok(statusText().includes("Selected 2 items"), "preview grows to gamma+delta");
+  assert.ok(statusText().includes("Selected 2 items"), "preview grows to delta+gamma");
   Sevyn._handlers.pointer({
     type: "button",
     x,
@@ -2751,7 +2755,7 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
     nodeId: surface.nodeId,
   });
   assert.ok(statusText().includes("Selected 2 items"), "marquee commits on release");
-  assert.equal(selectedRowCount(), 2, "gamma + delta highlighted");
+  assert.equal(selectedRowCount(), 2, "delta + gamma highlighted");
   assert.ok(!bandPresent(), "rubber band clears on release");
   // Shift-marquee adds: plain-click alpha first, then drag the
   // same band with Shift held — alpha stays selected.
@@ -2766,7 +2770,7 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
   const yEnd2 = rows2[3].y + 10;
   drag(x, yStart2, x, yEnd2, { shift: true });
   assert.ok(statusText().includes("Selected 3 items"), "Shift-marquee adds");
-  assert.equal(selectedRowCount(), 3, "alpha + gamma + delta highlighted");
+  assert.equal(selectedRowCount(), 3, "alpha + delta + gamma highlighted");
   // A press released without dragging is a click on empty space and
   // clears the selection.
   drag(x, yStart2, x, yStart2 + 2);
@@ -2875,8 +2879,8 @@ check(
     const rows = rowRects();
     const alpha = centre(rows[1]);
     const beta = centre(rows[2]);
-    const gamma = centre(rows[3]);
-    const delta = centre(rows[4]);
+    const delta = centre(rows[3]);
+    const gamma = centre(rows[4]);
     // Drag beta.txt onto the alpha folder: the chip shows, alpha
     // highlights, release moves it.
     pressRect(rows[2]);
@@ -2898,23 +2902,23 @@ check(
     // A drop onto a file row is not a target: no move, no status.
     const movedBefore = moved.length;
     pressRect(rows[3]);
-    moveTo(gamma.x, gamma.y - 10);
+    moveTo(delta.x, delta.y - 10);
     assert.ok(chipPresent(), "chip shows for the second drag");
-    moveTo(gamma.x, gamma.y);
+    moveTo(delta.x, delta.y);
     assert.equal(hoverRowCount(), 0, "a file row never highlights");
-    releaseAt(gamma.x, gamma.y);
+    releaseAt(delta.x, delta.y);
     assert.equal(moved.length, movedBefore, "no move onto a file row");
-    // A press released without dragging is a click: gamma.txt selects
+    // A press released without dragging is a click: delta.txt selects
     // at release time, as before.
     pressRect(rows[3]);
-    releaseAt(gamma.x, gamma.y);
+    releaseAt(delta.x, delta.y);
     assert.ok(
-      statusText().includes("Selected gamma.txt"),
+      statusText().includes("Selected delta.txt"),
       "click selects at release, got: " + statusText(),
     );
     // An incoming drop from another client lands on alpha through the
     // same commit: the paths arrive with the drop event.
-    // The click above selected gamma, so the selection header shifted
+    // The click above selected delta, so the selection header shifted
     // the list down 40px — the alpha centre cached at the top now
     // points at the ".." row (a drop there lands in /data, where the
     // file already lives, so nothing moved). Re-read the rows for the
@@ -2951,15 +2955,21 @@ check(
     });
     assert.equal(hoverRowCount(), 0, "non-file offer highlights nothing");
     // Leaving the surface mid-drag hands off to the compositor: the
-    // chip clears and startFileDrag carries the paths. (No dragend is
-    // fired here — the delayed refresh belongs to the live drag, and
-    // the m9 test proves it end to end.)
-    assert.deepEqual(Sevyn._startFileDragCalls, [], "no handoff yet");
+    // chip clears and the Genesis server drag carries the paths as
+    // a uri-list (startServerDrag is tried before the Wayland
+    // startFileDrag fallback). (No dragend is fired here — the
+    // delayed refresh belongs to the live drag, and the m9 test
+    // proves it end to end.)
+    assert.deepEqual(Sevyn._serverDrags, [], "no handoff yet");
     pressRect(rows[4]);
-    moveTo(delta.x, delta.y + 20);
+    moveTo(gamma.x, gamma.y + 20);
     assert.ok(chipPresent(), "chip shows for the handoff drag");
-    Sevyn._handlers.pointer({ type: "leave", x: delta.x, y: delta.y + 40 });
-    assert.deepEqual(Sevyn._startFileDragCalls, [["/data/delta.txt"]]);
+    Sevyn._handlers.pointer({ type: "leave", x: gamma.x, y: gamma.y + 40 });
+    assert.equal(Sevyn._serverDrags.length, 1, "one server-drag handoff");
+    assert.ok(
+      Sevyn._serverDrags[0].items[0].data.includes("/data/gamma.txt"),
+      "handoff carries gamma.txt, got: " + Sevyn._serverDrags[0].items[0].data,
+    );
     assert.ok(!chipPresent(), "chip clears on handoff");
     // Moving out of the surface bounds mid-drag hands off the same
     // way — Weston never delivers a leave while a button is held
@@ -2967,13 +2977,15 @@ check(
     // trigger: the drag would end at release with no drop (m9, five
     // runs). The surface here is 800x500, so x=-10 is outside it.
     pressRect(rows[3]);
-    moveTo(gamma.x, gamma.y - 10);
+    moveTo(delta.x, delta.y - 10);
     assert.ok(chipPresent(), "chip shows for the bounds handoff drag");
-    moveTo(-10, gamma.y - 10);
-    assert.deepEqual(Sevyn._startFileDragCalls, [
-      ["/data/delta.txt"],
-      ["/data/gamma.txt"],
-    ]);
+    moveTo(-10, delta.y - 10);
+    assert.equal(Sevyn._serverDrags.length, 2, "bounds handoff is the second");
+    assert.ok(
+      Sevyn._serverDrags[1].items[0].data.includes("/data/delta.txt"),
+      "bounds handoff carries delta.txt, got: " +
+        Sevyn._serverDrags[1].items[0].data,
+    );
     assert.ok(!chipPresent(), "chip clears on bounds handoff");
   },
 );
@@ -3038,7 +3050,7 @@ check("files: select, copy, paste, delete via the selection header", () => {
   assert.ok(!texts.includes("Copy"), "no Copy without a selection");
   assert.ok(!texts.includes("Paste"), "no Paste without a selection");
   assert.ok(!texts.includes("Delete"), "no Delete without a selection");
-  pressTab(9); // /, data, Search, View toggle, Info, Home, Internal Drive, .., m4-files-test
+  pressTab(14); // back, forward, /, data, Search, View toggle, Sort, New Folder, Info, Home, Trash, Internal Drive, .., m4-files-test
   pressEnter(); // first tap selects the directory (second tap would open it)
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
@@ -3192,7 +3204,7 @@ check("files: keyboard copy/cut/paste via Ctrl+C / Ctrl+X / Ctrl+V", () => {
   // Routing first: with the search field focused, Ctrl+C copies the
   // query text, not the file — the TextInput owns the chord.
   loadFiles();
-  pressTab(3); // /, data, Search
+  pressTab(5); // back, forward, /, data, Search
   type("m4");
   pressCtrlC();
   assert.equal(
@@ -3208,7 +3220,7 @@ check("files: keyboard copy/cut/paste via Ctrl+C / Ctrl+X / Ctrl+V", () => {
   // Then the file chords: select the directory, Ctrl+C copies it,
   // Ctrl+V pastes it, Ctrl+X cuts the pasted copy.
   loadFiles();
-  pressTab(9); // /, data, Search, View toggle, Info, Home, Internal Drive, .., m4-files-test
+  pressTab(14); // back, forward, /, data, Search, View toggle, Sort, New Folder, Info, Home, Trash, Internal Drive, .., m4-files-test
   pressEnter(); // first tap selects the directory (second tap would open it)
   pressCtrlC();
   assert.ok(
@@ -3270,7 +3282,14 @@ check("files: spaced names copy/paste sends quoted commands", () => {
         : "0\nd alpha\nf my notes.txt\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
-    if (cmd === "sevyn files clipboard") return "0\nempty\n";
+    if (cmd === "sevyn files clipboard")
+      return (
+        "0\n" +
+        (seen.some((c) => c.startsWith("sevyn files clipboard set "))
+          ? '{"kind":"copy","sourcePath":"/data/my notes.txt",' +
+            '"sourceName":"my notes.txt","sourceKind":"file"}\n'
+          : "empty\n")
+      );
     if (cmd.startsWith("sevyn files clipboard set ")) {
       seen.push(cmd);
       return "0\nclipboard set\n";
@@ -3550,10 +3569,10 @@ check("files: redesign — breadcrumbs, search, empty state, info drawer", () =>
     "status bar counts the items",
   );
   assert.ok(!texts.includes("Cut"), "no Cut without a selection");
-  // Into alpha (ninth Tab: /, data, Search, View toggle, Info,
-  // Home, Internal Drive, .., alpha), then back via the "data"
-  // breadcrumb pill.
-  pressTab(9);
+  // Into alpha (fourteenth Tab: back, forward, /, data, Search,
+  // View toggle, Sort, New Folder, Info, Home, Trash, Internal
+  // Drive, .., alpha), then back via the "data" breadcrumb pill.
+  pressTab(14);
   pressEnter(); // first tap selects the directory
   pressEnter(); // second tap opens it
   assert.ok(
@@ -3572,7 +3591,7 @@ check("files: redesign — breadcrumbs, search, empty state, info drawer", () =>
   // have left keyboard focus on the pill), type to filter, then
   // clear with backspaces.
   pressEscape();
-  pressTab(3); // /, data, Search
+  pressTab(5); // back, forward, /, data, Search
   type("beta");
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("beta.txt"), "search shows the match");
@@ -3594,7 +3613,7 @@ check("files: redesign — breadcrumbs, search, empty state, info drawer", () =>
   // Into the empty folder: the illustrated empty state, not the
   // bare "Empty directory." string.
   pressEscape();
-  pressTab(10); // /, data, Search, View toggle, Info, Home, Internal Drive, .., alpha, empty
+  pressTab(15); // back, forward, /, data, Search, View toggle, Sort, New Folder, Info, Home, Trash, Internal Drive, .., alpha, empty
   pressEnter(); // first tap selects the directory
   pressEnter(); // second tap opens it
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
@@ -3869,7 +3888,7 @@ check(
 );
 
 check(
-  "files: right-click on empty list space opens nothing with an empty clipboard",
+  "files: right-click on empty list space offers New Folder/Sort, Paste disabled when clipboard empty",
   () => {
     const handler = (cmd) => {
       // P2 facelift: Files reads the mode on mount — the checks
@@ -3899,15 +3918,24 @@ check(
     const opensBefore = Sevyn._openMenuCalls.length;
     // Below the last row, inside the list surface.
     rightClickRect(surface, surface.x + 100, surface.y + surface.h - 20);
+    // Files update: empty space always has a menu (New Folder +
+    // Sort); Paste is present but disabled with an empty clipboard.
     assert.equal(
       Sevyn._openMenuCalls.length,
-      opensBefore,
-      "no menu on empty space with an empty clipboard",
+      opensBefore + 1,
+      "menu opens on empty space",
     );
+    const items = Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1].items;
+    assert.deepEqual(
+      items.map((i) => i.id),
+      ["new-folder", "paste", "sort"],
+      "empty-space menu items",
+    );
+    assert.equal(items[1].disabled, true, "Paste disabled with empty clipboard");
   },
 );
 
-check("files: right-click on empty list space offers Paste alone and pastes", () => {
+check("files: right-click on empty list space offers Paste and pastes", () => {
   let pasted = false;
   const handler = (cmd) => {
     // P2 facelift: Files reads the mode on mount — the checks
@@ -3949,8 +3977,16 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
   rightClickRect(surface, x, y);
   assert.deepEqual(
     lastOpenMenuCall(),
-    { items: [{ id: "paste", label: "Paste" }], x, y },
-    "empty-space menu offers Paste alone",
+    {
+      items: [
+        { id: "new-folder", label: "New Folder", disabled: false },
+        { id: "paste", label: "Paste", disabled: false },
+        { id: "sort", label: "Sort: Name ↑" },
+      ],
+      x,
+      y,
+    },
+    "empty-space menu offers New Folder, Paste, Sort",
   );
   assert.equal(findMenuPanel(), undefined, "no shell-drawn panel");
   fireMenuPick("paste");

@@ -3029,6 +3029,7 @@ static int cmd_files_trash_empty(void)
 struct volume_entry {
     char mount[4096];
     char label[256];
+    char source[4096];
     int removable;
     unsigned long long size;
     unsigned long long avail;
@@ -3084,8 +3085,14 @@ static void block_device_for(const char *source, char *out, size_t out_size)
         out[--len] = '\0';
 }
 
-/* True when the block device behind a /dev source is removable
- * (/sys/block/<dev>/removable == 1). Unknown devices are not removable. */
+/* True when the block device behind a /dev source is removable.
+ * The sysfs removable flag alone misses real sticks: many USB
+ * flash drives and nearly every USB SSD/HDD enclosure report
+ * removable == 0. A device whose sysfs path runs through a USB
+ * host is removable media whatever the flag says, so check both:
+ * /sys/block/<dev>/removable == 1, or the /sys/block/<dev>/device
+ * symlink resolving under a ".../usb..." ancestor. Unknown devices
+ * are not removable. */
 static int device_is_removable(const char *source)
 {
     char dev[256];
@@ -3093,11 +3100,44 @@ static int device_is_removable(const char *source)
     char path[512];
     snprintf(path, sizeof(path), "/sys/block/%s/removable", dev);
     char *value = read_file_cap(path, 16);
-    if (!value)
-        return 0;
-    int removable = strcmp(value, "1") == 0;
-    free(value);
-    return removable;
+    if (value) {
+        int removable = strcmp(value, "1") == 0;
+        free(value);
+        if (removable)
+            return 1;
+    }
+    snprintf(path, sizeof(path), "/sys/block/%s/device", dev);
+    char target[4096];
+    ssize_t n = readlink(path, target, sizeof(target) - 1);
+    if (n > 0) {
+        target[n] = '\0';
+        if (strstr(target, "/usb") != NULL)
+            return 1;
+    }
+    return 0;
+}
+
+/* System mounts that are never user volumes: the ESP (the updater
+ * mounts it at /esp; other layouts use /efi or /boot/efi) and boot
+ * partitions. A removable stick automounted by mountd lands under
+ * /media/<label>, so an ESP-labelled partition from another disk
+ * shows up as /media/ESP, /media/SEVYNESP, ... — a system
+ * partition wearing a volume's clothes; browsing or ejecting it
+ * from Files is never right. */
+static int is_system_mount(const char *mount)
+{
+    if (strcmp(mount, "/esp") == 0 || strcmp(mount, "/efi") == 0 ||
+        strcmp(mount, "/boot") == 0 || strcmp(mount, "/boot/efi") == 0 ||
+        strncmp(mount, "/boot/", 6) == 0 || strncmp(mount, "/efi/", 5) == 0)
+        return 1;
+    if (strncmp(mount, "/media/", 7) == 0) {
+        const char *base = strrchr(mount, '/') + 1;
+        if (strcasecmp(base, "esp") == 0 || strcasecmp(base, "efi") == 0 ||
+            strcasecmp(base, "sevynesp") == 0 ||
+            strcasecmp(base, "boot") == 0)
+            return 1;
+    }
+    return 0;
 }
 
 static void fill_volume(struct volume_entry *v, const char *mount,
@@ -3111,7 +3151,19 @@ static void fill_volume(struct volume_entry *v, const char *mount,
         snprintf(v->label, sizeof(v->label), "%s",
                  base && base[1] ? base + 1 : "Drive");
     }
-    v->removable = source ? device_is_removable(source) : 0;
+    snprintf(v->source, sizeof(v->source), "%s", source ? source : "");
+    /* / and /data are the running system: booting from a USB stick
+     * puts them on a removable device, but they are never
+     * ejectable. A mount under /media/ was automounted by
+     * sevyn-mountd, which only mounts removable media, so it is
+     * removable by construction even when the device heuristic
+     * cannot tell. */
+    if (strcmp(mount, "/") == 0 || strcmp(mount, "/data") == 0)
+        v->removable = 0;
+    else if (strncmp(mount, "/media/", 7) == 0)
+        v->removable = 1;
+    else
+        v->removable = source ? device_is_removable(source) : 0;
     v->size = 0;
     v->avail = 0;
     struct statvfs sv;
@@ -3139,6 +3191,9 @@ static int collect_volumes(struct volume_entry **out, size_t *out_n)
             if (strncmp(source, "/dev/", 5) != 0)
                 continue;
             unescape_mount(mount);
+            /* The ESP / boot partitions are not user volumes. */
+            if (is_system_mount(mount))
+                continue;
             /* Bind-mounted files (e.g. /etc/hosts) are not volumes. */
             struct stat ms;
             if (stat(mount, &ms) != 0 || !S_ISDIR(ms.st_mode))
@@ -3220,14 +3275,65 @@ static int cmd_files_eject(const char *mount)
         free(list);
         return 1;
     }
+    char source[4096];
+    snprintf(source, sizeof(source), "%s", found->source);
+    /* Flush before unmounting: a bare umount on a dirty vfat stick
+     * is how filesystems get corrupted when the user pulls the
+     * stick the moment Eject returns. syncfs on the mount, then a
+     * global sync for anything the fd could not cover. */
+    int fd = open(mount, O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        syncfs(fd);
+        close(fd);
+    }
+    sync();
     if (umount(mount) != 0) {
-        fprintf(stderr, "error: cannot eject %s: %s\n", mount,
-                strerror(errno));
+        if (errno == EBUSY)
+            fprintf(stderr,
+                    "error: %s is in use — close files and apps using "
+                    "it, then eject again\n",
+                    mount);
+        else
+            fprintf(stderr, "error: cannot eject %s: %s\n", mount,
+                    strerror(errno));
         free(list);
         return 1;
     }
-    printf("ejected %s\n", mount);
     free(list);
+    /* Power the device off when this was its last mounted
+     * partition (the udisks eject contract: after this, pulling
+     * the stick is safe). Writing 1 to the SCSI device delete
+     * node removes the device; a sibling partition still mounted
+     * keeps the device alive. Best-effort: the unmount already
+     * made removal safe, so a failed delete is not an error. */
+    if (source[0]) {
+        char dev[256];
+        block_device_for(source, dev, sizeof(dev));
+        struct volume_entry *after = NULL;
+        size_t after_n = 0;
+        int sibling_mounted = 0;
+        if (collect_volumes(&after, &after_n) == 0) {
+            for (size_t i = 0; i < after_n; i++) {
+                char other[256];
+                if (!after[i].source[0])
+                    continue;
+                block_device_for(after[i].source, other, sizeof(other));
+                if (strcmp(other, dev) == 0)
+                    sibling_mounted = 1;
+            }
+            free(after);
+        }
+        if (!sibling_mounted) {
+            char del[512];
+            snprintf(del, sizeof(del), "/sys/block/%s/device/delete", dev);
+            FILE *f = fopen(del, "w");
+            if (f) {
+                fputs("1\n", f);
+                fclose(f);
+            }
+        }
+    }
+    printf("ejected %s\n", mount);
     return 0;
 }
 
