@@ -18,6 +18,16 @@ function createRnComplete(deps) {
   let queue = [];
   let deadline = -1;
   let scheduled = false;
+  const interactionListeners = new Map();
+  function emitInteraction(name) {
+    const set = interactionListeners.get(name);
+    if (set)
+      Array.from(set).forEach((cb) => {
+        try {
+          cb();
+        } catch (e) {}
+      });
+  }
   function flush() {
     scheduled = false;
     if (handles.size > 0 && deadline < 0) return;
@@ -63,12 +73,17 @@ function createRnComplete(deps) {
     },
     createInteractionHandle() {
       const h = nextHandle++;
+      const first = handles.size === 0;
       handles.add(h);
+      if (first) emitInteraction("interactionStart");
       return h;
     },
     clearInteractionHandle(h) {
-      handles.delete(h);
-      if (handles.size === 0 && queue.length) schedule();
+      const had = handles.delete(h);
+      if (had && handles.size === 0) {
+        emitInteraction("interactionComplete");
+        if (queue.length) schedule();
+      }
     },
     setDeadline(ms) {
       deadline = ms;
@@ -78,8 +93,10 @@ function createRnComplete(deps) {
       interactionStart: "interactionStart",
       interactionComplete: "interactionComplete",
     },
-    addListener() {
-      return { remove() {} };
+    addListener(name, cb) {
+      if (!interactionListeners.has(name)) interactionListeners.set(name, new Set());
+      interactionListeners.get(name).add(cb);
+      return { remove: () => interactionListeners.get(name).delete(cb) };
     },
   };
 
@@ -125,6 +142,7 @@ function createRnComplete(deps) {
   const ignorePatterns = [];
   let ignoreAll = false;
   let installed = false;
+  let savedConsole = null;
   const LogBox = {
     ignoreLogs(patterns) {
       (patterns || []).forEach((p) => ignorePatterns.push(p));
@@ -141,8 +159,9 @@ function createRnComplete(deps) {
     install() {
       if (installed || typeof console === "undefined") return;
       installed = true;
+      savedConsole = { warn: console.warn, error: console.error };
       ["warn", "error"].forEach((level) => {
-        const orig = console[level];
+        const orig = savedConsole[level];
         console[level] = function () {
           const msg = Array.prototype.join.call(arguments, " ");
           if (!LogBox.shouldIgnore(msg)) orig.apply(console, arguments);
@@ -150,6 +169,11 @@ function createRnComplete(deps) {
       });
     },
     uninstall() {
+      if (savedConsole && typeof console !== "undefined") {
+        console.warn = savedConsole.warn;
+        console.error = savedConsole.error;
+      }
+      savedConsole = null;
       installed = false;
     },
     isInstalled() {
@@ -194,8 +218,16 @@ function createRnComplete(deps) {
   function DynamicColorIOS(spec) {
     if (!spec || typeof spec !== "object")
       throw loud("DynamicColorIOS requires {light, dark}");
-    const pick = scheme() === "dark" ? spec.dark : spec.light;
-    return pick != null ? pick : spec.light;
+    const dark = scheme() === "dark";
+    const hc = deps.isHighContrast && deps.isHighContrast();
+    const pick = hc
+      ? dark
+        ? spec.highContrastDark
+        : spec.highContrastLight
+      : dark
+        ? spec.dark
+        : spec.light;
+    return pick != null ? pick : dark ? spec.dark : spec.light;
   }
   const PLATFORM_COLORS = {
     label: { light: "#000000", dark: "#ffffff" },
@@ -206,6 +238,31 @@ function createRnComplete(deps) {
     systemRed: { light: "#ff3b30", dark: "#ff453a" },
     systemGreen: { light: "#34c759", dark: "#30d158" },
     separator: { light: "#3c3c434a", dark: "#54545899" },
+    tertiaryLabel: { light: "#3c3c434d", dark: "#ebebf54d" },
+    quaternaryLabel: { light: "#3c3c432e", dark: "#ebebf52e" },
+    placeholderText: { light: "#3c3c434d", dark: "#ebebf54d" },
+    tertiarySystemBackground: { light: "#ffffff", dark: "#2c2c2e" },
+    systemGroupedBackground: { light: "#f2f2f7", dark: "#000000" },
+    secondarySystemGroupedBackground: { light: "#ffffff", dark: "#1c1c1e" },
+    tertiarySystemGroupedBackground: { light: "#f2f2f7", dark: "#2c2c2e" },
+    systemFill: { light: "#78788033", dark: "#7878805c" },
+    secondarySystemFill: { light: "#78788029", dark: "#78788052" },
+    tertiarySystemFill: { light: "#7676801f", dark: "#7676803d" },
+    quaternarySystemFill: { light: "#74748014", dark: "#7676802e" },
+    systemGray: { light: "#8e8e93", dark: "#8e8e93" },
+    systemGray2: { light: "#aeaeb2", dark: "#636366" },
+    systemGray3: { light: "#c7c7cc", dark: "#48484a" },
+    systemGray4: { light: "#d1d1d6", dark: "#3a3a3c" },
+    systemGray5: { light: "#e5e5ea", dark: "#2c2c2e" },
+    systemGray6: { light: "#f2f2f7", dark: "#1c1c1e" },
+    systemOrange: { light: "#ff9500", dark: "#ff9f0a" },
+    systemYellow: { light: "#ffcc00", dark: "#ffd60a" },
+    systemTeal: { light: "#5ac8fa", dark: "#64d2ff" },
+    systemIndigo: { light: "#5856d6", dark: "#5e5ce6" },
+    systemPurple: { light: "#af52de", dark: "#bf5af2" },
+    systemPink: { light: "#ff2d55", dark: "#ff375f" },
+    link: { light: "#007aff", dark: "#0a84ff" },
+    opaqueSeparator: { light: "#c6c6c8", dark: "#38383a" },
   };
   function PlatformColor(name) {
     const entry = PLATFORM_COLORS[name];
@@ -241,10 +298,67 @@ function createRnComplete(deps) {
     }
     m = str.match(/^rgba?\(([^)]+)\)$/i);
     if (m) {
-      const parts = m[1].split(",").map((p) => parseFloat(p));
-      const a = parts.length > 3 ? Math.round(parts[3] * 255) : 255;
-      return ((a << 24) | (parts[0] << 16) | (parts[1] << 8) | parts[2]) >>> 0;
+      const raw = m[1].split(",").map((p) => p.trim());
+      const chan = (v) =>
+        v.endsWith("%") ? Math.round(parseFloat(v) * 2.55) : Math.round(parseFloat(v));
+      const a =
+        raw.length > 3
+          ? Math.round(
+              (raw[3].endsWith("%") ? parseFloat(raw[3]) / 100 : parseFloat(raw[3])) *
+                255,
+            )
+          : 255;
+      const clamp = (v) => Math.max(0, Math.min(255, v));
+      return (
+        ((clamp(a) << 24) |
+          (clamp(chan(raw[0])) << 16) |
+          (clamp(chan(raw[1])) << 8) |
+          clamp(chan(raw[2]))) >>>
+        0
+      );
     }
+    m = str.match(/^hsla?\(([^)]+)\)$/i);
+    if (m) {
+      const raw = m[1].split(",").map((p) => p.trim());
+      const h = (((parseFloat(raw[0]) % 360) + 360) % 360) / 360;
+      const s = Math.max(0, Math.min(1, parseFloat(raw[1]) / 100));
+      const l = Math.max(0, Math.min(1, parseFloat(raw[2]) / 100));
+      const a = raw.length > 3 ? Math.round(parseFloat(raw[3]) * 255) : 255;
+      const f = (n) => {
+        const k = (n + h * 12) % 12;
+        return Math.round(
+          255 * (l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1))),
+        );
+      };
+      return ((a << 24) | (f(0) << 16) | (f(8) << 8) | f(4)) >>> 0;
+    }
+    const NAMED = {
+      transparent: 0,
+      black: 0xff000000,
+      white: 0xffffffff,
+      red: 0xffff0000,
+      green: 0xff008000,
+      blue: 0xff0000ff,
+      yellow: 0xffffff00,
+      cyan: 0xff00ffff,
+      magenta: 0xffff00ff,
+      gray: 0xff808080,
+      grey: 0xff808080,
+      orange: 0xffffa500,
+      purple: 0xff800080,
+      pink: 0xffffc0cb,
+      brown: 0xffa52a2a,
+      lime: 0xff00ff00,
+      navy: 0xff000080,
+      teal: 0xff008080,
+      silver: 0xffc0c0c0,
+      maroon: 0xff800000,
+      olive: 0xff808000,
+      aqua: 0xff00ffff,
+      fuchsia: 0xffff00ff,
+    };
+    const named = NAMED[str.toLowerCase()];
+    if (named !== undefined) return named >>> 0;
     throw loud("processColor '" + str + "' — unparseable color");
   }
 
@@ -274,6 +388,22 @@ function createRnComplete(deps) {
     counterEvent(name, value) {
       if (tracing) trace.push({ type: "counter", name, value, t: Date.now() });
     },
+    measure(name, fn) {
+      Systrace.beginEvent(name);
+      try {
+        return fn();
+      } finally {
+        Systrace.endEvent();
+      }
+    },
+    async measureAsync(name, fn) {
+      Systrace.beginAsyncEvent(name, 0);
+      try {
+        return await fn();
+      } finally {
+        Systrace.endAsyncEvent(name, 0);
+      }
+    },
     _dump() {
       return trace.slice();
     },
@@ -285,35 +415,71 @@ function createRnComplete(deps) {
   // PushNotificationIOS: local notifications via host notify; remote
   // registration honestly rejects (no push service yet).
   const pushListeners = {};
+  const scheduledLocal = new Map();
+  let nextLocalId = 1;
+  let badgeNumber = 0;
+  function pushPermissions() {
+    const s = host();
+    let granted = !!(s && typeof s.notify === "function");
+    if (granted && typeof s.hasPermission === "function") {
+      try {
+        granted = s.hasPermission("notifications") === true;
+      } catch (e) {}
+    }
+    return { alert: granted, badge: granted, sound: granted };
+  }
   const PushNotificationIOS = {
     presentLocalNotification(details) {
       const s = host();
       if (!s || typeof s.notify !== "function")
         throw loud("PushNotificationIOS.presentLocalNotification — no host notify");
       s.notify(details.alertTitle || "Notification", details.alertBody || "");
+      if (typeof details.applicationIconBadgeNumber === "number")
+        badgeNumber = details.applicationIconBadgeNumber;
     },
     scheduleLocalNotification(details) {
       const when = details.fireDate
         ? new Date(details.fireDate).getTime() - Date.now()
         : 0;
-      const id = setTimeout(
-        () => PushNotificationIOS.presentLocalNotification(details),
+      const id = nextLocalId++;
+      const entry = { id, details, fireDate: details.fireDate || null, timer: null };
+      entry.timer = setTimeout(
+        () => {
+          scheduledLocal.delete(id);
+          PushNotificationIOS.presentLocalNotification(details);
+        },
         Math.max(0, when),
       );
+      if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
+      scheduledLocal.set(id, entry);
       return id;
     },
-    cancelAllLocalNotifications() {},
-    cancelLocalNotifications() {},
+    cancelAllLocalNotifications() {
+      scheduledLocal.forEach((e) => clearTimeout(e.timer));
+      scheduledLocal.clear();
+    },
+    cancelLocalNotifications(userInfo) {
+      const keys = Object.keys(userInfo || {});
+      Array.from(scheduledLocal.values()).forEach((e) => {
+        const info = (e.details && e.details.userInfo) || {};
+        if (keys.every((k) => info[k] === userInfo[k])) {
+          clearTimeout(e.timer);
+          scheduledLocal.delete(e.id);
+        }
+      });
+    },
     getScheduledLocalNotifications(cb) {
-      cb([]);
+      cb(Array.from(scheduledLocal.values()).map((e) => e.details));
     },
     requestPermissions() {
-      return Promise.resolve({ alert: true, badge: true, sound: true });
+      return Promise.resolve(pushPermissions());
     },
     checkPermissions(cb) {
-      cb({ alert: true, badge: true, sound: true });
+      cb(pushPermissions());
     },
-    abandonPermissions() {},
+    abandonPermissions() {
+      badgeNumber = 0;
+    },
     registerForRemoteNotifications() {
       return Promise.reject(
         loud("PushNotificationIOS remote registration — no SevynOS push service yet"),
@@ -329,9 +495,17 @@ function createRnComplete(deps) {
     getInitialNotification() {
       return Promise.resolve(null);
     },
-    setApplicationIconBadgeNumber() {},
+    setApplicationIconBadgeNumber(n) {
+      badgeNumber = Math.max(0, Math.floor(n) || 0);
+      const s = host();
+      if (s && typeof s.setStatus === "function") {
+        try {
+          s.setStatus("app.badge", String(badgeNumber));
+        } catch (e) {}
+      }
+    },
     getApplicationIconBadgeNumber(cb) {
-      cb(0);
+      cb(badgeNumber);
     },
     FetchResult: {
       NewData: "UIBackgroundFetchResultNewData",

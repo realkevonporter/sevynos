@@ -46,7 +46,8 @@ const RN_EXPORTS = {
   },
   Appearance: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "override + system scheme (host colorScheme/settings mode), change listeners notified on override and polled system flips; no host appearance event yet",
   },
   AssetRegistry: {
     status: "partial",
@@ -93,7 +94,7 @@ const RN_EXPORTS = {
   },
   DynamicColorIOS: {
     status: "partial",
-    limits: "resolves light/dark against live Appearance scheme",
+    limits: "resolves light/dark + high-contrast variants against live Appearance scheme",
   },
   Easing: {
     status: "real",
@@ -129,7 +130,8 @@ const RN_EXPORTS = {
   },
   InteractionManager: {
     status: "partial",
-    limits: "real handle queue, runAfterInteractions promise/cancel, deadline",
+    limits:
+      "real handle queue, runAfterInteractions promise/cancel, deadline, interactionStart/Complete listeners",
   },
   Keyboard: {
     status: "partial",
@@ -152,7 +154,8 @@ const RN_EXPORTS = {
   },
   LogBox: {
     status: "partial",
-    limits: "real ignore patterns/all, console install filter",
+    limits:
+      "real ignore patterns/all, console install filter with uninstall restoring console",
   },
   Modal: {
     status: "real",
@@ -199,7 +202,8 @@ const RN_EXPORTS = {
   },
   PlatformColor: {
     status: "partial",
-    limits: "SevynOS system color table resolved by scheme; unknown loud",
+    limits:
+      "expanded SevynOS system color table resolved by scheme; unknown loud; processColor hex/rgb/hsl/named",
   },
   Pressable: {
     status: "real",
@@ -211,7 +215,8 @@ const RN_EXPORTS = {
   },
   PushNotificationIOS: {
     status: "partial",
-    limits: "local via host notify + permissions; remote registration rejects loud (no push service)",
+    limits:
+      "local via host notify, scheduled registry + cancel by userInfo, badge state, honest permissions; remote registration rejects loud (no push service)",
   },
   ReactNativeVersion: {
     status: "real",
@@ -229,7 +234,7 @@ const RN_EXPORTS = {
   SafeAreaView: {
     status: "partial",
     limits:
-      "P1 both shim copies: host Sevyn.safeAreaInsets truth table (window mode), edges/mode padding/margin; insets refresh on re-render, no live subscription (single host metrics slot owned by safe-area-context); Fabric SafeAreaView descriptor mounts as plain view",
+      "P1 both shim copies: host Sevyn.safeAreaInsets truth table (window mode), edges/mode padding/margin; live host metrics subscription in provider, SafeAreaView and hooks; Fabric SafeAreaView descriptor mounts as plain view",
   },
   ScrollView: {
     status: "real",
@@ -264,7 +269,8 @@ const RN_EXPORTS = {
   },
   Systrace: {
     status: "partial",
-    limits: "real in-memory trace ring begin/end/async/counter + dump",
+    limits:
+      "real in-memory trace ring begin/end/async/counter/measure/measureAsync + dump",
   },
   Text: {
     status: "partial",
