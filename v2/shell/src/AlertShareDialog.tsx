@@ -136,6 +136,8 @@ export interface AlertRequest {
   buttons?: AlertButtonRequest[];
   type?: string;
   defaultValue?: string;
+  keyboardType?: string;
+  userInterfaceStyle?: string;
 }
 
 export interface ShareRequest {
@@ -192,6 +194,20 @@ export function AlertShareDialog(props: AlertShareDialogProps): React.ReactEleme
     }
   });
   const [value, setValue] = React.useState<string>(request.defaultValue || "");
+  const [login, setLogin] = React.useState<string>("");
+  const filterKeyboard = (text: string): string => {
+    switch (request.keyboardType) {
+      case "number-pad":
+      case "numeric":
+        return text.replace(/[^0-9]/g, "");
+      case "decimal-pad":
+        return text.replace(/[^0-9.]/g, "");
+      case "phone-pad":
+        return text.replace(/[^0-9+*#\-() ]/g, "");
+      default:
+        return text;
+    }
+  };
   const [error, setError] = React.useState<string>("");
   const [answering, setAnswering] = React.useState<boolean>(false);
 
@@ -326,7 +342,8 @@ export function AlertShareDialog(props: AlertShareDialogProps): React.ReactEleme
         ? "destructive"
         : "default") as DialogButtonKind,
     disabled: !!b.disabled || answering,
-    onPress: () => answer({ index, value: isPrompt ? value : "" }),
+    onPress: () =>
+      answer({ index, value: isPrompt ? value : "", login: isPrompt ? login : "" }),
   }));
   return (
     <DialogShell mode={mode} bare>
@@ -336,13 +353,34 @@ export function AlertShareDialog(props: AlertShareDialogProps): React.ReactEleme
           <DialogMessage mode={mode}>{request.message}</DialogMessage>
         </View>
       ) : null}
+      {request.type === "login-password" ? (
+        <TextInput
+          testID="alert-login-input"
+          value={login}
+          onChangeText={setLogin}
+          placeholder="Login"
+          autoFocus
+          style={{
+            height: 36,
+            backgroundColor: palette.sunken,
+            borderRadius: tokens.radii.input,
+            paddingLeft: 12,
+            paddingRight: 12,
+            marginTop: 12,
+            ...typeStyle("body"),
+            color: palette.textPrimary,
+          }}
+        />
+      ) : null}
       {isPrompt ? (
         <TextInput
           testID="alert-input"
           value={value}
-          onChangeText={setValue}
+          onChangeText={(t: string) => setValue(filterKeyboard(t))}
+          keyboardType={request.keyboardType}
+          placeholder={request.type === "login-password" ? "Password" : undefined}
           secureTextEntry={secure}
-          autoFocus
+          autoFocus={request.type !== "login-password"}
           style={{
             height: 36,
             backgroundColor: palette.sunken,

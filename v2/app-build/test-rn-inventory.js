@@ -215,6 +215,7 @@ async function main() {
   check("P3 exports present on esbuild surface", () => {
     for (const name of [
       "AccessibilityInfo",
+      "ActionSheetIOS",
       "LayoutAnimation",
       "Vibration",
       "ToastAndroid",
@@ -324,15 +325,29 @@ async function main() {
         await new Promise((r) => setTimeout(r, 600));
         assert.deepEqual(
           events.map(([t]) => t),
-          ["keyboardWillShow", "keyboardDidShow"],
+          [
+            "keyboardWillChangeFrame",
+            "keyboardWillShow",
+            "keyboardDidShow",
+            "keyboardDidChangeFrame",
+          ],
         );
-        assert.equal(events[1][1].endCoordinates.height, 300);
+        assert.equal(events[2][1].endCoordinates.height, 300);
         globalThis.Sevyn.keyboardVisible = false;
         globalThis.Sevyn.keyboardHeight = 0;
         await new Promise((r) => setTimeout(r, 600));
         assert.deepEqual(
           events.map(([t]) => t),
-          ["keyboardWillShow", "keyboardDidShow", "keyboardWillHide", "keyboardDidHide"],
+          [
+            "keyboardWillChangeFrame",
+            "keyboardWillShow",
+            "keyboardDidShow",
+            "keyboardDidChangeFrame",
+            "keyboardWillChangeFrame",
+            "keyboardWillHide",
+            "keyboardDidHide",
+            "keyboardDidChangeFrame",
+          ],
         );
       } finally {
         mod.removeListeners(1);

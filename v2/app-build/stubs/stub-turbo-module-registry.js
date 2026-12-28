@@ -325,15 +325,21 @@ function makeKeyboardObserverModule() {
       trackedVisible = nowVisible;
       trackedHeight = nowVisible && nowMetrics ? nowMetrics.height : 0;
       if (nowVisible) {
+        emit("keyboardWillChangeFrame", nowMetrics);
         emit("keyboardWillShow", nowMetrics);
         emit("keyboardDidShow", nowMetrics);
+        emit("keyboardDidChangeFrame", nowMetrics);
       } else {
+        emit("keyboardWillChangeFrame", null);
         emit("keyboardWillHide", null);
         emit("keyboardDidHide", null);
+        emit("keyboardDidChangeFrame", null);
       }
     } else if (nowVisible && nowMetrics && nowMetrics.height !== trackedHeight) {
       trackedHeight = nowMetrics.height;
+      emit("keyboardWillChangeFrame", nowMetrics);
       emit("keyboardDidShow", nowMetrics);
+      emit("keyboardDidChangeFrame", nowMetrics);
     }
   }
   const mod = {
@@ -648,6 +654,7 @@ function makeAlertManagerModule() {
         buttons: buttons.length > 0 ? buttons : [{ text: "OK" }],
         type: a.type || "default",
         defaultValue: a.defaultValue == null ? "" : String(a.defaultValue),
+        keyboardType: a.keyboardType || undefined,
       }).then(
         (answer) => {
           if (typeof callback !== "function") return;
@@ -835,11 +842,25 @@ function makeLinkingManagerModule() {
   });
 }
 let p1AppStateModule = null;
+let systemCompleteModule = null;
 function makeAppStateModule() {
   let listenerCount = 0;
   let timer = null;
   let tracked = null;
+  let memorySeen = null;
   function poll() {
+    const h = p1Host();
+    const mem =
+      h && typeof h.memoryWarningCount === "number"
+        ? h.memoryWarningCount
+        : h && h.memoryWarning === true
+          ? 1
+          : 0;
+    if (memorySeen === null) memorySeen = mem;
+    else if (mem !== memorySeen) {
+      memorySeen = mem;
+      p1Emit("memoryWarning", {});
+    }
     const now = p1AppStateCurrent();
     if (tracked === null) {
       tracked = now;
@@ -973,6 +994,76 @@ function specialModule(name) {
   if (name === "ShareModule") {
     if (!p1ShareModule) p1ShareModule = makeShareModule();
     return p1ShareModule;
+  }
+  if (
+    name === "DevMenu" ||
+    name === "DevSettings" ||
+    name === "SettingsManager" ||
+    name === "PushNotificationManager"
+  ) {
+    if (!systemCompleteModule) {
+      systemCompleteModule = require("./rn-complete.js").createRnComplete({
+        presentDialog: (kind, payload) => p1PresentDialog(kind, payload),
+      });
+    }
+    const c = systemCompleteModule;
+    if (name === "DevMenu")
+      return p1Special({
+        show: () => c.DevMenu.show(),
+        addListener: () => ({ remove() {} }),
+        removeListeners: () => {},
+        getConstants: () => ({}),
+      });
+    if (name === "DevSettings")
+      return p1Special({
+        addMenuItem: (title) =>
+          c.DevSettings.addMenuItem(title, () => {
+            p1Emit("didPressMenuItem", { title });
+          }),
+        reload: () => c.DevSettings.reload(),
+        reloadWithReason: () => c.DevSettings.reload(),
+        onFastRefresh: () => c.DevSettings.onFastRefresh(),
+        addListener: () => ({ remove() {} }),
+        removeListeners: () => {},
+        getConstants: () => ({}),
+      });
+    if (name === "SettingsManager")
+      return p1Special({
+        getConstants: () => ({ settings: c.Settings._dump() }),
+        setValues: (values) => c.Settings.set(values || {}),
+        deleteValues: (keys) => {
+          const cleared = {};
+          (keys || []).forEach((k) => {
+            cleared[k] = undefined;
+          });
+          c.Settings.set(cleared);
+        },
+        addListener: () => ({ remove() {} }),
+        removeListeners: () => {},
+      });
+    return p1Special({
+      presentLocalNotification: (d) => c.PushNotificationIOS.presentLocalNotification(d),
+      scheduleLocalNotification: (d) =>
+        c.PushNotificationIOS.scheduleLocalNotification(d),
+      cancelAllLocalNotifications: () =>
+        c.PushNotificationIOS.cancelAllLocalNotifications(),
+      cancelLocalNotifications: (u) => c.PushNotificationIOS.cancelLocalNotifications(u),
+      getScheduledLocalNotifications: (cb) =>
+        c.PushNotificationIOS.getScheduledLocalNotifications(cb),
+      requestPermissions: () => c.PushNotificationIOS.requestPermissions(),
+      checkPermissions: (cb) => c.PushNotificationIOS.checkPermissions(cb),
+      abandonPermissions: () => c.PushNotificationIOS.abandonPermissions(),
+      registerForRemoteNotifications: () =>
+        c.PushNotificationIOS.registerForRemoteNotifications(),
+      getInitialNotification: () => c.PushNotificationIOS.getInitialNotification(),
+      setApplicationIconBadgeNumber: (n) =>
+        c.PushNotificationIOS.setApplicationIconBadgeNumber(n),
+      getApplicationIconBadgeNumber: (cb) =>
+        c.PushNotificationIOS.getApplicationIconBadgeNumber(cb),
+      addListener: () => ({ remove() {} }),
+      removeListeners: () => {},
+      getConstants: () => ({}),
+    });
   }
   if (name === "LinkingManager") {
     if (!p1LinkingModule) p1LinkingModule = makeLinkingManagerModule();

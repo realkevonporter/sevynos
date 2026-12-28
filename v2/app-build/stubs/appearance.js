@@ -104,8 +104,25 @@ function nativeAppearanceModule() {
     // RCTDeviceEventEmitter, which has no host emitter here), and
     // setColorScheme already updates the vendored cache directly,
     // so these only need to exist and never throw.
-    addListener: () => {},
-    removeListeners: () => {},
+    addListener: () => {
+      // Fabric vendored Appearance listens on the device emitter
+      // for appearanceChanged; forward real scheme changes there.
+      if (!mod._sub) {
+        mod._sub = addChangeListener((prefs) => {
+          try {
+            const emitter = globalThis.__rctDeviceEventEmitter;
+            if (emitter && typeof emitter.emit === "function")
+              emitter.emit("appearanceChanged", prefs);
+          } catch {}
+        });
+      }
+    },
+    removeListeners: () => {
+      if (mod._sub) {
+        mod._sub.remove();
+        mod._sub = null;
+      }
+    },
   };
   Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
   Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });

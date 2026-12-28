@@ -23,6 +23,8 @@ const p3 = require("./rn-p3.js");
 const rnCoreLib = require("./rn-core.js");
 const rnComplete = require("./rn-complete.js").createRnComplete({
   getColorScheme: () => Appearance.getColorScheme(),
+  isHighContrast: () => p3.accessibilityState().highContrast,
+  presentDialog: (kind, payload) => p1PresentDialog(kind, payload),
 });
 // RN unstable virtual-collection exports (Track 4): shared
 // rn-virtual.js, byte-identical in both copies.
@@ -907,6 +909,9 @@ const Alert = {
       buttons: buttonDefs,
       type: type || "default",
       defaultValue: defaultValue == null ? "" : String(defaultValue),
+      keyboardType: keyboardType || undefined,
+      userInterfaceStyle:
+        options && options.userInterfaceStyle ? options.userInterfaceStyle : undefined,
     }).then(
       (answer) => {
         if (answer === null) {
@@ -1099,6 +1104,67 @@ const Share = {
     });
   },
 };
+// ActionSheetIOS (RN system track): options sheet rides the same
+// system dialog as Alert (cancel/destructive/disabled honoured);
+// share sheet rides Share. Dismissal reports the cancel index,
+// never a fabricated choice.
+const ActionSheetIOS = {
+  showActionSheetWithOptions: (options, callback) => {
+    const o = options || {};
+    const labels = Array.isArray(o.options) ? o.options : [];
+    const destructive = new Set(
+      o.destructiveButtonIndices ||
+        (typeof o.destructiveButtonIndex === "number" ? [o.destructiveButtonIndex] : []),
+    );
+    const disabled = new Set(o.disabledButtonIndices || []);
+    p1PresentDialog("alert", {
+      title: o.title == null ? "" : String(o.title),
+      message: o.message == null ? "" : String(o.message),
+      buttons: labels.map((label, i) => ({
+        text: String(label),
+        style:
+          o.cancelButtonIndex === i
+            ? "cancel"
+            : destructive.has(i)
+              ? "destructive"
+              : undefined,
+        disabled: disabled.has(i),
+      })),
+      type: "default",
+      userInterfaceStyle: o.userInterfaceStyle || undefined,
+    }).then(
+      (answer) => {
+        if (typeof callback !== "function") return;
+        if (answer === null) {
+          callback(typeof o.cancelButtonIndex === "number" ? o.cancelButtonIndex : -1);
+          return;
+        }
+        callback(answer.index);
+      },
+      (error) => {
+        if (typeof console !== "undefined" && console.error)
+          console.error("[SevynOS] ActionSheet not shown: " + error.message);
+      },
+    );
+  },
+  showShareActionSheetWithOptions: (options, failureCallback, successCallback) => {
+    Share.share(options || {}, options || {}).then(
+      (result) => {
+        if (typeof successCallback === "function")
+          successCallback(result.action === "sharedAction", result.activityType);
+      },
+      (error) => {
+        if (typeof failureCallback === "function")
+          failureCallback({
+            domain: "SevynOS",
+            code: error.code || "ERR_SEVYNOS_SHARE",
+            message: error.message,
+          });
+      },
+    );
+  },
+  dismissActionSheet: () => {},
+};
 const appStateListeners = {
   change: new Set(),
   focus: new Set(),
@@ -1122,7 +1188,20 @@ function appStateEmit(type, arg) {
     } catch {}
   });
 }
+let appStateMemorySeen = null;
 function pollAppState() {
+  const h = p1Host();
+  const mem =
+    h && typeof h.memoryWarningCount === "number"
+      ? h.memoryWarningCount
+      : h && h.memoryWarning === true
+        ? 1
+        : 0;
+  if (appStateMemorySeen === null) appStateMemorySeen = mem;
+  else if (mem !== appStateMemorySeen) {
+    appStateMemorySeen = mem;
+    appStateEmit("memoryWarning");
+  }
   const now = p1AppStateCurrent();
   if (appStateTracked === null) {
     appStateTracked = now;
@@ -1193,6 +1272,8 @@ const KEYBOARD_EVENTS = [
   "keyboardDidShow",
   "keyboardWillHide",
   "keyboardDidHide",
+  "keyboardWillChangeFrame",
+  "keyboardDidChangeFrame",
 ];
 const keyboardListeners = new Map();
 let keyboardTimer = null;
@@ -1256,11 +1337,15 @@ function keyboardTransition(visible, metrics) {
   keyboardTrackedVisible = visible;
   keyboardTrackedHeight = visible && metrics ? metrics.height : 0;
   if (visible) {
+    keyboardEmit("keyboardWillChangeFrame", metrics);
     keyboardEmit("keyboardWillShow", metrics);
     keyboardEmit("keyboardDidShow", metrics);
+    keyboardEmit("keyboardDidChangeFrame", metrics);
   } else {
+    keyboardEmit("keyboardWillChangeFrame", metrics);
     keyboardEmit("keyboardWillHide", metrics);
     keyboardEmit("keyboardDidHide", metrics);
+    keyboardEmit("keyboardDidChangeFrame", metrics);
   }
 }
 function pollKeyboard() {
@@ -1269,9 +1354,11 @@ function pollKeyboard() {
   if (visible !== keyboardTrackedVisible) {
     keyboardTransition(visible, metrics);
   } else if (visible && metrics && metrics.height !== keyboardTrackedHeight) {
-    // Frame change while visible: RN re-fires DidShow.
+    // Frame change while visible: RN re-fires DidShow + changeFrame.
     keyboardTrackedHeight = metrics.height;
+    keyboardEmit("keyboardWillChangeFrame", metrics);
     keyboardEmit("keyboardDidShow", metrics);
+    keyboardEmit("keyboardDidChangeFrame", metrics);
   }
 }
 function keyboardListenerCount() {
@@ -1332,7 +1419,18 @@ const Keyboard = {
     if (!Keyboard.isVisible()) return undefined;
     return keyboardHostMetrics() || undefined;
   },
-  scheduleLayoutAnimation() {},
+  scheduleLayoutAnimation(event) {
+    const e = event || {};
+    if (typeof e.duration === "number" && e.duration !== 0) {
+      LayoutAnimation.configureNext({
+        duration: e.duration,
+        update: {
+          duration: e.duration,
+          type: (e.easing && LayoutAnimation.Types[e.easing]) || "keyboard",
+        },
+      });
+    }
+  },
 };
 
 // StatusBar (RN P2): renders null, records the requested state,
@@ -1349,6 +1447,7 @@ const statusBarState = {
   hidden: false,
   translucent: false,
   networkActivityIndicatorVisible: false,
+  animated: false,
 };
 const statusBarStack = [];
 function applyStatusBar(patch) {
@@ -1367,6 +1466,7 @@ function applyStatusBar(patch) {
       "statusBar.networkActivityIndicatorVisible",
       statusBarState.networkActivityIndicatorVisible ? "true" : "false",
     ],
+    ["statusBar.animated", statusBarState.animated ? "true" : "false"],
   ];
   for (const [key, value] of entries) {
     try {
@@ -1384,6 +1484,7 @@ function StatusBar(props) {
     if (p.translucent !== undefined) patch.translucent = !!p.translucent;
     if (p.networkActivityIndicatorVisible !== undefined)
       patch.networkActivityIndicatorVisible = !!p.networkActivityIndicatorVisible;
+    if (p.animated !== undefined) patch.animated = !!p.animated;
     if (!Object.keys(patch).length) return undefined;
     const entry = StatusBar.pushStackEntry(patch);
     return () => StatusBar.popStackEntry(entry);
@@ -1393,6 +1494,7 @@ function StatusBar(props) {
     p.hidden,
     p.translucent,
     p.networkActivityIndicatorVisible,
+    p.animated,
   ]);
   return null;
 }
@@ -1401,7 +1503,7 @@ StatusBar.setBarStyle = (style, animated) =>
 StatusBar.setBackgroundColor = (color, animated) =>
   applyStatusBar({ backgroundColor: color, animated: !!animated });
 StatusBar.setHidden = (hidden, animation) =>
-  applyStatusBar({ hidden: !!hidden, hiddenAnimation: animation || "none" });
+  applyStatusBar({ hidden: !!hidden, hiddenAnimation: animation || "none", animated: !!animation });
 StatusBar.setTranslucent = (translucent) =>
   applyStatusBar({ translucent: !!translucent });
 StatusBar.setNetworkActivityIndicatorVisible = (visible) =>
@@ -1422,6 +1524,7 @@ StatusBar.popStackEntry = (entry) => {
     hidden: false,
     translucent: false,
     networkActivityIndicatorVisible: false,
+    animated: false,
   };
   for (const e of statusBarStack) Object.assign(next, e);
   applyStatusBar(next);
@@ -1437,6 +1540,7 @@ StatusBar.replaceStackEntry = (entry, props) => {
     hidden: false,
     translucent: false,
     networkActivityIndicatorVisible: false,
+    animated: false,
   };
   for (const e of statusBarStack) Object.assign(merged, e);
   applyStatusBar(merged);
@@ -2372,6 +2476,7 @@ const exportsObj = {
   UIManager,
   findNodeHandle,
   Alert,
+  ActionSheetIOS,
   Linking,
   Share,
   BackHandler,
