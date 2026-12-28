@@ -506,8 +506,9 @@ const TURBO_SPECS = {
     limits: "Track 3: getConstants live Dimensions window/screen",
   },
   ExceptionsManager: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "real",
+    limits:
+      "reportException/reportFatal/reportSoft log message+stack via Sevyn.log; dismissRedbox no-op (no redbox surface)",
   },
   FileReaderModule: {
     status: "loud-unsupported",
@@ -598,8 +599,9 @@ const TURBO_SPECS = {
       "Track 3: host maps commands module passthrough shape-validated; absent off-host loud proxy, no JS maps implementation",
   },
   SourceCode: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "real",
+    limits:
+      "getConstants scriptURL host bundle URL or sevyn://bundle/app.hbc (non-http, no dev server; resolveAssetSource uses AssetRegistry)",
   },
   StatusBarManager: {
     status: "partial",
@@ -608,7 +610,8 @@ const TURBO_SPECS = {
   },
   ToastAndroid: {
     status: "real",
-    limits: "Track R: shell toast pill positioned by gravity + offsets, SHORT/LONG, transient",
+    limits:
+      "Track R: shell toast pill positioned by gravity + offsets, SHORT/LONG, transient",
   },
   UIManager: {
     status: "real",

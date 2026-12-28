@@ -364,6 +364,29 @@ async function main() {
     assert.equal(nativeModule.default.Appearance.getColorScheme(), "light");
   });
 
+  // --- SourceCode/ExceptionsManager: eager getEnforcing at load -------
+  // Vendored resolveAssetSource (via Image) and the fatal-error
+  // handler getEnforcing these at module load; loud-unsupported
+  // killed Tokrah build44 at startup with a double fault.
+  check("SourceCode getConstants scriptURL non-http", () => {
+    const sc = registry.getEnforcing("SourceCode");
+    const url = sc.getConstants().scriptURL;
+    assert.equal(typeof url, "string");
+    assert.ok(!/^https?:/.test(url), "no fake dev server: " + url);
+  });
+  check("ExceptionsManager reports without throwing", () => {
+    const em = registry.getEnforcing("ExceptionsManager");
+    em.reportException({
+      message: "boom",
+      stack: [{ methodName: "f", file: "a.js", lineNumber: 1, column: 2 }],
+      id: 1,
+      isFatal: true,
+    });
+    em.reportFatalException("boom", [], 2);
+    em.reportSoftException("soft", [], 3);
+    em.dismissRedbox();
+  });
+
   console.log(`\n${passed} passed`);
 }
 
