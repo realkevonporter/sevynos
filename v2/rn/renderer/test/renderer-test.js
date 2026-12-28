@@ -4514,6 +4514,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(top.every((o) => o.h === 2) && bottom.every((o) => o.h === 4));
   });
 
+  // ---- paint: inset boxShadow + Image tint/blur -------------
+  renderer.update(h("View",{style:{width:400,height:300,backgroundColor:"#000000"}},
+    h("View",{style:{width:120,height:60,backgroundColor:"#222222",boxShadow:[{offsetX:2,offsetY:3,blurRadius:6,spreadDistance:1,color:"#ff0000",inset:true}]}}),
+    h("Image",{source:{uri:"/tmp/x.png"},tintColor:"#00ff00",blurRadius:4,style:{width:40,height:40}})));
+  check("paint inset shadow rings + image tint/blur ops",()=>{
+    const ops=lastPresent().ops;
+    const rings=ops.filter(o=>o.type==="rect"&&o.strokeColor&&String(o.strokeColor).startsWith("#ff0000"));
+    assert.ok(rings.length>=2,"inset rings "+rings.length);
+    const card=ops.find(o=>o.type==="rect"&&o.color==="#222222");
+    assert.ok(ops.indexOf(rings[0])>ops.indexOf(card),"inset above bg");
+    const img=ops.find(o=>o.type==="image");
+    assert.equal(img.tintColor,"#00ff00"); assert.equal(img.imageBlurRadius,4);
+  });
+
   // ---- P1 RefreshControl pull gesture -----------------------
   {
     let refreshes = 0;

@@ -1231,6 +1231,7 @@ const statusBarState = {
   translucent: false,
   networkActivityIndicatorVisible: false,
 };
+const statusBarStack = [];
 function applyStatusBar(patch) {
   Object.assign(statusBarState, patch);
   const h = p2Host();
@@ -1264,7 +1265,9 @@ function StatusBar(props) {
     if (p.translucent !== undefined) patch.translucent = !!p.translucent;
     if (p.networkActivityIndicatorVisible !== undefined)
       patch.networkActivityIndicatorVisible = !!p.networkActivityIndicatorVisible;
-    if (Object.keys(patch).length > 0) applyStatusBar(patch);
+    if (!Object.keys(patch).length) return undefined;
+    const entry = StatusBar.pushStackEntry(patch);
+    return () => StatusBar.popStackEntry(entry);
   }, [
     p.barStyle,
     p.backgroundColor,
@@ -1281,6 +1284,42 @@ StatusBar.setTranslucent = (translucent) =>
   applyStatusBar({ translucent: !!translucent });
 StatusBar.setNetworkActivityIndicatorVisible = (visible) =>
   applyStatusBar({ networkActivityIndicatorVisible: !!visible });
+StatusBar.pushStackEntry = (props) => {
+  const entry = { ...(props || {}) };
+  statusBarStack.push(entry);
+  applyStatusBar(entry);
+  return entry;
+};
+StatusBar.popStackEntry = (entry) => {
+  const i = statusBarStack.indexOf(entry);
+  if (i >= 0) statusBarStack.splice(i, 1);
+  // Recompute from defaults + remaining stack (RN semantics).
+  const next = {
+    barStyle: "default",
+    backgroundColor: undefined,
+    hidden: false,
+    translucent: false,
+    networkActivityIndicatorVisible: false,
+  };
+  for (const e of statusBarStack) Object.assign(next, e);
+  applyStatusBar(next);
+};
+StatusBar.replaceStackEntry = (entry, props) => {
+  const next = { ...(props || {}) };
+  const i = statusBarStack.indexOf(entry);
+  if (i >= 0) statusBarStack[i] = next;
+  else statusBarStack.push(next);
+  const merged = {
+    barStyle: "default",
+    backgroundColor: undefined,
+    hidden: false,
+    translucent: false,
+    networkActivityIndicatorVisible: false,
+  };
+  for (const e of statusBarStack) Object.assign(merged, e);
+  applyStatusBar(merged);
+  return next;
+};
 Object.defineProperty(StatusBar, "currentHeight", {
   enumerable: true,
   get() {

@@ -214,6 +214,12 @@ struct DrawOp {
   // both so older consumers keep painting cover correctly.
   int imageFit = 0;
   float imagePosX = 0.5f, imagePosY = 0.5f;
+  // RN Image tintColor / blurRadius: tint replaces RGB (alpha is
+  // image alpha x tint alpha); blur is gaussian-ish radius in
+  // destination px, sampled in both painters.
+  bool hasImageTint = false;
+  uint32_t imageTint = 0xffffffff;
+  float imageBlurRadius = 0;
   // LiveImage: the live camera frame from camd's shared-memory
   // framebuffer (v2/camera/camera-frame.h). The painter reads the
   // current frame at paint time from the segment — the asset is the

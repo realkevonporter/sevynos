@@ -8,21 +8,43 @@
 // anything !== "light" as dark while the feed treats undefined as
 // light — black transparent header over a white feed.
 //
-// SevynOS has no system dark-mode signal reaching apps yet, so the
-// system scheme is "light" (matching the reconciler shim's long-
-// standing Appearance). An app override via setColorScheme("dark" |
+// System scheme: Sevyn.colorScheme when host publishes it, else
+// `sevyn settings get mode` (shell theme source), else "light".
+// An app override via setColorScheme("dark" |
 // "light") is honoured and reachable; "auto" / "unspecified" clears
 // it back to the system scheme. Both registry stubs and the
 // reconciler react-native shim share this one state so every path
 // agrees on the scheme.
 "use strict";
 
+let systemScheme = "light";
+let systemCheckedAt = 0;
+function refreshSystemScheme() {
+  const now = Date.now();
+  if (!globalThis.Sevyn) {
+    systemScheme = "light";
+    return systemScheme;
+  }
+  if (now - systemCheckedAt < 2000) return systemScheme;
+  systemCheckedAt = now;
+  try {
+    const h = globalThis.Sevyn;
+    if (!h) systemScheme = "light";
+    if (h && (h.colorScheme === "dark" || h.colorScheme === "light"))
+      systemScheme = h.colorScheme;
+    else if (h && typeof h.exec === "function") {
+      const m = String(h.exec("sevyn settings get mode")).match(/mode=(dark|light)/);
+      if (m) systemScheme = m[1];
+    }
+  } catch {}
+  return systemScheme;
+}
 const SYSTEM_COLOR_SCHEME = "light";
 let override = null;
 const listeners = new Set();
 
 function getColorScheme() {
-  return override || SYSTEM_COLOR_SCHEME;
+  return override || refreshSystemScheme();
 }
 
 function setColorScheme(colorScheme) {

@@ -2067,12 +2067,32 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
           b += ws[k] * ps[k][2] * pa;
         }
       }
+      if (op.imageBlurRadius > 0) {
+        // RN blurRadius: 5x5 gaussian taps in source space, radius
+        // converted from destination px. Premultiplied like above.
+        float brx = op.imageBlurRadius * srcW / std::max(1.0f, fr.dstW);
+        float bry = op.imageBlurRadius * srcH / std::max(1.0f, fr.dstH);
+        float ba=0,br=0,bg=0,bb=0,wsum=0;
+        for(int j=-2;j<=2;j++) for(int i=-2;i<=2;i++){
+          float gw=expf(-(float)(i*i+j*j)/2.0f);
+          const uint8_t* px=texel((int)lroundf(sx+i*brx/2),(int)lroundf(sy+j*bry/2));
+          float pa=px[3]/255.0f; wsum+=gw; ba+=gw*pa; br+=gw*px[0]*pa; bg+=gw*px[1]*pa; bb+=gw*px[2]*pa;
+        }
+        a=ba/wsum; r=br/wsum; g=bg/wsum; b=bb/wsum;
+      }
       if (a <= 0.001f)
         continue;
       uint8_t cr = (uint8_t)std::min(255.0f, r / a + 0.5f);
       uint8_t cg = (uint8_t)std::min(255.0f, g / a + 0.5f);
       uint8_t cb = (uint8_t)std::min(255.0f, b / a + 0.5f);
-      uint8_t ca = (uint8_t)std::min(255.0f, a * 255.0f * op.opacity + 0.5f);
+      float tintAlpha = 1.0f;
+      if (op.hasImageTint) {
+        cr = (op.imageTint >> 24) & 0xff;
+        cg = (op.imageTint >> 16) & 0xff;
+        cb = (op.imageTint >> 8) & 0xff;
+        tintAlpha = (op.imageTint & 0xff) / 255.0f;
+      }
+      uint8_t ca = (uint8_t)std::min(255.0f, a * 255.0f * op.opacity * tintAlpha + 0.5f);
       uint32_t color = ((uint32_t)cr << 24) | ((uint32_t)cg << 16) |
                        ((uint32_t)cb << 8) | ca;
       // borderRadius on the Image (op.radius): mask the blit to
