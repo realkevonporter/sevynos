@@ -2254,6 +2254,7 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.text = jsString(rt, jsProp(rt, o, "text"));
       op.fontSize = num("fontSize", 13);
       op.fontBold = jsBool(rt, jsProp(rt, o, "bold"), false);
+      op.fontItalic = jsBool(rt, jsProp(rt, o, "italic"), false);
       // 0 = the legacy 1.25 x size factor (the painter's fallback);
       // the renderer always sends the resolved line height.
       op.lineHeight = num("lineHeight", 0);

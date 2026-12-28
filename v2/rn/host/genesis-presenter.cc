@@ -859,7 +859,8 @@ void GenesisPresenter::clearAtlas() {
 
 bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
                                  bool mono, const std::string& family,
-                                 int phase, Painter& textSource,
+                                 int phase, bool italic,
+                                 Painter& textSource,
                                  float& u0, float& v0, float& u1,
                                  float& v1, int& w, int& h,
                                  int& bitmapLeft, int& bitmapTop,
@@ -870,6 +871,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
   // atlas entry.
   uint64_t key = ((uint64_t)(bold ? 1 : 0) << 56) |
       ((uint64_t)(mono ? 1 : 0) << 57) |
+      ((uint64_t)(italic ? 1 : 0) << 62) |
       ((uint64_t)(phase & 0xF) << 58) |
       ((uint64_t)(uint32_t)ceilf(size) << 32) | cp;
   for (auto& e : atlas_) {
@@ -890,7 +892,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
     }
   }
   const Painter::GlyphBitmap* g =
-      textSource.glyphBitmap(cp, size, bold, mono, family, phase);
+      textSource.glyphBitmap(cp, size, bold, mono, family, phase, italic);
   if (!g)
     return false;
   advance26 = g->advance26;
@@ -1504,7 +1506,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             bool colorGlyph = false;
             bool lcdGlyph = false;
             if (!atlasGlyph(cp, op.fontSize, op.fontBold, op.fontMono,
-                            op.fontFamily, phase, textSource, u0, v0, u1,
+                            op.fontFamily, phase, op.fontItalic,
+                            textSource, u0, v0, u1,
                             v1, gw, gh, bl, bt, adv26, colorGlyph,
                             lcdGlyph))
               continue;

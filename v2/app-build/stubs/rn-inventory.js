@@ -269,7 +269,7 @@ const RN_EXPORTS = {
   Text: {
     status: "partial",
     limits:
-      "P1 nested runs paint per-run (inherited font props, decoration rects) + textAlign center/right/justify in R and Fabric Paragraph; italic has no host face (upright), inline View/Image in paragraph not laid out",
+      "P1 nested runs paint per-run (inherited font props, decoration rects) + textAlign center/right/justify in R and Fabric Paragraph; italic/oblique synthetic-oblique host shear (R + Fabric), inline View/Image boxes in paragraph line (R; Fabric attachment zero-size)",
   },
   TextInput: {
     status: "real",

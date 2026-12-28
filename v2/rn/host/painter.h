@@ -115,7 +115,7 @@ class Painter {
   const GlyphBitmap* glyphBitmap(uint32_t cp, float size, bool bold,
                                  bool mono = false,
                                  const std::string& family = "",
-                                 int phase = 0);
+                                 int phase = 0, bool italic = false);
   struct ImagePixels {
     int w = 0, h = 0;
     const uint8_t* rgba = nullptr; // w*h*4 straight-alpha RGBA bytes
@@ -354,7 +354,8 @@ class Painter {
   // phase 0 — the fractional advance does not depend on phase.
   const Glyph* glyphFor(uint32_t cp, float size, bool bold,
                         bool mono = false,
-                        const std::string& family = "", int phase = 0);
+                        const std::string& family = "", int phase = 0,
+                        bool italic = false);
   // Load one glyph from an outline face as a coverage (monochrome)
   // glyph, setting the face's pixel size when it changed. Shared by
   // the DejaVu branch and the registered-family (icon) branch — icon
@@ -363,7 +364,8 @@ class Painter {
   // (phase*64/3 in 26.6 units), then renders FT_RENDER_MODE_LCD —
   // the bitmap is per-channel subpixel coverage, not grayscale.
   // Returns an empty glyph when the load fails.
-  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px, int phase);
+  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px, int phase,
+                          bool italic = false);
   // Load one glyph from the emoji face at the requested pixel size,
   // scaling the strike bitmap when the face is a bitmap (CBDT) face.
   // Returns an empty glyph when the load fails.

@@ -75,6 +75,7 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float x = 0, width = 0;
     float fontSize = 0;
     bool bold = false;
+    bool italic = false;
     float letterSpacing = 0;
     std::string family;
     uint32_t color = 0x000000ff; // 0xRRGGBBAA
@@ -88,6 +89,7 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float x = 0, y = 0, width = 0, height = 0;
     float fontSize = 0;
     bool bold = false;
+    bool italic = false;
     float letterSpacing = 0;
     std::string family;
     std::vector<PaintSegment> segments;
@@ -132,6 +134,7 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float height = 0;
     float fontSize = 0;
     bool bold = false;
+    bool italic = false;
     bool mono = false;
     float letterSpacing = 0;
     std::string family;

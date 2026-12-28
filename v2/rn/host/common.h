@@ -176,6 +176,11 @@ struct DrawOp {
   // always sends an explicit size, this is only the fallback.
   float fontSize = 13;
   bool fontBold = false;
+  // RN fontStyle italic/oblique. No oblique system face is staged
+  // (fonts-dejavu-core ships none for Sans), so painters render a
+  // synthetic oblique: the glyph outline sheared by tan(12deg),
+  // the browser fallback. Advance is unchanged.
+  bool fontItalic = false;
   // Line height in px (0 = the legacy 1.25 x fontSize fallback the
   // C++ paths use when no height is supplied — the JS renderer always
   // sends one, from the style or the token body ratio). Letter

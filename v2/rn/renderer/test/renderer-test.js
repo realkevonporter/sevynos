@@ -4455,6 +4455,39 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     );
   });
 
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h(
+        "Text",
+        { style: { width: 400, fontSize: 16, color: "#ffffff" } },
+        "a ",
+        h("Text", { style: { fontStyle: "italic" } }, "slant"),
+        " ",
+        h("Image", {
+          source: { uri: "/tmp/inline.png" },
+          style: { width: 20, height: 20 },
+        }),
+        " b ",
+        h("View", {
+          style: { width: 10, height: 10, backgroundColor: "#ff00ff" },
+        }),
+      ),
+    ),
+  );
+  check("Text italic run + inline Image/View boxes lay out in line", () => {
+    const ops = lastPresent().ops;
+    const slant = ops.find((o) => o.type === "text" && o.text.includes("slant"));
+    assert.ok(slant && slant.italic === true, "italic flag on run op");
+    const img = ops.find((o) => o.type === "image" && o.asset === "/tmp/inline.png");
+    assert.ok(img && img.w === 20 && img.h === 20, "inline image box painted");
+    const box = ops.find((o) => o.type === "rect" && o.color === "#ff00ff");
+    assert.ok(box && box.w === 10, "inline view box painted");
+    assert.ok(img.x > slant.x, "box advances after italic run");
+    assert.ok(box.x > img.x, "view box after image box");
+  });
+
   // ---- P1 border / shadow / per-corner radii ----------------
   renderer.update(
     h(

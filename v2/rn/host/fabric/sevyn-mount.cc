@@ -2349,6 +2349,7 @@ void SevynMount::emitNode(
             op.text = line.text;
             op.fontSize = line.fontSize > 0 ? line.fontSize : kDefaultFontSize;
             op.fontBold = line.bold;
+            op.fontItalic = line.italic;
             op.fontFamily = line.family;
             op.letterSpacing = line.letterSpacing;
             op.color = color;
@@ -2372,6 +2373,7 @@ void SevynMount::emitNode(
               op.text = seg.text;
               op.fontSize = seg.fontSize > 0 ? seg.fontSize : kDefaultFontSize;
               op.fontBold = seg.bold;
+              op.fontItalic = seg.italic;
               op.fontFamily = seg.family;
               op.letterSpacing = seg.letterSpacing;
               op.color = seg.hasColor ? seg.color : color;

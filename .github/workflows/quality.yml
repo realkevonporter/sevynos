@@ -257,6 +257,16 @@ jobs:
           SEVYN_EMOJI_FONT=/nonexistent.ttf
           /tmp/test-painter-emoji /tmp/emoji-test-no-font
           --expect-no-emoji --baseline=v2/rn/host/testdata
+      - name: Compile + run the painter italic test (synthetic oblique)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-italic
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc
+          v2/rn/host/test-painter-italic.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          /tmp/test-painter-italic
       # Emoji on the presenter (the GPU path the GF65 uses): the
       # colour-atlas draw shipped unproven because the only
       # presenter text test needs Tokrah's icon fonts. This one is
