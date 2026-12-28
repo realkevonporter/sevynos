@@ -49,8 +49,12 @@
 # fallback: marker covers render, real llvmpipe selection,
 # probe renders a frame, uncaptured-error handler). Digest
 # validated by reproducing v0.19.0 digest exactly.
+# Bumped 2026-12-27 to v0.20.0 (93211bd9, Underground polish:
+# night grade, vehicle paint, flat-seated trees, headlight cap,
+# caching). Digest validated by reproducing v0.19.1 digest
+# exactly (codeload extracted tree).
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-428460c982d14aa57eaf7b9ed472e8264300f94a c5b25d0f9de85a846526ed7e1559b9165aac45d9e8c1844d73d890b6cb1774e6
+93211bd9a139a215222e90bcfe3f06a69e802924 a69fdde560f83c945583c27e9c53e6e1622e2906f8767b99bb7af84f81e30960
