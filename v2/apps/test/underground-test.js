@@ -353,7 +353,8 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   }
   assert.ok(instances.length < 900, `static draw count sane: ${instances.length}`);
   // Rain + spray honour the quality toggle.
-  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 1).length, 240);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 1).length, 140);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 2).length, 240);
   assert.equal(game.rainQuads(1280, 720, 1.0, 20, 0).length, 0);
   vehicle.vz = 24;
   assert.ok(game.sprayQuads(vehicle, 1280, 720, 1.0, 1).length > 10);
@@ -405,7 +406,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.11.3");
+  assert.equal(game.GAME_VERSION, "1.11.4");
   assert.equal(game.ENGINE_VERSION, "0.14.0");
 });
 
@@ -941,6 +942,27 @@ check("1.6.0 interior use through Hartford state", () => {
   assert.ok(result.repaired && result.cost > 0);
   assert.equal(state.damage.front, 0);
   assert.ok(hartford.countyHudLabel(state).includes("inside"));
+});
+
+check("1.11.4 adaptive perf: scale floor, tier drop/recover, tick pacing", () => {
+  let perf = game.initialUndergroundPerf(1);
+  assert.equal(perf.scale, 0.75);
+  assert.equal(perf.tierCap, 1);
+  // Sustained 80 ms: scale falls to the 0.55 floor, then the
+  // tier cap drops and scale partially restores.
+  for (let i = 0; i < 30; i++) perf = game.stepUndergroundPerf(perf, 80, 1);
+  assert.equal(perf.scale, game.UNDERGROUND_SCALE_FLOOR);
+  assert.equal(perf.tierCap, 1);
+  while (perf.tierCap > 0) perf = game.stepUndergroundPerf(perf, 80, 1);
+  assert.equal(perf.scale, 0.7); // tier drop restores scale
+  // Headroom: scale recovers to 1, then tier restores.
+  for (let i = 0; i < 400; i++) perf = game.stepUndergroundPerf(perf, 15, 1);
+  assert.equal(perf.tierCap, 1);
+  // User tier is the ceiling; tick pacing adds no latency.
+  assert.equal(game.stepUndergroundPerf(perf, 15, 0).tierCap, 0);
+  assert.equal(game.tickDelayMs(5), 11);
+  assert.equal(game.tickDelayMs(33), 0);
+  assert.equal(game.tickDelayMs(0), 16);
 });
 
 console.log(`underground-test: ${passed} passed`);

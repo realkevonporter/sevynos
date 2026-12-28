@@ -51,7 +51,7 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.11.3";
+export const GAME_VERSION = "1.11.4";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
@@ -588,6 +588,83 @@ export function drsTargetMs(refreshMhz: number | null): number {
   }
   const halfRefreshMs = 2000000 / refreshMhz;
   return Math.round(Math.max(16.7, Math.min(33.3, halfRefreshMs)) * 10) / 10;
+}
+
+/** App-level adaptive perf (1.11.4, GF65 "bad performance"):
+ * the old loop only nudged render scale every 15 ticks
+ * (floor 0.5) and never lowered the quality tier for frame
+ * time, so a slow GPU stayed at full tier-1 effects. This
+ * controller targets a 30 fps floor (33.3 ms roundtrip):
+ * scale moves every rendered frame toward the target with a
+ * 0.55 quality floor; only when scale is pinned at the floor
+ * and roundtrip stays >50 ms for ~45 frames does the tier
+ * cap drop (crowd/traffic, shadow spots, planar/SSR all
+ * follow the tier), restoring some scale in trade. Tier and
+ * scale recover on sustained headroom, tier last. Pure. */
+export const UNDERGROUND_PERF_TARGET_MS = 33.3;
+export const UNDERGROUND_SCALE_FLOOR = 0.55;
+export interface UndergroundPerfState {
+  scale: number;
+  tierCap: number;
+  slowFrames: number;
+  fastFrames: number;
+}
+export function initialUndergroundPerf(userTier: number): UndergroundPerfState {
+  return { scale: 0.75, tierCap: qualityTier(userTier), slowFrames: 0, fastFrames: 0 };
+}
+export function stepUndergroundPerf(
+  state: UndergroundPerfState,
+  emaMs: number,
+  userTier: number,
+): UndergroundPerfState {
+  const user = qualityTier(userTier);
+  let { scale, tierCap, slowFrames, fastFrames } = state;
+  scale = Math.max(UNDERGROUND_SCALE_FLOOR, Math.min(1, scale));
+  tierCap = Math.max(0, Math.min(user, tierCap));
+  if (!Number.isFinite(emaMs) || emaMs <= 0) return { scale, tierCap, slowFrames, fastFrames };
+  if (emaMs > UNDERGROUND_PERF_TARGET_MS * 1.2) {
+    fastFrames = 0;
+    if (scale > UNDERGROUND_SCALE_FLOOR + 0.001) {
+      const factor = Math.max(0.96, Math.min(0.99, Math.sqrt(UNDERGROUND_PERF_TARGET_MS / emaMs)));
+      scale = Math.max(UNDERGROUND_SCALE_FLOOR, Math.round(scale * factor * 1000) / 1000);
+      slowFrames = 0;
+    } else if (emaMs > 50) {
+      slowFrames += 1;
+      if (slowFrames >= 45 && tierCap > 0) {
+        tierCap -= 1;
+        slowFrames = 0;
+        scale = 0.7;
+      }
+    } else {
+      slowFrames = 0;
+    }
+  } else if (emaMs < 22) {
+    slowFrames = 0;
+    if (scale < 1) scale = Math.min(1, Math.round((scale + 0.004) * 1000) / 1000);
+    if (tierCap < user && emaMs < 20 && scale >= 0.9) {
+      fastFrames += 1;
+      if (fastFrames >= 240) {
+        tierCap += 1;
+        fastFrames = 0;
+        scale = 0.75;
+      }
+    } else {
+      fastFrames = 0;
+    }
+  } else {
+    slowFrames = 0;
+    fastFrames = 0;
+  }
+  return { scale, tierCap, slowFrames, fastFrames };
+}
+
+/** Next-tick delay so tick period is max(frameMs, workMs):
+ * gameRender is synchronous, so the old fixed 16 ms sleep
+ * after it added a full frame of latency to every frame
+ * (33 ms roundtrip -> 49 ms period = 20 fps, not 30). */
+export function tickDelayMs(workMs: number, frameMs = 16): number {
+  if (!Number.isFinite(workMs) || workMs <= 0) return frameMs;
+  return Math.max(0, Math.round(frameMs - workMs));
 }
 
 export interface AdaptiveProfile {
@@ -2214,6 +2291,15 @@ export function carInstances(
  * cube shadows are not implemented in the engine; spots get
  * real shadow maps), re-picked nearest-first every frame as
  * the car moves; shadow:true follows shadowSpotPlan(tier). */
+const nightLightCache: {
+  city: City | null;
+  tier: number;
+  x: number;
+  z: number;
+  lamps: City["streetlights"];
+  signs: City["buildings"];
+} = { city: null, tier: -1, x: 0, z: 0, lamps: [], signs: [] };
+
 export function nightLights(
   city: City,
   vehicle: Vehicle,
@@ -2223,27 +2309,42 @@ export function nightLights(
   adaptiveTargetMs?: number,
 ): SceneLights {
   const tier = qualityTier(quality);
-  const lamps = [...city.streetlights]
-    .sort(
-      (a, b) =>
-        Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
-        Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
-    )
-    .slice(0, tier >= 2 ? 6 : 5);
+  // Nearest lamps/signs are re-sorted only after the car moves
+  // >24 m (was: full streetlight+building sort every frame).
+  const cache = nightLightCache;
+  const fresh =
+    cache.city === city &&
+    cache.tier === tier &&
+    Math.hypot(vehicle.x - cache.x, vehicle.z - cache.z) <= 24;
+  if (!fresh) {
+    cache.city = city;
+    cache.tier = tier;
+    cache.x = vehicle.x;
+    cache.z = vehicle.z;
+    cache.lamps = [...city.streetlights]
+      .sort(
+        (a, b) =>
+          Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+          Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
+      )
+      .slice(0, tier >= 2 ? 6 : 5);
+    cache.signs = city.buildings
+      .filter((b) => b.sign >= 0)
+      .sort(
+        (a, b) =>
+          Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+          Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
+      )
+      .slice(0, 2);
+  }
+  const lamps = cache.lamps;
   const neonColors: [number, number, number][] = [
     [1.0, 0.36, 0.66],
     [0.36, 0.88, 1.0],
     [1.0, 0.77, 0.25],
     [0.65, 0.55, 1.0],
   ];
-  const signs = city.buildings
-    .filter((b) => b.sign >= 0)
-    .sort(
-      (a, b) =>
-        Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
-        Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
-    )
-    .slice(0, 2);
+  const signs = cache.signs;
   const [fx, fz] = vehicleForward(vehicle);
   const [rx, rz] = vehicleRight(vehicle);
   const headlight = (side: number, shadow: boolean): SpotLight => ({
@@ -2339,7 +2440,7 @@ export function rainQuads(
   quality: number,
 ): Quad[] {
   if (quality <= 0 || width <= 0 || height <= 0) return [];
-  const count = 240;
+  const count = quality >= 2 ? 240 : 140;
   const out: Quad[] = [];
   for (let i = 0; i < count; i++) {
     const seedA = Math.abs(Math.sin(i * 127.1) * 43758.5453) % 1;
@@ -2375,7 +2476,7 @@ export function sprayQuads(
   const strength = Math.min(1, speed / 26) * (vehicle.drifting ? 1.5 : 0.8);
   if (strength < 0.12) return [];
   const out: Quad[] = [];
-  const count = Math.floor(46 * strength);
+  const count = Math.floor((quality >= 2 ? 46 : 32) * strength);
   for (let i = 0; i < count; i++) {
     const seedA = Math.abs(Math.sin(i * 71.3 + Math.floor(time * 14) * 13.7) * 24634.63) % 1;
     const seedB = Math.abs(Math.sin(i * 197.9 + Math.floor(time * 14) * 7.1) * 12543.12) % 1;

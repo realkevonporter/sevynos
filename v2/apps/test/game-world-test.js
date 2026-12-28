@@ -61,7 +61,7 @@ check("undergroundWorld: systems + crowd counts from plan", () => {
   assert.ok(w.terrain && w.water && w.sky && w.vegetation && w.streaming);
   assert.equal(w.crowd.pedestrians, plan.pedestrians);
   assert.equal(w.crowd.vehicles, plan.vehicles);
-  assert.equal(game.GAME_VERSION, "1.11.3");
+  assert.equal(game.GAME_VERSION, "1.11.4");
   // v0.16 residency: focus/radius/budget + stable grid cells.
   // Center quantized to the 25 m grid (daemon expansion
   // cache stability); vegetation flat-seated at groundY 0.

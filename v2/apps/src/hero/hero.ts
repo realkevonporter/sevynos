@@ -10,7 +10,7 @@
 // animation clips yet); AI is a state machine, not behaviour
 // trees. Labelled in-app.
 
-export const HERO_VERSION = "0.9.1";
+export const HERO_VERSION = "0.9.2";
 export const ARENA_RADIUS = 15.2;
 
 export interface Fighter {
@@ -701,18 +701,63 @@ export function heroDrsTargetMs(refreshMhz: number | null): number {
   return Math.round(Math.max(16.7, Math.min(33.3, half)) * 10) / 10;
 }
 
-/** Next app render scale (1.0 -> 0.5 floor) from measured
- * gameRender roundtrip EMA vs target. Drops fast (one step
- * can reach the floor at 4x over target), recovers slowly. */
+/** Next app render scale from measured gameRender roundtrip
+ * EMA vs target. 0.9.2 quality floor (GF65: fps good, picture
+ * bad): scale never drops below 0.75 unless the roundtrip is
+ * severe (>2.5x target -> 0.6 floor, >4x -> 0.5), drops are
+ * gentler so one transient cannot crash resolution, and
+ * recovery is faster. */
+export function heroScaleFloor(emaMs: number, targetMs: number): number {
+  if (!Number.isFinite(emaMs) || targetMs <= 0) return 0.75;
+  if (emaMs > targetMs * 4) return 0.5;
+  if (emaMs > targetMs * 2.5) return 0.6;
+  return 0.75;
+}
 export function nextHeroRenderScale(scale: number, emaMs: number, targetMs: number): number {
   const cur = Math.max(0.5, Math.min(1, scale));
   if (!Number.isFinite(emaMs) || emaMs <= 0 || targetMs <= 0) return cur;
+  const floor = heroScaleFloor(emaMs, targetMs);
   if (emaMs > targetMs * 1.15) {
-    const factor = Math.max(0.5, Math.min(0.9, Math.sqrt(targetMs / emaMs)));
-    return Math.max(0.5, Math.round(cur * factor * 100) / 100);
+    const factor = Math.max(0.85, Math.min(0.95, Math.sqrt(targetMs / emaMs)));
+    return Math.max(floor, Math.round(cur * factor * 100) / 100);
   }
-  if (emaMs < targetMs * 0.7 && cur < 1) return Math.min(1, Math.round((cur + 0.02) * 100) / 100);
+  if (cur < floor) return Math.min(floor, Math.round((cur + 0.05) * 100) / 100);
+  if (emaMs < targetMs * 0.7 && cur < 1) return Math.min(1, Math.round((cur + 0.03) * 100) / 100);
   return cur;
+}
+
+/** Quality tier controller (0.9.2): ceiling tier 2 (was
+ * hardcoded tier 1), dropping only on sustained slow
+ * roundtrip (>50 ms for 90 frames) and recovering on
+ * sustained headroom (<22 ms for 300 frames). Pure. */
+export interface HeroTierState { tier: number; slowFrames: number; fastFrames: number }
+export function initialHeroTier(): HeroTierState {
+  return { tier: 2, slowFrames: 0, fastFrames: 0 };
+}
+export function stepHeroTier(state: HeroTierState, emaMs: number): HeroTierState {
+  let { tier, slowFrames, fastFrames } = state;
+  tier = Math.max(0, Math.min(2, tier));
+  if (!Number.isFinite(emaMs) || emaMs <= 0) return { tier, slowFrames, fastFrames };
+  if (emaMs > 50) {
+    fastFrames = 0;
+    slowFrames += 1;
+    if (slowFrames >= 90 && tier > 0) { tier -= 1; slowFrames = 0; }
+  } else if (emaMs < 22) {
+    slowFrames = 0;
+    if (tier < 2) {
+      fastFrames += 1;
+      if (fastFrames >= 300) { tier += 1; fastFrames = 0; }
+    } else fastFrames = 0;
+  } else { slowFrames = 0; fastFrames = 0; }
+  return { tier, slowFrames, fastFrames };
+}
+
+/** Next-tick delay: period = max(frameMs, workMs). The old
+ * fixed 16 ms sleep after the synchronous render added a
+ * frame of latency to every frame. */
+export function heroTickDelayMs(workMs: number, frameMs = 16): number {
+  if (!Number.isFinite(workMs) || workMs <= 0) return frameMs;
+  return Math.max(0, Math.round(frameMs - workMs));
 }
 
 /** Substep count for real dt: clamp to 0.1s, chunks <=1/30. */
@@ -730,8 +775,8 @@ export function stepHeroSubsteps(state: HeroState, input: HeroInput, dt: number)
 
 export function heroPerfLabel(o: {
   emaMs: number; scale: number; w: number; h: number;
-  software?: boolean; present: string;
+  software?: boolean; present: string; tier?: number;
 }): string {
   const fps = o.emaMs > 0 ? Math.round(1000 / Math.max(o.emaMs, 1)) : 0;
-  return `Perf: ${fps} fps · ${o.emaMs.toFixed(1)}ms roundtrip · scale ${o.scale.toFixed(2)} (${o.w}x${o.h}) · ${o.software ? "software" : "wgpu"} · ${o.present}`;
+  return `Perf: tier ${o.tier ?? 1} · ${fps} fps · ${o.emaMs.toFixed(1)}ms roundtrip · scale ${o.scale.toFixed(2)} (${o.w}x${o.h}) · ${o.software ? "software" : "wgpu"} · ${o.present}`;
 }
