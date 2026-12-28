@@ -31,6 +31,8 @@
 // Power 588, Sound 620, Notifications 652, Privacy & Security 684,
 // Accessibility 716. If these metrics move, update m4-check.mjs,
 // m4.5-check.mjs, m9-check.mjs and app-e2e-test.js in the same PR.
+// Below 600px surface width (phone guest) the sidebar is a 64px
+// icon rail instead — same bundle, responsive, no mobile fork.
 //
 // NEW panes and their backing (honest-placeholder policy — a pane
 // shows a real control only where an underlying setting exists):
@@ -107,7 +109,12 @@ import {
   useTheme,
 } from "./theme";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
-import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
+import {
+  subscribeStatus,
+  getStatusSnapshot,
+  subscribeSurfaceSize,
+  getSurfaceSizeSnapshot,
+} from "../../rn/renderer/sevyn-renderer";
 import {
   parseUpdateStatus,
   deriveUpdateView,
@@ -1269,6 +1276,17 @@ export function Settings(): React.ReactElement {
     "notifications.focus"?: string;
   };
   const sectionId = sectionSnapshot["settings.section"] ?? null;
+  // Phone width (the same bundle in the mobile guest, ~384px):
+  // the 220px labelled sidebar would leave a ~164px pane, so
+  // below 600px the sidebar collapses to a 64px icon rail (no
+  // search, no group headers, no labels) and the pane takes the
+  // rest. Desktop widths are untouched — the e2e sidebar
+  // geometry in the header comment still holds there.
+  const surfaceSize = React.useSyncExternalStore(
+    subscribeSurfaceSize,
+    getSurfaceSizeSnapshot,
+  );
+  const narrow = surfaceSize.width > 0 && surfaceSize.width < 600;
   // The daemon publishes update.available / update.phase (#519): a
   // change while the Software Update pane is open re-reads the full
   // status line, so a background check finding a version (or an
@@ -2717,38 +2735,46 @@ export function Settings(): React.ReactElement {
           borderRadius: 6,
           marginLeft: 8,
           marginRight: 8,
-          paddingLeft: 12,
-          paddingRight: 12,
+          paddingLeft: narrow ? 0 : 12,
+          paddingRight: narrow ? 0 : 12,
           justifyContent: "center",
           backgroundColor: active
             ? selectionTint(themeAccent, mode, 0.15)
             : "transparent",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: narrow ? "center" : "flex-start",
+          }}
+        >
           {id === "agent" ? (
             <VectorIconMCI
               name={PANE_ICONS[id]}
               size={16}
               color={active ? resolvedAccent.text : colors.textPrimary}
-              style={{ marginRight: 8 }}
+              style={{ marginRight: narrow ? 0 : 8 }}
             />
           ) : (
             <VectorIcon
               name={PANE_ICONS[id]}
               size={16}
               color={active ? resolvedAccent.text : colors.textPrimary}
-              style={{ marginRight: 8 }}
+              style={{ marginRight: narrow ? 0 : 8 }}
             />
           )}
-          <Text
-            style={{
-              ...typeStyle("body"),
-              color: active ? resolvedAccent.text : colors.textPrimary,
-            }}
-          >
-            {label}
-          </Text>
+          {narrow ? null : (
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: active ? resolvedAccent.text : colors.textPrimary,
+              }}
+            >
+              {label}
+            </Text>
+          )}
         </View>
       </Pressable>
     );
@@ -5231,7 +5257,7 @@ export function Settings(): React.ReactElement {
 
   // The sidebar search filters rows by label (case-insensitive);
   // a group with no matches hides its header too.
-  const query = navSearch.trim().toLowerCase();
+  const query = narrow ? "" : navSearch.trim().toLowerCase();
   const visibleGroups = NAV_GROUPS.map((g) => ({
     title: g.title,
     items: g.items.filter((it) => query === "" || it.label.toLowerCase().includes(query)),
@@ -5250,10 +5276,11 @@ export function Settings(): React.ReactElement {
           is no sidebar token; light reuses the hover token. */}
       <View
         style={{
-          width: 220,
+          width: narrow ? 64 : 220,
           backgroundColor: mode === "light" ? "#F3F4F6" : "#1A2234",
         }}
       >
+        {narrow ? null : (
         <View
           style={{
             flexDirection: "row",
@@ -5281,29 +5308,32 @@ export function Settings(): React.ReactElement {
             }}
           />
         </View>
+        )}
         <ScrollView style={{ flex: 1 }}>
-          <View style={{ paddingBottom: 12 }}>
+          <View style={{ paddingBottom: 12, paddingTop: narrow ? 8 : 0 }}>
             {visibleGroups.map((g) => (
               <View key={g.title}>
-                <View
-                  style={{
-                    height: 24,
-                    marginTop: 12,
-                    paddingLeft: 12,
-                    paddingRight: 8,
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text
+                {narrow ? null : (
+                  <View
                     style={{
-                      ...typeStyle("caption"),
-                      fontWeight: "bold",
-                      color: colors.textMuted,
+                      height: 24,
+                      marginTop: 12,
+                      paddingLeft: 12,
+                      paddingRight: 8,
+                      justifyContent: "center",
                     }}
                   >
-                    {g.title.toUpperCase()}
-                  </Text>
-                </View>
+                    <Text
+                      style={{
+                        ...typeStyle("caption"),
+                        fontWeight: "bold",
+                        color: colors.textMuted,
+                      }}
+                    >
+                      {g.title.toUpperCase()}
+                    </Text>
+                  </View>
+                )}
                 {g.items.map((it) => navRow(it.id, it.label))}
               </View>
             ))}
@@ -5312,7 +5342,7 @@ export function Settings(): React.ReactElement {
       </View>
       <View style={{ width: 1, backgroundColor: colors.border }} />
       <ScrollView style={{ flex: 1 }}>
-        <View style={{ padding: 24 }}>
+        <View style={{ padding: narrow ? 16 : 24 }}>
           {statusBanner()}
           {renderPane()}
         </View>

@@ -24,6 +24,17 @@ apps.ts, built only when --messages-hbc is passed, permissions
 ["cli.exec", "browser"], renderer "fabric" for the Fabric port. The
 image build never passes --messages-hbc, so no messages bundle is
 baked into the image.
+Sevyn Runner is a standalone Store app too (Kevon, 2026-12-25,
+controller test game): not in apps.ts, built only when
+--runner-hbc is passed, permissions ["gamepad"] so the host lets
+it call Sevyn.gamepads. The image build never passes
+--runner-hbc, so no runner bundle is baked into the image.
+Sevyn Code is a standalone Store app too (source brought into
+the repo 2026-12-25, v2/apps/src/code/, Fabric): not in
+apps.ts, built only when --code-hbc is passed, permissions
+["cli.exec", "status.read", "browser"], renderer "fabric",
+version 0.3.0 build 6. The image build never passes
+--code-hbc, so no code bundle is baked into the image.
 Calls is Store-only too (Calls finish): it stays in apps.ts (the
 shell's appd-down fallback list + icon staging), but the stock loop
 below SKIPS it, so no calls.sevyn is baked into pristine. Its
@@ -120,9 +131,13 @@ OVERRIDES = {
     # through the `settings.section` status key, so Settings reads
     # status — without status.read the host gates getStatus() /
     # onStatus and the key never arrives (Files already holds it).
-    "settings": {"permissions": ["cli.exec", "status.read"]},
+    "settings": {"permissions": ["cli.exec", "status.read", "gamepad"]},
+    # Files update (2026-12-27): metadata/sorting/preview/New Folder,
+    # clipboard + history + Trash fixes. Was the indistinguishable
+    # pristine default 1.0.0 build 0 — stamp it so refresh-pristine
+    # and the Store can tell this build from every older one.
     "files": {"permissions": ["status.read", "cli.exec"],
-              "singleInstance": False},
+              "singleInstance": False, "version": "1.1.0", "build": 1},
     "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},
     # Camera is a real app with its own hbc (native camd via
     # `sevyn camera`): cli.exec for the CLI, plus the camera
@@ -530,8 +545,16 @@ def main():
                     help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--emulator-hbc", default=None,
                     help="emulator app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--runner-hbc", default=None,
+                    help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
                     help="radio app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--code-hbc", default=None,
+                    help="code app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--underground-hbc", default=None,
+                    help="underground app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--hero-hbc", default=None,
+                    help="hero app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
     ap.add_argument("--messages-hbc", default=None,
@@ -554,9 +577,9 @@ def main():
         OVERRIDES["settings"] = {
             **OVERRIDES["settings"],
             "renderer": "fabric",
-            # Update changelog list: catalog 2.2.0 build 9 -> 10.
-            "version": "2.2.0",
-            "build": 10,
+            # Controllers pane: catalog 2.2.0 build 10 -> 2.3.0/11.
+            "version": "2.3.0",
+            "build": 11,
             "singleInstance": True,
         }
 
@@ -582,8 +605,10 @@ def main():
             # Above Store catalog (2.0.3 build 7, 2026-12-20):
             # the stale Store Browser (fixture) shadowed nightly
             # Browser fixes on the GF65 until this stamp passed it.
+            # Build 10: PWA Add to Dock (real install + honest
+            # errors); refresh-pristine needs the bump to land it.
             "version": "2.1.0",
-            "build": 9,
+            "build": 10,
             "singleInstance": True,
         }
 
@@ -626,8 +651,16 @@ def main():
                       if args.solitaire_hbc else hbc),
         "emulator": (Path(args.emulator_hbc).read_bytes()
                      if args.emulator_hbc else hbc),
+        "runner": (Path(args.runner_hbc).read_bytes()
+                   if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
                   if args.radio_hbc else hbc),
+        "code": (Path(args.code_hbc).read_bytes()
+                 if args.code_hbc else hbc),
+        "underground": (Path(args.underground_hbc).read_bytes()
+                        if args.underground_hbc else hbc),
+        "hero": (Path(args.hero_hbc).read_bytes()
+                 if args.hero_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()
                  if args.maps_hbc else hbc),
     }
@@ -713,13 +746,14 @@ def main():
             # calls.sevyn is baked into the image. Manifest fields
             # mirror the old stock fields (apps.ts colour/glyph,
             # OVERRIDES permissions); version/build stay at the old
-            # catalog stamp: vector-icons republish 2.1.1 build 6 -> 7
-            # (2026-12-22); pristine/catalog bump together.
+            # catalog stamp: 2.1.2 build 8 (2026-12-27) republishes
+            # current source so WPE Sevyn ID sign-in replaces the
+            # stale Chromium-popup Store bundle; bump together.
             manifest = {
                 "id": "calls",
                 "name": "Calls",
-                "version": "2.1.1",
-                "build": 7,
+                "version": "2.1.2",
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#7c3aed",
                 "glyph": "V",
@@ -833,10 +867,11 @@ def main():
             manifest = {
                 "id": "messages",
                 "name": "Messages",
-                "version": "1.3.2",
-                # Attachment bubbles open in their app
-                # (launchApp): catalog build 8 -> 9; bump together.
-                "build": 9,
+                "version": "1.3.3",
+                # 1.3.3 build 10 (2026-12-27): republish current
+                # source so WPE Sevyn ID sign-in replaces the stale
+                # Chromium-popup Store bundle; bump together.
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
@@ -865,7 +900,10 @@ def main():
                 "id": "emulator",
                 "name": "Emulator",
                 "version": "1.0.0",
-                "build": 7,
+                # build 10 (2026-12-25): simulator default
+                # pack 1.0.0 constants (one-tap Install).
+                # build 9: Phone Simulator mode toggle.
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#0ea5e9",
                 "glyph": "E",
@@ -882,6 +920,321 @@ def main():
                                                  icon_fonts_dir))
             print("  emulator.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
+
+        if args.runner_hbc:
+            # Standalone Store app (Kevon, 2026-12-25): Sevyn
+            # Runner 1.6.0 build 8 — Fabric (src/runner/): Native
+            # engine completion (animated rigged player, PBR
+            # shadows, ghost LAN, direct swapchain; glTF coin
+            # rendering + slice-3 procedural materials/particles/
+            # camera juice/physics-lite/procedural audio on the
+            # wgpu surface via sevyn-gamed + SevynGameView,
+            # rumble, arrow keys; RN Views fallback labeled)
+            # beside the embed + Tester. Sound WAVs are generated
+            # by the engine synth (sevyn-game-engine
+            # examples/gen_sounds.rs) into v2/apps/assets/runner/
+            # and staged under assets/sounds/ for audiod.
+            # native Tester over Sevyn.gamepads + Runner screen
+            # embedding the exact Three.js game from
+            # games.sevynos.org in a WPE surface (SevynWebView +
+            # sevyn web open-tab, hence browser + cli.exec).
+            # Not in apps.ts; built only when --runner-hbc is
+            # passed (the Store build), so no runner bundle is
+            # baked into the image. Manifest mirrors
+            # v2/apps/src/runner/manifest.json.
+            manifest = {
+                "id": "runner",
+                "name": "Sevyn Runner",
+                "version": "1.6.1",
+                "build": 9,
+                "entry": "app.hbc",
+                "color": "#f97316",
+                "glyph": "R",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "renderer": "fabric",
+                "permissions": ["gamepad", "game", "browser", "cli.exec"],
+                "bundleHash": sha256_hex(hbc_for["runner"]),
+            }
+            sounds_dir = Path(__file__).parent / "assets" / "runner"
+            expected_sounds = {"coin.wav", "jump.wav", "slide.wav",
+                               "land.wav", "crash.wav", "ui.wav",
+                               "start.wav", "loop.wav"}
+            sound_assets = {
+                f"assets/sounds/{wav.name}": wav.read_bytes()
+                for wav in sorted(sounds_dir.glob("*.wav"))
+            }
+            found_sounds = {Path(k).name for k in sound_assets}
+            if found_sounds != expected_sounds:
+                raise SystemExit(
+                    f"runner sounds in {sounds_dir}: expected "
+                    f"{sorted(expected_sounds)}, found "
+                    f"{sorted(found_sounds)} (regenerate with the "
+                    f"engine gen_sounds example)")
+            for name, data in sound_assets.items():
+                if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+                    raise SystemExit(f"runner sound {name} is not a WAV")
+            # Slice 4: glTF coin model + cooked asset manifest
+            # (engine sevyn-cook output; hash must match the
+            # staged model or the bundle build fails loudly).
+            coin_glb = (sounds_dir / "coin.glb").read_bytes()
+            if coin_glb[:4] != b"glTF":
+                raise SystemExit("runner coin.glb is not a GLB")
+            asset_manifest = (sounds_dir / "asset-manifest.json").read_bytes()
+            manifest_doc = json.loads(asset_manifest)
+            coin_entry = next(
+                (a for a in manifest_doc["assets"]
+                 if a["path"] == "assets/models/coin.glb"), None)
+            if coin_entry is None or \
+                    coin_entry["sha256"] != sha256_hex(coin_glb):
+                raise SystemExit(
+                    "runner asset-manifest coin hash mismatch "
+                    "(re-cook with sevyn-cook)")
+            runner_glb = (sounds_dir / "runner.glb").read_bytes()
+            if runner_glb[:4] != b"glTF":
+                raise SystemExit("runner runner.glb is not a GLB")
+            runner_entry = next(
+                (a for a in manifest_doc["assets"]
+                 if a["path"] == "assets/models/runner.glb"), None)
+            if runner_entry is None or \
+                    runner_entry["sha256"] != sha256_hex(runner_glb):
+                raise SystemExit(
+                    "runner asset-manifest runner hash mismatch "
+                    "(re-cook with sevyn-cook)")
+            model_assets = {
+                "assets/models/coin.glb": coin_glb,
+                "assets/models/runner.glb": runner_glb,
+                "assets/asset-manifest.json": asset_manifest,
+            }
+            write_bundle(out_dir / "runner.sevyn", manifest,
+                         hbc_for["runner"],
+                         assets={**sound_assets, **model_assets,
+                                 **icon_font_assets(hbc_for["runner"],
+                                                    icon_fonts_dir)})
+            print("  runner.sevyn (standalone Store app, unsigned, "
+                  "system=False, renderer=fabric, "
+                  "perms=['gamepad', 'game', 'browser', 'cli.exec'])")
+
+        if args.code_hbc:
+            # Standalone Store app (2026-12-25): Sevyn Code, the
+            # IDE (Fabric chrome + code-server workbench in a WPE
+            # surface + editable fallback + slice-4 game tools:
+            # glTF model viewer, asset browser/cook, scene
+            # inspector, play-in-editor; "game" permission for
+            # the wgpu surface). Source in v2/apps/src/code/;
+            # not in apps.ts; built only when --code-hbc is
+            # passed (the Store build), so no code bundle is
+            # baked into the image. Manifest mirrors
+            # v2/apps/src/code/manifest.json; catalog was 0.5.0
+            # build 8, this is 0.6.0 build 9 (physics/streaming
+            # editor: rigid/collider/joint/LOD components, hot
+            # reload, profiler, visual debug, daemon log). 0.7.0
+            # build 10: gameplay scripting, shader-graph/material
+            # editor, gamed frame/adaptive knobs. 0.8.0 build 11:
+            # animation graph/sequencer/probe/navmesh editor
+            # surfaces, profiler percentiles, script events.
+            manifest = {
+                "id": "code",
+                "name": "Sevyn Code",
+                "version": "0.9.0",
+                "build": 12,
+                "entry": "app.hbc",
+                "color": "#5B5BD6",
+                "glyph": "</>",
+                "renderer": "fabric",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec", "status.read", "browser", "game"],
+                "bundleHash": sha256_hex(hbc_for["code"]),
+            }
+            write_bundle(out_dir / "code.sevyn", manifest,
+                         hbc_for["code"],
+                         assets=icon_font_assets(hbc_for["code"],
+                                                 icon_fonts_dir))
+            print("  code.sevyn (standalone Store app, unsigned, "
+                  "system=False, renderer=fabric, "
+                  "perms=['cli.exec', 'status.read', 'browser', 'game'])")
+
+        if args.underground_hbc:
+            # Standalone Store app (2026-12-27): Sevyn
+            # Underground 1.6.0 build 10 — interiors/landmark depth,
+            # pursuer tactics/roadblocks, contract kinds/streaks,
+            # damage persistence, adaptive knobs UI, on 1.5.2
+            # build 9 — engine v0.12.0
+            # (pin 481cd010, clustered lighting + shadow atlas
+            # + probe GI/SSR knobs wired per quality tier) on
+            # top of 1.5.1 build 8 — engine v0.11.0
+            # (pin f09111c7, TAA + DRS) + Genesis display-status
+            # (pin b3537370) wired into the adaptive profile
+            # tuple (driver/refresh/HDR/VRR) and DRS target, on
+            # top of 1.5.0 build 7 — Hartford County
+            # expansion (OSM county lane graph, signals, traffic,
+            # pedestrians, wanted, damage, courier career) on
+            # top of 1.4.0 build 6 — 12-point realism pass
+            # (engine v0.10.0, pin 59a5c88b): detailed hero
+            # cars/wheels + LOD variants, shadow spots, wet-road
+            # tune, adaptive quality profiles, Hartford PBR
+            # streaming cells — original night street racer +
+            # Hartford real-map free-roam (OSM/SRTM) —
+            # racer (Fabric src/underground/): building realism
+            # pass (6 facade styles x 4 height tiers, storefronts,
+            # depth geometry), free-roam
+            # procedural city, circuit/sprint/drift/drag with AI
+            # + traffic, garage customization, career economy
+            # (in-game credits, local save via sevyn settings),
+            # LAN versus/ghost, DualSense + keyboard + touch.
+            # Rendered by sevyn-gamed (wgpu direct swapchain /
+            # labeled SHM fallback). Models are procedural glTF
+            # from the engine (assets/underground/*.glb there,
+            # staged here under assets/underground/models/);
+            # sounds are engine synth WAVs (gen_sounds) staged
+            # under assets/underground/sounds/. Not in apps.ts;
+            # built only when --underground-hbc is passed (the
+            # Store build), so no bundle is baked into the
+            # image. Manifest mirrors
+            # v2/apps/src/underground/manifest.json.
+            manifest = {
+                "id": "underground",
+                "name": "Sevyn Underground",
+                "version": "1.11.4",
+                "build": 19,
+                "entry": "app.hbc",
+                "color": "#22d3ee",
+                "glyph": "U",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "renderer": "fabric",
+                "permissions": ["gamepad", "game", "cli.exec"],
+                "bundleHash": sha256_hex(hbc_for["underground"]),
+            }
+            assets_dir = Path(__file__).parent / "assets" / "underground"
+            expected_sounds = {
+                "cash.wav", "checkpoint.wav", "countdown-go.wav",
+                "countdown.wav", "crash.wav", "engine-high.wav",
+                "engine-idle.wav", "engine-low.wav",
+                "engine-mid.wav", "finish.wav", "horn.wav",
+                "night-loop.wav", "nitro.wav", "skid.wav",
+                "start.wav", "ui.wav",
+            }
+            sound_assets = {
+                f"assets/sounds/{wav.name}": wav.read_bytes()
+                for wav in sorted((assets_dir / "sounds").glob("*.wav"))
+            }
+            found_sounds = {Path(k).name for k in sound_assets}
+            if found_sounds != expected_sounds:
+                raise SystemExit(
+                    f"underground sounds in {assets_dir / 'sounds'}: "
+                    f"expected {sorted(expected_sounds)}, found "
+                    f"{sorted(found_sounds)} (regenerate with the "
+                    f"engine gen_sounds example)")
+            for name, data in sound_assets.items():
+                if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+                    raise SystemExit(
+                        f"underground sound {name} is not a WAV")
+            # Procedural glTF models + cooked asset manifest
+            # (engine sevyn-cook output; every staged model hash
+            # must match the manifest or the build fails loudly).
+            asset_manifest = (assets_dir
+                              / "asset-manifest.json").read_bytes()
+            manifest_doc = json.loads(asset_manifest)
+            model_assets = {
+                "assets/asset-manifest.json": asset_manifest,
+            }
+            for entry in manifest_doc["assets"]:
+                name = Path(entry["path"]).name
+                data = (assets_dir / "models" / name).read_bytes()
+                if data[:4] != b"glTF":
+                    raise SystemExit(
+                        f"underground model {name} is not a GLB")
+                if entry["sha256"] != sha256_hex(data):
+                    raise SystemExit(
+                        f"underground asset-manifest {name} hash "
+                        f"mismatch (re-cook with sevyn-cook)")
+                model_assets[entry["path"]] = data
+            # 70 procedural city models (58 hero + 12 car/wheel
+            # LOD) + 131 Hartford streaming cells
+            # (generate-hartford.py) + ped.glb (county
+            # pedestrians) + asset manifest.
+            if len(model_assets) != 203:
+                raise SystemExit(
+                    f"underground models: expected 202 + manifest, "
+                    f"found {len(model_assets) - 1} models")
+            hartford_json = (assets_dir / "hartford.json").read_bytes()
+            hartford_doc = json.loads(hartford_json)
+            if "OpenStreetMap" not in hartford_doc["meta"]["attribution"]:
+                raise SystemExit(
+                    "underground hartford.json missing OSM attribution")
+            county_json = (assets_dir
+                           / "hartford-county.json").read_bytes()
+            county_doc = json.loads(county_json)
+            if "OpenStreetMap" not in county_doc["meta"]["attribution"]:
+                raise SystemExit(
+                    "underground hartford-county.json missing OSM "
+                    "attribution")
+            write_bundle(out_dir / "underground.sevyn", manifest,
+                         hbc_for["underground"],
+                         assets={**sound_assets, **model_assets,
+                                 "assets/hartford.json": hartford_json,
+                                 "assets/hartford-county.json": county_json,
+                                 **icon_font_assets(
+                                     hbc_for["underground"],
+                                     icon_fonts_dir)})
+            print("  underground.sevyn (standalone Store app, "
+                  "unsigned, system=False, renderer=fabric, "
+                  "perms=['gamepad', 'game', 'cli.exec'])")
+
+        if args.hero_hbc:
+            # Standalone Store app (2026-12-26): Sevyn Hero
+            # 0.2.0 build 2 — archetype AI/feints/parries/poise,
+            # root-motion strikes, seamless intro blend, on
+            # 0.1.0 build 1 — arena melee proof game (cinematic
+            # intro, wave AI) on the current engine pin.
+            # Source in v2/apps/src/hero/; original procedural
+            # models in v2/apps/assets/hero/. Not in apps.ts;
+            # built only when --hero-hbc is passed.
+            manifest = {
+                "id": "hero",
+                "name": "Sevyn Hero",
+                "version": "0.9.2",
+                "build": 12,
+                "entry": "app.hbc",
+                "color": "#38bdf8",
+                "glyph": "H",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "renderer": "fabric",
+                "permissions": ["gamepad", "game"],
+                "bundleHash": sha256_hex(hbc_for["hero"]),
+            }
+            hero_dir = Path(__file__).parent / "assets" / "hero"
+            hero_manifest = (hero_dir / "asset-manifest.json").read_bytes()
+            hero_doc = json.loads(hero_manifest)
+            hero_assets = {"assets/asset-manifest.json": hero_manifest}
+            for entry in hero_doc["assets"]:
+                name = Path(entry["path"]).name
+                data = (hero_dir / name).read_bytes()
+                if data[:4] != b"glTF":
+                    raise SystemExit(f"hero model {name} is not a GLB")
+                if entry["sha256"] != sha256_hex(data):
+                    raise SystemExit(
+                        f"hero asset-manifest {name} hash mismatch")
+                hero_assets[entry["path"]] = data
+            if len(hero_assets) != 4:
+                raise SystemExit(
+                    f"hero models: expected 3 + manifest, "
+                    f"found {len(hero_assets) - 1} models")
+            write_bundle(out_dir / "hero.sevyn", manifest,
+                         hbc_for["hero"],
+                         assets={**hero_assets,
+                                 **icon_font_assets(hbc_for["hero"],
+                                                    icon_fonts_dir)})
+            print("  hero.sevyn (standalone Store app, unsigned, "
+                  "system=False, renderer=fabric, "
+                  "perms=['gamepad', 'game'])")
 
         if args.radio_hbc:
             # Standalone Store app: Sevyn Radio is not in apps.ts

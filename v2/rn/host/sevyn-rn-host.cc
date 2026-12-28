@@ -97,6 +97,9 @@
 #include "common.h"
 #include "compositor-bridge.h"
 #include "fabric/sevyn-fabric.h"
+#include "game-client.h"
+#include "gamepad-client.h"
+#include "image-decode.h"
 #include "media-ownership.h"
 #include "menu-json.h"
 #include "painter.h"
@@ -390,6 +393,17 @@ std::string runSevynStreaming(
   // 8 s per-operation socket timeouts.
   const bool isNetDownload = tokens.size() >= 3 && tokens[1] == "net" &&
                              tokens[2] == "download";
+  // `sevyn net fetch --out-stage/--data-stage` is the staged-file
+  // fetch/XHR transport: a multi-MB upload/download over real
+  // Wi-Fi exceeds the 10 s exec deadline the same way download
+  // does, so staged fetches share its 90 s deadline. Plain
+  // (unstaged) net fetch keeps 10 s — socket.io long-polls are
+  // held ~5 s by the server and must still die if truly hung.
+  bool isStagedFetch = false;
+  if (tokens.size() >= 3 && tokens[1] == "net" && tokens[2] == "fetch")
+    for (const auto& t : tokens)
+      if (t == "--out-stage" || t == "--data-stage")
+        isStagedFetch = true;
   // `sevyn music dj load` downloads (station track over Wi-Fi) and
   // decodes the WHOLE track to RAM in audiod before it replies —
   // a multi-MB track routinely exceeds the 10 s exec deadline, so
@@ -421,7 +435,7 @@ std::string runSevynStreaming(
                                 ? 180
                                 : (isWifiConnect
                                        ? 150
-                                       : (isNetDownload
+                                       : (isNetDownload || isStagedFetch
                                               ? 90
                                               : (isEmulatorStart
                                                      ? 60
@@ -702,6 +716,27 @@ struct CommsQueueEvent {
 };
 std::mutex g_commsMutex;
 std::queue<CommsQueueEvent> g_commsQueue;
+
+// --- Sevyn.subscribeGamepad: sevyn-gamepadd WATCH events ----------
+// Same shape as the comms queue above: the GamepadWatchClient reader
+// thread only moves events into this queue (never touches the
+// runtime); the main loop drains it on the JS thread
+// (drainGamepadEvents), calls the subscriber's onEvent, and also
+// emits the event on the RN DeviceEventEmitter as "sevynGamepad"
+// when the bundle has one. Button/axis events can arrive at pad
+// rate, so the queue is capped: past the cap the oldest events are
+// dropped (a stalled JS thread must not grow memory without bound;
+// the app re-snapshots with Sevyn.gamepads()).
+struct GamepadQueueEvent {
+  std::shared_ptr<jsi::Function> fn;
+  std::shared_ptr<std::atomic<bool>> active;
+  GamepadEvent event;
+  // onGamepadButton subscriptions get derived button edges only.
+  bool buttonOnly = false;
+};
+std::mutex g_gamepadMutex;
+std::queue<GamepadQueueEvent> g_gamepadQueue;
+constexpr size_t kMaxQueuedGamepadEvents = 1024;
 
 // SevynOS v2 — the JS `WebSocket` global for the RN runtime.
 //
@@ -1093,6 +1128,131 @@ void onAppTerminateSignal(int) {
     g_appExitRequested->store(true);
 }
 
+// --- Gamepad JS shaping -------------------------------------------------
+// sevyn-gamepadd replies are JSON lines; the host parses them with
+// the runtime's own JSON.parse (no JSON parser in C++ — the same
+// reason the manifest is string-scanned) and reshapes daemon pads
+// into the RN API shape the shell/settings/apps consume:
+//   {index, id, name, connected, battery (percent|null),
+//    batteryCharging, buttons: boolean[17], buttonValues: number[17],
+//    axes: number[4], mapping, rumble, vendor, product, timestamp}
+// Daemon pads carry counts in buttons/axes and the live state in
+// button_values/button_pressed/axis_values (LIST has no state;
+// STATE and WATCH pads do) — normalizeGamepadPad hides that split.
+jsi::Value parseJsonLine(jsi::Runtime& rt, const std::string& line) {
+  jsi::Object json = rt.global().getPropertyAsObject(rt, "JSON");
+  jsi::Function parse = json.getPropertyAsFunction(rt, "parse");
+  return parse.call(rt, jsi::String::createFromUtf8(rt, line));
+}
+
+// The daemon's {ok:false,error} message, or "" when the reply is
+// not an error reply.
+std::string gamepadReplyError(jsi::Runtime& rt, const jsi::Value& v) {
+  if (!v.isObject())
+    return "bad reply";
+  jsi::Object o = v.asObject(rt);
+  jsi::Value ok = o.getProperty(rt, "ok");
+  if (!ok.isBool() || ok.getBool())
+    return "";
+  jsi::Value err = o.getProperty(rt, "error");
+  return err.isString() ? err.asString(rt).utf8(rt) : "gamepad error";
+}
+
+jsi::Array gamepadNumberArray(jsi::Runtime& rt, const jsi::Value& v,
+                              size_t count) {
+  jsi::Array out(rt, count);
+  for (size_t i = 0; i < count; i++) {
+    double n = 0;
+    if (v.isObject() && v.asObject(rt).isArray(rt)) {
+      jsi::Array arr = v.asObject(rt).getArray(rt);
+      if (i < arr.size(rt)) {
+        jsi::Value e = arr.getValueAtIndex(rt, i);
+        if (e.isNumber())
+          n = e.asNumber();
+      }
+    }
+    out.setValueAtIndex(rt, i, jsi::Value(n));
+  }
+  return out;
+}
+
+// One daemon pad object -> the RN API pad shape. `state` (the STATE
+// reply's pad, when gamepads() merged it in) wins for the live
+// fields; pass the same object twice when it already has state.
+jsi::Object normalizeGamepadPad(jsi::Runtime& rt, const jsi::Object& pad,
+                                const jsi::Object& state) {
+  jsi::Object o(rt);
+  auto numProp = [&](const jsi::Object& src, const char* name,
+                     double fallback) {
+    jsi::Value v = src.getProperty(rt, name);
+    return v.isNumber() ? v.asNumber() : fallback;
+  };
+  auto strProp = [&](const jsi::Object& src, const char* name) {
+    jsi::Value v = src.getProperty(rt, name);
+    return v.isString() ? v.asString(rt).utf8(rt) : std::string();
+  };
+  o.setProperty(rt, "index", numProp(pad, "index", -1));
+  std::string name = strProp(pad, "name");
+  std::string id = strProp(pad, "id");
+  o.setProperty(rt, "id", (name.empty() ? id : name).c_str());
+  o.setProperty(rt, "name", name.c_str());
+  jsi::Value connected = pad.getProperty(rt, "connected");
+  o.setProperty(rt, "connected",
+                !connected.isBool() || connected.getBool());
+  // Battery: daemon {level: 0..1, charging, status} | null ->
+  // percent | null (+ charging when known).
+  jsi::Value battery = state.getProperty(rt, "battery");
+  if (!battery.isObject())
+    battery = pad.getProperty(rt, "battery");
+  if (battery.isObject()) {
+    jsi::Object b = battery.asObject(rt);
+    jsi::Value level = b.getProperty(rt, "level");
+    if (level.isNumber())
+      o.setProperty(rt, "battery", level.asNumber() * 100.0);
+    else
+      o.setProperty(rt, "battery", jsi::Value::null());
+    jsi::Value charging = b.getProperty(rt, "charging");
+    if (charging.isBool())
+      o.setProperty(rt, "batteryCharging", charging.getBool());
+  } else {
+    o.setProperty(rt, "battery", jsi::Value::null());
+  }
+  // Buttons: boolean[17] for consumers that only care pressed/not,
+  // buttonValues keeps the analog 0..1 (triggers).
+  jsi::Value values = state.getProperty(rt, "button_values");
+  jsi::Value pressed = state.getProperty(rt, "button_pressed");
+  o.setProperty(rt, "buttonValues", gamepadNumberArray(rt, values, 17));
+  jsi::Array buttons(rt, 17);
+  for (size_t i = 0; i < 17; i++) {
+    bool down = false;
+    if (pressed.isObject() && pressed.asObject(rt).isArray(rt)) {
+      jsi::Array arr = pressed.asObject(rt).getArray(rt);
+      if (i < arr.size(rt)) {
+        jsi::Value e = arr.getValueAtIndex(rt, i);
+        down = e.isBool() && e.getBool();
+      }
+    } else if (values.isObject() && values.asObject(rt).isArray(rt)) {
+      jsi::Array arr = values.asObject(rt).getArray(rt);
+      if (i < arr.size(rt)) {
+        jsi::Value e = arr.getValueAtIndex(rt, i);
+        down = e.isNumber() && e.asNumber() > 0.5;
+      }
+    }
+    buttons.setValueAtIndex(rt, i, jsi::Value(down));
+  }
+  o.setProperty(rt, "buttons", buttons);
+  o.setProperty(rt, "axes",
+                gamepadNumberArray(
+                    rt, state.getProperty(rt, "axis_values"), 4));
+  o.setProperty(rt, "mapping", strProp(pad, "mapping").c_str());
+  jsi::Value rumble = pad.getProperty(rt, "rumble");
+  o.setProperty(rt, "rumble", rumble.isBool() && rumble.getBool());
+  o.setProperty(rt, "vendor", numProp(pad, "vendor", 0));
+  o.setProperty(rt, "product", numProp(pad, "product", 0));
+  o.setProperty(rt, "timestamp", numProp(state, "timestamp_ms", 0));
+  return o;
+}
+
 class RnHost {
  public:
   RnHost(int width, int height, std::string bundle, std::string appId,
@@ -1135,6 +1295,7 @@ class RnHost {
     // queue events, but a queued event's callback must never fire
     // into a destroyed runtime. Clearing joins every reader thread.
     commsClients_.clear();
+    gamepadWatchers_.clear();
     // Gap unit 18: clear the text-input flag before the control
     // server stops — the compositor's record-removal on disconnect
     // is the backstop, not the mechanism.
@@ -1257,6 +1418,7 @@ class RnHost {
   void drainMenuEventQueue();
   void drainExecCompletions(jsi::Runtime& rt);
   void drainCommsEvents(jsi::Runtime& rt);
+  void drainGamepadEvents(jsi::Runtime& rt);
   void drainWsEvents(jsi::Runtime& rt);
   // Headless helpers: write the latest present's ops as JSON, log the
   // compact ops (texts + pressable rects) when the screen changes,
@@ -1460,6 +1622,16 @@ class RnHost {
   // connection per call). Copied — never shared — into the worker
   // threads that run the calls.
   CamdClient camd_;
+  // The gamepad client for Sevyn.gamepads/getGamepadState: one
+  // client per host process, stateless (one short-lived socket
+  // connection per call). Copied — never shared — into the worker
+  // threads that run the calls.
+  GamepadClient gamepad_;
+  // The game client for Sevyn.gameRender/gameSurfaceStatus
+  // (engine slice 2): sevyn-gamed renders the app's draw-list
+  // with wgpu into /sevyn-game-<id> SHM. Stateless, one
+  // short-lived socket per call, like gamepad_ above.
+  GameClient game_;
   std::unique_ptr<jsi::Runtime> runtime_;
   // The Fabric runtime (B1b), for fabric-marked bundles. Declared
   // after runtime_ so it is destroyed BEFORE the runtime (the
@@ -1473,6 +1645,14 @@ class RnHost {
   // stops them explicitly first, so no reader thread can outlive
   // the runtime its callbacks call into.
   std::vector<std::unique_ptr<CommsClient>> commsClients_;
+  // Gamepad WATCH subscriptions (Sevyn.subscribeGamepad): one
+  // GamepadWatchClient per call, same lifecycle as commsClients_
+  // (the destructor stops them first).
+  std::vector<std::unique_ptr<GamepadWatchClient>> gamepadWatchers_;
+  // Last pressed[17] seen per pad index (drainGamepadEvents diffs
+  // WATCH state events into button edges for onGamepadButton /
+  // the gamepadbutton DeviceEvent).
+  std::unordered_map<int, std::vector<bool>> gamepadPrevPressed_;
   std::unordered_map<std::string, std::string> statusSnapshot_;
   std::mutex statusMutex_;
   std::queue<std::pair<std::string, std::string>> statusQueue_;
@@ -1716,6 +1896,8 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   // justifyContent (the list omitted "auto") and position (omitted
   // "static"): "center" mapped to FlexStart, "absolute" to Relative.
   // flexDirection: column, column-reverse, row, row-reverse
+  yoga_->setDirection(
+      nodeId, enumVal("direction", {"inherit", "ltr", "rtl"}, 0));
   yoga_->setFlexDirection(
       nodeId, enumVal("flexDirection", {"column", "column-reverse", "row",
                                         "row-reverse"},
@@ -1789,9 +1971,10 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   // Per-edge padding/margin keys.
   static const char* kPadKeys[] = {"paddingLeft", "paddingTop",
                                    "paddingRight", "paddingBottom",
-                                   "paddingHorizontal", "paddingVertical"};
-  static const int kPadEdges[] = {0, 1, 2, 3, 6, 7};
-  for (size_t i = 0; i < 6; i++) {
+                                   "paddingHorizontal", "paddingVertical",
+                                   "paddingStart", "paddingEnd"};
+  static const int kPadEdges[] = {0, 1, 2, 3, 6, 7, 4, 5};
+  for (size_t i = 0; i < 8; i++) {
     if (hasProp(rt, style, kPadKeys[i])) {
       jsi::Value v = jsProp(rt, style, kPadKeys[i]);
       if (v.isNumber())
@@ -1800,12 +1983,14 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   }
   static const char* kMarKeys[] = {"marginLeft", "marginTop", "marginRight",
                                    "marginBottom", "marginHorizontal",
-                                   "marginVertical"};
-  for (size_t i = 0; i < 6; i++) {
+                                   "marginVertical", "marginStart",
+                                   "marginEnd"};
+  static const int kMarEdges[] = {0, 1, 2, 3, 6, 7, 4, 5};
+  for (size_t i = 0; i < 8; i++) {
     if (hasProp(rt, style, kMarKeys[i])) {
       jsi::Value v = jsProp(rt, style, kMarKeys[i]);
       if (v.isNumber())
-        yoga_->setMargin(nodeId, kPadEdges[i], (float)v.asNumber());
+        yoga_->setMargin(nodeId, kMarEdges[i], (float)v.asNumber());
     }
   }
   // Position offsets (top/left/bottom/right) for absolute and
@@ -1813,9 +1998,11 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   // its static position, so floating buttons (Tokrah's Go Live
   // button, bottom:92 right:24) landed on top of the first story
   // tile instead of bottom-right.
-  static const char* kPosKeys[] = {"top", "left", "bottom", "right"};
-  static const int kPosEdges[] = {1, 0, 3, 2}; // YGEdgeTop/Left/Bottom/Right
-  for (size_t i = 0; i < 4; i++) {
+  static const char* kPosKeys[] = {"top", "left", "bottom", "right",
+                                   "start", "end"};
+  // YGEdgeTop/Left/Bottom/Right/Start/End
+  static const int kPosEdges[] = {1, 0, 3, 2, 4, 5};
+  for (size_t i = 0; i < 6; i++) {
     if (!hasProp(rt, style, kPosKeys[i]))
       continue;
     jsi::Value v = jsProp(rt, style, kPosKeys[i]);
@@ -1928,13 +2115,17 @@ void RnHost::installYoga(jsi::Runtime& rt, jsi::Object& sevyn) {
            (void)rt;
            return jsi::Value::undefined();
          });
-  hostFn("yogaCalculateLayout", 3,
+  hostFn("yogaCalculateLayout", 4,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
            if (count >= 3)
-             yoga_->calculateLayout((int)args[0].asNumber(),
-                                    (float)args[1].asNumber(),
-                                    (float)args[2].asNumber());
+             yoga_->calculateLayout(
+                 (int)args[0].asNumber(), (float)args[1].asNumber(),
+                 (float)args[2].asNumber(),
+                 count >= 4 && args[3].isString() &&
+                         args[3].asString(rt).utf8(rt) == "rtl"
+                     ? 2
+                     : 1);
            (void)rt;
            return jsi::Value::undefined();
          });
@@ -1995,7 +2186,48 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
     op.w = num("w");
     op.h = num("h");
     op.radius = num("radius");
+    // Per-corner radii + uniform border (P1): radii object
+    // {topLeft,topRight,bottomRight,bottomLeft}, strokeWidth /
+    // strokeColor on rect ops.
+    if (hasProp(rt, o, "radii")) {
+      jsi::Value rv = jsProp(rt, o, "radii");
+      if (rv.isObject()) {
+        jsi::Object radii = rv.asObject(rt);
+        const char* keys[4] = {"topLeft", "topRight", "bottomRight",
+                               "bottomLeft"};
+        for (int i = 0; i < 4; i++)
+          if (hasProp(rt, radii, keys[i]))
+            op.radii[i] =
+                (float)jsNumber(rt, jsProp(rt, radii, keys[i]), -1);
+      }
+    }
+    if (op.kind == DrawOp::Kind::Rect && hasProp(rt, o, "strokeWidth")) {
+      op.strokeWidth = num("strokeWidth");
+      uint32_t c = 0x000000ff;
+      if (hasProp(rt, o, "strokeColor"))
+        parseColor(jsString(rt, jsProp(rt, o, "strokeColor")), c);
+      op.strokeColor = c;
+    }
     op.nodeId = (int)num("nodeId", -1);
+    // RN P3: inherited opacity / scale from the reconciler
+    // renderer's Animated + LayoutAnimation paint (styleFx). The
+    // painters already honour DrawOp.opacity / transform (the
+    // Fabric mount emits them); the JS op path now carries them
+    // too. Scale is about the op centre, matching RN transform
+    // origin. Absent fields keep the identity defaults.
+    op.opacity = std::max(0.0f, std::min(1.0f, num("opacity", 1)));
+    {
+      const float scaleX = num("scaleX", 1);
+      const float scaleY = num("scaleY", 1);
+      if (scaleX != 1 || scaleY != 1) {
+        const float cx = op.x + op.w / 2;
+        const float cy = op.y + op.h / 2;
+        op.transform.a = scaleX;
+        op.transform.d = scaleY;
+        op.transform.tx = cx - scaleX * cx;
+        op.transform.ty = cy - scaleY * cy;
+      }
+    }
     if (op.kind == DrawOp::Kind::BackdropBlur) {
       op.blurRadius = num("blurRadius", 18);
       uint32_t c = 0xffffff80;
@@ -2057,6 +2289,7 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.text = jsString(rt, jsProp(rt, o, "text"));
       op.fontSize = num("fontSize", 13);
       op.fontBold = jsBool(rt, jsProp(rt, o, "bold"), false);
+      op.fontItalic = jsBool(rt, jsProp(rt, o, "italic"), false);
       // 0 = the legacy 1.25 x size factor (the painter's fallback);
       // the renderer always sends the resolved line height.
       op.lineHeight = num("lineHeight", 0);
@@ -2075,6 +2308,14 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
                                   op.cover ? 1 : 0);
       op.imagePosX = (float)jsNumber(rt, jsProp(rt, o, "posX"), 0.5);
       op.imagePosY = (float)jsNumber(rt, jsProp(rt, o, "posY"), 0.5);
+      op.imageBlurRadius = std::max(0.0f, num("imageBlurRadius", 0));
+      if (hasProp(rt, o, "tintColor")) {
+        uint32_t c = 0xffffffff;
+        if (parseColor(jsString(rt, jsProp(rt, o, "tintColor")), c)) {
+          op.hasImageTint = true;
+          op.imageTint = c;
+        }
+      }
     }
     ops.push_back(op);
   }
@@ -2369,6 +2610,51 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                 lowerRel.compare(lowerRel.size() - 4, 4, ".otf") != 0))
              return jsi::Value(false);
            return jsi::Value(loadAs(dir + "/" + rel));
+         });
+  // Sevyn.imageInfo(uri) -> {ok, width, height, error}: the
+  // Image load-event probe (P1). Same decode the painter uses
+  // (decodeImageFile), same path rules (the asset string IS a
+  // filesystem path; file:// strips). Live sources paint from
+  // SHM and report ok. asset:<id> (Metro numeric require) has
+  // no reconciler paint path yet and reports that honestly
+  // instead of a fake load.
+  hostFn("imageInfo", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           jsi::Object o(rt);
+           std::string uri = count >= 1 ? jsString(rt, args[0]) : "";
+           auto fail = [&](const std::string& why) {
+             o.setProperty(rt, "ok", false);
+             o.setProperty(rt, "width", 0.0);
+             o.setProperty(rt, "height", 0.0);
+             o.setProperty(rt, "error", why.c_str());
+             return jsi::Value(rt, o);
+           };
+           if (uri.empty())
+             return fail("no image source");
+           if (uri == "camera:live" || uri == "video:remote" ||
+               uri.rfind("video:live:", 0) == 0) {
+             o.setProperty(rt, "ok", true);
+             o.setProperty(rt, "width", 0.0);
+             o.setProperty(rt, "height", 0.0);
+             return jsi::Value(rt, o);
+           }
+           if (uri.rfind("asset:", 0) == 0)
+             return fail("numeric Metro assets do not paint in the "
+                         "reconciler renderer yet");
+           std::string path = uri;
+           if (path.rfind("file://", 0) == 0) {
+             path = path.substr(7);
+             if (path.rfind("localhost/", 0) == 0)
+               path = path.substr(9);
+           }
+           DecodedImage decoded;
+           if (!decodeImageFile(path, decoded))
+             return fail("image failed to decode: " + uri);
+           o.setProperty(rt, "ok", true);
+           o.setProperty(rt, "width", (double)decoded.w);
+           o.setProperty(rt, "height", (double)decoded.h);
+           return jsi::Value(rt, o);
          });
   hostFn("present", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
@@ -2981,6 +3267,306 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            // Promise executor uses above) — a bare Function return
            // does not convert implicitly.
            return jsi::Value(std::move(unsubscribe));
+         });
+  // Sevyn.gamepads / getGamepadState / subscribeGamepad /
+  // onGamepadButton: controller state + events from sevyn-gamepadd
+  // (gamepad-client.h). Gated by the "gamepad" manifest permission
+  // (the shell, empty appId, is exempt — hasPermission's standing
+  // rule). The snapshot verbs are SYNCHRONOUS, like getStatus /
+  // listApps: a local-socket roundtrip is sub-millisecond when the
+  // daemon is up and an instant refusal when it is not, and the
+  // shell's nav poll + Settings pane read them inline. The client
+  // timeout (500 ms) bounds a wedged daemon. gamepads() throws on
+  // permission-denied / daemon-unavailable (callers distinguish
+  // "unavailable" from "no pads" that way); getGamepadState(i)
+  // returns null when no pad sits at that index. Pad shape:
+  // normalizeGamepadPad above; typed wrapper v2/apps/src/gamepad.ts.
+  hostFn("gamepads", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!hasPermission("gamepad"))
+             throw jsi::JSError(rt, "gamepads: permission denied: gamepad");
+           jsi::Value reply = parseJsonLine(rt, gamepad_.list());
+           std::string error = gamepadReplyError(rt, reply);
+           if (!error.empty())
+             throw jsi::JSError(rt, "gamepads: " + error);
+           jsi::Value padsValue =
+               reply.asObject(rt).getProperty(rt, "pads");
+           if (!padsValue.isObject() ||
+               !padsValue.asObject(rt).isArray(rt))
+             return jsi::Value(jsi::Array(rt, 0));
+           jsi::Array pads = padsValue.asObject(rt).getArray(rt);
+           jsi::Array out(rt, pads.size(rt));
+           for (size_t i = 0; i < pads.size(rt); i++) {
+             jsi::Object pad =
+                 pads.getValueAtIndex(rt, i).asObject(rt);
+             // LIST carries no live state; merge STATE per pad so
+             // buttons/axes are real, not zeros. A pad that
+             // vanished between the two calls keeps its LIST shape
+             // (zeroed state) rather than failing the snapshot.
+             // jsi::Object is move-only; hold the STATE pad in an
+             // optional and fall back to the LIST pad below.
+             std::optional<jsi::Object> state;
+             jsi::Value indexValue = pad.getProperty(rt, "index");
+             if (indexValue.isNumber()) {
+               try {
+                 jsi::Value stateReply = parseJsonLine(
+                     rt, gamepad_.state((int)indexValue.asNumber()));
+                 if (gamepadReplyError(rt, stateReply).empty()) {
+                   jsi::Value statePad =
+                       stateReply.asObject(rt).getProperty(rt, "pad");
+                   if (statePad.isObject())
+                     state = statePad.asObject(rt);
+                 }
+               } catch (const jsi::JSError&) {
+                 // Keep the LIST shape for this pad.
+               }
+             }
+             out.setValueAtIndex(
+                 rt, i,
+                 normalizeGamepadPad(rt, pad, state ? *state : pad));
+           }
+           return jsi::Value(std::move(out));
+         });
+  hostFn("getGamepadState", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("gamepad"))
+             throw jsi::JSError(
+                 rt, "getGamepadState: permission denied: gamepad");
+           if (count < 1 || !args[0].isNumber())
+             return jsi::Value::null();
+           jsi::Value reply = parseJsonLine(
+               rt, gamepad_.state((int)args[0].asNumber()));
+           if (!gamepadReplyError(rt, reply).empty())
+             return jsi::Value::null();
+           jsi::Value pad = reply.asObject(rt).getProperty(rt, "pad");
+           if (!pad.isObject())
+             return jsi::Value::null();
+           jsi::Object padObj = pad.asObject(rt);
+           return jsi::Value(normalizeGamepadPad(rt, padObj, padObj));
+         });
+  // Sevyn.subscribeGamepad(onEvent) / Sevyn.onGamepadButton(onButton):
+  // the WATCH push API, mirroring subscribeComms — holds the
+  // gamepadd socket open on a reader thread and delivers on the JS
+  // thread via the gamepad queue (drainGamepadEvents).
+  // subscribeGamepad gets every event ({type: watch|connected|
+  // disconnected|state, index?, id?, pad?, pads?, buttons?,
+  // buttonPressed?, axes?, timestamp?, raw}); onGamepadButton gets
+  // only derived button edges ({index, button, pressed, value}) —
+  // the shell nav surface. Drain also emits DeviceEvents
+  // "gamepadconnected" / "gamepaddisconnected" / "gamepadbutton"
+  // (and "sevynGamepad" with the full event) when the bundle has an
+  // emitter. Both return an unsubscribe function and throw when the
+  // permission is missing or sevyn-gamepadd cannot be reached (the
+  // caller falls back to polling gamepads()); a socket that drops
+  // after subscribing reconnects in the background — events sent
+  // while disconnected are missed, never invented.
+  auto subscribeGamepadImpl = [this](jsi::Runtime& rt,
+                                     const jsi::Value* args, size_t count,
+                                     bool buttonOnly) {
+    if (!hasPermission("gamepad"))
+      throw jsi::JSError(rt, "subscribeGamepad: permission denied: gamepad");
+    if (count < 1 || !args[0].isObject())
+      throw jsi::JSError(rt, "ERR usage: subscribeGamepad(onEvent)");
+    jsi::Function onEvent = args[0].asObject(rt).asFunction(rt);
+    auto onEventShared =
+        std::make_shared<jsi::Function>(std::move(onEvent));
+    auto active = std::make_shared<std::atomic<bool>>(true);
+    auto client = std::make_unique<GamepadWatchClient>();
+    client->setHandler([onEventShared, active, buttonOnly](
+                           const GamepadEvent& ev) {
+      std::lock_guard<std::mutex> lk(g_gamepadMutex);
+      while (g_gamepadQueue.size() >= kMaxQueuedGamepadEvents)
+        g_gamepadQueue.pop();
+      g_gamepadQueue.push(
+          GamepadQueueEvent{onEventShared, active, ev, buttonOnly});
+    });
+    if (!client->start()) {
+      throw jsi::JSError(
+          rt, "subscribeGamepad: cannot reach the gamepad daemon");
+    }
+    GamepadWatchClient* raw = client.get();
+    gamepadWatchers_.push_back(std::move(client));
+    jsi::Function unsubscribe = jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "sevynGamepadUnsubscribe"), 0,
+        [this, raw, active](jsi::Runtime&, const jsi::Value&,
+                            const jsi::Value*, size_t) {
+          active->store(false);
+          auto it = std::find_if(
+              gamepadWatchers_.begin(), gamepadWatchers_.end(),
+              [raw](const std::unique_ptr<GamepadWatchClient>& c) {
+                return c.get() == raw;
+              });
+          if (it != gamepadWatchers_.end())
+            gamepadWatchers_.erase(it);
+          return jsi::Value::undefined();
+        });
+    return jsi::Value(std::move(unsubscribe));
+  };
+  hostFn("subscribeGamepad", 1,
+         [subscribeGamepadImpl](jsi::Runtime& rt, const jsi::Value&,
+                                const jsi::Value* args, size_t count) {
+           return subscribeGamepadImpl(rt, args, count, false);
+         });
+  hostFn("onGamepadButton", 1,
+         [subscribeGamepadImpl](jsi::Runtime& rt, const jsi::Value&,
+                                const jsi::Value* args, size_t count) {
+           return subscribeGamepadImpl(rt, args, count, true);
+         });
+  // Sevyn.gamepadRumble(index, strong, weak, ms): force-feedback
+  // rumble through sevyn-gamepadd (FF_RUMBLE). Gated by the
+  // "gamepad" permission like the snapshot verbs. Synchronous
+  // (local-socket roundtrip, 500 ms bound). Returns the daemon's
+  // reply as an object {ok, ...} — a pad without FF_RUMBLE is
+  // {ok:false, error}, never a fake success; throws only on
+  // permission denied (the gamepads() contract).
+  hostFn("gamepadRumble", 4,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("gamepad"))
+             throw jsi::JSError(
+                 rt, "gamepadRumble: permission denied: gamepad");
+           if (count < 4 || !args[0].isNumber() || !args[1].isNumber() ||
+               !args[2].isNumber() || !args[3].isNumber())
+             return parseJsonLine(
+                 rt, GamepadClient::errorJson(
+                         "bad-argument",
+                         "gamepadRumble(index, strong, weak, ms) "
+                         "needs four numbers."));
+           return parseJsonLine(
+               rt, gamepad_.rumble((int)args[0].asNumber(),
+                                   args[1].asNumber(), args[2].asNumber(),
+                                   (int)args[3].asNumber()));
+         });
+  // Sevyn.gameRender(surfaceId, drawListJson) /
+  // Sevyn.gameSurfaceStatus(): the wgpu game surface (engine
+  // slice 2). Gated by the "game" manifest permission (shell
+  // exempt). gameRender forwards the app's painter-ordered
+  // draw-list ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,
+  // z],...]}) to sevyn-gamed, which renders it with wgpu into
+  // /sevyn-game-<id> SHM for the SevynGameView surface to
+  // composite. Both return the daemon's reply object {ok,
+  // backend, device, deviceType, software, ...} — software:true
+  // means a CPU adapter (llvmpipe class), labeled honestly;
+  // {ok:false,error} means no adapter/daemon and the app falls
+  // back to RN Views. Synchronous; the client timeout (1 s)
+  // bounds a wedged daemon, a real frame is a few ms.
+  hostFn("gameSurfaceStatus", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(
+                 rt, "gameSurfaceStatus: permission denied: game");
+           return parseJsonLine(rt, game_.status());
+         });
+  hostFn("gameRender", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(rt, "gameRender: permission denied: game");
+           if (count < 2 || !args[0].isNumber() || !args[1].isString())
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument",
+                         "gameRender(surfaceId, drawListJson) needs "
+                         "a number and a JSON string."));
+           return parseJsonLine(
+               rt, game_.render((int)args[0].asNumber(),
+                                jsString(rt, args[1])));
+         });
+  // Sevyn.gameNet(json): multiplayer session verbs forwarded
+  // to sevyn-gamed (host/join/start/snapshot/poll/leave).
+  // LAN/direct only — the daemon reply labels no-NAT/no-
+  // matchmaking. Same "game" permission as gameRender.
+  hostFn("gameNet", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(rt, "gameNet: permission denied: game");
+           if (count < 1 || !args[0].isString())
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument", "gameNet(json) needs a JSON string."));
+           return parseJsonLine(rt, game_.net(jsString(rt, args[0])));
+         });
+  // Sevyn.gamePresent(json): direct swapchain. json is
+  // {"action":"start","rect":{"x":..,"y":..,"w":..,"h":..}} /
+  // {"action":"move","rect":{...},"sizeChanged":bool} /
+  // {"action":"stop"} / {"action":"status"}. Start asks the
+  // daemon to create its Wayland toplevel, then adopts it into
+  // this window's game-view rect via Genesis (kind=game,
+  // pixels only). Any failure returns the daemon/bridge error
+  // and the app keeps the SHM path, labeled — never a fake
+  // direct-present claim.
+  hostFn("gamePresent", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&,
+                const jsi::Value* args, size_t count) {
+           if (!hasPermission("game"))
+             throw jsi::JSError(rt, "gamePresent: permission denied: game");
+           if (count < 1 || !args[0].isString())
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument",
+                         "gamePresent(json) needs a JSON string."));
+           std::string json = jsString(rt, args[0]);
+           std::string action = menuEventField(json, "action");
+           if (action == "status" || action == "stop") {
+             if (action == "stop" && runtimeControl_) {
+               std::string error;
+               runtimeControl_->gameRelease(error);
+             }
+             return parseJsonLine(
+                 rt, game_.present("{\"op\":\"" + action + "\"}"));
+           }
+           ContentRect rect{menuEventInt(json, "x"), menuEventInt(json, "y"),
+                            menuEventInt(json, "w"), menuEventInt(json, "h")};
+           if (rect.w <= 0 || rect.h <= 0)
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument",
+                         "gamePresent rect needs positive w/h."));
+           if (action == "move") {
+             if (!runtimeControl_)
+               return parseJsonLine(
+                   rt, GameClient::errorJson(
+                           "game-unavailable", "No compositor bridge."));
+             std::string error;
+             bool sizeChanged = menuEventBool(json, "sizeChanged");
+             if (!runtimeControl_->gameMove(rect, sizeChanged, error))
+               return parseJsonLine(
+                   rt, GameClient::errorJson("adopt-failed", error));
+             return parseJsonLine(rt, "{\"ok\":true,\"present\":\"direct\"}");
+           }
+           if (action != "start")
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "bad-argument", "gamePresent action must be "
+                                         "start/move/stop/status."));
+           std::string startJson = "{\"op\":\"start\",\"width\":" +
+                                   std::to_string(rect.w) + ",\"height\":" +
+                                   std::to_string(rect.h) + "}";
+           std::string reply = game_.present(startJson);
+           if (reply.find("\"ok\":true") == std::string::npos)
+             return parseJsonLine(rt, reply);
+           int pid = menuEventInt(reply, "pid");
+           if (pid <= 0 || !runtimeControl_) {
+             game_.present("{\"op\":\"stop\"}");
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "game-unavailable",
+                         "Daemon present started but no compositor "
+                         "bridge to adopt it; SHM fallback."));
+           }
+           std::string error;
+           if (!runtimeControl_->gameAdopt(pid, rect, error)) {
+             game_.present("{\"op\":\"stop\"}");
+             return parseJsonLine(
+                 rt, GameClient::errorJson(
+                         "adopt-failed",
+                         error + " (SHM fallback)"));
+           }
+           return parseJsonLine(rt, reply);
          });
   // Sevyn.audio*: the RN audio module (port of PR #129) — async audiod
   // calls, off the JS thread via makeAsyncPromise (a dead daemon must
@@ -5044,6 +5630,11 @@ void RnHost::publishWindowMetrics(jsi::Runtime& rt) {
     io.setProperty(rt, "left", insets.left);
     io.setProperty(rt, "right", insets.right);
     sevyn.setProperty(rt, "safeAreaInsets", io);
+    // Fabric SafeAreaView pads children in the mount (Track F).
+    if (fabric_)
+      fabric_->setSafeAreaInsets(
+          (float)insets.top, (float)insets.right, (float)insets.bottom,
+          (float)insets.left);
     sevyn.setProperty(rt, "windowFullscreen", windowFullscreen_);
     sevyn.setProperty(rt, "windowActive", windowActive_);
   } catch (const jsi::JSError& e) {
@@ -5214,12 +5805,40 @@ void RnHost::dispatchKey(uint32_t key, bool pressed,
   // no-op). Mirrors the dispatchPointer fabric branch above. A
   // Fabric dispatch failure is logged, never fatal.
   if (fabric_) {
+    bool consumed = true;
     try {
-      fabric_->dispatchKey(
+      consumed = fabric_->dispatchKey(
           key, pressed, modifiers.shift(), modifiers.ctrl(), modifiers.alt(),
           modifiers.meta() || modifiers.super());
     } catch (const std::exception& e) {
       logLine("HOST Fabric key dispatch failed: %s", e.what());
+    }
+    if (consumed)
+      return;
+    // Engine slice 2 (arrow keys): a key Fabric did not consume
+    // (no focused TextInput, no focused web view, no modal) is
+    // delivered to the app's Sevyn.onKey handler with the same
+    // event shape the reconciler path below sends — evdev key
+    // code + pressed + modifiers. Before this, Fabric apps got
+    // no arrow keys at all (games used a WASD capture field).
+    // A focused field still owns every key, arrows included
+    // (caret movement), so typing never leaks to the app.
+    if (!hasKeyHandler_ || !runtime_)
+      return;
+    jsi::Runtime& rt = *runtime_;
+    try {
+      jsi::Object ev(rt);
+      ev.setProperty(rt, "key", (double)key);
+      ev.setProperty(rt, "pressed", pressed);
+      ev.setProperty(rt, "shift", modifiers.shift());
+      ev.setProperty(rt, "ctrl", modifiers.ctrl());
+      ev.setProperty(rt, "alt", modifiers.alt());
+      ev.setProperty(rt, "super", modifiers.super());
+      ev.setProperty(rt, "meta", modifiers.meta());
+      keyHandler_->call(rt, ev);
+      rt.drainMicrotasks();
+    } catch (const jsi::JSError& e) {
+      logLine("JS key handler failed: %s", e.getMessage().c_str());
     }
     return;
   }
@@ -5514,11 +6133,17 @@ void RnHost::drainMenuEventQueue() {
       std::string menu = menuEventField(line, "menu");
       if (menu.empty())
         continue;
-      if (event == "menu-picked" && hasMenuPickHandler_) {
+      if (event == "menu-picked" && fabric_ &&
+          fabric_->handleTextMenuPick(menu, menuEventField(line, "item"))) {
+        // Consumed by the Fabric TextInput context menu.
+      } else if (event == "menu-picked" && hasMenuPickHandler_) {
         jsi::Object ev(rt);
         ev.setProperty(rt, "menu", menu.c_str());
         ev.setProperty(rt, "item", menuEventField(line, "item").c_str());
         menuPickHandler_->call(rt, ev);
+      } else if (event == "menu-dismissed" && fabric_ &&
+                 fabric_->handleTextMenuDismiss(menu)) {
+        // Consumed by the Fabric TextInput context menu.
       } else if (event == "menu-dismissed" && hasMenuDismissHandler_) {
         jsi::Object ev(rt);
         ev.setProperty(rt, "menu", menu.c_str());
@@ -5575,6 +6200,189 @@ void RnHost::drainCommsEvents(jsi::Runtime& rt) {
       rt.drainMicrotasks();
     } catch (const jsi::JSError& e) {
       logLine("HOST subscribeComms handler failed: %s",
+              e.getMessage().c_str());
+    }
+  }
+}
+
+void RnHost::drainGamepadEvents(jsi::Runtime& rt) {
+  std::queue<GamepadQueueEvent> done;
+  {
+    std::lock_guard<std::mutex> lk(g_gamepadMutex);
+    done.swap(g_gamepadQueue);
+  }
+  while (!done.empty()) {
+    GamepadQueueEvent c = std::move(done.front());
+    done.pop();
+    if (!c.active->load())
+      continue;
+    try {
+      // Enrich from the raw line: state events carry the live
+      // buttons/pressed/axes arrays, watch/connected carry pad
+      // objects — all normalized to the RN API shape here, where
+      // JSON.parse is available. Derived button edges come from
+      // diffing pressed[] against the last state seen for that
+      // index; a duplicate subscription's copy of the same state
+      // diffs to nothing, so edges (and the gamepadbutton
+      // DeviceEvent) fire once.
+      struct ButtonEdge {
+        int button;
+        bool pressed;
+        double value;
+      };
+      std::vector<ButtonEdge> edges;
+      jsi::Value parsed = jsi::Value::null();
+      try {
+        parsed = parseJsonLine(rt, c.event.raw);
+      } catch (const jsi::JSError&) {
+        parsed = jsi::Value::null();
+      }
+      if (c.event.type == "state" && c.event.hasIndex &&
+          parsed.isObject()) {
+        jsi::Object o = parsed.asObject(rt);
+        jsi::Value pressedValue = o.getProperty(rt, "pressed");
+        jsi::Value buttonsValue = o.getProperty(rt, "buttons");
+        std::vector<bool>& prev = gamepadPrevPressed_[c.event.index];
+        if (prev.size() != 17)
+          prev.assign(17, false);
+        for (size_t i = 0; i < 17; i++) {
+          bool down = false;
+          double value = 0;
+          if (pressedValue.isObject() &&
+              pressedValue.asObject(rt).isArray(rt)) {
+            jsi::Array arr = pressedValue.asObject(rt).getArray(rt);
+            if (i < arr.size(rt)) {
+              jsi::Value e = arr.getValueAtIndex(rt, i);
+              down = e.isBool() && e.getBool();
+            }
+          }
+          if (buttonsValue.isObject() &&
+              buttonsValue.asObject(rt).isArray(rt)) {
+            jsi::Array arr = buttonsValue.asObject(rt).getArray(rt);
+            if (i < arr.size(rt)) {
+              jsi::Value e = arr.getValueAtIndex(rt, i);
+              if (e.isNumber())
+                value = e.asNumber();
+            }
+          }
+          if (down != prev[i])
+            edges.push_back(ButtonEdge{(int)i, down, value});
+          prev[i] = down;
+        }
+      }
+      if (c.event.type == "disconnected" && c.event.hasIndex)
+        gamepadPrevPressed_.erase(c.event.index);
+
+      auto makeEvent = [&]() {
+        jsi::Object ev(rt);
+        ev.setProperty(rt, "type", c.event.type.c_str());
+        if (c.event.hasIndex)
+          ev.setProperty(rt, "index", (double)c.event.index);
+        if (c.event.hasId)
+          ev.setProperty(rt, "id", c.event.id.c_str());
+        if (parsed.isObject()) {
+          jsi::Object o = parsed.asObject(rt);
+          jsi::Value pad = o.getProperty(rt, "pad");
+          if (pad.isObject()) {
+            jsi::Object padObj = pad.asObject(rt);
+            ev.setProperty(rt, "pad",
+                           normalizeGamepadPad(rt, padObj, padObj));
+          }
+          jsi::Value pads = o.getProperty(rt, "pads");
+          if (pads.isObject() && pads.asObject(rt).isArray(rt)) {
+            jsi::Array arr = pads.asObject(rt).getArray(rt);
+            jsi::Array out(rt, arr.size(rt));
+            for (size_t i = 0; i < arr.size(rt); i++) {
+              jsi::Object padObj =
+                  arr.getValueAtIndex(rt, i).asObject(rt);
+              out.setValueAtIndex(
+                  rt, i, normalizeGamepadPad(rt, padObj, padObj));
+            }
+            ev.setProperty(rt, "pads", out);
+          }
+          if (c.event.type == "state") {
+            ev.setProperty(
+                rt, "buttons",
+                gamepadNumberArray(rt, o.getProperty(rt, "buttons"),
+                                   17));
+            jsi::Value pressedValue = o.getProperty(rt, "pressed");
+            jsi::Array pressed(rt, 17);
+            for (size_t i = 0; i < 17; i++) {
+              bool down = false;
+              if (pressedValue.isObject() &&
+                  pressedValue.asObject(rt).isArray(rt)) {
+                jsi::Array arr =
+                    pressedValue.asObject(rt).getArray(rt);
+                if (i < arr.size(rt)) {
+                  jsi::Value e = arr.getValueAtIndex(rt, i);
+                  down = e.isBool() && e.getBool();
+                }
+              }
+              pressed.setValueAtIndex(rt, i, jsi::Value(down));
+            }
+            ev.setProperty(rt, "buttonPressed", pressed);
+            ev.setProperty(
+                rt, "axes",
+                gamepadNumberArray(rt, o.getProperty(rt, "axes"), 4));
+            jsi::Value ts = o.getProperty(rt, "timestamp_ms");
+            if (ts.isNumber())
+              ev.setProperty(rt, "timestamp", ts.asNumber());
+          }
+        }
+        ev.setProperty(rt, "raw", c.event.raw.c_str());
+        return ev;
+      };
+
+      if (c.buttonOnly) {
+        for (const ButtonEdge& edge : edges) {
+          jsi::Object ev(rt);
+          if (c.event.hasIndex)
+            ev.setProperty(rt, "index", (double)c.event.index);
+          ev.setProperty(rt, "button", (double)edge.button);
+          ev.setProperty(rt, "pressed", edge.pressed);
+          ev.setProperty(rt, "value", edge.value);
+          c.fn->call(rt, ev);
+        }
+      } else {
+        c.fn->call(rt, makeEvent());
+      }
+
+      // DeviceEvents (the emitDimensionsUpdate mechanism), for
+      // bundles that listen the RN way. Absent emitter = no-op.
+      // gamepadconnected/disconnected fire once per live
+      // subscription; gamepadbutton edges fire once total (the
+      // diff above dedupes duplicate subscriptions).
+      jsi::Value emitter =
+          rt.global().getProperty(rt, "__rctDeviceEventEmitter");
+      if (!emitter.isUndefined() && !emitter.isNull()) {
+        jsi::Object emitterObj = emitter.asObject(rt);
+        jsi::Function emitFn =
+            emitterObj.getPropertyAsFunction(rt, "emit");
+        auto emit = [&](const char* name, jsi::Object ev) {
+          emitFn.callWithThis(
+              rt, emitterObj, jsi::String::createFromUtf8(rt, name),
+              std::move(ev));
+        };
+        if (!c.buttonOnly) {
+          emit("sevynGamepad", makeEvent());
+          if (c.event.type == "connected")
+            emit("gamepadconnected", makeEvent());
+          else if (c.event.type == "disconnected")
+            emit("gamepaddisconnected", makeEvent());
+        }
+        for (const ButtonEdge& edge : edges) {
+          jsi::Object ev(rt);
+          if (c.event.hasIndex)
+            ev.setProperty(rt, "index", (double)c.event.index);
+          ev.setProperty(rt, "button", (double)edge.button);
+          ev.setProperty(rt, "pressed", edge.pressed);
+          ev.setProperty(rt, "value", edge.value);
+          emit("gamepadbutton", std::move(ev));
+        }
+      }
+      rt.drainMicrotasks();
+    } catch (const jsi::JSError& e) {
+      logLine("HOST subscribeGamepad handler failed: %s",
               e.getMessage().c_str());
     }
   }
@@ -5742,6 +6550,8 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
       kind = "mapFrame";
     else if (op.kind == DrawOp::Kind::WebFrame)
       kind = "webFrame";
+    else if (op.kind == DrawOp::Kind::GameFrame)
+      kind = "gameFrame";
     j << "{\"type\":\"" << kind << "\",\"x\":" << op.x << ",\"y\":" << op.y
       << ",\"w\":" << op.w << ",\"h\":" << op.h << ",\"nodeId\":" << op.nodeId;
     if (op.kind == DrawOp::Kind::Rect || op.kind == DrawOp::Kind::Text) {
@@ -5760,7 +6570,8 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
     }
     if (op.kind == DrawOp::Kind::Image ||
         op.kind == DrawOp::Kind::MapFrame ||
-        op.kind == DrawOp::Kind::WebFrame)
+        op.kind == DrawOp::Kind::WebFrame ||
+        op.kind == DrawOp::Kind::GameFrame)
       j << ",\"asset\":\"" << jsonEscape(op.asset) << "\"";
     if (!op.gradientStops.empty()) {
       j << ",\"gradient\":{\"angle\":" << op.gradientAngleDeg
@@ -5924,6 +6735,8 @@ void RnHost::parsePointerModifiers(std::istringstream& es, HeadlessEvent& hev) {
     if (token == "ctrl") hev.ctrl = true;
     if (token == "meta" || token == "super") hev.meta = true;
     if (token == "alt") hev.alt = true;
+    if (token == "right") hev.code = 3;
+    if (token == "middle") hev.code = 2;
   }
 }
 
@@ -5996,6 +6809,7 @@ void RnHost::loadHeadlessInput() {
       up.ctrl = down.ctrl;
       up.meta = down.meta;
       up.alt = down.alt;
+      up.code = down.code;
       headlessEvents_.push_back(down);
       headlessEvents_.push_back(up);
     } else if (kind == "scroll") {
@@ -6052,6 +6866,14 @@ void RnHost::loadHeadlessInput() {
       hev.isPointer = false;
       hev.pressed = action == "down";
       hev.shift = shift != 0;
+      // Optional trailing modifier tokens: `key 30 down 0 ctrl`.
+      std::string token;
+      while (es >> token) {
+        if (token == "shift") hev.shift = true;
+        if (token == "ctrl") hev.ctrl = true;
+        if (token == "meta" || token == "super") hev.meta = true;
+        if (token == "alt") hev.alt = true;
+      }
       headlessEvents_.push_back(hev);
     } else if (kind == "type") {
       // The rest of the event (up to ';' or end of line) is the text.
@@ -6121,12 +6943,13 @@ void RnHost::fireDueHeadlessInput() {
       modifiers.onKey(29, ev.ctrl);   // KEY_LEFTCTRL
       modifiers.onKey(56, ev.alt);    // KEY_LEFTALT
       modifiers.onKey(125, ev.meta);  // KEY_LEFTMETA (Super / Cmd)
-      dispatchPointer(ev.type, ev.x, ev.y, /*button=*/1, ev.pressed, modifiers);
+      dispatchPointer(ev.type, ev.x, ev.y, ev.code ? ev.code : 1, ev.pressed, modifiers);
     } else {
-      // Headless `key` lines carry shift only (no per-side
-      // keycodes, no Ctrl/Alt/Super) — the snapshot is shift-only.
       KeyModifiers modifiers;
       modifiers.setShift(ev.shift);
+      modifiers.onKey(29, ev.ctrl);
+      modifiers.onKey(56, ev.alt);
+      modifiers.onKey(125, ev.meta);
       dispatchKey(ev.code, ev.pressed, modifiers);
     }
   }
@@ -6194,8 +7017,16 @@ void RnHost::drainAnimationFrames() {
 }
 
 void RnHost::tickFabricMaps() {
-  if (fabric_)
+  if (fabric_) {
     fabric_->tickMaps();
+    bool rtl = false;
+    {
+      std::lock_guard<std::mutex> lk(statusMutex_);
+      auto it = statusSnapshot_.find("i18n.rtl");
+      rtl = it != statusSnapshot_.end() && it->second == "1";
+    }
+    fabric_->setLayoutDirectionRtl(rtl);
+  }
 }
 
 int RnHost::failOpenLock(int code, const char* reason) {
@@ -6470,6 +7301,43 @@ int RnHost::run() {
     // Ctrl+arrows word-jumping instead of snapping the window.
     fabric_->setTextInputActiveCallback(
         [this](bool active) { setTextInputActive(active); });
+    // Fabric TextInput clipboard: the same Wayland selection /
+    // headless string as Sevyn.clipboardRead/Write, so copy/paste
+    // round-trips across Fabric, legacy, Browser and other apps.
+    fabric_->setClipboardCallbacks(
+        [this]() {
+          return wayland_ ? wayland_->clipboardText() : headlessClipboard_;
+        },
+        [this](const std::string& text) {
+          if (wayland_)
+            return wayland_->setClipboardText(text);
+          headlessClipboard_ = text;
+          return true;
+        });
+    // Right-click TextInput menu via the Genesis inline popup;
+    // picks route back through Fabric before JS onMenuPick.
+    fabric_->setTextMenuCallback(
+        [this](int x, int y,
+               const std::vector<sevyn::fabric::FabricRuntime::TextMenuItem>&
+                   items) {
+          if (!runtimeControl_)
+            return false;
+          std::vector<MenuItem> menuItems;
+          for (const auto& item : items) {
+            MenuItem mi;
+            mi.id = item.id;
+            mi.label = item.label;
+            mi.disabled = item.disabled;
+            menuItems.push_back(std::move(mi));
+          }
+          std::string error;
+          if (!runtimeControl_->menuOpenInline(
+                  menuItemsJson(menuItems), x, y, error)) {
+            logLine("MENU text-input inline failed: %s", error.c_str());
+            return false;
+          }
+          return true;
+        });
     // Bundled fonts for the Fabric measurement painter (the Wayland
     // painters loaded the same dir above, or — headless — there are
     // no Wayland painters and this is the only load). Before the
@@ -6590,6 +7458,7 @@ int RnHost::run() {
         drainMenuEventQueue();
         drainExecCompletions(rt);
         drainCommsEvents(rt);
+        drainGamepadEvents(rt);
         drainWsEvents(rt);
         if (fabric_)
           fabric_->drainExecutorQueue(rt);
@@ -6665,6 +7534,7 @@ int RnHost::run() {
       drainMenuEventQueue();
       drainExecCompletions(rt);
       drainCommsEvents(rt);
+      drainGamepadEvents(rt);
       drainWsEvents(rt);
       if (fabric_)
         fabric_->drainExecutorQueue(rt);

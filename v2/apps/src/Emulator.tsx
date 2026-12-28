@@ -3,8 +3,10 @@
 // (qemu-system-aarch64, virt machine, virtio-gpu) in a phone
 // frame. The guest display arrives over RFB: `sevyn emulator
 // frame` pulls one framebuffer PNG from QEMU's VNC unix socket
-// and this app polls it (rotating filenames defeat the host
-// image cache). Controls go through `sevyn emulator` verbs
+// and this app polls it (rotating filenames mark the image rect
+// damaged each poll; the host presenter revalidates the file's
+// mtime/size, so a rewritten frame path paints the new pixels).
+// Controls go through `sevyn emulator` verbs
 // (QMP power/reset, RFB tap/key).
 //
 // Honest perf: on x86_64 the guest is TCG software emulation —
@@ -20,7 +22,10 @@ import { View, Text, Image, Pressable } from "./host";
 import { runCliAsync } from "./cli";
 import { action, declareActions } from "@sevynos/agent";
 
-const PROFILE = "phone-1";
+// Simulator (native-arch, KVM — default) vs ARM Emulator
+// (verification). Separate profiles + packs per mode.
+const PROFILES = { simulator: "phone-sim", emulator: "phone-1" } as const;
+type Mode = keyof typeof PROFILES;
 const GUEST_W = 384;
 const GUEST_H = 832;
 // Pressable carries no locationX in this host, so touch is a
@@ -32,6 +37,8 @@ const GUEST_H = 832;
 // sync with DEFAULT_PACKS / sevyn.c EMU_DEFAULT_PACK_*.
 const LATEST_PACK_VERSION = "1.0.6";
 const LATEST_PACK_SIZE = 354565098;
+const LATEST_SIM_PACK_VERSION = "1.0.0";
+const LATEST_SIM_PACK_SIZE = 371374998;
 
 function versionOlder(a: string, b: string): boolean {
   const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
@@ -112,28 +119,31 @@ declareActions({
       risk: "routine",
       run: async () => ({
         pack: await emu("pack-status"),
-        guest: await emu(`status ${PROFILE}`),
+        guest: await emu("status phone-sim"),
       }),
     }),
     action("start_emulator", {
       description: "Start the ARM emulator guest (TCG on x86: slow boot)",
       risk: "sensitive",
-      run: async () => emu(`start ${PROFILE}`),
+      run: async () => emu("start phone-sim"),
     }),
     action("stop_emulator", {
       description: "Stop the ARM emulator guest",
       risk: "sensitive",
-      run: async () => emu(`stop ${PROFILE}`),
+      run: async () => emu("stop phone-sim"),
     }),
     action("emulator_screenshot", {
       description: "Capture the guest framebuffer as a PNG",
       risk: "routine",
-      run: async () => emu(`screenshot ${PROFILE}`),
+      run: async () => emu("screenshot phone-sim"),
     }),
   ],
 });
 
 export function Emulator(): React.ReactElement {
+  const [mode, setMode] = React.useState<Mode>("simulator");
+  const PROFILE = PROFILES[mode];
+  const simFlag = mode === "simulator" ? " --simulator" : "";
   const [pack, setPack] = React.useState<PackStatus | null>(null);
   const [status, setStatus] = React.useState<EmuStatus | null>(null);
   const [framePath, setFramePath] = React.useState<string | null>(null);
@@ -146,45 +156,82 @@ export function Emulator(): React.ReactElement {
   const [log, setLog] = React.useState<LogStatus | null>(null);
   const [showLog, setShowLog] = React.useState(false);
   const frameCounter = React.useRef(0);
+  const refreshInFlight = React.useRef(false);
+  const refreshQueued = React.useRef(false);
 
   const refresh = React.useCallback(async () => {
-    const [p, s] = await Promise.all([
-      emu<PackStatus>("pack-status"),
-      emu<EmuStatus>(`status ${PROFILE}`),
-    ]);
-    setPack(p);
-    setStatus(s);
-    if (s && s.running) {
-      // Rotate frame filenames: the host image cache is keyed by
-      // path, so a fresh path is a fresh frame. The frame verdict
-      // is consumed, never discarded (GF65 2026-12-23: serial
-      // claimed lock-ready, frame was QEMU's placeholder, and
-      // the app printed "phone lock screen up" from serial only).
-      const n = frameCounter.current++ % 4;
-      const out = `/var/lib/sevyn/emulators/${PROFILE}/frame-${n}.png`;
-      const f = await emu<FrameStatus>(`frame ${PROFILE} --out ${out}`);
-      if (f && f.path) {
-        setFramePath(f.path);
-        setFrame(f);
-      }
-      const l = await emu<LogStatus>(`log ${PROFILE} --lines 40`);
-      if (l && l.lines) setLog(l);
-    } else {
-      setFrame(null);
+    // In-flight guard: the 2 s poll plus a slow CLI under TCG
+    // can overlap, and overlapping polls race frameCounter /
+    // setFramePath out of order (an older frame landing after a
+    // newer one). A refresh requested mid-flight queues exactly
+    // one follow-up instead of running concurrently or being
+    // dropped, so post-action refreshes still land.
+    if (refreshInFlight.current) {
+      refreshQueued.current = true;
+      return;
     }
-  }, []);
+    refreshInFlight.current = true;
+    try {
+      const [p, s] = await Promise.all([
+        emu<PackStatus>(`pack-status${simFlag}`),
+        emu<EmuStatus>(`status ${PROFILE}`),
+      ]);
+      setPack(p);
+      setStatus(s);
+      if (s && s.running) {
+        // Rotate frame filenames: the changing image source is
+        // what marks the frame rect damaged each poll (one fixed
+        // path would let damage-limited present skip the
+        // repaint), and the host presenter revalidates each
+        // path's mtime/size, so a rewritten frame paints the
+        // new pixels instead of the first texture cached for
+        // that path (GF65 2026-12-25: paint froze after ~8 s,
+        // cycling the first 4 frames until app restart). The
+        // frame verdict is consumed, never discarded (GF65
+        // 2026-12-23: serial claimed lock-ready, frame was
+        // QEMU's placeholder, and the app printed "phone lock
+        // screen up" from serial only).
+        const n = frameCounter.current++ % 4;
+        const out = `/var/lib/sevyn/emulators/${PROFILE}/frame-${n}.png`;
+        const f = await emu<FrameStatus>(`frame ${PROFILE} --out ${out}`);
+        if (f && f.path) {
+          setFramePath(f.path);
+          setFrame(f);
+        }
+        const l = await emu<LogStatus>(`log ${PROFILE} --lines 40`);
+        if (l && l.lines) setLog(l);
+      } else {
+        setFrame(null);
+      }
+    } finally {
+      refreshInFlight.current = false;
+      if (refreshQueued.current) {
+        refreshQueued.current = false;
+        void refresh();
+      }
+    }
+  }, [PROFILE, simFlag]);
+
+  // After a tap/key the guest needs a beat to repaint; refresh
+  // shortly after instead of waiting out the 2 s poll, so unlock
+  // feedback feels live. The in-flight guard queues it if a poll
+  // is already running.
+  const refreshSoon = React.useCallback(() => {
+    setTimeout(() => void refresh(), 700);
+  }, [refresh]);
 
   React.useEffect(() => {
+    setFramePath(null);
     void refresh();
     const timer = setInterval(() => void refresh(), 2000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, mode]);
 
   const installPack = async () => {
     setInstalling(true);
     setInstallError(null);
     try {
-      const r = await emu<PackStatus>("install-pack");
+      const r = await emu<PackStatus>(`install-pack${simFlag}`);
       if (r && r.error && !r.ready) {
         setInstallError(r.hint || r.error);
       }
@@ -205,7 +252,7 @@ export function Emulator(): React.ReactElement {
     setBusy(true);
     setActionError(null);
     try {
-      const r = await emu<{ error?: string }>("remove-pack");
+      const r = await emu<{ error?: string }>(`remove-pack${simFlag}`);
       if (r && r.error) setActionError(`Delete pack failed: ${r.error}`);
       await refresh();
     } catch (e) {
@@ -217,6 +264,9 @@ export function Emulator(): React.ReactElement {
 
   const act = async (args: string) => {
     setBusy(true);
+    if (args.startsWith("start") && !(status && status.exists)) {
+      await emu(`create ${PROFILE}${simFlag}`);
+    }
     setActionError(null);
     try {
       // Surface engine errors (Start -> QEMU exited early: ...)
@@ -240,7 +290,11 @@ export function Emulator(): React.ReactElement {
   const tapCell = (col: number, row: number) => {
     const x = Math.round(((col + 0.5) / TAP_COLS) * GUEST_W);
     const y = Math.round(((row + 0.5) / TAP_ROWS) * GUEST_H);
-    void emu(`tap ${PROFILE} ${x} ${y}`);
+    void emu(`tap ${PROFILE} ${x} ${y}`).then(() => refreshSoon());
+  };
+
+  const pressKey = (key: string) => {
+    void emu(`key ${PROFILE} ${key}`).then(() => refreshSoon());
   };
 
   const running = !!(status && status.running);
@@ -256,23 +310,30 @@ export function Emulator(): React.ReactElement {
     status?.lockReady === true &&
     frame?.placeholderLike === false;
   const packInstalled = !!(pack && (pack.installed || pack.version));
-  const latestVersion = LATEST_PACK_VERSION;
+  const latestVersion =
+    mode === "simulator" ? LATEST_SIM_PACK_VERSION : LATEST_PACK_VERSION;
   const latestSize =
-    pack?.defaultPack?.version === LATEST_PACK_VERSION
-      ? pack.defaultPack.sizeBytes || LATEST_PACK_SIZE
-      : LATEST_PACK_SIZE;
+    pack?.defaultPack?.version === latestVersion
+      ? pack.defaultPack.sizeBytes ||
+        (mode === "simulator" ? LATEST_SIM_PACK_SIZE : LATEST_PACK_SIZE)
+      : mode === "simulator"
+        ? LATEST_SIM_PACK_SIZE
+        : LATEST_PACK_SIZE;
   // The native installer in an older nightly still downloads its
   // own baked pack, so a newer app-baked pack cannot install
   // until that nightly is applied — say so instead of offering
   // an Update button that would reinstall the old pack.
-  const updateNeedsNightly = !!(
+  const updateNeedsNightly =
+    mode === "emulator" &&
+    !!(
     pack?.defaultPack?.version &&
     versionOlder(pack.defaultPack.version, LATEST_PACK_VERSION)
   );
-  const packOutdated = !!(
-    pack &&
-    (pack.outdated || (pack.version && versionOlder(pack.version, latestVersion)))
-  );
+  const packOutdated =
+    !!(
+      pack &&
+      (pack.outdated || (pack.version && versionOlder(pack.version, latestVersion)))
+    );
   const packReady = !!(pack && pack.ready) && !packOutdated;
   const showPackAction = !packReady || packOutdated || updateNeedsNightly;
   const frameW = 300;
@@ -343,9 +404,9 @@ export function Emulator(): React.ReactElement {
                 {packOutdated
                   ? `Pack ${pack?.version ?? ""} outdated — update to ${latestVersion}`
                   : !packReady
-                    ? "ARM Emulator pack not installed"
+                    ? `${mode === "simulator" ? "Phone Simulator" : "ARM Emulator"} pack not installed`
                     : running
-                      ? "Booting ARM SevynOS…"
+                      ? `Booting ${mode === "simulator" ? "Phone Simulator" : "ARM SevynOS"}…`
                       : "Emulator stopped"}
               </Text>
             </View>
@@ -382,10 +443,29 @@ export function Emulator(): React.ReactElement {
       {/* Control rail */}
       <View style={{ flex: 1, paddingLeft: 24 }}>
         <Text style={{ color: "#f9fafb", fontSize: 24, fontWeight: "700" }}>
-          ARM Emulator
+          {mode === "simulator" ? "Phone Simulator" : "ARM Emulator"}
         </Text>
+        <View style={{ flexDirection: "row", marginTop: 10 }}>
+          {(["simulator", "emulator"] as Mode[]).map((m) => (
+            <Pressable
+              key={m}
+              onPress={() => !running && setMode(m)}
+              style={{
+                backgroundColor: mode === m ? "#0ea5e9" : "#1f2937",
+                borderRadius: 10, paddingLeft: 14, paddingRight: 14,
+                paddingTop: 9, paddingBottom: 9, marginRight: 8,
+              }}
+            >
+              <Text style={{ color: "#f9fafb", fontSize: 14, fontWeight: "600" }}>
+                {m === "simulator" ? "Simulator (fast)" : "ARM (verification)"}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
         <Text style={{ color: "#9ca3af", fontSize: 14, marginTop: 6 }}>
-          Real aarch64 SevynOS in QEMU (virtio-gpu, phone shell 384×832).
+          {mode === "simulator"
+            ? "Native x86_64 SevynOS guest in QEMU/KVM — same phone shell and same apps, responsive."
+            : "Real aarch64 SevynOS in QEMU (virtio-gpu, phone shell 384×832)."}
         </Text>
         <Text style={{ color: "#fbbf24", fontSize: 13, marginTop: 10 }}>
           {(status && status.perfLabel) || (pack && pack.perfLabel) || "Checking pack…"}
@@ -473,7 +553,7 @@ export function Emulator(): React.ReactElement {
                       ? "phone lock screen up"
                       : placeholder && status?.lockReady
                         ? "display not active yet — frame is still the placeholder, waiting for first present"
-                        : "booting (TCG takes minutes)"
+                        : mode === "simulator" ? "booting" : "booting (TCG takes minutes)"
                   : "stopped"
               }`}
             </Text>
@@ -524,7 +604,7 @@ export function Emulator(): React.ReactElement {
           {"1234567890".split("").map((d) => (
             <Pressable
               key={d}
-              onPress={() => running && void emu(`key ${PROFILE} ${d}`)}
+              onPress={() => running && pressKey(d)}
               style={{
                 backgroundColor: "#1f2937",
                 borderRadius: 10,
@@ -540,7 +620,7 @@ export function Emulator(): React.ReactElement {
             </Pressable>
           ))}
           <Pressable
-            onPress={() => running && void emu(`key ${PROFILE} return`)}
+            onPress={() => running && pressKey("return")}
             style={{
               backgroundColor: "#1f2937",
               borderRadius: 10,

@@ -42,6 +42,66 @@ jobs:
           gcc libjpeg-turbo8-dev libpng-dev zlib1g-dev
       - run: node v2/camera/camd-check.mjs
 
+  # game-engine: the Rust ECS core + wgpu backend + TS API live
+  # in realkevonporter/sevyn-game-engine since 2026-12-25 (split
+  # from v2/game-engine); cargo tests run in that repo's CI.
+  # Here: verify the pin/fetch (extracted-tree digest) and build
+  # sevyn-gamed from the fetched pinned tree, the same path the
+  # image build takes, so a bad pin fails here, not in the image.
+  game-engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust (pinned, same as host builds)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Fetch the pinned engine tree (digest-verified)
+        run: |
+          TREE="$(sh v2/image/fetch-game-engine.sh tree "$RUNNER_TEMP/game-engine")"
+          echo "GAME_ENGINE_TREE=$TREE" >> "$GITHUB_ENV"
+          ls "$TREE" "$TREE/ts"
+      - name: Build sevyn-gamed from the pinned tree (cook subcommand)
+        run: |
+          cargo build --release --locked --manifest-path "$GAME_ENGINE_TREE/Cargo.toml" --features wgpu --bin sevyn-gamed
+          ls -l "$GAME_ENGINE_TREE/target/release/sevyn-gamed"
+          "$GAME_ENGINE_TREE/target/release/sevyn-gamed" cook "$GAME_ENGINE_TREE/assets/coin.glb" --out "$RUNNER_TEMP/cooked"
+          cat "$RUNNER_TEMP/cooked/assets/asset-manifest.json"
+      - name: sevyn-gamed socket STATUS (serve-before-probe)
+        run: |
+          # The daemon the image stages must bind its socket and
+          # answer PING/STATUS before/without a GPU adapter; a
+          # probe crash must never leave a stale socket (GF65
+          # 2026-12-26 "Cannot reach the game service"). STATUS
+          # resolves to ok or code=no-adapter; daemon stays alive.
+          python3 - <<'PYEOF'
+          import json, os, socket, subprocess, time
+          sock = os.path.join(os.environ["RUNNER_TEMP"], "sevyn-game-ci.sock")
+          env = dict(os.environ, SEVYN_GAME_SOCK=sock)
+          proc = subprocess.Popen(
+              [os.path.join(os.environ["GAME_ENGINE_TREE"],
+                            "target/release/sevyn-gamed")], env=env)
+          def ask(line):
+              c = socket.socket(socket.AF_UNIX); c.settimeout(2)
+              c.connect(sock); c.sendall((line + "\n").encode())
+              data = c.recv(8192).decode(); c.close(); return json.loads(data)
+          try:
+              for _ in range(100):
+                  if os.path.exists(sock): break
+                  time.sleep(0.1)
+              assert ask("PING")["ok"], "PING failed"
+              deadline = time.time() + 90; last = ask("STATUS")
+              while time.time() < deadline:
+                  if last.get("ok") or last.get("code") == "no-adapter": break
+                  time.sleep(1); last = ask("STATUS")
+              print("STATUS final:", last)
+              assert last.get("ok") or last.get("code") == "no-adapter", last
+              assert proc.poll() is None, "daemon died during probe"
+          finally:
+              proc.terminate()
+          PYEOF
+
   # audiod: the native audio service (v2/audio). Compiles the daemon
   # against the runner's libasound headers and proves it against the
   # ALSA null PCM device — decodes all six formats (wav/mp3/flac/ogg
@@ -197,6 +257,16 @@ jobs:
           SEVYN_EMOJI_FONT=/nonexistent.ttf
           /tmp/test-painter-emoji /tmp/emoji-test-no-font
           --expect-no-emoji --baseline=v2/rn/host/testdata
+      - name: Compile + run the painter italic test (synthetic oblique)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-italic
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc
+          v2/rn/host/test-painter-italic.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          /tmp/test-painter-italic
       # Emoji on the presenter (the GPU path the GF65 uses): the
       # colour-atlas draw shipped unproven because the only
       # presenter text test needs Tokrah's icon fonts. This one is
@@ -322,6 +392,45 @@ jobs:
           $(pkg-config --libs freetype2 libpng egl glesv2
           wayland-egl wayland-client) -ldl -lpthread &&
           LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-web-frame
+      # Engine slice 2: GameFrame paint path — fake SEVYNGAM
+      # segments through BOTH paint paths (CPU painter + Genesis
+      # presenter on llvmpipe), radius mask, allow-list,
+      # frame-advance repaint, static-stall segment adoption.
+      # The wgpu renderer itself is proven by the game-engine
+      # job; this gates the composite half.
+      - name: Compile + run the game-frame test (CPU + GPU presenter)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-game-frame
+          v2/rn/host/test-presenter-game-frame.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-game-frame
+      # Presenter image revalidation (GF65 2026-12-25, emulator
+      # paint froze cycling its first 4 frames): an image file
+      # rewritten under the same path must paint the new pixels
+      # through the GPU presenter, not the first texture cached
+      # for that path. Same-path rewrite + unchanged cache hit +
+      # delete/recreate, on llvmpipe.
+      - name: Compile + run the presenter image-refresh test (GPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-image-refresh
+          v2/rn/host/test-presenter-image-refresh.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-image-refresh
+          /tmp/image-refresh-test
       - name: Compile + run the image decode test (PNG + JPEG + WebP + AVIF sniff)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
@@ -614,6 +723,12 @@ jobs:
       # B1c's gate, not this job's.
       - name: Headless Fabric image probe (B1d gate)
         run: sh v2/rn/host/test-fabric-image.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Core-controls gate: Switch/ActivityIndicator/RefreshControl
+      # descriptors mount + paint, a tap toggles the Switch, a
+      # pull-scroll fires onRefresh, and Image load events +
+      # getSize/prefetch round-trip through the ImageManager.
+      - name: Headless Fabric controls probe (core controls gate)
+        run: sh v2/rn/host/test-fabric-controls.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # Gradient gate: a fabric bundle with backgroundImage cards
       # (CSS string, RN array form, corner keyword, alpha fade over
       # backgroundColor) proves JS -> vendored props -> mount ->
@@ -693,6 +808,11 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-text-clipboard v2/rn/host/test-text-clipboard.cc
           && /tmp/test-text-clipboard
+      - name: Compile + run the multiline-text unit test (Notes scroll wrap/caret/scroll math)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-multiline-text v2/rn/host/test-multiline-text.cc
+          && /tmp/test-multiline-text
       - name: Run the TurboModule-registry stub test (clipboard fix 4c; fake host, no Hermes)
         run: node v2/app-build/stubs/test-stub-turbo-module-registry.js
       - name: Compile + run the file-drag unit test (no Wayland, no Hermes)
@@ -752,14 +872,36 @@ jobs:
         run: node v2/tokrah/shim/test-stub-expo-wave-e.js
       - name: Run the Tokrah crash-fix shim test (reanimated/PermissionStatus/swiper; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-shims.js
+      - name: Run the Tokrah black-window regression test (queueMicrotask polyfill recursion + expo-updates stub; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-tokrah-black-window.js
       - name: Run the multi-slider shim test (responder claim/termination refusal, drag/vertical/two-marker; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-multi-slider.js
       - name: Run the app-build list virtualization parity test (fake host, no Hermes)
         run: node v2/app-build/test-list-virtualization.js
+      - name: Run the RN P2 modules test (StatusBar/Keyboard/Dimensions/Appearance/Platform, both shim copies)
+        run: node v2/app-build/test-rn-p2-modules.js
+      - name: Run the RN P1 components test (Switch/ActivityIndicator/RefreshControl/Image load events/SafeAreaView, both shim copies)
+        run: node v2/app-build/test-rn-p1-components.js
+      - name: Run the RN P1 modules test (Alert/Share/Linking/AppState semantics, both shim copies + Fabric registry)
+        run: node v2/app-build/test-rn-p1-modules.js
+      - name: Run the env fetch/XHR test (Headers/Request/Response/Abort/FormData/binary, both env copies)
+        run: node v2/app-build/test-env-fetch.mjs
       - name: Run the build-config regression test (vector-icons mainFields + arch-namespaced fabric cache)
         run: node v2/app-build/test-build-config-regression.js
       - name: Run the S1 fake-success purge shim test (toast/location/crypto/ads/unknown-module honest failure; fake host, no Hermes)
         run: node v2/tokrah/shim/test-s1-fake-success.js
+      - name: Run the RN conformance inventory gate (every vendored export/spec classified; app-build/tokrah parity; unclassified getEnforcing throws)
+        run: node v2/app-build/test-rn-inventory.js
+      - name: Run the RN P3 modules test (a11y/LayoutAnimation/Vibration/Toast/Permissions/BackHandler/I18n/codegen/Animated/PanResponder/Clipboard, both shim copies)
+        run: node v2/app-build/test-rn-p3-modules.js
+      - name: Run the RN completion test (InteractionManager/Settings/LogBox/colors/DevSettings/Systrace/Push, both copies)
+        run: node v2/app-build/test-rn-complete.js
+      - name: Run the RN core Track 3 test (Animated/AssetRegistry/Dimensions/Networking/PanResponder/Platform/Touchable/UIManager/hooks/turbo specs + env progress/final-URL/stream, both copies)
+        run: node v2/app-build/test-rn-core.js
+      - name: Run the RN unstable virtual-collection test (VirtualArray/Column/Row/createVirtualCollectionView/getScrollParent, both copies)
+        run: node v2/app-build/test-rn-virtual.js
+      - name: Run the RN system modules test (ActionSheetIOS/DevMenu/Settings+Push persistence/LogBox/Systrace/Keyboard changeFrame/AppState memoryWarning, both copies)
+        run: node v2/app-build/test-rn-system.js
       - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)
         run: node v2/tokrah/shim/test-stub-appearance.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)
@@ -792,6 +934,18 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-comms-client
           v2/rn/host/comms-client.cc v2/rn/host/test-comms-client.cc
           -lpthread && /tmp/test-comms-client
+      - name: Compile + run the gamepad client test (fake daemon)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-gamepad-client
+          v2/rn/host/gamepad-client.cc v2/rn/host/test-gamepad-client.cc
+          -lpthread && /tmp/test-gamepad-client
+      - name: Compile + run the game client test (daemon self-heal spawn)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-game-client v2/rn/host/test-game-client.cc
+          -lpthread && /tmp/test-game-client
+      - name: Run the gamepadd daemon tests (mapping + protocol)
+        run: python3 v2/services/test-gamepadd.py
       - name: Build the Rust workspace
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -841,6 +995,8 @@ jobs:
         run: python3 v2/update/test-s4-services.py
       - name: Run the CLI Bluetooth tests (mock bluetoothctl)
         run: python3 v2/update/test-bluetooth.py
+      - name: Run the Bluetooth input.conf staging tests (UserspaceHID/uhid; no image build)
+        run: python3 v2/image/test-bluetooth-input-conf.py
       - name: Run the CLI Wi-Fi connect-reporting tests (mock wpa_cli)
         run: python3 v2/update/test-wifi.py
       - name: Run the CLI wired DHCP tests (fake sysfs + mock udhcpc)
@@ -854,6 +1010,9 @@ jobs:
           python3 v2/image/dedupe-stage.py --self-test
           python3 v2/image/stage-size.py --self-test
           python3 v2/image/stage-wpe-closure.py --self-test
+          python3 v2/image/test-make-v2-feed.py
+          python3 v2/image/check-boot-modules.py --self-test
+          python3 v2/image/test-boot-init.py
 
   # lock record (P2): the passcode record + `sevyn lock` verbs.
   # Compiles sevyn.c and drives the verbs against a temp record

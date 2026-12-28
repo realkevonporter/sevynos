@@ -11,10 +11,17 @@
 import * as React from "react";
 import { AppRegistry, View, Text, TextInput } from "react-native";
 
+const NOTE_LINES = Array.from(
+  { length: 30 },
+  (_, i) => "note line " + (i + 1),
+).join("\n");
+
 function App(): React.ReactElement {
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [submitted, setSubmitted] = React.useState("");
+  const [note, setNote] = React.useState(NOTE_LINES);
+  const [noteScroll, setNoteScroll] = React.useState(0);
 
   return (
     <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
@@ -49,6 +56,31 @@ function App(): React.ReactElement {
       </Text>
       <Text style={{ marginTop: 8, fontSize: 16, color: "#111827" }}>
         Submitted: {submitted}
+      </Text>
+      {/* Notes scroll fix: a flex-sized multiline field (the Notes
+          editor shape — flex:1, padding, no fixed height; layer 2
+          replaced the fixed height:120 probe, which never proved
+          the flex frame stays bounded) whose content is taller
+          than its frame — the headless scroll input over it must
+          move its own offset and fire onScroll. */}
+      <TextInput
+        value={note}
+        onChangeText={setNote}
+        multiline={true}
+        onScroll={(e: { nativeEvent: { contentOffset: { y: number } } }) =>
+          setNoteScroll(Math.round(e.nativeEvent.contentOffset.y))
+        }
+        style={{
+          flex: 1,
+          minHeight: 0,
+          marginTop: 16,
+          backgroundColor: "#ffffff",
+          padding: 16,
+          fontSize: 16,
+        }}
+      />
+      <Text style={{ marginTop: 8, fontSize: 16, color: "#111827" }}>
+        NoteScroll: {noteScroll}
       </Text>
     </View>
   );

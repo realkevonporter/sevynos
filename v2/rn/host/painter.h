@@ -115,7 +115,7 @@ class Painter {
   const GlyphBitmap* glyphBitmap(uint32_t cp, float size, bool bold,
                                  bool mono = false,
                                  const std::string& family = "",
-                                 int phase = 0);
+                                 int phase = 0, bool italic = false);
   struct ImagePixels {
     int w = 0, h = 0;
     const uint8_t* rgba = nullptr; // w*h*4 straight-alpha RGBA bytes
@@ -188,10 +188,27 @@ class Painter {
   uint64_t liveWebSeq(const std::string& name);
   const ImagePixels* liveWebPixels(const std::string& name);
   std::unordered_map<std::string, uint64_t> liveWebSeqs();
+  // Live game frames (engine slice 2: sevyn-gamed's wgpu SHM
+  // framebuffers, same 64-byte header + RGBA layout, magic
+  // SEVYNGAM — see v2/game/game-frame.h): one surface per SHM
+  // name, at most 4. liveGameSeq(name) / liveGamePixels(name)
+  // mirror the web pair; an unknown name (anything but
+  // /sevyn-game-<id> with id 1..4) returns 0 / nullptr and opens
+  // nothing. Frames advance at play rate, so the surface takes
+  // the static-frame inode check (a paused game is a still
+  // frame, not a stall); dims may be odd (a game viewport is
+  // whatever Yoga laid out). liveGameSeqs() reports every game
+  // surface opened so far — the Wayland client polls it to
+  // re-present when a game frame advances.
+  uint64_t liveGameSeq(const std::string& name);
+  const ImagePixels* liveGamePixels(const std::string& name);
+  std::unordered_map<std::string, uint64_t> liveGameSeqs();
 
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
                 float radius);
+  // Rect op fill + uniform border ring (per-corner radii).
+  void fillRectOp(const DrawOp& op);
   // Linear-gradient rect fill (backgroundImage / expo-linear-
   // gradient): CSS gradient-line geometry — the line runs through
   // the rect centre at gradientAngleDeg (0 = to top, clockwise),
@@ -208,6 +225,7 @@ class Painter {
   void drawLiveVideoImage(const DrawOp& op);
   void drawMapFrame(const DrawOp& op);
   void drawWebFrame(const DrawOp& op);
+  void drawGameFrame(const DrawOp& op);
   void drawBackdropBlur(const DrawOp& op);
   // Bilinear blit of an in-memory RGBA buffer into the op's box
   // (premultiplied-alpha interpolation, same as drawImage). Shared
@@ -251,6 +269,7 @@ class Painter {
   struct Clip {
     float x, y, w, h; // layout-space rect
     float radius = 0;
+    float radii[4] = {-1, -1, -1, -1}; // per-corner, -1 = radius
     // Inverse of the clip op's inherited transform: clipCoverage
     // maps each destination pixel back to layout space and tests
     // the rect there, so a translated/scaled/rotated clip cuts
@@ -335,7 +354,8 @@ class Painter {
   // phase 0 — the fractional advance does not depend on phase.
   const Glyph* glyphFor(uint32_t cp, float size, bool bold,
                         bool mono = false,
-                        const std::string& family = "", int phase = 0);
+                        const std::string& family = "", int phase = 0,
+                        bool italic = false);
   // Load one glyph from an outline face as a coverage (monochrome)
   // glyph, setting the face's pixel size when it changed. Shared by
   // the DejaVu branch and the registered-family (icon) branch — icon
@@ -344,7 +364,8 @@ class Painter {
   // (phase*64/3 in 26.6 units), then renders FT_RENDER_MODE_LCD —
   // the bitmap is per-channel subpixel coverage, not grayscale.
   // Returns an empty glyph when the load fails.
-  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px, int phase);
+  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px, int phase,
+                          bool italic = false);
   // Load one glyph from the emoji face at the requested pixel size,
   // scaling the strike bitmap when the face is a bitmap (CBDT) face.
   // Returns an empty glyph when the load fails.
@@ -386,14 +407,15 @@ class Painter {
     LiveSurface() = default;
     LiveSurface(std::string name, uint64_t magic, int maxW, int maxH,
                 size_t shmSize, bool staticFrame = false,
-                bool allowOddDims = false)
+                bool allowOddDims = false, bool expireStale = false)
         : name(std::move(name)),
           magic(magic),
           maxW(maxW),
           maxH(maxH),
           shmSize(shmSize),
           staticFrame(staticFrame),
-          allowOddDims(allowOddDims) {}
+          allowOddDims(allowOddDims),
+          expireStale(expireStale) {}
     std::string name; // SHM name, e.g. "/sevyn-camera-frame"
     uint64_t magic = 0;
     int maxW = 0, maxH = 0;
@@ -414,6 +436,19 @@ class Painter {
     // surfaces keep the even-dimension rule their producers
     // guarantee; a browser viewport has no such guarantee.
     bool allowOddDims = false;
+    // Game surfaces: a frame already in the segment at mount is
+    // a previous game's/session's (ids are shared, segment has
+    // no owner) — never paint it; require seq to advance past
+    // the mount baseline. Staging also expires after 2s with no
+    // seq advance, so a dead daemon cannot leave a stale frame
+    // up forever (2026-12-27 flash->dark). Map/web keep the
+    // static-frame behaviour above.
+    bool expireStale = false;
+    bool mountBaselineSet = false;
+    uint64_t mountSeq = 0;
+    long long lastSeqAdvanceMs = 0;
+    long long lastRequestMs = 0;
+    uint64_t lastRequestSeq = 0;
   };
   // The camera is one instance (behaviour unchanged from the old
   // single LiveFrame client: same lazy open, same <=2/s retry,
@@ -433,6 +468,9 @@ class Painter {
   // SevynWebView sessions serve ids 1..4; a 5th distinct name
   // never opens).
   std::unordered_map<std::string, LiveSurface> liveWebs_;
+  // Game surfaces, keyed by SHM name (at most 4 — sevyn-gamed
+  // serves ids 1..4; a 5th distinct name never opens).
+  std::unordered_map<std::string, LiveSurface> liveGames_;
   mutable ImagePixels liveImageScratch_;
   bool liveSurfaceOpen(LiveSurface& s);
   void liveSurfaceClose(LiveSurface& s);
@@ -455,6 +493,10 @@ class Painter {
   // is a legal web segment and the map has room; nullptr when the
   // name is not a web segment or the map is full (max 4).
   LiveSurface* liveWebSurface(const std::string& name);
+  // Look up a game surface by SHM name, creating it when the name
+  // is a legal game segment and the map has room; nullptr when
+  // the name is not a game segment or the map is full (max 4).
+  LiveSurface* liveGameSurface(const std::string& name);
 };
 
 } // namespace sevyn

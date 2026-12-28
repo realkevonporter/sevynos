@@ -390,6 +390,14 @@ fi
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
+# The game controller daemon: owns gamepad-class evdev nodes
+# (classification + W3C standard mapping in services/gamepad-map.h),
+# serves /run/sevyn-gamepad.sock (LIST/STATE/WATCH/RUMBLE). Pure
+# libc; the kernel drivers it relies on are staged with the module
+# list below (xpad, hid-playstation, hid-nintendo, hid-sony,
+# hid-microsoft, uhid).
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-gamepadd" \
+  "$ROOT/services/gamepadd.c"
 
 # The loader + app daemon (M3): install/verify/uninstall .sevyn
 # bundles, own the registry, seed it from pristine at first boot, and
@@ -455,6 +463,50 @@ gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/gemini-ai" \
 )
 cp "$BUILD_TMP/cargo-target/release/sevyn-relay" "$BUILD_TMP/sevyn-relay"
 [ -x "$BUILD_TMP/sevyn-relay" ] || { echo "error: sevyn-relay binary not built" >&2; exit 1; }
+
+# The game surface host (engine slice 2): sevyn-gamed renders an
+# app's draw-list with wgpu (Vulkan where an ICD exists, GL/Mesa
+# EGL otherwise — the image stages Mesa GL + swrast, no Vulkan
+# ICD yet, so GL is the device path and llvmpipe the labeled
+# software fallback) into /sevyn-game-<id> SHM for the Fabric
+# SevynGameView. Release + --locked, scratch target dir (sudo
+# root-owned reason as the relay). Binary is ~4.6 MB stripped,
+# libc-only closure (EGL is dlopened by wgpu-hal) — inside the
+# ESP/initramfs budget; the size gate below still decides.
+# The crate lives in realkevonporter/sevyn-game-engine since
+# 2026-12-25 (split from v2/game-engine); fetched by pin below,
+# SEVYN_GAME_ENGINE_SRC overrides with a local checkout.
+GAME_ENGINE_TREE="$(sh "$ROOT/image/fetch-game-engine.sh" tree "$BUILD_TMP/game-engine")" \
+  || { echo "error: game engine fetch failed (see fetch-game-engine.sh)" >&2; exit 1; }
+[ -f "$GAME_ENGINE_TREE/Cargo.toml" ] || { echo "error: fetched game engine tree has no Cargo.toml ($GAME_ENGINE_TREE)" >&2; exit 1; }
+GAME_ENGINE_PIN="$(grep -v '^[[:space:]]*#' "$ROOT/image/game-engine-pin.txt" | grep -v '^[[:space:]]*$' | head -n 1)"
+echo "Game engine pin: $GAME_ENGINE_PIN"
+(
+  cd "$GAME_ENGINE_TREE" || { echo "error: cannot cd to $GAME_ENGINE_TREE" >&2; exit 1; }
+  CARGO_TARGET_DIR="$BUILD_TMP/cargo-target-game" \
+    cargo build --release --locked --features wgpu --bin sevyn-gamed \
+    || { echo "error: sevyn-gamed cargo build failed" >&2; exit 1; }
+)
+cp "$BUILD_TMP/cargo-target-game/release/sevyn-gamed" "$BUILD_TMP/sevyn-gamed"
+[ -x "$BUILD_TMP/sevyn-gamed" ] || { echo "error: sevyn-gamed binary not built" >&2; exit 1; }
+echo "sevyn-gamed built: $(ls -l "$BUILD_TMP/sevyn-gamed" | awk '{print $5}') bytes"
+# Exec smoke + closure (2026-12-27 GF65: daemon unreachable all
+# session; a binary that cannot exec in the image — missing
+# loader/libc symbol — dies in the supervisor loop before it
+# ever binds /run/sevyn-game.sock, and nothing in CI noticed).
+# `cook --help` exercises exec + dynamic linking without a GPU.
+_GAMED_MISSING="$(ldd "$BUILD_TMP/sevyn-gamed" 2>&1 | grep '=> not found' || true)"
+[ -z "$_GAMED_MISSING" ] || { echo "error: sevyn-gamed has unresolved libraries: $_GAMED_MISSING" >&2; exit 1; }
+"$BUILD_TMP/sevyn-gamed" cook --help >/dev/null \
+  || { echo "error: sevyn-gamed exec smoke failed (cook --help)" >&2; exit 1; }
+echo "sevyn-gamed exec smoke ok, closure complete"
+# Slice 4: asset cook CLI (sevyn game cook -> sevyn-cook) for
+# Sevyn Code's asset browser; same pinned tree, textures feature.
+# ESP: sevyn-cook is not staged as its own binary —
+# `sevyn game cook` forwards to `sevyn-gamed cook`
+# (shared cook::run_cli; a second copy of the
+# glTF/texture code cost ~0.45 MiB compressed and
+# pushed the nightly over the legacy ESP peak).
 
 # --- Genesis compositor (Stage 3) ---------------------------------------
 # Fetch the pinned Genesis tree (fetch-genesis.sh verifies the
@@ -1039,6 +1091,13 @@ CHROMIUM_DIR="$BUILD_TMP/chromium/chrome-linux"
 [ -x "$CHROMIUM_DIR/chrome" ] || { echo "error: Chromium zip has no chrome binary" >&2; exit 1; }
 strip --strip-all "$CHROMIUM_DIR/chrome" 2>/dev/null || true
 find "$CHROMIUM_DIR" -name '*.so' -exec strip --strip-all {} + 2>/dev/null || true
+# ESP slice 2 trim: crashpad handler ships unstripped (3.37 MB ->
+# 2.15 MB stripped); the *.so find above never matched it.
+strip --strip-all "$CHROMIUM_DIR/chrome_crashpad_handler" 2>/dev/null || true
+# Reading-mode Google-Docs helper + DevTools inspector overlay
+# resources are never loaded by the Browser embed.
+rm -rf "$CHROMIUM_DIR/resources/accessibility" \
+  "$CHROMIUM_DIR/resources/inspector_overlay"
 find "$CHROMIUM_DIR/locales" -type f ! -name 'en-US.pak' ! -name 'en-US.pak.info' -delete 2>/dev/null || true
 # MEIPreload is a stray directory (a Python onefile artifact), not a
 # Chromium file — remove it. chrome_crashpad_handler MUST STAY:
@@ -1259,6 +1318,8 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-compositor:/usr/local/bin/sevyn-compositor" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
+  "$BUILD_TMP/sevyn-gamepadd:/usr/local/bin/sevyn-gamepadd" \
+  "$BUILD_TMP/sevyn-gamed:/usr/local/bin/sevyn-gamed" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
   "$BUILD_TMP/sevyn-mountd:/usr/local/bin/sevyn-mountd" \
@@ -1294,7 +1355,7 @@ python3 "$ROOT/image/copy-closure.py" \
 # Measured on the 5e875cf nightly: rn-host 408,413,024 B raw /
 # 142,360,119 B gz -> 29,855,048 B raw / 11,313,776 B gz.
 for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
-    sevyn-statusd sevyn-status-client sevyn-loader sevyn-appd \
+    sevyn-statusd sevyn-status-client sevyn-gamepadd sevyn-gamed sevyn-loader sevyn-appd \
     sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
     sevyn-audiod sevyn-videod; do
   strip --strip-all "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
@@ -1647,6 +1708,26 @@ PairableTimeout = 0
 [Policy]
 AutoEnable = true
 BTEOF
+# Bluetooth HID input config (GF65 2026-12-25: a paired controller
+# turned itself off right after connecting and never appeared in
+# Settings -> Controllers). BlueZ's input plugin defaults to the
+# kernel HIDP transport (UserspaceHID=false), but SevynOS stages
+# uhid, not hidp — so neither transport existed: the pad paired,
+# the HID channel failed, the pad disconnected and powered off,
+# and no evdev node was ever created for sevyn-gamepadd to see.
+# UserspaceHID=true makes BlueZ create pads through the staged
+# uhid module instead. ClassicBondedOnly=false is required for
+# Xbox Bluetooth pads (they do not bond the classic way BlueZ
+# expects by default); DualSense/DualShock/Switch pads work over
+# uhid either way.
+cat >"$STAGE/etc/bluetooth/input.conf" <<'BTEOF'
+[General]
+UserspaceHID=true
+ClassicBondedOnly=false
+BTEOF
+chmod 0644 "$STAGE/etc/bluetooth/main.conf" "$STAGE/etc/bluetooth/input.conf"
+grep -q '^UserspaceHID=true$' "$STAGE/etc/bluetooth/input.conf" || { echo "error: bluetooth input.conf missing UserspaceHID=true (BT controllers will pair then power off)" >&2; exit 1; }
+grep -q '^ClassicBondedOnly=false$' "$STAGE/etc/bluetooth/input.conf" || { echo "error: bluetooth input.conf missing ClassicBondedOnly=false (Xbox BT pads will not connect)" >&2; exit 1; }
 if ! grep -q '^messagebus:' "$STAGE/etc/group"; then
   printf 'messagebus:x:106:\n' >>"$STAGE/etc/group"
 fi
@@ -1719,10 +1800,11 @@ chmod 0755 "$STAGE/etc" "$STAGE/usr" "$STAGE/usr/share"
 for f in "$STAGE/usr/libexec/bluetooth/bluetoothd" "$STAGE/usr/bin/bluetoothctl" \
          "$STAGE/usr/bin/dbus-daemon" "$STAGE/usr/bin/bluealsa" \
          "$STAGE/usr/share/dbus-1/system.conf" \
+         "$STAGE/etc/bluetooth/main.conf" "$STAGE/etc/bluetooth/input.conf" \
          "$STAGE/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_bluealsa.so"; do
   [ -e "$f" ] || { echo "error: Bluetooth staging incomplete: $f missing" >&2; exit 1; }
 done
-echo "bluetooth staged: bluetoothd + bluetoothctl + dbus-daemon + bluealsa + ALSA plugin + config"
+echo "bluetooth staged: bluetoothd + bluetoothctl + dbus-daemon + bluealsa + ALSA plugin + main.conf + input.conf (UserspaceHID)"
 
 # M11: the bootloader files the installer stages onto the new ESP.
 # (The .signed names are the signed binaries; the installer expects
@@ -1804,19 +1886,22 @@ cp "$ROOT/shell/icons/file-icons/"*.png "$STAGE/usr/share/sevyn/shell/file-icons
 # the shell. A missing file must fail the build — the wallpaper
 # would silently fall back to its base color and hide a broken
 # asset, the same failure mode as the icons above.
-# (Carried over from build-m13-image.sh in the Genesis nightly
-# switch — the fork predates #192, so this was missing.)
-if [ ! -f "$ROOT/shell/wallpapers/frost.png" ]; then
-  echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.png" >&2
+# ESP slice 2 trim: photographic wallpapers ship as JPEG q88
+# (frost 3.53 MB PNG -> 0.57 MB, glow 3.14 -> 0.49; the host
+# painter decodes JPEG via stb_image, image-decode.h). PNG photos
+# are nearly incompressible in the initramfs; this was the single
+# biggest safe trim toward the 474 MiB transition ceiling.
+if [ ! -f "$ROOT/shell/wallpapers/frost.jpg" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.jpg" >&2
   exit 1
 fi
-if [ ! -f "$ROOT/shell/wallpapers/glow.png" ]; then
-  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.png" >&2
+if [ ! -f "$ROOT/shell/wallpapers/glow.jpg" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.jpg" >&2
   exit 1
 fi
 mkdir -p "$STAGE/usr/share/sevyn/shell/wallpapers"
-cp "$ROOT/shell/wallpapers/frost.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
-cp "$ROOT/shell/wallpapers/glow.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/frost.jpg" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/glow.jpg" "$STAGE/usr/share/sevyn/shell/wallpapers/"
 # --- commsd (M10) ---------------------------------------------------------
 # The Matrix daemon + its node_modules (npm ci --omit=dev; the SDK
 # has no runtime dev deps), the Chromium media-bridge page, and the
@@ -1845,6 +1930,9 @@ find "$BUILD_TMP/comms" -name '*.map' -type f -delete
 # and type declarations are never read by commsd at runtime.
 find "$BUILD_TMP/comms" -name '*.md' -type f -delete
 find "$BUILD_TMP/comms" -name '*.d.ts' -type f -delete
+# ESP slice 2 trim: test trees are never loaded by commsd.
+find "$BUILD_TMP/comms" -type d -name '__tests__' -prune -exec rm -rf {} +
+find "$BUILD_TMP/comms" -type d -name 'test' -path '*node_modules*' -prune -exec rm -rf {} + 2>/dev/null || true
 # Native prebuilds for other platforms (@livekit/rtc-node ships
 # darwin/win32/arm64 builds) can never load on x86_64.
 find "$BUILD_TMP/comms" -type d -name prebuilds \
@@ -1982,7 +2070,7 @@ cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/sign-bundle.mjs" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/react-native.js" "$ROOT/app-build/list-scroll.js" "$ROOT/app-build/shell-sdk.js" "$ROOT/app-build/agent-sdk.js" "$STAGE/usr/share/sevyn/app-build/"
-cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$ROOT/app-build/stubs/legend-list.js" "$ROOT/app-build/stubs/stub-bottom-sheet.js" "$ROOT/app-build/stubs/stub-svg.js" "$ROOT/app-build/stubs/stub-skia.js" "$ROOT/app-build/stubs/stub-expo-blur.js" "$ROOT/app-build/stubs/stub-multi-slider.js" "$ROOT/app-build/stubs/expo-font.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
+cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$ROOT/app-build/stubs/legend-list.js" "$ROOT/app-build/stubs/stub-bottom-sheet.js" "$ROOT/app-build/stubs/stub-svg.js" "$ROOT/app-build/stubs/stub-skia.js" "$ROOT/app-build/stubs/stub-expo-blur.js" "$ROOT/app-build/stubs/stub-expo-updates.js" "$ROOT/app-build/stubs/stub-multi-slider.js" "$ROOT/app-build/stubs/expo-font.js" "$ROOT/app-build/stubs/appearance.js" "$ROOT/app-build/stubs/unsupported.js" "$ROOT/app-build/stubs/rn-inventory.js" "$ROOT/app-build/stubs/rn-p3.js" "$ROOT/app-build/stubs/rn-complete.js" "$ROOT/app-build/stubs/rn-core.js" "$ROOT/app-build/stubs/rn-virtual.js" "$ROOT/app-build/stubs/rn-p3-back-handler.js" "$ROOT/app-build/stubs/rn-p3-toast-android.js" "$ROOT/app-build/stubs/rn-p3-permissions-android.js" "$ROOT/app-build/stubs/rn-p3-components.js" "$ROOT/app-build/stubs/rn-p3-drawer-layout.js" "$ROOT/app-build/stubs/rn-p3-progress-bar.js" "$ROOT/app-build/stubs/rn-p3-input-accessory.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
 cp "$ROOT/app-build/rn/"*.js "$STAGE/usr/share/sevyn/app-build/rn/"
 cp -a "$ROOT/rn/vendor/react-native-0.88" "$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88"
 cp "$ROOT/apps/src/host.ts" "$STAGE/usr/share/sevyn/app-build/host.ts"
@@ -2076,7 +2164,15 @@ find "$STAGE/usr/share/sevyn/code-server" -name '*.md' -type f -delete
 # Chat/debug built-in extensions (~2.41 MB gz): Sevyn Code has its
 # own AI panel; JS debug/profile/mermaid-chat are not the editor.
 rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/mermaid-chat-features" \
-  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug"
+# KaTeX ships ttf+woff+woff2 of every font; Chromium renders
+# woff2, the other two formats are dead (~876 KB raw). Plus
+# opentype.js test/example trees. Public 51932090911 measured
+# 497,096,129 bytes — 71 KB over the ceiling; this is the margin.
+rm -f "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/fonts/"*.ttf \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/fonts/"*.woff
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/opentype.js/test" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/opentype.js/examples" \
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.vscode-js-profile-table"
 echo "code-server: dropped $MAP_COUNT *.map files (devtools-only) + *.md"
 # ESP slice-1 trim: native-module prebuilds for other platforms
@@ -2087,6 +2183,47 @@ find "$STAGE/usr/share/sevyn/code-server" -type d -name prebuilds \
   -exec sh -c 'for d in "$1"/*/; do case "$d" in */linux-x64/) ;; *) rm -rf "$d" ;; esac; done' _ {} \; 2>/dev/null || true
 rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/vscode-colorize-tests" \
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/vscode-test-resolver"
+# ESP slice 2 trims (dead on SevynOS, measured on the 4.105.0
+# tarball): GitHub/Microsoft account auth + tunnel forwarding
+# (Sevyn Code signs in with Sevyn ID, never those), ipynb
+# notebooks, and the Windows-only native modules. Tree-sitter
+# grammars for languages Sevyn Code does not semantically
+# highlight here (c-sharp/ruby/java/go/cpp wasm, ~8 MB raw);
+# js/ts/tsx/css/python/rust/regex/ini stay. The ripgrep binary
+# ships unstripped.
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/github-authentication" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/microsoft-authentication" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/tunnel-forwarding" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ipynb" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/windows-registry" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/windows-process-tree" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/deviceid"
+for _wasm in tree-sitter-c-sharp tree-sitter-ruby tree-sitter-java tree-sitter-go tree-sitter-cpp; do
+  rm -f "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/tree-sitter-wasm/wasm/$_wasm.wasm"
+done
+strip --strip-all "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/ripgrep/bin/rg" 2>/dev/null || true
+# Microsoft telemetry SDKs (1ds + Application Insights, ~26 MB
+# raw): dead weight in Sevyn Code and not something SevynOS
+# ships. Removing them also bought back the transition-ceiling
+# headroom the Underground assets spent (475.5 -> under 474 MiB).
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@microsoft"
+# Dead source trees inside code-server node_modules (native
+# module sources/deps, katex sources) + the js-debug extension
+# (VS Code's JS debugger, not wired to any SevynOS target).
+# Measured ~2.7 MB compressed — the margin that puts the
+# transition image under the 474 MiB ceiling (498.6 MB before).
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/node-pty/third_party" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/node-pty/deps" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/node-pty/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/spdlog/deps" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@vscode/spdlog/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/contrib" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/contrib" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/katex/dist/katex.mjs" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/node_modules/@xterm/addon-webgl/src" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/markdown-language-features/notebook-out" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug"
 # Tuned Sevyn Code defaults (IDE Slice D). The integrated terminal
 # stays the `sevyn` CLI (no Linux shell for users/developers — the
 # locked rule; git runs through the SCM panel / `sevyn` verbs, not a
@@ -2895,6 +3032,26 @@ fi
 # networks work. stage-modules.py skips builtins and fails
 # loudly if a name is neither staged nor builtin, so listing
 # them is safe on kernels that build them in.
+# Game controllers: xpad + hid-microsoft (Xbox wired/wireless),
+# hid-playstation (DualSense) + hid-sony (DualShock), hid-nintendo
+# (Switch Pro / Joy-Con), and uhid — Bluetooth HID pads arrive
+# through uhid, so without it a paired pad never becomes an evdev
+# node. uhid alone is not enough: BlueZ only uses it when
+# /etc/bluetooth/input.conf sets UserspaceHID=true (staged above;
+# without it BlueZ defaults to the unstaged hidp transport and a
+# paired pad disconnects and powers off). The init insmods the
+# whole staged manifest (dependencies first, so ff-memless and
+# friends come along via dep closure)
+# before sevyn-gamepadd starts; gamepadd itself only speaks evdev.
+# KVM host: kvm + kvm-intel + kvm-amd — without them /dev/kvm
+# never appears on bare metal and the Phone Simulator falls
+# back to TCG on the GF65 (2026-12-26 perfLabel "TCG (no
+# /dev/kvm)") even though the CPU supports VT-x. Both vendor
+# modules are staged; the init tolerates insmod failure, so
+# the wrong-vendor module (and a BIOS with VT-x/SVM disabled)
+# fails harmlessly and the honest TCG label remains. They live
+# in linux-modules-extra like nouveau; stage-modules.py fails
+# loudly if absent — that is the verification.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
   i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
@@ -2907,6 +3064,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   usb-storage uas sd_mod \
   bluetooth btusb btintel btrtl btbcm \
   wireguard \
+  kvm kvm-intel kvm-amd \
   ath9k ath10k_pci ath11k_pci ath12k \
   rtw88_8822ce rtw88_8822be rtw88_8821ce rtw88_8723de rtw88_8822cu rtw88_8821cu \
   rtw89_8852be rtw89_8852ae rtw89_8851be \
@@ -2921,6 +3079,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   ahci sdhci_pci sdhci_acpi mmc_block ata_piix sr_mod \
   btmtk hci_uart btqca \
   hid-apple hid-magicmouse applesmc bcm5974 hid-logitech-hidpp \
+  xpad hid-playstation hid-nintendo hid-sony hid-microsoft uhid \
   thunderbolt intel_ish_ipc intel_ishtp_hid intel-hid \
   b43 b43legacy bcma ssb \
   tg3 \
@@ -3912,6 +4071,81 @@ echo "M4 init: settle done @ $(cut -d" " -f1 /proc/uptime)s"
 ls -la /dev/input/ 2>/dev/null || echo "M4 init: no /dev/input (no input devices?)"
 # Status service first: the shell subscribes to it.
 /usr/local/bin/sevyn-statusd &
+# Game controller daemon: owns gamepad-class evdev nodes, serves
+# /run/sevyn-gamepad.sock. The pad drivers (xpad, hid-playstation,
+# hid-nintendo, hid-sony, hid-microsoft, uhid) were insmodded with
+# the staged module manifest above, before udevd settled, so a pad
+# plugged in at boot is already an event node; the guarded uhid
+# load below is the backstop for Bluetooth HID (a paired pad only
+# becomes an evdev node through uhid) if the manifest order ever
+# changes. Hotplug after boot is gamepadd's own scan.
+if ! grep -q '^uhid ' /proc/modules 2>/dev/null; then
+  # Glob: staged modules may be uhid.ko or uhid.ko.zst depending on
+  # the kernel package; the exact-.ko path silently skipped the
+  # backstop on compressed-module images.
+  for _uhid in "/lib/modules/$(uname -r)/kernel/drivers/hid/uhid.ko"*; do
+    [ -f "$_uhid" ] || continue
+    /bin/busybox insmod "$_uhid" || echo "M4 init: insmod uhid failed (Bluetooth pads will not appear)"
+    break
+  done
+fi
+/usr/local/bin/sevyn-gamepadd &
+echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
+# Game surface host (engine slice 2): sevyn-gamed owns the wgpu
+# device and serves /run/sevyn-game.sock; apps render through
+# Sevyn.gameRender ("game" permission) into /sevyn-game-<id> SHM.
+# No adapter is not fatal: STATUS/RENDER report it and apps fall
+# back to RN Views, labeled.
+# Supervised (2026-12-26 GF65: "Cannot reach the game service" —
+# a one-shot gamed that died at startup stayed dead all session
+# with no log): respawn immediately once, then backoff 2s doubling to 5s
+# (reset after a >60s run), stderr+stdout to
+# /data/logs/sevyn-gamed.log so the death reason survives reboot.
+# Env: XDG_RUNTIME_DIR/WAYLAND_DISPLAY are already exported above
+# (Genesis socket wayland-0, direct-present path); deliberately
+# NO LIBGL_ALWAYS_SOFTWARE here — gamed probes hardware first in
+# a child process and falls back to software GL itself, labeled.
+# Log path must never gate the exec (2026-12-27 GF65: daemon
+# unreachable all session again): if /data/logs is unwritable the
+# redirect fails and the shell never runs gamed at all, looping
+# forever with no socket. Pick a writable log once, /tmp fallback.
+mkdir -p /data/logs 2>/dev/null
+GAMED_LOG=/data/logs/sevyn-gamed.log
+if ! ( >>"$GAMED_LOG" ) 2>/dev/null; then
+  GAMED_LOG=/tmp/sevyn-gamed.log
+fi
+gamed_supervisor() {
+  _backoff=0
+  # Pidfile from inside, before first exec (no boot race), with
+  # /proc starttime so the host can tell this supervisor from a
+  # reused pid (game-client.h supervisorAlive).
+  echo "$$ $(cut -d' ' -f22 /proc/$$/stat 2>/dev/null)" >/run/sevyn-gamed-supervisor.pid 2>/dev/null || true
+  # Hold the host self-heal spawn lock for the supervisor's
+  # lifetime: host and supervisor must never run two daemons
+  # fighting over /run/sevyn-game.sock (2026-12-27 layer two).
+  exec 9>/run/sevyn-game.sock.spawn.lock
+  /bin/busybox flock 9 2>/dev/null || echo "GAMED supervisor: flock unavailable, pidfile guard only" >>"$GAMED_LOG" 2>/dev/null
+  while true; do
+    rm -f /run/sevyn-game.sock
+    echo "GAMED supervisor starting @ $(cut -d' ' -f1 /proc/uptime)s" >>"$GAMED_LOG" 2>/dev/null
+    _start=$(date +%s)
+    /usr/local/bin/sevyn-gamed >>"$GAMED_LOG" 2>&1
+    _rc=$?
+    _ran=$(( $(date +%s) - _start ))
+    # Unlink the dead socket BEFORE backoff: a stale socket file
+    # makes connects ECONNREFUSED verbatim in the HUD for the
+    # whole respawn window (2026-12-27 flash->dark); ENOENT lets
+    # the host report game-restarting instead.
+    rm -f /run/sevyn-game.sock
+    if [ "$_ran" -gt 60 ]; then _backoff=0; fi
+    echo "GAMED supervisor: sevyn-gamed exited rc=$_rc after ${_ran}s; respawn in ${_backoff}s" >>"$GAMED_LOG" 2>/dev/null
+    sleep "$_backoff"
+    if [ "$_backoff" -eq 0 ]; then _backoff=2; else _backoff=$(( _backoff * 2 )); fi
+    if [ "$_backoff" -gt 5 ]; then _backoff=5; fi
+  done
+}
+gamed_supervisor &
+echo "M4 init: sevyn-gamed supervisor started @ $(cut -d" " -f1 /proc/uptime)s (log /data/logs/sevyn-gamed.log)"
 # Tell statusd the link state (M5): `net announce` reads eth0's
 # operstate and SETs wifi on/off, so the shell's tray shows Wi-Fi
 # when the link is up. It runs AFTER statusd starts — the earlier
@@ -4877,6 +5111,16 @@ fi
 # dedupe above only covers the lib dirs) + the top-30 stage size
 # report, so growth is visible in every Public build log long
 # before the ESP guard has to refuse a nightly.
+# ESP slice 2 trim: native node modules + toolchain binaries ship
+# unstripped (comms @livekit/rtc-node, app-build esbuild/rollup,
+# code-server .node set, hermesc). Strip the staged copies only;
+# symbol tables are dead weight in the initramfs.
+find "$STAGE/usr/share/sevyn/comms" "$STAGE/usr/share/sevyn/app-build" \
+     "$STAGE/usr/share/sevyn/code-server" \
+     -name '*.node' -type f -exec strip --strip-all {} + 2>/dev/null || true
+strip --strip-all "$STAGE/usr/share/sevyn/app-build/hermesc" 2>/dev/null || true
+find "$STAGE/usr/share/sevyn/app-build/node_modules/@esbuild" \
+     -name esbuild -type f -exec strip --strip-all {} + 2>/dev/null || true
 python3 "$ROOT/image/dedupe-stage.py" "$STAGE"
 # FINAL WPE re-proof on the exact stage that goes into cpio
 # (round 3 smoking gun: dedupe-stage used to run after the only
@@ -4917,7 +5161,130 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     || { echo "error: WPE prefix-only closure proof failed after dedupe-stage (final stage)" >&2; exit 1; }
 fi
 python3 "$ROOT/image/stage-size.py" --stage "$STAGE" --top 30
-(cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
+
+# --- ESP slice 2 packing (2026-12-26) ---------------------------------
+# The stage packs once as rootfs.cpio.zst (the system rootfs the
+# boot-only initramfs unpacks from the data slot). The boot image
+# (boot-initramfs.cpio.gz) is a minimal stage: busybox + zstd +
+# blkid + the storage-module subset + boot-init.sh as /init.
+# initramfs.cpio.gz — the name the ESP, GRUB, slots, and old
+# updaters all know — is:
+#   transition publish (no v2/image/transition.json yet): the FULL
+#     image (same bytes as rootfs.cpio.zst), trimmed to the
+#     474 MiB transition ceiling so every legacy ESP can apply it;
+#     it carries the rootfs-aware updater/installer/boot logic.
+#   boot-only publish (transition.json recorded): the BOOT image.
+#     The feed's initramfs kind then points at the retained
+#     transition full image for old updaters (make-v2-feed.py).
+# The disk image always boots the boot image from the ESP with the
+# rootfs in the data slot (Try/Install/Portable prove the boot
+# path on the stick in both publishes).
+BOOT_ONLY=0
+[ -f "$ROOT/image/transition.json" ] && BOOT_ONLY=1
+echo "ESP slice 2: boot_only=$BOOT_ONLY (transition.json $([ "$BOOT_ONLY" = 1 ] && echo present || echo absent))"
+(cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/rootfs.cpio.zst")
+echo "rootfs.cpio.zst: $(stat -c %s "$OUT/rootfs.cpio.zst") bytes"
+
+BOOT_STAGE="$BUILD_TMP/boot-stage"
+mkdir -p "$BOOT_STAGE/bin" "$BOOT_STAGE/proc" "$BOOT_STAGE/sys" \
+         "$BOOT_STAGE/dev" "$BOOT_STAGE/run" "$BOOT_STAGE/tmp" \
+         "$BOOT_STAGE/newroot" "$BOOT_STAGE/bootdata" \
+         "$BOOT_STAGE/usr/bin" "$BOOT_STAGE/usr/sbin"
+cp "$STAGE/bin/busybox" "$BOOT_STAGE/bin/busybox"
+ln -s busybox "$BOOT_STAGE/bin/sh"
+# zstd (rootfs unpack) + blkid (PARTUUID/label resolve) with their
+# library closure from the sysroot.
+python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$BOOT_STAGE" \
+  "$SYSROOT/usr/bin/zstd:/usr/bin/zstd" \
+  "$SYSROOT/usr/sbin/blkid:/usr/sbin/blkid" \
+  || { echo "error: boot stage closure (zstd/blkid) failed" >&2; exit 1; }
+# Storage-module subset, in the full manifest's dependency order.
+# Enough to see the data partition on every supported machine
+# (NVMe, AHCI/SATA, USB storage, MMC/SD, virtio-blk for QEMU,
+# Thunderbolt storage) and mount ext4. The full driver set loads
+# again from the real rootfs after switch_root.
+# Dependency-closed or the build fails (check-boot-modules.py below).
+# The 2026-12-26 GF65 hang: this list had nvme + nvme-core but not
+# nvme-auth (nvme-core's dependency), so insmod failed unknown-symbol
+# and no NVMe device ever appeared. Same class, found by the closure
+# check against 6.8.0-163: xhci-pci -> xhci-pci-renesas and
+# sdhci-pci -> cqhci were also filtered out. Matching normalizes
+# hyphens to underscores: sdhci_pci in this list never matched the
+# staged sdhci-pci.ko basename, silently dropping the SDHCI driver.
+BOOT_MODS="nvme-auth nvme-core nvme ahci libahci libata ata_piix sd_mod scsi_mod scsi_common usb-storage uas usbcore xhci-pci xhci-pci-renesas xhci-hcd ehci-pci ehci-hcd ohci-pci ohci-hcd mmc_block mmc_core sdhci sdhci_pci sdhci_acpi cqhci ext4 jbd2 mbcache crc32c crc32c-intel libcrc32c crc16 crc-t10dif virtio-blk virtio virtio_ring virtio-pci nls_iso8859-1 nls_utf8 sr_mod cdrom thunderbolt"
+BOOT_MODS_NORM=$(printf '%s' "$BOOT_MODS" | tr '-' '_')
+BOOT_MANIFEST="$BOOT_STAGE/lib/modules/$kernel_version/sevyn-boot-modules.txt"
+mkdir -p "$(dirname "$BOOT_MANIFEST")"
+: >"$BOOT_MANIFEST"
+for _mod_path in $(cat "$STAGE/lib/modules/$kernel_version/sevyn-modules.txt"); do
+  _mod_base="$(basename "$_mod_path" .ko | tr '-' '_')"
+  case " $BOOT_MODS_NORM " in
+    *" $_mod_base "*)
+      mkdir -p "$BOOT_STAGE$(dirname "$_mod_path")"
+      cp "$STAGE$_mod_path" "$BOOT_STAGE$_mod_path"
+      echo "$_mod_path" >>"$BOOT_MANIFEST"
+      ;;
+  esac
+done
+# A needed driver is satisfied staged in the boot subset OR
+# built into the kernel (modules.builtin): ext4 became =y in
+# Ubuntu 6.8.0-163-generic, so stage-modules.py rightly stages
+# no ext4.ko and the old manifest-only guard failed the whole
+# nightly (2026-12-26 Public build for 963028d4) even though
+# ext4 is present at boot. The guard still fails when a driver
+# is neither staged nor builtin.
+_boot_builtin="$SYSROOT/lib/modules/$kernel_version/modules.builtin"
+for _need in nvme-auth nvme-core nvme ext4 virtio-blk; do
+  _need_re=$(printf '%s' "$_need" | sed 's/-/[-_]/g')
+  if grep -Eq "/${_need_re}\.ko$" "$BOOT_MANIFEST"; then
+    continue
+  fi
+  if [ -f "$_boot_builtin" ] && grep -Eq "/${_need_re}\.ko$" "$_boot_builtin"; then
+    echo "boot module $_need is built into the kernel, not staged"
+    continue
+  fi
+  echo "error: boot module subset lacks $_need and it is not built into the kernel (storage staging changed?)" >&2
+  exit 1
+done
+# Dependency closure of the subset, from modinfo depends against the
+# sysroot tree: every staged module's dependencies must be staged
+# earlier in the boot manifest or built into the kernel, and the
+# nvme-auth -> nvme-core -> nvme chain must be whole. Presence of
+# nvme.ko alone proved nothing on the GF65 (2026-12-26).
+python3 "$ROOT/image/check-boot-modules.py" \
+  --sysroot "$SYSROOT" --kver "$kernel_version" \
+  --manifest "$BOOT_MANIFEST" --boot-stage "$BOOT_STAGE" \
+  || { echo "error: boot module subset is not dependency-closed (see above) — refusing to pack a boot initramfs that cannot load its storage drivers" >&2; exit 1; }
+cp "$ROOT/image/boot-init.sh" "$BOOT_STAGE/init"
+chmod 0755 "$BOOT_STAGE/init"
+grep -q "SEVYN BOOT init" "$BOOT_STAGE/init" || { echo "error: boot init missing marker" >&2; exit 1; }
+grep -q "switch_root /newroot /init" "$BOOT_STAGE/init" || { echo "error: boot init lacks switch_root" >&2; exit 1; }
+grep -q "SEVYN BOOT RECOVERY" "$BOOT_STAGE/init" || { echo "error: boot init lacks loud recovery" >&2; exit 1; }
+grep -q "/dev/tty0" "$BOOT_STAGE/init" || { echo "error: boot init banner/recovery not on tty0 (invisible on real hardware when console=ttyS0 is last)" >&2; exit 1; }
+grep -q "nvme modules present" "$BOOT_STAGE/init" || { echo "error: boot init lacks NVMe module presence evidence" >&2; exit 1; }
+(cd "$BOOT_STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/boot-initramfs.cpio.gz")
+BOOT_BYTES=$(stat -c %s "$OUT/boot-initramfs.cpio.gz")
+echo "boot-initramfs.cpio.gz: $BOOT_BYTES bytes ($(wc -l <"$BOOT_MANIFEST") storage modules)"
+# Hard gate (Kevon slice-2 program): boot-only initramfs <100 MiB.
+if [ "$BOOT_BYTES" -ge 104857600 ]; then
+  echo "error: boot initramfs is $BOOT_BYTES bytes, at or over the 100 MiB hard gate" >&2
+  exit 1
+fi
+if [ "$BOOT_ONLY" = 1 ]; then
+  cp "$OUT/boot-initramfs.cpio.gz" "$OUT/initramfs.cpio.gz"
+else
+  cp "$OUT/rootfs.cpio.zst" "$OUT/initramfs.cpio.gz"
+  # Transition ceiling: the full image must apply on the legacy
+  # 1152 MiB ESP with real headroom (target <=474 MiB; the ESP
+  # formula guard below is the hard gate, this keeps the margin
+  # the transition design promised).
+  FULL_BYTES=$(stat -c %s "$OUT/initramfs.cpio.gz")
+  if [ "$FULL_BYTES" -gt 497025024 ]; then
+    echo "error: transition full initramfs is $FULL_BYTES bytes, over the 474 MiB transition ceiling — trim the stage (never weaken the ESP guard)" >&2
+    exit 1
+  fi
+  echo "transition full initramfs: $FULL_BYTES bytes (ceiling 474 MiB)"
+fi
 
 # ESP budget guard (permanent fix, 2026-12-12): the fixed
 # 535/560 MiB initramfs budgets capped one file with math that
@@ -4937,10 +5304,19 @@ python3 "$ROOT/image/check-esp-budget.py" \
 # Size-regression gate: fail if the packed initramfs grew >5 MiB
 # past the recorded baseline (deliberate baseline bump in the same
 # PR is the only way growth ships).
-python3 "$ROOT/image/stage-size.py" \
-  --initramfs "$OUT/initramfs.cpio.gz" \
-  --baseline "$ROOT/image/stage-size-baseline.json" \
-  || { echo "error: initramfs size-regression gate failed" >&2; exit 1; }
+if [ "$BOOT_ONLY" = 1 ]; then
+  # Rootfs size baseline gate (separate from the ESP/boot gates):
+  # rootfs growth is a deliberate baseline bump, never a surprise.
+  python3 "$ROOT/image/stage-size.py" \
+    --initramfs "$OUT/rootfs.cpio.zst" \
+    --baseline "$ROOT/image/rootfs-size-baseline.json" \
+    || { echo "error: rootfs size-regression gate failed" >&2; exit 1; }
+else
+  python3 "$ROOT/image/stage-size.py" \
+    --initramfs "$OUT/initramfs.cpio.gz" \
+    --baseline "$ROOT/image/stage-size-baseline.json" \
+    || { echo "error: initramfs size-regression gate failed" >&2; exit 1; }
+fi
 
 # M7: the GPT USB-boot disk image (ESP + data partition) — built
 # rootless by make-disk-image.py from the kernel + initramfs just
@@ -4958,7 +5334,8 @@ python3 "$ROOT/image/stage-size.py" \
 # flashes ship without demo media until the raw budget grows.
 python3 "$ROOT/image/make-disk-image.py" \
   --kernel "$OUT/vmlinuz" \
-  --initramfs "$OUT/initramfs.cpio.gz" \
+  --initramfs "$OUT/boot-initramfs.cpio.gz" \
+  --rootfs "$OUT/rootfs.cpio.zst" \
   --esp-mb 2048 \
   --version "$os_version" \
   --make-data-disk "$ROOT/image/make-data-disk.py" \

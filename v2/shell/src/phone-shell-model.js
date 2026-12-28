@@ -50,10 +50,18 @@ function phoneLayout(width, height) {
   };
 }
 
-/** Home-screen apps: texts + calls core first (Kevon: mobile core). */
+/**
+ * Home-screen ORDERING preference only — never existence. The
+ * installed registry (appd, via Sevyn.listApps()) decides which
+ * apps exist; this list only floats the texts + calls core and
+ * the everyday apps to the front of the grid (Kevon: mobile
+ * core). Ids are real registry ids: the phone app is "calls",
+ * the same .sevyn bundle the laptop runs — no mobile fork, no
+ * placeholder tile for an app that is not installed.
+ */
 const PHONE_APPS = Object.freeze([
   { id: "messages", label: "Messages", core: true, iconId: "messages" },
-  { id: "phone", label: "Phone", core: true, iconId: "calls" },
+  { id: "calls", label: "Calls", core: true, iconId: "calls" },
   { id: "browser", label: "Browser", core: false, iconId: "browser" },
   { id: "camera", label: "Camera", core: false, iconId: "camera" },
   { id: "photos", label: "Photos", core: false, iconId: "photos" },
@@ -62,8 +70,91 @@ const PHONE_APPS = Object.freeze([
   { id: "settings", label: "Settings", core: false, iconId: "settings" },
 ]);
 
-/** Glass dock apps (A2), same order family as desktop dock core. */
-const PHONE_DOCK_APPS = Object.freeze(["messages", "phone", "browser", "settings"]);
+/** Glass dock preference (A2), same order family as desktop dock core. */
+const PHONE_DOCK_APPS = Object.freeze(["messages", "calls", "browser", "settings"]);
+
+/**
+ * Registry entries that are real apps but never home-screen
+ * tiles: the Music mini player is Music's floating companion
+ * window, launched from Music's now-playing bar (the desktop
+ * shell filters the same id — MINI_PLAYER_APP_ID in apps.ts).
+ */
+const PHONE_HIDDEN_APPS = Object.freeze(["music-mini-player"]);
+
+/**
+ * Home grid from the installed registry: preferred apps first
+ * (in PHONE_APPS order, only when installed), then every other
+ * installed app in registry order. Hidden companion apps and
+ * duplicate ids never tile. Entries pass through untouched —
+ * name/colour/glyph/icons/singleInstance are the registry's.
+ */
+function phoneHomeApps(installed) {
+  if (!Array.isArray(installed)) return [];
+  const byId = new Map();
+  for (const app of installed) {
+    if (!app || typeof app.id !== "string" || app.id === "") continue;
+    if (PHONE_HIDDEN_APPS.includes(app.id)) continue;
+    if (!byId.has(app.id)) byId.set(app.id, app);
+  }
+  const ordered = [];
+  for (const pref of PHONE_APPS) {
+    const app = byId.get(pref.id);
+    if (app) {
+      ordered.push(app);
+      byId.delete(pref.id);
+    }
+  }
+  for (const app of byId.values()) ordered.push(app);
+  return ordered;
+}
+
+/**
+ * Dock from the installed registry: dock-preferred apps that are
+ * installed, in preference order, filled from the home order up
+ * to four tiles so a guest without (say) Browser still gets a
+ * full dock of real apps. Never invents a tile.
+ */
+function phoneDockApps(installed) {
+  const home = phoneHomeApps(installed);
+  const byId = new Map(home.map((a) => [a.id, a]));
+  const dock = [];
+  for (const id of PHONE_DOCK_APPS) {
+    const app = byId.get(id);
+    if (app) dock.push(app);
+  }
+  for (const app of home) {
+    if (dock.length >= PHONE_DOCK_APPS.length) break;
+    if (!dock.includes(app)) dock.push(app);
+  }
+  return dock;
+}
+
+/**
+ * Tap-to-launch, the desktop dock's contract: a running
+ * single-instance app is focused (its window raised), anything
+ * else launches a real window via appd. Returns the honest
+ * outcome — ok only when appd/the host accepted; a refused or
+ * throwing launch is { ok: false } for the shell to surface,
+ * never a fake "opened" state.
+ */
+function launchPhoneApp(app, runningIds, launch, focus) {
+  if (!app || typeof app.id !== "string" || app.id === "") {
+    return { ok: false, action: "launch", error: "unknown app" };
+  }
+  const running = Array.isArray(runningIds) && runningIds.includes(app.id);
+  const action = running && app.singleInstance !== false ? "focus" : "launch";
+  const verb = action === "focus" ? focus : launch;
+  if (typeof verb !== "function") {
+    return { ok: false, action, error: "launch unavailable" };
+  }
+  try {
+    return verb(app.id)
+      ? { ok: true, action }
+      : { ok: false, action, error: "refused" };
+  } catch (e) {
+    return { ok: false, action, error: e && e.message ? e.message : "launch failed" };
+  }
+}
 
 const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
 const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -159,53 +250,35 @@ function lockTapAction(passcodeStatus, onboardingCompleted) {
 
 /**
  * Phone navigation state machine.
- * lock --unlock--> home --open(app)--> app --home--> home
- * Any state --lock--> lock. Opening an app while locked is refused.
+ * lock --unlock--> home; lock --onboarding--> onboarding --> home.
+ * Any state --lock--> lock. There is no in-shell "app" screen:
+ * a home/dock tap launches the real app window (appd) over the
+ * shell, and closing it reveals home again — the shell never
+ * renders a placeholder in an app's place.
  */
 function createPhoneShell() {
   let screen = "lock";
-  let app = null;
   return {
     get screen() {
       return screen;
     },
-    get app() {
-      return app;
-    },
     unlock() {
       if (screen !== "lock") return false;
       screen = "home";
-      app = null;
       return true;
     },
     startOnboarding() {
       if (screen !== "lock") return false;
       screen = "onboarding";
-      app = null;
       return true;
     },
     completeOnboarding() {
       if (screen !== "onboarding") return false;
       screen = "home";
-      app = null;
       return true;
     },
     lock() {
       screen = "lock";
-      app = null;
-      return true;
-    },
-    openApp(id) {
-      if (screen === "lock" || screen === "onboarding") return false;
-      if (!PHONE_APPS.some((a) => a.id === id)) return false;
-      screen = "app";
-      app = id;
-      return true;
-    },
-    goHome() {
-      if (screen === "lock" || screen === "onboarding") return false;
-      screen = "home";
-      app = null;
       return true;
     },
   };
@@ -286,4 +359,4 @@ function createMmcliTelephony(run) {
   });
 }
 
-module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, parsePasscodeStatus, lockTapAction, createPhoneShell, createTelephony, createMmcliTelephony, validNumber };
+module.exports = { formFactor, phoneLayout, PHONE_APPS, PHONE_DOCK_APPS, PHONE_HIDDEN_APPS, phoneHomeApps, phoneDockApps, launchPhoneApp, formatPhoneClock, formatPhoneDate, batteryLabel, createPasscodeEntry, parsePasscodeStatus, lockTapAction, createPhoneShell, createTelephony, createMmcliTelephony, validNumber };

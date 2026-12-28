@@ -33,6 +33,9 @@
 // v2/browser-webd/web-frame.h (same header the Fabric
 // SevynWebView session uses).
 #include "../../browser-webd/web-frame.h"
+// Game frame segments: the canonical constants live in
+// v2/game/game-frame.h (same header sevyn-gamed mirrors).
+#include "../../game/game-frame.h"
 
 namespace sevyn {
 
@@ -119,6 +122,20 @@ float roundedRectCoverage(float px, float py, float x, float y, float w,
 
 
 
+// Per-corner radii: the corner radius is chosen by quadrant
+// (topLeft, topRight, bottomRight, bottomLeft), then the same
+// SDF. Identical math to the presenter's roundedCov vec4 form.
+float roundedRectCoverage(float px, float py, float x, float y, float w,
+                          float h, const float radii[4]) {
+  int i = py < y + h * 0.5f ? (px < x + w * 0.5f ? 0 : 1)
+                            : (px < x + w * 0.5f ? 3 : 2);
+  return roundedRectCoverage(px, py, x, y, w, h, radii[i]);
+}
+void opRadii(const DrawOp& op, float out[4]) {
+  for (int i = 0; i < 4; i++)
+    out[i] = op.cornerRadius(i);
+}
+
 // Scale a 0xRRGGBBAA colour's alpha by opacity (0..1).
 uint32_t withOpacity(uint32_t color, float opacity) {
   if (opacity >= 1.0f)
@@ -173,6 +190,21 @@ bool isLiveMapName(const std::string& name) {
 // segment.
 bool isLiveWebName(const std::string& name) {
   const std::string prefix(WEB_SHM_PREFIX);
+  if (name.rfind(prefix, 0) != 0)
+    return false;
+  std::string id = name.substr(prefix.size());
+  if (id.size() != 1 || id[0] < '1' || id[0] > '4')
+    return false;
+  return true;
+}
+
+// A legal game SHM name: /sevyn-game-<id> with id 1..4
+// (sevyn-gamed's per-surface segments). Same allow-list rule as
+// web: the painter opens ONLY these names for a GameFrame op, so
+// a stale or hostile asset can never point it at a foreign
+// segment.
+bool isLiveGameName(const std::string& name) {
+  const std::string prefix(GAME_SHM_PREFIX);
   if (name.rfind(prefix, 0) != 0)
     return false;
   std::string id = name.substr(prefix.size());
@@ -704,8 +736,12 @@ float Painter::clipCoverage(int px, int py) const {
     // historical untransformed clip).
     float lx, ly;
     c.inverse.apply(px + 0.5f, py + 0.5f, lx, ly);
-    if (c.radius > 0) {
-      cov *= roundedRectCoverage(lx, ly, c.x, c.y, c.w, c.h, c.radius);
+    if (c.radius > 0 || c.radii[0] > 0 || c.radii[1] > 0 ||
+        c.radii[2] > 0 || c.radii[3] > 0) {
+      float radii[4];
+      for (int i = 0; i < 4; i++)
+        radii[i] = c.radii[i] >= 0 ? c.radii[i] : c.radius;
+      cov *= roundedRectCoverage(lx, ly, c.x, c.y, c.w, c.h, radii);
     } else if (lx < c.x || ly < c.y || lx >= c.x + c.w ||
                ly >= c.y + c.h) {
       // Square clip: the historical hard pixel test, unchanged —
@@ -842,6 +878,43 @@ void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
   }
 }
 
+void Painter::fillRectOp(const DrawOp& op) {
+  if (op.w <= 0 || op.h <= 0 || !pixels_)
+    return;
+  float radii[4];
+  opRadii(op, radii);
+  uint32_t color = withOpacity(op.color, op.opacity);
+  uint32_t stroke = withOpacity(op.strokeColor, op.opacity);
+  int x0 = std::max(0, (int)floorf(op.x));
+  int y0 = std::max(0, (int)floorf(op.y));
+  int x1 = std::min(width_, (int)ceilf(op.x + op.w));
+  int y1 = std::min(height_, (int)ceilf(op.y + op.h));
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      float cov = roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y,
+                                      op.w, op.h, radii);
+      if (cov <= 0.0f)
+        continue;
+      if (op.strokeWidth > 0) {
+        float inner[4];
+        for (int i = 0; i < 4; i++)
+          inner[i] = std::max(0.0f, radii[i] - op.strokeWidth);
+        float innerCov = roundedRectCoverage(
+            x + 0.5f, y + 0.5f, op.x + op.strokeWidth,
+            op.y + op.strokeWidth, op.w - op.strokeWidth * 2,
+            op.h - op.strokeWidth * 2, inner);
+        float ring = std::max(0.0f, cov - innerCov);
+        if (innerCov > 0.0f)
+          blendPixel(x, y, color, (uint8_t)(innerCov * 255.0f));
+        if (ring > 0.0f)
+          blendPixel(x, y, stroke, (uint8_t)(ring * 255.0f));
+      } else {
+        blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+      }
+    }
+  }
+}
+
 void Painter::fillRectAffine(const DrawOp& op) {
   if (op.w <= 0 || op.h <= 0 || !pixels_ || op.opacity <= 0)
     return;
@@ -859,11 +932,27 @@ void Painter::fillRectAffine(const DrawOp& op) {
     for (int x = x0; x < x1; x++) {
       float lx, ly;
       inv.apply(x + 0.5f, y + 0.5f, lx, ly);
-      float cov = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h,
-                                      op.radius);
+      float radii[4];
+      opRadii(op, radii);
+      float cov = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h, radii);
       if (cov <= 0.0f)
         continue;
-      blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+      if (op.strokeWidth > 0) {
+        float inner[4];
+        for (int i = 0; i < 4; i++)
+          inner[i] = std::max(0.0f, radii[i] - op.strokeWidth);
+        float innerCov = roundedRectCoverage(
+            lx, ly, op.x + op.strokeWidth, op.y + op.strokeWidth,
+            op.w - op.strokeWidth * 2, op.h - op.strokeWidth * 2, inner);
+        if (innerCov > 0.0f)
+          blendPixel(x, y, color, (uint8_t)(innerCov * 255.0f));
+        float ring = std::max(0.0f, cov - innerCov);
+        if (ring > 0.0f)
+          blendPixel(x, y, withOpacity(op.strokeColor, op.opacity),
+                     (uint8_t)(ring * 255.0f));
+      } else {
+        blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+      }
     }
   }
 }
@@ -897,8 +986,9 @@ void Painter::fillGradientRect(const DrawOp& op) {
     for (int x = x0; x < x1; x++) {
       float px, py;
       inv.apply(x + 0.5f, y + 0.5f, px, py);
-      float cov = roundedRectCoverage(px, py, op.x, op.y, op.w, op.h,
-                                      op.radius);
+      float radii[4];
+      opRadii(op, radii);
+      float cov = roundedRectCoverage(px, py, op.x, op.y, op.w, op.h, radii);
       if (cov <= 0.0f)
         continue;
       float t;
@@ -938,7 +1028,7 @@ void Painter::beginFrame(uint32_t bg) {
 const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                                         bool bold, bool mono,
                                         const std::string& family,
-                                        int phase) {
+                                        int phase, bool italic) {
   // VS16/VS15 face steering rides in the phase argument's high
   // bits (see isEmojiSequenceModifier): bit 2 = the next codepoint
   // was VS16, prefer the colour emoji face for this base; bit 3 =
@@ -1038,6 +1128,7 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
       ((uint64_t)((kCoverageLoadFlags >> 16) & 0x7) << 59) |
       ((uint64_t)((kCoverageLoadFlags & FT_LOAD_FORCE_AUTOHINT) ? 1 : 0)
        << 62) |
+      ((uint64_t)(italic && !fromEmoji ? 1 : 0) << 63) |
       ((uint64_t)(phase & 0x3) << 46) | ((uint64_t)famId << 48) |
       ((uint64_t)((uint32_t)px & 0x3FFF) << 32) | cp;
   auto it = glyphCache_.find(key);
@@ -1072,21 +1163,21 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
       // DejaVu's .notdef box (charcode 0 loads glyph 0) — visible
       // either way, never blank.
       if (dejaVuHas)
-        g = loadCoverageGlyph(face, renderCp, px, phase);
+        g = loadCoverageGlyph(face, renderCp, px, phase, italic);
       if (!hasInk(g)) {
         logEmojiFailure(cp, "no DejaVu fallback glyph; rendering "
                             ".notdef box");
-        g = loadCoverageGlyph(face, 0, px, phase);
+        g = loadCoverageGlyph(face, 0, px, phase, italic);
       }
     }
   } else if (fromFamily) {
-    g = loadCoverageGlyph(famFace, cp, px, phase);
+    g = loadCoverageGlyph(famFace, cp, px, phase, italic);
   } else if (dejaVuHas) {
-    g = loadCoverageGlyph(face, renderCp, px, phase);
+    g = loadCoverageGlyph(face, renderCp, px, phase, italic);
     if (!hasInk(g) && isEmojiPresentation(cp)) {
       logEmojiFailure(cp, "DejaVu glyph load failed; rendering "
                           ".notdef box");
-      g = loadCoverageGlyph(face, 0, px, phase);
+      g = loadCoverageGlyph(face, 0, px, phase, italic);
     }
   } else if (isEmojiPresentation(cp) || vs16Emoji) {
     // Neither face covers this emoji codepoint (or the emoji face
@@ -1097,7 +1188,7 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                                     "face; rendering .notdef box"
                                   : "emoji face missing and not in "
                                     "DejaVu; rendering .notdef box");
-    g = loadCoverageGlyph(face, 0, px, phase);
+    g = loadCoverageGlyph(face, 0, px, phase, italic);
   }
   // A failed load caches as an empty zero-advance glyph, so a missing
   // codepoint is not re-loaded on every present. (Emoji codepoints
@@ -1108,7 +1199,8 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
 }
 
 Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
-                                         float px, int phase) {
+                                         float px, int phase,
+                                         bool italic) {
   Glyph g;
   FT_Face face = static_cast<FT_Face>(facePtr);
   if (!face)
@@ -1132,6 +1224,18 @@ Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
   if (FT_Load_Char(face, cp, kCoverageLoadFlags) != 0)
     return g;
   FT_GlyphSlot s = face->glyph;
+  if (italic) {
+    // Synthetic oblique (no staged oblique Sans face): shear the
+    // outline x += tan(12deg) * y (y up in outline space, so tops
+    // lean right). Advance/bearings from the load are untouched;
+    // bitmap_left/top come from the sheared outline at render.
+    FT_Matrix shear;
+    shear.xx = 1 << 16;
+    shear.xy = (FT_Fixed)(0.2126 * 65536);
+    shear.yx = 0;
+    shear.yy = 1 << 16;
+    FT_Outline_Transform(&s->outline, &shear);
+  }
   if (phase != 0)
     FT_Outline_Translate(&s->outline, (FT_Pos)(phase * 64 / 3), 0);
   if (FT_Render_Glyph(s, FT_RENDER_MODE_LCD) != 0)
@@ -1238,8 +1342,8 @@ Painter::Glyph Painter::loadEmojiGlyph(uint32_t cp, float px) {
 const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
                                                  bool bold, bool mono,
                                                  const std::string& family,
-                                                 int phase) {
-  const Glyph* g = glyphFor(cp, size, bold, mono, family, phase);
+                                                 int phase, bool italic) {
+  const Glyph* g = glyphFor(cp, size, bold, mono, family, phase, italic);
   if (!g)
     return nullptr;
   glyphBitmapScratch_.advance = g->advance;
@@ -1310,6 +1414,7 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
   if (seq != s.seqSeen) {
     s.seqSeen = seq;
     s.lastAdvanceMs = now;
+    s.lastSeqAdvanceMs = now;
   } else if (s.lastAdvanceMs != 0 && now - s.lastAdvanceMs > 1000) {
     if (s.staticFrame) {
       // A still map is the normal state, not a stall: dropping the
@@ -1322,8 +1427,16 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
       // in place (no seq-0 blip, no blank present).
       s.lastAdvanceMs = now;
       int fd = shm_open(s.name.c_str(), O_RDONLY, 0);
-      if (fd < 0)
+      if (fd < 0) {
+        if (s.expireStale && s.lastSeqAdvanceMs != 0 &&
+            now - s.lastSeqAdvanceMs > 2000) {
+          s.current = -1;
+          s.seq = 0;
+          s.mountBaselineSet = false;
+          return 0;
+        }
         return seq; // unmounted, not yet remounted: keep last frame
+      }
       struct stat cur {};
       struct stat nxt {};
       bool same = s.fd >= 0 && fstat(s.fd, &cur) == 0 &&
@@ -1344,6 +1457,8 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
       s.seqSeen = 0;
       s.seq = 0;
       s.current = -1;
+      s.mountBaselineSet = false;
+      s.lastSeqAdvanceMs = 0;
       return liveSurfaceSeq(s);
     }
     // No new frame for a second: the segment may have been replaced
@@ -1371,10 +1486,55 @@ const Painter::ImagePixels* Painter::liveSurfaceScratch(LiveSurface& s) {
 }
 
 const Painter::ImagePixels* Painter::liveSurfacePixels(LiveSurface& s) {
-  if (!liveSurfaceOpen(s))
+  if (!liveSurfaceOpen(s)) {
+    if (s.expireStale && s.lastSeqAdvanceMs != 0 &&
+        nowMs() - s.lastSeqAdvanceMs > 2000) {
+      s.current = -1;
+      s.seq = 0;
+      s.mountBaselineSet = false;
+    }
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
+  }
   const cam_frame_header* h = static_cast<const cam_frame_header*>(s.map);
   uint32_t s1 = cam_frame_read_seq(h);
+  if (s.expireStale && h->magic == s.magic && (s1 & 1u) == 0) {
+    long long now = nowMs();
+    if (!s.mountBaselineSet) {
+      // First frame seen on this mount may predate the app
+      // (previous game, same surface id): baseline it, paint
+      // only once seq advances past it.
+      s.mountBaselineSet = true;
+      s.mountSeq = s1;
+      if (s1 != 0 && s.current < 0)
+        return nullptr;
+    } else if (s1 == s.mountSeq && s.current < 0) {
+      return nullptr;
+    }
+    // Remount after an absence (app switch, same surface id):
+    // a seq that has not moved since the last request >1s ago
+    // is the previous game's frame, not this app's.
+    if (s.lastRequestMs != 0 && now - s.lastRequestMs > 1000 &&
+        s1 != 0 && s1 == s.lastRequestSeq) {
+      s.current = -1;
+      s.seq = 0;
+      s.mountBaselineSet = true;
+      s.mountSeq = s1;
+      s.lastRequestMs = now;
+      return nullptr;
+    }
+    s.lastRequestMs = now;
+    s.lastRequestSeq = s1;
+    if (s1 != s.seq && s.current >= 0)
+      s.lastSeqAdvanceMs = now;
+    if (s.current >= 0 && s1 == s.seq && s.lastSeqAdvanceMs != 0 &&
+        now - s.lastSeqAdvanceMs > 2000) {
+      s.current = -1;
+      s.seq = 0;
+      s.mountBaselineSet = true;
+      s.mountSeq = s1;
+      return nullptr;
+    }
+  }
   if ((s1 & 1u) != 0)
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   if (s1 == s.seq && s.current >= 0)
@@ -1399,6 +1559,7 @@ const Painter::ImagePixels* Painter::liveSurfacePixels(LiveSurface& s) {
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   s.current = next;
   s.seq = s1;
+  s.lastSeqAdvanceMs = nowMs();
   return liveSurfaceScratch(s);
 }
 
@@ -1514,6 +1675,44 @@ const Painter::ImagePixels* Painter::liveWebPixels(
 std::unordered_map<std::string, uint64_t> Painter::liveWebSeqs() {
   std::unordered_map<std::string, uint64_t> out;
   for (auto& kv : liveWebs_)
+    out[kv.first] = liveSurfaceSeq(kv.second);
+  return out;
+}
+
+Painter::LiveSurface* Painter::liveGameSurface(const std::string& name) {
+  auto it = liveGames_.find(name);
+  if (it != liveGames_.end())
+    return &it->second;
+  if (!isLiveGameName(name))
+    return nullptr;
+  if (liveGames_.size() >= GAME_MAX_SURFACES)
+    return nullptr;
+  auto inserted = liveGames_.emplace(
+      name, LiveSurface(name, GAME_FRAME_MAGIC, GAME_FRAME_MAX_W,
+                        GAME_FRAME_MAX_H, GAME_SHM_SIZE,
+                        /*staticFrame=*/true, /*allowOddDims=*/true,
+                        /*expireStale=*/true));
+  return &inserted.first->second;
+}
+
+uint64_t Painter::liveGameSeq(const std::string& name) {
+  LiveSurface* s = liveGameSurface(name);
+  if (!s)
+    return 0;
+  return liveSurfaceSeq(*s);
+}
+
+const Painter::ImagePixels* Painter::liveGamePixels(
+    const std::string& name) {
+  LiveSurface* s = liveGameSurface(name);
+  if (!s)
+    return nullptr;
+  return liveSurfacePixels(*s);
+}
+
+std::unordered_map<std::string, uint64_t> Painter::liveGameSeqs() {
+  std::unordered_map<std::string, uint64_t> out;
+  for (auto& kv : liveGames_)
     out[kv.first] = liveSurfaceSeq(kv.second);
   return out;
 }
@@ -1674,7 +1873,8 @@ void Painter::drawText(const DrawOp& op) {
       // Blit the cached rasterization: glyphFor loads + renders only
       // on first use of this (face, size, codepoint, phase).
       const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold, op.fontMono,
-                                op.fontFamily, phase | steer);
+                                op.fontFamily, phase | steer,
+                                op.fontItalic);
       if (!g)
         continue;
       int gx = (int)penInt + g->bitmapLeft;
@@ -1882,12 +2082,32 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
           b += ws[k] * ps[k][2] * pa;
         }
       }
+      if (op.imageBlurRadius > 0) {
+        // RN blurRadius: 5x5 gaussian taps in source space, radius
+        // converted from destination px. Premultiplied like above.
+        float brx = op.imageBlurRadius * srcW / std::max(1.0f, fr.dstW);
+        float bry = op.imageBlurRadius * srcH / std::max(1.0f, fr.dstH);
+        float ba=0,br=0,bg=0,bb=0,wsum=0;
+        for(int j=-2;j<=2;j++) for(int i=-2;i<=2;i++){
+          float gw=expf(-(float)(i*i+j*j)/2.0f);
+          const uint8_t* px=texel((int)lroundf(sx+i*brx/2),(int)lroundf(sy+j*bry/2));
+          float pa=px[3]/255.0f; wsum+=gw; ba+=gw*pa; br+=gw*px[0]*pa; bg+=gw*px[1]*pa; bb+=gw*px[2]*pa;
+        }
+        a=ba/wsum; r=br/wsum; g=bg/wsum; b=bb/wsum;
+      }
       if (a <= 0.001f)
         continue;
       uint8_t cr = (uint8_t)std::min(255.0f, r / a + 0.5f);
       uint8_t cg = (uint8_t)std::min(255.0f, g / a + 0.5f);
       uint8_t cb = (uint8_t)std::min(255.0f, b / a + 0.5f);
-      uint8_t ca = (uint8_t)std::min(255.0f, a * 255.0f * op.opacity + 0.5f);
+      float tintAlpha = 1.0f;
+      if (op.hasImageTint) {
+        cr = (op.imageTint >> 24) & 0xff;
+        cg = (op.imageTint >> 16) & 0xff;
+        cb = (op.imageTint >> 8) & 0xff;
+        tintAlpha = (op.imageTint & 0xff) / 255.0f;
+      }
+      uint8_t ca = (uint8_t)std::min(255.0f, a * 255.0f * op.opacity * tintAlpha + 0.5f);
       uint32_t color = ((uint32_t)cr << 24) | ((uint32_t)cg << 16) |
                        ((uint32_t)cb << 8) | ca;
       // borderRadius on the Image (op.radius): mask the blit to
@@ -1895,9 +2115,10 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       // = half its size paints as a circle, not a square. Radius
       // 0 keeps the historical full-rect blit.
       uint8_t cov = 255;
-      if (op.radius > 0) {
-        float rc = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h,
-                                       op.radius);
+      if (op.radius > 0 || op.hasPerCornerRadii()) {
+        float radii[4];
+        opRadii(op, radii);
+        float rc = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h, radii);
         if (rc <= 0.0f)
           continue;
         cov = (uint8_t)(rc * 255.0f);
@@ -1963,6 +2184,20 @@ void Painter::drawWebFrame(const DrawOp& op) {
   // never point the painter at a foreign segment. The op radius
   // masks the corners in blitRgba, like every live surface.
   const ImagePixels* img = liveWebPixels(op.asset);
+  if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr ||
+      !pixels_)
+    return;
+  blitRgba(img->rgba, img->w, img->h, op);
+}
+
+void Painter::drawGameFrame(const DrawOp& op) {
+  // Same contract as drawWebFrame: no frame yet (sevyn-gamed not
+  // started, or the first wgpu frame has not landed) draws
+  // nothing — the app's placeholder behind it stays visible. An
+  // asset that is not a legal game segment name paints nothing:
+  // liveGamePixels() returns nullptr for it, so a stale asset
+  // can never point the painter at a foreign segment.
+  const ImagePixels* img = liveGamePixels(op.asset);
   if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr ||
       !pixels_)
     return;
@@ -2045,9 +2280,11 @@ void Painter::drawBackdropBlur(const DrawOp& op) {
   float ta = (float)(op.color & 0xff) / 255.0f;
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float cov = op.radius > 0
+      float radii[4];
+      opRadii(op, radii);
+      float cov = (op.radius > 0 || op.hasPerCornerRadii())
           ? roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y, op.w,
-                                op.h, op.radius)
+                                op.h, radii)
           : 1.0f;
       if (cov <= 0.0f)
         continue;
@@ -2077,8 +2314,7 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         if (!op.gradientStops.empty())
           fillGradientRect(op);
         else if (op.transform.isIdentity())
-          fillRect(op.x, op.y, op.w, op.h,
-                   withOpacity(op.color, op.opacity), op.radius);
+          fillRectOp(op);
         else
           fillRectAffine(op);
         break;
@@ -2129,6 +2365,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
       case DrawOp::Kind::WebFrame:
         drawWebFrame(op);
         break;
+      case DrawOp::Kind::GameFrame:
+        drawGameFrame(op);
+        break;
       case DrawOp::Kind::BackdropBlur: {
         if (op.opacity <= 0)
           break;
@@ -2148,6 +2387,8 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         t.w = bw;
         t.h = bh;
         t.radius = op.radius * sc;
+        for (int i = 0; i < 4; i++)
+          if (t.radii[i] >= 0) t.radii[i] *= sc;
         t.blurRadius = op.blurRadius * sc;
         t.transform = Affine{};
         drawBackdropBlur(t);
@@ -2160,7 +2401,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         // ScrollView clips to both shapes. A singular transform
         // clips everything (inverse stays identity but the rect
         // collapses — use an empty rect).
-        Clip clip{op.x, op.y, op.w, op.h, op.radius, Affine{}};
+        Clip clip{op.x, op.y, op.w, op.h, op.radius,
+                  {op.radii[0], op.radii[1], op.radii[2], op.radii[3]},
+                  Affine{}};
         if (!op.transform.inverse(clip.inverse)) {
           clip.w = 0;
           clip.h = 0;

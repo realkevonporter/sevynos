@@ -81,6 +81,13 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // when an offset changed.
   bool scrollAt(float x, float y, float dx, float dy);
 
+  // Multiline Up/Down/Page caret move over the mount's wrapped
+  // lines (code-point offsets; see SevynMount::textInputLineMove).
+  std::optional<size_t> textInputLineMove(
+      facebook::react::Tag tag, size_t cursorCp, int deltaLines) const;
+  std::optional<size_t> textInputOffsetAtPoint(
+      facebook::react::Tag tag, float x, float y) const;
+
   // Programmatic scroll commands (2026-12-21): JS ScrollView
   // scrollTo/scrollToEnd land here via the command handler; the
   // mount clamps + fires onScroll, we re-present when it moved.
@@ -91,6 +98,22 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // onScrollEndDrag/onMomentumScrollEnd for bursts idle >120ms.
   // Called on the host tick before the event beat flushes.
   void tickScrollEvents();
+  // Core controls: switch tap / native-value commands (mount
+  // state + emitter), re-presenting when paint changed; spinner
+  // cadence tick (ActivityIndicator / refreshing header).
+  bool switchTap(facebook::react::Tag tag);
+  bool switchDrag(facebook::react::Tag tag, int phase, float x);
+  bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
+  bool setNativeRefreshing(facebook::react::Tag tag, bool refreshing);
+  void tickControls();
+  // Track F commands: drawer open/close, debugging-overlay
+  // highlights. Re-present when paint changed.
+  bool setDrawerOpen(facebook::react::Tag tag, bool open);
+  bool setOverlayHighlights(
+      facebook::react::Tag tag,
+      std::vector<SevynMount::OverlayRect> rects);
+  bool clearOverlayHighlights(facebook::react::Tag tag);
+  void setSafeAreaInsets(float top, float right, float bottom, float left);
   // Native Modal: advance animations, re-present on change.
   void tickModals();
   bool requestCloseTopModal();

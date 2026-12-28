@@ -66,3 +66,6 @@ out/
 
 # SevynOS v2 native deps (fetched + built by build-deps.sh; third-party)
 v2/rn/host/deps/
+
+# Pinned sevyn-game-engine fetch for tsc (fetch-game-engine.sh tree v2/.game-engine)
+v2/.game-engine/

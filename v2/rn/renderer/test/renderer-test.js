@@ -916,15 +916,19 @@ check("TextInput selection: drag-select across wrapped rows in a multiline input
   // Note value "aaaa bbbb cccc dddd\npasted\nline", wrapped at
   // 120px (8.49px/char): row 0 "aaaa bbbb cccc" [0,14), row 1
   // "dddd" [15,19), row 2 "pasted" [20,26), row 3 "line" [27,31).
-  // Line height 16 x 1.23 = 19.68px.
+  // Line height 16 x 1.23 = 19.68px. The paste above revealed the
+  // caret at the end, so the 64px field is scrolled by
+  // 4*19.68-64 = 14.72px: row 0's visible strip is the top ~5px
+  // and row 1 sits at y+5..y+25. The press/move points below are
+  // in that scrolled space — the click must map through scrollY.
   const hit = hitRect(64, "#312e81");
   const note = inputInstByPlaceholder("type a note");
   const noteSelection = () => selectionOf(note);
-  pressAt(hit.x + 2 * 8.49, hit.y + 10, 0x110, hit.nodeId);
+  pressAt(hit.x + 2 * 8.49, hit.y + 2, 0x110, hit.nodeId);
   assert.deepEqual(noteSelection(), { start: 2, end: 2, caret: 2 });
-  moveTo(hit.x + 2 * 8.49, hit.y + 30); // row 1, char 17
+  moveTo(hit.x + 2 * 8.49, hit.y + 22); // row 1, char 17
   assert.deepEqual(noteSelection(), { start: 2, end: 17, caret: 17 });
-  releaseAt(hit.x + 2 * 8.49, hit.y + 30, 0x110);
+  releaseAt(hit.x + 2 * 8.49, hit.y + 22, 0x110);
   assert.deepEqual(noteSelection(), { start: 2, end: 17, caret: 17 });
   assert.equal(highlights().length, 2, "one highlight rect per covered row");
 });
@@ -1485,6 +1489,9 @@ function scrollViewInstance() {
 
 function wheel(dx, dy) {
   Sevyn._handlers.scroll({ x: 400, y: 250, dx, dy });
+  // Momentum/refresh physics settle on timers in production;
+  // flush the same steps synchronously for deterministic tests.
+  renderer._flushScrollPhysics();
 }
 
 renderer.update(h(ScrollApp));
@@ -1546,6 +1553,508 @@ check("ScrollView: a point outside it does not scroll it", () => {
     "vertical wheel on a horizontal scroller is a no-op",
   );
   renderer.update(h(ScrollApp));
+});
+
+// Restore the shell tree for a clean end state.
+renderer.update(h(App));
+
+// --- ScrollView paging / snap / indicators / lifecycle -----------------
+// Pure snap math first: nearest snap point, RN precedence
+// (snapToOffsets > snapToInterval > pagingEnabled), alignment, and
+// the free-scroll edges snapToStart/snapToEnd=false leave behind.
+const snapOffset = renderer._snapScrollOffset;
+check("snap: no snap props clamps only", () => {
+  assert.equal(snapOffset(120, { maxOffset: 1000 }), 120);
+  assert.equal(snapOffset(1200, { maxOffset: 1000 }), 1000);
+  assert.equal(snapOffset(-5, { maxOffset: 1000 }), 0);
+  assert.equal(snapOffset(120, { maxOffset: 0 }), 0);
+});
+check("snap: pagingEnabled stops at viewport multiples", () => {
+  const opts = { pagingEnabled: true, viewport: 500, maxOffset: 1500 };
+  assert.equal(snapOffset(240, opts), 0, "nearest page below half");
+  assert.equal(snapOffset(260, opts), 500, "nearest page past half");
+  assert.equal(snapOffset(1400, opts), 1500, "content end is reachable");
+  // A gesture smaller than half a page still turns the page.
+  assert.equal(
+    snapOffset(120, { ...opts, fromOffset: 0, delta: 120 }),
+    500,
+    "small wheel down advances one page",
+  );
+  assert.equal(
+    snapOffset(880, { ...opts, fromOffset: 1000, delta: -120 }),
+    500,
+    "small wheel up goes back one page",
+  );
+});
+check("snap: snapToInterval honours snapToAlignment", () => {
+  const base = { snapToInterval: 200, viewport: 500, maxOffset: 1500 };
+  assert.equal(snapOffset(240, base), 200, "start alignment (default)");
+  assert.equal(
+    snapOffset(240, { ...base, snapToAlignment: "center" }),
+    250,
+    "center alignment shifts points by (viewport-interval)/2",
+  );
+  assert.equal(
+    snapOffset(240, { ...base, snapToAlignment: "end" }),
+    300,
+    "end alignment shifts points by viewport-interval",
+  );
+  assert.equal(snapOffset(1490, base), 1500, "content end is reachable");
+});
+check("snap: snapToOffsets wins, edges snap by default", () => {
+  const opts = {
+    snapToOffsets: [0, 700],
+    snapToInterval: 200,
+    pagingEnabled: true,
+    viewport: 500,
+    maxOffset: 1500,
+  };
+  assert.equal(snapOffset(600, opts), 700, "offsets override interval/paging");
+  assert.equal(
+    snapOffset(50, { snapToOffsets: [200, 400], maxOffset: 1000 }),
+    0,
+    "snapToStart defaults true: the start counts as a snap offset",
+  );
+  assert.equal(
+    snapOffset(900, { snapToOffsets: [200, 400], maxOffset: 1000 }),
+    1000,
+    "snapToEnd defaults true: the end counts as a snap offset",
+  );
+  assert.equal(
+    snapOffset(50, {
+      snapToOffsets: [200, 400],
+      snapToStart: false,
+      maxOffset: 1000,
+    }),
+    50,
+    "snapToStart=false scrolls freely before the first offset",
+  );
+  assert.equal(
+    snapOffset(900, {
+      snapToOffsets: [200, 400],
+      snapToEnd: false,
+      maxOffset: 1000,
+    }),
+    900,
+    "snapToEnd=false scrolls freely after the last offset",
+  );
+});
+check("momentum: decelerationRate shapes projected resting offset", () => {
+  const project = renderer._momentumProjectedOffset;
+  const normal = project(0, 1, "normal");
+  const fast = project(0, 1, "fast");
+  const numeric = project(0, 1, 0.995);
+  assert.ok(normal > numeric && numeric > fast, "normal glides furthest");
+  assert.ok(Math.abs(fast - 99.5) < 1, "fast: v/-ln(0.99) ~= 99.5px");
+});
+check("refresh: rubber-band resistance past the threshold", () => {
+  const shown = renderer._refreshDisplayedPull;
+  assert.equal(shown(32), 32, "linear below threshold");
+  assert.equal(shown(64), 64);
+  assert.ok(shown(128) > 64 && shown(128) < 128, "resisted past threshold");
+  assert.ok(shown(10000) <= 110, "capped");
+});
+check("scroll indicator thumb geometry", () => {
+  assert.deepEqual(renderer._scrollIndicatorThumb(500, 2000, 750), {
+    length: 125,
+    position: 187.5,
+  });
+  assert.equal(renderer._scrollIndicatorThumb(500, 400, 0), null, "fits");
+  assert.equal(
+    renderer._scrollIndicatorThumb(100, 100000, 0).length,
+    24,
+    "minimum thumb length",
+  );
+});
+
+// Integration: 50 rows x 40px = 2000 of content in a 500 viewport
+// (maxOffset 1500). Each scenario remounts via a fresh key.
+let pagingProps = {};
+const pagingEvents = [];
+function recordPaging(name) {
+  return (e) => pagingEvents.push(name + ":" + e.nativeEvent.contentOffset.y);
+}
+function PagingApp() {
+  const rows = [];
+  for (let i = 0; i < 50; i++) {
+    rows.push(h("View", { key: i, style: { height: 40, backgroundColor: "#ffffff" } }));
+  }
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#f9fafb" } },
+    h(
+      "ScrollView",
+      {
+        style: { flex: 1 },
+        ...pagingProps,
+        onScroll: recordPaging("scroll"),
+        onScrollBeginDrag: recordPaging("beginDrag"),
+        onScrollEndDrag: recordPaging("endDrag"),
+        onMomentumScrollBegin: recordPaging("momentumBegin"),
+        onMomentumScrollEnd: recordPaging("momentumEnd"),
+      },
+      ...rows,
+    ),
+  );
+}
+function indicatorThumb() {
+  return lastPresent().ops.find((o) => o.type === "rect" && o.color === "#8e8e9388");
+}
+
+pagingProps = { key: "paging", pagingEnabled: true };
+pagingEvents.length = 0;
+renderer.update(h(PagingApp));
+check("paging: vertical indicator thumb paints by default", () => {
+  const sv = scrollViewInstance();
+  assert.equal(sv.contentHeight, 2000);
+  assert.equal(sv.scrollY, 0);
+  const thumb = indicatorThumb();
+  assert.ok(thumb, "thumb painted (showsVerticalScrollIndicator default)");
+  assert.equal(thumb.x, 794);
+  assert.equal(thumb.y, 0);
+  assert.equal(thumb.w, 4);
+  assert.equal(thumb.h, 125);
+  assert.equal(thumb.nodeId, -1, "thumb is not hit-testable");
+});
+check("paging: wheel tick turns one page, lifecycle fires in order", () => {
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 500);
+  // Burst scroll at the raw offset, drag ends, momentum glides
+  // to the page and ends there.
+  assert.equal(pagingEvents[0], "beginDrag:0");
+  assert.equal(pagingEvents[1], "scroll:120");
+  assert.ok(pagingEvents.includes("endDrag:120"));
+  assert.ok(pagingEvents.includes("momentumBegin:120"));
+  assert.equal(pagingEvents[pagingEvents.length - 1], "momentumEnd:500");
+  assert.ok(
+    pagingEvents.indexOf("endDrag:120") < pagingEvents.indexOf("momentumBegin:120"),
+    "endDrag before momentumBegin",
+  );
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 1000);
+  wheel(0, -120);
+  assert.equal(scrollViewInstance().scrollY, 500);
+  wheel(0, 10000);
+  assert.equal(scrollViewInstance().scrollY, 1500, "clamps at content end");
+  assert.equal(indicatorThumb().y, 375, "thumb tracks to the bottom");
+});
+check("paging: wheel at the edge bounces back to the edge", () => {
+  pagingEvents.length = 0;
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 1500, "bounce returns to edge");
+  assert.equal(pagingEvents[pagingEvents.length - 1], "momentumEnd:1500");
+});
+check("paging: scrollTo is exact, scrollBy snaps, neither drags", () => {
+  const sv = scrollViewInstance();
+  pagingEvents.length = 0;
+  renderer.scrollTo(sv, 0, 123);
+  assert.equal(sv.scrollY, 123, "programmatic scrollTo is never snapped");
+  assert.deepEqual(pagingEvents, ["scroll:123"]);
+  pagingEvents.length = 0;
+  renderer.scrollBy(sv, 0, 120);
+  assert.equal(sv.scrollY, 500, "scrollBy ends snapped to the next page");
+  assert.deepEqual(pagingEvents, ["scroll:500"], "no drag/momentum lifecycle");
+});
+
+pagingProps = {
+  key: "interval",
+  snapToInterval: 200,
+  decelerationRate: "fast",
+};
+renderer.update(h(PagingApp));
+check("snapToInterval: wheel stops at interval multiples", () => {
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 200);
+  wheel(0, 30);
+  assert.equal(scrollViewInstance().scrollY, 400, "small tick advances");
+  wheel(0, -30);
+  assert.equal(scrollViewInstance().scrollY, 200, "small tick back");
+});
+
+pagingProps = {
+  key: "offsets",
+  snapToOffsets: [0, 250, 700],
+  snapToEnd: false,
+};
+renderer.update(h(PagingApp));
+check("snapToOffsets: stops at offsets, free past the last", () => {
+  wheel(0, 120);
+  assert.equal(scrollViewInstance().scrollY, 250);
+  wheel(0, 10000);
+  assert.equal(
+    scrollViewInstance().scrollY,
+    1500,
+    "snapToEnd=false: the end does not snap back to 700",
+  );
+  wheel(0, -120);
+  assert.equal(scrollViewInstance().scrollY, 1380, "still free-scrolling");
+});
+
+pagingProps = {
+  key: "offsets-free-start",
+  snapToOffsets: [250, 700],
+  snapToStart: false,
+  snapToEnd: false,
+};
+renderer.update(h(PagingApp));
+check("snapToOffsets: snapToStart=false scrolls freely at the start", () => {
+  wheel(0, 50);
+  assert.equal(scrollViewInstance().scrollY, 50);
+  wheel(0, 300);
+  assert.equal(scrollViewInstance().scrollY, 250, "snaps once past the zone");
+  wheel(0, -100);
+  assert.equal(scrollViewInstance().scrollY, 150, "back into the free zone");
+});
+
+pagingProps = { key: "no-indicator", showsVerticalScrollIndicator: false };
+renderer.update(h(PagingApp));
+check("showsVerticalScrollIndicator=false paints no thumb", () => {
+  assert.equal(indicatorThumb(), undefined);
+});
+
+// Horizontal paging via the RN `horizontal` prop (children in a
+// row, 6 pages-worth of 400px panels = 2400 in an 800 viewport).
+let horizontalProps = {};
+function HorizontalPagingApp() {
+  const pages = [];
+  for (let i = 0; i < 6; i++) {
+    pages.push(
+      h("View", {
+        key: i,
+        style: { width: 400, height: 100, backgroundColor: "#ffffff" },
+      }),
+    );
+  }
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#f9fafb" } },
+    h(
+      "ScrollView",
+      { style: { flex: 1 }, horizontal: true, pagingEnabled: true, ...horizontalProps },
+      ...pages,
+    ),
+  );
+}
+renderer.update(h(HorizontalPagingApp));
+check("horizontal paging: wheel turns a page, horizontal thumb paints", () => {
+  const sv = scrollViewInstance();
+  assert.equal(sv.contentWidth, 2400);
+  assert.equal(sv.scrollX, 0);
+  let thumb = indicatorThumb();
+  assert.ok(thumb, "thumb painted (showsHorizontalScrollIndicator default)");
+  assert.equal(thumb.y, 494);
+  assert.equal(thumb.h, 4);
+  assert.ok(Math.abs(thumb.w - (800 * 800) / 2400) < 0.01, "thumb length");
+  assert.equal(thumb.x, 0);
+  wheel(120, 0);
+  assert.equal(sv.scrollX, 800, "one viewport page");
+  thumb = indicatorThumb();
+  assert.ok(Math.abs(thumb.x - (800 * 800) / 2400) < 0.01, "thumb tracked");
+});
+horizontalProps = { key: "h-no-indicator", showsHorizontalScrollIndicator: false };
+renderer.update(h(HorizontalPagingApp));
+check("showsHorizontalScrollIndicator=false paints no thumb", () => {
+  assert.equal(indicatorThumb(), undefined);
+});
+
+// contentOffset: starting offset only, clamped to the content.
+pagingProps = { key: "offset", contentOffset: { y: 240 } };
+renderer.update(h(PagingApp));
+check("contentOffset sets the starting offset", () => {
+  assert.equal(scrollViewInstance().scrollY, 240);
+});
+pagingProps = { key: "offset", contentOffset: { y: 0 } };
+renderer.update(h(PagingApp));
+check("contentOffset changes after mount do not move the scroll", () => {
+  assert.equal(scrollViewInstance().scrollY, 240);
+});
+pagingProps = { key: "offset-clamp", contentOffset: { y: 10000 } };
+renderer.update(h(PagingApp));
+check("contentOffset past the end clamps to the content", () => {
+  assert.equal(scrollViewInstance().scrollY, 1500);
+});
+
+// Restore the shell tree for a clean end state.
+renderer.update(h(App));
+
+// --- Multiline TextInput scroll (Notes scroll layer 2) -----------------
+// Notes is a reconciler app (App.tsx imports sevyn-renderer), so the
+// Fabric host multiline fix (#816, fixed-height probe) never ran for
+// it: scrollAt only knew ScrollViews and the paint had no vertical
+// offset. This is the flex-sized probe #816 missed — the exact Notes
+// editor shape: bounded parent, header, flex:1 multiline TextInput
+// with padding 16 and NO fixed height, holding a 30-line note.
+const NOTE_LINES = Array.from({ length: 30 }, (_, i) => "note line " + (i + 1)).join(
+  "\n",
+);
+const noteScrollEvents = [];
+let flexNoteValue = "";
+function FlexNoteApp() {
+  const [note, setNote] = React.useState(NOTE_LINES);
+  flexNoteValue = note;
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+    h("View", { style: { height: 72, backgroundColor: "#1f2937" } }),
+    h("TextInput", {
+      value: note,
+      onChangeText: setNote,
+      placeholder: "Start writing...",
+      multiline: true,
+      autoFocus: true,
+      onScroll: (e) => noteScrollEvents.push(e.nativeEvent),
+      style: {
+        flex: 1,
+        minHeight: 0,
+        padding: 16,
+        backgroundColor: "#030712",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+function flexNoteInst() {
+  return inputInstByPlaceholder("Start writing...");
+}
+function flexNoteTextOp() {
+  return lastPresent().ops.find(
+    (o) => o.type === "text" && String(o.text).includes("note"),
+  );
+}
+function noteWheel(dy) {
+  Sevyn._handlers.scroll({ x: 50, y: 300, dx: 0, dy });
+}
+
+renderer.update(h(FlexNoteApp));
+
+check("Notes flex editor: frame stays bounded, starts at top, thumb shows", () => {
+  const inst = flexNoteInst();
+  assert.ok(inst, "editor instance exists");
+  const l = Sevyn.yogaGetLayout(inst.yogaId);
+  assert.equal(l.height, 428, "flex frame is the space under the header");
+  assert.ok(
+    inst.contentHeight > l.height,
+    "content is taller than the frame (there is something to scroll)",
+  );
+  assert.equal(inst.scrollY, 0, "a long note opens at the top");
+  const text = flexNoteTextOp();
+  assert.ok(text, "note text painted");
+  assert.equal(text.y, 72 + 16, "text starts inside the top padding");
+  assert.ok(
+    lastPresent().ops.some((o) => o.type === "rect" && o.color === "#8e8e9388"),
+    "scrollbar thumb painted",
+  );
+});
+
+check("Notes flex editor: wheel scrolls the note and fires onScroll", () => {
+  const before = flexNoteTextOp().y;
+  noteWheel(120);
+  noteWheel(120);
+  const inst = flexNoteInst();
+  assert.equal(inst.scrollY, 240, "two wheel steps moved the offset");
+  assert.equal(flexNoteTextOp().y, before - 240, "painted text shifted up");
+  const last = noteScrollEvents[noteScrollEvents.length - 1];
+  assert.ok(last, "onScroll fired");
+  assert.equal(last.contentOffset.y, 240);
+  assert.equal(last.layoutMeasurement.height, 428);
+  assert.ok(last.contentSize.height > 428, "contentSize taller than frame");
+});
+
+check("Notes flex editor: wheel clamps at both edges", () => {
+  noteWheel(100000);
+  const inst = flexNoteInst();
+  const max = inst.contentHeight - 428;
+  assert.equal(inst.scrollY, max, "clamped at the content edge");
+  noteWheel(-100000);
+  assert.equal(inst.scrollY, 0, "clamped back at the top");
+});
+
+check("Notes flex editor: typing and Enter reveal the caret", () => {
+  // autoFocus put the caret at the end of the note, below the fold;
+  // the field opened at the top, so typing must scroll the caret
+  // into view instead of editing invisibly.
+  const inst = flexNoteInst();
+  assert.equal(inst.scrollY, 0);
+  key(30); // 'a' at the end of the note
+  assert.ok(flexNoteValue.endsWith("a"), "typed at the caret");
+  const max = inst.contentHeight - 428;
+  assert.ok(inst.scrollY > 0, "typing scrolled toward the caret");
+  assert.ok(inst.scrollY <= max, "scroll within bounds");
+  let c = caret();
+  assert.ok(c, "caret painted");
+  assert.ok(c.y >= 72 && c.y < 500, "caret inside the frame, got " + c.y);
+  key(28); // Enter inserts a newline at the caret
+  assert.ok(flexNoteValue.endsWith("a\n"), "Enter inserted a newline");
+  c = caret();
+  assert.ok(c && c.y >= 72 && c.y < 500, "caret still visible after Enter");
+});
+
+check("Notes flex editor: wheel away from the caret sticks", () => {
+  const inst = flexNoteInst();
+  noteWheel(-120);
+  const after = inst.scrollY;
+  renderer._presentRoot();
+  assert.equal(inst.scrollY, after, "repaint does not snap back to the caret");
+});
+
+check("Notes flex editor: drag-select past the bottom edge autoscrolls", () => {
+  const inst = flexNoteInst();
+  noteWheel(-100000);
+  assert.equal(inst.scrollY, 0);
+  const hit = hitRect(428, "#030712");
+  pressAt(20, 100, 0x110, hit.nodeId);
+  moveTo(20, 520); // below the frame's bottom edge
+  moveTo(20, 520);
+  assert.ok(inst.scrollY > 0, "drag autoscrolled, scrollY=" + inst.scrollY);
+  const sel = selectionOf(inst);
+  assert.ok(sel.end > sel.start, "selection extended while autoscrolling");
+  releaseAt(20, 520, 0x110);
+});
+
+check("multiline fixed-height field still scrolls internally", () => {
+  const events = [];
+  let fixedNoteValue = NOTE_LINES;
+  function FixedNoteApp() {
+    return h(
+      "View",
+      { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+      h("TextInput", {
+        value: fixedNoteValue,
+        onChangeText: (v) => {
+          fixedNoteValue = v;
+        },
+        placeholder: "fixed note",
+        multiline: true,
+        onScroll: (e) => events.push(e.nativeEvent.contentOffset.y),
+        style: {
+          width: 300,
+          height: 120,
+          padding: 12,
+          backgroundColor: "#030712",
+          fontSize: 16,
+          color: "#ffffff",
+        },
+      }),
+    );
+  }
+  renderer.update(h(FixedNoteApp));
+  const inst = inputInstByPlaceholder("fixed note");
+  Sevyn._handlers.scroll({ x: 100, y: 60, dx: 0, dy: 120 });
+  assert.equal(inst.scrollY, 120, "fixed-height field scrolled");
+  assert.deepEqual(events, [120], "onScroll fired with the offset");
+  // An external value change (a toolbar edit) keeps the offset,
+  // clamped — it must not jump to the top. Apps that swap
+  // documents key the field by session to start at the top.
+  fixedNoteValue = Array.from({ length: 30 }, (_, i) => "other line " + (i + 1)).join(
+    "\n",
+  );
+  renderer.update(h(FixedNoteApp));
+  assert.equal(
+    inputInstByPlaceholder("fixed note").scrollY,
+    120,
+    "external value change keeps the scroll offset",
+  );
 });
 
 // Restore the shell tree for a clean end state.
@@ -3906,5 +4415,668 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(ops.indexOf(blur) < textIdx, "blur paints before children");
   });
 
+  // ---- P1 components: nested Text runs + textAlign ----------
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h(
+        "Text",
+        { style: { width: 400, fontSize: 16, color: "#ffffff", textAlign: "center" } },
+        "plain ",
+        h("Text", { style: { fontWeight: "bold", color: "#ff0000" } }, "bold"),
+        " tail",
+      ),
+    ),
+  );
+  check("P1 nested Text runs paint per-run with inherited size", () => {
+    const texts = lastPresent().ops.filter((o) => o.type === "text");
+    const bold = texts.find((o) => o.text.includes("bold"));
+    const plain = texts.find((o) => o.text.includes("plain"));
+    assert.ok(bold && plain, "both runs painted: " + JSON.stringify(texts));
+    assert.equal(bold.bold, true);
+    assert.equal(bold.color, "#ff0000");
+    assert.equal(bold.fontSize, 16, "nested run inherits fontSize");
+    assert.equal(plain.bold, false);
+    assert.ok(bold.x > plain.x, "runs advance left to right");
+    assert.ok(plain.x > 0, "centered paragraph starts inset, x=" + plain.x);
+  });
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h(
+        "Text",
+        { style: { width: 400, fontSize: 16, color: "#ffffff", textAlign: "right" } },
+        "right",
+      ),
+      h(
+        "Text",
+        {
+          style: {
+            width: 400,
+            fontSize: 16,
+            color: "#ffffff",
+            textDecorationLine: "underline",
+          },
+        },
+        h("Text", { style: { color: "#00ff00" } }, "under"),
+      ),
+    ),
+  );
+  check("P1 textAlign right + underline decoration rect", () => {
+    const ops = lastPresent().ops;
+    const right = ops.find((o) => o.type === "text" && o.text === "right");
+    assert.ok(right, "right text painted");
+    assert.equal(right.align, "right");
+    const under = ops.find((o) => o.type === "text" && o.text.includes("under"));
+    assert.ok(under, "underlined run painted");
+    assert.ok(
+      ops.some((o) => o.type === "rect" && o.h === 1 && o.color === "#00ff00"),
+      "underline rect in run colour",
+    );
+  });
+
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h(
+        "Text",
+        { style: { width: 400, fontSize: 16, color: "#ffffff" } },
+        "a ",
+        h("Text", { style: { fontStyle: "italic" } }, "slant"),
+        " ",
+        h("Image", {
+          source: { uri: "/tmp/inline.png" },
+          style: { width: 20, height: 20 },
+        }),
+        " b ",
+        h("View", {
+          style: { width: 10, height: 10, backgroundColor: "#ff00ff" },
+        }),
+      ),
+    ),
+  );
+  check("Text italic run + inline Image/View boxes lay out in line", () => {
+    const ops = lastPresent().ops;
+    const slant = ops.find((o) => o.type === "text" && o.text.includes("slant"));
+    assert.ok(slant && slant.italic === true, "italic flag on run op");
+    const img = ops.find((o) => o.type === "image" && o.asset === "/tmp/inline.png");
+    assert.ok(img && img.w === 20 && img.h === 20, "inline image box painted");
+    const box = ops.find((o) => o.type === "rect" && o.color === "#ff00ff");
+    assert.ok(box && box.w === 10, "inline view box painted");
+    assert.ok(img.x > slant.x, "box advances after italic run");
+    assert.ok(box.x > img.x, "view box after image box");
+  });
+
+  // ---- P1 border / shadow / per-corner radii ----------------
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h("View", {
+        style: {
+          width: 120,
+          height: 60,
+          backgroundColor: "#222222",
+          borderWidth: 3,
+          borderColor: "#ff8800",
+          borderTopLeftRadius: 20,
+          borderBottomRightRadius: 8,
+          shadowColor: "#000000",
+          shadowOffset: { width: 0, height: 4 },
+          shadowOpacity: 0.4,
+          shadowRadius: 8,
+        },
+      }),
+      h("View", {
+        style: {
+          width: 100,
+          height: 40,
+          backgroundColor: "#333333",
+          borderTopWidth: 2,
+          borderTopColor: "#00ffff",
+          borderBottomWidth: 4,
+          borderBottomColor: "#ff00ff",
+          borderStyle: "dashed",
+        },
+      }),
+    ),
+  );
+  check("P1 uniform border stroke + per-corner radii + shadow layers", () => {
+    const ops = lastPresent().ops;
+    const card = ops.find((o) => o.type === "rect" && o.color === "#222222");
+    assert.ok(card, "card rect");
+    assert.equal(card.strokeWidth, 3);
+    assert.equal(card.strokeColor, "#ff8800");
+    assert.equal(card.radii.topLeft, 20);
+    assert.equal(card.radii.topRight, 0);
+    assert.equal(card.radii.bottomRight, 8);
+    assert.equal(card.radius, 20, "legacy radius is max corner");
+    const shadows = ops.filter(
+      (o) => o.type === "rect" && /^#000000[0-9a-f]{2}$/.test(o.color) && o.w > 120,
+    );
+    assert.ok(shadows.length >= 2, "layered shadow rects: " + shadows.length);
+    assert.ok(ops.indexOf(shadows[0]) < ops.indexOf(card), "shadow under card");
+  });
+  check("P1 per-side dashed border segments", () => {
+    const ops = lastPresent().ops;
+    const top = ops.filter((o) => o.type === "rect" && o.color === "#00ffff");
+    const bottom = ops.filter((o) => o.type === "rect" && o.color === "#ff00ff");
+    assert.ok(top.length > 3, "dashed top segments: " + top.length);
+    assert.ok(bottom.length > 3, "dashed bottom segments: " + bottom.length);
+    assert.ok(top.every((o) => o.h === 2) && bottom.every((o) => o.h === 4));
+  });
+
+  // ---- paint: inset boxShadow + Image tint/blur -------------
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h("View", {
+        style: {
+          width: 120,
+          height: 60,
+          backgroundColor: "#222222",
+          boxShadow: [
+            {
+              offsetX: 2,
+              offsetY: 3,
+              blurRadius: 6,
+              spreadDistance: 1,
+              color: "#ff0000",
+              inset: true,
+            },
+          ],
+        },
+      }),
+      h("Image", {
+        source: { uri: "/tmp/x.png" },
+        tintColor: "#00ff00",
+        blurRadius: 4,
+        style: { width: 40, height: 40 },
+      }),
+    ),
+  );
+  check("paint inset shadow rings + image tint/blur ops", () => {
+    const ops = lastPresent().ops;
+    const rings = ops.filter(
+      (o) =>
+        o.type === "rect" && o.strokeColor && String(o.strokeColor).startsWith("#ff0000"),
+    );
+    assert.ok(rings.length >= 2, "inset rings " + rings.length);
+    const card = ops.find((o) => o.type === "rect" && o.color === "#222222");
+    assert.ok(ops.indexOf(rings[0]) > ops.indexOf(card), "inset above bg");
+    const img = ops.find((o) => o.type === "image");
+    assert.equal(img.tintColor, "#00ff00");
+    assert.equal(img.imageBlurRadius, 4);
+  });
+
+  // ---- P1 RefreshControl pull gesture -----------------------
+  {
+    let refreshes = 0;
+    const rcElement = {
+      type: function RefreshControl() {},
+      props: {
+        refreshing: false,
+        title: "Pull",
+        tintColor: "#123456",
+        onRefresh: () => refreshes++,
+      },
+    };
+    renderer.update(
+      h(
+        "ScrollView",
+        {
+          style: { width: 400, height: 300, backgroundColor: "#101014" },
+          refreshControl: rcElement,
+        },
+        h("View", { style: { width: 400, height: 900, backgroundColor: "#202028" } }),
+      ),
+    );
+    check("P1 RefreshControl pull past threshold fires onRefresh once", () => {
+      Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -30 });
+      assert.equal(refreshes, 0, "below threshold");
+      const pulling = lastPresent().ops;
+      assert.ok(
+        pulling.some((o) => o.type === "text" && o.text === "Pull"),
+        "header title paints while pulling",
+      );
+      Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -50 });
+      assert.equal(refreshes, 1, "crossed threshold");
+      Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -50 });
+      assert.equal(refreshes, 1, "no refire within one pull");
+      // Release/idle springs the pull closed (Track A physics).
+      renderer._flushScrollPhysics();
+      const settled = lastPresent().ops;
+      assert.ok(
+        !settled.some((o) => o.type === "text" && o.text === "Pull"),
+        "header springs closed after release",
+      );
+    });
+    renderer.update(
+      h(
+        "ScrollView",
+        {
+          style: { width: 400, height: 300, backgroundColor: "#101014" },
+          refreshControl: {
+            type: rcElement.type,
+            props: { refreshing: true, title: "Loading", onRefresh: () => refreshes++ },
+          },
+        },
+        h("View", { style: { width: 400, height: 900, backgroundColor: "#202028" } }),
+      ),
+    );
+    check("P1 RefreshControl refreshing header paints + content shifts", () => {
+      const ops = lastPresent().ops;
+      assert.ok(ops.some((o) => o.type === "text" && o.text === "Loading"));
+      const content = ops.find((o) => o.type === "rect" && o.color === "#202028");
+      assert.ok(
+        content && content.y >= 48,
+        "content shifted by header, y=" + (content && content.y),
+      );
+    });
+    // --- RN P3: a11y tree + focus, responder, FX paint, LayoutAnimation --
+    {
+      const focusEvents = [];
+      const keyEvents = [];
+      renderer.update(
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          h(
+            "Pressable",
+            {
+              accessibilityRole: "button",
+              accessibilityLabel: "Save",
+              accessibilityHint: "Saves the file",
+              onFocus: () => focusEvents.push("focus:save"),
+              onPress: () => focusEvents.push("press:save"),
+              onBlur: () => focusEvents.push("blur:save"),
+              style: { width: 120, height: 44, backgroundColor: "#1f2937" },
+            },
+            h("Text", { style: { fontSize: 14, color: "#fff" } }, "Save"),
+          ),
+          h(
+            "View",
+            {
+              accessible: true,
+              accessibilityRole: "switch",
+              accessibilityLabel: "Wi-Fi",
+              accessibilityState: { checked: true },
+              tabIndex: 0,
+              onKeyDown: (e) => {
+                keyEvents.push(e.nativeEvent.key);
+                return true;
+              },
+              style: { width: 120, height: 44, backgroundColor: "#111827" },
+            },
+            h("Text", { style: { fontSize: 14, color: "#fff" } }, "Wi-Fi on"),
+          ),
+          h("View", {
+            accessibilityElementsHidden: true,
+            style: { width: 50, height: 20, backgroundColor: "#000000" },
+          }),
+        ),
+      );
+      check("P3 a11y tree: roles/labels/state, hidden pruned", () => {
+        const tree = renderer.getAccessibilityTree();
+        const flat = [];
+        const walk = (nodes) =>
+          nodes.forEach((n) => {
+            flat.push(n);
+            walk(n.children);
+          });
+        walk(tree);
+        const save = flat.find((n) => n.label === "Save");
+        const wifi = flat.find((n) => n.label === "Wi-Fi");
+        assert.ok(
+          save &&
+            save.role === "button" &&
+            save.hint === "Saves the file" &&
+            save.focusable,
+        );
+        assert.ok(
+          wifi && wifi.role === "switch" && wifi.state.checked === true && wifi.focusable,
+        );
+        assert.ok(!flat.some((n) => n.bounds.width === 50), "hidden node pruned");
+        assert.ok(save.bounds.width === 120, "bounds absolute");
+      });
+      check("P3 focus traversal fires onFocus/onBlur, onKeyDown consumes", () => {
+        focusEvents.length = 0;
+        Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Save
+        assert.deepEqual(focusEvents, ["focus:save"]);
+        Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Wi-Fi
+        assert.deepEqual(focusEvents, ["focus:save", "blur:save"]);
+        Sevyn._handlers.key({ key: 57, pressed: true, char: " " }); // Space
+        assert.deepEqual(keyEvents, ["Space"]);
+      });
+      check("P3 setAccessibilityFocus by tag", () => {
+        const tree = renderer.getAccessibilityTree();
+        const flat = [];
+        const walk = (nodes) =>
+          nodes.forEach((n) => {
+            flat.push(n);
+            walk(n.children);
+          });
+        walk(tree);
+        const save = flat.find((n) => n.label === "Save");
+        assert.equal(renderer.setAccessibilityFocus(save.tag), true);
+        assert.equal(renderer._focusedInstance().yogaId, save.tag);
+      });
+      check("Track P reader traversal + activate in renderer", () => {
+        assert.equal(renderer.getAccessibilityFocus().label, "Save");
+        assert.equal(renderer.moveAccessibilityFocus(1).label, "Wi-Fi");
+        assert.equal(renderer.moveAccessibilityFocus(-1).label, "Save");
+        focusEvents.length = 0;
+        assert.equal(renderer.activateAccessibilityFocus(), true);
+        assert.deepEqual(focusEvents, ["press:save"]);
+      });
+      check("P3 Escape consults BackHandler before blur", () => {
+        let backs = 0;
+        renderer.setBackPressHandler(() => {
+          backs++;
+          return true;
+        });
+        Sevyn._handlers.key({ key: 1, pressed: true }); // Escape
+        assert.equal(backs, 1);
+        assert.ok(renderer._focusedInstance(), "focus kept when back consumed");
+        renderer.setBackPressHandler(null);
+      });
+      // Responder routing + PanResponder-shaped props
+      const responderEvents = [];
+      renderer.update(
+        h(
+          "View",
+          {
+            style: { width: 800, height: 600, backgroundColor: "#0b0b0f" },
+            onStartShouldSetResponder: () => {
+              responderEvents.push("parent-should");
+              return false;
+            },
+          },
+          h("View", {
+            onStartShouldSetResponder: () => true,
+            onResponderGrant: (e) => responderEvents.push("grant:" + e.nativeEvent.pageX),
+            onResponderMove: () => responderEvents.push("move"),
+            onResponderRelease: () => responderEvents.push("release"),
+            style: { width: 200, height: 200, backgroundColor: "#1f2937" },
+          }),
+        ),
+      );
+      check("P3 responder claim/grant/move/release", () => {
+        const hit = lastPresent().ops.find(
+          (o) => o.nodeId != null && o.nodeId >= 0 && o.w === 200,
+        );
+        assert.ok(hit, "responder hit rect emitted");
+        Sevyn._handlers.pointer({
+          type: "button",
+          x: 50,
+          y: 50,
+          button: 1,
+          pressed: true,
+          nodeId: hit.nodeId,
+        });
+        Sevyn._handlers.pointer({
+          type: "motion",
+          x: 80,
+          y: 60,
+          button: 1,
+          pressed: true,
+        });
+        Sevyn._handlers.pointer({
+          type: "button",
+          x: 80,
+          y: 60,
+          button: 1,
+          pressed: false,
+        });
+        assert.deepEqual(responderEvents, ["grant:50", "move", "release"]);
+      });
+      // FX paint: opacity + translate + scale reach ops
+      renderer.update(
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          h("View", {
+            style: {
+              width: 100,
+              height: 100,
+              backgroundColor: "#ff0000",
+              opacity: 0.5,
+              transform: [{ translateX: 30 }, { scale: 2 }],
+            },
+          }),
+        ),
+      );
+      check("P3 opacity/translate/scale stamp ops", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#ff0000",
+        );
+        assert.ok(op, "rect present");
+        assert.equal(op.opacity, 0.5);
+        assert.equal(op.x, 30);
+        assert.equal(op.scaleX, 2);
+        assert.equal(op.scaleY, 2);
+      });
+      // LayoutAnimation glide
+      const layoutTree = (left) =>
+        h(
+          "View",
+          {
+            style: {
+              width: 800,
+              height: 600,
+              flexDirection: "row",
+              backgroundColor: "#0b0b0f",
+            },
+          },
+          h("View", { style: { width: left, height: 100 } }),
+          h("View", {
+            style: { width: 100, height: 100, backgroundColor: "#00ff00" },
+          }),
+        );
+      renderer.update(layoutTree(0));
+      let layoutDone = false;
+      renderer.animateNextLayout(
+        { duration: 120, update: { type: "linear", property: "opacity" } },
+        () => {
+          layoutDone = true;
+        },
+      );
+      renderer.update(layoutTree(200));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      check("P3 LayoutAnimation glides moved view", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#00ff00",
+        );
+        assert.ok(op && op.x > 0 && op.x < 200, "mid-glide x=" + (op && op.x));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      check("P3 LayoutAnimation completes at target", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#00ff00",
+        );
+        assert.equal(op.x, 200);
+        assert.equal(layoutDone, true);
+      });
+    }
+  }
+
+  // Paper UIManager mount APIs paint through the real tree.
+  renderer.paperCreateView(7001, "RCTView", 1, {
+    style: { width: 200, height: 100, backgroundColor: "#123456" },
+  });
+  renderer.paperCreateView(7002, "RCTView", 1, {
+    style: { width: 40, height: 30, backgroundColor: "#abcdef" },
+  });
+  renderer.paperSetChildren(999999, [7001]);
+  renderer.paperSetChildren(7001, [7002]);
+  check("paper UIManager create/setChildren paints", () => {
+    assert.ok(lastPresent().ops.some((o) => o.type === "rect" && o.color === "#abcdef"));
+  });
+  let paperBox = null;
+  renderer.measureInstance(7002, (x, y, w, h, px, py) => {
+    paperBox = [x, y, w, h, px, py];
+  });
+  check("paper UIManager measure by tag", () =>
+    assert.deepEqual(paperBox.slice(2), [40, 30, 0, 0]),
+  );
+  renderer.paperUpdateView(7002, "RCTView", {
+    style: { width: 50, height: 30, backgroundColor: "#fedcba" },
+  });
+  check("paper UIManager updateView repaints", () => {
+    assert.ok(lastPresent().ops.some((o) => o.type === "rect" && o.color === "#fedcba"));
+  });
+  renderer.paperManageChildren(7001, [], [], [], [], [0]);
+  check("paper UIManager manageChildren remove", () => {
+    assert.ok(!renderer._paperInstancesByTag.has(7002));
+    assert.ok(!lastPresent().ops.some((o) => o.color === "#fedcba"));
+  });
+  // Paint-time dynamic/platform colours: same marker, scheme
+  // flip recolours on re-present with no style change.
+  {
+    const dynTree = () =>
+      h(
+        "View",
+        { style: { width: 200, height: 100 } },
+        h("View", {
+          style: {
+            width: 50,
+            height: 20,
+            backgroundColor: { dynamic: { light: "#12ab34", dark: "#0000ff" } },
+          },
+        }),
+        h("View", {
+          style: {
+            width: 50,
+            height: 20,
+            backgroundColor: { semantic: ["systemBlue"] },
+          },
+        }),
+      );
+    Sevyn.colorScheme = "light";
+    renderer.update(dynTree());
+    check("paint-time dynamic colour light", () => {
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#12ab34"),
+        "dynamic light painted",
+      );
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#007aff"),
+        "platform systemBlue light painted",
+      );
+    });
+    Sevyn.colorScheme = "dark";
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    renderer.update(dynTree());
+    check("paint-time dynamic colour dark after flip", () => {
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#0000ff"),
+        "dynamic dark painted",
+      );
+      assert.ok(
+        lastPresent().ops.some((o) => o.color === "#0a84ff"),
+        "platform systemBlue dark painted",
+      );
+    });
+    Sevyn.colorScheme = "light";
+  }
+
+    // Track R: LayoutAnimation delete ghost + create scale
+    {
+      const tree = (show) =>
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          show
+            ? h("View", {
+                style: { width: 100, height: 100, backgroundColor: "#123456" },
+              })
+            : null,
+        );
+      renderer.update(tree(true));
+      let deleteDone = false;
+      renderer.animateNextLayout(
+        { duration: 160, delete: { type: "linear", property: "opacity" } },
+        () => {
+          deleteDone = true;
+        },
+      );
+      renderer.update(tree(false));
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      check("Track R LayoutAnimation delete ghost fades", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#123456",
+        );
+        assert.ok(op, "ghost rect present mid-delete");
+        assert.ok(op.opacity < 1 && op.opacity > 0, "ghost opacity " + op.opacity);
+        assert.equal(op.nodeId, -1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      check("Track R LayoutAnimation delete ghost completes", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#123456",
+        );
+        assert.equal(op, undefined);
+        assert.equal(deleteDone, true);
+      });
+    }
+    // Track R: dashed border clipped to corner radii
+    {
+      renderer.update(
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          h("View", {
+            style: {
+              width: 120,
+              height: 80,
+              borderWidth: 3,
+              borderColor: "#ff00ff",
+              borderStyle: "dashed",
+              borderRadius: 20,
+            },
+          }),
+        ),
+      );
+      check("Track R dashed border corners clipped to radii", () => {
+        const ops = lastPresent().ops;
+        const clipAt = ops.findIndex(
+          (o) => o.type === "pushClip" && o.radius === 20 && o.w === 120,
+        );
+        const dashAt = ops.findIndex(
+          (o) => o.type === "rect" && o.color === "#ff00ff",
+        );
+        assert.ok(clipAt >= 0 && dashAt > clipAt, "clip before dash segments");
+        assert.ok(
+          ops.slice(dashAt).some((o) => o.type === "popClip"),
+          "popClip after dashes",
+        );
+      });
+    }
+    // Track R: I18nManager RTL reaches Yoga root direction
+    {
+      const dirs = [];
+      const origCalc = Sevyn.yogaCalculateLayout;
+      Sevyn.yogaCalculateLayout = function (id, w, hh, dir) {
+        dirs.push(dir);
+        return origCalc.call(Sevyn, id, w, hh);
+      };
+      Sevyn.setStatus("i18n.rtl", "1");
+      renderer.update(
+        h("View", { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } }),
+      );
+      Sevyn.setStatus("i18n.rtl", "0");
+      renderer.update(
+        h("View", { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } }),
+      );
+      Sevyn.yogaCalculateLayout = origCalc;
+      check("Track R i18n.rtl drives Yoga direction", () => {
+        assert.ok(dirs.includes("rtl"), "rtl passed: " + dirs.join(","));
+        assert.equal(dirs[dirs.length - 1], "ltr");
+      });
+    }
   console.log(`\n${passed} renderer checks passed`);
 })();

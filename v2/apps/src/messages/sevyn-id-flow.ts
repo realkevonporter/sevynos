@@ -1,12 +1,14 @@
 // SevynOS v2 — Sevyn ID login flow driver (PR 2).
 //
-// The shell-side OIDC flow, shared by the onboarding ID step (PR 3)
-// and the Settings Sevyn ID section (PR 4): run `sevyn id begin` to
-// build the authorize URL, hand the URL to the caller (which mounts
-// the Genesis WebView on it), capture the authorization response out
-// of the tab URL — the WebView's onNavigationStateChange first, a
-// `sevyn browser tabs` poll as the backup — close the tab, then run
-// `sevyn id exchange`.
+// The shell-side OIDC flow, shared by onboarding, Messages, and
+// Calls: run `sevyn id begin` to build the authorize URL, open it
+// as a PRIVATE tab in the SevynOS Browser (WPE/sevyn-webd — the
+// old Chromium popup is gone, no fallback), capture the
+// authorization response out of THAT tab's URL only (polled via
+// `sevyn web tabs`), close the private tab, then run
+// `sevyn id exchange`. The caller presents the Browser window
+// (Sevyn.launchApp("browser")); open-tab already made the private
+// auth tab the active one.
 //
 // The driver never sees a secret: the PKCE verifier lives in the
 // pending record (C only), the code goes straight from the tab URL
@@ -23,8 +25,10 @@
 
 export type SevynIdFlowState = "idle" | "loading" | "capturing" | "done" | "error";
 
-/** The navigation event the WebView reports (the driver's slice of
- *  the WebView's onNavigationStateChange payload — url + tabId). */
+/** A navigation report for the auth tab (url + tabId). The poll
+ *  is the primary capture signal now; this stays for callers that
+ *  observe the tab directly, and is ignored unless tabId matches
+ *  the private auth tab this flow opened. */
 export interface SevynIdNavState {
   url: string;
   tabId?: string | null;
@@ -39,7 +43,7 @@ export interface SevynIdFlowDeps {
    *  setTimeout, no setInterval; the poll self-reschedules). */
   setTimeoutFn?: (fn: () => void, ms: number) => unknown;
   clearTimeoutFn?: (timer: unknown) => void;
-  /** Tabs-poll interval in ms (default 1000 — DESIGN.md §2.2). */
+  /** Tabs-poll interval in ms (default 1000). */
   pollMs?: number;
   /** Fired on every state transition (the calling screen mirrors
    *  it into React state and reads the getters for detail). */
@@ -67,8 +71,8 @@ export interface SevynIdFlowDeps {
   parseExchange?: (out: string) => { handle: string; verified: boolean } | null;
 }
 
-// Default poll interval (DESIGN.md §2.2: `sevyn browser tabs`
-// every 1 s while waiting for the redirect).
+// Default poll interval (`sevyn web tabs` every 1 s while
+// waiting for the redirect).
 export const SEVYN_ID_POLL_MS = 1000;
 
 // Double-quote one CLI argument (the host's tokenizer strips the
@@ -162,18 +166,36 @@ export function defaultParseExchange(out: string): {
   return { handle: m[1], verified: m[2] === "1" };
 }
 
-/** "TAB <id>\t<title>\t<url>" lines from `browser tabs`
- *  (same shape as webview.js parseTabs). */
-export function parseTabs(out: string): { id: string; title: string; url: string }[] {
-  const tabs: { id: string; title: string; url: string }[] = [];
-  const lines = out.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.indexOf("TAB ") !== 0) continue;
-    const parts = line.slice(4).split("\t");
-    if (parts.length >= 3) tabs.push({ id: parts[0], title: parts[1], url: parts[2] });
+/** Tabs from `sevyn web tabs` JSON ({tabs:[{id,url,private}]}).
+ *  Malformed output yields no tabs — never a guessed capture. */
+export function parseWebTabs(
+  out: string,
+): { id: string; url: string; private: boolean }[] {
+  try {
+    const data = JSON.parse(out) as { tabs?: unknown };
+    if (!data || !Array.isArray(data.tabs)) return [];
+    const tabs: { id: string; url: string; private: boolean }[] = [];
+    for (const t of data.tabs as { id?: unknown; url?: unknown; private?: unknown }[]) {
+      if (t && typeof t.id === "string" && typeof t.url === "string") {
+        tabs.push({ id: t.id, url: t.url, private: t.private === true });
+      }
+    }
+    return tabs;
+  } catch {
+    return [];
   }
-  return tabs;
+}
+
+/** The tab id from `sevyn web open-tab` JSON ({tab:{id,…}}). */
+export function parseOpenedTabId(out: string): string | null {
+  try {
+    const data = JSON.parse(out) as { tab?: { id?: unknown } };
+    return data && data.tab && typeof data.tab.id === "string" && data.tab.id
+      ? data.tab.id
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 // A code/state that is safe to pass as one argv token: no
@@ -205,6 +227,7 @@ export class SevynIdFlow {
   private verifiedValue = false;
   private errorValue = "";
   private pollTimer: unknown = null;
+  private authTabIdValue = "";
 
   constructor(deps: SevynIdFlowDeps = {}) {
     this.execFn =
@@ -243,10 +266,17 @@ export class SevynIdFlow {
     return this.flowState;
   }
 
-  /** The authorize URL to mount the WebView on (set once `begin`
-   *  succeeds; empty before that). */
+  /** The authorize URL opened in the private Browser tab (set
+   *  once `begin` succeeds; empty before that). Never rendered
+   *  as text or logged by callers. */
   get authorizeUrl(): string {
     return this.authorizeUrlValue;
+  }
+
+  /** The private webd tab this flow opened (empty before start
+   *  and after capture/cancel closes it). */
+  get authTabId(): string {
+    return this.authTabIdValue;
   }
 
   /** The signed-in handle once the flow reaches "done". */
@@ -295,26 +325,54 @@ export class SevynIdFlow {
     this.authorizeUrlValue = url;
     this.redirectUriValue = redirect;
     this.issuedStateValue = state;
+    // Open the authorize page as a private Browser (WPE) tab.
+    // No Chromium fallback: if webd does not answer, say so
+    // honestly instead of silently using the old popup.
+    const opened = runCli(
+      this.execFn,
+      "sevyn web open-tab --private " + q(url),
+    );
+    const tabId = opened.code === 0 ? parseOpenedTabId(opened.out) : null;
+    if (!tabId) {
+      this.fail(
+        "Could not open the sign-in page — the Browser engine is not answering. Try again, or set up later.",
+      );
+      return;
+    }
+    this.authTabIdValue = tabId;
     this.setState("loading");
     this.schedulePoll();
   }
 
-  /** The WebView's onNavigationStateChange handler: the primary
-   *  capture signal. No-ops unless the flow is waiting. */
+  /** Direct navigation report for the auth tab. No-ops unless
+   *  the flow is waiting AND the report is for the private tab
+   *  this flow opened — a code from any other tab is never
+   *  captured. */
   onNavigationStateChange(nav: SevynIdNavState): void {
     if (this.flowState !== "loading") return;
-    if (!nav.url) return;
+    if (!nav.url || !this.authTabIdValue) return;
+    if (nav.tabId !== this.authTabIdValue) return;
     if (nav.url.indexOf(this.redirectUriValue) === 0) {
-      this.capture(nav.url, nav.tabId === undefined ? null : nav.tabId);
+      this.capture(nav.url);
     }
   }
 
-  /** Stop the flow (unmount): cancel the tabs poll. A flow that
-   *  already finished keeps its state — the caller already read
-   *  the result. */
+  /** Stop/cancel the flow (unmount or Cancel): cancel the poll
+   *  and close the private auth tab so no sign-in page (or its
+   *  session) is left behind. A flow that already finished keeps
+   *  its state — the caller already read the result. */
   stop(): void {
     this.clearPoll();
-    if (this.flowState === "loading") this.setState("idle");
+    if (this.flowState === "loading") {
+      this.closeAuthTab();
+      this.setState("idle");
+    }
+  }
+
+  private closeAuthTab(): void {
+    const tabId = this.authTabIdValue;
+    this.authTabIdValue = "";
+    if (tabId) runCli(this.execFn, "sevyn web close-tab " + q(tabId));
   }
 
   private schedulePoll(): void {
@@ -333,30 +391,38 @@ export class SevynIdFlow {
     }
   }
 
-  // Backup capture signal: poll `browser tabs` and match the
-  // callback prefix. Matches on URL presence, not title — the
-  // WebView's settle waits for a title, this poll must not (the
-  // callback page is a connection-refused error page, and whether
-  // it carries a title is the A2 probe's question, not this
-  // driver's assumption).
+  // Capture signal: poll `sevyn web tabs` and look at the
+  // private auth tab ONLY (by the id open-tab returned). A code
+  // in any other tab — even a callback-shaped URL — is ignored.
+  // Matches on URL presence, not title (the callback page is a
+  // connection-refused error page and may carry no title). If
+  // webd stops answering, keep waiting (the caller's Cancel is
+  // the exit); if the auth tab itself is gone from a successful
+  // listing, the user closed it — that is a cancel, said plainly.
   private pollTabs(): void {
     if (this.flowState !== "loading") return;
-    const res = runCli(this.execFn, "sevyn browser tabs");
+    const res = runCli(this.execFn, "sevyn web tabs");
     if (res.code === 0) {
-      const tabs = parseTabs(res.out);
+      const tabs = parseWebTabs(res.out);
+      let found = false;
       for (let i = 0; i < tabs.length; i++) {
+        if (tabs[i].id !== this.authTabIdValue) continue;
+        found = true;
         if (tabs[i].url.indexOf(this.redirectUriValue) === 0) {
-          this.capture(tabs[i].url, tabs[i].id);
+          this.capture(tabs[i].url);
           return;
         }
       }
+      if (!found && this.authTabIdValue) {
+        this.authTabIdValue = "";
+        this.fail("The sign-in tab was closed. Try again.");
+        return;
+      }
     }
-    // Still waiting — reschedule (only while loading; capture()
-    // moves the state on, so a captured poll never reschedules).
     if (this.flowState === "loading") this.schedulePoll();
   }
 
-  private capture(url: string, tabId: string | null): void {
+  private capture(url: string): void {
     if (this.flowState !== "loading") return;
     const parsed = parseCallback(url, this.redirectUriValue);
     if (!parsed || "error" in parsed) {
@@ -381,9 +447,10 @@ export class SevynIdFlow {
     }
     this.setState("capturing");
     this.clearPoll();
-    // The tab is done: close it (best effort — a close failure
-    // must not fail the sign-in; the tab is a dead error page).
-    if (tabId) runCli(this.execFn, "sevyn browser close " + tabId);
+    // The tab is done: close the private tab (best effort — a
+    // close failure must not fail the sign-in; the tab is a dead
+    // error page and private, so nothing persists either way).
+    this.closeAuthTab();
     const res = runCli(
       this.execFn,
       this.exchangeCmdValue + " " + q(parsed.code) + " " + q(parsed.state),
@@ -405,6 +472,9 @@ export class SevynIdFlow {
   private fail(message: string): void {
     this.errorValue = message;
     this.clearPoll();
+    // No leftover sign-in tab on any failure path (declined,
+    // mismatch, malformed, exchange rejected).
+    this.closeAuthTab();
     this.setState("error");
   }
 
@@ -427,5 +497,6 @@ export class SevynIdFlow {
     this.handleValue = "";
     this.verifiedValue = false;
     this.errorValue = "";
+    this.authTabIdValue = "";
   }
 }

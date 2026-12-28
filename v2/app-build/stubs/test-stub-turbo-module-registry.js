@@ -225,54 +225,119 @@ async function main() {
     });
     assert.deepEqual(sevyn._mapCalls[0], ["setCamera", 7, 17.98, -76.79, 12]);
   });
-  check("half-built SevynMaps falls back to the no-op Proxy", () => {
+  await checkAsync("half-built SevynMaps falls back to loud unsupported", async () => {
     globalThis.Sevyn = {
       getTurboModule: (name) =>
         name === "SevynMaps" ? { setCamera: () => true } : undefined,
     };
     const maps = registry.getEnforcing("SevynMaps");
-    // The Proxy answers every method with a no-op function; the
-    // half-built host object would have returned true above.
-    assert.equal(maps.setCamera(7, 0, 0, 0, 0, 0), undefined);
+    // Classified partial: method calls reject loudly, never fake
+    // success; the half-built host object would have returned true.
+    await assert.rejects(
+      () => maps.setCamera(7, 0, 0, 0, 0, 0),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+    );
     globalThis.Sevyn = sevyn;
   });
 
-  // --- without a host: the old no-op behaviour is preserved -------------
+  // --- ImageLoader: host probe primitives shaped into the spec --------
+  await checkAsync(
+    "ImageLoader getSize/prefetch/queryCache over host probe",
+    async () => {
+      let polls = 0;
+      const probeHeaders = [];
+      globalThis.Sevyn = {
+        getTurboModule: (name) =>
+          name === "ImageLoader"
+            ? {
+                startImageProbe: (uri, headers) => {
+                  probeHeaders.push(headers);
+                  return uri.includes("bad") ? 2 : 1;
+                },
+                pollImageProbe: (id) => {
+                  polls++;
+                  if (id === 2) return { state: "error", error: "decode failed" };
+                  return polls < 2
+                    ? { state: "pending" }
+                    : { state: "ok", width: 64, height: 48 };
+                },
+                imageCacheState: (uri) => (uri.includes("cached") ? "disk" : ""),
+              }
+            : undefined,
+      };
+      const loader = registry.getEnforcing("ImageLoader");
+      assert.deepEqual(await loader.getSize("file:///a.png"), [64, 48]);
+      assert.deepEqual(await loader.getSizeWithHeaders("file:///a.png", {}), {
+        width: 64,
+        height: 48,
+      });
+      assert.equal(await loader.prefetchImage("https://x.test/a.png"), true);
+      await loader.getSizeWithHeaders("https://x.test/a.png", {
+        Authorization: "Bearer test",
+      });
+      await loader.prefetchImage("https://x.test/b.png", { "X-Test": "1" });
+      assert.ok(
+        probeHeaders.some((h) => h && h.Authorization === "Bearer test"),
+        "getSizeWithHeaders forwards headers to host probe",
+      );
+      assert.ok(
+        probeHeaders.some((h) => h && h["X-Test"] === "1"),
+        "prefetchImage forwards headers to host probe",
+      );
+      await assert.rejects(() => loader.getSize("file:///bad.png"), /decode failed/);
+      assert.deepEqual(
+        await loader.queryCache(["https://x.test/cached.png", "file:///a.png"]),
+        { "https://x.test/cached.png": "disk" },
+      );
+      globalThis.Sevyn = sevyn;
+    },
+  );
+
+  // --- without a host: loud unsupported, never fake success (P0) --------
   delete globalThis.Sevyn;
-  check("no host: getEnforcing('Clipboard') still resolves", () => {
+  await checkAsync("no host: Clipboard in-process round-trip, warned", async () => {
     const noHost = registry.getEnforcing("Clipboard");
-    assert.equal(noHost.getString(), undefined);
-    assert.doesNotThrow(() => noHost.setString("hello"));
+    noHost.setString("hello");
+    assert.equal(await noHost.getString(), "hello");
   });
 
-  // --- old host (no getTurboModule): falls back to the no-op Proxy ------
+  // --- old host (no getTurboModule): loud unsupported -------------------
+  let oldClip = "";
   globalThis.Sevyn = {
-    clipboardRead: () => "",
-    clipboardWrite: () => true,
+    clipboardRead: () => oldClip,
+    clipboardWrite: (t) => {
+      oldClip = t;
+      return true;
+    },
   };
-  check("host without getTurboModule: falls back to the no-op Proxy", () => {
+  await checkAsync("host without getTurboModule: Clipboard host verbs", async () => {
     const oldHost = registry.getEnforcing("Clipboard");
-    assert.equal(oldHost.getString(), undefined);
-    assert.doesNotThrow(() => oldHost.setString("hello"));
+    oldHost.setString("hello");
+    assert.equal(await oldHost.getString(), "hello");
   });
 
-  // --- host that does not provide Clipboard: same fallback --------------
+  // --- host that does not provide Clipboard: in-process fallback --------
   globalThis.Sevyn = { getTurboModule: () => undefined };
-  check("host without Clipboard: falls back to the no-op Proxy", () => {
+  await checkAsync("host without Clipboard: in-process fallback", async () => {
     const missing = registry.getEnforcing("Clipboard");
-    assert.equal(missing.getString(), undefined);
+    missing.setString("fallback");
+    assert.equal(await missing.getString(), "fallback");
   });
 
   // --- other modules are untouched by the host lookup --------------------
   globalThis.Sevyn = sevyn;
-  check("other modules still get the no-op Proxy", () => {
+  check("classified partial keeps Dimensions; unclassified is null/throws", () => {
     const deviceInfo = registry.getEnforcing("NativeDeviceInfo");
     assert.equal(
       deviceInfo.getConstants().Dimensions.window.width,
       800,
       "Dimensions getConstants answer unchanged",
     );
-    assert.equal(registry.get("AnythingElse").foo(), undefined);
+    assert.equal(registry.get("AnythingElse"), null);
+    assert.throws(
+      () => registry.getEnforcing("AnythingElse"),
+      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED" && /unclassified/.test(e.message),
+    );
   });
 
   // --- Appearance: real module, light default, override honoured -------
@@ -297,6 +362,130 @@ async function main() {
     assert.equal(registry.get("Appearance").getColorScheme(), "dark");
     nativeModule.default.Appearance.setColorScheme("unspecified");
     assert.equal(nativeModule.default.Appearance.getColorScheme(), "light");
+  });
+
+  // --- SourceCode/ExceptionsManager: eager getEnforcing at load -------
+  // Vendored resolveAssetSource (via Image) and the fatal-error
+  // handler getEnforcing these at module load; loud-unsupported
+  // killed Tokrah build44 at startup with a double fault.
+  check("SourceCode getConstants scriptURL non-http", () => {
+    const sc = registry.getEnforcing("SourceCode");
+    const url = sc.getConstants().scriptURL;
+    assert.equal(typeof url, "string");
+    assert.ok(!/^https?:/.test(url), "no fake dev server: " + url);
+  });
+  check("ExceptionsManager reports without throwing", () => {
+    const em = registry.getEnforcing("ExceptionsManager");
+    em.reportException({
+      message: "boom",
+      stack: [{ methodName: "f", file: "a.js", lineNumber: 1, column: 2 }],
+      id: 1,
+      isFatal: true,
+    });
+    em.reportFatalException("boom", [], 2);
+    em.reportSoftException("soft", [], 3);
+    em.dismissRedbox();
+  });
+
+  // --- Eager-loud specs: NativePerformanceCxx et al. (build45) -------
+  // setUpPerformance getEnforcing()s NativePerformanceCxx before
+  // error handling; loud there silently killed Tokrah build45.
+  check("NativePerformanceCxx now/timeOrigin/mark/measure/entries", () => {
+    const perf = registry.getEnforcing("NativePerformanceCxx");
+    assert.equal(typeof perf.now(), "number");
+    assert.ok(perf.now() >= 0);
+    assert.equal(typeof perf.timeOrigin(), "number");
+    perf.clearMarks();
+    perf.clearMeasures();
+    perf.reportMark("tokrah-test-mark", perf.now());
+    perf.reportMeasure("tokrah-test-measure", 0, 5);
+    assert.equal(typeof perf.getMarkTime("tokrah-test-mark"), "number");
+    assert.equal(perf.getMarkTime("tokrah-test-absent"), null);
+    assert.ok(perf.getEntriesByName("tokrah-test-measure", 2)[0].duration === 5);
+    assert.ok(perf.getEntriesByType(1).length >= 1);
+    assert.deepEqual(perf.getSupportedPerformanceEntryTypes(), [1, 2]);
+    assert.deepEqual(perf.getEventCounts(), []);
+    assert.deepEqual(perf.getSimpleMemoryInfo(), {});
+    perf.clearMarks("tokrah-test-mark");
+    assert.equal(perf.getMarkTime("tokrah-test-mark"), null);
+  });
+  await checkAsync("NativePerformanceCxx observer buffered + live", async () => {
+    const perf = registry.getEnforcing("NativePerformanceCxx");
+    perf.reportMark("tokrah-buffered", perf.now());
+    let fired = 0;
+    const handle = perf.createObserver(() => {
+      fired++;
+    });
+    perf.observe(handle, { type: 1, buffered: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(fired >= 1, "buffered observer fired");
+    const records = perf.takeRecords(handle, true);
+    assert.ok(records.some((e) => e.name === "tokrah-buffered"));
+    perf.reportMark("tokrah-live", perf.now());
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(perf.takeRecords(handle, true).some((e) => e.name === "tokrah-live"));
+    assert.equal(perf.getDroppedEntriesCount(handle), 0);
+    perf.disconnect(handle);
+    perf.reportMark("tokrah-after-disconnect", perf.now());
+    assert.deepEqual(perf.takeRecords(handle, true), []);
+  });
+  await checkAsync("FileReaderModule readAsText/readAsDataURL", async () => {
+    const fr = registry.getEnforcing("FileReaderModule");
+    const bytes = new Uint8Array([104, 105]);
+    assert.equal(await fr.readAsText({ _bytes: bytes }, "utf-8"), "hi");
+    assert.equal(
+      await fr.readAsDataURL({ _bytes: bytes, type: "text/plain" }),
+      "data:text/plain;base64,aGk=",
+    );
+    await assert.rejects(
+      fr.readAsText({ blobId: "x", offset: 0, size: 2 }, "utf-8"),
+      /unsupported/i,
+    );
+  });
+  check("ImageStoreManager round-trip + unknown tag error", () => {
+    const store = registry.getEnforcing("ImageStoreManager");
+    let uri = null;
+    store.addImageFromBase64(
+      "aGk=",
+      (u) => {
+        uri = u;
+      },
+      (e) => assert.fail(e.message),
+    );
+    assert.ok(uri);
+    store.hasImageForTag(uri, (has) => assert.equal(has, true));
+    store.getBase64ForTag(
+      uri,
+      (b64) => assert.equal(b64, "aGk="),
+      (e) => assert.fail(e.message),
+    );
+    store.getBase64ForTag(
+      "sevyn-image-store://absent",
+      () => assert.fail("unknown tag must error"),
+      (e) => assert.ok(e.message),
+    );
+    store.removeImageForTag(uri);
+    store.hasImageForTag(uri, (has) => assert.equal(has, false));
+  });
+  await checkAsync("ImageEditingManager crop error is callback, not throw", async () => {
+    const editing = registry.getEnforcing("ImageEditingManager");
+    const message = await new Promise((resolve) => {
+      editing.cropImage(
+        "data:image/png;base64,aGk=",
+        { offset: { x: 0, y: 0 }, size: { width: 1, height: 1 } },
+        () => resolve("unexpected-success"),
+        (e) => resolve(String(e)),
+      );
+    });
+    assert.ok(message !== "unexpected-success", message);
+  });
+  check("SegmentFetcher callbacks loud error, never throws/fakes", () => {
+    const fetcher = registry.getEnforcing("SegmentFetcher");
+    let err = null;
+    fetcher.fetchSegment(7, {}, (e) => {
+      err = e;
+    });
+    assert.equal(err && err.code, "ERR_SEVYNOS_UNSUPPORTED");
   });
 
   console.log(`\n${passed} passed`);

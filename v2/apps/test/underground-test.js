@@ -1,0 +1,968 @@
+"use strict";
+// Unit tests for Sevyn Underground pure logic
+// (v2/apps/src/underground/game.ts): career/economy, race
+// creation + AI progress, drift scoring, drag, traffic,
+// scene instance bounds, net packing. Bundled with esbuild
+// like runner-test.js; the engine TS API comes from the
+// pinned tree (SEVYN_GAME_ENGINE_SRC overrides).
+// Run: node test/underground-test.js (from v2/apps)
+const assert = require("node:assert/strict");
+const esbuild = require("esbuild");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+let passed = 0;
+function check(name, fn) {
+  fn();
+  passed++;
+  console.log("ok - " + name);
+}
+
+const engineTree = execFileSync(
+  "sh",
+  [path.join(__dirname, "..", "..", "image", "fetch-game-engine.sh"), "tree"],
+  { encoding: "utf8" },
+).trim();
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sevyn-underground-test-"));
+const entry = path.join(tmpDir, "entry.mjs");
+const bundle = path.join(tmpDir, "bundle.cjs");
+fs.writeFileSync(
+  entry,
+  "export * as game from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "underground", "game.ts")) +
+    ";\nexport * as hartford from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "underground", "hartford.ts")) +
+    ";\nexport * as eng from " +
+    JSON.stringify(path.join(engineTree, "ts", "engine.ts")) +
+    ";\n",
+);
+esbuild.buildSync({
+  entryPoints: [entry],
+  bundle: true,
+  format: "cjs",
+  platform: "node",
+  outfile: bundle,
+  logLevel: "silent",
+  alias: {
+    "@sevynos/game-engine": path.join(engineTree, "ts", "engine.ts"),
+  },
+});
+const { game, hartford, eng } = require(bundle);
+
+const city = eng.generateCity();
+const boxIndex = new game.BoxIndex(eng.cityCollisionBoxes(city));
+const boxesNear = (x, z) => boxIndex.near(x, z);
+const idle = {
+  steer: 0,
+  throttle: 0,
+  brake: 0,
+  handbrake: false,
+  nitro: false,
+  shiftUp: false,
+  shiftDown: false,
+};
+const full = { ...idle, throttle: 1 };
+
+function stepSeconds(state, seconds, input) {
+  const steps = Math.round(seconds / (1 / 60));
+  let last = null;
+  for (let i = 0; i < steps; i++) {
+    last = game.stepRace(state, city, input, 1 / 60, boxesNear);
+  }
+  return last;
+}
+
+// --- career / economy ------------------------------------------------
+check("career: starts with hatch + 1500 credits, level 1", () => {
+  const career = game.newCareer();
+  assert.equal(career.cash, 1500);
+  assert.equal(career.currentCar, "hatch");
+  assert.deepEqual(career.ownedCars, ["hatch"]);
+  assert.equal(game.careerLevel(career), 1);
+});
+
+check("career: buy car respects cash, equips on buy", () => {
+  const career = game.newCareer();
+  assert.match(game.buyCar(career, "coupe"), /credits/);
+  career.cash = 20000;
+  assert.equal(game.buyCar(career, "coupe"), null);
+  assert.equal(career.currentCar, "coupe");
+  assert.equal(career.cash, 20000 - 8500);
+  // Re-equipping an owned car is free.
+  assert.equal(game.buyCar(career, "hatch"), null);
+  assert.equal(career.cash, 20000 - 8500);
+});
+
+check("career: upgrades cost, cap at tier 3, change spec", () => {
+  const career = game.newCareer();
+  career.cash = 100000;
+  const before = game.applyUpgrades(
+    game.carById("hatch"),
+    game.setupFor(career, "hatch"),
+  );
+  assert.equal(game.buyUpgrade(career, "engine"), null);
+  assert.equal(game.buyUpgrade(career, "engine"), null);
+  assert.equal(game.buyUpgrade(career, "engine"), null);
+  assert.match(game.buyUpgrade(career, "engine"), /max/);
+  const after = game.applyUpgrades(
+    game.carById("hatch"),
+    game.setupFor(career, "hatch"),
+  );
+  assert.ok(after.engineAccel > before.engineAccel);
+  assert.ok(after.topSpeedScale > before.topSpeedScale);
+});
+
+check("career: save roundtrip + bad data rejected", () => {
+  const career = game.newCareer();
+  career.cash = 4321;
+  career.rep = 500;
+  career.shards = [1, 4, 9];
+  career.eventBest = { "neon-circuit": 1 };
+  const loaded = game.deserializeCareer(game.serializeCareer(career));
+  assert.equal(loaded.cash, 4321);
+  assert.equal(loaded.rep, 500);
+  assert.deepEqual(loaded.shards, [1, 4, 9]);
+  assert.equal(loaded.eventBest["neon-circuit"], 1);
+  assert.equal(game.deserializeCareer("not-a-save"), null);
+  assert.equal(game.deserializeCareer(""), null);
+});
+
+check("events: 8 events, all four modes, level gates rise", () => {
+  assert.equal(game.EVENTS.length, 8);
+  const modes = new Set(game.EVENTS.map((e) => e.mode));
+  assert.deepEqual([...modes].sort(), ["circuit", "drag", "drift", "sprint"]);
+  assert.ok(game.EVENTS.every((e) => e.reward > 0));
+});
+
+// --- races -------------------------------------------------------------
+check("circuit: grid + countdown, AI makes progress", () => {
+  const career = game.newCareer();
+  const race = game.createRace(game.EVENTS[0], career);
+  assert.equal(race.racers.length, 6);
+  assert.equal(race.phase, "countdown");
+  assert.ok(race.traffic.length > 0);
+  stepSeconds(race, 4, idle);
+  assert.equal(race.phase, "racing");
+  const ai = race.racers.find((r) => !r.isPlayer);
+  const startProgress = game.racerProgress(race, ai);
+  stepSeconds(race, 20, idle);
+  assert.ok(
+    game.racerProgress(race, ai) > startProgress + 2,
+    "AI should advance gates/laps",
+  );
+  assert.ok(eng.vehicleSpeed(ai.vehicle) > 5, "AI should be moving");
+});
+
+check("circuit: player throttle moves the car", () => {
+  const career = game.newCareer();
+  const race = game.createRace(game.EVENTS[0], career);
+  stepSeconds(race, 4, full);
+  stepSeconds(race, 5, full);
+  const player = game.playerRacer(race);
+  assert.ok(eng.vehicleSpeed(player.vehicle) > 15);
+});
+
+check("drift: handbrake slide banks score", () => {
+  const career = game.newCareer();
+  const event = game.EVENTS.find((e) => e.mode === "drift");
+  const race = game.createRace(event, career);
+  stepSeconds(race, 4, full);
+  const player = game.playerRacer(race);
+  // Put the car at speed in the plaza, then yank the handbrake.
+  player.vehicle.vx = Math.sin(player.vehicle.heading) * 24;
+  player.vehicle.vz = Math.cos(player.vehicle.heading) * 24;
+  let sawDrift = false;
+  for (let i = 0; i < 60 * 6; i++) {
+    const input = {
+      ...full,
+      steer: i < 40 ? 1 : -0.6,
+      handbrake: i < 50,
+    };
+    game.stepRace(race, city, input, 1 / 60, boxesNear);
+    if (player.vehicle.drifting) sawDrift = true;
+  }
+  assert.ok(sawDrift, "vehicle should register drifting");
+  assert.ok(
+    race.driftScore + race.driftChain > 0,
+    "drift chain/score should accumulate",
+  );
+});
+
+check("drag: full throttle + shifts finishes the strip", () => {
+  const career = game.newCareer();
+  career.cash = 50000;
+  game.buyCar(career, "coupe");
+  const event = game.EVENTS.find((e) => e.id === "south-drag");
+  const race = game.createRace(event, career);
+  // Rev during countdown, then launch and shift at redline.
+  stepSeconds(race, 3.4, full);
+  const player = game.playerRacer(race);
+  for (let i = 0; i < 60 * 40 && !player.finished; i++) {
+    const input = {
+      ...full,
+      nitro: player.vehicle.gear >= 3,
+      shiftUp: player.vehicle.rpm > 7000,
+    };
+    game.stepRace(race, city, input, 1 / 60, boxesNear);
+  }
+  assert.ok(player.finished, "player should finish the drag strip");
+  assert.ok(player.finishTime > 5 && player.finishTime < 40);
+});
+
+check("result: payout scales with position, rep + best recorded", () => {
+  const career = game.newCareer();
+  const race = game.createRace(game.EVENTS[0], career);
+  const player = game.playerRacer(race);
+  player.finished = true;
+  player.finishTime = 100;
+  player.lap = race.event.laps;
+  for (const r of race.racers) {
+    if (!r.isPlayer) {
+      r.finished = true;
+      r.finishTime = 110;
+      r.lap = race.event.laps;
+    }
+  }
+  const cashBefore = career.cash;
+  const result = game.applyRaceResult(race, career);
+  assert.equal(result.position, 1);
+  assert.equal(result.won, true);
+  assert.equal(result.cash, race.event.reward);
+  assert.equal(career.cash, cashBefore + race.event.reward);
+  assert.equal(career.wins, 1);
+  assert.equal(career.eventBest[race.event.id], 1);
+});
+
+// --- free roam / traffic ----------------------------------------------
+check("roam: drives, traffic moves, reset lands on road", () => {
+  const career = game.newCareer();
+  const roam = game.createRoam(career, city);
+  assert.equal(roam.traffic.length, 10);
+  const t0 = { x: roam.traffic[0].vehicle.x, z: roam.traffic[0].vehicle.z };
+  for (let i = 0; i < 60 * 8; i++) {
+    game.stepRoam(roam, city, full, 1 / 60, boxesNear);
+  }
+  assert.ok(eng.vehicleSpeed(roam.vehicle) > 8);
+  const moved = Math.hypot(
+    roam.traffic[0].vehicle.x - t0.x,
+    roam.traffic[0].vehicle.z - t0.z,
+  );
+  assert.ok(moved > 5, "traffic should drive its lane");
+  roam.vehicle.x = 30;
+  roam.vehicle.z = 30;
+  game.resetToRoad(roam.vehicle);
+  assert.ok(eng.cityOnRoad(roam.vehicle.x, roam.vehicle.z));
+});
+
+// --- scene --------------------------------------------------------------
+check("scene: static city instances bounded + under caps", () => {
+  const instances = game.buildStaticInstances(city, 0, 0);
+  assert.ok(instances.length > 150, "city should be dense");
+  assert.ok(
+    instances.length <= 700,
+    `static instances ${instances.length} must leave room under the 900 cap`,
+  );
+  const models = new Set(instances.map((i) => i.model));
+  assert.ok([...models].some((m) => m.includes("building-")));
+  assert.ok([...models].some((m) => m.includes("road.glb")));
+  assert.ok([...models].some((m) => m.includes("streetlight.glb")));
+});
+
+check("scene: car instances carry paint/neon slots + wheels", () => {
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "hatch");
+  setup.paint = 3;
+  setup.neon = 1;
+  setup.spoiler = 2;
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const instances = game.carInstances(vehicle, {
+    car: game.carById("hatch"),
+    setup,
+  });
+  // body + 4 wheels + 4 glow cones (head/tail) + spoiler
+  assert.equal(instances.length, 10);
+  assert.ok(
+    instances.filter((i) => i.model.includes("glow-cone.glb")).length === 4,
+    "headlight/taillight glow cones",
+  );
+  assert.deepEqual(instances[0].paint, game.PAINTS[3].rgb);
+  assert.deepEqual(instances[0].neon, game.NEONS[1].rgb);
+  assert.ok(instances[0].model.includes("car-hatch.glb"));
+  assert.ok(instances[9].model.includes("spoiler-1.glb"));
+});
+
+check("scene: night lights + sky quads", () => {
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const lights = game.nightLights(city, vehicle);
+  assert.ok(lights.points.length > 0 && lights.points.length <= 8);
+  // 5 nearest streetlight spots + 2 headlight spots (cap 8).
+  assert.equal(lights.spots.length, 7);
+  assert.ok(lights.spots.length <= 8, "spot budget respected");
+  const quads = game.nightSkyQuads(1280, 720);
+  assert.equal(quads[0].material, eng.Material.NightSky);
+});
+
+check("realism: wet atmosphere, props, rain + spray", () => {
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const wet = game.nightLights(city, vehicle, 12.3, 1);
+  assert.equal(wet.wetness, 0.92);
+  assert.equal(wet.bloom, 0.55);
+  assert.ok(wet.fog.density > 0 && wet.fog.density < 0.02);
+  assert.equal(wet.time, 12.3);
+  assert.ok(wet.points.length <= 8, "point budget respected");
+  const dry = game.nightLights(city, vehicle, 0, 0);
+  assert.equal(dry.wetness, 0);
+  assert.equal(dry.bloom, 0);
+  // 1.4.0 explicit wet-night wiring (tier 1 default).
+  assert.equal(wet.quality.tier, 1);
+  assert.equal(wet.quality.spotShadowCount, 4);
+  assert.equal(wet.adaptive.enabled, true);
+  assert.equal(wet.adaptive.drs, true);
+  assert.equal(wet.adaptive.targetMs, 33.3);
+  assert.equal(wet.groundY, 0);
+  assert.equal(wet.clearcoat.amount, 0.85);
+  assert.ok(wet.clearcoat.roughness > 0 && wet.clearcoat.roughness < 0.2);
+  assert.equal(wet.exposure, 1.15);
+  assert.ok(wet.fog.heightFalloff > 0, "height fog on");
+  assert.equal(wet.planar.enabled, true);
+  assert.ok(wet.volumetric.strength > 0);
+  assert.equal(wet.motionBlurShutter, 0.5);
+  assert.equal(game.nightLights(city, vehicle, 0, 1, 42).frameIndex, 42);
+  // Tier 0 dry: planar/wet off, tier preset sent, still adaptive.
+  assert.equal(dry.quality.tier, 0);
+  assert.equal(dry.planar.enabled, false);
+  assert.equal(dry.adaptive.enabled, true);
+  // Tier 2 high.
+  const high = game.nightLights(city, vehicle, 0, 2);
+  assert.equal(high.quality.tier, 2);
+  assert.equal(high.quality.spotShadowCount, 8);
+  assert.equal(high.wetness, 0.92);
+  // Static scene carries the realism props + skyline.
+  const instances = game.buildStaticInstances(city, 0, 0);
+  const models = instances.map((i) => i.model);
+  for (const prop of [
+    "skyline.glb",
+    "traffic-light.glb",
+    "storefront.glb",
+    "bench.glb",
+    "planter.glb",
+  ]) {
+    assert.ok(models.some((m) => m.includes(prop)), `static scene has ${prop}`);
+  }
+  assert.ok(instances.length < 900, `static draw count sane: ${instances.length}`);
+  // Rain + spray honour the quality toggle.
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 1).length, 140);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 2).length, 240);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 0).length, 0);
+  vehicle.vz = 24;
+  assert.ok(game.sprayQuads(vehicle, 1280, 720, 1.0, 1).length > 10);
+  assert.equal(game.sprayQuads(vehicle, 1280, 720, 1.0, 0).length, 0);
+  // Career default is wet quality on; old saves backfill it.
+  assert.equal(game.newCareer().wetQuality, 1);
+});
+
+check("buildings: facade styles x height tiers, no window smear", () => {
+  // City uses all six facade styles.
+  const styles = new Set(city.buildings.map((b) => b.variant));
+  assert.equal(styles.size, 6, `facade styles placed: ${[...styles]}`);
+  // Tier scale stays near 1 across the city height range.
+  for (let h = 11; h <= 68; h += 0.5) {
+    const tier = eng.buildingTierForHeight(h);
+    const scale = h / eng.buildingAuthoredHeight(tier);
+    assert.ok(scale > 0.7 && scale < 1.32, `height ${h} scale ${scale}`);
+  }
+  // Static scene references style/tier building models only,
+  // with Y-scale near 1 and both facings present.
+  const instances = game.buildStaticInstances(city, 0, 0);
+  const buildings = instances.filter((i) => i.model.includes("building-"));
+  assert.ok(buildings.length > 40, `buildings streamed: ${buildings.length}`);
+  for (const b of buildings) {
+    assert.ok(/building-[0-5]-[0-3]\.glb$/.test(b.model), b.model);
+    assert.ok(b.scale3[1] > 0.7 && b.scale3[1] < 1.32, `scaleY ${b.scale3[1]}`);
+  }
+  const facings = new Set(buildings.map((b) => Math.round((b.rotY || 0) * 10)));
+  assert.ok(facings.size >= 2, "both building facings present");
+  const tierModels = new Set(buildings.map((b) => b.model));
+  assert.ok(tierModels.size >= 10, `style/tier variety: ${tierModels.size}`);
+  // Quality 0 shrinks the prop stream but keeps buildings.
+  const fast = game.buildStaticInstances(city, 0, 0, 0);
+  assert.ok(fast.length < instances.length, "quality 0 fewer instances");
+  assert.equal(
+    fast.filter((i) => i.model.includes("building-")).length,
+    buildings.length,
+    "quality 0 keeps every building",
+  );
+  // Engine model list covers every streamed model file.
+  assert.equal(eng.UNDERGROUND_MODELS.length, 58);
+});
+
+// --- 1.4.0 quality tier / adaptive profile / prev / LOD / shadows --------
+check("quality: wetQuality maps to tier, default tier 1", () => {
+  assert.equal(game.qualityTier(undefined), 1);
+  assert.equal(game.qualityTier(0), 0);
+  assert.equal(game.qualityTier(1), 1);
+  assert.equal(game.qualityTier(2), 2);
+  assert.equal(game.qualityTier(9), 2);
+  assert.equal(game.newCareer().wetQuality, 1);
+  assert.equal(game.GAME_VERSION, "1.11.4");
+  assert.equal(game.ENGINE_VERSION, "0.14.0");
+});
+
+check("adaptive profile: key covers every component, change invalidates", () => {
+  const career = game.newCareer();
+  const base = {
+    hardware: "GF65 GPU|Discrete|Vulkan|gpu",
+    gameVersion: game.GAME_VERSION,
+    engineVersion: game.ENGINE_VERSION,
+    driver: "unknown",
+    resolution: "1920x1080",
+    refreshRate: "unknown",
+    hdr: "unknown",
+    vrr: "unknown",
+  };
+  const first = game.resolveAdaptiveProfile(career, base);
+  assert.equal(first.cacheHit, false);
+  assert.equal(first.profile.benchmarked, false);
+  assert.equal(first.profile.tier, 1);
+  // Same components: cache hit, benchmark records + persists.
+  assert.equal(game.resolveAdaptiveProfile(career, base).cacheHit, true);
+  const sample = {
+    effectiveQuality: { tier: 1, renderScale: 0.85, spotShadowCount: 2 },
+    frameMsEma: 21.5,
+  };
+  assert.equal(game.recordAdaptiveBenchmark(career, base, sample), true);
+  assert.equal(career.adaptiveProfile.benchmarked, true);
+  assert.equal(career.adaptiveProfile.effectiveQuality.renderScale, 0.85);
+  // Identical sample again: no material change (no re-save churn).
+  assert.equal(game.recordAdaptiveBenchmark(career, base, sample), false);
+  // Every single component change invalidates + re-benchmarks.
+  for (const change of [
+    { hardware: "Other GPU|Integrated|Vulkan|gpu" },
+    { gameVersion: "1.4.1" },
+    { engineVersion: "0.13.0" },
+    { driver: "i915 6.8.0" },
+    { resolution: "2560x1440" },
+    { refreshRate: "144000mhz" },
+    { hdr: "hdr:pq:1000:on" },
+    { vrr: "vrr:48-144:on" },
+  ]) {
+    const changed = { ...base, ...change };
+    assert.notEqual(
+      game.adaptiveProfileKey(changed),
+      game.adaptiveProfileKey(base),
+      JSON.stringify(change),
+    );
+    const resolved = game.resolveAdaptiveProfile(career, changed);
+    assert.equal(resolved.cacheHit, false, JSON.stringify(change));
+    assert.equal(resolved.profile.benchmarked, false);
+    assert.equal(resolved.profile.effectiveQuality, null);
+    // Restore the base profile for the next component.
+    game.resolveAdaptiveProfile(career, base);
+    game.recordAdaptiveBenchmark(career, base, sample);
+  }
+  // A stale sample for other components never records.
+  assert.equal(
+    game.recordAdaptiveBenchmark(
+      career,
+      { ...base, resolution: "1280x720" },
+      sample,
+    ),
+    false,
+  );
+  // Ceiling-tier change re-benchmarks under the same key.
+  career.wetQuality = 2;
+  const retiered = game.resolveAdaptiveProfile(career, base);
+  assert.equal(retiered.cacheHit, false);
+  assert.equal(retiered.profile.tier, 2);
+  // Profile survives the career save roundtrip.
+  const loaded = game.deserializeCareer(game.serializeCareer(career));
+  assert.equal(loaded.adaptiveProfile.key, career.adaptiveProfile.key);
+  assert.deepEqual(loaded.adaptiveProfile.components, base);
+});
+
+check("display-status: driver/refresh/HDR/VRR parse + DRS target", () => {
+  const info = game.displayProfileInfo(
+    JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "display-status",
+      outputs: [
+        {
+          name: "HDMI-A-1",
+          primary: false,
+          enabled: true,
+          refresh: 60,
+          refresh_mhz: 60000,
+          hdr_capable: false,
+          vrr_supported: false,
+        },
+        {
+          name: "eDP-1",
+          primary: true,
+          enabled: true,
+          refresh: 59,
+          refresh_mhz: 59940,
+          hdr_capable: true,
+          hdr_signalled: true,
+          hdr_peak_luminance: 1000,
+          hdr_eotfs: ["pq"],
+          vrr_supported: true,
+          vrr_enabled: true,
+          vrr_min_hz: 48,
+          vrr_max_hz: 144,
+          driver: { name: "i915", version: "6.8.0", date: "20240101" },
+        },
+      ],
+    }),
+  );
+  assert.equal(info.driver, "i915 6.8.0");
+  assert.equal(info.refreshRate, "59940mhz");
+  assert.equal(info.refreshMhz, 59940);
+  assert.equal(info.hdr, "hdr:pq:1000:on");
+  assert.equal(info.vrr, "vrr:48-144:on");
+  // Absent/malformed data keys honest, never guessed.
+  for (const bad of ["", "not json", "{}", '{"outputs":[]}']) {
+    const unknown = game.displayProfileInfo(bad);
+    assert.equal(unknown.driver, "unknown");
+    assert.equal(unknown.refreshRate, "unknown");
+    assert.equal(unknown.hdr, "unknown");
+    assert.equal(unknown.vrr, "unknown");
+    assert.equal(unknown.refreshMhz, null);
+  }
+  const sdr = game.displayProfileInfo(
+    '{"outputs":[{"primary":true,"enabled":true,"refresh":60,' +
+      '"hdr_capable":false,"vrr_supported":false}]}',
+  );
+  assert.equal(sdr.hdr, "sdr");
+  assert.equal(sdr.vrr, "fixed");
+  assert.equal(sdr.refreshRate, "60hz");
+  // DRS target: half-refresh, clamped to the shipped range.
+  assert.equal(game.drsTargetMs(null), 33.3);
+  assert.equal(game.drsTargetMs(60000), 33.3);
+  assert.equal(game.drsTargetMs(59940), 33.3);
+  assert.equal(game.drsTargetMs(120000), 16.7);
+  assert.equal(game.drsTargetMs(90000), 22.2);
+  assert.equal(game.drsTargetMs(240000), 16.7);
+  assert.equal(game.drsTargetMs(30000), 33.3);
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const fast = game.nightLights(city, vehicle, 0, 1, 7, 16.7);
+  assert.equal(fast.adaptive.targetMs, 16.7);
+  assert.equal(fast.adaptive.drs, true);
+  assert.equal(fast.planar.budgetMs, 16.7);
+});
+
+check("prev transforms: cars carry prevPos/prevRot, teleport drops prev", () => {
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "hatch");
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const visual = { car: game.carById("hatch"), setup };
+  // First frame: no prev anywhere.
+  const first = game.carInstances(vehicle, visual);
+  assert.ok(first.every((i) => i.prevPos === undefined));
+  const prev = game.vehiclePose(vehicle);
+  vehicle.x = 1.5;
+  vehicle.z = 3;
+  vehicle.heading = 0.2;
+  vehicle.wheelSpin = 2.4;
+  const next = game.carInstances(vehicle, visual, { prev });
+  assert.ok(next.every((i) => Array.isArray(i.prevPos)));
+  assert.deepEqual(next[0].prevPos, [0, vehicle.y - 0.42, 0]);
+  assert.equal(next[0].prevRotY, 0);
+  assert.ok(next[0].prevRotX === 0); // -0 ok
+  assert.ok(next[0].prevRotZ === 0);
+  // Wheels carry prev spin; body prev differs from current pos.
+  assert.equal(next[1].prevRotX, 0);
+  assert.notDeepEqual(next[0].prevPos, next[0].pos);
+  // Teleport (>8 m): prev dropped, no cross-city smear.
+  vehicle.x = 200;
+  const teleported = game.carInstances(vehicle, visual, { prev });
+  assert.ok(teleported.every((i) => i.prevPos === undefined));
+  // Net car prev passthrough.
+  const remote = {
+    x: 10, y: 0.42, z: -20, heading: 0.5, speed: 12,
+    carIndex: 0, paint: 1, neon: 0, progress: 0,
+  };
+  const ghost = game.netCarInstances(remote, {
+    prev: game.netCarPose({ ...remote, z: -23 }),
+  });
+  assert.ok(ghost[0].prevPos && ghost[0].prevPos[2] === -23);
+});
+
+check("lod: distance pick hero/lod1/lod2 for body + wheels", () => {
+  assert.equal(game.carLodForDistance(undefined), 0);
+  assert.equal(game.carLodForDistance(10), 0);
+  assert.equal(game.carLodForDistance(45), 0);
+  assert.equal(game.carLodForDistance(46), 1);
+  assert.equal(game.carLodForDistance(110), 1);
+  assert.equal(game.carLodForDistance(111), 2);
+  assert.equal(game.lodModelFile("car-hatch.glb", 0), "car-hatch.glb");
+  assert.equal(game.lodModelFile("car-hatch.glb", 1), "car-hatch-lod1.glb");
+  assert.equal(game.lodModelFile("wheel-2.glb", 2), "wheel-2-lod2.glb");
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "coupe");
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  const visual = { car: game.carById("coupe"), setup };
+  const near = game.carInstances(vehicle, visual, { lodDistance: 20 });
+  assert.ok(near[0].model.includes("car-coupe.glb"));
+  assert.ok(near[1].model.includes("wheel-"));
+  assert.ok(!near[1].model.includes("-lod"));
+  const mid = game.carInstances(vehicle, visual, { lodDistance: 80 });
+  assert.ok(mid[0].model.includes("car-coupe-lod1.glb"));
+  assert.ok(mid[1].model.includes("-lod1.glb"));
+  const far = game.carInstances(vehicle, visual, { lodDistance: 300 });
+  assert.ok(far[0].model.includes("car-coupe-lod2.glb"));
+  assert.ok(far[1].model.includes("-lod2.glb"));
+});
+
+check("shadows: spot plan sums to tier budget, nearest lamps re-picked", () => {
+  for (const [tier, budget] of [[0, 2], [1, 4], [2, 8]]) {
+    const plan = game.shadowSpotPlan(tier);
+    assert.equal(plan.streetlights + plan.headlights, budget);
+    assert.equal(
+      budget,
+      eng.renderQualityForTier(tier).spotShadowCount,
+    );
+    const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+    const lights = game.nightLights(city, vehicle, 0, tier);
+    const shadowSpots = lights.spots.filter((s) => s.shadow);
+    assert.equal(shadowSpots.length, budget, `tier ${tier}`);
+    // Shadow spots lead the list (daemon maps first N flagged).
+    assert.ok(
+      lights.spots.slice(0, budget).every((s) => s.shadow),
+      `tier ${tier} shadow spots first`,
+    );
+    // Headlight shadow always present (warm-white spot).
+    assert.ok(
+      shadowSpots.some((s) => s.color[0] === 1 && s.color[1] === 0.95),
+      `tier ${tier} headlight shadow`,
+    );
+    if (plan.streetlights > 0) {
+      // Shadow streetlights are the nearest lamps to the car.
+      const nearest = [...city.streetlights].sort(
+        (a, b) =>
+          Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z),
+      )[0];
+      assert.ok(
+        shadowSpots.some(
+          (s) => s.pos[0] === nearest.x && s.pos[2] === nearest.z,
+        ),
+        `tier ${tier} nearest streetlight casts`,
+      );
+    }
+  }
+  // Moving the car re-picks: shadow lamp follows the car.
+  const lamp = city.streetlights[city.streetlights.length - 1];
+  const vehicle = eng.newVehicle(lamp.x + 3, lamp.z + 3, 0, eng.STOCK_VEHICLE_SPEC);
+  const lights = game.nightLights(city, vehicle, 0, 1);
+  assert.ok(
+    lights.spots.some(
+      (s) => s.shadow && s.pos[0] === lamp.x && s.pos[2] === lamp.z,
+    ),
+    "shadow streetlight re-picked near moved car",
+  );
+});
+
+check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
+  const rig = {
+    spots: [
+      { pos: [0, 1, 2], dir: [0, 0, 1] },
+      { pos: [1, 1, 2], dir: [0, 0, 1] },
+    ],
+    fog: { color: [0.03, 0.045, 0.095], density: 0.0042 },
+    wetness: 0.92,
+    bloom: 0.55,
+  };
+  const out = game.applyRealismLights(rig, {
+    tier: 2,
+    frameIndex: 7,
+    groundY: 12.5,
+    shadowHeadlightSpots: game.shadowSpotPlan(2).headlights,
+  });
+  assert.equal(out.quality.tier, 2);
+  assert.equal(out.groundY, 12.5);
+  assert.equal(out.frameIndex, 7);
+  assert.equal(out.fog.density, 0.0042, "rig fog density preserved");
+  assert.ok(out.fog.heightFalloff > 0);
+  assert.ok(out.spots.every((s) => s.shadow), "both headlights cast");
+  assert.equal(out.clearcoat.amount, 0.85);
+  // Engine v0.12.0 knobs: clustered + shadow atlas + probe
+  // GI/SSR pinned per tier and mirrored on SceneLights.
+  assert.equal(out.quality.clustered, true);
+  assert.equal(out.quality.maxClusterLights, 64);
+  assert.equal(out.quality.shadowAtlasSize, 4096);
+  assert.equal(out.quality.probeGi, true);
+  assert.equal(out.quality.ssrScale, 1);
+  assert.equal(out.quality.ssrSteps, 64);
+  assert.equal(out.probeGiStrength, 1.0);
+  assert.equal(out.ssrStrength, 0.85);
+});
+
+check("engine v0.12 knobs: every tier real, monotone cost", () => {
+  assert.equal(game.ENGINE_VERSION, "0.14.0");
+  const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
+  for (const k of tiers) {
+    assert.equal(k.clustered, true);
+    assert.equal(k.probeGi, true);
+    assert.ok(k.ssrScale > 0 && k.ssrSteps > 0, "SSR on");
+    assert.ok(k.probeGiStrength > 0 && k.ssrStrength > 0);
+  }
+  assert.ok(tiers[0].maxClusterLights < tiers[1].maxClusterLights);
+  assert.ok(tiers[1].maxClusterLights < tiers[2].maxClusterLights);
+  assert.ok(tiers[0].shadowAtlasSize < tiers[2].shadowAtlasSize);
+  // Knobs agree with the engine tier presets they pin.
+  for (let t = 0; t <= 2; t++) {
+    const preset = eng.renderQualityForTier(t);
+    const k = game.engineQualityKnobs(t);
+    assert.equal(k.clustered, preset.clustered);
+    assert.equal(k.maxClusterLights, preset.maxClusterLights);
+    assert.equal(k.shadowAtlasSize, preset.shadowAtlasSize);
+    assert.equal(k.probeGi, preset.probeGi);
+    assert.equal(k.ssrScale, preset.ssrScale);
+    assert.equal(k.ssrSteps, preset.ssrSteps);
+  }
+  // Tier clamping matches qualityTier.
+  assert.deepEqual(game.engineQualityKnobs(9), tiers[2]);
+  assert.deepEqual(game.engineQualityKnobs(-3), tiers[0]);
+});
+
+
+check("engine v0.13 world knobs: terrain/water/sky/crowd/streaming per tier", () => {
+  const tiers = [0, 1, 2].map((t) => game.engineWorldKnobs(t));
+  // Exact mirrors of the Rust for_tier presets at pin 2da7f554.
+  assert.equal(tiers[0].terrain.baseResolution, 33);
+  assert.equal(tiers[1].terrain.baseResolution, 65);
+  assert.equal(tiers[2].terrain.baseResolution, 129);
+  assert.equal(tiers[0].waterSky.gerstnerEnabled, false);
+  assert.equal(tiers[2].waterSky.maxGerstnerWaves, 8);
+  assert.equal(tiers[1].vegetation.densityFactor, 0.65);
+  assert.equal(tiers[2].crowdTraffic.maxPedestrians, 180);
+  assert.equal(tiers[0].streaming.textureBudgetBytes, 128 * 1024 * 1024);
+  assert.equal(tiers[2].streaming.hizEnabled, true);
+  assert.ok(tiers[0].streaming.uploadBytesPerFrame < tiers[2].streaming.uploadBytesPerFrame);
+  assert.deepEqual(game.engineWorldKnobs(9), tiers[2]);
+  assert.deepEqual(game.engineWorldKnobs(-3), tiers[0]);
+  // Terrain: flat downtown, hills outside, deterministic.
+  assert.equal(game.terrainHeightAt(0, 0), 0);
+  assert.equal(game.terrainHeightAt(100, -50), 0);
+  const hills = [game.terrainHeightAt(900, 300), game.terrainHeightAt(-1200, 800), game.terrainHeightAt(1500, -600)];
+  assert.ok(hills.some((h) => h > 1), "outskirts rise: " + hills);
+  assert.equal(game.terrainHeightAt(900, 300), hills[0]);
+  // Water: bounded, time-varying, tier wave counts differ.
+  const w1 = game.waterHeightAt(10, 20, 0, 1);
+  assert.ok(Math.abs(w1) < 0.3);
+  assert.notEqual(game.waterHeightAt(10, 20, 2.5, 1), w1);
+  // Crowd/traffic caps: density-scaled, monotone, hysteresis radii.
+  const plans = [0, 1, 2].map((t) => game.crowdTrafficPlan(t));
+  assert.equal(plans[0].vehicles, 12);
+  assert.equal(plans[2].pedestrians, 180);
+  assert.ok(plans[0].vehicles < plans[1].vehicles && plans[1].vehicles < plans[2].vehicles);
+  for (const plan of plans) assert.ok(plan.despawnRadius > plan.spawnRadius);
+});
+
+// --- net ------------------------------------------------------------------
+check("net: pack/unpack roundtrip + ghost instances", () => {
+  const career = game.newCareer();
+  const setup = game.setupFor(career, "hatch");
+  setup.paint = 5;
+  setup.neon = 2;
+  const vehicle = eng.newVehicle(12, -40, 1.2, eng.STOCK_VEHICLE_SPEC);
+  vehicle.vx = 3;
+  vehicle.vz = 20;
+  const packed = game.packNetCar(vehicle, game.carById("hatch"), setup, 42);
+  const remote = game.unpackNetCar({
+    pos: [12, 0.42, -40],
+    rotY: 1.2,
+    custom: packed,
+  });
+  assert.equal(remote.carIndex, 0);
+  assert.equal(remote.paint, 5);
+  assert.equal(remote.neon, 2);
+  assert.equal(remote.progress, 42);
+  assert.ok(Math.abs(remote.speed - Math.hypot(3, 20)) < 0.01);
+  const instances = game.netCarInstances(remote);
+  assert.ok(instances.length >= 5);
+  assert.ok(instances[0].model.includes("car-hatch.glb"));
+});
+
+// --- engine mirrors used by the game ---------------------------------------
+check("engine: city deterministic + routes sane", () => {
+  const again = eng.generateCity();
+  assert.deepEqual(again.buildings, city.buildings);
+  assert.equal(city.buildings.length, 192);
+  assert.equal(city.shards.length, 20);
+  for (const mode of ["circuit", "sprint", "drift", "drag"]) {
+    assert.ok(game.routeForMode(mode).length >= 3, mode);
+  }
+});
+
+
+// --- Hartford real-map free-roam ------------------------------------------
+check("hartford: real OSM data, attribution, landmarks", () => {
+  assert.ok(hartford.HARTFORD_ATTRIBUTION.includes("OpenStreetMap"));
+  assert.ok(hartford.HARTFORD_ATTRIBUTION.includes("ODbL"));
+  assert.equal(hartford.HARTFORD_COUNTS.roads, 4135);
+  assert.equal(hartford.HARTFORD_COUNTS.buildings, 1142);
+  const names = hartford.HARTFORD_LANDMARKS.map((l) => l.n);
+  for (const name of [
+    "Connecticut State Capitol",
+    "Soldiers and Sailors Memorial Arch",
+    "Old State House",
+    "Travelers Tower",
+    "Bushnell Park",
+  ]) {
+    assert.ok(names.includes(name), name);
+  }
+  assert.ok(hartford.HARTFORD_LANDMARKS.length >= 160);
+});
+
+check("hartford: elevation is real SRTM shape (river low, Capitol high)", () => {
+  const river = hartford.hartfordGroundY(650, 60); // Connecticut River
+  const capitol = hartford.hartfordGroundY(-739, 185);
+  assert.ok(river < 8, `river y ${river}`);
+  assert.ok(capitol > river + 6, `capitol ${capitol} vs river ${river}`);
+});
+
+check("hartford: spawn on Main St, drives, streaming resident set sane", () => {
+  const career = game.newCareer();
+  const state = hartford.createHartford(career);
+  const road = hartford.nearestHartfordRoad(state.vehicle.x, state.vehicle.z);
+  assert.ok(road.dist < 2, `spawn dist to road ${road.dist}`);
+  const stats = state.streaming.stats();
+  assert.ok(stats.registeredCells >= 100, `cells ${stats.registeredCells}`);
+  assert.ok(stats.residentCells > 3 && stats.residentCells <= 30,
+    `resident ${stats.residentCells}`);
+  assert.ok(stats.residentBytes <= 26 * 1024 * 1024, "budget");
+  const instances = hartford.hartfordStaticInstances(state);
+  const cells = instances.filter((i) => i.model.includes("hartford-cell-"));
+  assert.equal(cells.length, stats.residentCells);
+  // County ribbons (road.glb) join the static scene outside downtown.
+  for (const i of instances) {
+    assert.ok(i.model.includes("hartford-cell-") || i.model.includes("road.glb"));
+  }
+  // Drive 6 s full throttle: car moves and stays finite/in bounds-ish.
+  const x0 = state.vehicle.x;
+  const z0 = state.vehicle.z;
+  for (let i = 0; i < 360; i++) hartford.stepHartford(state, full, 1 / 60);
+  assert.ok(Math.hypot(state.vehicle.x - x0, state.vehicle.z - z0) > 40,
+    "car travelled");
+  assert.ok(Number.isFinite(state.vehicle.y));
+  // Teleport to the Capitol: streaming follows, landmark visits.
+  state.vehicle.x = -739;
+  state.vehicle.z = 185;
+  state.vehicle.vx = 0;
+  state.vehicle.vz = 0;
+  const out = hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(state.visited.includes("Connecticut State Capitol") || out.landmark);
+  assert.ok(hartford.hartfordStatsLabel(state).includes("Streaming:"));
+});
+
+check("hartford: reset to nearest real road", () => {
+  const state = hartford.createHartford(game.newCareer());
+  state.vehicle.x += 55;
+  state.vehicle.z += 40;
+  hartford.resetHartfordToRoad(state);
+  const road = hartford.nearestHartfordRoad(state.vehicle.x, state.vehicle.z);
+  assert.ok(road.dist < 0.5, `reset dist ${road.dist}`);
+  assert.equal(state.vehicle.vx, 0);
+});
+
+check("hartford: rigid props knock, fly, settle (TS bodies)", () => {
+  const state = hartford.createHartford(game.newCareer());
+  const cone = state.props[0];
+  assert.equal(cone.body.kind, "dynamic");
+  assert.ok(cone.body.sleeping);
+  // Drive the car into the cone.
+  state.vehicle.x = cone.body.position.x;
+  state.vehicle.z = cone.body.position.z - 1.2;
+  state.vehicle.vx = 0;
+  state.vehicle.vz = 14;
+  hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(!cone.body.sleeping || Math.hypot(cone.body.velocity.x, cone.body.velocity.z) > 0,
+    "cone woke/moved");
+  const startX = cone.body.position.x;
+  const startZ = cone.body.position.z;
+  for (let i = 0; i < 600; i++) hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(Math.hypot(cone.body.position.x - startX, cone.body.position.z - startZ) > 0.5
+    || cone.body.sleeping, "cone travelled or settled");
+  assert.ok(Number.isFinite(cone.body.position.y));
+  const ground = hartford.hartfordGroundY(cone.body.position.x, cone.body.position.z);
+  assert.ok(cone.body.position.y >= ground, "cone not under terrain");
+});
+
+check("hartford: ground probe + minimap + lights", () => {
+  const state = hartford.createHartford(game.newCareer());
+  const probe = hartford.hartfordGroundProbe(state);
+  assert.ok(Math.abs(probe - hartford.hartfordGroundY(state.vehicle.x, state.vehicle.z)) < 1.5);
+  const p = hartford.hartfordMinimapPoint(state.vehicle.x, state.vehicle.z, 148);
+  assert.ok(p.left >= 0 && p.left <= 148 && p.top >= 0 && p.top <= 148);
+  const lights = hartford.hartfordLights(state, 1, 1);
+  assert.equal(lights.spots.length, 2);
+  assert.ok(lights.fog.density > 0);
+});
+
+
+check("1.6.0 damage persistence + adaptive knobs in career save", () => {
+  const career = game.newCareer();
+  game.storeDamage(career, "hatch", { front: 0.7, rear: 0.1, left: 0, right: 2 });
+  assert.equal(game.damageForCar(career, "hatch").front, 0.7);
+  assert.equal(game.damageForCar(career, "hatch").right, 1, "clamped");
+  career.contractStreak = 4;
+  career.adaptiveKnobs = { mode: "quality", targetFps: 30, ssr: false, probeGi: true, clustered: true };
+  const restored = game.deserializeCareer(game.serializeCareer(career));
+  assert.equal(restored.damageByCar.hatch.front, 0.7);
+  assert.equal(restored.contractStreak, 4);
+  assert.equal(restored.adaptiveKnobs.mode, "quality");
+  assert.equal(restored.adaptiveKnobs.ssr, false);
+  const resolved = game.resolveAdaptiveKnobs(restored.adaptiveKnobs, 1);
+  assert.equal(resolved.ceilingTier, 2);
+  assert.equal(resolved.targetMs, 33.3);
+  assert.equal(game.cycleAdaptiveMode(restored.adaptiveKnobs).mode, "auto");
+  assert.equal(game.sanitizeAdaptiveKnobs({ mode: "bogus" }).mode, "auto");
+  // Hartford spawns with the persisted damage for the current car.
+  const state = hartford.createHartford(restored);
+  assert.equal(state.damage.front, 0.7);
+  // Knobs reach the lights rig: SSR off zeroes strength.
+  const rig = hartford.hartfordLights(state, 1, 1);
+  const lit = game.applyRealismLights(rig, { tier: 1, knobs: restored.adaptiveKnobs });
+  assert.equal(lit.ssrStrength, 0);
+  assert.ok(lit.probeGiStrength > 0);
+});
+
+check("1.6.0 interior use through Hartford state", () => {
+  const career = game.newCareer();
+  const state = hartford.createHartford(career);
+  state.vehicle.x = -738.5; state.vehicle.z = 184.8;
+  state.vehicle.vx = 0; state.vehicle.vz = 0;
+  state.damage.front = 0.8;
+  hartford.stepHartford(state, idle, 1 / 60);
+  assert.ok(state.interior, "parked inside capitol garage");
+  const result = hartford.useCurrentInterior(state, 5000);
+  assert.ok(result.repaired && result.cost > 0);
+  assert.equal(state.damage.front, 0);
+  assert.ok(hartford.countyHudLabel(state).includes("inside"));
+});
+
+check("1.11.4 adaptive perf: scale floor, tier drop/recover, tick pacing", () => {
+  let perf = game.initialUndergroundPerf(1);
+  assert.equal(perf.scale, 0.75);
+  assert.equal(perf.tierCap, 1);
+  // Sustained 80 ms: scale falls to the 0.55 floor, then the
+  // tier cap drops and scale partially restores.
+  for (let i = 0; i < 30; i++) perf = game.stepUndergroundPerf(perf, 80, 1);
+  assert.equal(perf.scale, game.UNDERGROUND_SCALE_FLOOR);
+  assert.equal(perf.tierCap, 1);
+  while (perf.tierCap > 0) perf = game.stepUndergroundPerf(perf, 80, 1);
+  assert.equal(perf.scale, 0.7); // tier drop restores scale
+  // Headroom: scale recovers to 1, then tier restores.
+  for (let i = 0; i < 400; i++) perf = game.stepUndergroundPerf(perf, 15, 1);
+  assert.equal(perf.tierCap, 1);
+  // User tier is the ceiling; tick pacing adds no latency.
+  assert.equal(game.stepUndergroundPerf(perf, 15, 0).tierCap, 0);
+  assert.equal(game.tickDelayMs(5), 11);
+  assert.equal(game.tickDelayMs(33), 0);
+  assert.equal(game.tickDelayMs(0), 16);
+});
+
+console.log(`underground-test: ${passed} passed`);

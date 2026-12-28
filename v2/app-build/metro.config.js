@@ -98,6 +98,11 @@ const DEDICATED = {
   "react-native-svg": "stub-svg.js",
   "@shopify/react-native-skia": "stub-skia.js",
   "expo-blur": "stub-expo-blur.js",
+  // expo-updates: real package throws at module scope (no
+  // ExpoUpdates native module — Tokrah build46 black window);
+  // disabled/embedded honest stub, byte-identical to
+  // v2/tokrah/shim/stub-expo-updates.js.
+  "expo-updates": "stub-expo-updates.js",
   // Real expo-font (2026-12-21): host-registry backed;
   // byte-identical to v2/tokrah/shim/expo-font.js.
   "expo-font": "expo-font.js",
@@ -129,6 +134,12 @@ const COMPONENT_ADAPTERS = {
   "Libraries/Lists/VirtualizedSectionList.js": "section-list.js",
   "Libraries/Lists/VirtualizedList.js": "virtualized-list.js",
   "Libraries/Modal/Modal.js": "modal.js",
+  // P1 components: real implementations in the shim (Switch
+  // toggle, animated ActivityIndicator, RefreshControl pull
+  // gesture in the renderer) until Fabric descriptors exist.
+  "Libraries/Components/Switch/Switch.js": "switch.js",
+  "Libraries/Components/ActivityIndicator/ActivityIndicator.js": "activity-indicator.js",
+  "Libraries/Components/RefreshControl/RefreshControl.js": "refresh-control.js",
 };
 
 // Deep native-module machinery: no bridge on the host — serve the
@@ -138,6 +149,28 @@ const COMPONENT_ADAPTERS = {
 // is B2's work, and its Clipboard module is now host-provided through
 // Sevyn.getTurboModule; the stub still substitutes the registry file
 // and consults the host for the modules it provides).
+// RN P3 modules: Metro bundles platform 'ios', so these vendored
+// files resolve to iOS no-ops / UnimplementedView fallbacks
+// (BackHandler.ios empty, ToastAndroid warn-only, PermissionsAndroid
+// resolving false for every permission, Drawer/ProgressBar/InputAccessory
+// empty boxes). Substitute the real SevynOS implementations
+// (stubs/rn-p3*.js, byte-identical to v2/tokrah/shim) in BOTH
+// renderers.
+const P3_MODULES = {
+  "Libraries/Utilities/BackHandler.ios.js": "rn-p3-back-handler.js",
+  "Libraries/Utilities/BackHandler.android.js": "rn-p3-back-handler.js",
+  "Libraries/Components/ToastAndroid/ToastAndroid.ios.js": "rn-p3-toast-android.js",
+  "Libraries/Components/ToastAndroid/ToastAndroid.android.js": "rn-p3-toast-android.js",
+  "Libraries/PermissionsAndroid/PermissionsAndroid.js": "rn-p3-permissions-android.js",
+  "Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.ios.js":
+    "rn-p3-drawer-layout.js",
+  "Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.android.js":
+    "rn-p3-drawer-layout.js",
+  "Libraries/Components/ProgressBarAndroid/ProgressBarAndroid.js":
+    "rn-p3-progress-bar.js",
+  "Libraries/Components/TextInput/InputAccessoryView.js": "rn-p3-input-accessory.js",
+};
+
 const MACHINERY = {
   "Libraries/Core/InitializeCore.js": "stub-empty.js",
   "Libraries/TurboModule/TurboModuleRegistry.js": "stub-turbo-module-registry.js",
@@ -228,7 +261,24 @@ const config = getDefaultConfig(TOOLCHAIN);
 // bridge-free.
 config.serializer.getModulesRunBeforeMainModule = () => [];
 config.serializer.getPolyfills = () => [ENV_JS];
-config.watchFolders = [SRC_DIR, TOOLCHAIN, VENDOR];
+// Watch the app source's PARENT too: an import that reaches
+// outside SRC_DIR (the games' `../game-world`, shared by
+// Underground + Hero) resolves to a real file, but a file
+// outside every watchFolder is not in Metro's dependency graph,
+// so the serializer emits a null dependency id for it and the
+// bundle throws "Cannot find module" (metroRequire(null)) the
+// first time that import is touched at runtime — the GF65
+// dark-games HUD, 2026-12-27. Watching the parent (the project
+// root for a user app, apps/src for the stock games) puts
+// sibling shared modules in the graph; only reachable imports
+// are bundled. build-metro.mjs also fails the build if a null
+// dependency id survives, so this class cannot ship silently.
+config.watchFolders = [SRC_DIR, path.dirname(SRC_DIR), TOOLCHAIN, VENDOR];
+if (process.env.SEVYN_GAME_ENGINE_SRC) {
+  // @sevynos/game-engine resolves into the pinned fetched tree
+  // (see resolveRequest); Metro must watch it to bundle it.
+  config.watchFolders.push(path.resolve(process.env.SEVYN_GAME_ENGINE_SRC));
+}
 config.resolver = config.resolver || {};
 config.resolver.platforms = ["sevyn", "native"];
 // Files outside the app source (the vendor tree, the toolchain)
@@ -305,6 +355,31 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       filePath: path.join(TOOLCHAIN, "renderer", "maplibre", "index.tsx"),
     };
   }
+  if (moduleName === "@sevynos/game-engine") {
+    // Sevyn game engine TS API (realkevonporter/sevyn-game-engine,
+    // split from sevynos 2026-12-25): resolved from the pinned
+    // fetched tree, never a vendored copy. The bundle builder
+    // fetches it first (v2/image/fetch-game-engine.sh) and points
+    // SEVYN_GAME_ENGINE_SRC at the tree; without it this import
+    // fails loudly instead of bundling a stale copy.
+    const engineTs = process.env.SEVYN_GAME_ENGINE_SRC
+      ? path.join(process.env.SEVYN_GAME_ENGINE_SRC, "ts", "engine.ts")
+      : null;
+    if (!engineTs || !fs.existsSync(engineTs)) {
+      throw new Error(
+        "@sevynos/game-engine: SEVYN_GAME_ENGINE_SRC must point at the pinned sevyn-game-engine tree (fetch it with v2/image/fetch-game-engine.sh tree)",
+      );
+    }
+    return { type: "sourceFile", filePath: engineTs };
+  }
+  if (moduleName === "sevyn-game-view") {
+    // Engine slice 2: the typed SevynGameView wrapper over the
+    // host's native game surface component (same staging).
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "renderer", "sevyn-game-view.tsx"),
+    };
+  }
   if (moduleName === "sevyn-web-view") {
     // Sevyn Browser: the typed SevynWebView wrapper over the
     // host's native SevynWebView component (same staging).
@@ -352,6 +427,9 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       type: "sourceFile",
       filePath: path.join(RN_ADAPTERS, COMPONENT_ADAPTERS[tail]),
     };
+  }
+  if (tail && P3_MODULES[tail]) {
+    return { type: "sourceFile", filePath: path.join(STUBS, P3_MODULES[tail]) };
   }
   if (tail && MACHINERY[tail]) {
     return { type: "sourceFile", filePath: path.join(STUBS, MACHINERY[tail]) };

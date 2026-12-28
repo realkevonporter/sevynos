@@ -67,6 +67,63 @@ declare global {
     width?: number;
   }
 
+  // One controller, as Sevyn.gamepads()/getGamepadState report it
+  // (the host reshapes sevyn-gamepadd pads into this shape).
+  // Buttons use the standard mapping order (0 A, 1 B, 2 X, 3 Y,
+  // 4 LB, 5 RB, 6 LT, 7 RT, 8 Back, 9 Start, 10 L3, 11 R3,
+  // 12-15 D-pad, 16 Guide); axes are [LX, LY, RX, RY] in -1..1.
+  // See v2/apps/src/gamepad.ts for the typed wrapper + constants.
+  interface SevynGamepad {
+    index: number;
+    /** Display name, e.g. "Xbox Wireless Controller". */
+    id: string;
+    name: string;
+    connected: boolean;
+    /** Battery percent 0..100, or null when the pad reports none. */
+    battery: number | null;
+    batteryCharging?: boolean;
+    /** Pressed/not per button, standard mapping order. */
+    buttons: boolean[];
+    /** Analog value 0..1 per button (triggers). */
+    buttonValues: number[];
+    axes: number[];
+    mapping: string;
+    rumble: boolean;
+    vendor: number;
+    product: number;
+    /** Daemon monotonic timestamp of the state (ms). */
+    timestamp: number;
+  }
+
+  // One sevyn-gamepadd WATCH event, as Sevyn.subscribeGamepad
+  // delivers it (the "sevynGamepad" DeviceEvent carries the same
+  // object; "gamepadconnected"/"gamepaddisconnected"/
+  // "gamepadbutton" carry the connected/disconnected/button-edge
+  // subsets). "watch" is the initial snapshot on subscribe.
+  interface SevynGamepadEvent {
+    type: "watch" | "connected" | "disconnected" | "state";
+    index?: number;
+    id?: string;
+    pad?: SevynGamepad;
+    pads?: SevynGamepad[];
+    /** state events: analog button values 0..1. */
+    buttons?: number[];
+    /** state events: pressed/not per button. */
+    buttonPressed?: boolean[];
+    axes?: number[];
+    timestamp?: number;
+    // The daemon's untouched JSON line (fields this type does not
+    // know yet are never lost).
+    raw: string;
+  }
+
+  interface SevynGamepadButtonEvent {
+    index?: number;
+    button: number;
+    pressed: boolean;
+    value: number;
+  }
+
   const Sevyn: {
     yogaCreateNode(): number;
     yogaFreeNode(id: number): void;
@@ -121,10 +178,7 @@ declare global {
     execAsync(cmdline: string): Promise<string>;
     // execAsync with live output chunks (wifi connect ladder
     // notes); resolves the same "<exit-code>\n<output>" shape.
-    execStream(
-      cmdline: string,
-      onChunk: (chunk: string) => void,
-    ): Promise<string>;
+    execStream(cmdline: string, onChunk: (chunk: string) => void): Promise<string>;
     // RN audio module (port of PR #129): async audiod calls. Each
     // returns a Promise of ONE JSON line — the daemon's reply, or a
     // synthesized {ok:false, code, error} line. The JS adapter
@@ -156,6 +210,94 @@ declare global {
     videoStop(id: number): Promise<string>;
     videoStatus(id: number): Promise<string>;
     videoSetMuted(id: number, muted: boolean): Promise<string>;
+    // Gamepads (controller support): sevyn-gamepadd state +
+    // events. Gated by the "gamepad" manifest permission (the
+    // shell is exempt). gamepads() is a synchronous snapshot
+    // (local-socket roundtrip; throws when the permission is
+    // missing or the daemon is unreachable — [] means daemon up,
+    // no pads). getGamepadState(i) is one pad or null.
+    // subscribeGamepad delivers every WATCH event;
+    // onGamepadButton only derived button edges. Both throw when
+    // the daemon cannot be reached and return an unsubscribe
+    // function. Prefer the wrapper in gamepad.ts.
+    gamepads(): SevynGamepad[];
+    getGamepadState(index: number): SevynGamepad | null;
+    subscribeGamepad(fn: (ev: SevynGamepadEvent) => void): () => void;
+    onGamepadButton(fn: (ev: SevynGamepadButtonEvent) => void): () => void;
+    // Force-feedback rumble (FF_RUMBLE via sevyn-gamepadd):
+    // strong/weak 0..1, ms 0..5000. Returns {ok:true} or
+    // {ok:false, error} (a pad without rumble is an honest
+    // error); throws only on missing "gamepad" permission.
+    gamepadRumble(
+      index: number,
+      strong: number,
+      weak: number,
+      ms: number,
+    ): { ok: boolean; error?: string };
+    // wgpu game surface (engine slice 2, sevyn-gamed): gated by
+    // the "game" permission. gameSurfaceStatus reports the real
+    // adapter {ok, backend, device, deviceType, software};
+    // gameRender forwards one painter-ordered draw-list
+    // ({"w":W,"h":H,"quads":[[x,y,w,h,"#rrggbb",radius,z,material,phase],...]})
+    // plus optional slice-4 "camera3d" + "meshes" glTF instances
+    // (daemon loads allowlisted model paths, textured/depth)
+    // to be rendered into /sevyn-game-<surfaceId> for the
+    // SevynGameView surface. {ok:false,error} = no adapter/daemon
+    // (fall back to RN Views, labeled); software:true = CPU
+    // adapter, never dressed as GPU.
+    gameSurfaceStatus(): {
+      ok: boolean;
+      backend?: string;
+      device?: string;
+      deviceType?: string;
+      software?: boolean;
+      frames?: number;
+      // Host-measured frame stats + adaptive knobs (game-client.h).
+      hostFrameMsEma?: number;
+      hostFrames?: number;
+      hostRenderErrors?: number;
+      hostCeilingTier?: number;
+      hostAdaptive?: boolean;
+      hostTargetFrameMs?: number;
+      frameMsEma?: number;
+      effectiveQuality?: Record<string, unknown>;
+      error?: string;
+      code?: string;
+      code?: string;
+    };
+    gameRender(
+      surfaceId: number,
+      drawListJson: string,
+    ): {
+      ok: boolean;
+      frame?: number;
+      backend?: string;
+      device?: string;
+      deviceType?: string;
+      software?: boolean;
+      error?: string;
+      // Slice 4: per-model stats when the frame carried glTF
+      // mesh instances (engine ts/engine.ts ModelStats).
+      models?: unknown[];
+    };
+    // Multiplayer + direct swapchain (engine completion):
+    // gameNet forwards NET verbs to sevyn-gamed (host/join/
+    // start/snapshot/poll/leave; LAN/direct only, labeled in
+    // replies). gamePresent start/move/stop/status adopts the
+    // daemon swapchain surface into the game-view rect via
+    // Genesis (kind=game); failure keeps SHM, labeled.
+    gameNet(json: string): {
+      ok: boolean;
+      error?: string;
+      [key: string]: unknown;
+    };
+    gamePresent(json: string): {
+      ok: boolean;
+      present?: string;
+      pid?: number;
+      error?: string;
+      [key: string]: unknown;
+    };
     // Surface resize (M9): the renderer subscribes in render().
     onWindowResize(fn: (ev: { width: number; height: number }) => void): void;
     listApps(): SevynAppInfo[];

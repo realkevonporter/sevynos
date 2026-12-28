@@ -142,6 +142,13 @@
  *   sevyn time set <epoch-ms|ISO-8601>
  *                               set the clock (+ RTC) by hand
  *   sevyn time timezone [tz]    show, or set, the IANA timezone
+ *   sevyn gamepad list          connected game controllers (JSON,
+ *                               via sevyn-gamepadd)
+ *   sevyn gamepad test          stream live controller state
+ *                               (JSON lines) until Ctrl-C
+ *   sevyn gamepad rumble [index] [ms]
+ *                               rumble a controller (default
+ *                               index 0, 300 ms)
  *   sevyn poweroff              power the system off (clean teardown)
  *   sevyn reboot                reboot the system (clean teardown)
  *
@@ -375,6 +382,12 @@ static void print_usage(FILE *f)
             "                              as a real toplevel window (its own\n"
             "                              host process, detached; a second\n"
             "                              pick while open is a no-op)\n"
+            "  sevyn dialog request|answer <alert|share> <id> <b64>\n"
+            "  sevyn dialog fetch <alert|share>\n"
+            "  sevyn dialog poll <alert|share> <id>\n"
+            "                              RN Alert/Share system dialog\n"
+            "                              exchange (base64 JSON payloads;\n"
+            "                              request exits 3 while busy)\n"
             "  sevyn id begin [--create] start a Sevyn ID sign-in\n"
             "                              (prints the authorize URL)\n"
             "  sevyn id exchange <code> <state>\n"
@@ -710,6 +723,16 @@ static void print_usage(FILE *f)
             "  sevyn time set <epoch-ms|ISO-8601>\n"
             "                              set the clock (+ RTC) by hand\n"
             "  sevyn time timezone [tz]  show, or set, the IANA timezone\n"
+            "  sevyn gamepad list        connected game controllers (JSON)\n"
+            "  sevyn gamepad test        stream live controller state\n"
+            "                              (JSON lines) until Ctrl-C\n"
+            "  sevyn gamepad rumble [index] [ms]\n"
+            "                              rumble a controller (default\n"
+            "                              index 0, 300 ms)\n"
+            "  sevyn game cook <asset...> [--out <dir>]\n"
+            "                              validate + pack game assets\n"
+            "                              (glTF/texture/sound/scene) with\n"
+            "                              a content-hashed manifest\n"
             "  sevyn install probe [--disk <disk>]\n"
             "                              list disks, partitions, and\n"
             "                              detected OSes (read-only)\n"
@@ -731,7 +754,18 @@ static void print_usage(FILE *f)
             "  sevyn net fetch --method <m> <url> [--header <N:V>] [--data <b>]\n"
             "                              one HTTP(S) request; prints\n"
             "                              status, headers JSON, body\n"
-            "                              (the host fetch bridge)\n"
+            "                              (the host fetch bridge;\n"
+            "                              --data-file/--out stage exact\n"
+            "                              binary bodies via files)\n"
+            "  sevyn net stage-append <id> <base64>\n"
+            "                              append a base64 chunk to a\n"
+            "                              staged request body file\n"
+            "  sevyn net stage-read <id> <offset> <len>\n"
+            "                              print a staged file chunk as\n"
+            "                              base64 (exact binary)\n"
+            "  sevyn net stage-read-file <path> <offset> <len>\n"
+            "                              print a file chunk as base64\n"
+            "  sevyn net stage-clear <id>  remove a staged file\n"
             "  sevyn net download --method GET <url> --out <path>\n"
             "                              stream a body to a file;\n"
             "                              prints a receipt\n"
@@ -749,10 +783,12 @@ static void print_usage(FILE *f)
             "                              notifications permission)\n"
             "  sevyn notify schedule|list|cancel|cancel-all|due|\n"
             "               presented|dismiss|dismiss-all|badge|badges|\n"
-            "               event|events|last-response|permission\n"
+            "               event|events|last-response|permission|\n"
+            "               register|unregister|push|relay\n"
             "                              notification daemon surface\n"
             "                              (persistent schedule, tray,\n"
-            "                              badge, response events)\n"
+            "                              badge, response events, on-\n"
+            "                              device push registry)\n"
             "  sevyn open <url>          open a URL: http(s) in the\n"
             "                              Browser, a registered app\n"
             "                              scheme in its app (deep link)\n"
@@ -2548,6 +2584,7 @@ static int cmd_files_cat(const char *path, long start, long count)
     }
     if (start <= 1 && count < 0) {
         fputs(text, stdout);
+        printf("\n");
         free(text);
         return 0;
     }
@@ -3029,6 +3066,7 @@ static int cmd_files_trash_empty(void)
 struct volume_entry {
     char mount[4096];
     char label[256];
+    char source[4096];
     int removable;
     unsigned long long size;
     unsigned long long avail;
@@ -3084,8 +3122,14 @@ static void block_device_for(const char *source, char *out, size_t out_size)
         out[--len] = '\0';
 }
 
-/* True when the block device behind a /dev source is removable
- * (/sys/block/<dev>/removable == 1). Unknown devices are not removable. */
+/* True when the block device behind a /dev source is removable.
+ * The sysfs removable flag alone misses real sticks: many USB
+ * flash drives and nearly every USB SSD/HDD enclosure report
+ * removable == 0. A device whose sysfs path runs through a USB
+ * host is removable media whatever the flag says, so check both:
+ * /sys/block/<dev>/removable == 1, or the /sys/block/<dev>/device
+ * symlink resolving under a ".../usb..." ancestor. Unknown devices
+ * are not removable. */
 static int device_is_removable(const char *source)
 {
     char dev[256];
@@ -3093,11 +3137,44 @@ static int device_is_removable(const char *source)
     char path[512];
     snprintf(path, sizeof(path), "/sys/block/%s/removable", dev);
     char *value = read_file_cap(path, 16);
-    if (!value)
-        return 0;
-    int removable = strcmp(value, "1") == 0;
-    free(value);
-    return removable;
+    if (value) {
+        int removable = strcmp(value, "1") == 0;
+        free(value);
+        if (removable)
+            return 1;
+    }
+    snprintf(path, sizeof(path), "/sys/block/%s/device", dev);
+    char target[4096];
+    ssize_t n = readlink(path, target, sizeof(target) - 1);
+    if (n > 0) {
+        target[n] = '\0';
+        if (strstr(target, "/usb") != NULL)
+            return 1;
+    }
+    return 0;
+}
+
+/* System mounts that are never user volumes: the ESP (the updater
+ * mounts it at /esp; other layouts use /efi or /boot/efi) and boot
+ * partitions. A removable stick automounted by mountd lands under
+ * /media/<label>, so an ESP-labelled partition from another disk
+ * shows up as /media/ESP, /media/SEVYNESP, ... — a system
+ * partition wearing a volume's clothes; browsing or ejecting it
+ * from Files is never right. */
+static int is_system_mount(const char *mount)
+{
+    if (strcmp(mount, "/esp") == 0 || strcmp(mount, "/efi") == 0 ||
+        strcmp(mount, "/boot") == 0 || strcmp(mount, "/boot/efi") == 0 ||
+        strncmp(mount, "/boot/", 6) == 0 || strncmp(mount, "/efi/", 5) == 0)
+        return 1;
+    if (strncmp(mount, "/media/", 7) == 0) {
+        const char *base = strrchr(mount, '/') + 1;
+        if (strcasecmp(base, "esp") == 0 || strcasecmp(base, "efi") == 0 ||
+            strcasecmp(base, "sevynesp") == 0 ||
+            strcasecmp(base, "boot") == 0)
+            return 1;
+    }
+    return 0;
 }
 
 static void fill_volume(struct volume_entry *v, const char *mount,
@@ -3111,7 +3188,19 @@ static void fill_volume(struct volume_entry *v, const char *mount,
         snprintf(v->label, sizeof(v->label), "%s",
                  base && base[1] ? base + 1 : "Drive");
     }
-    v->removable = source ? device_is_removable(source) : 0;
+    snprintf(v->source, sizeof(v->source), "%s", source ? source : "");
+    /* / and /data are the running system: booting from a USB stick
+     * puts them on a removable device, but they are never
+     * ejectable. A mount under /media/ was automounted by
+     * sevyn-mountd, which only mounts removable media, so it is
+     * removable by construction even when the device heuristic
+     * cannot tell. */
+    if (strcmp(mount, "/") == 0 || strcmp(mount, "/data") == 0)
+        v->removable = 0;
+    else if (strncmp(mount, "/media/", 7) == 0)
+        v->removable = 1;
+    else
+        v->removable = source ? device_is_removable(source) : 0;
     v->size = 0;
     v->avail = 0;
     struct statvfs sv;
@@ -3139,6 +3228,9 @@ static int collect_volumes(struct volume_entry **out, size_t *out_n)
             if (strncmp(source, "/dev/", 5) != 0)
                 continue;
             unescape_mount(mount);
+            /* The ESP / boot partitions are not user volumes. */
+            if (is_system_mount(mount))
+                continue;
             /* Bind-mounted files (e.g. /etc/hosts) are not volumes. */
             struct stat ms;
             if (stat(mount, &ms) != 0 || !S_ISDIR(ms.st_mode))
@@ -3220,14 +3312,65 @@ static int cmd_files_eject(const char *mount)
         free(list);
         return 1;
     }
+    char source[4096];
+    snprintf(source, sizeof(source), "%s", found->source);
+    /* Flush before unmounting: a bare umount on a dirty vfat stick
+     * is how filesystems get corrupted when the user pulls the
+     * stick the moment Eject returns. syncfs on the mount, then a
+     * global sync for anything the fd could not cover. */
+    int fd = open(mount, O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        syncfs(fd);
+        close(fd);
+    }
+    sync();
     if (umount(mount) != 0) {
-        fprintf(stderr, "error: cannot eject %s: %s\n", mount,
-                strerror(errno));
+        if (errno == EBUSY)
+            fprintf(stderr,
+                    "error: %s is in use — close files and apps using "
+                    "it, then eject again\n",
+                    mount);
+        else
+            fprintf(stderr, "error: cannot eject %s: %s\n", mount,
+                    strerror(errno));
         free(list);
         return 1;
     }
-    printf("ejected %s\n", mount);
     free(list);
+    /* Power the device off when this was its last mounted
+     * partition (the udisks eject contract: after this, pulling
+     * the stick is safe). Writing 1 to the SCSI device delete
+     * node removes the device; a sibling partition still mounted
+     * keeps the device alive. Best-effort: the unmount already
+     * made removal safe, so a failed delete is not an error. */
+    if (source[0]) {
+        char dev[256];
+        block_device_for(source, dev, sizeof(dev));
+        struct volume_entry *after = NULL;
+        size_t after_n = 0;
+        int sibling_mounted = 0;
+        if (collect_volumes(&after, &after_n) == 0) {
+            for (size_t i = 0; i < after_n; i++) {
+                char other[256];
+                if (!after[i].source[0])
+                    continue;
+                block_device_for(after[i].source, other, sizeof(other));
+                if (strcmp(other, dev) == 0)
+                    sibling_mounted = 1;
+            }
+            free(after);
+        }
+        if (!sibling_mounted) {
+            char del[512];
+            snprintf(del, sizeof(del), "/sys/block/%s/device/delete", dev);
+            FILE *f = fopen(del, "w");
+            if (f) {
+                fputs("1\n", f);
+                fclose(f);
+            }
+        }
+    }
+    printf("ejected %s\n", mount);
     return 0;
 }
 
@@ -6170,39 +6313,103 @@ static pid_t dialog_pid(const char *kind)
     return pid;
 }
 
-static int cmd_dialog(int argc, char **argv)
+/* RN P1 modules (2026-12-27): Alert / Share present in the same
+ * dialog window. The requesting app (Fabric AlertManager /
+ * ActionSheetManager / ShareModule, or the reconciler shim's
+ * Alert/Share) cannot render a system dialog from inside its own
+ * window and the exec bridge caps a call at 10 s, so the exchange
+ * is file-based and polled:
+ *   sevyn dialog request <alert|share> <id> <base64-json>
+ *       writes /run/sevyn-dialog-<kind>-request ("<id>\n<b64>\n"),
+ *       clears any stale result, spawns the dialog window.
+ *       Exit 3 ("busy") when that kind's window is already open —
+ *       the caller queues and retries; one system alert at a time.
+ *   sevyn dialog fetch <alert|share>
+ *       the dialog bundle reads its request: prints "<id>\n<b64>".
+ *   sevyn dialog answer <alert|share> <id> <base64-json>
+ *       the dialog bundle posts the user's choice to
+ *       /run/sevyn-dialog-<kind>-result.
+ *   sevyn dialog poll <alert|share> <id>
+ *       prints the result b64 when the id matches, "dismissed"
+ *       when the dialog window is gone with no answer (the user
+ *       closed it), else "pending".
+ * Payloads are opaque base64 JSON here: the CLI never parses app
+ * text, and base64 keeps the whitespace-split exec bridge safe.
+ * Ids and payloads are charset/size validated before any file
+ * write; request/result files are 0600 (a prompt answer can be a
+ * password the app asked for). */
+
+static int dialog_kind_is_request(const char *kind)
 {
-    if (argc != 3)
-        return usage();
-    const char *kind;
-    const char *app_id;
-    const char *name;
-    const char *permissions = "cli.exec";
-    if (strcmp(argv[2], "about") == 0) {
-        kind = "about";
-        app_id = "sevyn-about";
-        name = "About This SevynOS";
-    } else if (strcmp(argv[2], "force-quit") == 0) {
-        kind = "force-quit";
-        app_id = "sevyn-force-quit";
-        name = "Force Quit";
-    } else if (strcmp(argv[2], "incall") == 0) {
-        // Notifications: the centred in-call card. The dialog reads
-        // the call id from the `calls.activeCall` status key (read on
-        // mount, subscribed for changes), and the host gates status
-        // reads on `status.read` — without it the snapshot is empty,
-        // the call id is "", and every effect early-returns (no
-        // timer, no caller name, no call-ended handling). So the
-        // incall kind spawns with cli.exec,status.read; the other
-        // dialogs stay cli.exec only. The overlay answers before
-        // launching; End runs `sevyn comms hangup`.
-        kind = "incall";
-        app_id = "sevyn-incall";
-        name = "In Call";
-        permissions = "cli.exec,status.read";
-    } else {
-        return usage();
+    return strcmp(kind, "alert") == 0 || strcmp(kind, "share") == 0;
+}
+
+static int dialog_id_valid(const char *id)
+{
+    size_t n = strlen(id);
+    if (n == 0 || n > 64)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return 0;
     }
+    return 1;
+}
+
+static int dialog_payload_valid(const char *b64)
+{
+    size_t n = strlen(b64);
+    if (n == 0 || n > 16384)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = b64[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='))
+            return 0;
+    }
+    return 1;
+}
+
+static int dialog_exchange_file(const char *kind, const char *which,
+                                char *out, size_t out_size)
+{
+    if (snprintf(out, out_size, "/run/sevyn-dialog-%s-%s", kind, which) >=
+        (int)out_size)
+        return -1;
+    return 0;
+}
+
+static int dialog_exchange_write(const char *kind, const char *which,
+                                 const char *id, const char *b64)
+{
+    char path[96];
+    if (dialog_exchange_file(kind, which, path, sizeof(path)) != 0)
+        return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return -1;
+    (void)fchmod(fd, 0600);
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    int ok = fprintf(f, "%s\n%s\n", id, b64) >= 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* Spawn one dialog kind's window (detached, single-instance by
+ * pidfile). Returns 0 started/already-open, 1 on failure; sets
+ * *already_open when the window was already up. */
+static int dialog_spawn(const char *kind, const char *app_id,
+                        const char *name, const char *permissions,
+                        int *already_open)
+{
+    *already_open = 0;
     if (access(DIALOG_BUNDLE, R_OK) != 0) {
         fprintf(stderr,
                 "error: dialog bundle not installed (%s)\n",
@@ -6211,6 +6418,7 @@ static int cmd_dialog(int argc, char **argv)
     }
     pid_t pid = dialog_pid(kind);
     if (pid >= 0) {
+        *already_open = 1;
         printf("dialog already open (pid %d)\n", (int)pid);
         return 0;
     }
@@ -6251,6 +6459,139 @@ static int cmd_dialog(int argc, char **argv)
     }
     printf("dialog %s started (pid %d, detached)\n", kind, (int)child);
     return 0;
+}
+
+static int cmd_dialog(int argc, char **argv)
+{
+    /* Request/answer exchange verbs (RN P1 Alert/Share). */
+    if (argc >= 3 && (strcmp(argv[2], "request") == 0 ||
+                      strcmp(argv[2], "answer") == 0)) {
+        if (argc != 6 || !dialog_kind_is_request(argv[3]) ||
+            !dialog_id_valid(argv[4]) || !dialog_payload_valid(argv[5])) {
+            fprintf(stderr,
+                    "error: usage: sevyn dialog %s <alert|share> <id> "
+                    "<base64-json>\n",
+                    argv[2]);
+            return 2;
+        }
+        const char *kind = argv[3];
+        if (strcmp(argv[2], "answer") == 0) {
+            if (dialog_exchange_write(kind, "result", argv[4], argv[5]) != 0) {
+                fprintf(stderr, "error: cannot write dialog result\n");
+                return 1;
+            }
+            printf("answered\n");
+            return 0;
+        }
+        /* request: one system alert/share sheet at a time. */
+        if (dialog_pid(kind) >= 0) {
+            printf("busy\n");
+            return 3;
+        }
+        char result_path[96];
+        if (dialog_exchange_file(kind, "result", result_path,
+                                 sizeof(result_path)) == 0)
+            unlink(result_path);
+        if (dialog_exchange_write(kind, "request", argv[4], argv[5]) != 0) {
+            fprintf(stderr, "error: cannot write dialog request\n");
+            return 1;
+        }
+        int already_open = 0;
+        int rc = dialog_spawn(kind,
+                              strcmp(kind, "alert") == 0 ? "sevyn-alert"
+                                                         : "sevyn-share",
+                              strcmp(kind, "alert") == 0 ? "Alert" : "Share",
+                              "cli.exec", &already_open);
+        if (rc != 0)
+            return rc;
+        if (already_open) {
+            /* Raced another requester between the pid check and the
+             * spawn: our request file is written but the open
+             * window belongs to the other request. Report busy so
+             * the caller retries instead of polling a window that
+             * will never show its alert. */
+            printf("busy\n");
+            return 3;
+        }
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[2], "fetch") == 0) {
+        if (argc != 4 || !dialog_kind_is_request(argv[3]))
+            return usage();
+        char path[96];
+        if (dialog_exchange_file(argv[3], "request", path, sizeof(path)) != 0)
+            return 1;
+        char *text = read_file_cap(path, 20000);
+        if (!text)
+            return 1;
+        fputs(text, stdout);
+        free(text);
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[2], "poll") == 0) {
+        if (argc != 5 || !dialog_kind_is_request(argv[3]) ||
+            !dialog_id_valid(argv[4]))
+            return usage();
+        char path[96];
+        char *text = NULL;
+        if (dialog_exchange_file(argv[3], "result", path, sizeof(path)) == 0)
+            text = read_file_cap(path, 20000);
+        if (text) {
+            char *nl = strchr(text, '\n');
+            if (nl) {
+                *nl = '\0';
+                if (strcmp(text, argv[4]) == 0) {
+                    char *b64 = nl + 1;
+                    char *end = strchr(b64, '\n');
+                    if (end)
+                        *end = '\0';
+                    printf("%s\n", b64);
+                    free(text);
+                    return 0;
+                }
+            }
+            free(text);
+        }
+        if (dialog_pid(argv[3]) < 0) {
+            printf("dismissed\n");
+            return 0;
+        }
+        printf("pending\n");
+        return 0;
+    }
+    if (argc != 3)
+        return usage();
+    const char *kind;
+    const char *app_id;
+    const char *name;
+    const char *permissions = "cli.exec";
+    if (strcmp(argv[2], "about") == 0) {
+        kind = "about";
+        app_id = "sevyn-about";
+        name = "About This SevynOS";
+    } else if (strcmp(argv[2], "force-quit") == 0) {
+        kind = "force-quit";
+        app_id = "sevyn-force-quit";
+        name = "Force Quit";
+    } else if (strcmp(argv[2], "incall") == 0) {
+        // Notifications: the centred in-call card. The dialog reads
+        // the call id from the `calls.activeCall` status key (read on
+        // mount, subscribed for changes), and the host gates status
+        // reads on `status.read` — without it the snapshot is empty,
+        // the call id is "", and every effect early-returns (no
+        // timer, no caller name, no call-ended handling). So the
+        // incall kind spawns with cli.exec,status.read; the other
+        // dialogs stay cli.exec only. The overlay answers before
+        // launching; End runs `sevyn comms hangup`.
+        kind = "incall";
+        app_id = "sevyn-incall";
+        name = "In Call";
+        permissions = "cli.exec,status.read";
+    } else {
+        return usage();
+    }
+    int already_open = 0;
+    return dialog_spawn(kind, app_id, name, permissions, &already_open);
 }
 
 /* ------------------------------------------------------------------ */
@@ -14947,6 +15288,11 @@ static void percent_decode(char *dst, size_t dstsz, const char *src)
 #define NET_CA_BUNDLE_DEFAULT "/etc/ssl/certs/ca-certificates.crt"
 #define NET_MAX_REDIRECTS 5
 #define NET_FETCH_CAP 65536
+/* Staged-file transport cap: exact binary request/response bodies
+ * travel through files, chunked base64 over the exec bridge, so
+ * neither the 64 KiB argv/output cap nor NUL truncation applies.
+ * 64 MiB covers photo/video uploads; over it fails loudly. */
+#define NET_STAGE_CAP (64u * 1024u * 1024u)
 #define NET_TIMEOUT_S 8
 
 static char net_detail[512];
@@ -15463,6 +15809,11 @@ static int net_value_has_chunked(const char *v)
 struct net_result {
     int status;
     char headers_json[8192];
+    /* Final URL after redirects (Track 3): the JS transport
+     * reports Response.url / XHR.responseURL from this instead
+     * of guessing the request URL. */
+    char final_url[4096];
+    int redirected;
 };
 
 /* One request/response exchange on an already-connected stream.
@@ -15474,7 +15825,8 @@ struct net_result {
  * decides — the old fetch contract. */
 static int net_exchange(struct net_stream *st, const struct net_url *u,
                         const char *method, const char *req_headers,
-                        const char *req_body, struct net_sink *sink,
+                        const char *req_body, size_t req_body_len,
+                        struct net_sink *sink,
                         int require_200, int want_headers_json,
                         char *next_url, size_t next_cap,
                         struct net_result *res)
@@ -15489,13 +15841,13 @@ static int net_exchange(struct net_stream *st, const struct net_url *u,
         "Content-Length: %zu\r\nConnection: close\r\n\r\n",
         method, u->path, hostport,
         req_headers[0] ? req_headers : "",
-        req_headers[0] ? "\r\n" : "", strlen(req_body));
+        req_headers[0] ? "\r\n" : "", req_body_len);
     if (n < 0 || (size_t)n >= sizeof(head)) {
         net_set_detail("request too long");
         return -1;
     }
     if (net_stream_write_all(st, head, (size_t)n) != 0 ||
-        net_stream_write_all(st, req_body, strlen(req_body)) != 0) {
+        net_stream_write_all(st, req_body, req_body_len) != 0) {
         net_set_detail("request failed: %s",
                        errno ? strerror(errno) : "connection closed");
         return -1;
@@ -15662,6 +16014,7 @@ static int net_resolve_redirect(const struct net_url *u, const char *loc,
  * failure (net_detail set). */
 static int net_do_request(const char *method, const char *url,
                           const char *req_headers, const char *req_body,
+                          size_t req_body_len,
                           struct net_sink *sink, int require_200,
                           int want_headers_json, struct net_result *res)
 {
@@ -15672,6 +16025,7 @@ static int net_do_request(const char *method, const char *url,
     }
     const char *cur_method = method;
     const char *cur_body = req_body;
+    size_t cur_body_len = req_body_len;
     res->status = 0;
     for (int hop = 0; hop <= NET_MAX_REDIRECTS; hop++) {
         struct net_url u;
@@ -15693,7 +16047,8 @@ static int net_do_request(const char *method, const char *url,
                                  .pos = 0 };
         char next[4096] = "";
         int rc = net_exchange(&st, &u, cur_method, req_headers, cur_body,
-                              sink, require_200, want_headers_json, next,
+                              cur_body_len, sink, require_200,
+                              want_headers_json, next,
                               sizeof(next), res);
         int status = res->status;
         if (ssl) {
@@ -15701,8 +16056,11 @@ static int net_do_request(const char *method, const char *url,
             SSL_CTX_free(ctx);
         }
         close(fd);
-        if (rc == 0)
+        if (rc == 0) {
+            snprintf(res->final_url, sizeof(res->final_url), "%s", cur);
+            res->redirected = hop > 0;
             return 0;
+        }
         if (rc == 1) {
             /* Refuse an https->http downgrade, fail-closed. */
             struct net_url nu;
@@ -15716,6 +16074,7 @@ static int net_do_request(const char *method, const char *url,
             if (status == 301 || status == 302 || status == 303) {
                 cur_method = "GET";
                 cur_body = "";
+                cur_body_len = 0;
             }
             if (snprintf(cur, sizeof(cur), "%s", next) >=
                 (int)sizeof(cur)) {
@@ -15728,6 +16087,269 @@ static int net_do_request(const char *method, const char *url,
     }
     net_set_detail("too many redirects (over %d)", NET_MAX_REDIRECTS);
     return -1;
+}
+
+
+/* ---- staged-file transport ---------------------------------------
+ * The exec bridge caps argv/output at 64 KiB and hands JS a UTF-8
+ * string, so exact binary / large bodies cannot ride --data or
+ * stdout. They stage through files instead: JS appends base64
+ * chunks (`net stage-append <id> <b64>`), fetch sends the staged
+ * file byte-exact (`--data-file <path>`, NUL included) and can
+ * stream the response to a staged file (`--out <path>` on fetch,
+ * any status), JS reads it back in base64 chunks
+ * (`net stage-read <id> <offset> <len>`), then `stage-clear`.
+ * `net stage-read-file <percent-encoded-path> <offset> <len>`
+ * reads any file the same way — the FormData {uri} file-read
+ * path. Stage ids are [A-Za-z0-9-]{1,64}; files live in
+ * SEVYN_NET_STAGE_DIR (default /tmp/sevyn-net-stage, mode 0700,
+ * files 0600). Total staged size caps at NET_STAGE_CAP, loudly. */
+static const char *net_stage_dir(void)
+{
+    return env_or("SEVYN_NET_STAGE_DIR", "/tmp/sevyn-net-stage");
+}
+
+static int net_stage_id_valid(const char *id)
+{
+    size_t n = strlen(id);
+    if (n == 0 || n > 64)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+static int net_stage_path(const char *id, char *out, size_t cap)
+{
+    if (!net_stage_id_valid(id))
+        return -1;
+    if (snprintf(out, cap, "%s/%s.bin", net_stage_dir(), id) >=
+        (int)cap)
+        return -1;
+    return 0;
+}
+
+static int net_stage_mkdir(void)
+{
+    const char *dir = net_stage_dir();
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+static const char net_b64_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int net_b64_value(char c)
+{
+    const char *hit = strchr(net_b64_alphabet, c);
+    return hit ? (int)(hit - net_b64_alphabet) : -1;
+}
+
+/* Decode base64 into a malloc'd buffer. -1 on bad input. */
+static int net_b64_decode(const char *in, unsigned char **out,
+                          size_t *out_len)
+{
+    size_t n = strlen(in);
+    if (n % 4 != 0)
+        return -1;
+    unsigned char *buf = malloc(n / 4 * 3 + 3);
+    if (!buf)
+        return -1;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        int pad = 0;
+        if (in[i + 3] == '=')
+            pad++;
+        if (in[i + 2] == '=')
+            pad++;
+        int v[4];
+        for (int j = 0; j < 4; j++) {
+            if (j >= 4 - pad) {
+                if (in[i + j] != '=') {
+                    free(buf);
+                    return -1;
+                }
+                v[j] = 0;
+            } else {
+                v[j] = net_b64_value(in[i + j]);
+                if (v[j] < 0) {
+                    free(buf);
+                    return -1;
+                }
+            }
+        }
+        buf[o++] = (unsigned char)((v[0] << 2) | (v[1] >> 4));
+        if (pad < 2)
+            buf[o++] = (unsigned char)(((v[1] & 15) << 4) | (v[2] >> 2));
+        if (pad < 1)
+            buf[o++] = (unsigned char)(((v[2] & 3) << 6) | v[3]);
+    }
+    *out = buf;
+    *out_len = o;
+    return 0;
+}
+
+static void net_b64_print(const unsigned char *in, size_t n)
+{
+    for (size_t i = 0; i < n; i += 3) {
+        size_t left = n - i;
+        unsigned v = (unsigned)in[i] << 16;
+        if (left > 1)
+            v |= (unsigned)in[i + 1] << 8;
+        if (left > 2)
+            v |= in[i + 2];
+        putchar(net_b64_alphabet[(v >> 18) & 63]);
+        putchar(net_b64_alphabet[(v >> 12) & 63]);
+        putchar(left > 1 ? net_b64_alphabet[(v >> 6) & 63] : '=');
+        putchar(left > 2 ? net_b64_alphabet[v & 63] : '=');
+    }
+    putchar('\n');
+}
+
+static int cmd_net_stage_append(int argc, char **argv)
+{
+    if (argc != 5)
+        return usage();
+    char path[4096];
+    if (net_stage_path(argv[3], path, sizeof(path)) != 0 ||
+        net_stage_mkdir() != 0) {
+        fprintf(stderr, "error: net stage-append: bad id or dir\n");
+        return 1;
+    }
+    unsigned char *bytes = NULL;
+    size_t len = 0;
+    if (net_b64_decode(argv[4], &bytes, &len) != 0) {
+        fprintf(stderr, "error: net stage-append: bad base64\n");
+        return 1;
+    }
+    struct stat st;
+    unsigned long long have =
+        stat(path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+    if (have + len > NET_STAGE_CAP) {
+        free(bytes);
+        fprintf(stderr,
+                "error: net stage-append: staged body over %u bytes\n",
+                NET_STAGE_CAP);
+        return 1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) {
+        free(bytes);
+        fprintf(stderr, "error: net stage-append: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    size_t off = 0;
+    int rc = 0;
+    while (off < len) {
+        ssize_t w = write(fd, bytes + off, len - off);
+        if (w <= 0) {
+            rc = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    free(bytes);
+    if (rc != 0) {
+        fprintf(stderr, "error: net stage-append: write failed\n");
+        return 1;
+    }
+    printf("ok bytes=%llu\n", have + len);
+    return 0;
+}
+
+/* Print [offset, offset+len) of a file as one base64 line, plus a
+ * leading "bytes=<total>" line so the caller knows the full size
+ * (and when it has read it all). len caps at 32 KiB per call so
+ * the base64 line stays inside the 64 KiB exec bridge. */
+static int net_stage_read_path(const char *path, const char *off_s,
+                               const char *len_s)
+{
+    char *end = NULL;
+    unsigned long long off = strtoull(off_s, &end, 10);
+    if (!end || *end != '\0')
+        return usage();
+    unsigned long long want = strtoull(len_s, &end, 10);
+    if (!end || *end != '\0' || want == 0 || want > 32768)
+        return usage();
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "error: net stage-read: cannot open %s: %s\n",
+                path, strerror(errno));
+        return 1;
+    }
+    struct stat st;
+    unsigned long long total =
+        stat(path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+    if (total > NET_STAGE_CAP) {
+        fclose(f);
+        fprintf(stderr, "error: net stage-read: file over %u bytes\n",
+                NET_STAGE_CAP);
+        return 1;
+    }
+    unsigned char buf[32768];
+    size_t got = 0;
+    if (off < total) {
+        if (fseeko(f, (off_t)off, SEEK_SET) != 0) {
+            fclose(f);
+            fprintf(stderr, "error: net stage-read: seek failed\n");
+            return 1;
+        }
+        got = fread(buf, 1, (size_t)want, f);
+    }
+    fclose(f);
+    printf("bytes=%llu\n", total);
+    net_b64_print(buf, got);
+    return 0;
+}
+
+static int cmd_net_stage_read(int argc, char **argv)
+{
+    if (argc != 6)
+        return usage();
+    char path[4096];
+    if (net_stage_path(argv[3], path, sizeof(path)) != 0) {
+        fprintf(stderr, "error: net stage-read: bad id\n");
+        return 1;
+    }
+    return net_stage_read_path(path, argv[4], argv[5]);
+}
+
+static int cmd_net_stage_read_file(int argc, char **argv)
+{
+    if (argc != 6)
+        return usage();
+    /* The exec bridge splits on whitespace: the path travels
+     * percent-encoded and decodes here (file:// already stripped
+     * by the caller). */
+    static char path[4096];
+    percent_decode(path, sizeof(path), argv[3]);
+    if (path[0] != '/') {
+        fprintf(stderr,
+                "error: net stage-read-file: path must be absolute\n");
+        return 1;
+    }
+    return net_stage_read_path(path, argv[4], argv[5]);
+}
+
+static int cmd_net_stage_clear(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    char path[4096];
+    if (net_stage_path(argv[3], path, sizeof(path)) != 0) {
+        fprintf(stderr, "error: net stage-clear: bad id\n");
+        return 1;
+    }
+    unlink(path);
+    printf("ok\n");
+    return 0;
 }
 
 /* Shared argv parsing for the net fetch/download verbs.
@@ -15748,6 +16370,8 @@ struct net_args {
     char headers[4096];
     char body_dec[65536];
     const char *body;
+    size_t body_len;
+    char *body_file; /* malloc'd --data-file contents, or NULL */
 };
 
 static int net_parse_args(int argc, char **argv, const char *verb,
@@ -15759,7 +16383,12 @@ static int net_parse_args(int argc, char **argv, const char *verb,
     a->out = NULL;
     a->headers[0] = '\0';
     a->body = "";
+    a->body_len = 0;
+    a->body_file = NULL;
     const char *data = NULL;
+    const char *data_file = NULL;
+    static char data_stage_path[4096];
+    static char out_stage_path[4096];
     size_t hlen = 0;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
@@ -15796,9 +16425,27 @@ static int net_parse_args(int argc, char **argv, const char *verb,
             a->headers[hlen] = '\0';
         } else if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
             data = argv[++i];
+        } else if (strcmp(argv[i], "--data-file") == 0 &&
+                   i + 1 < argc) {
+            data_file = argv[++i];
+        } else if (strcmp(argv[i], "--data-stage") == 0 &&
+                   i + 1 < argc) {
+            if (net_stage_path(argv[++i], data_stage_path,
+                               sizeof(data_stage_path)) != 0) {
+                fprintf(stderr, "error: net %s: bad stage id\n", verb);
+                return 1;
+            }
+            data_file = data_stage_path;
+        } else if (strcmp(argv[i], "--out-stage") == 0 &&
+                   i + 1 < argc) {
+            if (net_stage_path(argv[++i], out_stage_path,
+                               sizeof(out_stage_path)) != 0 ||
+                net_stage_mkdir() != 0) {
+                fprintf(stderr, "error: net %s: bad stage id\n", verb);
+                return 1;
+            }
+            a->out = out_stage_path;
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
-            if (!need_out)
-                return usage();
             a->out = argv[++i];
         } else if (argv[i][0] != '-' && !a->url) {
             a->url = argv[i];
@@ -15816,9 +16463,49 @@ static int net_parse_args(int argc, char **argv, const char *verb,
     }
     if (!a->method)
         a->method = "GET";
+    if (data && data_file) {
+        fprintf(stderr,
+                "error: net %s: --data and --data-file conflict\n",
+                verb);
+        return 1;
+    }
     if (data) {
         percent_decode(a->body_dec, sizeof(a->body_dec), data);
         a->body = a->body_dec;
+        a->body_len = strlen(a->body_dec);
+    }
+    if (data_file) {
+        /* Exact bytes, NUL included — the staged-file path. */
+        FILE *f = fopen(data_file, "rb");
+        if (!f) {
+            fprintf(stderr, "error: net %s: cannot open --data-file "
+                            "%s: %s\n",
+                    verb, data_file, strerror(errno));
+            return 1;
+        }
+        struct stat st;
+        if (stat(data_file, &st) != 0 || st.st_size < 0 ||
+            (unsigned long long)st.st_size > NET_STAGE_CAP) {
+            fclose(f);
+            fprintf(stderr,
+                    "error: net %s: --data-file over %u bytes\n", verb,
+                    NET_STAGE_CAP);
+            return 1;
+        }
+        a->body_file = malloc((size_t)st.st_size + 1);
+        if (!a->body_file ||
+            (st.st_size > 0 &&
+             fread(a->body_file, 1, (size_t)st.st_size, f) !=
+                 (size_t)st.st_size)) {
+            fclose(f);
+            fprintf(stderr, "error: net %s: --data-file read failed\n",
+                    verb);
+            return 1;
+        }
+        fclose(f);
+        a->body_file[st.st_size] = '\0';
+        a->body = a->body_file;
+        a->body_len = (size_t)st.st_size;
     }
     return 0;
 }
@@ -15827,14 +16514,95 @@ static int net_parse_args(int argc, char **argv, const char *verb,
 static int cmd_net_fetch(int argc, char **argv)
 {
     /* sevyn net fetch --method <m> <url> [--header <Name:value>]...
-     *   [--data <body>]
-     * See net_parse_args for the argv contract. The reply shape is
-     * unchanged: "<status>\n<headers-json>\n<body>", exit 0 on any
-     * HTTP response (even 4xx/5xx — the caller decides), exit 1 on
-     * transport errors. */
+     *   [--data <body> | --data-file <path>] [--out <path>]
+     * See net_parse_args for the argv contract. Without --out the
+     * reply shape is unchanged: "<status>\n<headers-json>\n<body>"
+     * (64 KB cap, loud over it). With --out the exact response
+     * bytes stream to that file (any status, staged-file cap) and
+     * stdout is "<status>\n<headers-json>\nbytes=<n> path=<path>".
+     * Exit 0 on any HTTP response (even 4xx/5xx — the caller
+     * decides); exit 1 on transport errors. */
     struct net_args a;
     if (net_parse_args(argc, argv, "fetch", 0, 1, &a) != 0)
         return 1;
+    struct net_result res;
+    res.headers_json[0] = '\0';
+    res.final_url[0] = '\0';
+    res.redirected = 0;
+    if (a.out) {
+        char dir[4096];
+        if (ai_dirname(a.out, dir, sizeof(dir)) == 0 &&
+            strcmp(dir, "/") != 0)
+            ai_mkdir_p(dir);
+        FILE *f = fopen(a.out, "wb");
+        if (!f) {
+            fprintf(stderr, "error: net fetch: cannot write %s: %s\n",
+                    a.out, strerror(errno));
+            free(a.body_file);
+            return 1;
+        }
+        EVP_MD_CTX *md = EVP_MD_CTX_new();
+        if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+            if (md)
+                EVP_MD_CTX_free(md);
+            fclose(f);
+            unlink(a.out);
+            free(a.body_file);
+            fprintf(stderr, "error: net fetch: sha256 setup failed\n");
+            return 1;
+        }
+        struct net_file_sink fsink = { .f = f, .md = md, .bytes = 0 };
+        struct net_sink sink = { .write = net_file_write,
+                                 .ctx = &fsink };
+        int rc = net_do_request(a.method, a.url, a.headers, a.body,
+                                a.body_len, &sink, 0, 1, &res);
+        EVP_MD_CTX_free(md);
+        if (fclose(f) != 0)
+            rc = -1;
+        free(a.body_file);
+        if (rc != 0) {
+            unlink(a.out);
+            fprintf(stderr, "error: net fetch: %s\n", net_detail);
+            return 1;
+        }
+        if (fsink.bytes > NET_STAGE_CAP) {
+            unlink(a.out);
+            fprintf(stderr,
+                    "error: net fetch: response over %u bytes\n",
+                    NET_STAGE_CAP);
+            return 1;
+        }
+        /* url= is percent-encoded so the bytes line stays one
+         * space-separated line whatever the final URL holds. */
+        {
+            char enc[12288];
+            size_t o = 0;
+            for (const unsigned char *u =
+                     (const unsigned char *)res.final_url;
+                 *u && o + 4 < sizeof(enc); u++) {
+                int unreserved = (*u >= 'A' && *u <= 'Z') ||
+                                 (*u >= 'a' && *u <= 'z') ||
+                                 (*u >= '0' && *u <= '9') || *u == '-' ||
+                                 *u == '.' || *u == '_' || *u == '~' ||
+                                 *u == ':' || *u == '/' || *u == '?' ||
+                                 *u == '#' || *u == '[' || *u == ']' ||
+                                 *u == '@' || *u == '!' || *u == '$' ||
+                                 *u == '&' || *u == '\'' || *u == '(' ||
+                                 *u == ')' || *u == '*' || *u == '+' ||
+                                 *u == ',' || *u == ';' || *u == '=';
+                if (unreserved)
+                    enc[o++] = (char)*u;
+                else
+                    o += (size_t)snprintf(enc + o, sizeof(enc) - o,
+                                          "%%%02X", *u);
+            }
+            enc[o] = '\0';
+            printf("%d\n%s\nbytes=%llu path=%s url=%s redirected=%d\n",
+                   res.status, res.headers_json, fsink.bytes, a.out,
+                   enc, res.redirected);
+        }
+        return 0;
+    }
     /* 64 KB body cap, matching the exec bridge. A body over the cap
      * fails loudly instead of truncating silently into a
      * half-parsed JSON (see the transport header comment). */
@@ -15842,13 +16610,14 @@ static int cmd_net_fetch(int argc, char **argv)
     struct net_mem_sink mem = { .buf = body_buf, .len = 0,
                                 .cap = NET_FETCH_CAP };
     struct net_sink sink = { .write = net_mem_write, .ctx = &mem };
-    struct net_result res;
-    res.headers_json[0] = '\0';
-    if (net_do_request(a.method, a.url, a.headers, a.body, &sink, 0, 1,
+    if (net_do_request(a.method, a.url, a.headers, a.body, a.body_len,
+                       &sink, 0, 1,
                        &res) != 0) {
+        free(a.body_file);
         fprintf(stderr, "error: net fetch: %s\n", net_detail);
         return 1;
     }
+    free(a.body_file);
     body_buf[mem.len] = '\0';
     printf("%d\n%s\n%s", res.status, res.headers_json, body_buf);
     return 0;
@@ -15871,6 +16640,9 @@ static int cmd_net_download(int argc, char **argv)
     struct net_args a;
     if (net_parse_args(argc, argv, "download", 1, 0, &a) != 0)
         return 1;
+    /* a.body_file is freed on every exit below via the receipt
+     * paths; the process is one-shot, so early returns rely on
+     * exit to reclaim it. */
     /* Parent directory: create it when missing (the Store's
      * /data/store-downloads may not exist on first use). */
     char out_copy[4096];
@@ -15918,8 +16690,8 @@ static int cmd_net_download(int argc, char **argv)
     struct net_file_sink fsink = { .f = f, .md = md, .bytes = 0 };
     struct net_sink sink = { .write = net_file_write, .ctx = &fsink };
     struct net_result res;
-    int rc = net_do_request(a.method, a.url, a.headers, a.body, &sink,
-                            1, 0, &res);
+    int rc = net_do_request(a.method, a.url, a.headers, a.body,
+                            a.body_len, &sink, 1, 0, &res);
     unsigned char digest[32];
     unsigned int digest_len = 0;
     if (rc == 0 &&
@@ -21351,10 +22123,31 @@ static int cmd_bt_list(void)
         n_connected = bt_parse_devices(out, connected, BT_MAX_DEVICES);
     free(out);
     for (int i = 0; i < n_all; i++) {
-        printf("device %s paired=%s connected=%s name=%s\n", all[i].addr,
+        /* BlueZ Icon (input-gaming for controllers) + Battery1
+         * percentage, when the device reports them. Settings renders
+         * the type icon/battery from these; absent = fields omitted. */
+        char icon[64] = "", battery[16] = "";
+        char *info = NULL;
+        if (bt_ctl(&info, (const char *[]){"info", all[i].addr, NULL}) == 0 && info) {
+            bt_field(info, "Icon", icon, sizeof(icon));
+            char pct[32] = "";
+            if (bt_field(info, "Battery Percentage", pct, sizeof(pct))) {
+                /* "0x5a (90)" or plain "90" depending on BlueZ. */
+                const char *paren = strchr(pct, '(');
+                int v = paren ? atoi(paren + 1) : atoi(pct);
+                if (v >= 0 && v <= 100)
+                    snprintf(battery, sizeof(battery), "%d", v);
+            }
+        }
+        free(info);
+        printf("device %s paired=%s connected=%s", all[i].addr,
                bt_addr_in(paired, n_paired, all[i].addr) ? "yes" : "no",
-               bt_addr_in(connected, n_connected, all[i].addr) ? "yes" : "no",
-               all[i].name);
+               bt_addr_in(connected, n_connected, all[i].addr) ? "yes" : "no");
+        if (icon[0])
+            printf(" icon=%s", icon);
+        if (battery[0])
+            printf(" battery=%s", battery);
+        printf(" name=%s\n", all[i].name);
     }
     printf("count: %d\n", n_all);
     return 0;
@@ -22634,6 +23427,14 @@ static int cmd_net(int argc, char **argv)
     if (strcmp(argv[2], "download") == 0) {
         return cmd_net_download(argc, argv);
     }
+    if (strcmp(argv[2], "stage-append") == 0)
+        return cmd_net_stage_append(argc, argv);
+    if (strcmp(argv[2], "stage-read") == 0)
+        return cmd_net_stage_read(argc, argv);
+    if (strcmp(argv[2], "stage-read-file") == 0)
+        return cmd_net_stage_read_file(argc, argv);
+    if (strcmp(argv[2], "stage-clear") == 0)
+        return cmd_net_stage_clear(argc, argv);
     if (strcmp(argv[2], "tcp") == 0) {
         /* net tcp <host> <port>: is anything listening? A plain TCP
          * connect (no HTTP) — separates "nothing listening" from
@@ -23720,6 +24521,11 @@ static const char *notify_badges_path(void)
     return env_or("SEVYN_NOTIFY_BADGES_PATH",
                   "/data/.sevyn/notify-badges.json");
 }
+static const char *notify_push_path(void)
+{
+    return env_or("SEVYN_NOTIFY_PUSH_PATH",
+                  "/data/.sevyn/notify-push.jsonl");
+}
 
 /* Parse "--app <id>" style flags shared by the subverbs. Returns the
  * value or NULL. */
@@ -24245,9 +25051,9 @@ static int cmd_notify_event(int argc, char **argv)
     if (!app || !valid_app_id(app) || !kind || !id)
         return s4_error("notify event needs --app --kind --id");
     if (strcmp(kind, "presented") != 0 && strcmp(kind, "dismissed") != 0 &&
-        strcmp(kind, "response") != 0)
-        return s4_error("notify event kind must be presented, dismissed "
-                        "or response");
+        strcmp(kind, "response") != 0 && strcmp(kind, "remote") != 0)
+        return s4_error("notify event kind must be presented, dismissed, "
+                        "response or remote");
     char *e_kind = s4_json_escape(kind);
     char *e_id = s4_json_escape(id);
     char *e_ident = s4_json_escape(identifier ? identifier : id);
@@ -24323,6 +25129,181 @@ static int cmd_notify_last_response(int argc, char **argv, int clear)
     return 0;
 }
 
+
+/* --- on-device push registry -------------------------------------------
+ * Track P: remote-notification registration is real on this device.
+ * `register` mints (once, persisted) a per-app device token;
+ * `push --token` delivers to that app through the same inbox +
+ * statusd banner and per-app event queue as local notifications, so
+ * a registered app receives a `remote` event whether it is running
+ * or drains the queue on next start. The token is a bearer secret:
+ * the store is chmod 0600 and tokens are 24 urandom bytes.
+ * Honest boundary: there is no external APNs/FCM-style relay yet, so
+ * nothing off-device can reach this registry by itself — `relay`
+ * reports that plainly instead of pretending a cloud path exists.
+ * A future relay daemon would call `push --token` after verifying
+ * the sender; the on-device half it needs is this registry. */
+static int push_store_write(char **lines, int n)
+{
+    int rc = s4_write_lines(notify_push_path(), lines, n);
+    if (rc == 0)
+        chmod(notify_push_path(), 0600);
+    return rc;
+}
+static int cmd_notify_register(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify register needs --app <id>");
+    if (s4_permission_state(app, "notifications") != 2)
+        return s4_error("push registration refused: notifications "
+                        "permission not granted (not declared in the "
+                        "app manifest, or revoked in Settings Privacy)");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    for (int i = 0; i < n; i++) {
+        char *lapp = s4_json_str_field(lines[i], "app");
+        char *ltok = s4_json_str_field(lines[i], "token");
+        int mine = lapp && ltok && strcmp(lapp, app) == 0;
+        if (mine)
+            printf("{\"ok\":true,\"app\":\"%s\",\"token\":\"%s\","
+                   "\"relay\":\"none\",\"external\":false}\n", app, ltok);
+        free(lapp); free(ltok);
+        if (mine) { s4_free_lines(lines, n); return 0; }
+    }
+    unsigned char raw[24];
+    FILE *f = fopen("/dev/urandom", "r");
+    if (!f || fread(raw, 1, sizeof(raw), f) != sizeof(raw)) {
+        if (f) fclose(f);
+        s4_free_lines(lines, n);
+        return s4_error("push registration failed: no randomness source");
+    }
+    fclose(f);
+    char token[80];
+    int pos = snprintf(token, sizeof(token), "sevyn-push-v1.");
+    for (size_t i = 0; i < sizeof(raw); i++)
+        pos += snprintf(token + pos, sizeof(token) - (size_t)pos,
+                        "%02x", raw[i]);
+    char line[256];
+    snprintf(line, sizeof(line),
+             "{\"app\":\"%s\",\"token\":\"%s\",\"createdAt\":%lld}",
+             app, token, s4_now_ms());
+    char **grown = realloc(lines, sizeof(char *) * (size_t)(n + 1));
+    if (!grown) { s4_free_lines(lines, n); return s4_error("out of memory"); }
+    lines = grown;
+    lines[n] = strdup(line);
+    if (!lines[n]) { s4_free_lines(lines, n); return s4_error("out of memory"); }
+    int rc = push_store_write(lines, n + 1);
+    s4_free_lines(lines, n + 1);
+    if (rc != 0)
+        return s4_error("cannot write push registry");
+    printf("{\"ok\":true,\"app\":\"%s\",\"token\":\"%s\","
+           "\"relay\":\"none\",\"external\":false}\n", app, token);
+    return 0;
+}
+static int cmd_notify_unregister(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify unregister needs --app <id>");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    int kept = 0, removed = 0;
+    for (int i = 0; i < n; i++) {
+        char *lapp = s4_json_str_field(lines[i], "app");
+        int mine = lapp && strcmp(lapp, app) == 0;
+        free(lapp);
+        if (mine) { removed++; free(lines[i]); }
+        else lines[kept++] = lines[i];
+    }
+    int rc = push_store_write(lines, kept);
+    for (int i = 0; i < kept; i++) free(lines[i]);
+    free(lines);
+    if (rc != 0)
+        return s4_error("cannot write push registry");
+    printf("{\"ok\":true,\"app\":\"%s\",\"removed\":%d}\n", app, removed);
+    return 0;
+}
+static int cmd_notify_push(int argc, char **argv)
+{
+    const char *token = s4_flag(argc, argv, "--token");
+    const char *title = s4_flag(argc, argv, "--title");
+    const char *body = s4_flag(argc, argv, "--body");
+    const char *data_b64 = s4_flag(argc, argv, "--data-b64");
+    if (!token || !*token || !title || !*title)
+        return s4_error("notify push needs --token <t> --title <t>");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    char *app = NULL;
+    for (int i = 0; i < n && !app; i++) {
+        char *ltok = s4_json_str_field(lines[i], "token");
+        if (ltok && strcmp(ltok, token) == 0)
+            app = s4_json_str_field(lines[i], "app");
+        free(ltok);
+    }
+    s4_free_lines(lines, n);
+    if (!app || !valid_app_id(app)) {
+        free(app);
+        return s4_error("push delivery refused: unknown device token");
+    }
+    if (s4_permission_state(app, "notifications") != 2) {
+        free(app);
+        return s4_error("push delivery refused: notifications "
+                        "permission revoked for this app");
+    }
+    char post_id[64];
+    int post_rc = notify_post_inbox(app, title, body ? body : title,
+                                    NULL, NULL, 0, data_b64, NULL,
+                                    post_id, sizeof(post_id));
+    if (post_rc != 0) {
+        free(app);
+        return s4_error("push delivery failed: notification inbox "
+                        "unavailable (statusd unreachable?)");
+    }
+    /* Queue the remote event for the app (drained by its JS listener
+     * poll, or on next start). Same shape as cmd_notify_event. */
+    char *e_title = s4_json_escape(title);
+    char *e_body = s4_json_escape(body ? body : title);
+    char *e_data = s4_json_escape(data_b64 ? data_b64 : "");
+    size_t cap = strlen(e_title) + strlen(e_body) + strlen(e_data) + 192;
+    char *line = malloc(cap);
+    if (!line) {
+        free(e_title); free(e_body); free(e_data); free(app);
+        return s4_error("out of memory");
+    }
+    snprintf(line, cap,
+             "{\"kind\":\"remote\",\"id\":\"%s\",\"identifier\":\"%s\","
+             "\"title\":\"%s\",\"body\":\"%s\",\"dataB64\":\"%s\","
+             "\"ts\":%lld}",
+             post_id, post_id, e_title, e_body, e_data, s4_now_ms());
+    free(e_title); free(e_body); free(e_data);
+    char queue[512], last[512];
+    s4_event_paths(app, queue, sizeof(queue), last, sizeof(last));
+    int rc = s4_append_line(queue, line, 100);
+    free(line);
+    if (rc != 0) {
+        free(app);
+        return s4_error("push banner posted but event queue write failed");
+    }
+    printf("{\"ok\":true,\"app\":\"%s\",\"id\":\"%s\","
+           "\"delivered\":\"device\"}\n", app, post_id);
+    free(app);
+    return 0;
+}
+static int cmd_notify_relay(void)
+{
+    printf("{\"ok\":true,\"externalRelay\":false,\"relay\":\"none\","
+           "\"reason\":\"no APNs/FCM-style relay service yet; on-device "
+           "push registry delivers via sevyn notify push --token\"}\n");
+    return 0;
+}
+
 static int cmd_notify_subverb(int argc, char **argv)
 {
     const char *sub = argv[2];
@@ -24354,6 +25335,14 @@ static int cmd_notify_subverb(int argc, char **argv)
         return cmd_notify_last_response(argc, argv, 0);
     if (strcmp(sub, "clear-last-response") == 0)
         return cmd_notify_last_response(argc, argv, 1);
+    if (strcmp(sub, "register") == 0)
+        return cmd_notify_register(argc, argv);
+    if (strcmp(sub, "unregister") == 0)
+        return cmd_notify_unregister(argc, argv);
+    if (strcmp(sub, "push") == 0)
+        return cmd_notify_push(argc, argv);
+    if (strcmp(sub, "relay") == 0)
+        return cmd_notify_relay();
     if (strcmp(sub, "permission") == 0 || strcmp(sub, "request") == 0) {
         const char *app = s4_flag(argc, argv, "--app");
         if (!app || !valid_app_id(app))
@@ -24569,7 +25558,7 @@ static char *s4_http_get(const char *url)
     res.headers_json[0] = '\0';
     if (net_do_request("GET", url, "User-Agent: SevynOS/1.0 "
                                      "(location service)",
-                       "", &sink, 0, 0, &res) != 0)
+                       "", 0, &sink, 0, 0, &res) != 0)
         return NULL;
     if (res.status != 200)
         return NULL;
@@ -28859,6 +29848,10 @@ typedef struct {
     char version[128];
     char kern_sha256[65];
     char initrd_sha256[65];
+    /* ESP slice 2: optional rootfs_sha256 line binding the slot
+     * rootfs the boot-only initramfs unpacks. Empty when the pair
+     * is a full initramfs with no slot rootfs. */
+    char rootfs_sha256[65];
 } inst_esp_marker;
 
 typedef struct {
@@ -28866,6 +29859,8 @@ typedef struct {
     char version[128];      /* marker version of the copied pair */
     char kern_sha256[65];
     char initrd_sha256[65];
+    char rootfs_sha256[65]; /* empty when no rootfs in the source */
+    int has_rootfs;         /* rootfs.cpio.zst sits in dir */
     char source[512];       /* one token: device or directory */
     char source_label[64];  /* ESP label, or "-" */
 } inst_live_source;
@@ -28902,6 +29897,9 @@ static int inst_parse_esp_marker(const char *text, inst_esp_marker *out)
         else if (strcmp(line, "initramfs_sha256") == 0)
             snprintf(out->initrd_sha256, sizeof(out->initrd_sha256),
                      "%s", value);
+        else if (strcmp(line, "rootfs_sha256") == 0)
+            snprintf(out->rootfs_sha256, sizeof(out->rootfs_sha256),
+                     "%s", value);
         else
             return -1;
     }
@@ -28914,8 +29912,11 @@ static int inst_parse_esp_marker(const char *text, inst_esp_marker *out)
             c != '+' && c != '-')
             return -1;
     }
-    const char *hashes[2] = {out->kern_sha256, out->initrd_sha256};
-    for (int h = 0; h < 2; h++) {
+    const char *hashes[3] = {out->kern_sha256, out->initrd_sha256,
+                             out->rootfs_sha256};
+    for (int h = 0; h < 3; h++) {
+        if (h == 2 && !hashes[h][0])
+            continue; /* rootfs line is optional */
         if (strlen(hashes[h]) != 64)
             return -1;
         for (int i = 0; i < 64; i++)
@@ -28975,6 +29976,167 @@ static int inst_verify_pair_hashes(const char *dir,
     if (inst_file_sha256_hex(path, hex) != 0 ||
         strcasecmp(hex, marker->initrd_sha256) != 0)
         return -1;
+    if (marker->rootfs_sha256[0]) {
+        snprintf(path, sizeof(path), "%s/rootfs.cpio.zst", dir);
+        if (inst_file_sha256_hex(path, hex) != 0 ||
+            strcasecmp(hex, marker->rootfs_sha256) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* ESP slice 2: locate the install source's rootfs and copy it
+ * into the source dir as rootfs.cpio.zst. Candidates, in order:
+ * already in the source dir (host-test env dir), the running
+ * system's own slot rootfs under /data/slots/<booted|A|B>/, and
+ * the boot stick's data partition (boot-mode marker data_dev,
+ * mounted read-only; slots/A on the stick). When the marker binds
+ * a rootfs hash, only a hash-matching candidate counts and a
+ * missing match refuses the install (a boot-only pair without
+ * its rootfs would install an unbootable system). Without a
+ * marker line, a found rootfs is still copied and its hash
+ * recorded so the new ESP marker binds it. Returns 0 when the
+ * source is consistent (rootfs copied or genuinely absent with
+ * no marker line), -1 on refusal. */
+static int inst_resolve_rootfs(inst_live_source *src,
+                               const inst_esp_marker *marker)
+{
+    char dst[PATH_MAX];
+    snprintf(dst, sizeof(dst), "%s/rootfs.cpio.zst", src->dir);
+    char candidates[4][PATH_MAX];
+    int ncand = 0;
+    snprintf(candidates[ncand++], PATH_MAX, "%s", dst);
+    const char *data_root = env_or("SEVYN_INSTALL_DATA_ROOT", "/data");
+    char booted = 'A';
+    {
+        char *cmdline = read_file_cap("/proc/cmdline", 4096);
+        if (cmdline) {
+            char *p = strstr(cmdline, "sevyn.slot=");
+            if (p && (p[11] == 'A' || p[11] == 'B'))
+                booted = p[11];
+            free(cmdline);
+        }
+    }
+    snprintf(candidates[ncand++], PATH_MAX,
+             "%s/slots/%c/rootfs.cpio.zst", data_root, booted);
+    snprintf(candidates[ncand++], PATH_MAX,
+             "%s/slots/A/rootfs.cpio.zst", data_root);
+    snprintf(candidates[ncand++], PATH_MAX,
+             "%s/slots/B/rootfs.cpio.zst", data_root);
+    for (int i = 0; i < ncand; i++) {
+        if (!inst_is_file(candidates[i]))
+            continue;
+        char hex[65];
+        if (inst_file_sha256_hex(candidates[i], hex) != 0)
+            continue;
+        if (marker->rootfs_sha256[0] &&
+            strcasecmp(hex, marker->rootfs_sha256) != 0) {
+            fprintf(stderr,
+                    "live-esp: rootfs candidate %s hash does not "
+                    "match the marker rootfs_sha256 — skipping\n",
+                    candidates[i]);
+            continue;
+        }
+        if (strcmp(candidates[i], dst) != 0 &&
+            copy_file_contents(candidates[i], dst, 0644) != 0) {
+            fprintf(stderr,
+                    "live-esp: copying rootfs from %s failed\n",
+                    candidates[i]);
+            return -1;
+        }
+        snprintf(src->rootfs_sha256, sizeof(src->rootfs_sha256),
+                 "%s", hex);
+        src->has_rootfs = 1;
+        printf("live-esp: rootfs %s (sha256 %.12s...)\n",
+               candidates[i], hex);
+        return 0;
+    }
+    /* Boot stick data partition, mounted read-only. */
+    {
+        const char *marker_path =
+            env_or("SEVYN_BOOT_MARKER", "/run/sevyn-boot-mode");
+        char *text = read_file_cap(marker_path, 4096);
+        char data_dev[256] = "";
+        if (text) {
+            char *save = NULL;
+            for (char *line = strtok_r(text, "\n", &save); line;
+                 line = strtok_r(NULL, "\n", &save)) {
+                if (strncmp(line, "data_dev=", 9) == 0 && line[9])
+                    snprintf(data_dev, sizeof(data_dev), "%s",
+                             line + 9);
+            }
+            free(text);
+        }
+        if (data_dev[0]) {
+            /* The boot data partition is ext4: reuse an existing
+             * mount (persistent boot: it is /data, already tried
+             * above) or mount it read-only fresh (live Try /
+             * Install: init deliberately did not mount it). */
+            char mnt[256];
+            snprintf(mnt, sizeof(mnt),
+                     "/tmp/sevyn-live-data-mnt-%d", (int)getpid());
+            char root[1024];
+            int owned = 0;
+            int have_root =
+                inst_existing_mount_for(data_dev, root,
+                                        sizeof(root)) == 0;
+            if (!have_root &&
+                (mkdir(mnt, 0755) == 0 || errno == EEXIST)) {
+                char *margv[] = {"/bin/busybox", "mount", "-t",
+                                 "ext4", "-o", "ro", data_dev, mnt,
+                                 NULL};
+                char *mout = NULL;
+                if (inst_run_capture_all(margv, &mout) == 0) {
+                    snprintf(root, sizeof(root), "%s", mnt);
+                    owned = 1;
+                    have_root = 1;
+                } else {
+                    fprintf(stderr,
+                            "live-esp: mounting boot data "
+                            "partition %s read-only failed\n",
+                            data_dev);
+                    rmdir(mnt);
+                }
+                free(mout);
+            }
+            if (have_root) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand),
+                         "%s/slots/A/rootfs.cpio.zst", root);
+                int found = inst_is_file(cand);
+                char hex[65] = "";
+                if (found &&
+                    inst_file_sha256_hex(cand, hex) == 0 &&
+                    (!marker->rootfs_sha256[0] ||
+                     strcasecmp(hex, marker->rootfs_sha256) == 0) &&
+                    copy_file_contents(cand, dst, 0644) == 0) {
+                    snprintf(src->rootfs_sha256,
+                             sizeof(src->rootfs_sha256), "%s", hex);
+                    src->has_rootfs = 1;
+                    printf("live-esp: rootfs %s (boot data "
+                           "partition, sha256 %.12s...)\n",
+                           cand, hex);
+                    if (owned)
+                        inst_umount(root);
+                    return 0;
+                }
+                if (owned)
+                    inst_umount(root);
+            }
+        }
+    }
+    if (marker->rootfs_sha256[0]) {
+        fprintf(stderr,
+                "live-esp: marker binds rootfs_sha256 %.12s... "
+                "but no matching rootfs.cpio.zst was found in "
+                "the source dir, /data slots, or the boot data "
+                "partition — refusing to install a boot-only "
+                "pair without its rootfs\n",
+                marker->rootfs_sha256);
+        return -1;
+    }
+    src->has_rootfs = 0;
+    src->rootfs_sha256[0] = '\0';
     return 0;
 }
 
@@ -29527,6 +30689,11 @@ static int inst_live_scan_once(const char *exclude_disk,
                 running);
         return -1;
     }
+    /* ESP slice 2: resolve + copy the rootfs first (it may need
+     * the boot data partition mounted); the hash verify below
+     * then covers it when the marker binds it. */
+    if (inst_resolve_rootfs(src, &copied) != 0)
+        return -1;
     if (inst_verify_pair_hashes(src->dir, &copied) != 0) {
         fprintf(stderr,
                 "live-esp scan: copied pair hash mismatch "
@@ -29540,6 +30707,9 @@ static int inst_live_scan_once(const char *exclude_disk,
              copied.kern_sha256);
     snprintf(src->initrd_sha256, sizeof(src->initrd_sha256), "%s",
              copied.initrd_sha256);
+    if (!src->has_rootfs)
+        snprintf(src->rootfs_sha256, sizeof(src->rootfs_sha256),
+                 "%s", copied.rootfs_sha256);
     if (best_disk.is_file)
         snprintf(src->source, sizeof(src->source), "%s",
                  best_disk.disk);
@@ -29599,6 +30769,9 @@ static int inst_live_kernel(inst_live_source *src,
                     dir, marker.version, inst_version());
             return -1;
         }
+        snprintf(src->dir, sizeof(src->dir), "%s", dir);
+        if (inst_resolve_rootfs(src, &marker) != 0)
+            return -1;
         if (inst_verify_pair_hashes(dir, &marker) != 0) {
             fprintf(stderr,
                     "live-esp: %s pair hash mismatch against "
@@ -29606,13 +30779,16 @@ static int inst_live_kernel(inst_live_source *src,
                     dir, INST_ESP_VERSION_FILE);
             return -1;
         }
-        snprintf(src->dir, sizeof(src->dir), "%s", dir);
         snprintf(src->version, sizeof(src->version), "%s",
                  marker.version);
         snprintf(src->kern_sha256, sizeof(src->kern_sha256), "%s",
                  marker.kern_sha256);
         snprintf(src->initrd_sha256, sizeof(src->initrd_sha256),
                  "%s", marker.initrd_sha256);
+        if (!src->has_rootfs)
+            snprintf(src->rootfs_sha256,
+                     sizeof(src->rootfs_sha256), "%s",
+                     marker.rootfs_sha256);
         snprintf(src->source, sizeof(src->source), "%s", dir);
         snprintf(src->source_label, sizeof(src->source_label), "-");
         printf("live-esp: using %s (version %s)\n", dir,
@@ -29760,9 +30936,19 @@ static int inst_write_slots(inst_part_io *io, const char *kern_dir,
             "mkdir /slots/A\n"
             "mkdir /slots/B\n"
             "write %s/vmlinuz /slots/A/vmlinuz\n"
-            "write %s/initramfs.cpio.gz /slots/A/initramfs.cpio.gz\n"
-            "write %s /slot-state.json\n",
-            kern_dir, kern_dir, state);
+            "write %s/initramfs.cpio.gz /slots/A/initramfs.cpio.gz\n",
+            kern_dir, kern_dir);
+    /* ESP slice 2: the slot rootfs the boot-only initramfs
+     * unpacks, when the source carried one. */
+    {
+        char rootfs_path[PATH_MAX];
+        snprintf(rootfs_path, sizeof(rootfs_path),
+                 "%s/rootfs.cpio.zst", kern_dir);
+        if (inst_is_file(rootfs_path))
+            fprintf(f, "write %s /slots/A/rootfs.cpio.zst\n",
+                    rootfs_path);
+    }
+    fprintf(f, "write %s /slot-state.json\n", state);
     fclose(f);
     char *argv[] = {"debugfs", "-w", "-f", cmds,
                     (char *)inst_io_target(io), NULL};
@@ -30616,12 +31802,37 @@ static int cmd_install_install(const char *disk_arg, const char *target,
                             "::/initramfs.cpio.gz") != 0)
         ok = 0;
     /* The new ESP carries the copied pair's version marker, so
-     * a later install from this disk can verify it. */
+     * a later install from this disk can verify it. Written from
+     * the verified live_src fields (not copied verbatim) so the
+     * ESP slice 2 rootfs hash is bound even when the source
+     * marker predated the rootfs line. */
     if (ok) {
         char guest[64];
         snprintf(guest, sizeof(guest), "::/%s", INST_ESP_VERSION_FILE);
-        if (inst_esp_copy(&esp_io, (char *[]){vermark}, 1, guest) != 0)
+        char vermark_tmp[PATH_MAX];
+        snprintf(vermark_tmp, sizeof(vermark_tmp),
+                 "/tmp/sevyn-inst-vermark-%d", (int)getpid());
+        FILE *mf = fopen(vermark_tmp, "w");
+        if (!mf) {
             ok = 0;
+        } else {
+            fprintf(mf,
+                    "version=%s\n"
+                    "vmlinuz_sha256=%s\n"
+                    "initramfs_sha256=%s\n",
+                    live_src.version, live_src.kern_sha256,
+                    live_src.initrd_sha256);
+            if (live_src.has_rootfs && live_src.rootfs_sha256[0])
+                fprintf(mf, "rootfs_sha256=%s\n",
+                        live_src.rootfs_sha256);
+            if (fclose(mf) != 0)
+                ok = 0;
+        }
+        if (ok &&
+            inst_esp_copy(&esp_io, (char *[]){vermark_tmp}, 1,
+                          guest) != 0)
+            ok = 0;
+        unlink(vermark_tmp);
     }
     char grubcfg[PATH_MAX];
     snprintf(grubcfg, sizeof(grubcfg), "/tmp/sevyn-inst-grub-%d",
@@ -30741,7 +31952,10 @@ static int cmd_install_install(const char *disk_arg, const char *target,
             strcmp(written.version, live_src.version) == 0 &&
             strcmp(written.kern_sha256, live_src.kern_sha256) == 0 &&
             strcmp(written.initrd_sha256,
-                   live_src.initrd_sha256) == 0;
+                   live_src.initrd_sha256) == 0 &&
+            strcmp(written.rootfs_sha256,
+                   live_src.has_rootfs ? live_src.rootfs_sha256
+                                       : "") == 0;
         free(marker_text);
         if (!marker_ok) {
             fprintf(stderr,
@@ -31522,6 +32736,225 @@ static int cmd_time(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+
+/* game — `sevyn game cook <asset...> [--out <dir>]` (engine
+ * slice 4). Thin forwarder to `sevyn-gamed cook` (built
+ * from the pinned sevyn-game-engine tree): validates glTF
+ * models/textures/sounds/scenes for real and packs them under
+ * assets/ with a content-hashed asset-manifest.json. Sevyn
+ * Code's asset browser runs exactly this verb. A missing
+ * sevyn-cook is an honest error, never fake success. */
+static int cmd_game(int argc, char **argv)
+{
+    if (argc < 4 || strcmp(argv[2], "cook") != 0) {
+        fprintf(stderr, "usage: sevyn game cook <asset...> [--out <dir>]\n");
+        return 1;
+    }
+    char **cook_argv = calloc((size_t)argc + 1, sizeof(char *));
+    if (!cook_argv)
+        return 1;
+    cook_argv[0] = (char *)"/usr/local/bin/sevyn-gamed";
+    cook_argv[1] = (char *)"cook";
+    int n = 2;
+    for (int i = 3; i < argc; i++)
+        cook_argv[n++] = argv[i];
+    cook_argv[n] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(cook_argv);
+        fprintf(stderr, "error: cannot start sevyn-cook\n");
+        return 1;
+    }
+    if (pid == 0) {
+        execv("/usr/local/bin/sevyn-gamed", cook_argv);
+        fprintf(stderr,
+                "error: cannot run /usr/local/bin/sevyn-gamed — "
+                "is the game engine staged in this image?\n");
+        _exit(127);
+    }
+    free(cook_argv);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    fprintf(stderr, "error: sevyn-cook died on signal %d\n",
+            WTERMSIG(status));
+    return 1;
+}
+
+/* gamepad — `sevyn gamepad list|test|rumble`                          */
+/* sevyn-gamepadd owns the evdev nodes (classification, W3C standard   */
+/* mapping, rumble, battery); the CLI only talks to its socket        */
+/* (/run/sevyn-gamepad.sock, SEVYN_GAMEPAD_SOCK override for tests)   */
+/* and relays the JSON. A missing daemon, a missing pad and a pad     */
+/* without force feedback are all honest errors, never fake success.  */
+/* ------------------------------------------------------------------ */
+
+#define GAMEPAD_SOCK "/run/sevyn-gamepad.sock"
+
+static int gamepad_connect(void)
+{
+    int fd = connect_sock("SEVYN_GAMEPAD_SOCK", GAMEPAD_SOCK);
+    if (fd < 0) {
+        fprintf(stderr,
+                "error: cannot reach the gamepad daemon (%s) — "
+                "is sevyn-gamepadd running?\n",
+                env_or("SEVYN_GAMEPAD_SOCK", GAMEPAD_SOCK));
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+/* Print a daemon JSON reply: the line itself on ok:true, the error
+ * text on ok:false. Returns the process exit code. */
+static int gamepad_print_reply(const char *reply)
+{
+    if (strstr(reply, "\"ok\":true") != NULL) {
+        printf("%s\n", reply);
+        return 0;
+    }
+    char *err = json_string_after(reply, NULL, "\"error\"");
+    fprintf(stderr, "error: %s\n",
+            err ? err : "gamepad daemon refused the request");
+    free(err);
+    return 1;
+}
+
+static int cmd_gamepad_list(void)
+{
+    int fd = gamepad_connect();
+    if (fd < 0)
+        return 1;
+    if (send_line(fd, "LIST") != 0) {
+        fprintf(stderr, "error: cannot talk to the gamepad daemon\n");
+        close(fd);
+        return 1;
+    }
+    char reply[16384];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0) {
+        fprintf(stderr, "error: no reply from the gamepad daemon\n");
+        return 1;
+    }
+    if (strstr(reply, "\"ok\":true") != NULL &&
+        strstr(reply, "\"pads\":[]") != NULL) {
+        printf("no gamepads connected\n");
+        return 0;
+    }
+    return gamepad_print_reply(reply);
+}
+
+/* Stream WATCH events until Ctrl-C / EOF: the live input test.
+ * Works with zero pads connected (hotplug events arrive as pads
+ * are plugged in), so it never fails just for an empty list. */
+static int cmd_gamepad_test(void)
+{
+    int fd = gamepad_connect();
+    if (fd < 0)
+        return 1;
+    /* No receive timeout here: idle pads are quiet for minutes. */
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (send_line(fd, "WATCH") != 0) {
+        fprintf(stderr, "error: cannot talk to the gamepad daemon\n");
+        close(fd);
+        return 1;
+    }
+    fprintf(stderr,
+            "watching gamepads — press buttons / move sticks, "
+            "Ctrl-C to stop\n");
+    char line[16384];
+    int n;
+    while ((n = read_line(fd, line, sizeof(line))) > 0) {
+        printf("%s\n", line);
+        fflush(stdout);
+    }
+    close(fd);
+    if (n < 0 && errno != EINTR) {
+        fprintf(stderr, "error: gamepad daemon closed the stream\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_gamepad_rumble(int argc, char **argv)
+{
+    long index = 0;
+    long ms = 300;
+    if (argc >= 4) {
+        char *end = NULL;
+        index = strtol(argv[3], &end, 10);
+        if (end == argv[3] || *end != '\0' || index < 0) {
+            fprintf(stderr,
+                    "error: invalid gamepad index '%s'\n", argv[3]);
+            return 1;
+        }
+    }
+    if (argc >= 5) {
+        char *end = NULL;
+        ms = strtol(argv[4], &end, 10);
+        if (end == argv[4] || *end != '\0' || ms <= 0 || ms > 30000) {
+            fprintf(stderr,
+                    "error: invalid rumble duration '%s' "
+                    "(1..30000 ms)\n",
+                    argv[4]);
+            return 1;
+        }
+    }
+    char request[96];
+    snprintf(request, sizeof(request), "RUMBLE %ld 1.0 1.0 %ld",
+             index, ms);
+    int fd = gamepad_connect();
+    if (fd < 0)
+        return 1;
+    if (send_line(fd, request) != 0) {
+        fprintf(stderr, "error: cannot talk to the gamepad daemon\n");
+        close(fd);
+        return 1;
+    }
+    char reply[4096];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0) {
+        fprintf(stderr, "error: no reply from the gamepad daemon\n");
+        return 1;
+    }
+    if (strstr(reply, "\"ok\":true") != NULL) {
+        printf("rumble: index=%ld duration_ms=%ld\n", index, ms);
+        return 0;
+    }
+    return gamepad_print_reply(reply);
+}
+
+static int cmd_gamepad(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "list") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_gamepad_list();
+    }
+    if (strcmp(argv[2], "test") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_gamepad_test();
+    }
+    if (strcmp(argv[2], "rumble") == 0) {
+        if (argc > 5)
+            return usage();
+        return cmd_gamepad_rumble(argc, argv);
+    }
+    return usage();
+}
+
+/* ------------------------------------------------------------------ */
 /* dispatch + REPL                                                     */
 /* `sevyn poweroff` / `sevyn reboot`: ask statusd to power the
  * system off or reboot it (statusd signals init, which does the
@@ -31814,6 +33247,10 @@ static int dispatch(int argc, char **argv)
         return cmd_tailscale(argc, argv);
     if (strcmp(argv[1], "time") == 0)
         return cmd_time(argc, argv);
+    if (strcmp(argv[1], "gamepad") == 0)
+        return cmd_gamepad(argc, argv);
+    if (strcmp(argv[1], "game") == 0)
+        return cmd_game(argc, argv);
     if (strcmp(argv[1], "tokrah") == 0)
         return cmd_tokrah(argc, argv);
     if (strcmp(argv[1], "app") == 0)
@@ -31904,17 +33341,36 @@ static int cmd_web(int argc, char **argv)
  * they match. Absent pack + any other verb => exit 3 + JSON
  * pack-not-installed, never a fake success. */
 #define EMU_PACK_DIR "/var/lib/sevyn/packs/arm-emulator"
+#define SIM_PACK_DIR "/var/lib/sevyn/packs/phone-simulator"
+/* --simulator on pack verbs selects the native-arch Phone
+ * Simulator pack (x86_64 guest, KVM; Kevon 2026-12-25 Apple
+ * Simulator model). Default simulator pack 1.0.0 hosted
+ * 2026-12-25 after CI boot-simulator green (PR #765). */
+static int emu_simulator;
 #if defined(__x86_64__)
 #define EMU_DEFAULT_PACK_VERSION "1.0.6"
 #define EMU_DEFAULT_PACK_URL \
     "https://api.sevynos.org/packs/arm-emulator-pack-1.0.6-x86_64.tar.gz"
 #define EMU_DEFAULT_PACK_SHA256 "1c71248a640fd2502135ed50eec52c53b7089840b80a59be2eb24d4019dab28b"
 #define EMU_DEFAULT_PACK_SIZE 354565098
+#define SIM_DEFAULT_PACK_VERSION "1.0.0"
+#define SIM_DEFAULT_PACK_URL \
+    "https://api.sevynos.org/packs/phone-simulator-pack-1.0.0-x86_64.tar.gz"
+#define SIM_DEFAULT_PACK_SHA256 "a166a70887d720c7c76d4214e13ef2c19e1b62cbdccccf19e4f230c8361f23b7"
+#define SIM_DEFAULT_PACK_SIZE 371374998
 #endif
 
 static const char *emu_pack_dir(void)
 {
+    if (emu_simulator)
+        return env_or("SEVYN_SIMULATOR_PACK", SIM_PACK_DIR);
     return env_or("SEVYN_EMULATOR_PACK", EMU_PACK_DIR);
+}
+
+static const char *emu_qemu_name(void)
+{
+    return emu_simulator ? "qemu-system-x86_64"
+                         : "qemu-system-aarch64";
 }
 
 /* Dotted-version compare: -1/0/1. Non-numeric parts count 0. */
@@ -31961,6 +33417,31 @@ static int emu_pack_status_native(void)
     snprintf(manifest, sizeof(manifest), "%s/pack.json", pack);
     FILE *f = fopen(manifest, "r");
     if (!f) {
+        if (emu_simulator) {
+            printf("{\"packDir\":\"%s\",\"installed\":false,"
+                   "\"ready\":false,\"outdated\":false,\"kind\":"
+                   "\"simulator\",\"error\":\"pack-not-installed\","
+                   "\"hint\":\"Tap Install pack in the Emulator app, or "
+                   "run: sevyn emulator install-pack --simulator "
+                   "(downloads the default pack; on-demand, not in "
+                   "the base image).\","
+#ifdef SIM_DEFAULT_PACK_URL
+                   "\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+                   "\"sha256\":\"%s\",\"sizeBytes\":%d},"
+#endif
+                   "\"perfLabel\":\"%s\"}\n",
+                   pack,
+#ifdef SIM_DEFAULT_PACK_URL
+                   SIM_DEFAULT_PACK_VERSION, SIM_DEFAULT_PACK_URL,
+                   SIM_DEFAULT_PACK_SHA256, SIM_DEFAULT_PACK_SIZE,
+#endif
+                   access("/dev/kvm", R_OK | W_OK) == 0
+                       ? "Phone Simulator — native x86_64 guest, "
+                         "KVM accelerated (near-native)"
+                       : "Phone Simulator — native x86_64 guest, "
+                         "TCG (no /dev/kvm)");
+            return 0;
+        }
 #ifdef EMU_DEFAULT_PACK_URL
         printf("{\"packDir\":\"%s\",\"installed\":false,"
                "\"ready\":false,\"outdated\":false,"
@@ -32000,7 +33481,7 @@ static int emu_pack_status_native(void)
     }
     char path[1300];
     int missing = 0;
-    snprintf(path, sizeof(path), "%s/bin/qemu-system-aarch64", pack);
+    snprintf(path, sizeof(path), "%s/bin/%s", pack, emu_qemu_name());
     if (access(path, X_OK) != 0) missing = 1;
     snprintf(path, sizeof(path), "%s/guest/Image", pack);
     if (access(path, R_OK) != 0) missing = 1;
@@ -32016,21 +33497,37 @@ static int emu_pack_status_native(void)
     int outdated = 0;
 #ifdef EMU_DEFAULT_PACK_URL
     outdated = version[0] &&
-               emu_version_cmp(version, EMU_DEFAULT_PACK_VERSION) < 0;
+               emu_version_cmp(version, emu_simulator
+                   ? SIM_DEFAULT_PACK_VERSION
+                   : EMU_DEFAULT_PACK_VERSION) < 0;
 #endif
     printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":%s,"
            "\"version\":\"%s\",\"outdated\":%s",
            pack, missing ? "false" : "true", version,
            outdated ? "true" : "false");
 #ifdef EMU_DEFAULT_PACK_URL
-    printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
-           "\"sha256\":\"%s\",\"sizeBytes\":%d}",
-           EMU_DEFAULT_PACK_VERSION, EMU_DEFAULT_PACK_URL,
-           EMU_DEFAULT_PACK_SHA256, EMU_DEFAULT_PACK_SIZE);
+    if (emu_simulator)
+        printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+               "\"sha256\":\"%s\",\"sizeBytes\":%d}",
+               SIM_DEFAULT_PACK_VERSION, SIM_DEFAULT_PACK_URL,
+               SIM_DEFAULT_PACK_SHA256, SIM_DEFAULT_PACK_SIZE);
+    else
+        printf(",\"defaultPack\":{\"version\":\"%s\",\"url\":\"%s\","
+               "\"sha256\":\"%s\",\"sizeBytes\":%d}",
+               EMU_DEFAULT_PACK_VERSION, EMU_DEFAULT_PACK_URL,
+               EMU_DEFAULT_PACK_SHA256, EMU_DEFAULT_PACK_SIZE);
 #endif
+    if (emu_simulator)
+        printf(",\"kind\":\"simulator\",\"perfLabel\":\"%s\"",
+               access("/dev/kvm", R_OK | W_OK) == 0
+                   ? "Phone Simulator — native x86_64 guest, "
+                     "KVM accelerated (near-native)"
+                   : "Phone Simulator — native x86_64 guest, "
+                     "TCG (no /dev/kvm)");
+    else
 #if defined(__aarch64__)
     printf(",\"perfLabel\":\"%s\"",
-           access("/dev/kvm", F_OK) == 0
+           access("/dev/kvm", R_OK | W_OK) == 0
                ? "ARM emulation — KVM accelerated (near-native)"
                : "ARM emulation — TCG software emulation (no /dev/kvm); "
                  "slow, for boot verification");
@@ -32043,7 +33540,8 @@ static int emu_pack_status_native(void)
 #ifdef EMU_DEFAULT_PACK_URL
         printf(",\"hint\":\"Pack %s is outdated; tap Update pack "
                "to install %s (replaces the old pack).\"",
-               version, EMU_DEFAULT_PACK_VERSION);
+               version, emu_simulator ? SIM_DEFAULT_PACK_VERSION
+                                      : EMU_DEFAULT_PACK_VERSION);
 #else
         printf(",\"hint\":\"Pack is outdated.\"");
 #endif
@@ -32089,7 +33587,7 @@ static const char *emu_running_guest(char *name, size_t name_len)
             for (size_t i = 0; i < cg; i++)
                 if (cmd[i] == '\0') cmd[i] = ' ';
         }
-        if (!cf || strstr(cmd, "qemu-system-aarch64")) {
+        if (!cf || strstr(cmd, "qemu-system-")) {
             snprintf(name, name_len, "%s", e->d_name);
             closedir(d);
             return name;
@@ -32140,7 +33638,9 @@ static int emu_install_pack_native(int argc, char **argv)
     const char *source = NULL;
     const char *sha = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--simulator") == 0)
+            emu_simulator = 1;
+        else if (strcmp(argv[i], "--sha256") == 0 && i + 1 < argc)
             sha = argv[++i];
         else if (argv[i][0] != '-' && !source)
             source = argv[i];
@@ -32152,15 +33652,34 @@ static int emu_install_pack_native(int argc, char **argv)
         }
     }
     if (!source) {
-#ifdef EMU_DEFAULT_PACK_URL
-        source = EMU_DEFAULT_PACK_URL;
-        sha = EMU_DEFAULT_PACK_SHA256;
+        if (emu_simulator) {
+#ifdef SIM_DEFAULT_PACK_URL
+            source = SIM_DEFAULT_PACK_URL;
+            sha = SIM_DEFAULT_PACK_SHA256;
 #else
-        printf("{\"error\":\"no default ARM Emulator pack for "
-               "this host arch; pass a pack file-or-url plus "
-               "--sha256\"}\n");
-        return 1;
+            printf("{\"error\":\"no default Phone Simulator pack "
+                   "for this host arch; pass a pack file-or-url "
+                   "plus --sha256\"}\n");
+            return 1;
 #endif
+        } else {
+            /* Braces are load-bearing: without them the sha
+             * assignment below binds outside the else and
+             * overwrites the simulator sha with the ARM pack
+             * sha, so every Phone Simulator install failed
+             * verification against the wrong pack (GF65
+             * 2026-12-26: downloaded a166a708..., compared
+             * against 1c71248a...). */
+#ifdef EMU_DEFAULT_PACK_URL
+            source = EMU_DEFAULT_PACK_URL;
+            sha = EMU_DEFAULT_PACK_SHA256;
+#else
+            printf("{\"error\":\"no default ARM Emulator pack for "
+                   "this host arch; pass a pack file-or-url plus "
+                   "--sha256\"}\n");
+            return 1;
+#endif
+        }
     }
     if (!sha || strlen(sha) != 64) {
         printf("{\"error\":\"install-pack with a custom source "
@@ -32200,7 +33719,8 @@ static int emu_install_pack_native(int argc, char **argv)
         if (is_url)
             unlink(tarball);
         printf("{\"error\":\"pack sha256 mismatch; refusing to "
-               "extract\"}\n");
+               "extract (expected %s, got %s)\"}\n",
+               sha, hex[0] ? hex : "unreadable");
         return 1;
     }
     if (b43_remove_tree(staging) != 0 || ai_mkdir_p(staging) != 0) {
@@ -32230,8 +33750,8 @@ static int emu_install_pack_native(int argc, char **argv)
     if (access(probe, R_OK) == 0) {
         snprintf(root, sizeof(root), "%s", staging);
     } else {
-        snprintf(root, sizeof(root), "%s/arm-emulator-pack",
-                 staging);
+        snprintf(root, sizeof(root), "%s/%s-pack", staging,
+                 emu_simulator ? "phone-simulator" : "arm-emulator");
         snprintf(probe, sizeof(probe), "%s/pack.json", root);
         if (access(probe, R_OK) != 0) {
             b43_remove_tree(staging);
@@ -32255,7 +33775,8 @@ static int emu_install_pack_native(int argc, char **argv)
     b43_remove_tree(staging);
     b43_remove_tree(old);
     printf("{\"packDir\":\"%s\",\"installed\":true,\"ready\":true,"
-           "\"hint\":\"ARM Emulator pack installed\"}\n", pack);
+           "\"hint\":\"%s pack installed\"}\n", pack,
+           emu_simulator ? "Phone Simulator" : "ARM Emulator");
     return 0;
 }
 
@@ -32265,9 +33786,22 @@ static int cmd_emulator(int argc, char **argv)
         fprintf(stderr, "usage: sevyn emulator <verb> [args...] (see sevyn help)\n");
         return 2;
     }
+    for (int i = 0; i < argc; i++)
+        if (strcmp(argv[i], "--simulator") == 0)
+            emu_simulator = 1;
     char pack_engine[1200], pack_python[1200];
     snprintf(pack_engine, sizeof(pack_engine),
              "%s/engine/sevyn_emulator.py", emu_pack_dir());
+    if (!emu_simulator && access(pack_engine, R_OK) != 0) {
+        /* Engine may live in whichever pack is installed. */
+        char sim_engine[1200];
+        snprintf(sim_engine, sizeof(sim_engine),
+                 "%s/engine/sevyn_emulator.py", SIM_PACK_DIR);
+        if (access(sim_engine, R_OK) == 0)
+            emu_simulator = 1;
+        snprintf(pack_engine, sizeof(pack_engine),
+                 "%s/engine/sevyn_emulator.py", emu_pack_dir());
+    }
     snprintf(pack_python, sizeof(pack_python), "%s/bin/python3",
              emu_pack_dir());
     const char *candidates[] = {

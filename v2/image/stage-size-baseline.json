@@ -1,4 +1,4 @@
 {
-  "initramfs_mib": 476,
-  "note": "BCM4360 relink kit (2026-12-20): MacBook Air Wi-Fi open objects + binutils grew initramfs to 476.1 MiB; baseline bumped deliberately, ESP budget guard still ok (legacy-transition headroom 4.9 MiB). Previous: slice-1 ESP trim target 470 MiB (2026-12-18). stage-size.py fails the build if the packed initramfs grows >5 MiB past this baseline; bump deliberately in the same PR as any intended growth. The ESP budget guard (check-esp-budget.py, legacy 1152 MiB ceiling) remains the hard gate."
+  "initramfs_mib": 474,
+  "note": "ESP slice 2 transition ceiling (2026-12-26): the full transition initramfs must stay <=474 MiB so every legacy 1152 MiB ESP can apply it with real headroom (build-genesis-image.sh hard-fails past 474 in transition mode; check-esp-budget.py remains the formula gate). Trims that got here from 481.8 MiB: photographic wallpapers PNG->JPEG q88, code-server dead extensions/Windows modules/tree-sitter grammars, Chromium crashpad strip, native .node strip, dedupe threshold 64->16 KiB. After the boot-only flip this baseline is superseded by rootfs-size-baseline.json. Previous: 476 (BCM4360 kit, 2026-12-20)."
 }

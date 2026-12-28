@@ -2,13 +2,18 @@
  * store. Run via `make test`. Exits non-zero on first failure
  * count > 0; prints one line per check group. */
 #define _GNU_SOURCE
+#include "gamepad_client.h"
 #include "json.h"
+#include "pwa.h"
 #include "store.h"
 #include "util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -163,11 +168,258 @@ static void test_store(void)
     printf("store: done\n");
 }
 
+static void test_pwa(void)
+{
+    char hash[65];
+    pwa_sha256_hex((const unsigned char *)"abc", 3, hash);
+    CHECK(strcmp(hash,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        == 0, "pwa sha256 vector");
+    pwa_sha256_hex((const unsigned char *)"", 0, hash);
+    CHECK(strcmp(hash,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        == 0, "pwa sha256 empty");
+
+    char err[256];
+    PwaApp app;
+    Json *m = json_parse("{\"name\":\"Tokrah / Social\","
+        "\"startUrl\":\"https://tokrah.app/app/home\","
+        "\"scope\":\"https://tokrah.app/app/\","
+        "\"themeColor\":\"#abc\",\"display\":\"standalone\"}");
+    CHECK(pwa_validate_manifest(m, &app, err, sizeof(err)) == 0,
+          "pwa validate ok");
+    CHECK(strncmp(app.id, "pwa-tokrah-app-", 15) == 0, "pwa id slug");
+    CHECK(strcmp(app.name, "Tokrah Social") == 0, "pwa name sanitized");
+    CHECK(strcmp(app.color, "#aabbcc") == 0, "pwa color expanded");
+    CHECK(strcmp(app.glyph, "T") == 0, "pwa glyph");
+    CHECK(app.icon == NULL, "pwa no icon fallback");
+    char *id1 = strdup(app.id);
+    pwa_app_free(&app);
+    /* Same scope -> same id (dedupe). */
+    CHECK(pwa_validate_manifest(m, &app, err, sizeof(err)) == 0,
+          "pwa revalidate");
+    CHECK(strcmp(app.id, id1) == 0, "pwa id stable");
+    free(id1);
+    pwa_app_free(&app);
+    json_free(m);
+
+    const char *bad[] = {
+        "{\"name\":\"X\",\"startUrl\":\"http://x.app/\",\"scope\":\"http://x.app/\"}",
+        "{\"name\":\"X\",\"startUrl\":\"https://x.app/\",\"scope\":\"https://y.app/\"}",
+        "{\"name\":\"X\",\"startUrl\":\"https://x.app/other\",\"scope\":\"https://x.app/app/\"}",
+        "{\"name\":\"X\",\"startUrl\":\"https://user@x.app/\",\"scope\":\"https://x.app/\"}",
+        "{\"startUrl\":\"https://x.app/\",\"scope\":\"https://x.app/\"}",
+        NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        Json *b = json_parse(bad[i]);
+        CHECK(pwa_validate_manifest(b, &app, err, sizeof(err)) != 0,
+              "pwa rejects bad manifest");
+        json_free(b);
+    }
+    printf("pwa: done\n");
+}
+
+/* --- gamepad client: parse, diff, socket ------------------------- */
+
+static int gp_added, gp_removed, gp_buttons, gp_axes;
+static int gp_last_button;
+static bool gp_last_pressed;
+static double gp_last_axis;
+static void gp_on_added(void *u, const SevynGamepadState *pad)
+{ (void)u; (void)pad; gp_added++; }
+static void gp_on_removed(void *u, const SevynGamepadState *pad)
+{ (void)u; (void)pad; gp_removed++; }
+static void gp_on_button(void *u, const SevynGamepadState *pad, int b,
+                         bool pressed, double value)
+{ (void)u; (void)pad; (void)value; gp_buttons++; gp_last_button = b;
+  gp_last_pressed = pressed; }
+static void gp_on_axis(void *u, const SevynGamepadState *pad, int a,
+                       double value)
+{ (void)u; (void)pad; gp_axes++; gp_last_axis = value; (void)a; }
+static const SevynGamepadEvents GP_EVENTS = {
+    gp_on_added, gp_on_removed, gp_on_button, gp_on_axis
+};
+
+static void test_gamepad_parse_and_diff(void)
+{
+    SevynGamepadState states[SEVYN_GAMEPAD_MAX_PADS];
+    int n = -1;
+    bool snapshot = false;
+    /* Exact sevyn-gamepadd WATCH shape (v2/services/gamepadd.c). */
+    const char *line =
+        "{\"ok\":true,\"type\":\"watch\",\"pads\":[{"
+        "\"index\":0,\"id\":\"045e:0b13 Xbox Wireless Controller\","
+        "\"name\":\"Xbox Wireless Controller\","
+        "\"path\":\"/dev/input/event5\",\"connected\":true,"
+        "\"mapping\":\"standard\",\"buttons\":17,\"axes\":4,"
+        "\"rumble\":true,\"battery\":null,"
+        "\"button_values\":[1,0,0.25],"
+        "\"button_pressed\":[true,false,false],"
+        "\"axis_values\":[0.5,-2,0,0.125]}]}";
+    CHECK(sevyn_gamepad_parse_message(line, states,
+                                      SEVYN_GAMEPAD_MAX_PADS, &n,
+                                      &snapshot),
+          "gamepad snapshot parses");
+    CHECK(n == 1 && snapshot, "gamepad snapshot shape");
+    CHECK(strcmp(states[0].id, "045e:0b13 Xbox Wireless Controller") == 0 &&
+          strcmp(states[0].name, "Xbox Wireless Controller") == 0 &&
+          states[0].has_rumble, "gamepad identity/rumble");
+    CHECK(states[0].button_pressed[0] && !states[0].button_pressed[2] &&
+          states[0].button_value[2] == 0.25, "gamepad buttons");
+    CHECK(states[0].axes[0] == 0.5 && states[0].axes[1] == -1,
+          "gamepad axes clamped");
+
+    SevynGamepadStore store = {0};
+    gp_added = gp_removed = gp_buttons = gp_axes = 0;
+    sevyn_gamepad_store_apply(&store, states, n, snapshot,
+                              &GP_EVENTS, NULL);
+    CHECK(gp_added == 1 && store.count == 1, "gamepad added once");
+    CHECK(gp_buttons == 1 && gp_last_button == 0 && gp_last_pressed,
+          "gamepad initial pressed button emitted");
+    CHECK(gp_axes == 3, "gamepad initial nonzero axes emitted");
+
+    /* Same snapshot again: no churn. */
+    sevyn_gamepad_store_apply(&store, states, n, snapshot,
+                              &GP_EVENTS, NULL);
+    CHECK(gp_added == 1 && gp_buttons == 1 && gp_axes == 3,
+          "gamepad identical snapshot is quiet");
+
+    /* Button release + axis move in a single-pad update. */
+    const char *update =
+        "{\"type\":\"state\",\"index\":0,\"timestamp_ms\":123,"
+        "\"buttons\":[0,0,0],\"pressed\":[false,false,false],"
+        "\"axes\":[0,0,0,0]}";
+    CHECK(sevyn_gamepad_parse_message(update, states,
+                                      SEVYN_GAMEPAD_MAX_PADS, &n,
+                                      &snapshot) &&
+          n == 1 && !snapshot, "gamepad single update parses");
+    sevyn_gamepad_store_apply(&store, states, n, snapshot,
+                              &GP_EVENTS, NULL);
+    /* button 0 release + button 2 analog value returning to 0 */
+    CHECK(gp_buttons == 3 && !gp_last_pressed, "gamepad release emitted");
+    CHECK(gp_last_axis == 0, "gamepad axis return-to-zero emitted");
+
+    /* Empty snapshot removes; acks and garbage are not pad data. */
+    CHECK(sevyn_gamepad_parse_message("{\"type\":\"disconnected\",\"index\":0}",
+                                      states, SEVYN_GAMEPAD_MAX_PADS,
+                                      &n, &snapshot) &&
+          n == 1 && !snapshot && !states[0].connected,
+          "gamepad disconnected event parses");
+    sevyn_gamepad_store_apply(&store, states, n, snapshot,
+                              &GP_EVENTS, NULL);
+    CHECK(gp_removed == 1 && store.count == 0,
+          "gamepad removed by index event");
+    CHECK(sevyn_gamepad_parse_message("{\"ok\":true,\"type\":\"watch\",\"pads\":[]}",
+                                      states, SEVYN_GAMEPAD_MAX_PADS,
+                                      &n, &snapshot) &&
+          n == 0 && snapshot, "gamepad empty snapshot parses");
+    sevyn_gamepad_store_apply(&store, states, n, snapshot,
+                              &GP_EVENTS, NULL);
+    CHECK(gp_removed == 1 && store.count == 0,
+          "gamepad empty snapshot is quiet");
+    CHECK(!sevyn_gamepad_parse_message("{\"ok\":true}", states,
+                                       SEVYN_GAMEPAD_MAX_PADS, &n,
+                                       &snapshot),
+          "gamepad ack ignored");
+    CHECK(!sevyn_gamepad_parse_message("not json", states,
+                                       SEVYN_GAMEPAD_MAX_PADS, &n,
+                                       &snapshot),
+          "gamepad garbage ignored");
+    printf("gamepad parse/diff: done\n");
+}
+
+static void test_gamepad_socket(void)
+{
+    char dir[] = "/tmp/sevyn-webd-test-gamepad-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "gamepad tmpdir");
+    char path[100], rumble_path[256];
+    snprintf(path, sizeof(path), "%s/gamepad.sock", dir);
+    snprintf(rumble_path, sizeof(rumble_path), "%s/rumble.txt", dir);
+
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    CHECK(listener >= 0 &&
+          bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+          listen(listener, 4) == 0, "gamepad fake daemon listens");
+
+    pid_t child = fork();
+    if (child == 0) {
+        /* Fake sevyn-gamepadd: WATCH -> snapshot, then a RUMBLE
+         * connection whose command line is recorded. */
+        int conn = accept(listener, NULL, NULL);
+        char buf[256] = {0};
+        ssize_t got = conn >= 0 ? read(conn, buf, sizeof(buf) - 1) : -1;
+        if (got <= 0 || strncmp(buf, "WATCH\n", 6) != 0)
+            _exit(2);
+        const char *snap =
+            "{\"ok\":true,\"type\":\"watch\",\"pads\":[{\"index\":2,"
+            "\"id\":\"1234:5678 Fake Pad\",\"name\":\"Fake Pad\","
+            "\"connected\":true,\"buttons\":17,\"axes\":4,"
+            "\"rumble\":true,\"button_values\":[1],"
+            "\"button_pressed\":[true],\"axis_values\":[0,0,0,0]}]}\n";
+        if (write(conn, snap, strlen(snap)) < 0)
+            _exit(3);
+        int rumble = accept(listener, NULL, NULL);
+        memset(buf, 0, sizeof(buf));
+        got = rumble >= 0 ? read(rumble, buf, sizeof(buf) - 1) : -1;
+        FILE *f = fopen(rumble_path, "w");
+        if (f && got > 0)
+            fwrite(buf, 1, (size_t)got, f);
+        if (f)
+            fclose(f);
+        _exit(got > 0 ? 0 : 4);
+    }
+    close(listener);
+
+    SevynGamepadClient *client = sevyn_gamepad_client_new(path);
+    gp_added = gp_removed = gp_buttons = gp_axes = 0;
+    CHECK(client && sevyn_gamepad_client_try_connect(client),
+          "gamepad client connects + WATCH");
+    for (int i = 0; i < 200 && gp_added == 0; i++) {
+        sevyn_gamepad_client_readable(client, &GP_EVENTS, NULL);
+        usleep(5000);
+    }
+    CHECK(gp_added == 1 && gp_buttons == 1 && gp_last_pressed,
+          "gamepad snapshot over socket");
+    CHECK(sevyn_gamepad_client_rumble(client, 2, 0.5, 0.25, 120),
+          "gamepad rumble sent");
+    CHECK(!sevyn_gamepad_client_rumble(client, -1, 1, 1, 1),
+          "gamepad rumble bad index refused");
+    int status = 0;
+    waitpid(child, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "gamepad fake daemon saw WATCH + RUMBLE");
+    FILE *f = fopen(rumble_path, "r");
+    char recorded[256] = {0};
+    if (f) {
+        size_t got = fread(recorded, 1, sizeof(recorded) - 1, f);
+        recorded[got] = '\0';
+        fclose(f);
+    }
+    CHECK(strcmp(recorded, "RUMBLE 2 0.500 0.250 120\n") == 0,
+          "gamepad rumble wire format");
+    sevyn_gamepad_client_free(client);
+
+    /* No daemon: connect fails cleanly, never fatal. */
+    client = sevyn_gamepad_client_new("/tmp/sevyn-no-such-gamepadd.sock");
+    CHECK(client && !sevyn_gamepad_client_try_connect(client) &&
+          sevyn_gamepad_client_fd(client) == -1,
+          "gamepad absent daemon is clean");
+    sevyn_gamepad_client_free(client);
+    printf("gamepad socket: done\n");
+}
+
 int main(void)
 {
     test_json();
     test_util();
     test_store();
+    test_pwa();
+    test_gamepad_parse_and_diff();
+    test_gamepad_socket();
     if (failures) {
         printf("test-unit: %d FAILURES\n", failures);
         return 1;

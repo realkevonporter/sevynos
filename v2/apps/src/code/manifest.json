@@ -1,0 +1,15 @@
+{
+  "color": "#5B5BD6",
+  "glyph": "</>",
+  "id": "code",
+  "name": "Sevyn Code",
+  "permissions": [
+    "cli.exec",
+    "status.read",
+    "browser",
+    "game"
+  ],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "0.9.0"
+}

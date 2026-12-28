@@ -90,8 +90,25 @@
  *   /data/update-config.json; the feed's channel must match it.
  *
  * A/B slots (persistent data disk, ext4, mounted at /data):
- *   /data/slots/A/{vmlinuz, initramfs.cpio.gz}
- *   /data/slots/B/{vmlinuz, initramfs.cpio.gz}
+ *   /data/slots/A/{vmlinuz, initramfs.cpio.gz[, rootfs.cpio.zst]}
+ *   /data/slots/B/{vmlinuz, initramfs.cpio.gz[, rootfs.cpio.zst]}
+ *
+ * ESP slice 2 (2026-12-26): the ESP carries only kernel + boot-only
+ * initramfs; the system rootfs lives in the slot as rootfs.cpio.zst
+ * and the boot init unpacks it. Feed kinds: vmlinuz +
+ * boot-initramfs + rootfs + initramfs, where the initramfs kind is
+ * the retained FULL transition image for pre-slice-2 updaters
+ * (they download only vmlinuz+initramfs, boot the transition
+ * system, and its updater then applies boot+rootfs). This updater
+ * prefers boot-initramfs+rootfs and NEVER downloads the transition
+ * artifact when boot kinds are present (including on the
+ * transition feed, which carries all four kinds; the full image
+ * there is for old updaters only). A feed with no boot kind
+ * installs the full initramfs and pre-stages rootfs if present. The slot's
+ * initramfs.cpio.gz is therefore either the full image or the
+ * boot-only image; the ESP sync copies it opaquely either way, and
+ * the good slot's rootfs is never touched, so the GRUB "previous"
+ * entry (good slot pair + good slot rootfs) always boots.
  *   /data/slot-state.json  {"active": "A", "good": "A",
  *                            "attempts": 0, "version": "..."}
  *   /data/update-config.json {"channel": "nightly", "url": "..."}
@@ -315,7 +332,7 @@
 #define DEFAULT_CA_BUNDLE "/etc/ssl/certs/ca-certificates.crt"
 #define MAX_CLIENTS 16
 #define MAX_KEYS 8
-#define MAX_ARTIFACTS 4
+#define MAX_ARTIFACTS 8 /* ESP slice 2: vmlinuz+boot+rootfs+transition = 4 today */
 #define LINE_CAP 2048
 #define FETCH_MANIFEST_TIMEOUT 30
 #define FETCH_ARTIFACT_TIMEOUT 300
@@ -1959,19 +1976,34 @@ static int fetch_feed(struct feed *feed, char *err, size_t errcap)
         snprintf(fa->sha256, sizeof(fa->sha256), "%s", sha);
         fa->size_bytes = strtoull(sz->numraw, NULL, 10);
     }
-    /* The feed must carry exactly the two artifacts the updater
-     * installs. */
+    /* The feed must carry a complete installable set (ESP slice
+     * 2): vmlinuz + (boot-initramfs + rootfs) for the boot-only
+     * layout, or vmlinuz + initramfs (full/transition image,
+     * rootfs optionally pre-staged). A boot-initramfs WITHOUT
+     * rootfs is refused outright — falling back to the transition
+     * artifact would loop forever installing the transition
+     * system, and booting boot-only without a rootfs is the loud
+     * recovery shell. Fail closed. */
     const struct feed_artifact *kern = NULL;
     const struct feed_artifact *initrd = NULL;
+    const struct feed_artifact *boot = NULL;
+    const struct feed_artifact *rootfs = NULL;
     for (size_t i = 0; i < feed->nartifacts; i++) {
         if (strcmp(feed->artifacts[i].kind, "vmlinuz") == 0)
             kern = &feed->artifacts[i];
         else if (strcmp(feed->artifacts[i].kind, "initramfs") == 0)
             initrd = &feed->artifacts[i];
+        else if (strcmp(feed->artifacts[i].kind,
+                        "boot-initramfs") == 0)
+            boot = &feed->artifacts[i];
+        else if (strcmp(feed->artifacts[i].kind, "rootfs") == 0)
+            rootfs = &feed->artifacts[i];
     }
-    if (!kern || !initrd) {
+    if (!kern || (boot && !rootfs) || (!boot && !initrd)) {
         snprintf(err, errcap,
-                 "manifest lacks vmlinuz/initramfs artifacts");
+                 "manifest lacks a complete artifact set "
+                 "(need vmlinuz + boot-initramfs + rootfs, or "
+                 "vmlinuz + initramfs)");
         json_free(v);
         free(text);
         return -1;
@@ -2064,6 +2096,49 @@ static const struct feed_artifact *feed_find(const struct feed *feed,
     return NULL;
 }
 
+/* ESP slice 2 artifact selection: what this updater downloads and
+ * installs from a feed. Boot kinds present -> boot-initramfs +
+ * rootfs, and the transition "initramfs" artifact is never
+ * downloaded. No boot kind -> the full initramfs, with rootfs
+ * pre-staged into the slot when the feed carries one (transition
+ * publish). initrd is what lands as slots/<slot>/initramfs.cpio.gz
+ * (and on the ESP); rootfs lands as slots/<slot>/rootfs.cpio.zst
+ * or is NULL. Feed validation guarantees kern + initrd exist. */
+struct feed_selection {
+    const struct feed_artifact *kern;
+    const struct feed_artifact *initrd;
+    const struct feed_artifact *rootfs;
+    int boot_only;
+};
+
+static struct feed_selection feed_select(const struct feed *feed)
+{
+    struct feed_selection sel;
+    sel.kern = feed_find(feed, "vmlinuz");
+    const struct feed_artifact *boot =
+        feed_find(feed, "boot-initramfs");
+    sel.rootfs = feed_find(feed, "rootfs");
+    sel.boot_only = boot != NULL;
+    sel.initrd = boot ? boot : feed_find(feed, "initramfs");
+    return sel;
+}
+
+static unsigned long long selection_bytes(
+    const struct feed_selection *sel)
+{
+    unsigned long long total =
+        (sel->kern ? sel->kern->size_bytes : 0) +
+        (sel->initrd ? sel->initrd->size_bytes : 0);
+    /* Transition publish: the full initramfs and the rootfs are
+     * the same bytes (one stage, packed once) — one download
+     * installs both, so count it once. */
+    if (sel->rootfs &&
+        !(sel->initrd &&
+          strcmp(sel->rootfs->sha256, sel->initrd->sha256) == 0))
+        total += sel->rootfs->size_bytes;
+    return total;
+}
+
 /* --- apply-child progress reporting ---
  * The child reports over a pipe to the parent (the only writer of
  * the progress globals): "P <phase> <done> <total>" lines and one
@@ -2154,7 +2229,8 @@ static unsigned long long partial_bytes(const char *sha256)
 /* Drop partials that are not the two artifacts about to download
  * (an abandoned nightly's ~467 MiB must not squat on the data disk
  * forever). Best-effort. */
-static void prune_stale_downloads(const char *keep_a, const char *keep_b)
+static void prune_stale_downloads(const char *keep_a, const char *keep_b,
+                                  const char *keep_c)
 {
     char dir[PATH_MAX];
     if (snprintf(dir, sizeof(dir), "%s/update-downloads", g_data_dir) >=
@@ -2174,7 +2250,8 @@ static void prune_stale_downloads(const char *keep_a, const char *keep_b)
         memcpy(sha, e->d_name, n - 5);
         sha[n - 5] = '\0';
         if ((keep_a && strcmp(sha, keep_a) == 0) ||
-            (keep_b && strcmp(sha, keep_b) == 0))
+            (keep_b && strcmp(sha, keep_b) == 0) ||
+            (keep_c && strcmp(sha, keep_c) == 0))
             continue;
         char path[PATH_MAX];
         if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) <
@@ -2631,6 +2708,7 @@ static int esp_cleanup_stale_tmps(const char *esp_dir)
  * 1152 MiB ESP with a 437 MiB initramfs the peak is ~842 MiB. */
 static int esp_sync_files(const char *esp_dir,
                           const char *new_kern, const char *new_initrd,
+                          const char *new_rootfs,
                           const char *good_kern, const char *good_initrd,
                           char active_slot, char good_slot,
                           const char *partuuid, const char *new_version,
@@ -2825,9 +2903,11 @@ static int esp_sync_files(const char *esp_dir,
             return -1;
         }
         if (new_version && new_version[0]) {
-            char kern_hash[65], initrd_hash[65];
+            char kern_hash[65], initrd_hash[65], rootfs_hash[65] = "";
             if (sha256_file_hex(new_kern, kern_hash) != 0 ||
-                sha256_file_hex(new_initrd, initrd_hash) != 0) {
+                sha256_file_hex(new_initrd, initrd_hash) != 0 ||
+                (new_rootfs &&
+                 sha256_file_hex(new_rootfs, rootfs_hash) != 0)) {
                 snprintf(err, errcap,
                          "ESP sync: cannot hash new pair for %s "
                          "marker",
@@ -2835,12 +2915,26 @@ static int esp_sync_files(const char *esp_dir,
                 log_line("UPDATE ESP SYNC FAIL %s", err);
                 return -1;
             }
-            char marker_text[384];
-            snprintf(marker_text, sizeof(marker_text),
-                     "version=%s\n"
-                     "vmlinuz_sha256=%s\n"
-                     "initramfs_sha256=%s\n",
-                     new_version, kern_hash, initrd_hash);
+            /* ESP slice 2: rootfs_sha256 binds the slot rootfs
+             * the boot-only initramfs unpacks, so the installer
+             * can verify the rootfs it copies. Optional line:
+             * a full-initramfs pair without a slot rootfs has
+             * none. */
+            char marker_text[512];
+            if (new_rootfs)
+                snprintf(marker_text, sizeof(marker_text),
+                         "version=%s\n"
+                         "vmlinuz_sha256=%s\n"
+                         "initramfs_sha256=%s\n"
+                         "rootfs_sha256=%s\n",
+                         new_version, kern_hash, initrd_hash,
+                         rootfs_hash);
+            else
+                snprintf(marker_text, sizeof(marker_text),
+                         "version=%s\n"
+                         "vmlinuz_sha256=%s\n"
+                         "initramfs_sha256=%s\n",
+                         new_version, kern_hash, initrd_hash);
             if (write_file_atomic(marker_path, marker_text) != 0) {
                 snprintf(err, errcap,
                          "ESP sync: cannot write %s marker",
@@ -3404,10 +3498,19 @@ static int esp_sync_apply(const char *slot_dir, char idle, char good,
         esp_release(mounted);
         return -1;
     }
+    /* ESP slice 2: the new slot's rootfs (when present) is bound
+     * into the ESP version marker for the installer. */
+    char new_rootfs[PATH_MAX];
+    const char *rootfs_arg = NULL;
+    if (snprintf(new_rootfs, sizeof(new_rootfs),
+                 "%s/rootfs.cpio.zst", slot_dir) <
+            (int)sizeof(new_rootfs) &&
+        access(new_rootfs, F_OK) == 0)
+        rootfs_arg = new_rootfs;
     char *partuuid = data_partuuid();
-    int r = esp_sync_files(esp, new_kern, new_initrd, good_kern,
-                           good_initrd, idle, good, partuuid,
-                           new_version, err, errcap);
+    int r = esp_sync_files(esp, new_kern, new_initrd, rootfs_arg,
+                           good_kern, good_initrd, idle, good,
+                           partuuid, new_version, err, errcap);
     free(partuuid);
     esp_release(mounted);
     if (r != 0 && err[0] == '\0')
@@ -3445,8 +3548,16 @@ static int esp_sync_restore(const char *slot_dir, char good,
     char *partuuid = data_partuuid();
     /* Restore: the good slot's version is not recorded in
      * slot-state, so the marker is cleared, never guessed. */
-    int r = esp_sync_files(esp, kern, initrd, kern, initrd, good, good,
-                           partuuid, NULL, err, errcap);
+    char rootfs_path[PATH_MAX];
+    const char *rootfs_arg = NULL;
+    if (snprintf(rootfs_path, sizeof(rootfs_path),
+                 "%s/rootfs.cpio.zst", slot_dir) <
+            (int)sizeof(rootfs_path) &&
+        access(rootfs_path, F_OK) == 0)
+        rootfs_arg = rootfs_path;
+    int r = esp_sync_files(esp, kern, initrd, rootfs_arg, kern,
+                           initrd, good, good, partuuid, NULL, err,
+                           errcap);
     free(partuuid);
     esp_release(mounted);
     if (r != 0 && err[0] == '\0')
@@ -3473,8 +3584,9 @@ static int esp_sync_restore(const char *slot_dir, char good,
 static int esp_precheck_apply(const struct feed *feed,
                               char *err, size_t errcap)
 {
-    const struct feed_artifact *kern = feed_find(feed, "vmlinuz");
-    const struct feed_artifact *initrd = feed_find(feed, "initramfs");
+    struct feed_selection sel = feed_select(feed);
+    const struct feed_artifact *kern = sel.kern;
+    const struct feed_artifact *initrd = sel.initrd;
     if (!kern || !initrd)
         return 0;
     const char *esp = NULL;
@@ -3537,8 +3649,10 @@ static int esp_precheck_apply(const struct feed *feed,
 static int data_precheck_apply(const struct feed *feed,
                                char *err, size_t errcap)
 {
-    const struct feed_artifact *kern = feed_find(feed, "vmlinuz");
-    const struct feed_artifact *initrd = feed_find(feed, "initramfs");
+    struct feed_selection sel = feed_select(feed);
+    const struct feed_artifact *kern = sel.kern;
+    const struct feed_artifact *initrd = sel.initrd;
+    const struct feed_artifact *rootfs = sel.rootfs;
     if (!kern || !initrd)
         return 0;
     unsigned long long free_bytes;
@@ -3550,14 +3664,20 @@ static int data_precheck_apply(const struct feed *feed,
             return 0;
         free_bytes = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
     }
-    unsigned long long total = kern->size_bytes + initrd->size_bytes;
+    unsigned long long total = selection_bytes(&sel);
     unsigned long long have_k = partial_bytes(kern->sha256);
     unsigned long long have_i = partial_bytes(initrd->sha256);
+    unsigned long long have_r =
+        (rootfs && strcmp(rootfs->sha256, initrd->sha256) != 0)
+            ? partial_bytes(rootfs->sha256)
+            : 0; /* same bytes as initrd: already counted */
     if (have_k > kern->size_bytes)
         have_k = 0;
     if (have_i > initrd->size_bytes)
         have_i = 0;
-    unsigned long long need = total - have_k - have_i;
+    if (rootfs && have_r > rootfs->size_bytes)
+        have_r = 0;
+    unsigned long long need = total - have_k - have_i - have_r;
     /* Headroom for slot-state/config writes and filesystem slack. */
     need += 16ULL * 1024 * 1024;
     if (free_bytes < need) {
@@ -3636,25 +3756,42 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
     snprintf(slot_dir, sizeof(slot_dir), "%s/slots/%c", g_data_dir, idle);
     if (mkdir_p(slot_dir) != 0)
         child_fail("cannot create slot dir");
-    const struct feed_artifact *kern = feed_find(&feed, "vmlinuz");
-    const struct feed_artifact *initrd = feed_find(&feed, "initramfs");
-    g_child_total = kern->size_bytes + initrd->size_bytes;
+    /* ESP slice 2 selection: boot+rootfs when the feed carries
+     * boot kinds (the transition artifact is never downloaded),
+     * else the full initramfs with rootfs pre-staged. */
+    struct feed_selection sel = feed_select(&feed);
+    const struct feed_artifact *kern = sel.kern;
+    const struct feed_artifact *initrd = sel.initrd;
+    const struct feed_artifact *rootfs = sel.rootfs;
+    log_line("UPDATE apply selection: %s (initrd kind=%s, "
+             "rootfs=%s)",
+             sel.boot_only ? "boot-only" : "full/transition",
+             initrd->kind, rootfs ? "yes" : "no");
+    g_child_total = selection_bytes(&sel);
     /* Downloads live on the data disk keyed by sha256 so an
      * interrupted apply resumes instead of restarting ~467 MiB. */
     char dl_dir[PATH_MAX];
     snprintf(dl_dir, sizeof(dl_dir), "%s/update-downloads", g_data_dir);
     if (mkdir_p(dl_dir) != 0)
         child_fail("cannot create update-downloads dir");
-    prune_stale_downloads(kern->sha256, initrd->sha256);
-    char dl_kern[PATH_MAX], dl_initrd[PATH_MAX];
+    prune_stale_downloads(kern->sha256, initrd->sha256,
+                          rootfs ? rootfs->sha256 : NULL);
+    char dl_kern[PATH_MAX], dl_initrd[PATH_MAX], dl_rootfs[PATH_MAX];
     if (download_path(kern->sha256, dl_kern, sizeof(dl_kern)) != 0 ||
-        download_path(initrd->sha256, dl_initrd, sizeof(dl_initrd)) != 0)
+        download_path(initrd->sha256, dl_initrd, sizeof(dl_initrd)) != 0 ||
+        (rootfs &&
+         download_path(rootfs->sha256, dl_rootfs,
+                       sizeof(dl_rootfs)) != 0))
         child_fail("download path too long");
     if (download_verified(kern, dl_kern, err, sizeof(err), 0) != 0)
         child_fail(err);
     if (download_verified(initrd, dl_initrd, err, sizeof(err),
                           kern->size_bytes) != 0)
-        child_fail(err); /* both partials kept for resume */
+        child_fail(err); /* partials kept for resume */
+    if (rootfs &&
+        download_verified(rootfs, dl_rootfs, err, sizeof(err),
+                          kern->size_bytes + initrd->size_bytes) != 0)
+        child_fail(err);
     /* Point of no return: ack-gated (see child_report). Past here
      * CANCEL is refused; the install + ESP sync + flip finish. */
     child_report(PHASE_INSTALLING, g_child_total);
@@ -3664,9 +3801,24 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
         (void)r; /* EOF (parent gone): proceed — the flip is safe */
     }
     if (install_into_slot(slot_dir, "vmlinuz", dl_kern) != 0 ||
-        install_into_slot(slot_dir, "initramfs.cpio.gz", dl_initrd) != 0) {
+        install_into_slot(slot_dir, "initramfs.cpio.gz", dl_initrd) != 0 ||
+        (rootfs &&
+         install_into_slot(slot_dir, "rootfs.cpio.zst",
+                           dl_rootfs) != 0)) {
         snprintf(err, sizeof(err), "cannot write slot %c", idle);
         child_fail(err); /* verified downloads kept for the retry */
+    }
+    if (!rootfs) {
+        /* No rootfs in this feed: a stale rootfs from the slot's
+         * previous occupant must not pair with the new full
+         * initramfs (the boot init would unpack a mismatched
+         * system if this slot is ever booted boot-only). The
+         * idle slot is not the fallback, so removing it here —
+         * past the ack gate, before the flip — is safe. */
+        char stale[PATH_MAX];
+        if (snprintf(stale, sizeof(stale), "%s/rootfs.cpio.zst",
+                     slot_dir) < (int)sizeof(stale))
+            (void)unlink(stale);
     }
     /* M9: sync the ESP before flipping the state — on bare metal
      * GRUB boots from the ESP, so without this the new slot would
@@ -3688,6 +3840,8 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
     /* Flip landed: the downloads have done their job. */
     unlink(dl_kern);
     unlink(dl_initrd);
+    if (rootfs)
+        unlink(dl_rootfs);
     sync();
     {
         char path[PATH_MAX];
@@ -4524,11 +4678,8 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         g_speed_prev_done = 0;
         g_speed_prev_ms = 0;
         g_last_movement = 0;
-        const struct feed_artifact *kern = feed_find(&feed, "vmlinuz");
-        const struct feed_artifact *initrd =
-            feed_find(&feed, "initramfs");
-        g_bytes_total = (kern ? kern->size_bytes : 0) +
-                        (initrd ? initrd->size_bytes : 0);
+        struct feed_selection sel = feed_select(&feed);
+        g_bytes_total = selection_bytes(&sel);
         snprintf(g_available, sizeof(g_available), "%s", feed.version);
         publish_update_keys();
         broadcast_event("EVENT APPLY STARTED %s\n", feed.version);

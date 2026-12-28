@@ -79,10 +79,13 @@ SEVYN_C = HERE / "sevyn.c"
 CHECKS = []
 
 
-def marker_text(version, kern, initrd):
-    return (f"version={version}\n"
+def marker_text(version, kern, initrd, rootfs=None):
+    text = (f"version={version}\n"
             f"vmlinuz_sha256={hashlib.sha256(kern).hexdigest()}\n"
             f"initramfs_sha256={hashlib.sha256(initrd).hexdigest()}\n")
+    if rootfs is not None:
+        text += f"rootfs_sha256={hashlib.sha256(rootfs).hexdigest()}\n"
+    return text
 
 
 def check(name, ok, detail=""):
@@ -220,10 +223,14 @@ def main():
         live_esp.mkdir()
         (live_esp / "vmlinuz").write_bytes(b"dummy-kernel\n")
         (live_esp / "initramfs.cpio.gz").write_bytes(b"dummy-initramfs\n")
+        # ESP slice 2: the boot-only pair binds its rootfs in the
+        # marker; the installer must copy it into slot A.
+        (live_esp / "rootfs.cpio.zst").write_bytes(b"dummy-rootfs\n")
         # Verified install source: the pair's version marker must
         # match SEVYN_INSTALL_VERSION below.
         (live_esp / "sevyn-version.txt").write_text(marker_text(
-            "m11-test-1", b"dummy-kernel\n", b"dummy-initramfs\n"))
+            "m11-test-1", b"dummy-kernel\n", b"dummy-initramfs\n",
+            b"dummy-rootfs\n"))
         mounts = td / "mounts"
         mounts.write_text("proc /proc proc rw 0 0\n")
         env = {
@@ -419,7 +426,11 @@ def main():
         check("new ESP carries the version marker of the copied pair",
               esp_file(d_free, 3, "/sevyn-version.txt") ==
               marker_text("m11-test-1", b"dummy-kernel\n",
-                          b"dummy-initramfs\n").encode())
+                          b"dummy-initramfs\n",
+                          b"dummy-rootfs\n").encode())
+        check("data slot A carries the rootfs (slice 2)",
+              data_file(d_free, 4, "/slots/A/rootfs.cpio.zst")
+              == b"dummy-rootfs\n")
         check("new ESP carries the fallback bootloader",
               esp_file(d_free, 3, "/EFI/BOOT/BOOTX64.EFI") is not None)
         check("new ESP carries the Windows chainload entry",

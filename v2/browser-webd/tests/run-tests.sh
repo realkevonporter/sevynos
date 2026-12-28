@@ -9,6 +9,9 @@ export SEVYN_WEBD_SOCKET="$TMP/webd.sock"
 export SEVYN_WEBD_STATE_DIR="$TMP/state"
 export SEVYN_WEBD_LOG="$TMP/webd.log"
 printf 'WEBD starting\nsevyn-webd: listen bind /x uid 1000: Permission denied\n' >"$SEVYN_WEBD_LOG"
+# PWA bundle builder copies the Browser app.hbc; fixture it.
+printf 'fake-browser-hbc' >"$TMP/browser.hbc"
+export SEVYN_PWA_BROWSER_HBC="$TMP/browser.hbc"
 FAIL=0
 
 cleanup() {
@@ -107,17 +110,57 @@ OUT=$(web navigate tab-1 "https://tokrah.app/pwa")
 OUT=$(web pwa-manifest tab-1)
 check "pwa manifest" "$OUT" '"name":"Stub PWA"'
 OUT=$(web pwa-install tab-1)
-check "pwa-install honest stub" "$OUT" "not-implemented"
-check "pwa-install exit 1" "$OUT" "exit:1"
+check "pwa-install exit 0" "$OUT" "exit:0"
+check "pwa-install bundle id" "$OUT" '"id":"pwa-tokrah-app-'
+check "pwa-install bundle name" "$OUT" '"name":"Stub PWA"'
+PWA_BUNDLE=$(echo "$OUT" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+PWA_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(pwa-[^"]*\)".*/\1/p')
+if python3 - "$PWA_BUNDLE" "$PWA_ID" <<'PYEOF'
+import json, sys, zipfile, hashlib
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None, "zip crc"
+names = z.namelist()
+assert names == ["manifest.json", "app.hbc", "assets/icon.png"], names
+m = json.loads(z.read("manifest.json"))
+assert m["id"] == sys.argv[2], m
+assert m["name"] == "Stub PWA" and m["system"] is False
+assert m["pwa"]["startUrl"] == "https://tokrah.app/pwa", m["pwa"]
+assert m["pwa"]["scope"] == "https://tokrah.app/", m["pwa"]
+assert m["iconLight"] == "assets/icon.png"
+assert z.read("app.hbc") == b"fake-browser-hbc"
+assert m["bundleHash"] == hashlib.sha256(b"fake-browser-hbc").hexdigest()
+assert z.read("assets/icon.png")[:8] == b"\x89PNG\r\n\x1a\n"
+PYEOF
+then echo "ok: pwa bundle contents"; else echo "FAIL: pwa bundle contents"; FAIL=1; fi
+OUT=$(web pwa-install tab-1)
+check "pwa re-add dedupes same id" "$OUT" "\"id\":\"$PWA_ID\""
 
 # Private tab: no history, flagged in tabs.
 OUT=$(web open-tab --private "https://private.example/secret")
 check "private tab flagged" "$OUT" '"private":true'
 PRIVATE_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(tab-[0-9]*\)".*/\1/p')
 sleep 0.3
+OUT=$(web navigate "$PRIVATE_ID" "https://tokrah.app/pwa")
+OUT=$(web pwa-install "$PRIVATE_ID")
+check "pwa-install private refused" "$OUT" "private-tab"
+check "pwa-install private exit 1" "$OUT" "exit:1"
 OUT=$(web history)
 check "history has public" "$OUT" "tokrah.app"
 check_not "history excludes private" "$OUT" "private.example"
+
+# Popup: window.open from a private tab opens ONE new private
+# tab (create + policy dedupe), active, no history leak.
+OUT=$(web navigate "$PRIVATE_ID" "https://private.example/popup-test")
+OUT=$(wait_tabs 'popup.example/oauth')
+check "popup tab opened" "$OUT" "popup.example/oauth"
+POPUP_COUNT=$(echo "$OUT" | grep -o 'popup.example/oauth' | wc -l)
+check "popup deduped to one tab" "$POPUP_COUNT" "1"
+POPUP_ID=$(echo "$OUT" | sed -n 's/.*"activeId":"\(tab-[0-9]*\)".*/\1/p')
+check "popup tab is active" "$POPUP_ID" "tab-3"
+OUT=$(web history)
+check_not "popup private history excluded" "$OUT" "popup.example"
+OUT=$(web close-tab "$POPUP_ID")
+check "close popup tab" "$OUT" '"closed"'
 
 OUT=$(web privacy-report)
 check "privacy report shape" "$OUT" '"windowDays":7'

@@ -408,6 +408,49 @@ bool CompositorBridge::releaseAdoption(const std::string& session,
 // exceed the bridge's 4 KB incoming-line cap is refused before
 // it is sent: Genesis drops the connection past the cap, and a
 // dropped connection loses the registered menus with it.
+bool CompositorBridge::adoptGame(const std::string& session,
+                                 int daemonPid,
+                                 const ContentRect& rect,
+                                 std::string& error) {
+  char buf[512];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"adopt\",\"kind\":\"game\",\"session\":\"%s\","
+           "\"chromium_pid\":%d,\"rect\":%s}",
+           session.c_str(), daemonPid, rectJson(rect).c_str());
+  return sendOp("adopt", buf, error);
+}
+
+bool CompositorBridge::moveGameAdoption(const std::string& session,
+                                        const ContentRect& rect,
+                                        std::string& error) {
+  char buf[512];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"move\",\"kind\":\"game\",\"session\":\"%s\","
+           "\"rect\":%s}",
+           session.c_str(), rectJson(rect).c_str());
+  return sendOp("move", buf, error);
+}
+
+bool CompositorBridge::resizeGameAdoption(const std::string& session,
+                                          const ContentRect& rect,
+                                          std::string& error) {
+  char buf[512];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"resize\",\"kind\":\"game\",\"session\":\"%s\","
+           "\"rect\":%s}",
+           session.c_str(), rectJson(rect).c_str());
+  return sendOp("resize", buf, error);
+}
+
+bool CompositorBridge::releaseGameAdoption(const std::string& session,
+                                           std::string& error) {
+  char buf[256];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"release\",\"kind\":\"game\",\"session\":\"%s\"}",
+           session.c_str());
+  return sendOp("release", buf, error);
+}
+
 bool CompositorBridge::menuSet(const std::string& session,
                                const std::string& menuJson,
                                std::string& error) {

@@ -184,11 +184,21 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def version_marker_text(version, kern_sha256, initrd_sha256):
-    """Contents of the hash-bound ESP version marker."""
-    return (f"version={version.strip()}\n"
+def version_marker_text(version, kern_sha256, initrd_sha256,
+                        rootfs_sha256=None):
+    """Contents of the hash-bound ESP version marker.
+
+    ESP slice 2: when the ESP initramfs is the boot-only image,
+    the marker also binds the rootfs in the data slot
+    (rootfs_sha256) so the installer can verify the rootfs it
+    copies off the boot stick's data partition. The line is
+    optional: a full-initramfs pair needs no rootfs."""
+    text = (f"version={version.strip()}\n"
             f"vmlinuz_sha256={kern_sha256}\n"
             f"initramfs_sha256={initrd_sha256}\n")
+    if rootfs_sha256:
+        text += f"rootfs_sha256={rootfs_sha256}\n"
+    return text
 
 
 def build_grub_cfg(data_partuuid):
@@ -254,6 +264,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--initramfs", required=True)
+    ap.add_argument("--rootfs", default=None,
+                    help="rootfs.cpio.zst for the data slot "
+                         "(ESP slice 2: ESP carries kernel + "
+                         "boot-only initramfs, the data slot "
+                         "carries the rootfs)")
     ap.add_argument("--version", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--esp-mb", type=int, default=2048)
@@ -268,8 +283,11 @@ def main():
 
     kernel = Path(args.kernel)
     initramfs = Path(args.initramfs)
+    rootfs = Path(args.rootfs) if args.rootfs else None
     out = Path(args.out)
-    for p in (kernel, initramfs):
+    for p in (kernel, initramfs, rootfs):
+        if p is None:
+            continue
         if not p.is_file():
             print(f"missing: {p}", file=sys.stderr)
             return 1
@@ -366,7 +384,9 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     # from the same --version the slot-state is stamped with.
     version_marker = tmp / ESP_VERSION_FILE
     version_marker.write_text(version_marker_text(
-        args.version, sha256_file(kernel), sha256_file(initramfs)))
+        args.version, sha256_file(kernel), sha256_file(initramfs),
+        sha256_file(Path(args.rootfs)) if getattr(args, "rootfs", None)
+        else None))
     run(["mcopy", "-i", str(esp_img), str(version_marker),
          "::/" + ESP_VERSION_FILE], env=mtools_env)
     grub_cfg = tmp / "grub.cfg"
@@ -407,7 +427,10 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     # --- Data partition (ext4, LABEL=SEVYN_DATA) ------------------------
     print(f"data partition: {args.data_mb} MiB ext4 (LABEL=SEVYN_DATA)")
     data_disk_cmd = [sys.executable, str(make_data_disk),
-                     "--kernel", str(kernel), "--initramfs", str(initramfs),
+                     "--kernel", str(kernel), "--initramfs", str(initramfs)]
+    if getattr(args, "rootfs", None):
+        data_disk_cmd += ["--rootfs", str(args.rootfs)]
+    data_disk_cmd += [
                      "--version", args.version, "--out", str(data_img),
                      "--size-mb", str(args.data_mb), "--label", "SEVYN_DATA"]
     if args.seed_dir is not None:

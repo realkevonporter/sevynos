@@ -20,9 +20,19 @@ typedef struct _WPEBuffer WPEBuffer;
 typedef struct _WPEBufferDMABuf WPEBufferDMABuf;
 typedef struct _WPEBufferSHM WPEBufferSHM;
 typedef struct _WPEEvent WPEEvent;
+typedef struct _WPEGamepad WPEGamepad;
+typedef struct _WPEGamepadManager WPEGamepadManager;
+typedef struct _WPEKeymap WPEKeymap;
+typedef struct _WPEClipboard WPEClipboard;
+typedef struct _WPEBufferFormats WPEBufferFormats;
+typedef struct _WPEScreen WPEScreen;
+typedef struct _WPEDRMDevice WPEDRMDevice;
+typedef struct _WPEInputMethodContext WPEInputMethodContext;
 
 #define WPE_TYPE_DISPLAY (wpe_display_get_type())
 #define WPE_TYPE_VIEW (wpe_view_get_type())
+#define WPE_TYPE_GAMEPAD (wpe_gamepad_get_type())
+#define WPE_TYPE_GAMEPAD_MANAGER (wpe_gamepad_manager_get_type())
 #define WPE_IS_BUFFER_DMA_BUF(obj) (wpe_buffer_dma_buf_get_type() != 0 && G_TYPE_CHECK_INSTANCE_TYPE((obj), wpe_buffer_dma_buf_get_type()))
 #define WPE_BUFFER_DMA_BUF(obj) ((WPEBufferDMABuf *)(obj))
 #define WPE_IS_BUFFER_SHM(obj) (wpe_buffer_shm_get_type() != 0 && G_TYPE_CHECK_INSTANCE_TYPE((obj), wpe_buffer_shm_get_type()))
@@ -32,8 +42,112 @@ GType wpe_display_get_type(void);
 GType wpe_view_get_type(void);
 GType wpe_buffer_dma_buf_get_type(void);
 GType wpe_buffer_shm_get_type(void);
+GType wpe_gamepad_get_type(void);
+GType wpe_gamepad_manager_get_type(void);
+
+/* Instance/class layouts mirror the real 2.54 header for the
+ * classes sevyn-webd subclasses or installs a vfunc on
+ * (src/gamepad_wpe.c). Only the vfunc slots up to
+ * create_gamepad_manager are named; the real header wins. */
+struct _WPEDisplay {
+    GObject parent_instance;
+    gpointer priv;
+};
+typedef struct {
+    GObjectClass parent_class;
+    gboolean (*connect)(WPEDisplay *display, GError **error);
+    WPEView *(*create_view)(WPEDisplay *display);
+    gpointer (*get_egl_display)(WPEDisplay *display, GError **error);
+    WPEKeymap *(*get_keymap)(WPEDisplay *display);
+    WPEClipboard *(*get_clipboard)(WPEDisplay *display);
+    WPEBufferFormats *(*get_preferred_buffer_formats)(WPEDisplay *display);
+    guint (*get_n_screens)(WPEDisplay *display);
+    WPEScreen *(*get_screen)(WPEDisplay *display, guint index);
+    WPEDRMDevice *(*get_drm_device)(WPEDisplay *display);
+    gboolean (*use_explicit_sync)(WPEDisplay *display);
+    WPEInputMethodContext *(*create_input_method_context)(WPEDisplay *display,
+                                                          WPEView *view);
+    WPEToplevel *(*create_toplevel)(WPEDisplay *display, guint max_views);
+    WPEGamepadManager *(*create_gamepad_manager)(WPEDisplay *display);
+    gpointer padding[32];
+} WPEDisplayClass;
 
 gboolean wpe_display_connect(WPEDisplay *display, GError **error);
+/* Calls the display class's create_gamepad_manager vfunc; when the
+ * display provides none, falls back to a libmanette manager if
+ * WebKit was built with ENABLE_MANETTE, else returns NULL.
+ * sevyn-webd installs its own vfunc (gamepad_wpe.c) so the
+ * libmanette/evdev path is never taken. */
+WPEGamepadManager *wpe_display_create_gamepad_manager(WPEDisplay *display);
+
+/* --- gamepad (WPE 2.54, W3C standard mapping order) --- */
+typedef enum {
+    WPE_GAMEPAD_BUTTON_RIGHT_CLUSTER_BOTTOM = 0,
+    WPE_GAMEPAD_BUTTON_RIGHT_CLUSTER_RIGHT = 1,
+    WPE_GAMEPAD_BUTTON_RIGHT_CLUSTER_LEFT = 2,
+    WPE_GAMEPAD_BUTTON_RIGHT_CLUSTER_TOP = 3,
+    WPE_GAMEPAD_BUTTON_LEFT_SHOULDER_FRONT = 4,
+    WPE_GAMEPAD_BUTTON_RIGHT_SHOULDER_FRONT = 5,
+    WPE_GAMEPAD_BUTTON_LEFT_SHOULDER_BACK = 6,
+    WPE_GAMEPAD_BUTTON_RIGHT_SHOULDER_BACK = 7,
+    WPE_GAMEPAD_BUTTON_CENTER_CLUSTER_LEFT = 8,
+    WPE_GAMEPAD_BUTTON_CENTER_CLUSTER_RIGHT = 9,
+    WPE_GAMEPAD_BUTTON_LEFT_THUMB = 10,
+    WPE_GAMEPAD_BUTTON_RIGHT_THUMB = 11,
+    WPE_GAMEPAD_BUTTON_LEFT_CLUSTER_TOP = 12,
+    WPE_GAMEPAD_BUTTON_LEFT_CLUSTER_BOTTOM = 13,
+    WPE_GAMEPAD_BUTTON_LEFT_CLUSTER_LEFT = 14,
+    WPE_GAMEPAD_BUTTON_LEFT_CLUSTER_RIGHT = 15,
+    WPE_GAMEPAD_BUTTON_CENTER_CLUSTER_CENTER = 16
+} WPEGamepadButton;
+
+typedef enum {
+    WPE_GAMEPAD_AXIS_LEFT_X = 0,
+    WPE_GAMEPAD_AXIS_LEFT_Y = 1,
+    WPE_GAMEPAD_AXIS_RIGHT_X = 2,
+    WPE_GAMEPAD_AXIS_RIGHT_Y = 3
+} WPEGamepadAxis;
+
+struct _WPEGamepad {
+    GObject parent_instance;
+    gpointer priv;
+};
+typedef struct {
+    GObjectClass parent_class;
+    void (*start_input_monitor)(WPEGamepad *gamepad);
+    void (*stop_input_monitor)(WPEGamepad *gamepad);
+    gboolean (*has_rumble)(WPEGamepad *gamepad);
+    gboolean (*rumble)(WPEGamepad *gamepad, gdouble strong_magnitude,
+                       gdouble weak_magnitude, guint duration_ms);
+    gpointer padding[8];
+} WPEGamepadClass;
+
+struct _WPEGamepadManager {
+    GObject parent_instance;
+    gpointer priv;
+};
+typedef struct {
+    GObjectClass parent_class;
+    gpointer padding[8];
+} WPEGamepadManagerClass;
+
+const char *wpe_gamepad_get_name(WPEGamepad *gamepad);
+void wpe_gamepad_button_event(WPEGamepad *gamepad, WPEGamepadButton button,
+                              gboolean is_pressed);
+void wpe_gamepad_axis_event(WPEGamepad *gamepad, WPEGamepadAxis axis,
+                            gdouble value);
+void wpe_gamepad_start_input_monitor(WPEGamepad *gamepad);
+void wpe_gamepad_stop_input_monitor(WPEGamepad *gamepad);
+gboolean wpe_gamepad_has_rumble(WPEGamepad *gamepad);
+gboolean wpe_gamepad_rumble(WPEGamepad *gamepad, gdouble strong_magnitude,
+                            gdouble weak_magnitude, guint duration_ms);
+
+void wpe_gamepad_manager_add_device(WPEGamepadManager *manager,
+                                    WPEGamepad *gamepad);
+void wpe_gamepad_manager_remove_device(WPEGamepadManager *manager,
+                                       WPEGamepad *gamepad);
+WPEGamepad **wpe_gamepad_manager_list_devices(WPEGamepadManager *manager,
+                                              gsize *n_devices);
 
 WPEToplevel *wpe_view_get_toplevel(WPEView *view);
 void wpe_toplevel_resize(WPEToplevel *toplevel, int width, int height);

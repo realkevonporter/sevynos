@@ -23,6 +23,7 @@
  * DRM: no Widevine in WPE — status reports drm:"unavailable".
  */
 #define _GNU_SOURCE
+#include "gamepad_wpe.h"
 #include "json.h"
 #include "proto.h"
 #include "tab.h"
@@ -467,24 +468,37 @@ static const char *READER_JS =
     "JSON.stringify({req:req,error:'no-article'}));}})(%ld)";
 
 static const char *PWA_JS =
-    "(async function(req){try{"
+    "(async function(req,wantIcon){try{"
     "var link=document.querySelector('link[rel=\"manifest\"]');"
     "if(!link||!link.href){throw 'not-installable';}"
     "var res=await fetch(link.href);var m=await res.json();"
     "if(!m.name&&!m.short_name){throw 'not-installable';}"
     "var start=new URL(m.start_url||'.',link.href).href;"
     "var scope=new URL(m.scope||'.',start).href;"
-    "var icon=null;"
-    "if(m.icons&&m.icons.length){var best=m.icons[m.icons.length-1];"
-    "icon=new URL(best.src,link.href).href;}"
-    "var display=['standalone','minimal-ui','browser'].indexOf(m.display)>=0"
-    "?m.display:'browser';"
+    "var icon=null,best=-1;"
+    "if(m.icons){for(var i=0;i<m.icons.length;i++){var ic=m.icons[i];"
+    "if(!ic.src)continue;"
+    "var sz=parseInt((ic.sizes||'0').split('x')[0])||0;"
+    "var png=!ic.type||ic.type.indexOf('png')>=0||/\\.png(\\?|$)/i.test(ic.src);"
+    "var score=sz+(png?100000:0);"
+    "if(score>best){best=score;icon=new URL(ic.src,link.href).href;}}}"
+    "var iconData=null;"
+    "if(wantIcon&&icon){try{var ir=await fetch(icon);"
+    "var buf=await ir.arrayBuffer();"
+    "if(buf.byteLength>0&&buf.byteLength<=1048576){"
+    "var bytes=new Uint8Array(buf);"
+    "if(bytes[0]===0x89&&bytes[1]===0x50){var bin='';"
+    "for(var j=0;j<bytes.length;j+=32768)"
+    "bin+=String.fromCharCode.apply(null,bytes.subarray(j,j+32768));"
+    "iconData='data:image/png;base64,'+btoa(bin);}}}catch(e){}}"
+    "var display=['standalone','minimal-ui','browser','fullscreen']"
+    ".indexOf(m.display)>=0?m.display:'browser';"
     "window.webkit.messageHandlers.sevyn.postMessage(JSON.stringify({req:req,"
     "result:{manifest:{name:m.name||m.short_name,shortName:m.short_name||null,"
     "startUrl:start,scope:scope,themeColor:m.theme_color||null,"
-    "iconUrl:icon,display:display}}}));"
+    "iconUrl:icon,iconDataUrl:iconData,display:display}}}));"
     "}catch(e){window.webkit.messageHandlers.sevyn.postMessage("
-    "JSON.stringify({req:req,error:'not-installable'}));}})(%ld)";
+    "JSON.stringify({req:req,error:'not-installable'}));}})(%ld,%s)";
 
 static const char *PROBE_JS =
     "(function(){try{"
@@ -568,12 +582,49 @@ static void send_history_and_trackers(void)
  * navigation with a coherent macOS Safari UA via the 2.54
  * per-navigation WebKitWebsitePolicies custom-user-agent; every
  * other navigation returns FALSE and keeps the default UA. */
+/* Popup (window.open / target=_blank — OAuth sign-in popups):
+ * there is no second window in this engine, so ask the
+ * supervisor to open a real new tab (inheriting this tab's
+ * privacy) instead of dropping the navigation. Sent from both
+ * the create signal and the new-window policy decision; the
+ * supervisor dedupes when WebKit fires both. */
+static void request_popup_tab(const char *uri)
+{
+    if (!uri || !*uri)
+        return;
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("open-popup"));
+    json_obj_set(msg, "url", json_new_str(uri));
+    send_msg(msg);
+}
+
+static WebKitWebView *on_create(WebKitWebView *view,
+                                WebKitNavigationAction *action,
+                                gpointer data)
+{
+    (void)view; (void)data;
+    WebKitURIRequest *request =
+        action ? webkit_navigation_action_get_request(action) : NULL;
+    request_popup_tab(request ? webkit_uri_request_get_uri(request) : NULL);
+    return NULL; /* no in-process view: the supervisor tab is it */
+}
+
 static gboolean on_decide_policy(WebKitWebView *view,
                                  WebKitPolicyDecision *decision,
                                  WebKitPolicyDecisionType type,
                                  gpointer data)
 {
     (void)view; (void)data;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationAction *action =
+            webkit_navigation_policy_decision_get_navigation_action(
+                WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+        WebKitURIRequest *request =
+            action ? webkit_navigation_action_get_request(action) : NULL;
+        request_popup_tab(request ? webkit_uri_request_get_uri(request) : NULL);
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION)
         return FALSE;
     WebKitNavigationAction *action =
@@ -1300,7 +1351,9 @@ static void handle_command(Json *cmd)
         eval_js("if(document.fullscreenElement)"
                 "document.exitFullscreen().catch(function(){});");
     } else if (strcmp(name, "pwa-manifest") == 0) {
-        char *script = g_strdup_printf(PWA_JS, req);
+        char *script = g_strdup_printf(
+            PWA_JS, req,
+            json_obj_get_bool(cmd, "icon", false) ? "true" : "false");
         eval_js(script);
         g_free(script);
     }
@@ -1424,6 +1477,12 @@ int tab_process_main(int argc, char **argv)
     fprintf(stderr, "sevyn-webd tab %s: display connected\n", t->id);
     fflush(stderr);
 
+    /* Gamepads: install the sevyn-gamepadd-backed
+     * WPEGamepadManager factory before the WebView exists, so
+     * WebKit's GamepadProvider can never take the libmanette
+     * (evdev-in-tab) fallback. See gamepad_wpe.h. */
+    sevyn_gamepad_install(t->display);
+
     /* Network session: private = ephemeral (memory only). Shared
      * tabs use one profile directory. NOTE: each tab process has
      * its own NetworkProcess over that directory — concurrent
@@ -1493,6 +1552,7 @@ int tab_process_main(int argc, char **argv)
 
     g_signal_connect(t->wpe_view, "buffer-rendered",
                      G_CALLBACK(on_buffer_rendered), NULL);
+    g_signal_connect(t->view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(t->view, "decide-policy",
                      G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);

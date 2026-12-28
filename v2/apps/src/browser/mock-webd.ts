@@ -542,7 +542,7 @@ export class MockWebd implements WebdClient {
   }
   async pwaInstall(id: string) {
     const m = await this.pwaManifest(id);
-    if (!m) return null;
+    if (!m) throw new Error("not-installable");
     return { id: "pwa-" + hostOf(m.startUrl), name: m.name };
   }
 }

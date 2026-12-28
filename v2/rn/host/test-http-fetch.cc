@@ -71,6 +71,7 @@ std::vector<uint8_t> readFile(const std::string& path) {
 
 std::atomic<bool> g_stop{false};
 std::vector<uint8_t> g_fixture;
+std::string g_lastRequest;
 
 bool writeAllFd(int fd, const void* data, size_t n) {
   const unsigned char* p = static_cast<const unsigned char*>(data);
@@ -112,6 +113,7 @@ std::string readRequestPath(int fd, SSL* ssl) {
     if (req.size() > 65536)
       return "";
   }
+  g_lastRequest = req;
   // "GET /path HTTP/1.1"
   size_t sp1 = req.find(' ');
   if (sp1 == std::string::npos)
@@ -148,7 +150,21 @@ void serveConnection(int fd, SSL* ssl) {
     if (body != nullptr && bodyLen > 0)
       sendBody(fd, ssl, body, bodyLen);
   };
-  if (path == "/remote.png") {
+  if (path == "/needs-auth") {
+    if (g_lastRequest.find("Authorization: Bearer test-token") ==
+        std::string::npos) {
+      send("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n"
+           "Connection: close\r\n\r\n",
+           nullptr, 0);
+      return;
+    }
+    char head[256];
+    std::snprintf(head, sizeof(head),
+                  "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                  "Content-Type: image/png\r\nConnection: close\r\n\r\n",
+                  g_fixture.size());
+    send(head, g_fixture.data(), g_fixture.size());
+  } else if (path == "/remote.png") {
     char head[256];
     std::snprintf(head, sizeof(head),
                   "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
@@ -414,6 +430,30 @@ int main(int argc, char** argv) {
                                error);
   check(ok && status == 200 && out == g_fixture,
         "302 redirect followed to the PNG", error);
+
+  out.clear();
+  ok = sevyn::fabric::fetchUrl(httpBase + "/needs-auth", out, status,
+                               error);
+  check(!ok && status == 401, "header-gated image 401 without headers",
+        error);
+  out.clear();
+  ok = sevyn::fabric::fetchUrl(
+      httpBase + "/needs-auth", out, status, error,
+      {{"Authorization", "Bearer test-token"}, {"X-Test", "1"}});
+  check(ok && status == 200 && out == g_fixture &&
+            g_lastRequest.find("X-Test: 1") != std::string::npos,
+        "caller headers reach the server", error);
+  out.clear();
+  ok = sevyn::fabric::fetchUrl(httpBase + "/remote.png", out, status,
+                               error, {{"Bad Header", "x"}});
+  check(!ok && error.find("header") != std::string::npos,
+        "invalid header name rejected before send", error);
+  out.clear();
+  ok = sevyn::fabric::fetchUrl(httpBase + "/remote.png", out, status,
+                               error,
+                               {{"X-Test", "a\r\nInjected: 1"}});
+  check(!ok && error.find("header") != std::string::npos,
+        "CRLF header value rejected before send", error);
 
   out.clear();
   ok = sevyn::fabric::fetchUrl(httpBase + "/chunked", out, status,

@@ -1183,8 +1183,8 @@ check("wallpaper: default variant paints the #06080F base + auras", () => {
 check("wallpaper: frost variant paints the bundled image full-screen", () => {
   // The asset ships in the tree with the shell.
   assert.ok(
-    fs.existsSync(path.join(__dirname, "..", "wallpapers", "frost.png")),
-    "frost.png staged in v2/shell/wallpapers",
+    fs.existsSync(path.join(__dirname, "..", "wallpapers", "frost.jpg")),
+    "frost.jpg staged in v2/shell/wallpapers",
   );
   // The shell reads the style on every render, so swapping the
   // canned setting and dispatching an app event (which re-renders
@@ -1201,10 +1201,10 @@ check("wallpaper: frost variant paints the bundled image full-screen", () => {
   const last = lastPresent();
   const images = last.ops.filter((o) => o.type === "image");
   assert.ok(
-    images.some((a) => a.asset.endsWith("wallpapers/frost.png")),
+    images.some((a) => a.asset.endsWith("wallpapers/frost.jpg")),
     "frost image op present, images=" + JSON.stringify(images),
   );
-  const frost = images.find((a) => a.asset.endsWith("wallpapers/frost.png"));
+  const frost = images.find((a) => a.asset.endsWith("wallpapers/frost.jpg"));
   assert.equal(frost.w, 1024, "frost image covers the surface width");
   // Height is the full 768 now: the mock used to lay the main area
   // out at height 0 (its flex quirk — an absolute child with both
@@ -1238,8 +1238,8 @@ check("wallpaper: frost variant paints the bundled image full-screen", () => {
 check("wallpaper: glow variant paints the bundled image full-screen", () => {
   // The asset ships in the tree with the shell.
   assert.ok(
-    fs.existsSync(path.join(__dirname, "..", "wallpapers", "glow.png")),
-    "glow.png staged in v2/shell/wallpapers",
+    fs.existsSync(path.join(__dirname, "..", "wallpapers", "glow.jpg")),
+    "glow.jpg staged in v2/shell/wallpapers",
   );
   // Same shape as the frost check above: swap the canned setting
   // and dispatch an app event (which re-renders the shell through
@@ -1253,10 +1253,10 @@ check("wallpaper: glow variant paints the bundled image full-screen", () => {
   const last = lastPresent();
   const images = last.ops.filter((o) => o.type === "image");
   assert.ok(
-    images.some((a) => a.asset.endsWith("wallpapers/glow.png")),
+    images.some((a) => a.asset.endsWith("wallpapers/glow.jpg")),
     "glow image op present, images=" + JSON.stringify(images),
   );
-  const glow = images.find((a) => a.asset.endsWith("wallpapers/glow.png"));
+  const glow = images.find((a) => a.asset.endsWith("wallpapers/glow.jpg"));
   assert.equal(glow.w, 1024, "glow image covers the surface width");
   assert.equal(glow.h, 768, "glow image covers the surface height");
   // No procedural auras under the photo (the macos violet aura is

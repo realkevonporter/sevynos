@@ -30,6 +30,8 @@
 #include "sevyn-fabric.h"
 
 #include <atomic>
+#include <filesystem>
+#include <mutex>
 #include <cmath>
 #include <queue>
 #include <unordered_map>
@@ -61,6 +63,7 @@
 #include <react/renderer/components/view/ViewProps.h>
 #include <react/renderer/core/EventDispatcher.h>
 #include <react/renderer/core/ReactEventPriority.h>
+#include <react/renderer/imagemanager/ImageResponseObserver.h>
 #include <react/renderer/mounting/ShadowTree.h>
 #include <react/renderer/mounting/ShadowTreeRegistry.h>
 #include <react/renderer/runtimescheduler/RuntimeScheduler.h>
@@ -80,6 +83,8 @@
 #include "sevyn-frame-clock.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
+#include "sevyn-controls.h"
+#include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
 #include "sevyn-scheduler-delegate.h"
@@ -136,6 +141,28 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   // Sevyn Browser: the native WebView descriptor (name
   // "SevynWebView" — JS uiViewClassName == registry name).
   providerRegistry.add(concreteComponentDescriptorProvider<SevynWebComponentDescriptor>());
+  // Engine slice 2: the native game surface descriptor (name
+  // "SevynGameView" — JS uiViewClassName == registry name).
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynGameComponentDescriptor>());
+  // Core controls (Switch / ActivityIndicator / RefreshControl):
+  // the vendored JS specs are interfaceOnly, so SevynOS owns these
+  // descriptors (sevyn-controls.h). iOS names are what Metro's
+  // ios-platform bundles render; the Android aliases resolve the
+  // same paint/interaction for an android-platform bundle.
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynSwitchComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynAndroidSwitchComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynActivityIndicatorComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynPullToRefreshComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynAndroidSwipeRefreshComponentDescriptor>());
+  // Track F: the remaining vendored core components with no
+  // Fabric descriptor (Drawer/Progress/InputAccessory/
+  // DebuggingOverlay/VirtualView) — same SevynOS-owned pattern.
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynDrawerLayoutComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynProgressBarComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynInputAccessoryComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynDebuggingOverlayComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynVirtualViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynVirtualViewExperimentalComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -253,6 +280,58 @@ bool findPathToTag(
 
 } // namespace
 
+// ImageLoader probe state (getSize/prefetch): one in-flight
+// requestImage whose observer records the verdict here. The JS
+// stub registry polls it on the JS thread (pollImageProbe) and
+// settles the spec Promise there — a JS function is never called
+// from the manager's fetch thread, and no jsi value crosses
+// threads. The coordinator is retained so the request lives
+// until the poll collects it.
+struct ImageProbeState {
+  std::mutex mutex;
+  int state = 0; // 0 pending, 1 ok, 2 error
+  int width = 0;
+  int height = 0;
+  std::string error;
+  std::shared_ptr<
+      const facebook::react::ImageResponseObserverCoordinator>
+      coordinator;
+};
+
+class ImageProbeObserver final
+    : public facebook::react::ImageResponseObserver {
+ public:
+  explicit ImageProbeObserver(std::shared_ptr<ImageProbeState> probe)
+      : probe_(std::move(probe)) {}
+  void didReceiveProgress(float, int64_t, int64_t) const override {}
+  void didReceiveImage(
+      const facebook::react::ImageResponse& response) const override {
+    std::lock_guard<std::mutex> lock(probe_->mutex);
+    if (probe_->state != 0)
+      return;
+    probe_->state = 1;
+    if (auto metadata = std::static_pointer_cast<SevynImageMetadata>(
+            response.getMetadata())) {
+      probe_->width = metadata->width;
+      probe_->height = metadata->height;
+    }
+  }
+  void didReceiveFailure(
+      const facebook::react::ImageLoadError& error) const override {
+    std::lock_guard<std::mutex> lock(probe_->mutex);
+    if (probe_->state != 0)
+      return;
+    probe_->state = 2;
+    probe_->error = "image failed to load";
+    if (auto text =
+            std::static_pointer_cast<std::string>(error.getError()))
+      probe_->error = *text;
+  }
+
+ private:
+  std::shared_ptr<ImageProbeState> probe_;
+};
+
 struct FabricRuntime::Impl {
   // Destruction order is reverse declaration. The Scheduler must die
   // before the RuntimeScheduler (the EventBeat holds a reference to
@@ -267,6 +346,11 @@ struct FabricRuntime::Impl {
   // the runtime; the ContextContainer holds a second shared_ptr to
   // it under ImageManagerKey).
   std::shared_ptr<SevynImageManager> imageManager;
+  // ImageLoader probes (getSize/prefetch), by id; JS-thread only
+  // bookkeeping (the verdict inside each probe is mutex-guarded).
+  std::unordered_map<int, std::shared_ptr<ImageProbeState>> imageProbes;
+  int nextImageProbeId = 1;
+  bool layoutRtl = false;
   // W6: the TextInput editing sessions (owned here; the delegate's
   // mount holds a second shared_ptr so it can render from them, and
   // the delegate's command handler routes JS commands back here).
@@ -285,6 +369,11 @@ struct FabricRuntime::Impl {
   // Gap unit 18: the host's text-input-active report, wired to the
   // sessions' focus-change hook by setTextInputActiveCallback.
   TextInputActiveCallback textInputActiveCallback;
+  ClipboardReadCallback clipboardRead;
+  ClipboardWriteCallback clipboardWrite;
+  TextMenuCallback textMenu;
+  // Tag of the field whose context menu is open (0 = none).
+  facebook::react::Tag textMenuTag = 0;
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
@@ -317,6 +406,7 @@ struct FabricRuntime::Impl {
   // Cleared when the drag ends (left up / last finger up).
   facebook::react::Tag pointerCaptureTag = 0;
   bool dragScrollSuppressed = false;
+  facebook::react::Tag textSelectTag = 0;
   // Mouse buttons currently held (W3C bitmask: 1 left, 2 right,
   // 4 middle). Touch synthesis is left-button only: a right/middle
   // press is a pointer event, never a tap/pan for JS recognisers,
@@ -588,7 +678,9 @@ void focusTextInput(FabricRuntime::Impl& impl, facebook::react::Tag tag) {
   auto root = currentRoot(impl.scheduler->getUIManager().get());
   auto node = findNodeByTag(root, tag);
   const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
-  if (props == nullptr || !props->editable || props->readOnly)
+  // Read-only fields still focus: selection + copy work there,
+  // editing stays gated in the key/menu handlers.
+  if (props == nullptr)
     return;
   auto sessions = impl.textInputSessions;
   if (sessions->isFocused(tag))
@@ -642,6 +734,126 @@ void blurTextInput(FabricRuntime::Impl& impl, facebook::react::Tag tag) {
 void blurFocusedTextInput(FabricRuntime::Impl& impl) {
   if (auto tag = impl.textInputSessions->focusedTag())
     blurTextInput(impl, *tag);
+}
+
+// --- TextInput clipboard / selection (shared by keys + menu) --------
+// Selection text: the selected range, or the WHOLE value when the
+// caret is collapsed (the legacy renderer's selectionTextFor rule —
+// Ctrl+C with no selection copies the field, never nothing).
+std::string selectionTextOf(const TextInputSession& session) {
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  if (lo == hi)
+    return session.text;
+  return session.text.substr(lo, hi - lo);
+}
+
+bool copySelection(FabricRuntime::Impl& impl, const TextInputSession& session) {
+  if (!impl.clipboardWrite)
+    return false;
+  std::string text = selectionTextOf(session);
+  if (text.empty())
+    return false;
+  bool ok = impl.clipboardWrite(text);
+  // Length only — clipboard contents are never logged.
+  logLine("SEVYN_TEXTINPUT copy len=%zu ok=%d", text.size(), ok ? 1 : 0);
+  return ok;
+}
+
+// Delete the selection (or whole value when collapsed, matching
+// copy's whole-value rule). Caller fires onChange.
+bool deleteSelectionOrAll(TextInputSession& session) {
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  if (lo == hi) {
+    if (session.text.empty())
+      return false;
+    lo = 0;
+    hi = session.text.size();
+  }
+  session.text.erase(lo, hi - lo);
+  session.cursor = lo;
+  session.anchor = lo;
+  return true;
+}
+
+// Paste clipboard text replacing the selection. Single-line strips
+// CR/LF runs (legacy rule); maxLength truncates by code point.
+bool pasteInto(
+    FabricRuntime::Impl& impl, const SevynTextInputProps& props,
+    TextInputSession& session) {
+  if (!impl.clipboardRead)
+    return false;
+  std::string text = impl.clipboardRead();
+  if (text.empty()) {
+    logLine("SEVYN_TEXTINPUT paste: clipboard empty");
+    return false;
+  }
+  if (!props.multiline) {
+    std::string stripped;
+    stripped.reserve(text.size());
+    for (char c : text)
+      if (c != '\r' && c != '\n')
+        stripped += c;
+    text = std::move(stripped);
+    if (text.empty())
+      return false;
+  }
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  size_t kept = utf8CodePointCount(session.text) -
+      utf8CodePointCount(session.text.substr(lo, hi - lo));
+  if ((int)kept >= props.maxLength)
+    return false;
+  size_t room = (size_t)props.maxLength - kept;
+  if (utf8CodePointCount(text) > room)
+    text = text.substr(0, utf8ByteOffsetForCodePoint(text, room));
+  session.text.erase(lo, hi - lo);
+  session.text.insert(lo, text);
+  session.cursor = lo + text.size();
+  session.anchor = session.cursor;
+  logLine("SEVYN_TEXTINPUT paste len=%zu", text.size());
+  return true;
+}
+
+bool isWordByte(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+}
+size_t wordStartBefore(const std::string& text, size_t pos) {
+  while (pos > 0 && !isWordByte((unsigned char)text[pos - 1]))
+    pos = utf8PrevCodePoint(text, pos);
+  while (pos > 0 && isWordByte((unsigned char)text[pos - 1]))
+    pos = utf8PrevCodePoint(text, pos);
+  return pos;
+}
+size_t wordEndAfter(const std::string& text, size_t pos) {
+  while (pos < text.size() && !isWordByte((unsigned char)text[pos]))
+    pos = utf8NextCodePoint(text, pos);
+  while (pos < text.size() && isWordByte((unsigned char)text[pos]))
+    pos = utf8NextCodePoint(text, pos);
+  return pos;
+}
+
+// Fire onChange + represent after a clipboard edit.
+void commitTextEdit(
+    FabricRuntime::Impl& impl,
+    const facebook::react::ShadowNode& node, TextInputSession& session) {
+  session.eventCount++;
+  fireTextInputEvent(
+      node, session, session.text,
+      &facebook::react::TextInputEventEmitter::onChange);
+  if (impl.delegate)
+    impl.delegate->represent();
+}
+void commitSelection(
+    FabricRuntime::Impl& impl,
+    const facebook::react::ShadowNode& node, TextInputSession& session) {
+  fireTextInputEvent(
+      node, session, session.text,
+      &facebook::react::TextInputEventEmitter::onSelectionChange);
+  if (impl.delegate)
+    impl.delegate->represent();
 }
 
 // A folly::dynamic number as an int: JS numbers arrive as int64 or
@@ -862,21 +1074,82 @@ void handleTextInputKey(
     sessions->clearFocus();
     return;
   }
-  if (!props->editable || props->readOnly)
-    return;
   auto* session = sessions->sessionFor(*focused);
   if (session == nullptr)
     return;
+  const bool canEdit = props->editable && !props->readOnly;
+  // Clipboard chords (Ctrl or Cmd): A select-all, C copy, X cut,
+  // V paste; Ctrl+Insert copy, Shift+Insert paste. Copy/select-all
+  // work read-only; cut/paste need an editable field. This was the
+  // reported break: every Ctrl chord fell into the gap return below.
+  if ((ctrl || meta) && !alt) {
+    if (key == 30) { // A
+      session->anchor = 0;
+      session->cursor = session->text.size();
+      commitSelection(impl, *node, *session);
+      return;
+    }
+    if (key == 46 || key == 110) { // C / Insert
+      copySelection(impl, *session);
+      return;
+    }
+    if (key == 45) { // X
+      if (canEdit && copySelection(impl, *session) &&
+          deleteSelectionOrAll(*session))
+        commitTextEdit(impl, *node, *session);
+      return;
+    }
+    if (key == 47) { // V
+      if (canEdit && pasteInto(impl, *props, *session))
+        commitTextEdit(impl, *node, *session);
+      return;
+    }
+    if (key != 105 && key != 106 && key != 102 && key != 107)
+      return; // other Ctrl/Cmd chords: never typed
+    // Ctrl+arrows/Home/End fall through to caret movement below.
+  }
+  if (shift && key == 110) { // Shift+Insert paste
+    if (canEdit && pasteInto(impl, *props, *session))
+      commitTextEdit(impl, *node, *session);
+    return;
+  }
+  if (shift && key == 111) { // Shift+Delete cut
+    if (canEdit && copySelection(impl, *session) &&
+        deleteSelectionOrAll(*session))
+      commitTextEdit(impl, *node, *session);
+    return;
+  }
   // evdev codes (linux/input-event-codes.h): Enter 28, Backspace 14,
   // Delete 111, Left 105, Right 106, Home 102, End 107. Tab (15) is
   // not a text key and falls through to the no-op below (focus
   // traversal is a gap — see sevyn-text-input.h).
   if (key == 28) {
-    // Enter: submit. The submit behavior comes from the props (the
-    // same getNonDefaultSubmitBehavior the JS submitBehavior prop
-    // feeds): blurAndSubmit blurs after the event, submit keeps the
-    // focus, newline is treated as submit (the field renders
-    // single-line — multiline layout is a gap).
+    // Enter: the submit behavior comes from the props (the same
+    // getNonDefaultSubmitBehavior the JS submitBehavior prop
+    // feeds): blurAndSubmit blurs after the event, submit keeps
+    // the focus, newline (the multiline default) inserts a line
+    // break at the caret replacing the selection (Notes scroll
+    // fix — it used to submit, so a note could not gain lines).
+    if (props->getNonDefaultSubmitBehavior() ==
+        facebook::react::SubmitBehavior::Newline) {
+      if (!canEdit)
+        return;
+      size_t lo = std::min(session->anchor, session->cursor);
+      size_t hi = std::max(session->anchor, session->cursor);
+      session->text.erase(lo, hi - lo);
+      if ((int)utf8CodePointCount(session->text) >= props->maxLength) {
+        session->cursor = lo;
+        session->anchor = lo;
+        commitTextEdit(impl, *node, *session);
+        return;
+      }
+      session->text.insert(lo, 1, '\n');
+      session->cursor = lo + 1;
+      session->anchor = session->cursor;
+      fireKeyPress(*node, "\n", session->eventCount + 1);
+      commitTextEdit(impl, *node, *session);
+      return;
+    }
     fireTextInputEvent(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onSubmitEditing);
@@ -889,11 +1162,11 @@ void handleTextInputKey(
     }
     return;
   }
-  if (ctrl || alt || meta)
-    return; // shortcuts (Ctrl+A/C/V/...) are a gap
+  if (alt)
+    return; // Alt chords are never typed
   bool modified = false;
   bool caretMoved = false;
-  if (key == 14) { // Backspace
+  if (key == 14 && canEdit) { // Backspace
     size_t lo = std::min(session->anchor, session->cursor);
     size_t hi = std::max(session->anchor, session->cursor);
     if (lo != hi) {
@@ -914,7 +1187,7 @@ void handleTextInputKey(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onChange);
     modified = true;
-  } else if (key == 111) { // Delete (forward)
+  } else if (key == 111 && canEdit) { // Delete (forward)
     size_t lo = std::min(session->anchor, session->cursor);
     size_t hi = std::max(session->anchor, session->cursor);
     if (lo != hi) {
@@ -935,32 +1208,63 @@ void handleTextInputKey(
         *node, *session, session->text,
         &facebook::react::TextInputEventEmitter::onChange);
     modified = true;
-  } else if (key == 105) { // Left
-    if (session->cursor > 0) {
-      session->cursor = utf8PrevCodePoint(session->text, session->cursor);
-      session->anchor = session->cursor;
+  } else if (key == 105 || key == 106 || key == 102 || key == 107 ||
+             key == 103 || key == 108 || key == 104 || key == 109) {
+    // Caret movement: Shift extends the selection from the anchor,
+    // Ctrl jumps by word (Home/End: value start/end), plain arrows
+    // collapse a selection to its edge before moving. Multiline
+    // Up/Down (103/108) and PageUp/PageDown (104/109) move by
+    // visual wrapped lines via the mount's last paint (Notes
+    // scroll fix — they were unhandled, so the caret could not
+    // leave the first screenful by keyboard); multiline Home/End
+    // are line start/end, Ctrl+Home/End the document's. The
+    // mount's caret-follow scrolls the field to the new caret.
+    size_t target = session->cursor;
+    if (key == 103 || key == 108 || key == 104 || key == 109) {
+      if (!props->multiline || !impl.delegate)
+        return;
+      int delta = key == 103 ? -1 : key == 108 ? 1 : key == 104 ? -10 : 10;
+      size_t cursorCp =
+          utf8CodePointIndexForByteOffset(session->text, session->cursor);
+      auto moved = impl.delegate->textInputLineMove(*focused, cursorCp, delta);
+      if (!moved)
+        return;
+      target = utf8ByteOffsetForCodePoint(session->text, *moved);
+    } else if (key == 102 && props->multiline && !ctrl && !meta) {
+      target = session->text.rfind('\n', session->cursor == 0
+                                            ? std::string::npos
+                                            : session->cursor - 1);
+      target = target == std::string::npos ? 0 : target + 1;
+    } else if (key == 107 && props->multiline && !ctrl && !meta) {
+      target = session->text.find('\n', session->cursor);
+      if (target == std::string::npos)
+        target = session->text.size();
+    } else if (key == 102)
+      target = 0;
+    else if (key == 107)
+      target = session->text.size();
+    else if (key == 105) {
+      if (!shift && session->anchor != session->cursor)
+        target = std::min(session->anchor, session->cursor);
+      else if (ctrl || meta)
+        target = wordStartBefore(session->text, session->cursor);
+      else if (session->cursor > 0)
+        target = utf8PrevCodePoint(session->text, session->cursor);
+    } else {
+      if (!shift && session->anchor != session->cursor)
+        target = std::max(session->anchor, session->cursor);
+      else if (ctrl || meta)
+        target = wordEndAfter(session->text, session->cursor);
+      else if (session->cursor < session->text.size())
+        target = utf8NextCodePoint(session->text, session->cursor);
+    }
+    if (target != session->cursor || (!shift && session->anchor != target)) {
+      session->cursor = target;
+      if (!shift)
+        session->anchor = target;
       caretMoved = true;
     }
-  } else if (key == 106) { // Right
-    if (session->cursor < session->text.size()) {
-      session->cursor = utf8NextCodePoint(session->text, session->cursor);
-      session->anchor = session->cursor;
-      caretMoved = true;
-    }
-  } else if (key == 102) { // Home
-    if (session->cursor != 0 || session->anchor != 0) {
-      session->cursor = 0;
-      session->anchor = 0;
-      caretMoved = true;
-    }
-  } else if (key == 107) { // End
-    if (session->cursor != session->text.size() ||
-        session->anchor != session->text.size()) {
-      session->cursor = session->text.size();
-      session->anchor = session->text.size();
-      caretMoved = true;
-    }
-  } else {
+  } else if (canEdit && !ctrl && !meta) {
     char c = 0;
     if (!evdevKeyToChar(key, shift, c))
       return; // not a text key (Tab, Esc, F-keys, ...)
@@ -1228,7 +1532,80 @@ FabricRuntime::FabricRuntime(
               command == "scrollTo" || command == "scrollToEnd" ||
               command == "flashScrollIndicators")
             handleScrollCommand(*impl, tag, command, args);
-          else
+          else if (
+              command == "setValue" || command == "setNativeValue" ||
+              command == "setNativeRefreshing") {
+            // Core controls: JS's controlled-value correction
+            // (Switch setValue after a rejected onChange,
+            // RefreshControl setNativeRefreshing). Args[0] is the
+            // boolean; anything else is dropped, never guessed.
+            bool flag = args.isArray() && args.size() >= 1 &&
+                dynamicAsBool(args[0], false);
+            if (impl->delegate) {
+              if (command == "setNativeRefreshing")
+                impl->delegate->setNativeRefreshing(tag, flag);
+              else
+                impl->delegate->setSwitchNativeValue(tag, flag);
+            }
+          }
+          else if (
+              command == "openDrawer" || command == "closeDrawer") {
+            if (impl->delegate)
+              impl->delegate->setDrawerOpen(tag, command == "openDrawer");
+          } else if (
+              command == "highlightElements" ||
+              command == "highlightTraceUpdates" ||
+              command == "clearElementsHighlights") {
+            // DebuggingOverlay commands (Track F).
+            if (impl->delegate) {
+              if (command == "clearElementsHighlights") {
+                impl->delegate->clearOverlayHighlights(tag);
+              } else {
+                std::vector<SevynMount::OverlayRect> rects;
+                auto num = [](const folly::dynamic& v, const char* key) {
+                  auto it = v.find(key);
+                  return it != v.items().end() && it->second.isNumber()
+                      ? (float)it->second.asDouble()
+                      : 0.0f;
+                };
+                if (args.isArray() && args.size() >= 1 &&
+                    args[0].isArray()) {
+                  for (const auto& item : args[0]) {
+                    if (!item.isObject())
+                      continue;
+                    SevynMount::OverlayRect rect;
+                    if (command == "highlightTraceUpdates") {
+                      auto rectIt = item.find("rectangle");
+                      if (rectIt == item.items().end() ||
+                          !rectIt->second.isObject())
+                        continue;
+                      rect.x = num(rectIt->second, "x");
+                      rect.y = num(rectIt->second, "y");
+                      rect.w = num(rectIt->second, "width");
+                      rect.h = num(rectIt->second, "height");
+                      auto colorIt = item.find("color");
+                      if (colorIt != item.items().end() &&
+                          colorIt->second.isNumber()) {
+                        uint32_t argb =
+                            (uint32_t)(int64_t)colorIt->second.asDouble();
+                        rect.color = ((argb >> 16 & 0xff) << 24) |
+                            ((argb >> 8 & 0xff) << 16) |
+                            ((argb & 0xff) << 8) | (argb >> 24 & 0xff);
+                      }
+                    } else {
+                      rect.x = num(item, "x");
+                      rect.y = num(item, "y");
+                      rect.w = num(item, "width");
+                      rect.h = num(item, "height");
+                    }
+                    rects.push_back(rect);
+                  }
+                }
+                impl->delegate->setOverlayHighlights(
+                    tag, std::move(rects));
+              }
+            }
+          } else
             handleTextInputCommand(*impl, tag, command, args);
         } catch (const std::exception& e) {
           logLine("SEVYN_FABRIC command failed: %s", e.what());
@@ -1298,7 +1675,9 @@ FabricRuntime::FabricRuntime(
   // (button width > 300) failed even though the text rendered.
   constraints.minimumSize = Size{.width = (Float)width, .height = (Float)height};
   constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
-  constraints.layoutDirection = LayoutDirection::LeftToRight;
+  constraints.layoutDirection = impl_->layoutRtl
+      ? LayoutDirection::RightToLeft
+      : LayoutDirection::LeftToRight;
   LayoutContext layoutContext;
   layoutContext.pointScaleFactor = 1.0;
   impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
@@ -1336,9 +1715,16 @@ void FabricRuntime::induceBeat() {
   if (impl_ && impl_->delegate) {
     impl_->delegate->tickScrollEvents();
     impl_->delegate->tickModals();
+    impl_->delegate->tickControls();
   }
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
+}
+
+void FabricRuntime::setSafeAreaInsets(
+    float top, float right, float bottom, float left) {
+  if (impl_ && impl_->delegate)
+    impl_->delegate->setSafeAreaInsets(top, right, bottom, left);
 }
 
 void FabricRuntime::drainExecutorQueue(facebook::jsi::Runtime& runtime) {
@@ -1633,6 +2019,134 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
     logLine("SEVYN_FABRIC SevynMaps TurboModule created");
     return facebook::jsi::Value(runtime, std::move(maps));
   }
+
+  if (name == "ImageLoader") {
+    // Image.getSize/prefetch/queryCache (NativeImageLoaderIOS
+    // spec, TurboModuleRegistry.getEnforcing('ImageLoader')).
+    // Synchronous primitives shaped into the spec's Promises by
+    // the stub registry (the Clipboard pattern): startImageProbe
+    // runs the real SevynImageManager request (local decode sync,
+    // remote fetch + disk cache async — a prefetch warms the same
+    // cache the mount paints from), pollImageProbe collects the
+    // verdict on the JS thread, imageCacheState answers
+    // queryCache from the memory/disk caches.
+    namespace jsi = facebook::jsi;
+    jsi::Object loader(runtime);
+    auto setMethod = [&](const char* method, int arity,
+                         jsi::HostFunctionType fn) {
+      loader.setProperty(
+          runtime, method,
+          jsi::Function::createFromHostFunction(
+              runtime, jsi::PropNameID::forAscii(runtime, method), arity,
+              std::move(fn)));
+    };
+    setMethod(
+        "startImageProbe", 2,
+        [impl = impl_.get()](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          std::string uri = count >= 1 && args[0].isString()
+              ? args[0].asString(rt).utf8(rt)
+              : "";
+          auto probe = std::make_shared<ImageProbeState>();
+          int id = impl->nextImageProbeId++;
+          impl->imageProbes[id] = probe;
+          if (uri.empty() || impl->imageManager == nullptr) {
+            std::lock_guard<std::mutex> lock(probe->mutex);
+            probe->state = 2;
+            probe->error = uri.empty() ? "no image source"
+                                       : "image manager unavailable";
+            return jsi::Value(id);
+          }
+          if (SevynImageManager::isLiveSource(uri)) {
+            std::lock_guard<std::mutex> lock(probe->mutex);
+            probe->state = 1; // live SHM source: available, 0x0
+            return jsi::Value(id);
+          }
+          facebook::react::ImageSource source;
+          source.type = SevynImageManager::isRemoteSource(uri)
+              ? facebook::react::ImageSource::Type::Remote
+              : facebook::react::ImageSource::Type::Local;
+          source.uri = uri;
+          if (count >= 2 && args[1].isObject()) {
+            jsi::Object headers = args[1].asObject(rt);
+            jsi::Array names = headers.getPropertyNames(rt);
+            for (size_t i = 0; i < names.size(rt); i++) {
+              std::string name =
+                  names.getValueAtIndex(rt, i).asString(rt).utf8(rt);
+              jsi::Value v = headers.getProperty(
+                  rt, jsi::PropNameID::forUtf8(rt, name));
+              if (v.isString())
+                source.headers.emplace_back(name, v.asString(rt).utf8(rt));
+            }
+          }
+          auto request = impl->imageManager->requestImage(source, 1);
+          probe->coordinator = request.getSharedObserverCoordinator();
+          probe->coordinator->addObserver(
+              std::make_shared<ImageProbeObserver>(probe));
+          logLine(
+              "SEVYN_FABRIC ImageLoader probe id=%d uri=%s", id,
+              uri.c_str());
+          return jsi::Value(id);
+        });
+    setMethod(
+        "pollImageProbe", 1,
+        [impl = impl_.get()](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          int id = count >= 1 && args[0].isNumber()
+              ? (int)args[0].asNumber()
+              : 0;
+          jsi::Object out(rt);
+          auto it = impl->imageProbes.find(id);
+          if (it == impl->imageProbes.end()) {
+            out.setProperty(rt, "state", "error");
+            out.setProperty(rt, "error", "unknown image probe");
+            return jsi::Value(rt, std::move(out));
+          }
+          int state = 0, width = 0, height = 0;
+          std::string error;
+          {
+            std::lock_guard<std::mutex> lock(it->second->mutex);
+            state = it->second->state;
+            width = it->second->width;
+            height = it->second->height;
+            error = it->second->error;
+          }
+          if (state != 0)
+            impl->imageProbes.erase(it); // collected: free the request
+          out.setProperty(
+              rt, "state",
+              state == 1 ? "ok" : state == 2 ? "error" : "pending");
+          out.setProperty(rt, "width", (double)width);
+          out.setProperty(rt, "height", (double)height);
+          out.setProperty(rt, "error", error.c_str());
+          return jsi::Value(rt, std::move(out));
+        });
+    setMethod(
+        "imageCacheState", 1,
+        [impl = impl_.get()](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          std::string uri = count >= 1 && args[0].isString()
+              ? args[0].asString(rt).utf8(rt)
+              : "";
+          if (impl->imageManager != nullptr &&
+              impl->imageManager->cachedImage(uri) != nullptr)
+            return jsi::Value(rt, jsi::String::createFromUtf8(rt, "memory"));
+          if (SevynImageManager::isRemoteSource(uri)) {
+            std::string cachePath =
+                SevynImageManager::remoteCachePath(uri);
+            std::error_code ec;
+            if (!cachePath.empty() &&
+                std::filesystem::exists(cachePath, ec))
+              return jsi::Value(rt, jsi::String::createFromUtf8(rt, "disk"));
+          }
+          return jsi::Value(rt, jsi::String::createFromUtf8(rt, ""));
+        });
+    logLine("SEVYN_FABRIC ImageLoader TurboModule created");
+    return facebook::jsi::Value(runtime, std::move(loader));
+  }
   return facebook::jsi::Value::undefined();
 }
 
@@ -1652,6 +2166,56 @@ void FabricRuntime::setTextInputActiveCallback(TextInputActiveCallback callback)
     impl_->textInputSessions->setFocusChangeCallback(callback);
 }
 
+void FabricRuntime::setClipboardCallbacks(
+    ClipboardReadCallback read, ClipboardWriteCallback write) {
+  if (!impl_)
+    return;
+  impl_->clipboardRead = std::move(read);
+  impl_->clipboardWrite = std::move(write);
+}
+
+void FabricRuntime::setTextMenuCallback(TextMenuCallback callback) {
+  if (impl_)
+    impl_->textMenu = std::move(callback);
+}
+
+bool FabricRuntime::handleTextMenuDismiss(const std::string& menu) {
+  if (!impl_ || impl_->textMenuTag == 0 || menu != "inline")
+    return false;
+  impl_->textMenuTag = 0;
+  return true;
+}
+
+bool FabricRuntime::handleTextMenuPick(
+    const std::string& menu, const std::string& item) {
+  if (!impl_ || impl_->textMenuTag == 0 || menu != "inline")
+    return false;
+  facebook::react::Tag tag = impl_->textMenuTag;
+  impl_->textMenuTag = 0;
+  auto node = findNodeByTag(
+      currentRoot(impl_->scheduler->getUIManager().get()), tag);
+  const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
+  auto* session = impl_->textInputSessions->sessionFor(tag);
+  if (props == nullptr || session == nullptr)
+    return true; // consumed: it was our menu, field just went away
+  const bool canEdit = props->editable && !props->readOnly;
+  if (item == "copy") {
+    copySelection(*impl_, *session);
+  } else if (item == "cut") {
+    if (canEdit && copySelection(*impl_, *session) &&
+        deleteSelectionOrAll(*session))
+      commitTextEdit(*impl_, *node, *session);
+  } else if (item == "paste") {
+    if (canEdit && pasteInto(*impl_, *props, *session))
+      commitTextEdit(*impl_, *node, *session);
+  } else if (item == "select-all") {
+    session->anchor = 0;
+    session->cursor = session->text.size();
+    commitSelection(*impl_, *node, *session);
+  }
+  return true;
+}
+
 void FabricRuntime::dispatchPointer(
     const std::string& type, double x, double y, uint32_t button, bool pressed,
     bool shift, bool ctrl, bool alt, bool meta) {
@@ -1667,8 +2231,8 @@ void FabricRuntime::dispatchPointer(
   // button numbers (0 left, 1 middle, 2 right) — the raw evdev
   // code used to leak into PointerEvent.button.
   const int w3cButton = (button == 272 || button == 1)   ? 0
-                        : button == 274                  ? 1
-                        : button == 273                  ? 2
+                        : (button == 274 || button == 2) ? 1
+                        : (button == 273 || button == 3) ? 2
                         : button > 272                   ? (int)button - 272
                                                          : 0;
   const int buttonBit = 1 << (w3cButton == 0 ? 0 : w3cButton == 2 ? 1 : 2);
@@ -1786,9 +2350,59 @@ void FabricRuntime::dispatchPointer(
   if (leftDown) {
     if (isTextInputComponentName(target->getComponentName())) {
       focusTextInput(*impl_, target->getTag());
+      // Mouse caret placement + drag selection (was missing: click
+      // only focused, so no selection existed to copy). Shift-click
+      // extends from the anchor.
+      if (impl_->delegate) {
+        if (auto off = impl_->delegate->textInputOffsetAtPoint(
+                target->getTag(), (float)x, (float)y)) {
+          if (auto* session =
+                  impl_->textInputSessions->sessionFor(target->getTag())) {
+            size_t clamped = std::min(*off, session->text.size());
+            session->cursor = clamped;
+            if (!shift)
+              session->anchor = clamped;
+            impl_->textSelectTag = target->getTag();
+            commitSelection(*impl_, *target, *session);
+          }
+        }
+      }
     } else {
       blurFocusedTextInput(*impl_);
     }
+  }
+  if (move && leftHeld && impl_->textSelectTag != 0 && impl_->delegate) {
+    if (auto off = impl_->delegate->textInputOffsetAtPoint(
+            impl_->textSelectTag, (float)x, (float)y)) {
+      if (auto* session =
+              impl_->textInputSessions->sessionFor(impl_->textSelectTag)) {
+        session->cursor = std::min(*off, session->text.size());
+        if (auto node = findNodeByTag(root, impl_->textSelectTag))
+          commitSelection(*impl_, *node, *session);
+      }
+    }
+  }
+  if (leftUp)
+    impl_->textSelectTag = 0;
+  // Right-click on a TextInput: focus it (keeping any selection)
+  // and open the Cut/Copy/Paste/Select All menu through the host's
+  // Genesis inline popup. Disabled states are honest: Paste needs
+  // clipboard text, Cut/Paste need an editable field.
+  if (down && w3cButton == 2 &&
+      isTextInputComponentName(target->getComponentName()) && impl_->textMenu) {
+    focusTextInput(*impl_, target->getTag());
+    const SevynTextInputProps* props = textInputPropsOf(*target);
+    const bool canEdit = props && props->editable && !props->readOnly;
+    const bool hasClip =
+        impl_->clipboardRead && !impl_->clipboardRead().empty();
+    std::vector<TextMenuItem> items = {
+        {"cut", "Cut", !canEdit},
+        {"copy", "Copy", false},
+        {"paste", "Paste", !canEdit || !hasClip},
+        {"select-all", "Select All", false},
+    };
+    if (impl_->textMenu((int)x, (int)y, items))
+      impl_->textMenuTag = target->getTag();
   }
 
   // Sevyn Browser — host-side web pointer ownership (the map
@@ -1972,8 +2586,15 @@ void FabricRuntime::dispatchPointer(
     // drag-scroll when the press landed on a slider-like control.
     impl_->pointerCaptureTag = target->getTag();
     impl_->dragScrollSuppressed =
-        pathHasAdjustable(root, target->getTag());
+        pathHasAdjustable(root, target->getTag()) ||
+        isTextInputComponentName(target->getComponentName()) ||
+        isSwitchComponentName(target->getComponentName());
+    if (impl_->delegate &&
+        isSwitchComponentName(target->getComponentName()))
+      impl_->delegate->switchDrag(target->getTag(), 0, (float)x);
   } else if (move && impl_->dragActive && leftHeld) {
+    if (impl_->delegate && impl_->pointerCaptureTag != 0)
+      impl_->delegate->switchDrag(impl_->pointerCaptureTag, 1, (float)x);
     double stepX = x - impl_->dragLastX;
     double stepY = y - impl_->dragLastY;
     impl_->dragLastX = x;
@@ -2110,6 +2731,14 @@ void FabricRuntime::dispatchPointer(
     else
       touchEmitter->onTouchMove(touchEvent);
   }
+  // Core controls: Switch drag-to-toggle (Track A) — begin/move
+  // above tracked the thumb; release settles by midpoint/flick
+  // (a tap toggles) and fires onChange after the touch stream
+  // so the JS responder settles first, as on iOS. A disabled
+  // switch's switchDrag is a no-op.
+  if (leftUp && impl_->delegate && impl_->pointerCaptureTag != 0 &&
+      !impl_->dragScrolling)
+    impl_->delegate->switchDrag(impl_->pointerCaptureTag, 2, (float)x);
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
             target->getTag());
@@ -2414,7 +3043,9 @@ void FabricRuntime::resizeSurface(int width, int height) {
     LayoutConstraints constraints;
     constraints.minimumSize = Size{.width = (Float)width, .height = (Float)height};
     constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
-    constraints.layoutDirection = LayoutDirection::LeftToRight;
+    constraints.layoutDirection = impl_->layoutRtl
+        ? LayoutDirection::RightToLeft
+        : LayoutDirection::LeftToRight;
     LayoutContext layoutContext;
     layoutContext.pointScaleFactor = 1.0;
     impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
@@ -2425,10 +3056,18 @@ void FabricRuntime::resizeSurface(int width, int height) {
   }
 }
 
-void FabricRuntime::dispatchKey(
+void FabricRuntime::setLayoutDirectionRtl(bool rtl) {
+  if (!impl_ || impl_->layoutRtl == rtl)
+    return;
+  impl_->layoutRtl = rtl;
+  if (impl_->width > 0 && impl_->height > 0)
+    resizeSurface(impl_->width, impl_->height);
+}
+
+bool FabricRuntime::dispatchKey(
     uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta) {
   if (!impl_ || !impl_->scheduler)
-    return;
+    return false;
   impl_->lastShift = shift;
   impl_->lastCtrl = ctrl;
   impl_->lastAlt = alt;
@@ -2437,7 +3076,7 @@ void FabricRuntime::dispatchKey(
   // onRequestClose and consumes the key.
   if (pressed && key == 1 && impl_->delegate &&
       impl_->delegate->requestCloseTopModal())
-    return;
+    return true;
   // Sevyn Browser: a focused web view owns the keyboard — both
   // key-down and key-up forward to the page (keycode = evdev + 8,
   // the XKB hardware code; keyval = the keysym). A focused
@@ -2455,10 +3094,14 @@ void FabricRuntime::dispatchKey(
       impl_->webSessions->key(
           impl_->webFocusedTag, pressed, key + 8,
           keysymForEvdev(key, shift), shift, ctrl, alt, meta);
-      return;
+      return true;
     }
   }
   handleTextInputKey(*impl_, key, pressed, shift, ctrl, alt, meta);
+  // Consumed iff a TextInput holds focus (it owns arrows/typing;
+  // key-up too, so releases never leak to the app mid-type).
+  // Otherwise the host delivers to Sevyn.onKey (arrow keys).
+  return textInputFocused;
 }
 
 void FabricRuntime::startSurface(facebook::jsi::Runtime& runtime) {

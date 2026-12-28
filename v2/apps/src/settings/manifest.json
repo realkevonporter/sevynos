@@ -87,7 +87,8 @@
               "sound",
               "notifications",
               "privacy",
-              "accessibility"
+              "accessibility",
+              "controllers"
             ]
           }
         },
@@ -103,9 +104,10 @@
   "name": "Settings",
   "permissions": [
     "cli.exec",
-    "status.read"
+    "status.read",
+    "gamepad"
   ],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "2.2.0"
+  "version": "2.3.0"
 }

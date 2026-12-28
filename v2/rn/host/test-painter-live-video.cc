@@ -48,6 +48,7 @@ void check(bool cond, const char* name) {
 // camera keeps CAM_FRAME_MAGIC (SEVYNCAMF).
 constexpr uint64_t kVideoMagic = 0x534556594e564944ULL; // "SEVYNVID"
 constexpr size_t kVideoShmSize = (size_t)64 + (size_t)1920 * 1080 * 4;
+constexpr uint64_t kGameMagic = 0x534556594e47414dULL; // "SEVYNGAM"
 
 // One fake daemon segment: a cam_frame_header + RGBA pixels in SHM.
 struct FakeSegment {
@@ -349,6 +350,22 @@ int main() {
     v3.destroy();
     v4.destroy();
     vremote.destroy();
+  }
+
+  // --- game: stale previous frame never paints on mount ---
+  {
+    Painter p3(64, 64);
+    FakeSegment game;
+    check(game.create("/sevyn-game-1", kGameMagic, 64, 32, kVideoShmSize),
+          "game: segment created");
+    game.publish(2, false);  // previous game's frame, pre-mount
+    check(p3.liveGamePixels("/sevyn-game-1") == nullptr,
+          "game: pre-mount frame is baseline, not painted");
+    game.publish(4, false);
+    const Painter::ImagePixels* px = p3.liveGamePixels("/sevyn-game-1");
+    check(px != nullptr && px->seq == 4,
+          "game: frame paints once seq advances past baseline");
+    game.destroy();
   }
 
   cam.destroy();

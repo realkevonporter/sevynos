@@ -1,0 +1,9 @@
+{
+  "version": "a9b996d3",
+  "kernelSha256": "fd1bce36d1f445baf7e5c93bf05c0eb33ae48889dddc099401f7c7f3a90ceb65",
+  "initramfsUrl": "https://github.com/realkevonporter/sevynos/releases/download/esp-transition-a9b996d3/initramfs.cpio.gz",
+  "initramfsSha256": "9841ac28cf52b727c3319e5715d1e8e400b2ece57457aef6d79648c61fb01625",
+  "initramfsSizeBytes": 496554577,
+  "releaseTag": "esp-transition-a9b996d3",
+  "note": "ESP slice 2 transition publish A (nightly a9b996d3, Public run 51937898958, 2026-12-26): full initramfs 496,554,577 bytes (473.6 MiB), boot-initramfs 2,729,255 bytes, kernel 15,145,352 bytes. Presence of this file flips the build to boot-only (initramfs.cpio.gz = boot image, <100 MiB hard gate) and the feed's initramfs kind to this retained full image for pre-slice-2 updaters while the kernel sha matches. Do not delete the esp-transition-a9b996d3 release."
+}

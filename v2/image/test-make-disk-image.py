@@ -81,6 +81,14 @@ check("ESP version marker is hash-bound to the built pair",
          "vmlinuz_sha256=" + "a" * 64 + "\n"
          "initramfs_sha256=" + "b" * 64 + "\n")
 
+check("ESP version marker binds rootfs when present (slice 2)",
+      mod.version_marker_text("nightly-abc123", "a" * 64, "b" * 64,
+                              "c" * 64)
+      == "version=nightly-abc123\n"
+         "vmlinuz_sha256=" + "a" * 64 + "\n"
+         "initramfs_sha256=" + "b" * 64 + "\n"
+         "rootfs_sha256=" + "c" * 64 + "\n")
+
 failed = [c for c in CHECKS if not c[1]]
 print(f"{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
 sys.exit(1 if failed else 0)

@@ -79,16 +79,21 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <react/renderer/attributedstring/AttributedString.h>
 #include <react/renderer/graphics/Point.h>
 #include <react/renderer/graphics/Size.h>
+#include <react/renderer/imagemanager/ImageResponseObserverCoordinator.h>
 #include <react/renderer/mounting/ShadowViewMutation.h>
 
 #include "common.h"
+#include "sevyn-controls.h"
 #include "sevyn-map-view.h"
 #include "sevyn-web-view.h"
 #include "sevyn-text-input.h"
@@ -183,6 +188,21 @@ class SevynMount {
   // ScrollView's onScroll with the new metrics, like a platform.
   bool scrollAt(float x, float y, float dx, float dy);
 
+  // Multiline keyboard caret move by visual lines (Up/Down/Page):
+  // the code-point offset deltaLines from the caret's wrapped line,
+  // same column clamped to the target line. Nullopt when the field
+  // never painted multiline (caller falls back to no move).
+  std::optional<size_t> textInputLineMove(
+      facebook::react::Tag tag, size_t cursorCp, int deltaLines) const;
+
+  // Mouse caret/selection: byte offset in the session text nearest
+  // surface point (x,y), from the last paint's geometry. Nullopt
+  // when the field never painted. Before this a click only focused
+  // (caret stayed wherever typing left it) and drag-select did not
+  // exist, so there was nothing to copy.
+  std::optional<size_t> textInputOffsetAtPoint(
+      facebook::react::Tag tag, float x, float y) const;
+
   // Scroll one ScrollView (by tag) by (dx, dy), clamped to its
   // content. Returns true when the offset changed. The horizontal
   // prop decides the axis: a horizontal ScrollView takes dx only,
@@ -214,7 +234,8 @@ class SevynMount {
   // Without these, handlers that paginate/snap on momentum-end
   // (Reels paging) never run. Called from FabricRuntime::induceBeat
   // on the JS thread, before the beat flushes queued events.
-  void tickScrollEvents();
+  // True when momentum/refresh-spring paint changed.
+  bool tickScrollEvents();
 
   // Pressables hit-test fix — resolve a screen point to the mounted
   // view under it, in the SAME coordinate space emitNode paints in:
@@ -250,6 +271,57 @@ class SevynMount {
   // modal. True when a modal consumed the key.
   bool requestCloseTopModal();
   bool hasPresentingModal() const;
+
+  // Core controls (sevyn-controls.h). A tap on a Switch: flips
+  // the native value and fires onChange {value, target} through
+  // the node's emitter (the controlled JS value wins back via
+  // the setValue command when JS rejects the change, exactly as
+  // on iOS). False when the tag is not a Switch or it is
+  // disabled. Runs on the JS thread (pointer dispatch).
+  bool switchTap(facebook::react::Tag tag);
+  // Drag-to-toggle (Track A): phase 0 begin / 1 move / 2 end /
+  // 3 cancel at surface x. The thumb follows the pointer;
+  // release settles by midpoint (fast flick wins by direction)
+  // and fires onChange once only when the settled value
+  // changes; a tap (no drag) toggles. True when paint changed.
+  bool switchDrag(facebook::react::Tag tag, int phase, float x);
+  // setValue / setNativeValue command: set the native value
+  // without firing onChange. True when the tag is a Switch.
+  bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
+  // setNativeRefreshing command: set the native refreshing flag
+  // without firing onRefresh. True when the tag is a
+  // RefreshControl.
+  bool setNativeRefreshing(facebook::react::Tag tag, bool refreshing);
+  // Spinner cadence: true (throttled to ~12fps) while an
+  // animating ActivityIndicator or a refreshing RefreshControl
+  // is mounted, so the delegate re-presents and the dots advance.
+  // Called from the host tick (induceBeat).
+  bool tickControls();
+
+  // Track F components (sevyn-controls.h).
+  // DrawerLayoutAndroid openDrawer/closeDrawer commands: animate
+  // the native fraction, firing onDrawerSlide/onDrawerStateChanged
+  // and onDrawerOpen/onDrawerClose on settle (tickControls
+  // advances). True when the tag is a drawer.
+  bool setDrawerOpen(facebook::react::Tag tag, bool open);
+  // DebuggingOverlay commands: highlight rects (surface coords)
+  // painted as outlines until cleared. Trace updates carry an
+  // ARGB colour per rect (0 = default red).
+  struct OverlayRect {
+    float x = 0, y = 0, w = 0, h = 0;
+    uint32_t color = 0;
+  };
+  bool setOverlayHighlights(
+      facebook::react::Tag tag, std::vector<OverlayRect> rects);
+  bool clearOverlayHighlights(facebook::react::Tag tag);
+  // SafeAreaView insets (host window mode): the delegate/host
+  // publishes them; emitNode pads SafeAreaView children by them.
+  // Env SEVYN_SAFE_AREA_INSETS="t,r,b,l" overrides (probe).
+  void setSafeAreaInsets(float top, float right, float bottom, float left);
+  // Paint-time colour scheme flip: true once when the scheme
+  // changed since the last check AND dynamic colours are
+  // registered, so the delegate re-presents (no JS commit).
+  bool tickColorScheme();
 
  private:
   struct MountedView {
@@ -304,9 +376,11 @@ class SevynMount {
   // Emit a TextInput's own ops (W6): the text (session text when a
   // session exists, else the shadow state's text), the placeholder
   // when empty, the selection highlight + the caret when focused —
-  // all clipped to the field's frame. Single-line only; the text is
-  // vertically centred in the content frame and scrolls horizontally
-  // so the caret stays visible.
+  // all clipped to the field's frame. Single-line text is vertically
+  // centred and scrolls horizontally so the caret stays visible;
+  // multiline text wraps to the content width, paints top-aligned,
+  // and scrolls vertically (Notes scroll fix — the field is its own
+  // scroll container, sevyn-multiline-text.h).
   void emitTextInput(
       const facebook::react::ShadowView& view,
       float absX,
@@ -390,6 +464,18 @@ class SevynMount {
   // matching endDrag/momentumEnd are still owed.
   std::unordered_map<facebook::react::Tag, std::chrono::steady_clock::time_point>
       scrollBursts_;
+  // Momentum physics (Track A): per-ScrollView burst velocity
+  // and glide target. Phase 0 = burst (drag), 1 = momentum.
+  struct ScrollPhysics {
+    int phase = 0;
+    float velocity = 0; // axis px/ms
+    float startOffset = 0;
+    float totalDelta = 0;
+    float target = 0;
+    std::chrono::steady_clock::time_point lastT{};
+    std::chrono::steady_clock::time_point lastStepT{};
+  };
+  std::unordered_map<facebook::react::Tag, ScrollPhysics> scrollPhysics_;
   // Fire endDrag + momentumEnd for one burst with current metrics
   // and clear it. No-op when no burst is active for the tag.
   void endScrollBurst(facebook::react::Tag tag);
@@ -407,20 +493,68 @@ class SevynMount {
       float& maxX,
       float& maxY) const;
 
-  // Collect the chain of ScrollViews containing (x, y), outermost
-  // first — for scrollAt. `offsetX/Y` is the absolute origin of
-  // `tag`'s mounted parent, including ancestor ScrollViews' offsets
-  // (the same accumulation emitNode does). A point outside a
-  // ScrollView's frame cannot hit its children (they are clipped),
-  // so that subtree is skipped; a plain View does not clip, so its
-  // subtree is always walked.
+  // Collect the chain of scroll containers containing (x, y),
+  // outermost first — for scrollAt: ScrollViews AND multiline
+  // TextInputs (a multiline field scrolls its own wrapped text;
+  // before the Notes fix scrollAt never saw it, so wheel/trackpad/
+  // drag over a note did nothing). `offsetX/Y` is the absolute
+  // origin of `tag`'s mounted parent, including ancestor
+  // ScrollViews' offsets (the same accumulation emitNode does). A
+  // point outside a ScrollView's frame cannot hit its children
+  // (they are clipped), so that subtree is skipped; a plain View
+  // does not clip, so its subtree is always walked.
+  struct ScrollTarget {
+    facebook::react::Tag tag = 0;
+    bool isTextInput = false;
+  };
   void collectScrollViewsAtPoint(
       facebook::react::Tag tag,
       float x,
       float y,
       float offsetX,
       float offsetY,
-      std::vector<facebook::react::Tag>& chain) const;
+      std::vector<ScrollTarget>& chain) const;
+
+  // Multiline TextInput scroll state (Notes scroll fix), host-side
+  // like scrollOffsets_: the vertical offset per field tag, the
+  // max offset the last paint computed (scrollAt clamps against
+  // it — paint always precedes input), and the caret/text
+  // signature the last paint followed, so caret-reveal runs on
+  // typing/arrowing but never fights a wheel scroll away from the
+  // caret. `mutable`: emitTextInput (const) maintains them.
+  mutable std::unordered_map<facebook::react::Tag, float>
+      textInputScrollOffsets_;
+  mutable std::unordered_map<facebook::react::Tag, float>
+      textInputMaxScroll_;
+  struct TextInputCaretMark {
+    size_t cursor = 0;
+    size_t textSize = 0;
+    size_t textHash = 0;
+  };
+  mutable std::unordered_map<facebook::react::Tag, TextInputCaretMark>
+      textInputCaretMarks_;
+  // Scroll one multiline TextInput by dy (clamped; false at the
+  // edge so scrollAt falls through to an enclosing ScrollView).
+  // Fires the field's onScroll with platform metrics.
+  bool scrollTextInputByTag(facebook::react::Tag tag, float dy);
+  // Wrapped lines of the last multiline paint, code-point ranges
+  // (shown-text cp == session cp, bullets included) — the keyboard
+  // Up/Down/PageUp/PageDown caret moves land on the same visual
+  // lines the paint wrapped, not paragraph jumps.
+  mutable std::unordered_map<
+      facebook::react::Tag,
+      std::vector<std::pair<size_t, size_t>>>
+      textInputWrappedLinesCp_;
+  // Last-paint geometry for mouse caret/selection mapping.
+  struct TextInputPaintGeom {
+    float textX = 0, topY = 0, lineHeight = 0, offset = 0;
+    float fontSize = 0;
+    bool bold = false, multiline = false;
+    std::string family, shownText;
+    std::vector<std::pair<size_t, size_t>> lines; // byte ranges
+  };
+  mutable std::unordered_map<facebook::react::Tag, TextInputPaintGeom>
+      textInputPaintGeom_;
 
   // One node of the hitTest walk (see hitTest above). `offsetX/Y`
   // is the absolute origin of `tag`'s mounted parent, including
@@ -448,6 +582,102 @@ class SevynMount {
       float offsetX,
       float offsetY,
       sevyn::Affine inheritedTransform = sevyn::Affine{}) const;
+
+  // Core-control native state (sevyn-controls.h): the platform
+  // side of the controlled components. A tap flips the switch's
+  // native value before JS round-trips; a props value CHANGE
+  // clears the native override (JS is the source of truth when it
+  // actually changes the prop), an unchanged re-render keeps it
+  // (the setValue command is JS's rejection path). Same shape
+  // for the refresh control's native refreshing flag, which a
+  // pull sets before onRefresh round-trips.
+  struct SwitchState {
+    bool nativeValue = false;
+    bool hasNative = false;
+    bool lastPropsValue = false;
+    bool hasProps = false;
+    // Drag-to-toggle: fraction 0..1 while dragging.
+    bool dragging = false;
+    bool dragMoved = false;
+    float dragFraction = 0;
+    float dragStartX = 0;
+    float dragLastX = 0;
+    float dragVx = 0; // px/ms
+    std::chrono::steady_clock::time_point dragLastT{};
+  };
+  std::unordered_map<facebook::react::Tag, SwitchState> switchStates_;
+  struct RefreshState {
+    bool nativeRefreshing = false;
+    bool hasNative = false;
+    bool lastPropsRefreshing = false;
+    bool hasProps = false;
+  };
+  std::unordered_map<facebook::react::Tag, RefreshState> refreshStates_;
+  // Track F native state: drawer fraction/animation, debugging
+  // overlay highlights, VirtualView last reported mode (-1 =
+  // never reported), SafeAreaView insets, colour-scheme tick.
+  struct DrawerState {
+    float fraction = 0; // 0 closed .. 1 open
+    float target = 0;
+    bool animating = false;
+    bool opened = false; // onDrawerOpen fired for this opening
+    std::chrono::steady_clock::time_point lastTick{};
+  };
+  std::unordered_map<facebook::react::Tag, DrawerState> drawerStates_;
+  std::unordered_map<facebook::react::Tag, std::vector<OverlayRect>>
+      overlayHighlights_;
+  std::unordered_map<facebook::react::Tag, int> virtualViewModes_;
+  float safeAreaTop_ = 0, safeAreaRight_ = 0, safeAreaBottom_ = 0,
+        safeAreaLeft_ = 0;
+  bool lastDarkScheme_ = false;
+  bool schemeKnown_ = false;
+  // Evaluate every mounted VirtualView against the surface and
+  // fire onModeChange on change. Called after apply() and from
+  // tickControls (scroll offsets move frames without a commit).
+  void evaluateVirtualViews();
+  // Pull-to-refresh accumulation per ScrollView tag: overscroll
+  // distance past the top (px) in the current burst. At 64 the
+  // refresh fires once and the accumulation resets.
+  std::unordered_map<facebook::react::Tag, float> refreshPull_;
+  // Image load events: the coordinator already observed per tag,
+  // so a re-render with the same request never re-fires
+  // onLoadStart; a new source (new coordinator) starts a new
+  // load cycle. The observer itself is held by the coordinator.
+  std::unordered_map<
+      facebook::react::Tag,
+      std::shared_ptr<const facebook::react::ImageResponseObserverCoordinator>>
+      imageLoadCoordinators_;
+  // Live SHM sources: last uri that fired a load cycle per tag, so
+  // onLoadStart/onLoad/onLoadEnd fire once per source change.
+  std::unordered_map<facebook::react::Tag, std::string> liveImageLoadUri_;
+  std::chrono::steady_clock::time_point lastControlTick_{};
+  // ActivityIndicator tags already logged at mount (paint runs
+  // per tick while spinning; the mount line fires once).
+  std::unordered_set<facebook::react::Tag> activityLogged_;
+  // Sync control native state from a Create/Update's props, and
+  // attach the image load observer for a new Image source.
+  void syncControlProps(const facebook::react::ShadowView& view);
+  void syncImageLoad(const facebook::react::ShadowView& view);
+  bool switchEffectiveValue(
+      facebook::react::Tag tag, const SevynControlProps& props) const;
+  bool refreshEffective(
+      facebook::react::Tag tag, const SevynControlProps& props) const;
+  // The RefreshControl governing a ScrollView: a PullToRefreshView
+  // child (iOS shape) or an AndroidSwipeRefreshLayout parent.
+  // 0 when the ScrollView has none.
+  facebook::react::Tag refreshControlForScroll(
+      facebook::react::Tag scrollTag) const;
+  facebook::react::Tag parentTagOf(facebook::react::Tag tag) const;
+  // Paint the refresh header (spinner + title) over a
+  // ScrollView's top edge when its control is refreshing or a
+  // pull is in progress. Called inside the ScrollView clip,
+  // after its children.
+  void emitRefreshHeader(
+      facebook::react::Tag scrollTag,
+      float absX,
+      float absY,
+      float width,
+      std::vector<sevyn::DrawOp>& ops) const;
 
   std::unordered_map<facebook::react::Tag, MountedView> views_;
   // W5: per-tag animated overrides (see setAnimatedOverride). Applied

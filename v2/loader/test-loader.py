@@ -269,6 +269,9 @@ def main():
     rc, out = run_loader(env, "install", str(b1))
     check("install unsigned app", rc == 0 and "LOADER installed files 1.0.0" in out, out)
     check("app dir exists", (apps / "files" / "app.hbc").exists())
+    check("app dir mode 0755 (webd can traverse)",
+          (apps / "files").stat().st_mode & 0o777 == 0o755,
+          oct((apps / "files").stat().st_mode))
     reg = json.loads((apps / "registry.json").read_text())
     check("registry has files", len(reg["apps"]) == 1 and reg["apps"][0]["id"] == "files")
     check("registry protected=false for normal app",
@@ -440,6 +443,17 @@ def main():
     p5 = [a for a in reg["apps"] if a["id"] == "perm5"][0]
     check("notifications recorded", p5["permissions"] == ["notifications"])
 
+    # 16e. gamepad (controller support) is a known permission too:
+    # an app declaring it installs, and the permission is recorded
+    # so appd passes it to the host for Sevyn.gamepads et al.
+    b10e = tmp / "perm6.sevyn"
+    make_bundle(b10e, app_id="perm6", permissions=["gamepad"])
+    rc, out = run_loader(env, "install", str(b10e))
+    check("gamepad installs", rc == 0, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    p6 = [a for a in reg["apps"] if a["id"] == "perm6"][0]
+    check("gamepad recorded", p6["permissions"] == ["gamepad"])
+
     # 17. reserved id "shell" is refused.
     b11 = tmp / "shell.sevyn"
     make_bundle(b11, app_id="shell")
@@ -463,7 +477,7 @@ def main():
     # 20. registry survives a reload: list after a fresh process.
     rc, out = run_loader(env, "list")
     ids = {line.split("|")[0] for line in out.strip().splitlines()}
-    check("registry persists", ids == {"files", "iconapp", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5"}, out)
+    check("registry persists", ids == {"files", "iconapp", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5", "perm6"}, out)
 
     # 21. native browser (PR 2): signed with a trusted key, binary
     # present + executable under the native bin dir — installs, and
@@ -792,6 +806,46 @@ def main():
                                 "slot": "dock"})
     rc, out = run_loader(env, "install", str(b29b))
     check("self-signed shell-component installs", rc == 0, out)
+
+    # 36. PWA (Add to Dock): unsigned user bundle with a valid pwa
+    # block installs + dedupes by id; http / cross-origin /
+    # out-of-scope / system-claiming PWAs refuse.
+    pwa = {"startUrl": "https://tokrah.app/app/home",
+           "scope": "https://tokrah.app/app/",
+           "display": "standalone"}
+    b30 = tmp / "pwa.sevyn"
+    make_bundle(b30, app_id="pwa-tokrah-app-abc123", name="Tokrah",
+                extra_manifest={"pwa": pwa, "build": 10,
+                                "permissions": ["cli.exec"],
+                                "renderer": "fabric"})
+    rc, out = run_loader(env, "install", str(b30))
+    check("pwa unsigned user bundle installs", rc == 0, out)
+    make_bundle(b30, app_id="pwa-tokrah-app-abc123", name="Tokrah",
+                extra_manifest={"pwa": pwa, "build": 11,
+                                "permissions": ["cli.exec"],
+                                "renderer": "fabric"})
+    rc, out = run_loader(env, "install", str(b30))
+    check("pwa re-add replaces in place", rc == 0, out)
+    rc, out = run_loader(env, "list")
+    check("pwa listed once", out.count("pwa-tokrah-app-abc123") == 1, out)
+    for label, bad in [
+        ("http", {**pwa, "startUrl": "http://tokrah.app/app/",
+                  "scope": "http://tokrah.app/app/"}),
+        ("cross-origin", {**pwa, "scope": "https://evil.app/"}),
+        ("out-of-scope", {**pwa,
+                          "startUrl": "https://tokrah.app/other"}),
+    ]:
+        bb = tmp / f"pwa-{label}.sevyn"
+        make_bundle(bb, app_id="pwa-bad", extra_manifest={"pwa": bad})
+        rc, out = run_loader(env, "install", str(bb))
+        check(f"pwa {label} refused", rc != 0 and "pwa" in out, out)
+    bb = tmp / "pwa-system.sevyn"
+    make_bundle(bb, app_id="pwa-sys",
+                extra_manifest={"pwa": pwa, "system": True})
+    rc, out = run_loader(env, "install", str(bb))
+    check("pwa system claim refused", rc != 0, out)
+    rc, out = run_loader(env, "uninstall", "pwa-tokrah-app-abc123")
+    check("pwa uninstall removes it", rc == 0, out)
 
     print()
     if FAILURES:

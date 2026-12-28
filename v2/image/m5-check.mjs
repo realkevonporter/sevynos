@@ -2804,6 +2804,35 @@ async function main() {
       marker || "(no tabs marker with a workbench title)",
     );
   }
+  // 5b. Sevyn Code editor path (2026-12-25): the workbench must
+  // load through webd/WPE — the surface Sevyn Code actually
+  // embeds — not only Chromium/CDP. Open the workbench as a webd
+  // tab and poll `web tabs` until the page title arrives from
+  // WPE. Title = proof the JS workbench booted in WPE.
+  {
+    const { exec } = await termCmd(
+      "web open-tab http://127.0.0.1:8080/?folder=/data/Projects",
+    );
+    check("ide: `web open-tab` the workbench runs (EXEC 0)", !!exec, exec || "");
+  }
+  await sleep(30000);
+  await refocusTerminal();
+  {
+    let marker = null;
+    for (let i = 0; i < 12 && !marker; i++) {
+      const { hit } = await termCmd(
+        "web tabs",
+        /TERMINAL web-tabs n=\d+ titles=.*(Visual Studio Code|code-server)/,
+      );
+      marker = hit;
+      if (!marker) await sleep(5000);
+    }
+    check(
+      "ide: webd/WPE sees the workbench title",
+      !!marker,
+      marker || "(no web-tabs marker with a workbench title)",
+    );
+  }
   if (chromiumViewport && termPos) {
     // Raise Chromium: click a VERIFIED Chromium pixel so the
     // workbench comes forward. Round 5 (run 43699446209): the old

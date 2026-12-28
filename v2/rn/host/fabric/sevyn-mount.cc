@@ -2,8 +2,11 @@
 #include "sevyn-mount.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -12,11 +15,13 @@
 #include <react/renderer/attributedstring/AttributedStringBox.h>
 #include <react/renderer/components/FBReactNativeSpec/EventEmitters.h>
 #include <react/renderer/components/FBReactNativeSpec/Props.h>
+#include <react/renderer/components/image/ImageEventEmitter.h>
 #include <react/renderer/components/image/ImageProps.h>
 #include <react/renderer/components/image/ImageState.h>
 #include <react/renderer/components/scrollview/ScrollViewEventEmitter.h>
 #include <react/renderer/components/scrollview/ScrollViewProps.h>
 #include <react/renderer/components/text/ParagraphState.h>
+#include <react/renderer/components/textinput/TextInputEventEmitter.h>
 #include <react/renderer/components/textinput/TextInputState.h>
 #include <react/renderer/components/view/BaseViewEventEmitter.h>
 #include <react/renderer/components/view/BaseViewProps.h>
@@ -26,9 +31,13 @@
 #include "common.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
+#include "sevyn-controls.h"
+#include "sevyn-dynamic-color.h"
+#include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
 #include "sevyn-web-view.h"
+#include "sevyn-multiline-text.h"
 #include "sevyn-text-input.h"
 
 namespace sevyn::fabric {
@@ -45,8 +54,13 @@ constexpr float kDefaultFontSize = 13.0f;
 
 // Meta's Color is an int32 ARGB value (hostPlatformColorFromRGBA:
 // (a << 24) | (r << 16) | (g << 8) | b). DrawOp colors are 0xRRGGBBAA.
+// Dynamic/platform colours arrive as sentinels (sevyn-dynamic-
+// color.h) and resolve against the current scheme HERE, at paint
+// time — a light/dark flip recolours on the next present with no
+// JS re-render.
 uint32_t colorToRgba(facebook::react::Color color) {
-  uint32_t argb = static_cast<uint32_t>(color);
+  uint32_t argb =
+      resolveDynamicColor(static_cast<uint32_t>(color));
   uint32_t a = (argb >> 24) & 0xff;
   uint32_t r = (argb >> 16) & 0xff;
   uint32_t g = (argb >> 8) & 0xff;
@@ -110,6 +124,133 @@ facebook::react::ScrollEvent scrollMetrics(
   return metrics;
 }
 
+
+// --- Core controls + image load events --------------------------
+// Spinner paint: 8 dots on a circle with a fading trail (the
+// shim renderer's spinner shape), phase 0..7. Dots are rounded
+// rects (radius = half the side), so both painters draw them
+// with the existing Rect op — no new DrawOp kind.
+void emitSpinnerDots(
+    std::vector<sevyn::DrawOp>& ops,
+    float cx,
+    float cy,
+    float diameter,
+    uint32_t color,
+    int phase,
+    float alphaScale) {
+  if (diameter <= 0 || alphaScale <= 0)
+    return;
+  const float dot = std::max(2.0f, diameter * 0.16f);
+  const float orbit = diameter / 2 - dot / 2;
+  for (int i = 0; i < 8; i++) {
+    const double angle = (i / 8.0) * 6.283185307179586 - 1.570796326794897;
+    // Trail: the dot at the phase is brightest, fading behind it.
+    int behind = (phase - i + 8) % 8;
+    float alpha = alphaScale * (1.0f - behind * 0.11f);
+    uint32_t a = (uint32_t)std::lround((float)(color & 0xff) * alpha);
+    if (a == 0)
+      continue;
+    sevyn::DrawOp op;
+    op.kind = sevyn::DrawOp::Kind::Rect;
+    op.x = cx + (float)(std::cos(angle) * orbit) - dot / 2;
+    op.y = cy + (float)(std::sin(angle) * orbit) - dot / 2;
+    op.w = dot;
+    op.h = dot;
+    op.radius = dot / 2;
+    op.color = (color & 0xffffff00u) | a;
+    op.nodeId = -1;
+    ops.push_back(op);
+  }
+}
+
+int spinnerPhaseNow() {
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+  return (int)((ms / 100) % 8);
+}
+
+uint32_t pickColor(
+    const facebook::react::SharedColor& first,
+    const facebook::react::SharedColor& second,
+    uint32_t fallback) {
+  if (first)
+    return colorToRgba(*first);
+  if (second)
+    return colorToRgba(*second);
+  return fallback;
+}
+
+// The Image load-event observer: attached by the mount (the
+// platform layer) to the request coordinator the vendored
+// ImageShadowNode created. Local/cached requests complete before
+// the mount sees them, so addObserver calls back immediately on
+// the JS thread; a remote fetch completes on the manager's
+// worker thread, where dispatchEvent is mutex-guarded and the
+// payload factory runs later on the JS thread (the emitter and
+// source are captured by value/shared_ptr, never by reference).
+// Exactly one of onLoad/onError fires, then onLoadEnd — the
+// coordinator completes once, and the atomic guard keeps a
+// duplicate completion from double-firing.
+class SevynImageLoadObserver final
+    : public facebook::react::ImageResponseObserver {
+ public:
+  SevynImageLoadObserver(
+      std::shared_ptr<const facebook::react::ImageEventEmitter> emitter,
+      facebook::react::ImageSource source,
+      facebook::react::Tag tag)
+      : emitter_(std::move(emitter)), source_(std::move(source)), tag_(tag) {}
+
+  void didReceiveProgress(float, int64_t, int64_t) const override {}
+
+  void didReceiveImage(
+      const facebook::react::ImageResponse& response) const override {
+    if (done_.exchange(true))
+      return;
+    facebook::react::ImageSource loaded = source_;
+    if (auto metadata = std::static_pointer_cast<SevynImageMetadata>(
+            response.getMetadata())) {
+      // Natural size, scale 1: onLoad's source.width/height are
+      // the decoded pixels (the vendored emitter multiplies size
+      // by scale; the layout size the shadow node stamped on the
+      // source is NOT the image's size).
+      loaded.size = facebook::react::Size{
+          (facebook::react::Float)metadata->width,
+          (facebook::react::Float)metadata->height};
+      loaded.scale = 1;
+    }
+    logLine(
+        "FABRIC image load tag=%d uri=%s %.0fx%.0f", (int)tag_,
+        loaded.uri.c_str(), (double)loaded.size.width,
+        (double)loaded.size.height);
+    emitter_->onLoad(loaded);
+    emitter_->onLoadEnd();
+  }
+
+  void didReceiveFailure(
+      const facebook::react::ImageLoadError& error) const override {
+    if (done_.exchange(true))
+      return;
+    std::string message = "image failed to load";
+    if (auto text =
+            std::static_pointer_cast<std::string>(error.getError()))
+      message = *text;
+    logLine(
+        "FABRIC image error tag=%d uri=%s (%s)", (int)tag_,
+        source_.uri.c_str(), message.c_str());
+    facebook::react::ImageErrorInfo info;
+    info.error = message;
+    emitter_->onError(info);
+    emitter_->onLoadEnd();
+  }
+
+ private:
+  std::shared_ptr<const facebook::react::ImageEventEmitter> emitter_;
+  facebook::react::ImageSource source_;
+  facebook::react::Tag tag_;
+  mutable std::atomic<bool> done_{false};
+};
+
 } // namespace
 
 SevynMount::SevynMount(
@@ -120,7 +261,19 @@ SevynMount::SevynMount(
     : textLayoutManager_(std::move(textLayoutManager)),
       textInputSessions_(std::move(textInputSessions)),
       mapSessions_(std::move(mapSessions)),
-      webSessions_(std::move(webSessions)) {}
+      webSessions_(std::move(webSessions)) {
+  // Probe/headless inset override; the host publishes real
+  // insets via setSafeAreaInsets on window-mode changes.
+  if (const char* env = std::getenv("SEVYN_SAFE_AREA_INSETS")) {
+    float t = 0, r = 0, b = 0, l = 0;
+    if (std::sscanf(env, "%f,%f,%f,%f", &t, &r, &b, &l) == 4) {
+      safeAreaTop_ = t;
+      safeAreaRight_ = r;
+      safeAreaBottom_ = b;
+      safeAreaLeft_ = l;
+    }
+  }
+}
 
 namespace {
 
@@ -228,6 +381,13 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
           syncWebSession(*webSessions_, view);
         if (isModalComponentName(view.componentName))
           syncModal(view);
+        if (isSafeAreaViewComponentName(view.componentName))
+          logLine(
+              "FABRIC mount safeArea tag=%d insets=%.0f,%.0f,%.0f,%.0f",
+              (int)view.tag, (double)safeAreaTop_, (double)safeAreaRight_,
+              (double)safeAreaBottom_, (double)safeAreaLeft_);
+        syncControlProps(view);
+        syncImageLoad(view);
         if (nameIs(view.componentName, "ScrollView")) {
           auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
               view.props.get());
@@ -258,12 +418,26 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         // Fix 1: a deleted view's scroll offset dies with it (a
         // remounted ScrollView starts at the top).
         scrollOffsets_.erase(mutation.oldChildShadowView.tag);
+        textInputScrollOffsets_.erase(mutation.oldChildShadowView.tag);
+        textInputMaxScroll_.erase(mutation.oldChildShadowView.tag);
+        textInputCaretMarks_.erase(mutation.oldChildShadowView.tag);
+        textInputWrappedLinesCp_.erase(mutation.oldChildShadowView.tag);
         scrollBursts_.erase(mutation.oldChildShadowView.tag);
+        scrollPhysics_.erase(mutation.oldChildShadowView.tag);
         lastContentOffsetProp_.erase(mutation.oldChildShadowView.tag);
         pendingContentOffset_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
         animatedOverrides_.erase(mutation.oldChildShadowView.tag);
         modalStates_.erase(mutation.oldChildShadowView.tag);
+        switchStates_.erase(mutation.oldChildShadowView.tag);
+        refreshStates_.erase(mutation.oldChildShadowView.tag);
+        refreshPull_.erase(mutation.oldChildShadowView.tag);
+        imageLoadCoordinators_.erase(mutation.oldChildShadowView.tag);
+        liveImageLoadUri_.erase(mutation.oldChildShadowView.tag);
+        activityLogged_.erase(mutation.oldChildShadowView.tag);
+        drawerStates_.erase(mutation.oldChildShadowView.tag);
+        overlayHighlights_.erase(mutation.oldChildShadowView.tag);
+        virtualViewModes_.erase(mutation.oldChildShadowView.tag);
         break;
       }
       case Type::Insert: {
@@ -324,6 +498,8 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
           syncWebSession(*webSessions_, view);
         if (isModalComponentName(view.componentName))
           syncModal(view);
+        syncControlProps(view);
+        syncImageLoad(view);
         if (nameIs(view.componentName, "ScrollView")) {
           auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
               view.props.get());
@@ -353,6 +529,9 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
     for (const auto& [tag, offset] : pending)
       scrollToTag(tag, (float)offset.x, (float)offset.y, false);
   }
+  // VirtualView visibility against the new layout (fires
+  // onModeChange on change; JS then commits renderState).
+  evaluateVirtualViews();
 }
 
 bool SevynMount::isPressable(const facebook::react::ShadowView& view) {
@@ -619,6 +798,90 @@ float SevynMount::measureTextWidth(const std::string& text, float fontSize,
   return textLayoutManager_->measureTextWidth(text, fontSize, bold, family);
 }
 
+// --- Scroll physics helpers (Track A, reconciler parity) ---
+// RefreshControl rubber-band: displayed pull past 64 resists.
+float refreshDisplayedPull(float rawPull) {
+  float raw = std::max(0.0f, rawPull);
+  if (raw <= 64.0f)
+    return raw;
+  return std::min(110.0f, 64.0f + (raw - 64.0f) * 0.35f);
+}
+// Snap resting offset: snapToOffsets > snapToInterval >
+// pagingEnabled, alignment for interval, free edges when
+// snapToStart/End are false, and the advance-one-point rule
+// for a gesture that would snap back to its start.
+float snapScrollTarget(
+    const facebook::react::BaseScrollViewProps* props,
+    float offset,
+    float viewport,
+    float maxOffset,
+    float fromOffset,
+    float delta) {
+  auto clampOffset = [&](float v) {
+    return std::max(0.0f, std::min(maxOffset, v));
+  };
+  float clamped = clampOffset(offset);
+  if (props == nullptr || maxOffset <= 0)
+    return clamped;
+  std::vector<float> points;
+  if (!props->snapToOffsets.empty()) {
+    std::vector<float> provided;
+    for (float v : props->snapToOffsets)
+      provided.push_back(clampOffset(v));
+    std::sort(provided.begin(), provided.end());
+    if (!props->snapToStart && clamped < provided.front())
+      return clamped;
+    if (!props->snapToEnd && clamped > provided.back())
+      return clamped;
+    points = provided;
+    if (props->snapToStart)
+      points.push_back(0);
+    if (props->snapToEnd)
+      points.push_back(maxOffset);
+  } else {
+    float interval = props->snapToInterval > 0
+        ? (float)props->snapToInterval
+        : (props->pagingEnabled && viewport > 0 ? viewport : 0);
+    if (interval <= 0)
+      return clamped;
+    float base = 0;
+    if (interval == (float)props->snapToInterval) {
+      using Align = facebook::react::ScrollViewSnapToAlignment;
+      if (props->snapToAlignment == Align::Center)
+        base = -(viewport - interval) / 2;
+      else if (props->snapToAlignment == Align::End)
+        base = -(viewport - interval);
+    }
+    points = {0, maxOffset};
+    for (float anchor : {clamped, clampOffset(fromOffset)}) {
+      int k0 = (int)std::lround((anchor - base) / interval);
+      for (int k = k0 - 2; k <= k0 + 2; k++)
+        if (k >= 0)
+          points.push_back(clampOffset(k * interval + base));
+    }
+  }
+  std::sort(points.begin(), points.end());
+  points.erase(std::unique(points.begin(), points.end()), points.end());
+  float nearest = points.front();
+  for (float point : points)
+    if (std::abs(point - clamped) < std::abs(nearest - clamped))
+      nearest = point;
+  float from = clampOffset(fromOffset);
+  if (delta > 0 && clamped > from && nearest <= from) {
+    for (float point : points)
+      if (point > from)
+        return point;
+  }
+  if (delta < 0 && clamped < from && nearest >= from) {
+    float prev = nearest;
+    for (float point : points)
+      if (point < from)
+        prev = point;
+    return prev;
+  }
+  return nearest;
+}
+
 // Fix 1 — ScrollView in Fabric (see sevyn-mount.h). The offset lives
 // host-side in scrollOffsets_; emitNode reads it when it paints a
 // ScrollView's children, scrollAt/scrollByTag write it on a gesture.
@@ -683,10 +946,73 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
   float maxX = std::max(0.0f, (float)content.width - (float)frame.size.width);
   float maxY = std::max(0.0f, (float)content.height - (float)frame.size.height);
   auto offset = scrollOffsetFor(tag);
-  float newX = std::clamp(offset.x + dX, 0.0f, maxX);
-  float newY = std::clamp(offset.y + dY, 0.0f, maxY);
-  if (newX == offset.x && newY == offset.y)
+  float rawX = offset.x + dX;
+  float rawY = offset.y + dY;
+  float newX = std::clamp(rawX, 0.0f, maxX);
+  float newY = std::clamp(rawY, 0.0f, maxY);
+  // Edge bounce: overscroll past an edge displays damped
+  // (momentum springs it back) when bounces is not false.
+  bool bounces = props == nullptr || props->bounces;
+  if (bounces && (rawX != newX || rawY != newY)) {
+    auto damp = [](float raw, float edge) {
+      float over = raw - edge;
+      return edge + (over > 0 ? 1.0f : -1.0f) *
+          std::min(60.0f, std::abs(over) * 0.35f);
+    };
+    if (rawX != newX)
+      newX = damp(rawX, rawX < 0 ? 0.0f : maxX);
+    // Top overscroll belongs to RefreshControl when one is
+    // mounted (pull accumulation below), not to bounce.
+    if (rawY != newY &&
+        !(rawY < 0 && refreshControlForScroll(tag) != 0))
+      newY = damp(rawY, rawY < 0 ? 0.0f : maxY);
+  }
+  if (newX == offset.x && newY == offset.y) {
+    // Pull-to-refresh: overscroll past the top of a vertical
+    // ScrollView with a RefreshControl accumulates instead of
+    // scrolling (the reconciler's pull-past-64 rule). At 64px
+    // the native refreshing flag sets and onRefresh fires once;
+    // JS keeps it refreshing through the controlled prop (or
+    // rejects it via setNativeRefreshing). The burst bookkeeping
+    // runs so the header resets when the gesture goes idle.
+    if (!horizontal && dY < 0 && offset.y == 0) {
+      facebook::react::Tag controlTag = refreshControlForScroll(tag);
+      auto controlIt = views_.find(controlTag);
+      if (controlTag != 0 && controlIt != views_.end()) {
+        auto* controlProps = dynamic_cast<const SevynControlProps*>(
+            controlIt->second.view.props.get());
+        if (controlProps != nullptr && controlProps->enabled &&
+            !refreshEffective(controlTag, *controlProps)) {
+          float pull = refreshPull_[tag] + (-dY);
+          auto now = std::chrono::steady_clock::now();
+          auto burst = scrollBursts_.find(tag);
+          if (burst != scrollBursts_.end() &&
+              now - burst->second > std::chrono::milliseconds(120))
+            endScrollBurst(tag);
+          scrollBursts_[tag] = now;
+          if (pull >= 64.0f) {
+            refreshPull_[tag] = pull;
+            RefreshState& state = refreshStates_[controlTag];
+            state.nativeRefreshing = true;
+            state.hasNative = true;
+            logLine(
+                "FABRIC refresh tag=%d scrollTag=%d pull=%.0f",
+                (int)controlTag, (int)tag, (double)pull);
+            if (auto* emitter =
+                    dynamic_cast<const SevynControlEventEmitter*>(
+                        controlIt->second.view.eventEmitter.get()))
+              emitter->onRefresh();
+          } else {
+            refreshPull_[tag] = pull;
+          }
+          return true; // header paint changed: caller re-presents
+        }
+      }
+    }
     return false;
+  }
+  if (dY > 0 && refreshPull_[tag] > 0 && offset.y <= 0)
+    refreshPull_[tag] = std::max(0.0f, refreshPull_[tag] - dY);
   scrollOffsets_[tag] = facebook::react::Point{newX, newY};
   // onScroll, with the same metrics a platform sends:
   // contentOffset + contentSize + layoutMeasurement (containerSize)
@@ -706,8 +1032,27 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
     if (burst != scrollBursts_.end() &&
         now - burst->second > std::chrono::milliseconds(120))
       endScrollBurst(tag);
-    if (scrollBursts_.find(tag) == scrollBursts_.end())
+    float axisDelta = horizontal ? dX : dY;
+    float axisStart = horizontal ? offset.x : offset.y;
+    auto physIt = scrollPhysics_.find(tag);
+    if (physIt == scrollPhysics_.end() || physIt->second.phase != 0) {
+      ScrollPhysics phys;
+      phys.phase = 0;
+      phys.startOffset = axisStart;
+      phys.lastT = now;
+      scrollPhysics_[tag] = phys;
+      physIt = scrollPhysics_.find(tag);
       emitter->onScrollBeginDrag(metrics);
+    } else {
+      double dt = std::chrono::duration<double, std::milli>(
+                      now - physIt->second.lastT)
+                      .count();
+      float sample = axisDelta / (float)std::max(16.0, dt);
+      physIt->second.velocity =
+          physIt->second.velocity * 0.6f + sample * 0.4f;
+      physIt->second.lastT = now;
+    }
+    physIt->second.totalDelta += axisDelta;
     scrollBursts_[tag] = now;
     emitter->onScroll(metrics);
   }
@@ -740,6 +1085,8 @@ bool SevynMount::scrollToTag(
   auto content = contentSizeFor(tag);
   float maxX = std::max(0.0f, (float)content.width - (float)frame.size.width);
   float maxY = std::max(0.0f, (float)content.height - (float)frame.size.height);
+  scrollPhysics_.erase(tag);
+  scrollBursts_.erase(tag);
   auto before = scrollOffsetFor(tag);
   facebook::react::Point target{
       std::clamp(x, 0.0f, maxX), std::clamp(y, 0.0f, maxY)};
@@ -908,34 +1255,709 @@ void SevynMount::endScrollBurst(facebook::react::Tag tag) {
   if (scrollBursts_.erase(tag) == 0)
     return;
   auto it = views_.find(tag);
-  if (it == views_.end())
+  if (it == views_.end()) {
+    scrollPhysics_.erase(tag);
     return;
+  }
   const auto& view = it->second.view;
   auto* emitter = dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
       view.eventEmitter.get());
-  if (emitter == nullptr)
+  auto physIt = scrollPhysics_.find(tag);
+  ScrollPhysics phys = physIt != scrollPhysics_.end() ? physIt->second
+                                                       : ScrollPhysics{};
+  auto* props =
+      dynamic_cast<const facebook::react::BaseScrollViewProps*>(view.props.get());
+  bool horizontal = props != nullptr && props->horizontal;
+  const auto& frame = view.layoutMetrics.frame;
+  auto content = contentSizeFor(tag);
+  float viewport = horizontal ? (float)frame.size.width
+                              : (float)frame.size.height;
+  float maxOffset = std::max(
+      0.0f,
+      (horizontal ? (float)content.width : (float)content.height) - viewport);
+  auto offset = scrollOffsetFor(tag);
+  float axisOffset = horizontal ? offset.x : offset.y;
+  // Projected resting offset through decelerationRate
+  // (per-ms retention; RN normal 0.998 / fast 0.99 arrive as
+  // the numeric prop), travel capped at one viewport.
+  float rate = props != nullptr ? (float)props->decelerationRate : 0.998f;
+  rate = std::max(0.9f, std::min(0.9999f, rate));
+  float lambda = -std::log(rate);
+  float projected = axisOffset + phys.velocity / lambda;
+  projected = std::max(
+      axisOffset - viewport, std::min(axisOffset + viewport, projected));
+  float target = snapScrollTarget(
+      props, projected, viewport, maxOffset, phys.startOffset,
+      phys.totalDelta);
+  target = std::max(0.0f, std::min(maxOffset, target));
+  bool hasSnap = props != nullptr &&
+      (props->pagingEnabled || props->snapToInterval > 0 ||
+       !props->snapToOffsets.empty());
+  bool overscrolled = axisOffset < 0 || axisOffset > maxOffset;
+  if (!hasSnap && std::abs(phys.velocity) < 0.05f && !overscrolled)
+    target = std::max(0.0f, std::min(maxOffset, axisOffset));
+  if (emitter != nullptr) {
+    auto metrics = scrollMetrics(offset, content, frame);
+    facebook::react::ScrollEndDragEvent endDrag(metrics);
+    endDrag.targetContentOffset = horizontal
+        ? facebook::react::Point{target, offset.y}
+        : facebook::react::Point{offset.x, target};
+    endDrag.velocity = horizontal
+        ? facebook::react::Point{phys.velocity * 1000.0f, 0}
+        : facebook::react::Point{0, phys.velocity * 1000.0f};
+    emitter->onScrollEndDrag(endDrag);
+    emitter->onMomentumScrollBegin(metrics);
+  }
+  if (std::abs(target - axisOffset) < 0.5f) {
+    if (horizontal)
+      scrollOffsets_[tag] = facebook::react::Point{target, offset.y};
+    else
+      scrollOffsets_[tag] = facebook::react::Point{offset.x, target};
+    scrollPhysics_.erase(tag);
+    if (emitter != nullptr)
+      emitter->onMomentumScrollEnd(
+          scrollMetrics(scrollOffsetFor(tag), content, frame));
     return;
-  auto metrics = scrollMetrics(
-      scrollOffsetFor(tag), contentSizeFor(tag), view.layoutMetrics.frame);
-  facebook::react::ScrollEndDragEvent endDrag(metrics);
-  endDrag.targetContentOffset = metrics.contentOffset;
-  endDrag.velocity = facebook::react::Point{0, 0};
-  emitter->onScrollEndDrag(endDrag);
-  emitter->onMomentumScrollBegin(metrics);
-  emitter->onMomentumScrollEnd(metrics);
+  }
+  phys.phase = 1;
+  phys.target = target;
+  phys.lastStepT = std::chrono::steady_clock::now();
+  scrollPhysics_[tag] = phys;
+  logLine(
+      "FABRIC momentum tag=%d from=%.0f target=%.0f velocity=%.2f",
+      (int)tag, (double)axisOffset, (double)target,
+      (double)phys.velocity);
 }
 
-void SevynMount::tickScrollEvents() {
-  if (scrollBursts_.empty())
-    return;
+bool SevynMount::tickScrollEvents() {
+  bool changed = false;
   auto now = std::chrono::steady_clock::now();
   std::vector<facebook::react::Tag> idle;
   for (const auto& [tag, last] : scrollBursts_) {
     if (now - last > std::chrono::milliseconds(120))
       idle.push_back(tag);
   }
-  for (auto tag : idle)
+  for (auto tag : idle) {
     endScrollBurst(tag);
+    changed = true;
+  }
+  // Momentum glide steps.
+  std::vector<facebook::react::Tag> finished;
+  for (auto& [tag, phys] : scrollPhysics_) {
+    if (phys.phase != 1)
+      continue;
+    auto it = views_.find(tag);
+    if (it == views_.end()) {
+      finished.push_back(tag);
+      continue;
+    }
+    const auto& view = it->second.view;
+    auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
+        view.props.get());
+    bool horizontal = props != nullptr && props->horizontal;
+    float rate = props != nullptr ? (float)props->decelerationRate : 0.998f;
+    rate = std::max(0.9f, std::min(0.9999f, rate));
+    float tau = std::max(40.0f, std::min(400.0f, 0.024f / -std::log(rate)));
+    double dt = std::chrono::duration<double, std::milli>(now - phys.lastStepT)
+                    .count();
+    phys.lastStepT = now;
+    dt = std::max(1.0, std::min(50.0, dt));
+    auto offset = scrollOffsetFor(tag);
+    float axisOffset = horizontal ? offset.x : offset.y;
+    float remaining = phys.target - axisOffset;
+    float next = std::abs(remaining) < 0.5f
+        ? phys.target
+        : axisOffset + remaining * (1.0f - std::exp(-(float)dt / tau));
+    if (horizontal)
+      scrollOffsets_[tag] = facebook::react::Point{next, offset.y};
+    else
+      scrollOffsets_[tag] = facebook::react::Point{offset.x, next};
+    changed = true;
+    auto* emitter =
+        dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
+            view.eventEmitter.get());
+    if (emitter != nullptr) {
+      auto metrics = scrollMetrics(
+          scrollOffsetFor(tag), contentSizeFor(tag),
+          view.layoutMetrics.frame);
+      emitter->onScroll(metrics);
+      if (next == phys.target)
+        emitter->onMomentumScrollEnd(metrics);
+    }
+    if (next == phys.target)
+      finished.push_back(tag);
+  }
+  for (auto tag : finished)
+    scrollPhysics_.erase(tag);
+  // Refresh spring: pull decays closed when the gesture is idle
+  // and refreshing has ended (held while refreshing).
+  std::vector<facebook::react::Tag> springDone;
+  for (auto& [tag, pull] : refreshPull_) {
+    if (pull <= 0)
+      continue;
+    if (scrollBursts_.find(tag) != scrollBursts_.end())
+      continue; // gesture still active
+    facebook::react::Tag controlTag = refreshControlForScroll(tag);
+    auto controlIt = views_.find(controlTag);
+    bool refreshing = false;
+    if (controlTag != 0 && controlIt != views_.end()) {
+      auto* controlProps = dynamic_cast<const SevynControlProps*>(
+          controlIt->second.view.props.get());
+      refreshing =
+          controlProps != nullptr && refreshEffective(controlTag, *controlProps);
+    }
+    if (refreshing)
+      continue;
+    pull *= 0.65f;
+    if (pull <= 0.5f) {
+      pull = 0;
+      springDone.push_back(tag);
+    }
+    changed = true;
+  }
+  for (auto tag : springDone)
+    refreshPull_.erase(tag);
+  return changed;
+}
+
+
+// --- Core controls (sevyn-controls.h) ---------------------------
+
+void SevynMount::syncControlProps(const facebook::react::ShadowView& view) {
+  auto* props = dynamic_cast<const SevynControlProps*>(view.props.get());
+  if (props == nullptr)
+    return;
+  if (isSwitchComponentName(view.componentName)) {
+    // AndroidSwitch spells the controlled value `on`.
+    bool propsValue = nameIs(view.componentName, "AndroidSwitch")
+        ? props->on
+        : props->switchValue;
+    SwitchState& state = switchStates_[view.tag];
+    if (!state.hasProps)
+      logLine(
+          "FABRIC mount switch tag=%d value=%d disabled=%d", (int)view.tag,
+          propsValue ? 1 : 0, props->disabled ? 1 : 0);
+    if (!state.hasProps || state.lastPropsValue != propsValue) {
+      // A real props change is JS taking the value back (or
+      // setting it programmatically): the native override dies.
+      state.hasNative = false;
+      state.lastPropsValue = propsValue;
+      state.hasProps = true;
+    }
+  } else if (isActivityIndicatorComponentName(view.componentName)) {
+    if (activityLogged_.insert(view.tag).second)
+      logLine(
+          "FABRIC mount activity tag=%d animating=%d size=%s",
+          (int)view.tag, props->animating ? 1 : 0, props->size.c_str());
+  } else if (isRefreshControlComponentName(view.componentName)) {
+    RefreshState& state = refreshStates_[view.tag];
+    if (!state.hasProps ||
+        state.lastPropsRefreshing != props->refreshing) {
+      state.hasNative = false;
+      state.lastPropsRefreshing = props->refreshing;
+      state.hasProps = true;
+    }
+  } else if (isDrawerLayoutComponentName(view.componentName)) {
+    if (drawerStates_.find(view.tag) == drawerStates_.end()) {
+      DrawerState& state = drawerStates_[view.tag];
+      // locked-open starts open; everything else closed.
+      if (props->drawerLockMode == "locked-open") {
+        state.fraction = 1;
+        state.target = 1;
+        state.opened = true;
+      }
+      logLine(
+          "FABRIC mount drawer tag=%d position=%s lock=%s width=%.0f",
+          (int)view.tag, props->drawerPosition.c_str(),
+          props->drawerLockMode.c_str(), props->drawerWidth);
+    }
+  } else if (isProgressBarComponentName(view.componentName)) {
+    if (activityLogged_.insert(view.tag).second)
+      logLine(
+          "FABRIC mount progress tag=%d style=%s indeterminate=%d "
+          "progress=%.2f animating=%d",
+          (int)view.tag, props->styleAttr.c_str(),
+          props->indeterminate ? 1 : 0, props->progress,
+          props->animating ? 1 : 0);
+  } else if (isInputAccessoryComponentName(view.componentName)) {
+    if (activityLogged_.insert(view.tag).second)
+      logLine("FABRIC mount inputAccessory tag=%d", (int)view.tag);
+  } else if (isDebuggingOverlayComponentName(view.componentName)) {
+    if (activityLogged_.insert(view.tag).second)
+      logLine("FABRIC mount debuggingOverlay tag=%d", (int)view.tag);
+  } else if (isVirtualViewComponentName(view.componentName)) {
+    if (virtualViewModes_.find(view.tag) == virtualViewModes_.end()) {
+      virtualViewModes_[view.tag] = props->initialHidden ? 2 : -1;
+      logLine(
+          "FABRIC mount virtualView tag=%d initialHidden=%d renderState=%d",
+          (int)view.tag, props->initialHidden ? 1 : 0, props->renderState);
+    }
+  }
+}
+
+bool SevynMount::switchEffectiveValue(
+    facebook::react::Tag tag, const SevynControlProps& props) const {
+  auto it = switchStates_.find(tag);
+  if (it != switchStates_.end() && it->second.hasNative)
+    return it->second.nativeValue;
+  return props.switchValue || props.on;
+}
+
+bool SevynMount::refreshEffective(
+    facebook::react::Tag tag, const SevynControlProps& props) const {
+  auto it = refreshStates_.find(tag);
+  if (it != refreshStates_.end() && it->second.hasNative)
+    return it->second.nativeRefreshing;
+  return props.refreshing;
+}
+
+bool SevynMount::switchTap(facebook::react::Tag tag) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isSwitchComponentName(it->second.view.componentName))
+    return false;
+  auto* props =
+      dynamic_cast<const SevynControlProps*>(it->second.view.props.get());
+  if (props == nullptr || props->disabled || !props->enabled)
+    return false;
+  bool next = !switchEffectiveValue(tag, *props);
+  SwitchState& state = switchStates_[tag];
+  state.nativeValue = next;
+  state.hasNative = true;
+  logLine("FABRIC switch tag=%d value=%d", (int)tag, next ? 1 : 0);
+  if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
+          it->second.view.eventEmitter.get()))
+    emitter->onSwitchChange(next, (int)tag);
+  return true;
+}
+
+bool SevynMount::switchDrag(facebook::react::Tag tag, int phase, float x) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isSwitchComponentName(it->second.view.componentName))
+    return false;
+  auto* props =
+      dynamic_cast<const SevynControlProps*>(it->second.view.props.get());
+  if (props == nullptr || props->disabled || !props->enabled)
+    return false;
+  float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+  if (!frameRectFor(tag, &rectX, &rectY, &rectW, &rectH) || rectW <= 0)
+    return false;
+  SwitchState& state = switchStates_[tag];
+  auto fractionAt = [&](float surfaceX) {
+    float thumbD = std::max(0.0f, rectH - 4);
+    float travel = std::max(1.0f, rectW - thumbD - 4);
+    float f = (surfaceX - rectX - 2 - thumbD / 2) / travel;
+    return std::max(0.0f, std::min(1.0f, f));
+  };
+  auto now = std::chrono::steady_clock::now();
+  if (phase == 0) {
+    state.dragging = true;
+    state.dragMoved = false;
+    state.dragFraction = switchEffectiveValue(tag, *props) ? 1.0f : 0.0f;
+    state.dragStartX = state.dragLastX = x;
+    state.dragVx = 0;
+    state.dragLastT = now;
+    return true;
+  }
+  if (!state.dragging)
+    return false;
+  if (phase == 1) {
+    double dt = std::chrono::duration<double, std::milli>(now - state.dragLastT).count();
+    if (dt > 0)
+      state.dragVx = (x - state.dragLastX) / (float)dt;
+    state.dragLastX = x;
+    state.dragLastT = now;
+    if (std::abs(x - state.dragStartX) > 4)
+      state.dragMoved = true;
+    if (state.dragMoved)
+      state.dragFraction = fractionAt(x);
+    return true;
+  }
+  bool moved = state.dragMoved;
+  float vx = state.dragVx;
+  float fraction = fractionAt(x);
+  state.dragging = false;
+  state.dragMoved = false;
+  if (phase == 3)
+    return true; // cancel: thumb returns, nothing fires
+  bool current = switchEffectiveValue(tag, *props);
+  bool settled = !moved ? !current
+      : (std::abs(vx) > 0.3f ? vx > 0 : fraction >= 0.5f);
+  if (settled == current) {
+    logLine("FABRIC switch drag tag=%d settled=%d (no change)", (int)tag,
+            settled ? 1 : 0);
+    return true;
+  }
+  state.nativeValue = settled;
+  state.hasNative = true;
+  logLine("FABRIC switch drag tag=%d value=%d", (int)tag, settled ? 1 : 0);
+  if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
+          it->second.view.eventEmitter.get()))
+    emitter->onSwitchChange(settled, (int)tag);
+  return true;
+}
+
+bool SevynMount::setSwitchNativeValue(facebook::react::Tag tag, bool value) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isSwitchComponentName(it->second.view.componentName))
+    return false;
+  SwitchState& state = switchStates_[tag];
+  state.nativeValue = value;
+  state.hasNative = true;
+  logLine(
+      "FABRIC switch setValue tag=%d value=%d", (int)tag, value ? 1 : 0);
+  return true;
+}
+
+bool SevynMount::setNativeRefreshing(
+    facebook::react::Tag tag, bool refreshing) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isRefreshControlComponentName(it->second.view.componentName))
+    return false;
+  RefreshState& state = refreshStates_[tag];
+  state.nativeRefreshing = refreshing;
+  state.hasNative = true;
+  logLine(
+      "FABRIC refresh setNativeRefreshing tag=%d refreshing=%d", (int)tag,
+      refreshing ? 1 : 0);
+  return true;
+}
+
+bool SevynMount::setDrawerOpen(facebook::react::Tag tag, bool open) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isDrawerLayoutComponentName(it->second.view.componentName))
+    return false;
+  DrawerState& state = drawerStates_[tag];
+  state.target = open ? 1.0f : 0.0f;
+  state.animating = state.fraction != state.target;
+  state.lastTick = std::chrono::steady_clock::now();
+  logLine(
+      "FABRIC drawer tag=%d %s fraction=%.2f", (int)tag,
+      open ? "openDrawer" : "closeDrawer", (double)state.fraction);
+  if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
+          it->second.view.eventEmitter.get()))
+    emitter->onDrawerStateChanged(state.animating ? 2 : 0);
+  return true;
+}
+
+bool SevynMount::setOverlayHighlights(
+    facebook::react::Tag tag, std::vector<OverlayRect> rects) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isDebuggingOverlayComponentName(it->second.view.componentName))
+    return false;
+  logLine(
+      "FABRIC overlay tag=%d highlights=%zu", (int)tag, rects.size());
+  overlayHighlights_[tag] = std::move(rects);
+  return true;
+}
+
+bool SevynMount::clearOverlayHighlights(facebook::react::Tag tag) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isDebuggingOverlayComponentName(it->second.view.componentName))
+    return false;
+  overlayHighlights_.erase(tag);
+  logLine("FABRIC overlay tag=%d cleared", (int)tag);
+  return true;
+}
+
+void SevynMount::setSafeAreaInsets(
+    float top, float right, float bottom, float left) {
+  if (std::getenv("SEVYN_SAFE_AREA_INSETS") != nullptr)
+    return; // probe override wins
+  safeAreaTop_ = top;
+  safeAreaRight_ = right;
+  safeAreaBottom_ = bottom;
+  safeAreaLeft_ = left;
+}
+
+bool SevynMount::tickColorScheme() {
+  bool dark = dynamicColorDarkScheme();
+  if (!schemeKnown_) {
+    schemeKnown_ = true;
+    lastDarkScheme_ = dark;
+    return false;
+  }
+  if (dark == lastDarkScheme_)
+    return false;
+  lastDarkScheme_ = dark;
+  if (!hasDynamicColors())
+    return false;
+  logLine("FABRIC colorScheme flip dark=%d (paint-time recolour)",
+          dark ? 1 : 0);
+  return true;
+}
+
+void SevynMount::evaluateVirtualViews() {
+  auto rootIt = views_.find(rootTag_);
+  if (rootIt == views_.end())
+    return;
+  float surfaceW = (float)rootIt->second.view.layoutMetrics.frame.size.width;
+  float surfaceH =
+      (float)rootIt->second.view.layoutMetrics.frame.size.height;
+  if (surfaceW <= 0 || surfaceH <= 0)
+    return;
+  // Collect first: firing an event can queue JS work, never mutate
+  // views_ synchronously, but iterating a snapshot is safer.
+  std::vector<facebook::react::Tag> tags;
+  for (const auto& [tag, mounted] : views_)
+    if (isVirtualViewComponentName(mounted.view.componentName))
+      tags.push_back(tag);
+  for (auto tag : tags) {
+    float x = 0, y = 0, w = 0, h = 0;
+    if (!frameRectFor(tag, &x, &y, &w, &h))
+      continue;
+    auto intersects = [&](float ex, float ey, float ew, float eh) {
+      return x < ex + ew && x + w > ex && y < ey + eh && y + h > ey;
+    };
+    int mode = intersects(0, 0, surfaceW, surfaceH)
+        ? 0
+        : (intersects(-surfaceW, -surfaceH, surfaceW * 3, surfaceH * 3)
+               ? 1
+               : 2);
+    auto modeIt = virtualViewModes_.find(tag);
+    int last = modeIt == virtualViewModes_.end() ? -1 : modeIt->second;
+    if (mode == last)
+      continue;
+    virtualViewModes_[tag] = mode;
+    auto it = views_.find(tag);
+    if (it == views_.end())
+      continue;
+    logLine(
+        "FABRIC virtualView tag=%d mode=%d rect=%.0f,%.0f %.0fx%.0f",
+        (int)tag, mode, (double)x, (double)y, (double)w, (double)h);
+    if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
+            it->second.view.eventEmitter.get()))
+      emitter->onVirtualViewModeChange(
+          mode, x, y, w, h, 0, 0, surfaceW, surfaceH);
+  }
+}
+
+bool SevynMount::tickControls() {
+  // Drawer animation advances on the tick (events fire here, on
+  // the JS thread, before the beat flushes them).
+  bool drawerMoved = false;
+  auto now = std::chrono::steady_clock::now();
+  for (auto& [tag, state] : drawerStates_) {
+    if (!state.animating)
+      continue;
+    double dtMs =
+        std::chrono::duration<double, std::milli>(now - state.lastTick)
+            .count();
+    state.lastTick = now;
+    float step = (float)(dtMs / 250.0); // full travel ~250ms
+    if (state.target > state.fraction)
+      state.fraction = std::min(state.target, state.fraction + step);
+    else
+      state.fraction = std::max(state.target, state.fraction - step);
+    drawerMoved = true;
+    auto it = views_.find(tag);
+    const auto* emitter = it == views_.end()
+        ? nullptr
+        : dynamic_cast<const SevynControlEventEmitter*>(
+              it->second.view.eventEmitter.get());
+    if (emitter != nullptr)
+      emitter->onDrawerSlide(state.fraction);
+    if (state.fraction == state.target) {
+      state.animating = false;
+      if (emitter != nullptr) {
+        emitter->onDrawerStateChanged(0);
+        if (state.target == 1 && !state.opened) {
+          state.opened = true;
+          emitter->onDrawerOpen();
+        } else if (state.target == 0 && state.opened) {
+          state.opened = false;
+          emitter->onDrawerClose();
+        }
+      }
+      logLine(
+          "FABRIC drawer tag=%d settled fraction=%.2f", (int)tag,
+          (double)state.fraction);
+    }
+  }
+  // Scroll offsets move VirtualView frames without a commit.
+  evaluateVirtualViews();
+  bool spinning = drawerMoved;
+  for (const auto& [tag, mounted] : views_) {
+    if (spinning)
+      break;
+    auto* props =
+        dynamic_cast<const SevynControlProps*>(mounted.view.props.get());
+    if (props == nullptr)
+      continue;
+    if (isActivityIndicatorComponentName(mounted.view.componentName) &&
+        props->animating)
+      spinning = true;
+    else if (
+        isProgressBarComponentName(mounted.view.componentName) &&
+        props->animating && props->indeterminate)
+      spinning = true;
+    else if (
+        isRefreshControlComponentName(mounted.view.componentName) &&
+        refreshEffective(tag, *props))
+      spinning = true;
+  }
+  if (!spinning)
+    return false;
+  if (now - lastControlTick_ < std::chrono::milliseconds(80))
+    return drawerMoved;
+  lastControlTick_ = now;
+  return true;
+}
+
+facebook::react::Tag SevynMount::parentTagOf(
+    facebook::react::Tag tag) const {
+  for (const auto& [parent, mounted] : views_) {
+    for (auto child : mounted.children) {
+      if (child == tag)
+        return parent;
+    }
+  }
+  return 0;
+}
+
+facebook::react::Tag SevynMount::refreshControlForScroll(
+    facebook::react::Tag scrollTag) const {
+  auto it = views_.find(scrollTag);
+  if (it == views_.end())
+    return 0;
+  // iOS shape: PullToRefreshView is a ScrollView child.
+  for (auto child : it->second.children) {
+    auto childIt = views_.find(child);
+    if (childIt != views_.end() &&
+        isRefreshControlComponentName(childIt->second.view.componentName))
+      return child;
+  }
+  // Android shape: AndroidSwipeRefreshLayout wraps the ScrollView.
+  facebook::react::Tag parent = parentTagOf(scrollTag);
+  auto parentIt = views_.find(parent);
+  if (parentIt != views_.end() &&
+      isRefreshControlComponentName(parentIt->second.view.componentName))
+    return parent;
+  return 0;
+}
+
+void SevynMount::emitRefreshHeader(
+    facebook::react::Tag scrollTag,
+    float absX,
+    float absY,
+    float width,
+    std::vector<sevyn::DrawOp>& ops) const {
+  facebook::react::Tag controlTag = refreshControlForScroll(scrollTag);
+  if (controlTag == 0)
+    return;
+  auto it = views_.find(controlTag);
+  if (it == views_.end())
+    return;
+  auto* props =
+      dynamic_cast<const SevynControlProps*>(it->second.view.props.get());
+  if (props == nullptr)
+    return;
+  bool refreshing = refreshEffective(controlTag, *props);
+  float pull = 0;
+  auto pullIt = refreshPull_.find(scrollTag);
+  if (pullIt != refreshPull_.end())
+    pull = pullIt->second;
+  if (!refreshing && pull <= 0)
+    return;
+  float progress =
+      refreshing ? 1.0f : std::min(1.0f, refreshDisplayedPull(pull) / 64.0f);
+  uint32_t tint = pickColor(
+      props->tintColor,
+      props->colors.empty() ? facebook::react::SharedColor{}
+                            : props->colors.front(),
+      0x8e8e93ff);
+  float cy = absY + (float)props->progressViewOffset + 18;
+  int phase = refreshing ? spinnerPhaseNow()
+                         : (int)(progress * 7.99f);
+  emitSpinnerDots(
+      ops, absX + width / 2, cy, 24, tint, phase, progress);
+  if (!props->title.empty()) {
+    sevyn::DrawOp op;
+    op.kind = sevyn::DrawOp::Kind::Text;
+    op.x = absX;
+    op.y = cy + 16;
+    op.w = width;
+    op.h = 18;
+    op.text = props->title;
+    op.fontSize = 13;
+    op.align = 1;
+    uint32_t titleColor =
+        pickColor(props->titleColor, facebook::react::SharedColor{},
+                  0x8e8e93ff);
+    uint32_t a =
+        (uint32_t)std::lround((float)(titleColor & 0xff) * progress);
+    op.color = (titleColor & 0xffffff00u) | a;
+    op.nodeId = -1;
+    ops.push_back(op);
+  }
+}
+
+// Image load events: attach the observer when an Image mounts
+// with a new request. Live sources paint from SHM and never
+// complete a request — no load cycle fires for them (named
+// limit); an empty/invalid source fires nothing either, as on
+// iOS a sourceless ImageView stays silent.
+void SevynMount::syncImageLoad(const facebook::react::ShadowView& view) {
+  if (!nameIs(view.componentName, "Image"))
+    return;
+  auto* concreteState = dynamic_cast<
+      const facebook::react::ConcreteState<facebook::react::ImageState>*>(
+      view.state.get());
+  if (concreteState == nullptr)
+    return;
+  const auto& imageState = concreteState->getData();
+  facebook::react::ImageSource source = imageState.getImageSource();
+  if (source.uri.empty() ||
+      source.type == facebook::react::ImageSource::Type::Invalid) {
+    imageLoadCoordinators_.erase(view.tag);
+    liveImageLoadUri_.erase(view.tag);
+    return;
+  }
+  if (SevynImageManager::isLiveSource(source.uri)) {
+    // Live SHM source: frames paint from shared memory; the load
+    // cycle fires once per source change (start -> load -> end),
+    // matching a decoded image's cycle.
+    auto it = liveImageLoadUri_.find(view.tag);
+    if (it != liveImageLoadUri_.end() && it->second == source.uri)
+      return;
+    liveImageLoadUri_[view.tag] = source.uri;
+    imageLoadCoordinators_.erase(view.tag);
+    auto emitter =
+        std::dynamic_pointer_cast<const facebook::react::ImageEventEmitter>(
+            view.eventEmitter);
+    if (emitter == nullptr)
+      return;
+    logLine("FABRIC image loadStart tag=%d uri=%s (live)", (int)view.tag,
+            source.uri.c_str());
+    emitter->onLoadStart();
+    emitter->onLoad(source);
+    emitter->onLoadEnd();
+    return;
+  }
+  liveImageLoadUri_.erase(view.tag);
+  auto coordinator =
+      imageState.getImageRequest().getSharedObserverCoordinator();
+  auto it = imageLoadCoordinators_.find(view.tag);
+  if (it != imageLoadCoordinators_.end() && it->second == coordinator)
+    return; // same request already observed: no second load cycle
+  imageLoadCoordinators_[view.tag] = coordinator;
+  auto emitter =
+      std::dynamic_pointer_cast<const facebook::react::ImageEventEmitter>(
+          view.eventEmitter);
+  if (emitter == nullptr)
+    return;
+  logLine(
+      "FABRIC image loadStart tag=%d uri=%s", (int)view.tag,
+      source.uri.c_str());
+  emitter->onLoadStart();
+  coordinator->addObserver(
+      std::make_shared<SevynImageLoadObserver>(emitter, source, view.tag));
 }
 
 void SevynMount::collectScrollViewsAtPoint(
@@ -944,7 +1966,7 @@ void SevynMount::collectScrollViewsAtPoint(
     float y,
     float offsetX,
     float offsetY,
-    std::vector<facebook::react::Tag>& chain) const {
+    std::vector<ScrollTarget>& chain) const {
   auto it = views_.find(tag);
   if (it == views_.end())
     return;
@@ -956,24 +1978,123 @@ void SevynMount::collectScrollViewsAtPoint(
   const auto& frame = view.layoutMetrics.frame;
   float absX = offsetX + (float)frame.origin.x;
   float absY = offsetY + (float)frame.origin.y;
+  const bool inside = x >= absX && y >= absY &&
+      x < absX + (float)frame.size.width &&
+      y < absY + (float)frame.size.height;
   if (nameIs(view.componentName, "ScrollView")) {
     // Outside the frame the clipped children cannot be hit, so this
     // subtree is skipped.
-    if (x < absX || y < absY || x >= absX + (float)frame.size.width ||
-        y >= absY + (float)frame.size.height)
+    if (!inside)
       return;
-    chain.push_back(tag);
+    chain.push_back(ScrollTarget{tag, false});
     auto offset = scrollOffsetFor(tag);
     for (auto child : it->second.children)
       collectScrollViewsAtPoint(child, x, y, absX - offset.x, absY - offset.y, chain);
+    return;
+  }
+  // A multiline TextInput is its own scroll container (Notes
+  // scroll fix): collect it when the point is inside its frame.
+  // It is a leaf, so no children to walk either way.
+  if (isTextInputComponentName(view.componentName)) {
+    auto* props = dynamic_cast<const facebook::react::BaseTextInputProps*>(
+        view.props.get());
+    if (inside && props != nullptr && props->multiline)
+      chain.push_back(ScrollTarget{tag, true});
     return;
   }
   for (auto child : it->second.children)
     collectScrollViewsAtPoint(child, x, y, absX, absY, chain);
 }
 
+bool SevynMount::scrollTextInputByTag(facebook::react::Tag tag, float dy) {
+  if (dy == 0)
+    return false;
+  auto maxIt = textInputMaxScroll_.find(tag);
+  float maxOffset = maxIt == textInputMaxScroll_.end() ? 0 : maxIt->second;
+  float before = 0;
+  auto offIt = textInputScrollOffsets_.find(tag);
+  if (offIt != textInputScrollOffsets_.end())
+    before = offIt->second;
+  float after = applyScrollDelta(before, dy, maxOffset);
+  if (after == before)
+    return false; // at the edge: enclosing ScrollView gets it
+  textInputScrollOffsets_[tag] = after;
+  // onScroll with platform metrics, like a ScrollView's.
+  auto viewIt = views_.find(tag);
+  if (viewIt != views_.end()) {
+    auto* emitter =
+        dynamic_cast<const facebook::react::TextInputEventEmitter*>(
+            viewIt->second.view.eventEmitter.get());
+    if (emitter != nullptr) {
+      const auto& frame = viewIt->second.view.layoutMetrics.frame;
+      facebook::react::TextInputEventEmitter::Metrics metrics;
+      metrics.contentOffset = facebook::react::Point{0, after};
+      metrics.contentSize = facebook::react::Size{
+          (facebook::react::Float)frame.size.width,
+          (facebook::react::Float)(frame.size.height + maxOffset)};
+      metrics.containerSize = frame.size;
+      metrics.layoutMeasurement = frame.size;
+      metrics.zoomScale = 1;
+      metrics.target = tag;
+      emitter->onScroll(metrics);
+    }
+  }
+  logLine("FABRIC textinput scroll tag=%d offset=%.0f max=%.0f", (int)tag,
+          (double)after, (double)maxOffset);
+  return true;
+}
+
+std::optional<size_t> SevynMount::textInputLineMove(
+    facebook::react::Tag tag, size_t cursorCp, int deltaLines) const {
+  auto it = textInputWrappedLinesCp_.find(tag);
+  if (it == textInputWrappedLinesCp_.end() || it->second.empty())
+    return std::nullopt;
+  const auto& lines = it->second;
+  size_t current = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (lines[i].first <= cursorCp) current = i;
+    else break;
+  }
+  long target = (long)current + deltaLines;
+  target = std::clamp(target, 0L, (long)lines.size() - 1);
+  size_t column = cursorCp - lines[current].first;
+  size_t lineLen = lines[(size_t)target].second - lines[(size_t)target].first;
+  return lines[(size_t)target].first + std::min(column, lineLen);
+}
+
+std::optional<size_t> SevynMount::textInputOffsetAtPoint(
+    facebook::react::Tag tag, float x, float y) const {
+  auto it = textInputPaintGeom_.find(tag);
+  if (it == textInputPaintGeom_.end() || it->second.lines.empty() ||
+      it->second.lineHeight <= 0)
+    return std::nullopt;
+  const auto& g = it->second;
+  long li = (long)std::floor((y - g.topY + g.offset) / g.lineHeight);
+  li = std::clamp(li, 0L, (long)g.lines.size() - 1);
+  size_t start = g.lines[(size_t)li].first;
+  size_t end = g.lines[(size_t)li].second;
+  float relX = x - g.textX;
+  if (relX <= 0)
+    return start;
+  // Nearest code-point boundary by measured prefix width.
+  size_t best = start;
+  float bestDist = relX;
+  size_t pos = start;
+  while (pos < end) {
+    size_t next = utf8NextCodePoint(g.shownText, pos);
+    if (next > end) next = end;
+    float w = measureTextWidth(
+        g.shownText.substr(start, next - start), g.fontSize, g.bold, g.family);
+    float d = std::fabs(w - relX);
+    if (d < bestDist) { bestDist = d; best = next; }
+    if (w > relX) break;
+    pos = next;
+  }
+  return best;
+}
+
 bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
-  std::vector<facebook::react::Tag> chain;
+  std::vector<ScrollTarget> chain;
   // A presenting modal blocks scrolling the app beneath: collect
   // only inside the topmost modal, at its presentation origin.
   std::vector<facebook::react::Tag> modals;
@@ -1000,9 +2121,13 @@ bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
   }
   if (!modalPresenting)
     collectScrollViewsAtPoint(rootTag_, x, y, 0, 0, chain);
-  // Innermost first (see the header).
+  // Innermost first (see the header): a multiline field under the
+  // point scrolls its own text before any enclosing ScrollView,
+  // and falls through at its edge.
   for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-    if (scrollByTag(*it, dx, dy))
+    bool moved = it->isTextInput ? scrollTextInputByTag(it->tag, dy)
+                                 : scrollByTag(it->tag, dx, dy);
+    if (moved)
       return true;
   }
   return false;
@@ -1413,6 +2538,158 @@ void SevynMount::emitTextInput(
   clip.radius = radius;
   ops.push_back(clip);
 
+  // Multiline (Notes scroll fix): wrap to the content width, paint
+  // top-aligned, scroll vertically by the host-side offset
+  // scrollAt writes (wheel/trackpad/drag/touch all land there).
+  // Before this a multiline field rendered single-line, vertically
+  // centred and clipped — content past the fold was unreachable.
+  if (textProps->multiline) {
+    const float viewH = (float)contentFrame.size.height;
+    const float topY = absY + (float)contentFrame.origin.y;
+    auto measure = [&](std::string_view s) {
+      return measureTextWidth(std::string(s), fontSize, bold, family);
+    };
+    const auto lines = wrapMultilineText(shownText, contentW, measure);
+    {
+      auto& cpLines = textInputWrappedLinesCp_[view.tag];
+      cpLines.clear();
+      for (const auto& line : lines)
+        cpLines.emplace_back(
+            utf8CodePointIndexForByteOffset(shownText, line.start),
+            utf8CodePointIndexForByteOffset(shownText, line.end));
+    }
+    const float maxOffset = maxScrollOffset(lines.size(), lineHeight, viewH);
+    textInputMaxScroll_[view.tag] = maxOffset;
+    float offset = clampScrollOffset(textInputScrollOffsets_[view.tag],
+                                      maxOffset);
+    // Caret-follow on typing/arrowing (caret or text changed since
+    // the last paint), never on a wheel scroll — reading away from
+    // the caret must stick. The mark updates every paint.
+    if (focused && session != nullptr) {
+      TextInputCaretMark mark;
+      mark.cursor = session->cursor;
+      mark.textSize = realText.size();
+      mark.textHash = std::hash<std::string>{}(realText);
+      auto markIt = textInputCaretMarks_.find(view.tag);
+      bool caretMoved = markIt == textInputCaretMarks_.end() ||
+          markIt->second.cursor != mark.cursor ||
+          markIt->second.textSize != mark.textSize ||
+          markIt->second.textHash != mark.textHash;
+      textInputCaretMarks_[view.tag] = mark;
+      if (caretMoved) {
+        size_t caretByte = utf8ByteOffsetForCodePoint(shownText, cursorCp);
+        offset = scrollOffsetToRevealCaret(
+            offset, caretLineIndex(lines, caretByte), lineHeight, viewH,
+            maxOffset);
+      }
+    }
+    textInputScrollOffsets_[view.tag] = offset;
+    {
+      auto& g = textInputPaintGeom_[view.tag];
+      g.textX = textX; g.topY = topY; g.lineHeight = lineHeight;
+      g.offset = offset; g.fontSize = fontSize; g.bold = bold;
+      g.family = family; g.multiline = true; g.shownText = shownText;
+      g.lines.clear();
+      for (const auto& line : lines) g.lines.emplace_back(line.start, line.end);
+    }
+    auto widthOf = [&](size_t from, size_t to) {
+      if (to <= from) return 0.0f;
+      return measureTextWidth(shownText.substr(from, to - from), fontSize,
+                              bold, family);
+    };
+    // Selection highlight per wrapped line (behind the text).
+    if (focused && anchorCp != cursorCp) {
+      size_t lo = utf8ByteOffsetForCodePoint(
+          shownText, std::min(anchorCp, cursorCp));
+      size_t hi = utf8ByteOffsetForCodePoint(
+          shownText, std::max(anchorCp, cursorCp));
+      for (size_t li = 0; li < lines.size(); li++) {
+        size_t selStart = std::max(lo, lines[li].start);
+        size_t selEnd = std::min(hi, lines[li].end);
+        if (selEnd <= selStart) continue;
+        sevyn::DrawOp op;
+        op.kind = sevyn::DrawOp::Kind::Rect;
+        op.x = textX + widthOf(lines[li].start, selStart);
+        op.y = topY + (float)li * lineHeight - offset;
+        op.w = widthOf(selStart, selEnd);
+        op.h = lineHeight;
+        op.color = textProps->selectionColor
+            ? colorToRgba(*textProps->selectionColor)
+            : 0x007aff55;
+        op.nodeId = -1;
+        ops.push_back(op);
+      }
+    }
+    // The wrapped lines (visible window only; the clip cuts the
+    // partial lines at both edges).
+    for (size_t li = 0; li < lines.size(); li++) {
+      float y = topY + (float)li * lineHeight - offset;
+      if (y + lineHeight < topY || y > topY + viewH) continue;
+      size_t end = lines[li].end;
+      while (end > lines[li].start && shownText[end - 1] == ' ') end--;
+      if (end <= lines[li].start) continue;
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::Text;
+      op.x = textX;
+      op.y = y;
+      op.w = widthOf(lines[li].start, end);
+      op.h = lineHeight;
+      op.text = shownText.substr(lines[li].start, end - lines[li].start);
+      op.fontSize = fontSize;
+      op.fontBold = bold;
+      op.fontFamily = family;
+      op.color = color;
+      op.align = 0;
+      op.nodeId = -1;
+      ops.push_back(op);
+    }
+    // Caret on its wrapped line.
+    if (focused && !caretHidden) {
+      size_t caretByte = utf8ByteOffsetForCodePoint(shownText, cursorCp);
+      size_t li = caretLineIndex(lines, caretByte);
+      size_t caretInLine = std::min(caretByte, lines[li].end);
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::Rect;
+      op.x = textX + widthOf(lines[li].start, caretInLine) - 1;
+      op.y = topY + (float)li * lineHeight - offset;
+      op.w = 2;
+      op.h = lineHeight;
+      op.color = textProps->cursorColor ? colorToRgba(*textProps->cursorColor)
+                                        : 0x007affff;
+      op.nodeId = -1;
+      ops.push_back(op);
+    }
+    // Scrollbar thumb when content overflows: the affordance that
+    // there is more below (and where you are in it).
+    if (maxOffset > 0) {
+      float contentH = (float)lines.size() * lineHeight;
+      float thumbH = std::max(24.0f, viewH * viewH / contentH);
+      float thumbY = topY + (viewH - thumbH) * (offset / maxOffset);
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::Rect;
+      op.x = absX + (float)frame.size.width - 6;
+      op.y = thumbY;
+      op.w = 4;
+      op.h = thumbH;
+      op.radius = 2;
+      op.color = 0x8e8e9388;
+      op.nodeId = -1;
+      ops.push_back(op);
+    }
+    sevyn::DrawOp pop;
+    pop.kind = sevyn::DrawOp::Kind::PopClip;
+    ops.push_back(pop);
+    return;
+  }
+
+  {
+    auto& g = textInputPaintGeom_[view.tag];
+    g.textX = textX - scrollOffset; g.topY = textY;
+    g.lineHeight = lineHeight; g.offset = 0; g.fontSize = fontSize;
+    g.bold = bold; g.family = family; g.multiline = false;
+    g.shownText = shownText;
+    g.lines = {{0, shownText.size()}};
+  }
   // Selection highlight (behind the text).
   if (focused && anchorCp != cursorCp) {
     size_t lo = std::min(anchorCp, cursorCp);
@@ -1521,18 +2798,74 @@ void SevynMount::emitNode(
   // animated borderRadius rounds the image and the clip too, not
   // just the background.
   float radius = 0;
+  float radii[4] = {0, 0, 0, 0}; // TL TR BR BL (P1 per-corner)
   bool clipsContent = false;
   if (componentName != "Text" && componentName != "RawText" &&
       componentName != "Root") {
     auto* props = dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
     if (props != nullptr && frame.size.width > 0 && frame.size.height > 0) {
-      radius = props->resolveBorderMetrics(view.layoutMetrics)
-                   .borderRadii.topLeft.horizontal;
+      auto borderMetrics =
+          props->resolveBorderMetrics(view.layoutMetrics);
+      radii[0] = borderMetrics.borderRadii.topLeft.horizontal;
+      radii[1] = borderMetrics.borderRadii.topRight.horizontal;
+      radii[2] = borderMetrics.borderRadii.bottomRight.horizontal;
+      radii[3] = borderMetrics.borderRadii.bottomLeft.horizontal;
+      radius = std::max(std::max(radii[0], radii[1]),
+                        std::max(radii[2], radii[3]));
       clipsContent = props->getClipsContentToBounds();
       auto radiusOverrideIt = animatedOverrides_.find(view.tag);
       if (radiusOverrideIt != animatedOverrides_.end() &&
-          radiusOverrideIt->second.hasBorderRadius)
+          radiusOverrideIt->second.hasBorderRadius) {
         radius = radiusOverrideIt->second.borderRadius;
+        radii[0] = radii[1] = radii[2] = radii[3] = radius;
+      }
+      // Shadow (P1): shadow* props / boxShadow, layered alpha
+      // rects under the background — same approximation as the
+      // reconciler renderer. Inset shadows emit below, above bg.
+      {
+        struct ShadowSpec { float dx, dy, blur, spread; uint32_t color; float opacity; };
+        std::vector<ShadowSpec> shadows;
+        for (const auto& bs : props->boxShadow) {
+          if (bs.inset)
+            continue;
+          shadows.push_back({(float)bs.offsetX, (float)bs.offsetY,
+                             std::max(0.0f, (float)bs.blurRadius),
+                             (float)bs.spreadDistance,
+                             bs.color ? colorToRgba(*bs.color) : 0x0000004d,
+                             1.0f});
+        }
+        if (shadows.empty() && props->shadowOpacity > 0) {
+          shadows.push_back({(float)props->shadowOffset.width,
+                             (float)props->shadowOffset.height,
+                             std::max(0.0f, (float)props->shadowRadius), 0,
+                             props->shadowColor
+                                 ? colorToRgba(*props->shadowColor)
+                                 : 0x000000ff,
+                             (float)props->shadowOpacity});
+        }
+        for (const auto& sh : shadows) {
+          int layers = sh.blur > 0 ? 4 : 1;
+          for (int i = layers; i >= 1; i--) {
+            float grow = sh.spread + sh.blur * i / layers;
+            float alpha = sh.opacity / layers *
+                          (1.0f - (float)(i - 1) / (layers + 1));
+            sevyn::DrawOp op;
+            op.kind = sevyn::DrawOp::Kind::Rect;
+            op.x = absX + sh.dx - grow;
+            op.y = absY + sh.dy - grow;
+            op.w = (float)frame.size.width + grow * 2;
+            op.h = (float)frame.size.height + grow * 2;
+            uint32_t a = (uint32_t)std::lround(
+                (float)(sh.color & 0xff) * std::max(0.0f, std::min(1.0f, alpha)));
+            op.color = (sh.color & 0xffffff00u) | a;
+            op.radius = radius + grow;
+            for (int k = 0; k < 4; k++)
+              op.radii[k] = radii[k] + grow;
+            op.nodeId = -1;
+            ops.push_back(op);
+          }
+        }
+      }
       // Background rect (a View is a rect; an Image is an image rect
       // whose pixels the Image branch below emits — the rect is the
       // background behind the image, as in CSS). W5: an animated
@@ -1560,15 +2893,37 @@ void SevynMount::emitNode(
             rgba = propsRgba;
         }
       }
-      if (hasColor && ((rgba >> 0) & 0xff) != 0) {
+      // Border (P1): uniform solid -> stroke ring on the bg
+      // rect (host SDF, follows per-corner radii); per-side /
+      // dashed / dotted -> side rects after the gradient layers
+      // below. A border with no background still paints.
+      const auto& bw = borderMetrics.borderWidths;
+      const auto& bc = borderMetrics.borderColors;
+      const auto& bst = borderMetrics.borderStyles;
+      using BorderStyle = facebook::react::BorderStyle;
+      bool anyBorder = bw.left > 0 || bw.top > 0 || bw.right > 0 ||
+                       bw.bottom > 0;
+      bool uniformBorder =
+          anyBorder && bw.isUniform() && bc.isUniform() &&
+          bst.left == BorderStyle::Solid &&
+          bst.top == BorderStyle::Solid &&
+          bst.right == BorderStyle::Solid &&
+          bst.bottom == BorderStyle::Solid;
+      if ((hasColor && ((rgba >> 0) & 0xff) != 0) || uniformBorder) {
         sevyn::DrawOp op;
         op.kind = sevyn::DrawOp::Kind::Rect;
         op.x = absX;
         op.y = absY;
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
-        op.color = rgba;
+        op.color = hasColor ? rgba : 0x00000000;
         op.radius = radius;
+        for (int k = 0; k < 4; k++)
+          op.radii[k] = radii[k];
+        if (uniformBorder) {
+          op.strokeWidth = (float)bw.top;
+          op.strokeColor = bc.top ? colorToRgba(*bc.top) : 0x000000ff;
+        }
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         ops.push_back(op);
       }
@@ -1687,6 +3042,7 @@ void SevynMount::emitNode(
           op.gradientRx = rx / fw;
           op.gradientRy = ry / fh;
           op.radius = radius;
+          for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
           op.nodeId = isPressable(view) ? (int)view.tag : -1;
           ops.push_back(std::move(op));
           continue;
@@ -1756,8 +3112,93 @@ void SevynMount::emitNode(
         op.color = op.gradientStops.front().color;
         op.gradientAngleDeg = angleDeg;
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         ops.push_back(std::move(op));
+      }
+    }
+
+    // Per-side / dashed / dotted border side rects (P1),
+    // painted over background + gradients, under content.
+    if (componentName != "Text" && componentName != "RawText" &&
+        componentName != "Root" && frame.size.width > 0 &&
+        frame.size.height > 0) {
+      auto* props =
+          dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
+      if (props != nullptr) {
+        auto bm = props->resolveBorderMetrics(view.layoutMetrics);
+        const auto& bw2 = bm.borderWidths;
+        const auto& bc2 = bm.borderColors;
+        const auto& bst2 = bm.borderStyles;
+        using BorderStyle = facebook::react::BorderStyle;
+        bool any = bw2.left > 0 || bw2.top > 0 || bw2.right > 0 ||
+                   bw2.bottom > 0;
+        bool uniform = any && bw2.isUniform() && bc2.isUniform() &&
+                       bst2.left == BorderStyle::Solid &&
+                       bst2.top == BorderStyle::Solid &&
+                       bst2.right == BorderStyle::Solid &&
+                       bst2.bottom == BorderStyle::Solid;
+        if (any && !uniform) {
+          float fw = (float)frame.size.width;
+          float fh = (float)frame.size.height;
+          bool clipped = radius > 0;
+          if (clipped) {
+            sevyn::DrawOp clip;
+            clip.kind = sevyn::DrawOp::Kind::PushClip;
+            clip.x = absX; clip.y = absY; clip.w = fw; clip.h = fh;
+            clip.radius = radius;
+            for (int k = 0; k < 4; k++) clip.radii[k] = radii[k];
+            ops.push_back(clip);
+          }
+          auto side = [&](float sx, float sy, float sw, float sh,
+                          const facebook::react::SharedColor& c,
+                          BorderStyle style, bool horizontal) {
+            if (sw <= 0 || sh <= 0)
+              return;
+            uint32_t color = c ? colorToRgba(*c) : 0x000000ff;
+            if (style == BorderStyle::Solid) {
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Rect;
+              op.x = sx; op.y = sy; op.w = sw; op.h = sh;
+              op.color = color;
+              op.nodeId = -1;
+              ops.push_back(op);
+              return;
+            }
+            float dash = style == BorderStyle::Dotted
+                ? std::max(1.0f, horizontal ? sh : sw)
+                : 6.0f;
+            float gap = style == BorderStyle::Dotted ? dash : 4.0f;
+            float len = horizontal ? sw : sh;
+            for (float at = 0; at < len; at += dash + gap) {
+              float take = std::min(dash, len - at);
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Rect;
+              op.x = horizontal ? sx + at : sx;
+              op.y = horizontal ? sy : sy + at;
+              op.w = horizontal ? take : sw;
+              op.h = horizontal ? sh : take;
+              op.color = color;
+              op.nodeId = -1;
+              ops.push_back(op);
+            }
+          };
+          side(absX, absY, fw, (float)bw2.top, bc2.top, bst2.top, true);
+          side(absX, absY + fh - (float)bw2.bottom, fw,
+               (float)bw2.bottom, bc2.bottom, bst2.bottom, true);
+          side(absX, absY + (float)bw2.top, (float)bw2.left,
+               std::max(0.0f, fh - (float)bw2.top - (float)bw2.bottom),
+               bc2.left, bst2.left, false);
+          side(absX + fw - (float)bw2.right, absY + (float)bw2.top,
+               (float)bw2.right,
+               std::max(0.0f, fh - (float)bw2.top - (float)bw2.bottom),
+               bc2.right, bst2.right, false);
+          if (clipped) {
+            sevyn::DrawOp pop;
+            pop.kind = sevyn::DrawOp::Kind::PopClip;
+            ops.push_back(pop);
+          }
+        }
       }
     }
 
@@ -1832,8 +3273,16 @@ void SevynMount::emitNode(
         // live preview) — dropping it here is what rendered
         // every Tokrah image square.
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.cover = cover;
         op.imageFit = imageFit;
+        if (imageProps != nullptr) {
+          op.imageBlurRadius = std::max(0.0f, (float)imageProps->blurRadius);
+          if (imageProps->tintColor) {
+            op.hasImageTint = true;
+            op.imageTint = colorToRgba(*imageProps->tintColor);
+          }
+        }
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         const std::string& uri = imageSource.uri;
         const char* kindName = nullptr;
@@ -1853,6 +3302,14 @@ void SevynMount::emitNode(
             op.kind = sevyn::DrawOp::Kind::Image;
             op.asset = std::move(path);
             kindName = "image";
+          } else if (uri.rfind("data:", 0) == 0) {
+            std::string cachePath = SevynImageManager::remoteCachePath(
+                uri, imageSource.headers);
+            if (!cachePath.empty()) {
+              op.kind = sevyn::DrawOp::Kind::Image;
+              op.asset = std::move(cachePath);
+              kindName = "image";
+            }
           } else if (SevynImageManager::isRemoteSource(uri)) {
             // B2: the manager fetches the bytes to the disk cache
             // file; the op carries that path from the first mount
@@ -1860,8 +3317,8 @@ void SevynMount::emitNode(
             // loadImage never caches a miss — then paints it on the
             // next present). A failed fetch never lands a file, so
             // the op keeps drawing nothing.
-            std::string cachePath =
-                SevynImageManager::remoteCachePath(uri);
+            std::string cachePath = SevynImageManager::remoteCachePath(
+                uri, imageSource.headers);
             if (!cachePath.empty()) {
               op.kind = sevyn::DrawOp::Kind::Image;
               op.asset = std::move(cachePath);
@@ -1926,21 +3383,61 @@ void SevynMount::emitNode(
         for (const auto& line : lines) {
           if (line.text.empty())
             continue;
-          sevyn::DrawOp op;
-          op.kind = sevyn::DrawOp::Kind::Text;
-          op.x = absX + line.x;
-          op.y = absY + line.y;
-          op.w = line.width;
-          op.h = line.height;
-          op.text = line.text;
-          op.fontSize = line.fontSize > 0 ? line.fontSize : kDefaultFontSize;
-          op.fontBold = line.bold;
-          op.fontFamily = line.family;
-          op.letterSpacing = line.letterSpacing;
-          op.color = color;
-          op.align = 0;
-          op.nodeId = -1;
-          ops.push_back(op);
+          if (line.segments.empty()) {
+            sevyn::DrawOp op;
+            op.kind = sevyn::DrawOp::Kind::Text;
+            op.x = absX + line.x;
+            op.y = absY + line.y;
+            op.w = line.width;
+            op.h = line.height;
+            op.text = line.text;
+            op.fontSize = line.fontSize > 0 ? line.fontSize : kDefaultFontSize;
+            op.fontBold = line.bold;
+            op.fontItalic = line.italic;
+            op.fontFamily = line.family;
+            op.letterSpacing = line.letterSpacing;
+            op.color = color;
+            op.align = 0;
+            op.nodeId = -1;
+            ops.push_back(op);
+            continue;
+          }
+          // Per-run paint (nested Text): each segment its own
+          // font/colour at its line offset (alignment already
+          // folded into line.x / segment x by paintLines).
+          for (const auto& seg : line.segments) {
+            if (!seg.text.empty() &&
+                seg.text.find_first_not_of(" ") != std::string::npos) {
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Text;
+              op.x = absX + line.x + seg.x;
+              op.y = absY + line.y;
+              op.w = seg.width;
+              op.h = line.height;
+              op.text = seg.text;
+              op.fontSize = seg.fontSize > 0 ? seg.fontSize : kDefaultFontSize;
+              op.fontBold = seg.bold;
+              op.fontItalic = seg.italic;
+              op.fontFamily = seg.family;
+              op.letterSpacing = seg.letterSpacing;
+              op.color = seg.hasColor ? seg.color : color;
+              op.align = 0;
+              op.nodeId = -1;
+              ops.push_back(op);
+            }
+            if (seg.underline || seg.strikethrough) {
+              sevyn::DrawOp op;
+              op.kind = sevyn::DrawOp::Kind::Rect;
+              op.x = absX + line.x + seg.x;
+              op.y = absY + line.y +
+                     (seg.underline ? line.height - 2 : line.height / 2);
+              op.w = seg.width;
+              op.h = 1;
+              op.color = seg.decorationColor;
+              op.nodeId = -1;
+              ops.push_back(op);
+            }
+          }
         }
         sevyn::DrawOp pop;
         pop.kind = sevyn::DrawOp::Kind::PopClip;
@@ -1977,6 +3474,7 @@ void SevynMount::emitNode(
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.asset = session->shmName;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         logLine(
@@ -2008,6 +3506,7 @@ void SevynMount::emitNode(
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
         op.radius = radius;
+        for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.asset = session->shmName;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         logLine(
@@ -2016,6 +3515,36 @@ void SevynMount::emitNode(
             (double)op.w, (double)op.h);
         ops.push_back(op);
       }
+    }
+    // Engine slice 2: a SevynGameView emits one GameFrame op
+    // naming its /sevyn-game-<id> SHM segment — the WebFrame
+    // shape. sevyn-gamed publishes wgpu-rendered frames there
+    // (fed by Sevyn.gameRender); the painter/presenter read the
+    // segment at paint time and the Wayland live-image repaint
+    // re-presents on sequence advance. No frame yet emits the
+    // op anyway — the painters draw nothing for an empty segment
+    // and the background rect above is the placeholder. Children
+    // still recurse below, so HUD chrome paints over the game.
+    if (isGameViewComponentName(view.componentName) &&
+        frame.size.width > 0 && frame.size.height > 0) {
+      auto* gameProps =
+          dynamic_cast<const SevynGameProps*>(view.props.get());
+      int surfaceId = gameProps != nullptr ? (int)gameProps->surfaceId : 1;
+      if (surfaceId < 1)
+        surfaceId = 1;
+      if (surfaceId > 4)
+        surfaceId = 4;
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::GameFrame;
+      op.x = absX;
+      op.y = absY;
+      op.w = (float)frame.size.width;
+      op.h = (float)frame.size.height;
+      op.radius = radius;
+      for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
+      op.asset = "/sevyn-game-" + std::to_string(surfaceId);
+      op.nodeId = isPressable(view) ? (int)view.tag : -1;
+      ops.push_back(op);
     }
     // expo-blur BlurView: one BackdropBlur op over everything
     // painted so far under this rect; children recurse below and
@@ -2044,10 +3573,324 @@ void SevynMount::emitNode(
       op.w = (float)frame.size.width;
       op.h = (float)frame.size.height;
       op.radius = radius;
+      for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
       op.blurRadius = (float)(2.0 + intensity * 0.32);
       op.color = (dark ? 0x00000000u : 0xffffff00u) | alpha;
       op.nodeId = isPressable(view) ? (int)view.tag : -1;
       ops.push_back(op);
+    }
+    // Core controls (sevyn-controls.h): Switch track + thumb,
+    // ActivityIndicator spinner dots. Both paint with Rect ops
+    // (rounded), so both painters draw them unchanged.
+    if (isSwitchComponentName(view.componentName) &&
+        frame.size.width > 0 && frame.size.height > 0) {
+      auto* controlProps =
+          dynamic_cast<const SevynControlProps*>(view.props.get());
+      if (controlProps != nullptr) {
+        bool value = switchEffectiveValue(view.tag, *controlProps);
+        auto switchIt = switchStates_.find(view.tag);
+        float dragFraction =
+            switchIt != switchStates_.end() && switchIt->second.dragging
+                ? switchIt->second.dragFraction
+                : (value ? 1.0f : 0.0f);
+        value = dragFraction >= 0.5f;
+        bool disabled = controlProps->disabled || !controlProps->enabled;
+        float fw = (float)frame.size.width;
+        float fh = (float)frame.size.height;
+        uint32_t track = value
+            ? pickColor(controlProps->trackColorForTrue,
+                        controlProps->onTintColor, 0x34c759ff)
+            : pickColor(controlProps->trackColorForFalse,
+                        controlProps->tintColor, 0xe9e9eaff);
+        if (controlProps->trackTintColor)
+          track = colorToRgba(*controlProps->trackTintColor);
+        uint32_t thumb = pickColor(
+            controlProps->thumbColor, controlProps->thumbTintColor,
+            0xffffffff);
+        auto dim = [disabled](uint32_t color) {
+          if (!disabled)
+            return color;
+          uint32_t a = (uint32_t)std::lround((float)(color & 0xff) * 0.5f);
+          return (color & 0xffffff00u) | a;
+        };
+        sevyn::DrawOp trackOp;
+        trackOp.kind = sevyn::DrawOp::Kind::Rect;
+        trackOp.x = absX;
+        trackOp.y = absY;
+        trackOp.w = fw;
+        trackOp.h = fh;
+        trackOp.radius = fh / 2;
+        trackOp.color = dim(track);
+        trackOp.nodeId = (int)view.tag;
+        ops.push_back(trackOp);
+        float thumbD = std::max(0.0f, fh - 4);
+        sevyn::DrawOp thumbOp;
+        thumbOp.kind = sevyn::DrawOp::Kind::Rect;
+        thumbOp.x = absX + 2 + dragFraction * std::max(0.0f, fw - thumbD - 4);
+        thumbOp.y = absY + 2;
+        thumbOp.w = thumbD;
+        thumbOp.h = thumbD;
+        thumbOp.radius = thumbD / 2;
+        thumbOp.color = dim(thumb);
+        thumbOp.nodeId = (int)view.tag;
+        ops.push_back(thumbOp);
+      }
+    }
+    if (isActivityIndicatorComponentName(view.componentName)) {
+      auto* controlProps =
+          dynamic_cast<const SevynControlProps*>(view.props.get());
+      if (controlProps != nullptr &&
+          (controlProps->animating || !controlProps->hidesWhenStopped)) {
+        float fw = (float)frame.size.width;
+        float fh = (float)frame.size.height;
+        float diameter = std::min(fw, fh);
+        if (diameter <= 0)
+          diameter = controlProps->size == "large" ? 36.0f : 20.0f;
+        uint32_t color = pickColor(
+            controlProps->color, facebook::react::SharedColor{},
+            0x999999ff);
+        int phase = controlProps->animating ? spinnerPhaseNow() : 0;
+        emitSpinnerDots(
+            ops, absX + fw / 2, absY + fh / 2, diameter, color, phase,
+            1.0f);
+      }
+    }
+    // AndroidProgressBar: Horizontal styleAttr (or a wide frame)
+    // paints a track + fill (determinate progress, or an
+    // indeterminate sweeping segment); circular styles paint the
+    // spinner dots (determinate: filled arc approximated by dot
+    // count). animating=false freezes the phase.
+    if (isProgressBarComponentName(view.componentName) &&
+        frame.size.width > 0 && frame.size.height > 0) {
+      auto* controlProps =
+          dynamic_cast<const SevynControlProps*>(view.props.get());
+      if (controlProps != nullptr) {
+        float fw = (float)frame.size.width;
+        float fh = (float)frame.size.height;
+        uint32_t color = pickColor(
+            controlProps->color, facebook::react::SharedColor{},
+            0x007affff);
+        bool horizontal =
+            controlProps->styleAttr.find("Horizontal") !=
+                std::string::npos ||
+            fw > fh * 2;
+        if (horizontal) {
+          float barH = std::min(fh, 6.0f);
+          float barY = absY + (fh - barH) / 2;
+          sevyn::DrawOp track;
+          track.kind = sevyn::DrawOp::Kind::Rect;
+          track.x = absX;
+          track.y = barY;
+          track.w = fw;
+          track.h = barH;
+          track.radius = barH / 2;
+          track.color = (color & 0xffffff00u) | 0x33;
+          track.nodeId = -1;
+          ops.push_back(track);
+          float fillX = absX, fillW = 0;
+          if (controlProps->indeterminate) {
+            if (controlProps->animating) {
+              double t = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now()
+                                 .time_since_epoch())
+                             .count();
+              float cycle = (float)(t - (long long)t);
+              fillW = fw * 0.35f;
+              fillX = absX - fillW + cycle * (fw + fillW);
+            } else {
+              fillW = fw * 0.35f;
+            }
+          } else {
+            fillW = fw * (float)std::max(
+                               0.0, std::min(1.0, controlProps->progress));
+          }
+          if (fillW > 0) {
+            sevyn::DrawOp fill;
+            fill.kind = sevyn::DrawOp::Kind::Rect;
+            fill.x = std::max(absX, fillX);
+            fill.y = barY;
+            fill.w = std::min(fillX + fillW, absX + fw) - fill.x;
+            fill.h = barH;
+            fill.radius = barH / 2;
+            fill.color = color;
+            fill.nodeId = -1;
+            if (fill.w > 0)
+              ops.push_back(fill);
+          }
+        } else {
+          float diameter = std::min(fw, fh);
+          if (controlProps->styleAttr.find("Small") != std::string::npos)
+            diameter = std::min(diameter, 24.0f);
+          else if (
+              controlProps->styleAttr.find("Large") != std::string::npos)
+            diameter = std::max(diameter, 48.0f);
+          int phase = controlProps->animating &&
+                  controlProps->indeterminate
+              ? spinnerPhaseNow()
+              : (int)(std::max(0.0, std::min(1.0, controlProps->progress)) *
+                      7.99);
+          emitSpinnerDots(
+              ops, absX + fw / 2, absY + fh / 2, diameter, color, phase,
+              1.0f);
+        }
+      }
+    }
+    // DebuggingOverlay: highlight rects from commands, painted as
+    // outlines in surface coordinates (the overlay itself is
+    // absolute; rects are already surface-space from JS).
+    if (isDebuggingOverlayComponentName(view.componentName)) {
+      auto highlightsIt = overlayHighlights_.find(view.tag);
+      if (highlightsIt != overlayHighlights_.end()) {
+        for (const auto& rect : highlightsIt->second) {
+          sevyn::DrawOp op;
+          op.kind = sevyn::DrawOp::Kind::Rect;
+          op.x = rect.x;
+          op.y = rect.y;
+          op.w = rect.w;
+          op.h = rect.h;
+          op.color = 0x00000000;
+          op.strokeWidth = 2;
+          op.strokeColor =
+              rect.color != 0 ? rect.color : 0xff0000ff;
+          op.nodeId = -1;
+          ops.push_back(op);
+        }
+      }
+    }
+
+  }
+
+  // Inset boxShadow (paint track): layered inner stroke rings
+  // clipped to the box, above background/image, below children.
+  if (componentName != "Text" && componentName != "RawText" &&
+      componentName != "Root" && frame.size.width > 0 &&
+      frame.size.height > 0) {
+    auto* props = dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
+    if (props != nullptr) {
+      bool anyInset = false;
+      for (const auto& bs : props->boxShadow) if (bs.inset) anyInset = true;
+      if (anyInset) {
+        sevyn::DrawOp clip; clip.kind = sevyn::DrawOp::Kind::PushClip;
+        clip.x=absX; clip.y=absY; clip.w=(float)frame.size.width; clip.h=(float)frame.size.height;
+        clip.radius=radius; for(int k=0;k<4;k++) clip.radii[k]=radii[k];
+        ops.push_back(clip);
+        for (const auto& bs : props->boxShadow) {
+          if (!bs.inset) continue;
+          float blur=std::max(0.0f,(float)bs.blurRadius);
+          int layers=blur>0?5:1;
+          uint32_t col=bs.color?colorToRgba(*bs.color):0x0000004d;
+          for(int i=layers;i>=1;i--){
+            float ring=std::max(1.0f,(float)bs.spreadDistance+blur*i/layers+(blur?0:1));
+            float alpha=(1.0f/layers)*(1.0f-(float)(i-1)/(layers+1));
+            sevyn::DrawOp op; op.kind=sevyn::DrawOp::Kind::Rect;
+            op.x=absX+(float)bs.offsetX; op.y=absY+(float)bs.offsetY;
+            op.w=(float)frame.size.width; op.h=(float)frame.size.height;
+            op.color=0x00000000; op.radius=radius;
+            for(int k=0;k<4;k++) op.radii[k]=radii[k];
+            op.strokeWidth=ring;
+            uint32_t a=(uint32_t)std::lround((float)(col&0xff)*alpha);
+            op.strokeColor=(col&0xffffff00u)|a; op.nodeId=-1;
+            ops.push_back(op);
+          }
+        }
+        sevyn::DrawOp pop; pop.kind=sevyn::DrawOp::Kind::PopClip; ops.push_back(pop);
+      }
+    }
+  }
+
+  // AndroidDrawerLayout: content child paints in place, a scrim
+  // dims it by the open fraction, and the navigation child slides
+  // in from its edge (native fraction from drawerStates_; the
+  // openDrawer/closeDrawer commands animate it in tickControls).
+  // Clipped to the drawer frame so a closed nav never paints
+  // outside. Edge-swipe gesture is the reconciler's; Fabric
+  // drawers open via commands (named limit in the inventory).
+  if (isDrawerLayoutComponentName(view.componentName)) {
+    auto* controlProps =
+        dynamic_cast<const SevynControlProps*>(view.props.get());
+    float fraction = 0;
+    auto drawerIt = drawerStates_.find(view.tag);
+    if (drawerIt != drawerStates_.end())
+      fraction = drawerIt->second.fraction;
+    bool right = controlProps != nullptr &&
+        controlProps->drawerPosition == "right";
+    sevyn::DrawOp clip;
+    clip.kind = sevyn::DrawOp::Kind::PushClip;
+    clip.x = absX;
+    clip.y = absY;
+    clip.w = (float)frame.size.width;
+    clip.h = (float)frame.size.height;
+    ops.push_back(clip);
+    stampOwn();
+    const auto& children = it->second.children;
+    if (!children.empty())
+      emitNode(
+          children[0], ops, absX, absY, nodeOpacity, nodeTransform,
+          skipModals);
+    if (fraction > 0 && children.size() > 1) {
+      sevyn::DrawOp scrim;
+      scrim.kind = sevyn::DrawOp::Kind::Rect;
+      scrim.x = absX;
+      scrim.y = absY;
+      scrim.w = (float)frame.size.width;
+      scrim.h = (float)frame.size.height;
+      scrim.color =
+          (uint32_t)std::lround(0.5f * fraction * 255.0f);
+      scrim.nodeId = -1;
+      scrim.opacity = nodeOpacity;
+      scrim.transform = nodeTransform;
+      ops.push_back(scrim);
+    }
+    if (children.size() > 1 && fraction > 0) {
+      float navW = controlProps != nullptr &&
+              controlProps->drawerWidth > 0
+          ? (float)controlProps->drawerWidth
+          : 280.0f;
+      auto navIt = views_.find(children[1]);
+      if (navIt != views_.end() &&
+          navIt->second.view.layoutMetrics.frame.size.width > 0)
+        navW = (float)navIt->second.view.layoutMetrics.frame.size.width;
+      float shift = right ? (1.0f - fraction) * navW
+                          : -(1.0f - fraction) * navW;
+      // Right drawer: nav frame sits at the left edge in layout;
+      // shift it to the right edge, then slide by fraction.
+      float baseShift = right
+          ? (float)frame.size.width - navW
+          : 0.0f;
+      emitNode(
+          children[1], ops, absX + baseShift + shift, absY, nodeOpacity,
+          nodeTransform, skipModals);
+    }
+    sevyn::DrawOp pop;
+    pop.kind = sevyn::DrawOp::Kind::PopClip;
+    ops.push_back(pop);
+    return;
+  }
+
+  // SafeAreaView: children pad by the host insets (window mode;
+  // env override for the probe). The vendored descriptor mounts
+  // it as a plain view — insets are the platform's job, here.
+  if (isSafeAreaViewComponentName(view.componentName)) {
+    float top = safeAreaTop_, right = safeAreaRight_;
+    float bottom = safeAreaBottom_, left = safeAreaLeft_;
+    stampOwn();
+    for (auto child : it->second.children)
+      emitNode(
+          child, ops, absX + left, absY + top, nodeOpacity,
+          nodeTransform, skipModals);
+    (void)right;
+    (void)bottom;
+    return;
+  }
+
+  // VirtualView renderState None (2): children are not rendered
+  // (JS also unmounts them; this covers the commit in flight).
+  if (isVirtualViewComponentName(view.componentName)) {
+    auto* controlProps =
+        dynamic_cast<const SevynControlProps*>(view.props.get());
+    if (controlProps != nullptr && controlProps->renderState == 2) {
+      stampOwn();
+      return;
     }
   }
 
@@ -2065,12 +3908,43 @@ void SevynMount::emitNode(
     clip.w = (float)frame.size.width;
     clip.h = (float)frame.size.height;
     clip.radius = radius;
+    for (int k = 0; k < 4; k++) clip.radii[k] = radii[k];
     ops.push_back(clip);
     stampOwn();
     auto offset = scrollOffsetFor(view.tag);
+    float refreshShift = 0;
+    {
+      facebook::react::Tag controlTag = refreshControlForScroll(view.tag);
+      auto controlIt = views_.find(controlTag);
+      if (controlTag != 0 && controlIt != views_.end()) {
+        auto* controlProps = dynamic_cast<const SevynControlProps*>(
+            controlIt->second.view.props.get());
+        if (controlProps != nullptr) {
+          if (refreshEffective(controlTag, *controlProps))
+            refreshShift = 48.0f;
+          else {
+            auto pullIt = refreshPull_.find(view.tag);
+            if (pullIt != refreshPull_.end())
+              refreshShift = refreshDisplayedPull(pullIt->second) * 0.75f;
+          }
+        }
+      }
+    }
     for (auto child : it->second.children)
-      emitNode(child, ops, absX - offset.x, absY - offset.y, nodeOpacity,
-               nodeTransform, skipModals);
+      emitNode(
+          child, ops, absX - offset.x, absY - offset.y + refreshShift,
+          nodeOpacity, nodeTransform, skipModals);
+    // RefreshControl header over the top edge (unscrolled, inside
+    // the clip): spinner + title while refreshing or pulling.
+    {
+      size_t headerStart = ops.size();
+      emitRefreshHeader(
+          view.tag, absX, absY, (float)frame.size.width, ops);
+      for (size_t i = headerStart; i < ops.size(); i++) {
+        ops[i].opacity = nodeOpacity;
+        ops[i].transform = nodeTransform;
+      }
+    }
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);
@@ -2091,6 +3965,7 @@ void SevynMount::emitNode(
     clip.w = (float)frame.size.width;
     clip.h = (float)frame.size.height;
     clip.radius = radius;
+    for (int k = 0; k < 4; k++) clip.radii[k] = radii[k];
     ops.push_back(clip);
     stampOwn();
     for (auto child : it->second.children)

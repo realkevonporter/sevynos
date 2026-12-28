@@ -100,6 +100,17 @@ class CompositorBridge {
   bool resizeAdoption(const std::string& session, const ContentRect& rect,
                       std::string& error);
   bool releaseAdoption(const std::string& session, std::string& error);
+  // Game-kind adoption (engine completion): sevyn-gamed's
+  // direct-swapchain surface into the app window's game-view
+  // rect. Pixels only — Genesis keeps input with the host app.
+  bool adoptGame(const std::string& session, int daemonPid,
+                 const ContentRect& rect, std::string& error);
+  bool moveGameAdoption(const std::string& session,
+                        const ContentRect& rect, std::string& error);
+  bool resizeGameAdoption(const std::string& session,
+                          const ContentRect& rect, std::string& error);
+  bool releaseGameAdoption(const std::string& session,
+                           std::string& error);
 
   // Menus (M4, Genesis `menu.rs` + design §5.4): one menu per op —
   // the bridge's 4 KB incoming-line cap forces one `menu-set` per

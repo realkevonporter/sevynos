@@ -124,6 +124,19 @@ static void commit_navigation(void)
         free(host);
     }
     send_frame();
+    /* Popup proof (test build only): a page that window.opens —
+     * sent twice, the way tab_wpe's create + new-window policy
+     * both fire; the supervisor must open exactly one new tab
+     * inheriting this tab's privacy. */
+    if (strstr(url, "popup-test")) {
+        for (int i = 0; i < 2; i++) {
+            Json *pop = json_new_obj();
+            json_obj_set(pop, "type", json_new_str("open-popup"));
+            json_obj_set(pop, "url",
+                         json_new_str("https://popup.example/oauth"));
+            send_msg(pop);
+        }
+    }
 }
 
 static void navigate(const char *url)
@@ -252,8 +265,26 @@ int tab_process_main(int argc, char **argv)
                 Json *m = json_new_obj();
                 json_obj_set(m, "name", json_new_str("Stub PWA"));
                 json_obj_set(m, "startUrl", json_new_str(current_url()));
-                json_obj_set(m, "scope", json_new_str(current_url()));
+                /* Scope is the origin root, like a real manifest
+                 * scope "." resolved against the manifest URL. */
+                char scope[512];
+                const char *u = current_url();
+                const char *slash = strstr(u, "://");
+                slash = slash ? strchr(slash + 3, '/') : NULL;
+                if (slash)
+                    snprintf(scope, sizeof(scope), "%.*s/",
+                             (int)(slash - u), u);
+                else
+                    snprintf(scope, sizeof(scope), "%s/", u);
+                json_obj_set(m, "scope", json_new_str(scope));
+                json_obj_set(m, "themeColor", json_new_str("#123456"));
                 json_obj_set(m, "display", json_new_str("standalone"));
+                if (json_obj_get_bool(cmd, "icon", false))
+                    /* 1x1 transparent PNG */
+                    json_obj_set(m, "iconDataUrl", json_new_str(
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg"
+                        "AAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1s"
+                        "AAAAASUVORK5CYII="));
                 Json *r = json_new_obj();
                 json_obj_set(r, "manifest", m);
                 respond(req, r, NULL);

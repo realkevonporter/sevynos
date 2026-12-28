@@ -291,6 +291,19 @@ function logMarkers(cmd: string, out: string): void {
         " embedded=" +
         (parseField(out, "embedded") ?? "unknown"),
     );
+  } else if (cmd === "web tabs" || cmd.startsWith("web tabs ")) {
+    // Sevyn Code editor proof (2026-12-25): webd tab titles, so CI
+    // can assert the code-server workbench actually loaded in WPE
+    // (title arrives from the page), not just that code-server
+    // serves HTML on :8080.
+    let titles: string[] = [];
+    try {
+      const d = JSON.parse(out) as { tabs?: { title?: string }[] };
+      titles = (d.tabs ?? []).map((t) => t.title ?? "");
+    } catch { titles = []; }
+    Sevyn.log(
+      "TERMINAL web-tabs n=" + titles.length + " titles=" + titles.join("|"),
+    );
   } else if (cmd === "net status" || cmd.startsWith("net status ")) {
     Sevyn.log(
       "TERMINAL net-status interface=" +

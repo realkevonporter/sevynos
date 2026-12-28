@@ -336,7 +336,9 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
     >
       <View
         style={{
-          width: 440,
+          // Capped, not fixed: 440px overflowed a 384px phone surface.
+          width: "92%",
+          maxWidth: 440,
           maxHeight: 560,
           borderRadius: 16,
           backgroundColor: colors.surface,

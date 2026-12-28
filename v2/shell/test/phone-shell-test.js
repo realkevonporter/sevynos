@@ -12,6 +12,9 @@ const {
   createMmcliTelephony,
   validNumber,
   PHONE_DOCK_APPS,
+  phoneHomeApps,
+  phoneDockApps,
+  launchPhoneApp,
   formatPhoneClock,
   formatPhoneDate,
   batteryLabel,
@@ -44,28 +47,83 @@ check("layout: touch targets >= 44, grid fits width", () => {
   assert.equal(fallback.width, 390);
 });
 
-check("core apps first: messages + phone", () => {
+check("core apps first: messages + calls (real registry ids)", () => {
   assert.equal(PHONE_APPS[0].id, "messages");
-  assert.equal(PHONE_APPS[1].id, "phone");
+  assert.equal(PHONE_APPS[1].id, "calls");
   assert.ok(PHONE_APPS[0].core && PHONE_APPS[1].core);
 });
 
-check("navigation: lock refuses apps, unlock -> home -> app -> home -> lock", () => {
+check("navigation: lock -> home -> lock (apps are real windows, no in-shell screen)", () => {
   const s = createPhoneShell();
   assert.equal(s.screen, "lock");
-  assert.equal(s.openApp("messages"), false);
-  assert.equal(s.goHome(), false);
   assert.equal(s.unlock(), true);
   assert.equal(s.screen, "home");
-  assert.equal(s.openApp("messages"), true);
-  assert.equal(s.app, "messages");
-  assert.equal(s.openApp("nope"), false);
-  assert.equal(s.goHome(), true);
-  assert.equal(s.app, null);
-  s.openApp("phone");
+  assert.equal(s.unlock(), false);
   s.lock();
   assert.equal(s.screen, "lock");
-  assert.equal(s.app, null);
+});
+
+check("home/dock come from the installed registry, preference-ordered", () => {
+  const reg = [
+    { id: "settings", name: "Settings" },
+    { id: "files", name: "Files" },
+    { id: "music-mini-player", name: "Mini Player" },
+    { id: "calls", name: "Calls" },
+    { id: "terminal", name: "Terminal" },
+    { id: "messages", name: "Messages" },
+    { id: "files", name: "Files duplicate" },
+  ];
+  // Preferred first in preference order, rest in registry order;
+  // mini player hidden, duplicates dropped, nothing invented
+  // (browser/camera/photos/music/store absent = no tile).
+  assert.deepEqual(
+    phoneHomeApps(reg).map((a) => a.id),
+    ["messages", "calls", "settings", "files", "terminal"],
+  );
+  // Dock: preferred installed first, filled from home order to 4.
+  assert.deepEqual(
+    phoneDockApps(reg).map((a) => a.id),
+    ["messages", "calls", "settings", "files"],
+  );
+  assert.deepEqual(phoneHomeApps([]), []);
+  assert.deepEqual(phoneDockApps([]), []);
+  assert.deepEqual(phoneHomeApps(null), []);
+  assert.deepEqual(
+    phoneDockApps([{ id: "store" }]).map((a) => a.id),
+    ["store"],
+  );
+});
+
+check("tap launches real app; running single-instance focuses; refusal honest", () => {
+  const calls = [];
+  const launch = (id) => (calls.push(["launch", id]), true);
+  const focus = (id) => (calls.push(["focus", id]), true);
+  assert.deepEqual(
+    launchPhoneApp({ id: "settings", singleInstance: true }, [], launch, focus),
+    { ok: true, action: "launch" },
+  );
+  assert.deepEqual(
+    launchPhoneApp({ id: "settings", singleInstance: true }, ["settings"], launch, focus),
+    { ok: true, action: "focus" },
+  );
+  // Multi-instance running app opens a new window (desktop rule).
+  assert.deepEqual(
+    launchPhoneApp({ id: "files", singleInstance: false }, ["files"], launch, focus),
+    { ok: true, action: "launch" },
+  );
+  assert.deepEqual(calls, [
+    ["launch", "settings"],
+    ["focus", "settings"],
+    ["launch", "files"],
+  ]);
+  // Refused / throwing / missing verbs are failures, never fake-open.
+  assert.equal(launchPhoneApp({ id: "store" }, [], () => false, focus).ok, false);
+  assert.equal(
+    launchPhoneApp({ id: "store" }, [], () => { throw new Error("appd down"); }, focus).error,
+    "appd down",
+  );
+  assert.equal(launchPhoneApp({ id: "store" }, [], null, null).ok, false);
+  assert.equal(launchPhoneApp(null, [], launch, focus).ok, false);
 });
 
 check("no-passcode unlock: lock status parse + tap action (GF65 2026-12-23)", () => {
@@ -88,8 +146,7 @@ check("no-passcode unlock: lock status parse + tap action (GF65 2026-12-23)", ()
   const s = createPhoneShell();
   assert.equal(s.startOnboarding(), true);
   assert.equal(s.screen, "onboarding");
-  assert.equal(s.openApp("messages"), false);
-  assert.equal(s.goHome(), false);
+  assert.equal(s.unlock(), false);
   assert.equal(s.completeOnboarding(), true);
   assert.equal(s.screen, "home");
 });
@@ -131,10 +188,9 @@ check("A2 clock/date/battery honest-absent", () => {
   assert.equal(batteryLabel({ battery: "999" }), null);
 });
 
-check("A2 dock + real icon ids", () => {
-  assert.deepEqual([...PHONE_DOCK_APPS], ["messages", "phone", "browser", "settings"]);
-  assert.equal(PHONE_APPS.find((a) => a.id === "phone").iconId, "calls");
-  for (const a of PHONE_APPS) assert.ok(a.iconId, a.id);
+check("A2 dock preference + real icon ids", () => {
+  assert.deepEqual([...PHONE_DOCK_APPS], ["messages", "calls", "browser", "settings"]);
+  for (const a of PHONE_APPS) assert.equal(a.iconId, a.id);
 });
 
 check("A2 passcode: host verify only, lockout, unavailable honest", () => {

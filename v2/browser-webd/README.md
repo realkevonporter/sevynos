@@ -52,12 +52,16 @@ All CONTRACT.md verbs are implemented. Real: `status`, `tabs`,
 `clear-history`, `bookmarks` / `bookmark add|remove`,
 `reading-list` / `reading add|remove`, `reader` (JS extraction),
 `privacy-report`, `downloads` / `download cancel|reveal`,
-`pwa-manifest` (fetched + normalized in-page), `permission`,
-`share`. Honest stubs, by design:
-
-- `pwa-install` → `not-implemented: … needs SevynOS app registry
-integration`. The manifest verb is real so the shell sheet works;
-  installing must create a real Dock app, which lives in the repo.
+`pwa-manifest` (fetched + normalized in-page), `pwa-install`
+(Add to Dock: validates the tab's real manifest — https start_url
+inside an https same-origin scope — and packages a real unsigned
+`.sevyn` user bundle under `<state>/pwa/`, Browser `app.hbc` +
+manifest `pwa` block + downloaded PNG icon when available; reply
+`{bundle:{id,name,path,startUrl}}`. The Browser app installs it
+through appd (`sevyn app install`), which owns the registry and
+EVENT INSTALLED; webd never writes the registry. Private tabs
+refuse. Re-adding the same scope replaces the same app id),
+`permission`, `share`. Honest stubs, by design:
 - `extensions` → `[]`; `extension …` → `no-such-extension`. WPE's
   GLib API has no WebExtensions engine; an empty list is the truth.
 - `downloads[].scanned` stays `false` — no scanner hook exists yet,
@@ -119,6 +123,55 @@ Host obligations:
    `pressCount` must be the real click count on down; the daemon
    forces 0 on up (WPE asserts otherwise and drops the release).
 
+
+## Gamepads (navigator.getGamepads)
+
+Real, through WebKit's own GamepadProvider — no JS injection, no
+faked `getGamepads`, and the tab process never opens
+`/dev/input/event*` (the input group inside the browser sandbox
+would be a keylogger surface).
+
+- `sevyn-gamepadd` owns evdev and serves standardized pads
+  (W3C standard mapping, 17 buttons / 4 axes, deadzoned) on
+  `/run/sevyn-gamepad.sock`: newline commands `LIST` /
+  `STATE <index>` / `WATCH` / `RUMBLE <index> <strong> <weak> <ms>`,
+  newline JSON replies. `WATCH` sends an initial
+  `{"ok":true,"type":"watch","pads":[...]}` snapshot, then
+  `connected` / `disconnected` / `state` event lines.
+  Pad shape and tolerances: `src/gamepad_client.h`.
+- `src/gamepad_wpe.c` is a custom `WPEGamepadManager` +
+  `WPEGamepad` subclass pair fed by that socket (hotplug,
+  button/axis events, held-state replay when a page starts
+  monitoring, rumble back to the daemon → `vibrationActuator`).
+  A missing/dead daemon means no pads and a 2s reconnect retry,
+  never a tab failure; daemon death removes all pads.
+- The seam: WebKit asks the `WPEDisplay` for a manager via the
+  `WPEDisplayClass.create_gamepad_manager` vfunc. The headless
+  display is a final class with no such vfunc, so
+  `sevyn_gamepad_install()` (called in the tab process after
+  display connect, before WebView creation) installs our factory
+  into that one slot. Without it, WebKit falls back to its
+  libmanette manager (evdev in-tab) when built with
+  `ENABLE_MANETTE`, or gets NULL and pages see no gamepads.
+- **WPE artifact requirement (verify before shipping):** the
+  artifact must be built with `ENABLE_GAMEPAD=ON` (WPE default)
+  or `navigator.getGamepads` does not exist in web content at
+  all, however good this code is; `ENABLE_MANETTE` should be
+  `OFF` so libmanette/evdev is not linked as the fallback. The
+  repo does not record the current artifact's flags
+  (`v2/image/wpe-pin.txt` pins 2.54.4; the artifact build script
+  is not in the repo), so check the staged prefix:
+  `grep -l WPEGamepadManager include/wpe-webkit-2.0/wpe/wpe-platform.h`
+  and `nm -D lib/libWPEWebKit-2.0.so | grep wpe_gamepad_manager`,
+  and confirm the build flags on the KVM box. If
+  `ENABLE_GAMEPAD` was off, rebuild the artifact with it on
+  (and `ENABLE_MANETTE=OFF`) and re-pin.
+- Limit: WPE 2.54's `button-event` is digital (analog
+  button events arrived in 2.56), so analog triggers report
+  pressed/released at the daemon threshold, value 0/1 in the
+  page. Axes are full analog. `$SEVYN_GAMEPAD_SOCK` overrides
+  the socket path (tests).
+
 ## Privacy (daemon guarantees, not shell cosmetics)
 
 - Tracker blocking: a WebKit content filter compiled from the seed
@@ -153,7 +206,8 @@ make WPE_PREFIX=/usr/share/sevyn/wpe   # real sevyn-webd + sevyn-web
 
 `make test` builds `build/sevyn-webd-test` (stub tab engine,
 `status` reports `engine:"stub-test"` — never package it as the
-daemon), runs unit tests (JSON/util/store) and an integration suite
+daemon), runs unit tests (JSON/util/store/gamepad client), a gamepad
+WPE-glue test against fake WPE base types, and an integration suite
 driving every verb through the CLI shim, the frame channel
 (subscribe → SHM frame + fd → release + input), private-tab history
 exclusion, and crash isolation (kill -9 a tab, daemon survives,

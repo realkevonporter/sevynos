@@ -7,6 +7,7 @@
 #include <react/renderer/textlayoutmanager/TextMeasurementRounding.h>
 
 #include "common.h"
+#include "sevyn-dynamic-color.h"
 #include "sevyn-typography.h"
 
 namespace sevyn::fabric {
@@ -25,6 +26,10 @@ constexpr float kLineHeightFactor = 1.25f;
 // The painter has a regular and a bold face only; semibold and above
 // render bold (same threshold the reconciler's installTextMeasure
 // uses via Sevyn.measureText's bold flag).
+bool isItalic(const facebook::react::TextAttributes& attrs) {
+  return attrs.fontStyle.has_value() &&
+      attrs.fontStyle.value() != facebook::react::FontStyle::Normal;
+}
 bool isBold(const facebook::react::TextAttributes& attrs) {
   return attrs.fontWeight.has_value() &&
       static_cast<int>(attrs.fontWeight.value()) >=
@@ -65,6 +70,13 @@ size_t utf8Floor(const std::string& text, size_t n) {
   while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
     --n;
   return n;
+}
+uint32_t colorToRgba(facebook::react::Color color) {
+  // Paint-time dynamic/platform colour resolution (see
+  // sevyn-dynamic-color.h): text colour flips with the scheme.
+  uint32_t argb = resolveDynamicColor(static_cast<uint32_t>(color));
+  return (((argb >> 16) & 0xff) << 24) | (((argb >> 8) & 0xff) << 16) |
+      ((argb & 0xff) << 8) | ((argb >> 24) & 0xff);
 }
 size_t utf8Ceil(const std::string& text, size_t n) {
   while (n < text.size() &&
@@ -112,7 +124,8 @@ SevynTextLayoutManager::wrapLinesScaled(
   // line by itself (it overflows, matching the painter's wrap).
   auto addWord = [&](const std::string& word, float size, bool bold,
                      float lineHeight, float tracking, bool mono,
-                     const std::string& family) {
+                     const std::string& family,
+                     const PaintSegment& style) {
     float wordW =
         painter_->measureTextWidth(word, size, bold, tracking, mono, family);
     float spaceW = 0;
@@ -120,17 +133,46 @@ SevynTextLayoutManager::wrapLinesScaled(
       spaceW =
           painter_->measureTextWidth(" ", size, bold, tracking, mono, family);
     bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
-    if (!noWrap && !cur.text.empty() && cur.width + spaceW + wordW > maxWidth)
+    if (!noWrap && cur.width > 0 && cur.width + spaceW + wordW > maxWidth)
       flushLine();
+    float segX = cur.width;
+    std::string segText = word;
     if (!cur.text.empty()) {
       cur.text += " ";
       cur.width += spaceW;
+      segText = " " + word;
+      wordW += spaceW;
     }
     cur.text += word;
-    cur.width += wordW;
+    cur.width = segX + wordW;
+    // Styled run segment (nested Text paint): merge with the
+    // previous segment when the style is identical.
+    bool merged = false;
+    if (!cur.segments.empty()) {
+      PaintSegment& last = cur.segments.back();
+      if (last.fontSize == style.fontSize && last.bold == style.bold &&
+          last.italic == style.italic &&
+          last.letterSpacing == style.letterSpacing &&
+          last.family == style.family && last.color == style.color &&
+          last.hasColor == style.hasColor &&
+          last.underline == style.underline &&
+          last.strikethrough == style.strikethrough) {
+        last.text += segText;
+        last.width += wordW;
+        merged = true;
+      }
+    }
+    if (!merged) {
+      PaintSegment seg = style;
+      seg.text = segText;
+      seg.x = segX;
+      seg.width = wordW;
+      cur.segments.push_back(seg);
+    }
     if (size > curMaxFont) {
       curMaxFont = size;
       cur.bold = bold;
+      cur.italic = style.italic;
       cur.mono = mono;
       cur.letterSpacing = tracking;
       cur.family = family;
@@ -139,10 +181,37 @@ SevynTextLayoutManager::wrapLinesScaled(
       curMaxLineHeight = lineHeight;
   };
 
+  int attachmentIndex = 0;
   for (const auto& fragment : attributedString.getFragments()) {
     if (fragment.isAttachment()) {
-      // Attachments (inline images) are measured by the ImageManager
-      // (B1d); B1b gives them a zero-size frame, as the cxx stub does.
+      // Inline attachment (View/Image child of Text): an
+      // unbreakable box whose size ParagraphShadowNode measured
+      // into parentShadowView before text measurement. It wraps
+      // like a word, grows the line height to fit, and sits
+      // bottom-aligned in the line (reconciler parity). The box
+      // itself never shrinks under adjustsFontSizeToFit.
+      const auto& frame = fragment.parentShadowView.layoutMetrics.frame;
+      float aw = std::max(0.0f, (float)frame.size.width);
+      float ah = std::max(0.0f, (float)frame.size.height);
+      bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
+      if (!noWrap && cur.width > 0 && cur.width + aw > maxWidth)
+        flushLine();
+      PaintLine::Attachment att;
+      att.index = attachmentIndex++;
+      att.x = cur.width;
+      att.width = aw;
+      att.height = ah;
+      cur.attachments.push_back(att);
+      cur.width += aw;
+      float size = fontSizeOf(fragment.textAttributes) * scale;
+      if (size > curMaxFont) {
+        curMaxFont = size;
+        cur.bold = isBold(fragment.textAttributes);
+        cur.italic = isItalic(fragment.textAttributes);
+        cur.family = fragment.textAttributes.fontFamily;
+      }
+      if (ah > curMaxLineHeight)
+        curMaxLineHeight = ah;
       continue;
     }
     float size = fontSizeOf(fragment.textAttributes) * scale;
@@ -151,6 +220,28 @@ SevynTextLayoutManager::wrapLinesScaled(
     float tracking = trackingOf(fragment.textAttributes, size / scale) * scale;
     bool mono = isMonoFamily(fragment.textAttributes.fontFamily);
     const std::string& family = fragment.textAttributes.fontFamily;
+    PaintSegment style;
+    style.fontSize = size;
+    style.bold = bold;
+    style.italic = isItalic(fragment.textAttributes);
+    style.letterSpacing = tracking;
+    style.family = family;
+    if (fragment.textAttributes.foregroundColor) {
+      style.color = colorToRgba(*fragment.textAttributes.foregroundColor);
+      style.hasColor = true;
+    }
+    using Deco = facebook::react::TextDecorationLineType;
+    auto deco = fragment.textAttributes.textDecorationLineType;
+    style.underline =
+        deco && (*deco == Deco::Underline ||
+                 *deco == Deco::UnderlineStrikethrough);
+    style.strikethrough =
+        deco && (*deco == Deco::Strikethrough ||
+                 *deco == Deco::UnderlineStrikethrough);
+    style.decorationColor =
+        fragment.textAttributes.textDecorationColor
+            ? colorToRgba(*fragment.textAttributes.textDecorationColor)
+            : style.color;
     const std::string& text = fragment.string;
     std::string word;
     for (size_t i = 0; i < text.size(); i++) {
@@ -159,13 +250,13 @@ SevynTextLayoutManager::wrapLinesScaled(
         // Explicit line break: flush the pending word, then the line
         // (even when empty — "a\n\nb" has an empty middle line).
         if (!word.empty()) {
-          addWord(word, size, bold, lineHeight, tracking, mono, family);
+          addWord(word, size, bold, lineHeight, tracking, mono, family, style);
           word.clear();
         }
         flushLine();
       } else if (c == ' ') {
         if (!word.empty()) {
-          addWord(word, size, bold, lineHeight, tracking, mono, family);
+          addWord(word, size, bold, lineHeight, tracking, mono, family, style);
           word.clear();
         }
         // Consecutive spaces collapse to one (the reconciler does not
@@ -175,14 +266,14 @@ SevynTextLayoutManager::wrapLinesScaled(
       }
     }
     if (!word.empty()) {
-      addWord(word, size, bold, lineHeight, tracking, mono, family);
+      addWord(word, size, bold, lineHeight, tracking, mono, family, style);
       word.clear();
     }
   }
   // The trailing line: push it unless the text ended with a newline
   // (whose flush already emitted the final empty line) — but an empty
   // string still measures as one (empty) line.
-  if (!cur.text.empty() || lines.empty()) {
+  if (!cur.text.empty() || !cur.attachments.empty() || lines.empty()) {
     if (curMaxFont == 0)
       curMaxFont = kDefaultFontSize;
     flushLine();
@@ -239,8 +330,13 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     }
   }
   bool truncated = maxLines > 0 && (int)lines.size() > maxLines;
-  if (truncated)
+  if (truncated) {
+    // Attachments on dropped lines are clipped, not placed.
+    for (size_t i = (size_t)maxLines; i < lines.size(); i++)
+      for (const auto& att : lines[i].attachments)
+        lines[(size_t)maxLines - 1].clippedAttachmentIndices.push_back(att.index);
     lines.resize((size_t)maxLines);
+  }
   if (!bounded || lines.empty())
     return lines;
   auto ellipsize = [&](Line& line, bool moreContent) {
@@ -288,7 +384,30 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
       text += dots;
     }
     line.text = text;
-    line.width = std::min(widthOf(text), maxWidth);
+    float textWidth = std::min(widthOf(text), maxWidth);
+    float keptWidth = textWidth;
+    for (auto& att : line.attachments) {
+      if (att.x + att.width > maxWidth + 0.5f)
+        att.clipped = true;
+      else if (att.x + att.width > keptWidth)
+        keptWidth = att.x + att.width;
+    }
+    line.width = keptWidth;
+    // Ellipsized text no longer matches the run segments:
+    // collapse to one segment in the line's dominant style.
+    PaintSegment seg;
+    seg.text = text;
+    seg.width = line.width;
+    seg.fontSize = line.fontSize;
+    seg.bold = line.bold;
+    seg.italic = line.italic;
+    seg.letterSpacing = line.letterSpacing;
+    seg.family = line.family;
+    if (!line.segments.empty()) {
+      seg.color = line.segments.front().color;
+      seg.hasColor = line.segments.front().hasColor;
+    }
+    line.segments = {seg};
   };
   for (size_t i = 0; i < lines.size(); i++)
     ellipsize(lines[i], truncated && i + 1 == lines.size());
@@ -304,10 +423,21 @@ SevynTextLayoutManager::paintLines(
   if (attributedStringBox.getMode() !=
       facebook::react::AttributedStringBox::Mode::Value)
     return result;
-  auto lines =
-      wrapLines(attributedStringBox.getValue(), size.width, paragraphAttributes);
+  const auto& attributed = attributedStringBox.getValue();
+  auto lines = wrapLines(attributed, size.width, paragraphAttributes);
+  // Paragraph alignment (textAlign) rides the fragments'
+  // TextAttributes; the first fragment that names one wins.
+  using Align = facebook::react::TextAlignment;
+  Align align = Align::Natural;
+  for (const auto& fragment : attributed.getFragments()) {
+    if (fragment.textAttributes.alignment) {
+      align = *fragment.textAttributes.alignment;
+      break;
+    }
+  }
   float y = 0;
-  for (const auto& line : lines) {
+  for (size_t li = 0; li < lines.size(); li++) {
+    const auto& line = lines[li];
     PaintLine out;
     out.text = line.text;
     out.y = y;
@@ -315,8 +445,26 @@ SevynTextLayoutManager::paintLines(
     out.height = line.height;
     out.fontSize = line.fontSize;
     out.bold = line.bold;
+    out.italic = line.italic;
     out.letterSpacing = line.letterSpacing;
     out.family = line.family;
+    out.segments = line.segments;
+    out.attachments = line.attachments;
+    float avail = size.width > 0 && !std::isinf(size.width)
+        ? std::max(0.0f, size.width - line.width)
+        : 0;
+    if (align == Align::Center)
+      out.x = avail / 2;
+    else if (align == Align::Right || align == Align::End)
+      out.x = avail;
+    else if (align == Align::Justified && li + 1 < lines.size() &&
+             out.segments.size() > 1 && avail > 0) {
+      float gap = avail / (float)(out.segments.size() - 1);
+      for (size_t si = 1; si < out.segments.size(); si++)
+        out.segments[si].x += gap * (float)si;
+    }
+    for (auto& att : out.attachments)
+      att.x += out.x;
     result.push_back(out);
     y += line.height;
   }
@@ -358,14 +506,49 @@ facebook::react::TextMeasurement SevynTextLayoutManager::measure(
 
     facebook::react::TextMeasurement measurement;
     measurement.size = size;
+    // Attachment frames in fragment order: bottom-aligned in
+    // their line, shifted by the paragraph alignment within the
+    // measured width. Anything not placed (dropped line,
+    // ellipsized past the frame, clamped out) is clipped.
+    int attachmentCount = 0;
+    for (const auto& fragment : attributedString.getFragments())
+      if (fragment.isAttachment())
+        attachmentCount++;
+    measurement.attachments.assign(
+        (size_t)attachmentCount,
+        facebook::react::TextMeasurement::Attachment{
+            .frame = {.origin = {.x = 0, .y = 0},
+                      .size = {.width = 0, .height = 0}},
+            .isClipped = true});
+    using Align = facebook::react::TextAlignment;
+    Align align = Align::Natural;
     for (const auto& fragment : attributedString.getFragments()) {
-      if (fragment.isAttachment()) {
-        measurement.attachments.push_back(
-            facebook::react::TextMeasurement::Attachment{
-                .frame = {.origin = {.x = 0, .y = 0},
-                          .size = {.width = 0, .height = 0}},
-                .isClipped = false});
+      if (fragment.textAttributes.alignment) {
+        align = *fragment.textAttributes.alignment;
+        break;
       }
+    }
+    float lineY = 0;
+    for (const auto& line : lines) {
+      float avail = std::max(0.0f, size.width - line.width);
+      float alignX = 0;
+      if (align == Align::Center)
+        alignX = avail / 2;
+      else if (align == Align::Right || align == Align::End)
+        alignX = avail;
+      for (const auto& att : line.attachments) {
+        if (att.index < 0 || att.index >= attachmentCount)
+          continue;
+        auto& out = measurement.attachments[(size_t)att.index];
+        out.frame.origin.x = alignX + att.x;
+        out.frame.origin.y = lineY + std::max(0.0f, line.height - att.height);
+        out.frame.size.width = att.width;
+        out.frame.size.height = att.height;
+        out.isClipped = att.clipped ||
+            out.frame.origin.x + att.width > size.width + 0.5f ||
+            out.frame.origin.y + att.height > size.height + 0.5f;
+      }
+      lineY += line.height;
     }
     return measurement;
   });

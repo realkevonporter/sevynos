@@ -68,13 +68,46 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
   // metrics layout measured with (size after adjustsFontSizeToFit
   // scaling, weight, family, tracking). Paint and measure must agree
   // or small text overflows its frame.
+  // One styled run inside a line (nested Text): its own font,
+  // colour and decoration, positioned at x within the line.
+  struct PaintSegment {
+    std::string text;
+    float x = 0, width = 0;
+    float fontSize = 0;
+    bool bold = false;
+    bool italic = false;
+    float letterSpacing = 0;
+    std::string family;
+    uint32_t color = 0x000000ff; // 0xRRGGBBAA
+    bool hasColor = false;
+    bool underline = false;
+    bool strikethrough = false;
+    uint32_t decorationColor = 0x000000ff;
+  };
   struct PaintLine {
     std::string text;
     float x = 0, y = 0, width = 0, height = 0;
     float fontSize = 0;
     bool bold = false;
+    bool italic = false;
     float letterSpacing = 0;
     std::string family;
+    std::vector<PaintSegment> segments;
+    // Inline attachments (View/Image children of Text) placed on
+    // this line: index is the attachment ordinal in fragment order
+    // (the order TextMeasurement.attachments expects), x is the
+    // offset within the line. The box is bottom-aligned in the
+    // line, matching the reconciler's inline boxes.
+    struct Attachment {
+      int index = 0;
+      float x = 0, width = 0, height = 0;
+      bool clipped = false;
+    };
+    std::vector<Attachment> attachments;
+    // Attachment ordinals whose lines were dropped by
+    // maximumNumberOfLines truncation (recorded on the last kept
+    // line so measure() can report them clipped).
+    std::vector<int> clippedAttachmentIndices;
   };
   std::vector<PaintLine> paintLines(
       const facebook::react::AttributedStringBox& attributedStringBox,
@@ -116,9 +149,13 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float height = 0;
     float fontSize = 0;
     bool bold = false;
+    bool italic = false;
     bool mono = false;
     float letterSpacing = 0;
     std::string family;
+    std::vector<PaintSegment> segments;
+    std::vector<PaintLine::Attachment> attachments;
+    std::vector<int> clippedAttachmentIndices;
   };
 
   // Greedy word-wrap of the attributed string at maxWidth (<= 0 or

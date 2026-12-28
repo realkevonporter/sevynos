@@ -927,6 +927,130 @@ def main():
     if ai_sock_path.exists():
         os.unlink(ai_sock_path)
 
+    # --- ESP slice 2: rootfs-aware feed selection -------------------
+    # Transition feed (full initramfs + boot + rootfs): the NEW
+    # updater prefers boot+rootfs and never downloads the full
+    # image (the full kind exists for OLD updaters, which ignore
+    # boot/rootfs and install it). Boot-only feed (boot + rootfs + retained
+    # transition initramfs): installs boot as the slot initramfs
+    # plus the rootfs; NEVER downloads the transition artifact.
+    # Boot without rootfs: refused fail-closed.
+    data3 = tmp / "data3"
+    (data3 / "slots" / "A").mkdir(parents=True)
+    (data3 / "slots" / "B").mkdir(parents=True)
+    (data3 / "slot-state.json").write_text(json.dumps(
+        {"active": "A", "good": "A", "attempts": 0,
+         "version": "slice2-1"}, indent=2) + "\n")
+    (data3 / "update-config.json").write_text(json.dumps(
+        {"channel": "nightly", "url": feed_url}, indent=2) + "\n")
+    kern_s2 = fake_image("vmlinuz-s2", "VMLINUZ-S2\n")
+    full_s2 = fake_image("initramfs-s2.cpio.gz", "FULL-S2\n")
+    boot_s2 = fake_image("boot-s2.cpio.gz", "BOOT-S2\n")
+    root_s2 = fake_image("rootfs-s2.cpio.zst", "ROOTFS-S2\n")
+    kern_s3 = fake_image("vmlinuz-s3", "VMLINUZ-S3\n")
+    boot_s3 = fake_image("boot-s3.cpio.gz", "BOOT-S3\n")
+    root_s3 = fake_image("rootfs-s3.cpio.zst", "ROOTFS-S3\n")
+    trans_s3 = fake_image("transition-s3.cpio.gz", "TRANSITION\n")
+    range_base = f"http://127.0.0.1:{port}/range"
+
+    def artifact(kind, f):
+        return {"kind": kind, "url": f"{range_base}/{f.name}",
+                "sha256": sha256_file(f),
+                "sizeBytes": f.stat().st_size}
+
+    def slice2_env(sock_name, slot):
+        return {
+            "SEVYN_UPDATE_SOCK": str(tmp / sock_name),
+            "SEVYN_UPDATE_DATA": str(data3),
+            "SEVYN_UPDATE_TRUSTED_KEYS":
+                str(tmp / "trusted-update-keys.json"),
+            "SEVYN_UPDATE_VERSION_FILE": str(tmp / "os-version"),
+            "SEVYN_UPDATE_TMP": str(tmp / "dl3"),
+            "SEVYN_UPDATE_HEALTH_FILE": str(tmp / "health.log"),
+            "SEVYN_UPDATE_SLOT": slot,
+            "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
+        }
+
+    def wait_pending(daemon):
+        for _ in range(600):
+            if "phase=restart-pending" in daemon.sock("STATUS"):
+                return True
+            time.sleep(0.1)
+        return False
+
+    (tmp / "os-version").write_text("slice2-1\n")
+    d_s2 = Daemon(tmp, slice2_env("update-s2.sock", "A"))
+    check("slice2 daemon starts", d_s2.start())
+    write_feed(server_dir, key_file, "slice2-2", "nightly", [
+        artifact("vmlinuz", kern_s2),
+        artifact("initramfs", full_s2),
+        artifact("boot-initramfs", boot_s2),
+        artifact("rootfs", root_s2),
+    ])
+    server.range_seen.clear()
+    check("slice2 transition APPLY accepted",
+          d_s2.sock("APPLY") == "OK applying slice2-2")
+    check("slice2 transition apply reaches restart-pending",
+          wait_pending(d_s2))
+    check("slice2 transition slot B initramfs is the boot image",
+          (data3 / "slots" / "B" / "initramfs.cpio.gz").read_bytes()
+          == boot_s2.read_bytes())
+    check("slice2 transition slot B rootfs installed",
+          (data3 / "slots" / "B" / "rootfs.cpio.zst").read_bytes()
+          == root_s2.read_bytes())
+    check("slice2 transition never downloads the full image",
+          not any("initramfs-s2" in path
+                  for path, _ in server.range_seen),
+          str(server.range_seen))
+    d_s2.stop()
+
+    (tmp / "os-version").write_text("slice2-2\n")
+    (data3 / "slot-state.json").write_text(json.dumps(
+        {"active": "B", "good": "B", "attempts": 0,
+         "version": "slice2-2"}, indent=2) + "\n")
+    d_s3 = Daemon(tmp, slice2_env("update-s3.sock", "B"))
+    check("slice2 boot-only daemon starts", d_s3.start())
+    write_feed(server_dir, key_file, "slice2-3", "nightly", [
+        artifact("vmlinuz", kern_s3),
+        artifact("boot-initramfs", boot_s3),
+        artifact("rootfs", root_s3),
+        artifact("initramfs", trans_s3),
+    ])
+    server.range_seen.clear()
+    check("slice2 boot-only APPLY accepted",
+          d_s3.sock("APPLY") == "OK applying slice2-3")
+    check("slice2 boot-only apply reaches restart-pending",
+          wait_pending(d_s3))
+    check("slice2 boot-only slot A initramfs is the boot image",
+          (data3 / "slots" / "A" / "initramfs.cpio.gz").read_bytes()
+          == boot_s3.read_bytes())
+    check("slice2 boot-only slot A rootfs installed",
+          (data3 / "slots" / "A" / "rootfs.cpio.zst").read_bytes()
+          == root_s3.read_bytes())
+    check("slice2 boot-only NEVER downloads the transition artifact",
+          not any("transition-s3" in path
+                  for path, _ in server.range_seen),
+          str(server.range_seen))
+    check("slice2 good slot B rootfs untouched by the apply",
+          (data3 / "slots" / "B" / "rootfs.cpio.zst").read_bytes()
+          == root_s2.read_bytes())
+    d_s3.stop()
+
+    (tmp / "os-version").write_text("slice2-3\n")
+    (data3 / "slot-state.json").write_text(json.dumps(
+        {"active": "A", "good": "A", "attempts": 0,
+         "version": "slice2-3"}, indent=2) + "\n")
+    d_s4 = Daemon(tmp, slice2_env("update-s4.sock", "A"))
+    check("slice2 refusal daemon starts", d_s4.start())
+    write_feed(server_dir, key_file, "slice2-4", "nightly", [
+        artifact("vmlinuz", kern_s3),
+        artifact("boot-initramfs", boot_s3),
+    ])
+    reply = d_s4.sock("CHECK")
+    check("slice2 boot without rootfs refused fail-closed",
+          reply.startswith("ERR"), reply)
+    d_s4.stop()
+
     # --- M9 ESP sync + fallback restore ------------------------------
     # The host tests drive esp_sync_files through the
     # SEVYN_UPDATE_ESP_DIR hook (a plain directory): the copy +

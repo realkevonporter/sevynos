@@ -150,6 +150,8 @@ for (const stub of [
   "stub-svg.js",
   "stub-skia.js",
   "stub-expo-blur.js",
+  "stub-expo-updates.js",
+  "unsupported.js",
   "stub-multi-slider.js",
   "expo-font.js",
 ]) {
@@ -236,6 +238,8 @@ function ensureMetroToolchain() {
     "stub-svg.js",
     "stub-skia.js",
     "stub-expo-blur.js",
+    "stub-expo-updates.js",
+    "unsupported.js",
     "stub-multi-slider.js",
     "expo-font.js",
   ]) {

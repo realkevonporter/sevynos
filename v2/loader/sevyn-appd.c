@@ -998,6 +998,35 @@ static int manifest_window(const char *id, int *w, int *h)
     return ok;
 }
 
+/* PWA start URL from the bundle manifest ("pwa": {"startUrl": …},
+ * Add to Dock). The loader validated https + scope at install;
+ * appd re-validates the https shape here so a hand-edited manifest
+ * can never make a launch open an arbitrary scheme. Returns 1 and
+ * fills out when usable. */
+static int manifest_pwa_start_url(const char *id, char *out, size_t cap)
+{
+    jval_t *root = read_manifest(id);
+    if (!root)
+        return 0;
+    int ok = 0;
+    const jval_t *pwa = json_obj_get(root, "pwa");
+    if (pwa && pwa->type == J_OBJ) {
+        const char *start = json_str(json_obj_get(pwa, "startUrl"));
+        if (start && strncmp(start, "https://", 8) == 0 &&
+            strlen(start) > 8 && strlen(start) < cap) {
+            ok = 1;
+            for (const char *q = start; *q; q++)
+                if ((unsigned char)*q <= ' ' || *q == '"' ||
+                    *q == '\\' || *q == 0x7f)
+                    ok = 0;
+            if (ok)
+                snprintf(out, cap, "%s", start);
+        }
+    }
+    json_free(root);
+    return ok;
+}
+
 /* Launch an app. On success returns 0 and the pid is recorded; on
  * failure returns -1 with err set. A single-instance app refuses a
  * second launch; a multi-instance app may launch again. With a
@@ -1025,6 +1054,14 @@ static int launch_app(const char *id, const char *path, int *opened,
         snprintf(err, errcap, "already-running");
         return -1;
     }
+    /* PWA (Add to Dock): a fresh launch with no explicit path
+     * opens the manifest startUrl in its own Browser window. An
+     * already-running PWA keeps the already-running reply above
+     * (the shell focuses it; no navigation reset). */
+    char pwa_url[2048] = "";
+    if ((!path || !path[0]) &&
+        manifest_pwa_start_url(id, pwa_url, sizeof(pwa_url)))
+        path = pwa_url;
     int first = find_app(id) == NULL;
     char perms[512];
     list_line_perms(line, perms, sizeof(perms));
@@ -1079,6 +1116,21 @@ static int launch_app(const char *id, const char *path, int *opened,
     char winw_buf[16], winh_buf[16];
     if (!use_native)
         manifest_window(id, &winw, &winh);
+    /* Phone guest (GF65 2026-12-27): SEVYN_APP_WINDOW_WIDTH/
+     * HEIGHT overrides every launch size so the same bundles
+     * open fullscreen-responsive at 384x832 instead of an
+     * 800x500 desktop window that does not fit the phone
+     * display. Unset on desktop: manifest/default unchanged. */
+    {
+        const char *ew = getenv("SEVYN_APP_WINDOW_WIDTH");
+        const char *eh = getenv("SEVYN_APP_WINDOW_HEIGHT");
+        int pw = ew ? atoi(ew) : 0;
+        int ph = eh ? atoi(eh) : 0;
+        if (pw >= 100 && pw <= 4096 && ph >= 100 && ph <= 4096) {
+            winw = pw;
+            winh = ph;
+        }
+    }
     snprintf(winw_buf, sizeof(winw_buf), "%d", winw);
     snprintf(winh_buf, sizeof(winh_buf), "%d", winh);
     /* Shell component (kind=shell-component + valid slot): the
@@ -1849,6 +1901,34 @@ static void seed_from_pristine(void)
     log_line("APPD seed complete (%zu bundles)", n);
 }
 
+/* Heal app dirs installed before the loader chmod fix: mkdtemp
+ * left them 0700 root, so unprivileged daemons (webd/sevyn-web
+ * reading browser/app.hbc for PWA install) could not traverse
+ * them. Top-level app dirs only; never recurse into app data. */
+static void normalize_app_dir_modes(void)
+{
+    DIR *d = opendir(g_apps_dir);
+    if (!d)
+        return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        char *dir = path_join(g_apps_dir, de->d_name);
+        struct stat st;
+        if (dir && stat(dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+            (st.st_mode & 0777) != 0755) {
+            if (chmod(dir, 0755) == 0)
+                log_line("APPD normalized app dir mode %s", de->d_name);
+            else
+                log_line("APPD chmod %s failed: %s", dir,
+                         strerror(errno));
+        }
+        free(dir);
+    }
+    closedir(d);
+}
+
 /* --- main loop --- */
 
 int main(int argc, char **argv)
@@ -1895,6 +1975,7 @@ int main(int argc, char **argv)
                  "mounted) - installed apps will NOT survive a reboot");
 
     seed_from_pristine();
+    normalize_app_dir_modes();
 
     /* Listen socket. */
     unlink(g_sock_path);

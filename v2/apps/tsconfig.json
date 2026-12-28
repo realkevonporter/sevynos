@@ -11,7 +11,10 @@
     "skipLibCheck": true,
     "strict": true,
     "target": "ES2019",
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "@sevynos/game-engine": ["../.game-engine/ts/engine.ts"]
+    }
   },
   "include": ["src"]
 }

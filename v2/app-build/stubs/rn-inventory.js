@@ -1,0 +1,785 @@
+"use strict";
+// RN conformance inventory (P0, 2026-12-27). Every vendored RN public
+// export and every native spec name MUST be classified here:
+//   real              — SevynOS-side implementation, semantics tested
+//   partial           — works for named subset; limits stated, P1-P3 owns rest
+//   loud-unsupported  — no real implementation; calls must fail loudly
+//                       (ERR_SEVYNOS_UNSUPPORTED), never silent success
+// Unclassified = CI failure (test-rn-inventory.js) and, for turbo
+// modules, getEnforcing throws / get returns null at runtime.
+// Identical copies: v2/app-build/stubs/ + v2/tokrah/shim/ (parity-tested).
+// Update this file in the same PR that changes any surface's status.
+const RN_EXPORTS = {
+  AccessibilityInfo: {
+    status: "real",
+    limits:
+      "Track P: settings queries + events, announce queue (host speak/tts when present, else status+log), screen-reader engine traversal/describe/activate over renderer a11y tree, setAccessibilityFocus/sendAccessibilityEvent reconciler + native specs via registered renderer hooks; Fabric-only surface with no renderer tree warns loud",
+  },
+  ActionSheetIOS: {
+    status: "real",
+    limits:
+      "system dialog options sheet (cancel/destructive/disabled) + share sheet Copy/Open-in-Browser; dismissal reports cancel index; needs cli.exec",
+  },
+  ActivityIndicator: {
+    status: "real",
+    limits:
+      "animated 8-dot spinner size/color/animating/hidesWhenStopped S/R + Fabric descriptor; semantic probes",
+  },
+  Alert: {
+    status: "real",
+    limits:
+      "system dialog window, buttons/prompt/login-password two fields/keyboardType filtering, cancel/onDismiss on window close; needs cli.exec",
+  },
+  Animated: {
+    status: "real",
+    limits:
+      "Track 3: full JS engine (timing/spring/decay vendored formulas, ValueXY/Color, add/subtract/multiply/divide/modulo/diffClamp, event/forkEvent, tracking toValue, parallel stopTogether, loop reset) + Fabric native AnimatedModule; useNativeDriver is JS-driven on reconciler, renderer paints resolved style values",
+  },
+  AppRegistry: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  AppState: {
+    status: "real",
+    limits:
+      "currentState + change/focus/blur from windowState/shell.focusedApp poll 250ms, memoryWarning from host counter; focus distinction needs status.read",
+  },
+  Appearance: {
+    status: "real",
+    limits:
+      "override + system scheme (host colorScheme/settings mode), change listeners on override and polled system flips, Fabric native module forwards appearanceChanged",
+  },
+  AssetRegistry: {
+    status: "real",
+    limits:
+      "Track 3: registerAsset/getAssetByID 1-based Metro ids (+ register/getByID aliases), conformance-tested",
+  },
+  BackHandler: {
+    status: "real",
+    limits:
+      "handler stack reverse-order, exitApp=Sevyn.closeApp, Escape dispatch in renderer / host onBackPress",
+  },
+  Button: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  Clipboard: {
+    status: "real",
+    limits:
+      "host TextClipboard/Wayland selection (F+S); S off-host in-process with loud warning; image clipboard loud-unsupported",
+  },
+  DevMenu: {
+    status: "real",
+    limits:
+      "registered menu items presented in system dialog, chosen handler runs; loud without host",
+  },
+  DevSettings: {
+    status: "partial",
+    limits:
+      "addMenuItem registry + DevMenu dialog invokes handlers, onFastRefresh status; reload loud without host reload verb",
+  },
+  DeviceEventEmitter: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  DeviceInfo: {
+    status: "real",
+    limits:
+      "Track 3: getConstants live Dimensions window/screen from host, conformance-tested",
+  },
+  Dimensions: {
+    status: "real",
+    limits:
+      "Track 3: window/screen host metrics, set() with physical-pixel conversion, change events (250ms host poll while subscribed, first set silent), unknown dim/event throws",
+  },
+  DrawerLayoutAndroid: {
+    status: "real",
+    limits:
+      "ref open/close, edge-swipe gesture with slide/state callbacks, scrim, position/width, drawerLockMode, keyboardDismissMode on-drag, statusBarBackgroundColor",
+  },
+  DynamicColorIOS: {
+    status: "real",
+    limits:
+      "vendored {dynamic:{light,dark,highContrastLight,highContrastDark}} marker; paint-time resolution in reconciler renderer (flattenStyle + scheme-flip re-present) and Fabric (SevynOS PlatformColorParser sentinel table + mount resolution + scheme-flip re-present); high-contrast from accessibilityHighContrast setting; fallback chain HC/scheme/other-scheme",
+  },
+  Easing: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  EventEmitter: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  FlatList: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  I18nManager: {
+    status: "real",
+    limits:
+      "Track R: RTL state from force/allow + OS language, constants truthful, i18n.rtl/swap published; reconciler Yoga root RTL + start/end edges + per-node direction, Fabric surface LayoutDirection RTL",
+  },
+  Image: {
+    status: "real",
+    limits:
+      "Track R: R+F load cycle onLoadStart/onProgress/onLoad/onError/onLoadEnd, default/loading sources, remote+data paint via disk cache with source headers, numeric Metro assets via AssetRegistry, getSizeWithHeaders/prefetch/queryCache; live SHM sources fire load cycle; tint/blur CPU+GPU",
+  },
+  ImageBackground: {
+    status: "real",
+    limits:
+      "Track R: forwards source/defaultSource/load events/resizeMode/headers to Image (remote/data/numeric paint), children over image",
+  },
+  InputAccessoryView: {
+    status: "real",
+    limits:
+      "toolbar above keyboard while visible, nativeID association honoured when keyboard signal names focused input",
+  },
+  InteractionManager: {
+    status: "real",
+    limits:
+      "Track 3: handle queue, runAfterInteractions function/generator tasks, cancel, deadline, interactionStart/Complete listeners (vendored 0.88 removed it; classic semantics kept)",
+  },
+  Keyboard: {
+    status: "real",
+    limits:
+      "will/did show/hide/changeFrame from host keyboard signal poll, dismiss/metrics/isVisible, scheduleLayoutAnimation via LayoutAnimation",
+  },
+  KeyboardAvoidingView: {
+    status: "real",
+    limits:
+      "padding/height/position by frame-relative keyboard overlap (layout frame vs keyboard screenY), keyboardVerticalOffset, enabled, contentContainerStyle for position",
+  },
+  LayoutAnimation: {
+    status: "real",
+    limits:
+      "Track R S: renderer glide/fade/scale next-layout incl. delete ghost paint + create/update scale, onEnd guaranteed; F vendor FabricUIManager onEnd race-guaranteed, visual GF65-unproven",
+  },
+  Linking: {
+    status: "real",
+    limits:
+      "P1: sevyn open registry on Fabric + shim; url events/initial URL poll 3s; needs cli.exec on host; sendIntent rejects Unsupported (iOS semantics)",
+  },
+  LogBox: {
+    status: "real",
+    limits:
+      "ignore patterns/all, console install filter with uninstall restoring console, addLog/addConsoleLog/addException/clearAllLogs store",
+  },
+  Modal: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  NativeAppEventEmitter: {
+    status: "real",
+    limits:
+      "Track 3: shared device-event bus (addListener/once/emit/removeAllListeners/listenerCount), same bus NativeEventEmitter subscribes to",
+  },
+  NativeComponentRegistry: {
+    status: "partial",
+    limits:
+      "P3 S: descriptor registry, hosted components render, unknown throws loud; F: vendored registry",
+  },
+  NativeEventEmitter: {
+    status: "real",
+    limits:
+      "Track 3: native counting surface forwarded, shared-bus delivery, once/removeAllListeners/listenerCount, non-null module without addListener/removeListeners throws",
+  },
+  NativeModules: {
+    status: "partial",
+    limits:
+      "Track U: special modules real, has/ownKeys/getOwnPropertyDescriptor truthful for specials only; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — deliberate load-crash avoidance, named divergence",
+  },
+  Networking: {
+    status: "partial",
+    limits:
+      "Track U: RCTNetworking sendRequest/abort/events over env XHR, staged progress, final redirect URL, RFC6265 cookie jar (domain/path/expires/secure/httpOnly, clearCookies real, credentials-gated); limits: headers+incremental text arrive at transfer completion (CLI delivers together), blob response/body loud (no native blob store)",
+  },
+  PanResponder: {
+    status: "real",
+    limits:
+      "Track 3: gesture-state machine, multi-touch centroid dx/dy/moveX/moveY, vx/vy px/ms, start/end, termination negotiation (renderer asks before ScrollView steal or move-claim steal, reject on refusal)",
+  },
+  PermissionsAndroid: {
+    status: "partial",
+    limits:
+      "P3: Android names map to manifest grants (camera/microphone/location/notifications/photos/bluetooth/calendar/contacts), unmapped denied; no runtime prompt, request resolves manifest truth",
+  },
+  PixelRatio: {
+    status: "real",
+    limits:
+      "Track 3: get/getFontScale/getPixelSizeForLayoutSize/roundToNearestPixel from live host scale/fontScale",
+  },
+  Platform: {
+    status: "partial",
+    limits:
+      "Track U audit: OS sevyn, select sevyn/native/default/ios/android precedence, constants shape, isPad/isTV/isVision/isMacCatalyst/isTesting/isDisableAnimations; blocker: OS is not ios/android, direct OS-branching libraries need sevyn/select support",
+  },
+  PlatformColor: {
+    status: "real",
+    limits:
+      "vendored {semantic:[names],fallback?} marker; expanded SevynOS system color table + @android:color names identical in JS resolver, reconciler renderer, and Fabric parser; variadic fallback list + {fallback} arg; paint-time scheme resolution both renderers; unknown name loud at call time",
+  },
+  Pressable: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  ProgressBarAndroid: {
+    status: "real",
+    limits:
+      "styleAttr Horizontal bar + Normal/Small/Large/Inverse circular, determinate/indeterminate, animating, accessibilityValue",
+  },
+  PushNotificationIOS: {
+    status: "real",
+    limits:
+      "Track P: local + scheduled persisted/re-armed, cancel, Dock badge, CLI permissions; remote registration mints persisted per-app device token (sevyn notify register, 0600 registry), register/registrationError events, delivery via sevyn notify push --token to banner + remote event queue (poll/dedupe, initial notification), abandon unregisters; no external APNs/FCM relay yet (sevyn notify relay reports none)",
+  },
+  ReactNativeVersion: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  RefreshControl: {
+    status: "real",
+    limits:
+      "P1 S/R + Fabric descriptor (PullToRefreshView/AndroidSwipeRefreshLayout): pull-past-64 fires onRefresh once, rubber-band resistance past threshold, release spring, refreshing header hold then spring closed, header spinner/title, setNativeRefreshing",
+  },
+  RootTagContext: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  SafeAreaView: {
+    status: "real",
+    limits:
+      "host insets live-polled in SafeAreaView, edges array/object additive/maximum/off, padding/margin; provider/hooks live subscription; Fabric vendored descriptor + mount pads children by host-published insets (window mode, env override for probe)",
+  },
+  ScrollView: {
+    status: "real",
+    limits:
+      "paging/snapToInterval/snapToOffsets + momentum physics (burst velocity, decelerationRate projection, snap glide, edge bounce) in R and Fabric; semantic probes in conformance tests",
+  },
+  SectionList: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  Settings: {
+    status: "real",
+    limits:
+      "get/set/watchKeys/clearWatch persisted in app files dir (rn-settings.json) + host settingsSet when present",
+  },
+  Share: {
+    status: "real",
+    limits:
+      "system share dialog Copy/Open-in-Browser, Promise sharedAction/dismissedAction, excludedActivityTypes honoured; needs cli.exec, off-host rejects",
+  },
+  StatusBar: {
+    status: "real",
+    limits:
+      "stack push/pop/replace, setBarStyle/setBackgroundColor/setHidden animated params, translucent, networkActivity, currentHeight, Sevyn.setStatus forwarded, phone shell consumes hidden/backgroundColor/barStyle/translucent",
+  },
+  StyleSheet: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  Switch: {
+    status: "real",
+    limits:
+      "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor, tap and drag-to-toggle (midpoint/flick settle, fires once on change) + onChange {value,target}, setValue correction",
+  },
+  Systrace: {
+    status: "real",
+    limits:
+      "in-memory trace ring begin/end/async/counter/trace/measure/measureAsync + dump",
+  },
+  Text: {
+    status: "real",
+    limits:
+      "nested runs per-run paint, textAlign center/right/justify R+Fabric Paragraph, synthetic-oblique italic R+F, inline View/Image attachments R+F",
+  },
+  TextInput: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  ToastAndroid: {
+    status: "real",
+    limits:
+      "Track R: shell toast pill (desktop+phone ToastOverlay) positioned by gravity TOP/CENTER/BOTTOM + offsets, SHORT/LONG duration, transient — never notification inbox",
+  },
+  Touchable: {
+    status: "partial",
+    limits:
+      "Track 3: Mixin over Pressability (touchableHandlePress/LongPress/ActivePressIn/Out, delay constants); blocker: vendored mixin press-rect tracking and responder-grant hooks not reproduced",
+  },
+  TouchableHighlight: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  TouchableNativeFeedback: {
+    status: "real",
+    limits:
+      "Track 3: Pressable + JS ripple overlay at press point, Ripple/SelectableBackground/Borderless, useForeground above children, canUseNativeForeground true; ripple is a JS overlay, not a native drawable",
+  },
+  TouchableOpacity: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  TouchableWithoutFeedback: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  TurboModuleRegistry: {
+    status: "partial",
+    limits:
+      "Track U: get null for unclassified/optional-absent, getEnforcing throws for unclassified and classified loud-unsupported naming inventory; divergence: classified partial without a provider returns loud proxy instead of throwing (load-crash avoidance)",
+  },
+  UIManager: {
+    status: "real",
+    limits:
+      "Track U: measure family, view-manager config/constants, JS responder, layout-animation, focus/blur, paper createView/updateView/setChildren/manageChildren/lazilyLoadView against real renderer tree (paints/measures), sendAccessibilityEvent focus/click sink",
+  },
+  UTFSequence: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  Vibration: {
+    status: "real",
+    limits:
+      "host Sevyn.vibrate or permitted gamepad rumble, pattern scheduling + cancel stops rumble, capability preflight; hardware without a motor warns loudly (delivery is hardware-dependent)",
+  },
+  View: {
+    status: "real",
+    limits:
+      "border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects clipped to corner radii R+F), shadow/elevation/boxShadow layered alpha + inset rings, per-corner radii R+F",
+  },
+  VirtualViewMode: {
+    status: "real",
+    limits:
+      "Visible=0 Prerender=1 Hidden=2 frozen, matches VirtualView onModeChange modes",
+  },
+  VirtualizedList: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  VirtualizedSectionList: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  codegenNativeCommands: {
+    status: "partial",
+    limits:
+      "P3 S: dispatch to hosted instance/renderer command handler, unknown loud; F: vendored dispatchCommand",
+  },
+  codegenNativeComponent: {
+    status: "partial",
+    limits:
+      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView viewport modes Visible/Prerender/Hidden from layout rect vs window (children unmount when Hidden), LayoutConformance strict/compatibility switched, named text effects loud; F: vendored requireNativeComponent + SevynOS Fabric descriptors for Switch/Activity/Refresh/Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView(+Experimental) with mount paint/events/commands (drawer open/close animation + slide/state/open/close events, progress determinate/indeterminate paint, overlay highlight commands, VirtualView mode evaluation vs surface); Fabric drawer edge-swipe gesture not wired (commands only), ProgressBar no intrinsic size (style size required)",
+  },
+  experimental_LayoutConformance: {
+    status: "real",
+    limits: "strict display:contents, compatibility real box, unknown mode loud",
+  },
+  findNodeHandle: {
+    status: "real",
+    limits:
+      "yogaId/nativeTag/tag/ref.current resolution, number passthrough, null otherwise",
+  },
+  processColor: {
+    status: "real",
+    limits: "hex/rgb/rgba to ARGB int; unparseable loud",
+  },
+  registerCallableModule: {
+    status: "real",
+    limits:
+      "Track 3: bridgeless RN$registerCallableModule forwarding + local lazy registry, factory resolved once",
+  },
+  requireNativeComponent: {
+    status: "partial",
+    limits:
+      "S: same hosted/loud registry as codegenNativeComponent; F: vendored requireNativeComponent",
+  },
+  unstable_DEFAULT_INITIAL_NUM_TO_RENDER: {
+    status: "real",
+    limits: "vendored constant 7, shared rn-virtual.js both copies",
+  },
+  unstable_VirtualArray: {
+    status: "real",
+    limits:
+      "copied-array VirtualCollection {size, at}, RangeError out of bounds, input mutation isolated",
+  },
+  unstable_VirtualColumn: {
+    status: "real",
+    limits:
+      "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
+  },
+  unstable_VirtualColumnGenerator: {
+    status: "real",
+    limits:
+      "initial 7, spacer height window/7 fallback, next() fill/item-size from DOM siblings or measured item layout",
+  },
+  unstable_VirtualRow: {
+    status: "real",
+    limits:
+      "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
+  },
+  unstable_createVirtualCollectionView: {
+    status: "real",
+    limits:
+      "layout+generator contract, item memoization by identity, spacer refinement, Hidden ignored; pagination via spacer window-rect poll",
+  },
+  unstable_getScrollParent: {
+    status: "real",
+    limits:
+      "nearest ScrollView ancestor incl. self over reconciler {type,parent} and DOM {nodeName,parentElement} shapes, null at root",
+  },
+  unstable_NativeText: {
+    status: "real",
+    limits: "Track R: host Text component export",
+  },
+  unstable_NativeView: {
+    status: "real",
+    limits: "Track R: host View component export",
+  },
+  unstable_TextAncestorContext: {
+    status: "real",
+    limits: "Track R: React context default false, displayName TextAncestorContext",
+  },
+  unstable_VirtualView: {
+    status: "real",
+    limits: "Track R: codegen VirtualView native component (hosted descriptor)",
+  },
+  useAnimatedColor: {
+    status: "real",
+    limits: "Track 3: stable Animated.Color per component, stopAnimation on unmount",
+  },
+  useAnimatedValue: {
+    status: "real",
+    limits: "Track 3: stable Animated.Value per component, stopAnimation on unmount",
+  },
+  useAnimatedValueXY: {
+    status: "real",
+    limits: "Track 3: stable Animated.ValueXY per component, stopAnimation on unmount",
+  },
+  useColorScheme: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  usePressability: {
+    status: "partial",
+    limits:
+      "Track 3: Pressability state machine (delayPressIn/Out, minPressDuration, long press, terminate, cancelable); limits: press-rect move-out deactivation needs renderer coordinates, hover/focus handlers no-op",
+  },
+  useWindowDimensions: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+};
+
+// optional: true = the vendored spec is only ever reached via
+// TurboModuleRegistry.get() (never getEnforcing); get() returns
+// null for it unless host/special provides it, so vendor null
+// fallbacks run. KeyboardObserver is optional in the vendor but
+// provided for real (vendored Keyboard assumes it on 'ios').
+const TURBO_SPECS = {
+  AppState: {
+    status: "real",
+    limits:
+      "windowState/shell.focusedApp poll emits appStateDidChange/FocusChange + memoryWarning counter",
+  },
+  Appearance: {
+    optional: true,
+    status: "real",
+    limits:
+      "shared appearance state, override + system scheme polling, appearanceChanged forwarded to device emitter",
+  },
+  CPUTimeCxx: {
+    status: "loud-unsupported",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  Clipboard: { status: "real", limits: "host TextClipboard/Wayland selection" },
+  DevMenu: {
+    status: "real",
+    limits: "menu registry presented in system dialog, chosen handler runs",
+  },
+  DevSettings: {
+    status: "partial",
+    limits: "real addMenuItem registry; reload via host verb or loud",
+  },
+  DeviceInfo: {
+    status: "real",
+    limits: "Track 3: getConstants live Dimensions window/screen",
+  },
+  ExceptionsManager: {
+    status: "real",
+    limits:
+      "reportException/reportFatal/reportSoft log message+stack via Sevyn.log; dismissRedbox no-op (no redbox surface)",
+  },
+  FileReaderModule: {
+    status: "real",
+    limits:
+      "readAsDataURL/readAsText over env Blob _bytes/arrayBuffer/text/base64 + utf8/utf16/latin1 decode; bare native blobId rejects loud (no native blob store)",
+  },
+  ImageEditingManager: {
+    status: "partial",
+    limits:
+      "cropImage PNG decode/crop/displaySize resize/re-encode via stub-skia codec, result in image store; non-PNG/interlaced/16-bit and non-data/store/http uris error via callback",
+  },
+  ImageLoader: {
+    status: "real",
+    limits:
+      "Track R: getSize/getSizeWithHeaders/prefetchImage/queryCache over SevynImageManager + reconciler probe; headers forwarded to host fetch (validated, cross-origin redirect strips Authorization/Cookie), remote/data warm header-keyed disk cache",
+  },
+  ImageStoreManager: {
+    status: "real",
+    limits:
+      "in-memory addImageFromBase64/getBase64ForTag/hasImageForTag/removeImageForTag, data: uri passthrough, unknown tag error callback",
+  },
+  NativeAnimatedModule: {
+    optional: true,
+    status: "real",
+    limits: "host AnimatedModule passthrough",
+  },
+  NativeDeviceInfo: {
+    status: "real",
+    limits: "Track 3: alias of DeviceInfo, live Dimensions constants",
+  },
+  NativeDOMCxx: {
+    optional: true,
+    status: "partial",
+    limits:
+      "Track 3: host NativeDOM JSI passthrough shape-validated; absent off-host (optional get null), no JS DOM implementation",
+  },
+  NativeFantomCxx: { status: "loud-unsupported", limits: "test-only" },
+  NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only" },
+  NativeIdleCallbacksCxx: {
+    status: "partial",
+    limits:
+      "Track 3: requestIdleCallback/cancel with IdleDeadline shape and timeout; blocker: no host idle signal, runs next macrotask with 50ms budget",
+  },
+  NativeMicrotasksCxx: {
+    status: "partial",
+    limits:
+      "Track 3: setTimeout(0) always, never delegates to global queueMicrotask (setUpTimers polyfills the global from this module — delegation recursed unboundedly, Tokrah build46 black window); blocker: macrotask ordering without host microtask queue",
+  },
+  NativePerformanceCxx: {
+    status: "partial",
+    limits:
+      "now/timeOrigin/reportMark/reportMeasure/getMarkTime/clearMarks/clearMeasures/entries/observers real (mark+measure); event/longtask/resource entries, event counts and memory info have no host source (supported types [mark,measure], empty counts/memory), ms resolution",
+  },
+  NativePermissionsAndroid: {
+    status: "partial",
+    limits: "P3: manifest-grant mapping, unmapped denied, no runtime prompt",
+  },
+  NativeReactNativeFeatureFlagsCxx: {
+    optional: true,
+    status: "partial",
+    limits:
+      "Track 3: host flags passthrough; off-host cxxNativeAnimatedEnabled/useSharedAnimatedBackend answer, other flags absent so vendored JS defaults run",
+  },
+  Networking: {
+    status: "partial",
+    limits:
+      "Track U: spec sendRequest(query,callback)/abort/clearCookies/counting over env XHR, progress + final URL + cookie jar; limits: headers at completion, blob loud",
+  },
+  PermissionsAndroid: {
+    optional: true,
+    status: "partial",
+    limits: "P3: manifest-grant mapping, unmapped denied, no runtime prompt",
+  },
+  PlatformConstants: {
+    status: "real",
+    limits:
+      "Track 3: full PlatformConstants shape from host (osVersion/systemName/interfaceIdiom/reactNativeVersion)",
+  },
+  SampleTurboModule: { status: "loud-unsupported", limits: "sample only" },
+  SegmentFetcher: {
+    status: "partial",
+    limits:
+      "load-safe spec; fetchSegment/getSegment callback ERR_SEVYNOS_UNSUPPORTED (no segment server/split bundles on SevynOS), never fake success",
+  },
+  SettingsManager: {
+    status: "partial",
+    limits:
+      "provided: getConstants settings from persisted store, setValues/deleteValues; no native defaults database",
+  },
+  SevynMaps: {
+    status: "partial",
+    limits:
+      "Track 3: host maps commands module passthrough shape-validated; absent off-host loud proxy, no JS maps implementation",
+  },
+  SourceCode: {
+    status: "real",
+    limits:
+      "getConstants scriptURL host bundle URL or sevyn://bundle/app.hbc (non-http, no dev server; resolveAssetSource uses AssetRegistry)",
+  },
+  StatusBarManager: {
+    status: "partial",
+    limits:
+      "paint: JS StatusBar stack/setStatus + phone shell consumption; no Fabric native module",
+  },
+  ToastAndroid: {
+    status: "real",
+    limits:
+      "Track R: shell toast pill positioned by gravity + offsets, SHORT/LONG, transient",
+  },
+  UIManager: {
+    status: "real",
+    limits:
+      "Track U: same factory as JS UIManager incl. paper mount APIs and accessibility-event sink",
+  },
+  Vibration: {
+    status: "real",
+    limits: "Track R: host vibrate / gamepad rumble / loud warning; pattern + cancel",
+  },
+  WebSocketModule: {
+    status: "real",
+    limits: "real implementation; semantic probes in conformance tests",
+  },
+  AccessibilityInfo: {
+    optional: true,
+    status: "real",
+    limits:
+      "Track P: settings queries, announce, recommended timeout, setAccessibilityFocus via registered renderer hooks (loud with no renderer tree)",
+  },
+  AccessibilityManager: {
+    optional: true,
+    status: "real",
+    limits:
+      "Track P: state queries, announce + options, setAccessibilityFocus via registered renderer hooks, content-size multipliers stored/read back",
+  },
+  ActionSheetManager: {
+    optional: true,
+    status: "real",
+    limits: "share + action sheet via system dialog; needs cli.exec",
+  },
+  AlertManager: {
+    optional: true,
+    status: "real",
+    limits:
+      "alertWithArgs via system dialog, callback index/value, login-password/keyboardType; needs cli.exec",
+  },
+  BlobModule: {
+    optional: true,
+    status: "loud-unsupported",
+    limits:
+      "env Blob/File are JS; native blob store absent, optional get returns null (BlobManager.isAvailable false)",
+  },
+  DevLoadingView: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev-only; optional get returns null",
+  },
+  DeviceEventManager: {
+    optional: true,
+    status: "partial",
+    limits: "P3: invokeDefaultBackPressHandler exits via Sevyn.closeApp",
+  },
+  DialogManagerAndroid: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "Android dialog absent; optional get returns null",
+  },
+  FrameRateLogger: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev perf logger absent; optional get returns null",
+  },
+  HeadlessJsTaskSupport: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "no headless tasks; optional get returns null",
+  },
+  I18nManager: {
+    optional: true,
+    status: "real",
+    limits:
+      "Track R: RTL constants + i18n.rtl publish; Yoga root RTL + Fabric LayoutDirection RTL",
+  },
+  IntentAndroid: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "Android intents absent; optional get returns null",
+  },
+  JSCHeapCapture: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev-only; optional get returns null",
+  },
+  LinkingManager: {
+    optional: true,
+    status: "real",
+    limits:
+      "P1: sevyn open registry, Promise shapes + url events poll 3s; needs cli.exec",
+  },
+  LogBox: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev-only; optional get returns null",
+  },
+  NativeAnimatedTurboModule: {
+    optional: true,
+    status: "loud-unsupported",
+    limits:
+      "host provides NativeAnimatedModule, not the turbo variant; optional get returns null",
+  },
+  NativeIntersectionObserverCxx: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "no host observer; optional get returns null",
+  },
+  NativeMutationObserverCxx: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "no host observer; optional get returns null",
+  },
+  NativeResizeObserverCxx: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "no host observer; optional get returns null",
+  },
+  NativeViewTransitionCxx: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "no host view transitions; optional get returns null",
+  },
+  PushNotificationManager: {
+    optional: true,
+    status: "real",
+    limits:
+      "Track P: local/schedule/badge + remote device-token registration/delivery via on-device push registry; no external relay yet",
+  },
+  ReactDevToolsRuntimeSettingsModule: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev-only; optional get returns null",
+  },
+  ReactDevToolsSettingsManager: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev-only; optional get returns null",
+  },
+  RedBox: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "dev-only; optional get returns null",
+  },
+  ShareModule: {
+    optional: true,
+    status: "real",
+    limits: "share via system dialog Copy/Open-in-Browser; needs cli.exec",
+  },
+  SoundManager: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "no host sound manager module; optional get returns null",
+  },
+  Timing: {
+    optional: true,
+    status: "loud-unsupported",
+    limits: "env timers are JS; native timing absent, optional get returns null",
+  },
+  KeyboardObserver: {
+    optional: true,
+    status: "partial",
+    limits:
+      "real addListener/removeListeners module; events poll host keyboard signal 250ms, Will fires with Did (no host will phase), changeFrame fires on show/hide/height change",
+  },
+};
+
+module.exports = { RN_EXPORTS, TURBO_SPECS };

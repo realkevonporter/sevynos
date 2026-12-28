@@ -191,6 +191,20 @@ bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
   return true;
 }
 
+std::optional<size_t> SevynSchedulerDelegate::textInputLineMove(
+    facebook::react::Tag tag, size_t cursorCp, int deltaLines) const {
+  if (!mount_)
+    return std::nullopt;
+  return mount_->textInputLineMove(tag, cursorCp, deltaLines);
+}
+
+std::optional<size_t> SevynSchedulerDelegate::textInputOffsetAtPoint(
+    facebook::react::Tag tag, float x, float y) const {
+  if (!mount_)
+    return std::nullopt;
+  return mount_->textInputOffsetAtPoint(tag, x, y);
+}
+
 bool SevynSchedulerDelegate::scrollToTag(
     facebook::react::Tag tag, float x, float y, bool animated) {
   if (!mount_ || !mount_->scrollToTag(tag, x, y, animated))
@@ -215,8 +229,72 @@ bool SevynSchedulerDelegate::requestCloseTopModal() {
   return mount_ && mount_->requestCloseTopModal();
 }
 void SevynSchedulerDelegate::tickScrollEvents() {
+  if (mount_ && mount_->tickScrollEvents())
+    represent();
+}
+bool SevynSchedulerDelegate::switchTap(facebook::react::Tag tag) {
+  if (!mount_ || !mount_->switchTap(tag))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::switchDrag(
+    facebook::react::Tag tag, int phase, float x) {
+  if (!mount_ || !mount_->switchDrag(tag, phase, x))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::setSwitchNativeValue(
+    facebook::react::Tag tag, bool value) {
+  if (!mount_ || !mount_->setSwitchNativeValue(tag, value))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::setNativeRefreshing(
+    facebook::react::Tag tag, bool refreshing) {
+  if (!mount_ || !mount_->setNativeRefreshing(tag, refreshing))
+    return false;
+  represent();
+  return true;
+}
+void SevynSchedulerDelegate::tickControls() {
+  if (!mount_)
+    return;
+  bool dirty = mount_->tickControls();
+  // Paint-time colour: a scheme flip recolours dynamic colours
+  // with no JS commit — re-present the retained tree.
+  if (mount_->tickColorScheme())
+    dirty = true;
+  if (dirty)
+    represent();
+}
+bool SevynSchedulerDelegate::setDrawerOpen(
+    facebook::react::Tag tag, bool open) {
+  if (!mount_ || !mount_->setDrawerOpen(tag, open))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::setOverlayHighlights(
+    facebook::react::Tag tag, std::vector<SevynMount::OverlayRect> rects) {
+  if (!mount_ || !mount_->setOverlayHighlights(tag, std::move(rects)))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::clearOverlayHighlights(
+    facebook::react::Tag tag) {
+  if (!mount_ || !mount_->clearOverlayHighlights(tag))
+    return false;
+  represent();
+  return true;
+}
+void SevynSchedulerDelegate::setSafeAreaInsets(
+    float top, float right, float bottom, float left) {
   if (mount_)
-    mount_->tickScrollEvents();
+    mount_->setSafeAreaInsets(top, right, bottom, left);
 }
 
 facebook::react::Tag SevynSchedulerDelegate::hitTest(float x, float y) const {

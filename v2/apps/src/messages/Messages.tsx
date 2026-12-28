@@ -42,17 +42,15 @@
 //     "Couldn't decrypt — key unavailable". When the new
 //     commsd fields are absent the bubble falls back to the
 //     old string (the fields landed in PR #477).
-//   - Sign-in WebView: the Fabric runtime has no WebView
-//     component (no descriptor in sevyn-fabric.cc, no WebView
-//     export in the vendored react-native 0.88) — the reconciler
-//     WebView cannot mount under Fabric (see VERIFICATION.md
-//     for the exact failure). The Sevyn ID flow therefore uses
-//     its own designed backup: the driver opens the authorize
-//     URL in the Browser app (`sevyn browser open`) and the
-//     tabs poll captures the redirect, exactly as the driver
-//     was written to do (sevyn-id-flow.ts pollTabs). Same
-//     driver, same begin/exchange, same PKCE; the app never
-//     sees the password. The Matrix fallback is unchanged.
+//   - Sign-in surface: the driver opens the authorize URL as a
+//     PRIVATE tab in the SevynOS Browser (WPE/sevyn-webd, via
+//     `sevyn web open-tab --private` — the old Chromium popup is
+//     gone, no fallback) and polls that tab only for the
+//     redirect; this screen just presents the Browser window
+//     (Sevyn.launchApp("browser"), no URL — the tab is already
+//     active). Same driver, same begin/exchange, same PKCE; the
+//     app never sees the password. Cancel closes the private
+//     tab. The Matrix fallback is unchanged.
 //
 // 1.3.0 (2026-12-22): attachments + voice notes + emoji picker.
 // Attach opens a file-browser sheet over `sevyn files list` and
@@ -1186,37 +1184,40 @@ function SevynIdLogin(props: {
     return flowRef.current;
   }
 
-  // Stop the tabs poll on unmount (the login screen goes away
-  // once the flow reaches "done" — a running poll would keep
-  // calling `sevyn browser tabs` behind the conversations list).
+  // Stop the flow on unmount (the login screen goes away once
+  // the flow reaches "done" — a running poll would keep calling
+  // `sevyn web tabs` behind the conversations list, and a
+  // still-loading flow's private auth tab must not be left).
   React.useEffect(() => {
     return () => {
       flowRef.current?.stop();
     };
   }, []);
 
-  // No WebView under Fabric (see the file header): when the flow
-  // reaches "loading" the authorize URL opens in the Browser app
-  // instead, and the driver's own tabs poll captures the redirect
-  // — the backup the driver was written with. `browser open`
-  // launches Chromium when needed; the exchange still runs in
-  // the daemon, and the app still never sees the password.
+  // Present the Browser window once the flow is waiting: the
+  // driver already opened the authorize page as the active
+  // private WPE tab, so this only raises/creates the window.
+  // No URL is passed — that would navigate a normal tab, and
+  // the authorize URL must never ride a launch path.
   React.useEffect(() => {
     if (flowState !== "loading" || !authorizeUrl) return;
     if (openedUrlRef.current === authorizeUrl) return;
     openedUrlRef.current = authorizeUrl;
-    void (async () => {
-      const { code } = await runCliAsync("sevyn browser open " + q(authorizeUrl));
-      if (code !== 0) {
-        props.setError(
-          "Could not open the sign-in page — try again, or log in with Matrix below.",
-        );
-        getFlow().stop();
-        setFlowState("idle");
-        setAuthorizeUrl("");
-        openedUrlRef.current = "";
-      }
-    })();
+    let ok = false;
+    try {
+      ok = Sevyn.launchApp("browser");
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      props.setError(
+        "Could not open the sign-in page — try again, or log in with Matrix below.",
+      );
+      getFlow().stop();
+      setFlowState("idle");
+      setAuthorizeUrl("");
+      openedUrlRef.current = "";
+    }
     // The flow object is stable for the component lifetime; the
     // effect re-runs only when the loading URL changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1241,7 +1242,7 @@ function SevynIdLogin(props: {
         <Text style={S.section}>SIGN IN WITH SEVYN ID</Text>
         <View style={[S.card, S.authCard]}>
           <Text style={S.body}>
-            Signing in with your Sevyn ID — the sign-in page opened in the Browser. Use
+            Signing in with your Sevyn ID — the sign-in page opened in the Browser as a private tab. Use
             your Sevyn ID email and password there; the app never sees them. When sign-in
             completes you will return here.
           </Text>

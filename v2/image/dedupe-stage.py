@@ -40,7 +40,7 @@ import os
 import sys
 import tempfile
 
-MIN_SIZE = 64 * 1024
+MIN_SIZE = 16 * 1024  # ESP slice 2: was 64 KiB; smaller duplicates (JS in overlapping node_modules) also ride twice
 
 # Relative path prefixes that must stay real files.
 PROTECTED_PREFIXES = (

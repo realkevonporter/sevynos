@@ -102,6 +102,7 @@ struct DrawOp {
     LiveVideoImage,
     MapFrame,
     WebFrame,
+    GameFrame,
     BackdropBlur
   };
   Kind kind = Kind::Rect;
@@ -118,9 +119,25 @@ struct DrawOp {
   // ignores it. Painters clamp it to half the smaller side, so an
   // oversized radius (borderRadius: 999 on a 40px avatar, already
   // clamped by Fabric's ensureNoOverlap) can never invert the SDF.
-  // Per-corner radii are not carried yet: the mount collapses to
-  // the top-left corner (see sevyn-mount.cc).
   float radius = 0;
+  // Per-corner radii (P1): topLeft, topRight, bottomRight,
+  // bottomLeft. -1 = use the uniform radius above (legacy ops);
+  // producers that know per-corner values set all four, and
+  // radius carries the max for older consumers. Painters clamp
+  // each corner to half the smaller side.
+  float radii[4] = {-1, -1, -1, -1};
+  float cornerRadius(int i) const {
+    return radii[i] >= 0 ? radii[i] : radius;
+  }
+  bool hasPerCornerRadii() const {
+    return radii[0] >= 0 || radii[1] >= 0 || radii[2] >= 0 || radii[3] >= 0;
+  }
+  // Uniform solid border (RN borderWidth/borderColor): a ring
+  // inside the rect edge, cut by the same corner radii (inner
+  // radii shrink by the stroke width). Per-side/dashed/dotted
+  // borders arrive as side rects from the producers instead.
+  float strokeWidth = 0;
+  uint32_t strokeColor = 0x000000ff; // 0xRRGGBBAA
   // Rect linear-gradient fill (backgroundImage / expo-linear-
   // gradient): when gradientStops is non-empty the rect paints the
   // gradient instead of the solid colour, clipped by the same
@@ -159,6 +176,11 @@ struct DrawOp {
   // always sends an explicit size, this is only the fallback.
   float fontSize = 13;
   bool fontBold = false;
+  // RN fontStyle italic/oblique. No oblique system face is staged
+  // (fonts-dejavu-core ships none for Sans), so painters render a
+  // synthetic oblique: the glyph outline sheared by tan(12deg),
+  // the browser fallback. Advance is unchanged.
+  bool fontItalic = false;
   // Line height in px (0 = the legacy 1.25 x fontSize fallback the
   // C++ paths use when no height is supplied — the JS renderer always
   // sends one, from the style or the token body ratio). Letter
@@ -197,6 +219,12 @@ struct DrawOp {
   // both so older consumers keep painting cover correctly.
   int imageFit = 0;
   float imagePosX = 0.5f, imagePosY = 0.5f;
+  // RN Image tintColor / blurRadius: tint replaces RGB (alpha is
+  // image alpha x tint alpha); blur is gaussian-ish radius in
+  // destination px, sampled in both painters.
+  bool hasImageTint = false;
+  uint32_t imageTint = 0xffffffff;
+  float imageBlurRadius = 0;
   // LiveImage: the live camera frame from camd's shared-memory
   // framebuffer (v2/camera/camera-frame.h). The painter reads the
   // current frame at paint time from the segment — the asset is the
@@ -232,6 +260,16 @@ struct DrawOp {
   // re-presents whenever a web frame advances, so page damage
   // lands without a JS re-render. Web frames may be odd-sized
   // (a browser viewport is whatever Yoga laid out).
+  // GameFrame: the same again for a native game frame (engine
+  // slice 2) — the asset is the SHM name /sevyn-game-<id> (id
+  // 1..4, v2/game/game-frame.h, magic SEVYNGAM), published by
+  // sevyn-gamed rendering the app's draw-list with wgpu. The
+  // Fabric SevynGameView mount emits the op; the painter/
+  // presenter open ONLY /sevyn-game-<id> with id 1..4 and read
+  // the segment at paint time, radius masking the corners. The
+  // host re-presents whenever a game frame advances, so 60 fps
+  // play lands without a JS re-render per frame (the app still
+  // sends each draw-list; the present follows the segment).
   // Hit-test id: the renderer tags pressable rects/texts so a pointer
   // event can be routed back to the JS node. -1 = not pressable.
   // BackdropBlur: blur what is already painted under the rect

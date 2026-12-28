@@ -308,6 +308,18 @@ guest_builder = open(os.path.join(HERE, "build-guest-image.py")).read()
 check("guest stages sevyn CLI at host exec path",
       '"usr/local/bin/sevyn"' in guest_builder
       and "--sevyn-cli" in guest_builder)
+check("guest networking + phone app windows (GF65 2026-12-27)",
+      "SEVYN_EMULATOR_NET_READY" in guest_builder
+      and "udhcpc" in guest_builder
+      and "etc/udhcpc.script" in guest_builder
+      and "ca-certificates.crt" in guest_builder
+      and "SEVYN_APP_WINDOW_WIDTH=384" in guest_builder
+      and "SEVYN_APP_WINDOW_HEIGHT=832" in guest_builder)
+appd_c = open(os.path.join(HERE, "..", "..", "loader",
+                           "sevyn-appd.c")).read()
+check("appd honours phone window override",
+      'getenv("SEVYN_APP_WINDOW_WIDTH")' in appd_c
+      and 'getenv("SEVYN_APP_WINDOW_HEIGHT")' in appd_c)
 check("phone shell no-passcode tap-to-unlock gate",
       "sevyn lock status" in phone_tsx
       and "Tap to unlock" in phone_tsx
@@ -350,6 +362,141 @@ import gzip
 raw = gzip.open(cpio, "rb").read()
 check("cpio magic + init + trailer",
       raw[:6] == b"070701" and b"init" in raw and b"TRAILER!!!" in raw)
+
+# --- guest app provisioning (GF65 2026-12-25: no apps) ------------
+# Same laptop pristine bundles + trusted keys + shell icons +
+# appd/loader staged, or the builder refuses. Fake .sevyn bundles
+# (zip: manifest.json + app.hbc) stand in for make-bundles.py
+# output; icons stage from the real repo tree.
+import zipfile as _zipfile
+pristine_src = os.path.join(tmp, "pristine")
+os.makedirs(pristine_src)
+
+
+def fake_bundle(app_id, manifest_id=None, with_hbc=True):
+    path = os.path.join(pristine_src, app_id + ".sevyn")
+    with _zipfile.ZipFile(path, "w") as z:
+        z.writestr("manifest.json", json.dumps(
+            {"id": manifest_id or app_id, "name": app_id.title(),
+             "version": "1.0.0", "build": 1, "entry": "app.hbc"}))
+        if with_hbc:
+            z.writestr("app.hbc", b"fake-hbc-" + app_id.encode())
+    return path
+
+
+for _id in build_guest.CORE_PRISTINE_IDS + ["notes", "installer"]:
+    fake_bundle(_id)
+guest_root = os.path.join(tmp, "guest-rootfs")
+os.makedirs(guest_root)
+staged = build_guest.stage_pristine(guest_root, pristine_src)
+check("pristine core bundles staged byte-identical",
+      {s["id"] for s in staged}
+      == set(build_guest.CORE_PRISTINE_IDS) | {"notes", "installer"}
+      and all(open(os.path.join(
+          guest_root, "usr/share/sevyn/pristine", s["id"] + ".sevyn"),
+          "rb").read()
+          == open(os.path.join(pristine_src, s["id"] + ".sevyn"),
+                  "rb").read() for s in staged))
+os.remove(os.path.join(pristine_src, "store.sevyn"))
+try:
+    build_guest.stage_pristine(guest_root, pristine_src)
+    check("missing core bundle refused", False)
+except SystemExit as e:
+    check("missing core bundle refused", "store" in str(e))
+fake_bundle("store", manifest_id="not-store")
+try:
+    build_guest.stage_pristine(guest_root, pristine_src)
+    check("manifest id mismatch refused", False)
+except SystemExit:
+    check("manifest id mismatch refused", True)
+fake_bundle("store", with_hbc=False)
+try:
+    build_guest.stage_pristine(guest_root, pristine_src)
+    check("bundle without app.hbc refused", False)
+except SystemExit:
+    check("bundle without app.hbc refused", True)
+fake_bundle("store")
+try:
+    build_guest.stage_pristine(guest_root, os.path.join(tmp, "nope"))
+    check("missing pristine dir refused", False)
+except SystemExit:
+    check("missing pristine dir refused", True)
+# Trusted keys: image key + repo official key, validated + deduped.
+keys_src = os.path.join(tmp, "trusted")
+os.makedirs(keys_src)
+_raw_key = bytes(range(32))
+_key_id = hashlib.sha256(_raw_key).hexdigest()[:16]
+with open(os.path.join(keys_src, _key_id + ".pub"), "wb") as f:
+    f.write(_raw_key)
+official_dir = os.path.join(HERE, "..", "..", "image", "trusted-keys")
+staged_keys = build_guest.stage_trusted_keys(
+    guest_root, [keys_src, official_dir, keys_src])
+check("trusted keys staged (image + official, deduped)",
+      _key_id in staged_keys and len(staged_keys) == 2
+      and os.path.isfile(os.path.join(
+          guest_root, "usr/share/sevyn/trusted-keys", _key_id + ".pub")))
+bad_keys = os.path.join(tmp, "trusted-bad")
+os.makedirs(bad_keys)
+with open(os.path.join(bad_keys, "deadbeefdeadbeef.pub"), "wb") as f:
+    f.write(b"short")
+try:
+    build_guest.stage_trusted_keys(guest_root, [bad_keys])
+    check("invalid trusted key refused", False)
+except SystemExit:
+    check("invalid trusted key refused", True)
+try:
+    build_guest.stage_trusted_keys(guest_root, [os.path.join(tmp, "nope")])
+    check("missing trusted-keys dir refused", False)
+except SystemExit:
+    check("missing trusted-keys dir refused", True)
+# Shell icons from the real repo tree (light+dark+symbols+file).
+icon_count = build_guest.stage_shell_icons(
+    guest_root, os.path.join(HERE, "..", "..", "shell", "icons"))
+check("shell icons staged light+dark core + symbols",
+      icon_count > 200
+      and all(os.path.isfile(os.path.join(
+          guest_root, "usr/share/sevyn/shell/icons", mode,
+          app_id + ".png"))
+          for app_id in build_guest.CORE_PRISTINE_IDS
+          for mode in ("light", "dark"))
+      and os.path.isdir(os.path.join(
+          guest_root, "usr/share/sevyn/shell/icons/symbols"))
+      and os.path.isdir(os.path.join(
+          guest_root, "usr/share/sevyn/shell/file-icons")))
+try:
+    build_guest.stage_shell_icons(guest_root, keys_src)
+    check("missing shell icons refused", False)
+except SystemExit:
+    check("missing shell icons refused", True)
+# Builder CLI: provisioning inputs are required, not optional.
+check("guest builder requires appd/loader/pristine/trusted-keys",
+      all(flag in guest_builder for flag in
+          ('"--sevyn-appd", required=True',
+           '"--sevyn-loader", required=True',
+           '"--pristine-dir", required=True',
+           '"--trusted-keys-dir", required=True'))
+      and '"usr/local/bin/sevyn-appd"' in guest_builder
+      and '"usr/local/bin/sevyn-loader"' in guest_builder
+      and 'manifest["browserWebd"] = False' in guest_builder
+      and '"unzip" not in applets' in guest_builder)
+# Init: bind before appd, appd before Genesis, serial verdicts,
+# volatile honesty, Browser webd-absent honesty.
+_init = build_guest.INIT
+check("init binds apps dir before appd, appd before Genesis",
+      _init.index("mount -o bind /data/sevyn/apps /var/lib/sevyn/apps")
+      < _init.index("/usr/local/bin/sevyn-appd")
+      < _init.index("sevyn-compositor"))
+check("init APPS_READY count + APPS_FAILED loud",
+      "SEVYN_EMULATOR_APPS_READY count=" in _init
+      and "SEVYN_EMULATOR_APPS_FAILED" in _init
+      and "/run/sevyn-apps.sock" in _init
+      and "registry.json" in _init)
+check("init volatile marker + browser webd-absent honest",
+      "/run/sevyn-apps-volatile" in _init
+      and "SEVYN_EMULATOR_BROWSER unavailable=webd-absent" in _init)
+check("init software GL before appd (app hosts inherit)",
+      _init.index("LIBGL_ALWAYS_SOFTWARE=1")
+      < _init.index("/usr/local/bin/sevyn-appd"))
 
 # --- display-inactive honesty (GF65 2026-12-22, pack 1.0.4) -------
 # Serial verdict parsing: gles lock-ready vs inactive vs booting.
@@ -552,6 +699,73 @@ st = json.loads(out.stdout)
 check("cli status honest not-running",
       st["exists"] is True and st["running"] is False
       and st["lockReady"] is False)
+
+# --- simulator kind (native-arch, Apple Simulator model) -----------
+sim = emu.create_profile("phone-sim", kind="simulator")
+check("simulator profile kind", sim["kind"] == "simulator")
+sargv = emu.qemu_argv("/packs/sim", "phone-sim", sim)
+sjoined = " ".join(sargv)
+for needle in ("qemu-system-x86_64", "-machine q35", "-vga none",
+               "console=ttyS0", "sevyn.simulator=1",
+               "virtio-gpu-pci,xres=384,yres=832",
+               "/packs/sim/guest/Image"):
+    check(f"simulator argv has {needle}", needle in sjoined)
+check("simulator accel kvm native",
+      emu.accel("simulator", machine="x86_64", kvm=True)[0] == "kvm")
+acc, label = emu.accel("simulator", machine="x86_64", kvm=False)
+check("simulator no-kvm honest tcg label",
+      acc == "tcg" and "no /dev/kvm" in label)
+acc, label = emu.accel("simulator", machine="aarch64", kvm=True)
+check("simulator foreign host honest slow label",
+      acc == "tcg" and "foreign" in label)
+check("simulator pack dir separate",
+      emu.pack_dir(kind="simulator").endswith("packs/phone-simulator"))
+sim_pack = emu.default_pack("x86_64", kind="simulator")
+check("simulator default pack baked",
+      sim_pack is not None and sim_pack["version"] == "1.0.0"
+      and emu.resolve_install(None, None, machine="x86_64",
+                              kind="simulator")
+      == (sim_pack["url"], sim_pack["sha256"])
+      and sim_pack["url"] in sevyn_c
+      and sim_pack["sha256"] in sevyn_c
+      and f'#define SIM_DEFAULT_PACK_SIZE {sim_pack["sizeBytes"]}'
+      in sevyn_c
+      and sim_pack["version"] in app_tsx)
+# Regression (GF65 2026-12-26): the native install-pack default
+# selection in sevyn.c had an unbraced else, so
+# `sha = EMU_DEFAULT_PACK_SHA256;` ran unconditionally and
+# overwrote the simulator sha with the ARM pack sha — the
+# downloaded simulator pack (correct bytes/sha) then failed
+# verification against the wrong pack. Constants agreeing is
+# not enough; the selection must stay braced per kind.
+_install = sevyn_c.split("emu_install_pack_native", 1)[1]
+check("native install-pack sha selection braced per kind",
+      "} else {" in _install
+      and "source = EMU_DEFAULT_PACK_URL;\n"
+          "            sha = EMU_DEFAULT_PACK_SHA256;" in _install
+      and "} else\n#ifdef EMU_DEFAULT_PACK_URL\n"
+          "        source = EMU_DEFAULT_PACK_URL;" not in _install
+      and "expected %s, got %s" in _install)
+check("simulator pack size in sync with app",
+      str(sim_pack["sizeBytes"]) in app_tsx)
+# KVM host modules must be staged or /dev/kvm never appears on
+# bare metal and the simulator silently falls back to TCG
+# (GF65 2026-12-26 perfLabel). Init tolerates insmod failure,
+# so staging both vendor modules is safe on either CPU.
+_image_sh = open(os.path.join(
+    HERE, "..", "..", "image", "build-genesis-image.sh")).read()
+_stage = _image_sh.split(
+    'python3 "$ROOT/image/stage-modules.py"', 1)[1].split("\n\n", 1)[0]
+check("image stages kvm host modules",
+      all(f" {m} " in f" {_stage} " or f" {m}\\" in _stage
+          for m in ("kvm", "kvm-intel", "kvm-amd")))
+check("guest builder arch param + simulator marker",
+      "--arch" in open(os.path.join(HERE, "build-guest-image.py")).read()
+      and "SEVYN_SIMULATOR_INIT" in open(
+          os.path.join(HERE, "build-guest-image.py")).read())
+check("pack builder kind param",
+      "--kind" in open(os.path.join(HERE, "build-pack.py")).read())
+
 
 print(f"\n{len(failures)} failures" if failures else "\nall emulator tests ok")
 sys.exit(1 if failures else 0)

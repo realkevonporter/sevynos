@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the on-demand ARM Emulator pack.
+"""Assemble an on-demand phone pack (ARM Emulator / Phone Simulator).
 
 The pack is a versioned, sha256-manifested tarball the user
 downloads from the Store / dev tools — QEMU and the guest image
@@ -219,6 +219,10 @@ def main():
     ap.add_argument("--guest", required=True,
                     help="guest dir from build-guest-image.py")
     ap.add_argument("--version", required=True)
+    ap.add_argument("--kind", choices=("emulator", "simulator"),
+                    default="emulator",
+                    help="emulator = aarch64 guest pack, simulator = "
+                         "native x86_64 guest pack (KVM)")
     ap.add_argument("--host-arch", required=True,
                     help="x86_64 or aarch64 (the arch QEMU runs on)")
     ap.add_argument("--out", required=True, help="output .tar.gz")
@@ -234,14 +238,18 @@ def main():
         if not os.path.isfile(path):
             raise SystemExit(f"{label} not found: {path}")
 
+    pack_name = ("arm-emulator" if args.kind == "emulator"
+                 else "phone-simulator")
+    guest_arch = "aarch64" if args.kind == "emulator" else "x86_64"
+    qemu_name = f"qemu-system-{guest_arch}"
     stage = args.out + ".stage"
     shutil.rmtree(stage, ignore_errors=True)
-    root = os.path.join(stage, "arm-emulator-pack")
+    root = os.path.join(stage, pack_name + "-pack")
     for d in ("bin", "lib", "guest", "engine"):
         os.makedirs(os.path.join(root, d))
 
-    shutil.copy2(args.qemu, os.path.join(root, "bin/qemu-system-aarch64"))
-    os.chmod(os.path.join(root, "bin/qemu-system-aarch64"), 0o755)
+    shutil.copy2(args.qemu, os.path.join(root, "bin", qemu_name))
+    os.chmod(os.path.join(root, "bin", qemu_name), 0o755)
     for lib in ldd_closure(args.qemu):
         real = os.path.realpath(lib)
         dst = os.path.join(root, "lib", os.path.basename(lib))
@@ -308,14 +316,15 @@ def main():
             if os.path.islink(full):
                 continue
             files[os.path.relpath(full, root)] = sha256(full)
-    manifest = {"name": "arm-emulator", "version": args.version,
-                "guestArch": "aarch64", "hostArch": args.host_arch,
+    manifest = {"name": pack_name, "kind": args.kind,
+                "version": args.version,
+                "guestArch": guest_arch, "hostArch": args.host_arch,
                 "files": files}
     with open(os.path.join(root, "pack.json"), "w") as f:
         json.dump(manifest, f, indent=2)
 
     with tarfile.open(args.out, "w:gz") as tar:
-        tar.add(root, arcname="arm-emulator-pack")
+        tar.add(root, arcname=pack_name + "-pack")
     shutil.rmtree(stage, ignore_errors=True)
     print(f"pack built: {args.out} {os.path.getsize(args.out)} bytes "
           f"sha256={sha256(args.out)}")

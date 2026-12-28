@@ -266,12 +266,19 @@ function treeText(tree) {
   check("generic provider still renders children", providerTree.children.includes("kid"));
 
   const Turbo = require("./stub-turbo-module-registry.js");
+  // P3: Vibration is a real module now (host/gamepad/loud warn);
+  // the classified-loud example is DevMenu.
+  check(
+    "turbo Vibration is real (P3)",
+    typeof Turbo.get("Vibration").vibrate === "function",
+  );
   await rejectsUnsupported("turbo unknown method rejects", () =>
-    Turbo.get("SomeTurbo").someMethod(),
+    Turbo.get("DevMenu").show(),
   );
   let turboMoneyThrew = false;
   try {
-    Turbo.get("StripeModule").confirmPayment();
+    // Unclassified money module: getEnforcing throws before any call.
+    Turbo.getEnforcing("StripeModule").confirmPayment();
   } catch (e) {
     turboMoneyThrew = e.code === "ERR_SEVYNOS_UNSUPPORTED";
   }
@@ -285,7 +292,7 @@ function treeText(tree) {
   );
   check(
     "turbo listener registration is a subscription, not a crash",
-    typeof Turbo.get("SomeTurbo").addListener().remove === "function",
+    typeof Turbo.get("Vibration").addListener().remove === "function",
   );
 
   const Native = require("./stub-native-module.js");
@@ -356,7 +363,10 @@ function treeText(tree) {
   // a bundle-relative path registers a new family, anything else
   // truthfully fails.
   const fontRegistry = new Set(["ionicons", "materialcommunityicons", "materialicons"]);
-  const fontAliases = { "material-community": "materialcommunityicons", material: "materialicons" };
+  const fontAliases = {
+    "material-community": "materialcommunityicons",
+    material: "materialicons",
+  };
   const fontKey = (n) => fontAliases[String(n).toLowerCase()] || String(n).toLowerCase();
   globalThis.Sevyn = {
     fontIsLoaded: (family) => fontRegistry.has(fontKey(family)),
@@ -389,7 +399,17 @@ function treeText(tree) {
     const out = fn();
     const inst = currentInstance;
     currentInstance = null;
-    return { out, inst, rerender: () => { currentInstance = inst; inst.index = 0; const o = fn(); currentInstance = null; return o; } };
+    return {
+      out,
+      inst,
+      rerender: () => {
+        currentInstance = inst;
+        inst.index = 0;
+        const o = fn();
+        currentInstance = null;
+        return o;
+      },
+    };
   };
   check(
     "font vector-icon alias families loaded",
@@ -403,8 +423,15 @@ function treeText(tree) {
   await Font.loadAsync({ MyFont: "assets/fonts/MyFont.ttf" });
   check("font runtime-registered family isLoaded", Font.isLoaded("MyFont") === true);
   let fontErr = null;
-  try { await Font.loadAsync({ ComicSans: 1 }); } catch (e) { fontErr = e; }
-  check("font loadAsync unknown rejects", !!fontErr && fontErr.code === "ERR_SEVYNOS_FONT");
+  try {
+    await Font.loadAsync({ ComicSans: 1 });
+  } catch (e) {
+    fontErr = e;
+  }
+  check(
+    "font loadAsync unknown rejects",
+    !!fontErr && fontErr.code === "ERR_SEVYNOS_FONT",
+  );
   const unknownHook = renderHook(() => Font.useFonts({ ComicSans: 1 }));
   check("font useFonts unknown starts unloaded", unknownHook.out[0] === false);
   await new Promise((r) => setTimeout(r, 10));

@@ -149,7 +149,55 @@
 // focus list for keyboard activation. ScrollView scrolls via
 // scrollBy/scrollTo, driven by wheel/trackpad axis events from the
 // host (Wayland onPointerAxis -> dispatchScroll -> scrollAt) and by
-// the headless `scroll` input lines.
+// the headless `scroll` input lines. A multiline TextInput is its
+// own vertical scroll container (Notes scroll layer 2 — Notes is a
+// reconciler app, so the Fabric host fix in #816 never ran for it):
+// wheel/trackpad over it scrolls its wrapped text (scrollAt's
+// innermost candidate, falling through to an enclosing ScrollView
+// at its edge), a drag-select past its top/bottom edge autoscrolls,
+// and typing/Enter/arrows reveal the caret. Its measure clamps to
+// the Yoga height constraint, so a flex:1 editor keeps the frame
+// its parent gave it instead of growing to the note's full height.
+//
+// ScrollView paging/snap (RN props): pagingEnabled stops at
+// viewport multiples, snapToInterval at interval multiples
+// (snapToAlignment start/center/end), snapToOffsets at the given
+// offsets (snapToStart/snapToEnd, both default true, add the list
+// edges as snap points; false leaves that edge free-scrolling).
+// Precedence is RN's: snapToOffsets over snapToInterval over
+// pagingEnabled. Momentum physics (Track A): a wheel/trackpad
+// burst tracks velocity; when it goes idle the drag ends and a
+// momentum glide carries the offset to its resting point —
+// projected from velocity through decelerationRate ("normal"
+// 0.998, "fast" 0.99, or numeric, RN's values), snapped when
+// snap props name resting points, bouncing back from an edge
+// overscroll when bounces is not false. A gesture that would
+// snap back to where it started instead advances one snap point
+// in the gesture's direction, so a small wheel tick still turns
+// the page. Programmatic scrollTo is exact (never snapped), as
+// in RN. Lifecycle: onScrollBeginDrag at burst start, onScroll
+// during the burst and glide, onScrollEndDrag +
+// onMomentumScrollBegin at idle, onMomentumScrollEnd at rest.
+// contentOffset sets the starting
+// offset only; later prop changes do not move the scroll position.
+// showsVerticalScrollIndicator / showsHorizontalScrollIndicator
+// (both default true, as in RN) paint a thumb on the scroll axis
+// when the content overflows the viewport.
+//
+// P1 components (2026-12-27): nested Text runs paint per-run
+// (inherited font props merge root->leaf, textAlign incl.
+// center/right/justify positions each wrapped line, underline /
+// line-through paint as rects; italic/oblique paint as synthetic
+// oblique — the host shears the glyph outline, no oblique face is
+// staged), inline View/Image inside Text lay out as unbreakable
+// boxes in the line (explicit style width/height; baseline =
+// line bottom), border width/color/style (uniform via
+// the host stroke SDF, per-side/dashed/dotted as side rects),
+// shadow/elevation/boxShadow (layered alpha rects), per-corner
+// border radii (radii on every op; host painter+presenter cut
+// each corner), and RefreshControl (the ScrollView refreshControl
+// prop: pull past 64px at the top fires onRefresh once, the
+// header spinner paints while refreshing/pulling).
 
 const Reconciler = require("react-reconciler");
 const { tokens } = require("./tokens");
@@ -164,6 +212,147 @@ const DEFAULT_PRIORITY = 2;
 let currentUpdatePriority = DEFAULT_PRIORITY;
 
 // ---------------------------------------------------------------- styles
+// Paint-time dynamic/platform colours (Track F): DynamicColorIOS /
+// PlatformColor markers ({dynamic:{...}} / {semantic:[...]})
+// resolve HERE, when style is read for paint/layout, against the
+// live scheme — a light/dark flip recolours on the next present
+// with no JS re-render (the Fabric mount does the same via its
+// sentinel table). Semantic table mirrors rn-complete.js
+// PLATFORM_COLORS/ANDROID_COLORS and sevyn-dynamic-color.h.
+const PAINT_PLATFORM_COLORS = {
+  label: ["#000000", "#ffffff"],
+  secondaryLabel: ["#3c3c4399", "#ebebf599"],
+  systemBackground: ["#ffffff", "#000000"],
+  secondarySystemBackground: ["#f2f2f7", "#1c1c1e"],
+  systemBlue: ["#007aff", "#0a84ff"],
+  systemRed: ["#ff3b30", "#ff453a"],
+  systemGreen: ["#34c759", "#30d158"],
+  separator: ["#3c3c434a", "#54545899"],
+  tertiaryLabel: ["#3c3c434d", "#ebebf54d"],
+  quaternaryLabel: ["#3c3c432e", "#ebebf52e"],
+  placeholderText: ["#3c3c434d", "#ebebf54d"],
+  tertiarySystemBackground: ["#ffffff", "#2c2c2e"],
+  systemGroupedBackground: ["#f2f2f7", "#000000"],
+  secondarySystemGroupedBackground: ["#ffffff", "#1c1c1e"],
+  tertiarySystemGroupedBackground: ["#f2f2f7", "#2c2c2e"],
+  systemFill: ["#78788033", "#7878805c"],
+  secondarySystemFill: ["#78788029", "#78788052"],
+  tertiarySystemFill: ["#7676801f", "#7676803d"],
+  quaternarySystemFill: ["#74748014", "#7676802e"],
+  systemGray: ["#8e8e93", "#8e8e93"],
+  systemGray2: ["#aeaeb2", "#636366"],
+  systemGray3: ["#c7c7cc", "#48484a"],
+  systemGray4: ["#d1d1d6", "#3a3a3c"],
+  systemGray5: ["#e5e5ea", "#2c2c2e"],
+  systemGray6: ["#f2f2f7", "#1c1c1e"],
+  systemOrange: ["#ff9500", "#ff9f0a"],
+  systemYellow: ["#ffcc00", "#ffd60a"],
+  systemTeal: ["#5ac8fa", "#64d2ff"],
+  systemIndigo: ["#5856d6", "#5e5ce6"],
+  systemPurple: ["#af52de", "#bf5af2"],
+  systemPink: ["#ff2d55", "#ff375f"],
+  link: ["#007aff", "#0a84ff"],
+  opaqueSeparator: ["#c6c6c8", "#38383a"],
+  "@android:color/white": ["#ffffff", "#ffffff"],
+  "@android:color/black": ["#000000", "#000000"],
+  "@android:color/transparent": ["transparent", "transparent"],
+  "@android:color/background_dark": ["#000000", "#000000"],
+  "@android:color/background_light": ["#ffffff", "#ffffff"],
+  "@android:color/primary_text_light": ["#000000", "#ffffff"],
+  "@android:color/primary_text_dark": ["#ffffff", "#ffffff"],
+  "@android:color/secondary_text_light": ["#3c3c4399", "#ebebf599"],
+  "@android:color/holo_blue_bright": ["#00ddff", "#00ddff"],
+  "@android:color/holo_blue_light": ["#33b5e5", "#33b5e5"],
+  "@android:color/holo_blue_dark": ["#0099cc", "#0099cc"],
+  "@android:color/holo_green_light": ["#99cc00", "#99cc00"],
+  "@android:color/holo_green_dark": ["#669900", "#669900"],
+  "@android:color/holo_red_light": ["#ff4444", "#ff4444"],
+  "@android:color/holo_red_dark": ["#cc0000", "#cc0000"],
+  "@android:color/holo_orange_light": ["#ffbb33", "#ffbb33"],
+  "@android:color/holo_orange_dark": ["#ff8800", "#ff8800"],
+};
+let paintScheme = "light";
+let paintHighContrast = false;
+let paintSchemeCheckedAt = 0;
+function paintDarkScheme() {
+  const now = Date.now();
+  if (now - paintSchemeCheckedAt < 1000) return paintScheme === "dark";
+  paintSchemeCheckedAt = now;
+  try {
+    const h = typeof Sevyn !== "undefined" ? Sevyn : null;
+    if (h && (h.colorScheme === "dark" || h.colorScheme === "light"))
+      paintScheme = h.colorScheme;
+    else if (h && typeof h.exec === "function") {
+      const m = String(h.exec("sevyn settings get mode")).match(
+        /mode=(dark|light)/,
+      );
+      if (m) paintScheme = m[1];
+    }
+    if (h && typeof h.accessibilityHighContrast === "boolean")
+      paintHighContrast = h.accessibilityHighContrast;
+    else if (h && typeof h.exec === "function") {
+      const m = String(
+        h.exec("sevyn settings get accessibilityHighContrast"),
+      ).match(/accessibilityHighContrast=([01])/);
+      if (m) paintHighContrast = m[1] === "1";
+    }
+  } catch (e) {}
+  return paintScheme === "dark";
+}
+let paintSchemeTimer = null;
+function watchPaintScheme() {
+  // First dynamic colour arms a 1s scheme poll: a flip
+  // re-presents the retained tree (presentRoot re-reads styles,
+  // so markers resolve to the new scheme) with no JS re-render.
+  if (paintSchemeTimer || typeof setInterval !== "function") return;
+  let last = paintDarkScheme();
+  paintSchemeTimer = setInterval(() => {
+    paintSchemeCheckedAt = 0;
+    const dark = paintDarkScheme();
+    if (dark !== last) {
+      last = dark;
+      if (typeof presentRoot === "function") presentRoot();
+    }
+  }, 1000);
+  if (paintSchemeTimer && typeof paintSchemeTimer.unref === "function")
+    paintSchemeTimer.unref();
+}
+function resolvePaintColor(color) {
+  if (!color || typeof color !== "object") return color;
+  watchPaintScheme();
+  const dark = paintDarkScheme();
+  if (color.dynamic) {
+    const d = color.dynamic;
+    const chain = paintHighContrast
+      ? dark
+        ? [d.highContrastDark, d.dark, d.highContrastLight, d.light]
+        : [d.highContrastLight, d.light, d.highContrastDark, d.dark]
+      : dark
+        ? [d.dark, d.light]
+        : [d.light, d.dark];
+    for (const pick of chain)
+      if (pick != null) return resolvePaintColor(pick);
+    return undefined;
+  }
+  const names = color.semantic || color.resource_paths;
+  if (Array.isArray(names)) {
+    for (const name of names) {
+      const entry = PAINT_PLATFORM_COLORS[name];
+      if (entry) return dark ? entry[1] : entry[0];
+    }
+    if (color.fallback != null) return resolvePaintColor(color.fallback);
+    return undefined;
+  }
+  return color;
+}
+const PAINT_COLOR_KEYS = [
+  "color", "backgroundColor", "borderColor", "borderTopColor",
+  "borderBottomColor", "borderLeftColor", "borderRightColor",
+  "borderStartColor", "borderEndColor", "shadowColor",
+  "textShadowColor", "textDecorationColor", "tintColor",
+  "overlayColor", "placeholderTextColor", "selectionColor",
+  "cursorColor", "underlineColorAndroid",
+];
 function flattenStyle(style) {
   if (style == null) return {};
   if (Array.isArray(style)) {
@@ -171,13 +360,418 @@ function flattenStyle(style) {
     for (const s of style) Object.assign(out, flattenStyle(s));
     return out;
   }
-  return style;
+  // Resolve dynamic/platform colour markers at paint time; copy
+  // only when a marker is present (the common path stays
+  // allocation-free and identity-stable).
+  let resolved = null;
+  for (const key of PAINT_COLOR_KEYS) {
+    const value = style[key];
+    if (value && typeof value === "object") {
+      if (!resolved) resolved = Object.assign({}, style);
+      resolved[key] = resolvePaintColor(value);
+    }
+  }
+  return resolved || style;
+}
+
+// ------------------------------------------------------------ box paint
+// Per-corner radii (RN borderTopLeftRadius etc., start/end are
+// LTR here), border and shadow resolution shared by every paint
+// branch. Ops carry BOTH radius (max corner, the legacy uniform
+// field older consumers read) and radii (the per-corner truth
+// the host painter/presenter cut with).
+function radiiOf(st) {
+  const base = Number(st.borderRadius) || 0;
+  const pick = (...keys) => {
+    for (const k of keys) if (st[k] != null) return Math.max(0, Number(st[k]) || 0);
+    return base;
+  };
+  return {
+    topLeft: pick("borderTopLeftRadius", "borderTopStartRadius"),
+    topRight: pick("borderTopRightRadius", "borderTopEndRadius"),
+    bottomRight: pick("borderBottomRightRadius", "borderBottomEndRadius"),
+    bottomLeft: pick("borderBottomLeftRadius", "borderBottomStartRadius"),
+  };
+}
+function maxRadiusOf(st) {
+  const r = radiiOf(st);
+  return Math.max(r.topLeft, r.topRight, r.bottomRight, r.bottomLeft);
+}
+function borderOf(st) {
+  const side = (wKey, cKey) => ({
+    width: Math.max(0, Number(st[wKey] != null ? st[wKey] : st.borderWidth) || 0),
+    color: st[cKey] || st.borderColor || "#000000",
+  });
+  const sides = {
+    top: side("borderTopWidth", "borderTopColor"),
+    right: side("borderRightWidth", "borderRightColor"),
+    bottom: side("borderBottomWidth", "borderBottomColor"),
+    left: side("borderLeftWidth", "borderLeftColor"),
+  };
+  const style = st.borderStyle || "solid";
+  const any = Object.values(sides).some((sd) => sd.width > 0);
+  const uniform =
+    any &&
+    style === "solid" &&
+    sides.top.width === sides.right.width &&
+    sides.top.width === sides.bottom.width &&
+    sides.top.width === sides.left.width &&
+    sides.top.color === sides.right.color &&
+    sides.top.color === sides.bottom.color &&
+    sides.top.color === sides.left.color;
+  return { sides, style, any, uniform };
+}
+// Colour with its alpha scaled (shadow layers). Handles the
+// hex/rgba forms RN styles carry; anything else passes through.
+function colorWithAlpha(color, factor) {
+  const c = String(color || "#000000");
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(c);
+  if (hex) {
+    let h = hex[1];
+    if (h.length === 3 || h.length === 4)
+      h = h
+        .split("")
+        .map((ch) => ch + ch)
+        .join("");
+    if (h.length === 6) h += "ff";
+    if (h.length === 8) {
+      const a = Math.max(0, Math.min(255, Math.round(parseInt(h.slice(6), 16) * factor)));
+      return "#" + h.slice(0, 6) + a.toString(16).padStart(2, "0");
+    }
+    return c;
+  }
+  const rgba =
+    /^rgba?\(\s*([\d.]+)[, ]+([\d.]+)[, ]+([\d.]+)(?:[,/ ]+([\d.]+))?\s*\)$/i.exec(c);
+  if (rgba) {
+    const a = (rgba[4] != null ? Number(rgba[4]) : 1) * factor;
+    return `rgba(${rgba[1]},${rgba[2]},${rgba[3]},${Math.max(0, Math.min(1, a))})`;
+  }
+  return c;
+}
+// Shadow specs from RN shadow* props, Android elevation, and
+// boxShadow (string or array of {offsetX,offsetY,blurRadius,
+// spreadDistance,color,inset}). Inset shadows paint as layered
+// inner rings above the background; zero opacity/elevation paints
+// nothing, as in RN.
+function shadowsOf(st, insetWanted = false) {
+  const out = [];
+  const bs = st.boxShadow;
+  const list = Array.isArray(bs) ? bs : bs ? [bs] : [];
+  for (const item of list) {
+    if (typeof item === "string") {
+      if (/\binset\b/.test(item) !== insetWanted) continue;
+      const nums = item.match(/-?[\d.]+(?:px)?/g) || [];
+      const colorMatch = item.match(/#[0-9a-f]{3,8}|rgba?\([^)]*\)/i);
+      if (nums.length >= 2)
+        out.push({
+          dx: parseFloat(nums[0]) || 0,
+          dy: parseFloat(nums[1]) || 0,
+          blur: Math.max(0, parseFloat(nums[2]) || 0),
+          spread: parseFloat(nums[3]) || 0,
+          color: colorMatch ? colorMatch[0] : "rgba(0,0,0,0.3)",
+          opacity: 1,
+        });
+    } else if (item && typeof item === "object" && !!item.inset === insetWanted) {
+      out.push({
+        dx: Number(item.offsetX) || 0,
+        dy: Number(item.offsetY) || 0,
+        blur: Math.max(0, Number(item.blurRadius) || 0),
+        spread: Number(item.spreadDistance) || 0,
+        color: item.color || "rgba(0,0,0,0.3)",
+        opacity: 1,
+      });
+    }
+  }
+  if (out.length || insetWanted) return out;
+  const elev = Number(st.elevation) || 0;
+  if (elev > 0)
+    out.push({
+      dx: 0,
+      dy: elev / 2,
+      blur: elev,
+      spread: 0,
+      color: st.shadowColor || "#000000",
+      opacity: st.shadowOpacity != null ? Number(st.shadowOpacity) : 0.3,
+    });
+  else if (Number(st.shadowOpacity) > 0)
+    out.push({
+      dx: st.shadowOffset ? Number(st.shadowOffset.width) || 0 : 0,
+      dy: st.shadowOffset ? Number(st.shadowOffset.height) || 0 : 0,
+      blur: Math.max(0, Number(st.shadowRadius) || 0),
+      spread: 0,
+      color: st.shadowColor || "#000000",
+      opacity: Number(st.shadowOpacity),
+    });
+  return out;
+}
+// Layered alpha rects approximating the blurred shadow: each
+// layer expands by blur and fades, so the edge falls off
+// instead of ending in a hard offset copy of the box.
+function emitShadowOps(st, x, y, w, h, ops) {
+  for (const sh of shadowsOf(st)) {
+    const layers = sh.blur > 0 ? 4 : 1;
+    for (let i = layers; i >= 1; i--) {
+      const grow = sh.spread + (sh.blur * i) / layers;
+      const alpha = (sh.opacity / layers) * (1 - (i - 1) / (layers + 1));
+      ops.push({
+        type: "rect",
+        x: x + sh.dx - grow,
+        y: y + sh.dy - grow,
+        w: w + grow * 2,
+        h: h + grow * 2,
+        color: colorWithAlpha(sh.color, alpha),
+        radius: maxRadiusOf(st) + grow,
+        radii: {
+          topLeft: radiiOf(st).topLeft + grow,
+          topRight: radiiOf(st).topRight + grow,
+          bottomRight: radiiOf(st).bottomRight + grow,
+          bottomLeft: radiiOf(st).bottomLeft + grow,
+        },
+        nodeId: -1,
+      });
+    }
+  }
+}
+// Inset boxShadow: layered inner stroke rings clipped to the box,
+// offset/spread/blur honoured. Painted above background/gradient
+// and below children (call sites), as CSS requires.
+function emitInsetShadowOps(st, x, y, w, h, ops) {
+  const shadows = shadowsOf(st, true);
+  if (!shadows.length || w <= 0 || h <= 0) return;
+  ops.push({ type: "pushClip", x, y, w, h, radius: maxRadiusOf(st), radii: radiiOf(st) });
+  for (const sh of shadows) {
+    const layers = sh.blur > 0 ? 5 : 1;
+    for (let i = layers; i >= 1; i--) {
+      const ring = Math.max(1, sh.spread + (sh.blur * i) / layers + (sh.blur ? 0 : 1));
+      const alpha = (sh.opacity / layers) * (1 - (i - 1) / (layers + 1));
+      ops.push({
+        type: "rect",
+        x: x + sh.dx,
+        y: y + sh.dy,
+        w,
+        h,
+        color: "#00000000",
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
+        strokeWidth: ring,
+        strokeColor: colorWithAlpha(sh.color, alpha),
+        nodeId: -1,
+      });
+    }
+  }
+  ops.push({ type: "popClip" });
+}
+// Per-side / dashed / dotted border as side rects (dashed and
+// dotted segment along each side), clipped to the corner radii
+// so dashed corners follow the rounded box.
+function emitBorderSideOps(st, x, y, w, h, ops) {
+  const { sides, style } = borderOf(st);
+  const seg = (sx, sy, sw, sh, color, horizontal) => {
+    if (style === "solid") {
+      ops.push({ type: "rect", x: sx, y: sy, w: sw, h: sh, color, nodeId: -1 });
+      return;
+    }
+    const dash = style === "dotted" ? Math.max(1, horizontal ? sh : sw) : 6;
+    const gap = style === "dotted" ? dash : 4;
+    const len = horizontal ? sw : sh;
+    for (let at = 0; at < len; at += dash + gap) {
+      const take = Math.min(dash, len - at);
+      ops.push({
+        type: "rect",
+        x: horizontal ? sx + at : sx,
+        y: horizontal ? sy : sy + at,
+        w: horizontal ? take : sw,
+        h: horizontal ? sh : take,
+        color,
+        nodeId: -1,
+      });
+    }
+  };
+  const t = sides.top,
+    r = sides.right,
+    b = sides.bottom,
+    l = sides.left;
+  const clipped = maxRadiusOf(st) > 0;
+  if (clipped)
+    ops.push({ type: "pushClip", x, y, w, h, radius: maxRadiusOf(st), radii: radiiOf(st) });
+  if (t.width > 0) seg(x, y, w, t.width, t.color, true);
+  if (b.width > 0) seg(x, y + h - b.width, w, b.width, b.color, true);
+  if (l.width > 0)
+    seg(x, y + t.width, l.width, Math.max(0, h - t.width - b.width), l.color, false);
+  if (r.width > 0)
+    seg(
+      x + w - r.width,
+      y + t.width,
+      r.width,
+      Math.max(0, h - t.width - b.width),
+      r.color,
+      false,
+    );
+  if (clipped) ops.push({ type: "popClip" });
+}
+// Stroke fields for a uniform solid border, merged into the
+// background rect op (host cuts the ring with the same radii).
+function strokeFields(st) {
+  const bd = borderOf(st);
+  if (!bd.uniform) return {};
+  return { strokeWidth: bd.sides.top.width, strokeColor: bd.sides.top.color };
+}
+
+// ---------------------------------------------------------------- scroll
+// A ScrollView scrolls horizontally when it declares the RN
+// `horizontal` prop, or (the shell's older spelling, e.g. the dock)
+// when its style lays its children out in a row.
+function isHorizontalScrollView(inst) {
+  if (!inst || inst.type !== "ScrollView") return false;
+  if (inst.props && inst.props.horizontal) return true;
+  return flattenStyle(inst.props && inst.props.style).flexDirection === "row";
+}
+
+// Pure snap math for one scroll axis. Given the raw (post-gesture)
+// offset and the ScrollView's snap props, returns where the scroll
+// stops: clamped to [0, maxOffset], then snapped to the nearest
+// snap point when pagingEnabled / snapToInterval / snapToOffsets
+// is set (RN precedence: offsets over interval over paging).
+// snapToStart / snapToEnd (default true) make the list edges snap
+// points alongside snapToOffsets; false leaves the stretch between
+// that edge and the nearest listed offset free-scrolling.
+// snapToAlignment shifts interval snap points so the snapped item
+// aligns to the viewport start (default), center, or end; the
+// edges 0 and maxOffset are always reachable under interval /
+// paging snapping so the content end is never stranded.
+// options.fromOffset + options.delta describe the gesture: when
+// the nearest snap point is at or behind where the gesture
+// started, the scroll advances one snap point in the gesture's
+// direction instead of snapping back — a wheel tick smaller than
+// half a page still turns the page. Without them, nearest wins.
+function snapScrollOffset(offset, options) {
+  const opts = options || {};
+  const maxOffset = Number.isFinite(opts.maxOffset) ? Math.max(0, opts.maxOffset) : 0;
+  const clamp = (v) => Math.max(0, Math.min(maxOffset, v));
+  const clamped = Number.isFinite(offset) ? clamp(offset) : 0;
+  if (maxOffset === 0) return 0;
+
+  let points = null;
+  const offsets = Array.isArray(opts.snapToOffsets)
+    ? opts.snapToOffsets.filter((v) => Number.isFinite(v))
+    : [];
+  if (offsets.length) {
+    const provided = offsets.map(clamp).sort((a, b) => a - b);
+    // Free-scroll zones at an edge whose snap point is disabled.
+    if (opts.snapToStart === false && clamped < provided[0]) return clamped;
+    if (opts.snapToEnd === false && clamped > provided[provided.length - 1])
+      return clamped;
+    points = provided.slice();
+    if (opts.snapToStart !== false) points.push(0);
+    if (opts.snapToEnd !== false) points.push(maxOffset);
+  } else {
+    const viewport =
+      Number.isFinite(opts.viewport) && opts.viewport > 0 ? opts.viewport : 0;
+    const interval =
+      Number.isFinite(opts.snapToInterval) && opts.snapToInterval > 0
+        ? opts.snapToInterval
+        : opts.pagingEnabled && viewport > 0
+          ? viewport
+          : 0;
+    if (!interval) return clamped;
+    // Alignment only applies to snapToInterval; paging stops at
+    // viewport multiples from the start.
+    let base = 0;
+    if (interval === opts.snapToInterval) {
+      if (opts.snapToAlignment === "center") base = -(viewport - interval) / 2;
+      else if (opts.snapToAlignment === "end") base = -(viewport - interval);
+    }
+    points = [0, maxOffset];
+    const from = Number.isFinite(opts.fromOffset) ? clamp(opts.fromOffset) : clamped;
+    for (const anchor of [clamped, from]) {
+      const k0 = Math.round((anchor - base) / interval);
+      for (let k = k0 - 2; k <= k0 + 2; k++) {
+        if (k >= 0) points.push(clamp(k * interval + base));
+      }
+    }
+  }
+
+  points = Array.from(new Set(points)).sort((a, b) => a - b);
+  let nearest = points[0];
+  for (const p of points) {
+    if (Math.abs(p - clamped) < Math.abs(nearest - clamped)) nearest = p;
+  }
+  if (Number.isFinite(opts.fromOffset) && Number.isFinite(opts.delta)) {
+    const from = clamp(opts.fromOffset);
+    if (opts.delta > 0 && clamped > from && nearest <= from) {
+      const next = points.find((p) => p > from);
+      if (next != null) return next;
+    }
+    if (opts.delta < 0 && clamped < from && nearest >= from) {
+      const prev = points.filter((p) => p < from).pop();
+      if (prev != null) return prev;
+    }
+  }
+  return nearest;
+}
+
+// Momentum physics (Track A). decelerationRate is RN's per-ms
+// velocity retention: "normal" 0.998, "fast" 0.99, or a number.
+function decelerationRateValue(rate) {
+  if (rate === "fast") return 0.99;
+  if (typeof rate === "number" && Number.isFinite(rate))
+    return Math.max(0.9, Math.min(0.9999, rate));
+  return 0.998;
+}
+// Resting offset projected from velocity (px/ms) under
+// exponential decay: distance = v / -ln(rate).
+function momentumProjectedOffset(offset, velocity, rate) {
+  const lambda = -Math.log(decelerationRateValue(rate));
+  return offset + velocity / lambda;
+}
+// RefreshControl rubber-band: pull past the threshold displays
+// with resistance, capped, so the header stretches sublinearly.
+function refreshDisplayedPull(rawPull) {
+  const raw = Math.max(0, rawPull || 0);
+  if (raw <= REFRESH_PULL_THRESHOLD) return raw;
+  return Math.min(
+    REFRESH_PULL_THRESHOLD + 46,
+    REFRESH_PULL_THRESHOLD + (raw - REFRESH_PULL_THRESHOLD) * 0.35,
+  );
+}
+
+// Scroll-indicator thumb geometry for one axis: length and
+// position along the viewport, or null when the content fits.
+// Mirrors the multiline TextInput thumb (min length 24).
+function scrollIndicatorThumb(viewport, content, offset) {
+  if (!(viewport > 0) || !(content > viewport)) return null;
+  const maxOffset = content - viewport;
+  const length = Math.min(viewport, Math.max(24, (viewport * viewport) / content));
+  const ratio = Math.max(0, Math.min(1, (offset || 0) / maxOffset));
+  return { length, position: (viewport - length) * ratio };
 }
 
 // ---------------------------------------------------------------- instances
 // Instance: {type, props, yogaId, children, parent, text, hidden,
 //            scrollX, scrollY, contentWidth, contentHeight}
 const instancesByYogaId = new Map();
+// Paper UIManager tags are caller-allocated and distinct from Yoga ids.
+const paperInstancesByTag = new Map();
+function resolveInstance(input) {
+  if (input && typeof input === "object") {
+    if (input.yogaId !== undefined) return input;
+    if (typeof input._nativeTag === "number")
+      return (
+        paperInstancesByTag.get(input._nativeTag) ||
+        instancesByYogaId.get(input._nativeTag) ||
+        null
+      );
+    if (typeof input.nativeTag === "number")
+      return (
+        paperInstancesByTag.get(input.nativeTag) ||
+        instancesByYogaId.get(input.nativeTag) ||
+        null
+      );
+    if (input.current && input.current !== input) return resolveInstance(input.current);
+    return null;
+  }
+  return paperInstancesByTag.get(input) || instancesByYogaId.get(input) || null;
+}
 
 function makeInstance(type, props) {
   const yogaId = Sevyn.yogaCreateNode();
@@ -189,8 +783,23 @@ function makeInstance(type, props) {
     parent: null,
     text: "",
     hidden: false,
-    scrollX: 0,
-    scrollY: 0,
+    // contentOffset is the starting offset only (RN): read once at
+    // mount, never re-applied on prop updates. Paint clamps it to
+    // the content extent once that is known.
+    scrollX:
+      type === "ScrollView" &&
+      props &&
+      props.contentOffset &&
+      Number.isFinite(props.contentOffset.x)
+        ? Math.max(0, props.contentOffset.x)
+        : 0,
+    scrollY:
+      type === "ScrollView" &&
+      props &&
+      props.contentOffset &&
+      Number.isFinite(props.contentOffset.y)
+        ? Math.max(0, props.contentOffset.y)
+        : 0,
     contentWidth: 0,
     contentHeight: 0,
   };
@@ -255,6 +864,132 @@ function textContent(inst) {
   return s;
 }
 
+// Nested-Text runs: each #text leaf with the font it inherits
+// through its nested Text ancestors. Inline non-Text elements
+// (View/Image) with explicit style width/height lay out as
+// unbreakable boxes in the paragraph line; one without explicit
+// size contributes its text instead (never silently dropped).
+function inlineBoxOf(c) {
+  const st = flattenStyle(c.props && c.props.style);
+  const width = Number(st.width);
+  const height = Number(st.height);
+  if (!(width > 0) || !(height > 0)) return null;
+  const rawSrc = c.props && c.props.source;
+  const src =
+    typeof rawSrc === "number"
+      ? `asset:${rawSrc}`
+      : Array.isArray(rawSrc)
+        ? rawSrc[0] && typeof rawSrc[0] === "object"
+          ? rawSrc[0].uri
+          : rawSrc[0]
+        : rawSrc && typeof rawSrc === "object"
+          ? rawSrc.uri
+          : rawSrc;
+  return {
+    box: true,
+    text: "",
+    font: fontOf(c),
+    width,
+    height,
+    src: c.type === "Image" ? src : null,
+    backgroundColor: st.backgroundColor || null,
+    radius: maxRadiusOf(st),
+  };
+}
+function textRuns(inst) {
+  const runs = [];
+  (function walk(node) {
+    for (const c of node.children) {
+      if (c.type === "#text") {
+        if (c.text) runs.push({ text: c.text, font: fontOf(c) });
+      } else if (c.type === "Text") walk(c);
+      else {
+        const box = inlineBoxOf(c);
+        if (box) runs.push(box);
+        else {
+          const t = textContent(c);
+          if (t) runs.push({ text: t, font: fontOf(c) });
+        }
+      }
+    }
+  })(inst);
+  return runs;
+}
+function fontKey(font) {
+  return [
+    font.size,
+    font.bold,
+    font.italic,
+    font.color,
+    font.lineHeight,
+    font.tracking,
+    font.mono,
+    font.family,
+    font.decoration,
+    font.decorationColor,
+  ].join("|");
+}
+// Wrap runs into visual lines: [{segments:[{text,font,width}],
+// width, height}]. Greedy word wrap across run boundaries — a
+// bold word mid-sentence wraps with its neighbours, it does not
+// get its own paragraph. Spaces at a wrap point are dropped;
+// explicit newlines break lines.
+function layoutTextRuns(runs, maxWidth) {
+  const lines = [];
+  let line = { segments: [], width: 0, height: 0 };
+  const pushLine = () => {
+    lines.push(line);
+    line = { segments: [], width: 0, height: 0 };
+  };
+  const addSegment = (text, font) => {
+    if (!text) return;
+    const width = measureFont(text, font, 0).width;
+    const last = line.segments[line.segments.length - 1];
+    if (last && fontKey(last.font) === fontKey(font)) {
+      last.text += text;
+      last.width += width;
+    } else line.segments.push({ text, font, width });
+    line.width += width;
+    line.height = Math.max(line.height, font.lineHeight);
+  };
+  for (const run of runs) {
+    if (run.box) {
+      if (maxWidth > 0 && line.width > 0 && line.width + run.width > maxWidth + 0.5)
+        pushLine();
+      line.segments.push({
+        text: "",
+        font: run.font,
+        width: run.width,
+        box: run,
+      });
+      line.width += run.width;
+      line.height = Math.max(line.height, run.height, run.font.lineHeight);
+      continue;
+    }
+    const parts = run.text.split(/(\n|\s+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part === "\n") {
+        pushLine();
+        continue;
+      }
+      const isSpace = /^\s+$/.test(part);
+      const w = measureFont(part, run.font, 0).width;
+      if (maxWidth > 0 && line.width > 0 && line.width + w > maxWidth + 0.5) {
+        pushLine();
+        if (isSpace) continue;
+      }
+      if (isSpace && line.width === 0 && maxWidth > 0) continue;
+      addSegment(part, run.font);
+    }
+  }
+  if (line.segments.length || !lines.length) pushLine();
+  for (const l of lines)
+    if (!l.height)
+      l.height = runs.length ? runs[0].font.lineHeight : tokens.type.body.size;
+  return lines;
+}
+
 // SF tracking (letter spacing) by point size, from Apple's HIG
 // Typography tracking table (SF Pro; the same curve serves macOS):
 // tight through the teens (17pt: -0.43), neutral at 12pt, opening
@@ -305,65 +1040,49 @@ const MONO_FAMILIES = new Set([
 ]);
 
 function fontOf(inst) {
-  // Font for a text leaf: nearest ancestor Text (or View) style.
-  let n = inst;
-  while (n) {
-    const st = flattenStyle(n.props && n.props.style);
-    if (
-      st.fontSize != null ||
-      st.fontWeight != null ||
-      st.color != null ||
-      st.lineHeight != null ||
-      st.letterSpacing != null ||
-      st.fontFamily != null
-    ) {
-      const size = st.fontSize != null ? Number(st.fontSize) : tokens.type.body.size;
-      // Line height: an explicit style lineHeight is absolute points
-      // (RN semantics); otherwise the macOS body leading ratio
-      // (16/13) scaled to the text's size — so the token scale is
-      // real, not decorative. Tracking: an explicit letterSpacing
-      // wins, else the SF curve at the text's size.
-      // Weight: semibold (600) renders on the bold face — the stack
-      // has regular + bold only, no semibold face yet.
-      return {
-        size,
-        bold:
-          st.fontWeight != null &&
-          (st.fontWeight === "bold" ||
-            st.fontWeight === "semibold" ||
-            Number(st.fontWeight) >= 600),
-        color: st.color || "#ffffff",
-        align: st.textAlign || "left",
-        lineHeight:
-          st.lineHeight != null
-            ? Number(st.lineHeight)
-            : size * tokens.type.body.lineHeight,
-        tracking:
-          st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
-        mono:
-          st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
-        // Raw family, passed through to the host: the painter's
-        // registry resolves it to a face (bundled icon fonts);
-        // "" is the system faces. mono above stays the only thing
-        // the layout path collapses the family to.
-        family: st.fontFamily != null ? String(st.fontFamily) : "",
-      };
-    }
-    n = n.parent;
+  // Font for a text leaf: text style props INHERIT root->leaf
+  // (RN nested-Text semantics): a nested Text that sets only
+  // fontWeight keeps the parent color/size/align, and a style
+  // carrying only textAlign still counts (the old nearest-style
+  // walk required a font prop, so textAlign-only styles were
+  // silently dropped — audit P1).
+  const chain = [];
+  for (let n = inst; n; n = n.parent) chain.unshift(n);
+  const st = {};
+  const TEXT_PROPS = [
+    "fontSize",
+    "fontWeight",
+    "fontStyle",
+    "color",
+    "lineHeight",
+    "letterSpacing",
+    "fontFamily",
+    "textAlign",
+    "textDecorationLine",
+    "textDecorationColor",
+  ];
+  for (const n of chain) {
+    const ns = flattenStyle(n.props && n.props.style);
+    for (const k of TEXT_PROPS) if (ns[k] != null) st[k] = ns[k];
   }
-  // No font anywhere up the tree: the system body style (13pt,
-  // macOS body). The #ffffff default stays — the manifest's dark
-  // textPrimary is #FAFAFA, a value change for a later surface,
-  // not this PR.
+  const size = st.fontSize != null ? Number(st.fontSize) : tokens.type.body.size;
   return {
-    size: tokens.type.body.size,
-    bold: false,
-    color: "#ffffff",
-    align: "left",
-    lineHeight: tokens.type.body.size * tokens.type.body.lineHeight,
-    tracking: trackingForSize(tokens.type.body.size),
-    mono: false,
-    family: "",
+    size,
+    bold:
+      st.fontWeight != null &&
+      (st.fontWeight === "bold" ||
+        st.fontWeight === "semibold" ||
+        Number(st.fontWeight) >= 600),
+    italic: st.fontStyle === "italic" || st.fontStyle === "oblique",
+    color: st.color || "#ffffff",
+    align: st.textAlign || "left",
+    decoration: st.textDecorationLine || "none",
+    decorationColor: st.textDecorationColor || null,
+    lineHeight:
+      st.lineHeight != null ? Number(st.lineHeight) : size * tokens.type.body.lineHeight,
+    tracking: st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
+    mono: st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
+    family: st.fontFamily != null ? String(st.fontFamily) : "",
   };
 }
 
@@ -384,7 +1103,18 @@ function measureFont(text, font, maxW) {
 }
 
 function applyStyleToNode(inst) {
-  const st = flattenStyle(inst.props && inst.props.style);
+  let st = flattenStyle(inst.props && inst.props.style);
+  // RN `horizontal` arranges a ScrollView's children in a row; the
+  // renderer has one node for the viewport and its content, so the
+  // row direction goes on that node (without mutating the props).
+  if (
+    inst.type === "ScrollView" &&
+    inst.props &&
+    inst.props.horizontal &&
+    st.flexDirection !== "row"
+  ) {
+    st = Object.assign({}, st, { flexDirection: "row" });
+  }
   Sevyn.yogaSetStyle(inst.yogaId, st);
 }
 
@@ -393,35 +1123,17 @@ function applyStyleToNode(inst) {
 // expects {width, height} back. measureText wraps for us.
 function installTextMeasure(inst) {
   Sevyn.yogaSetMeasureFunc(inst.yogaId, (w, wm, h, hm) => {
-    const font = fontOf(inst);
-    const text = textContent(inst);
-    // widthMode: 0 undefined, 1 exactly, 2 at-most (matches Yoga).
-    // An exact width is a wrap constraint, not a free pass: the
-    // height must be the WRAPPED height at that width. The old code
-    // passed maxW = 0 for exactly, so a Text stretched to an exact
-    // width reported single-line height while the painter wrapped it
-    // into several lines — the extra lines painted outside the node's
-    // box (the AI sidebar bubble: text spilled below the pill, and
-    // wrapped AI prose overlapped the next row). At-most needs the
-    // wrapped width too: measureText returns the unwrapped width even
-    // when it wrapped, so a Text measured at-most sized to its full
-    // single-line width and overflowed its parent horizontally.
     const maxW = wm === 2 || wm === 1 ? w : 0;
-    const m = measureFont(text, font, maxW);
-    // Wrapped width: the longest wrapped line (maxW > 0), else the
-    // full width. Wrap here and measure each line — the painter draws
-    // exactly this wrap, so measure and paint agree.
-    let width = m.width;
-    if (maxW > 0) {
-      const wrapped = wrapText(text, font, maxW);
-      width = 0;
-      for (const line of wrapped.split("\n")) {
-        width = Math.max(width, measureFont(line, font, 0).width);
-      }
+    const lines = layoutTextRuns(textRuns(inst), maxW);
+    let width = 0;
+    let height = 0;
+    for (const l of lines) {
+      width = Math.max(width, l.width);
+      height += l.height;
     }
-    // Exactly-constrained width wins; otherwise the measured width.
     if (wm === 1) width = w;
-    return { width, height: m.height };
+    else if (wm === 2) width = Math.min(width, w);
+    return { width, height };
   });
 }
 
@@ -449,18 +1161,31 @@ function installTextInputMeasure(inst) {
     const wrapped = multiline ? wrapMultiline(display, font, maxW) : display;
     const lines = multiline ? wrapped.split("\n").length : 1;
     const m = measureFont(display, font, 0);
-    // A multiline input measured at-most sizes to its longest wrapped
-    // line, not its unwrapped width — the same measure contract as
-    // Text. A single-line input sizes to its full text, as before.
+    // A multiline input sizes to its longest wrapped line, not its
+    // unwrapped width — the same measure contract as Text. With no
+    // width constraint the wrapped lines are the logical (\n) lines;
+    // the old code returned the whole note's concatenated width
+    // there. A single-line input sizes to its full text, as before.
     let width = m.width;
-    if (multiline && maxW > 0) {
+    if (multiline) {
       width = 0;
       for (const line of wrapped.split("\n")) {
         width = Math.max(width, measureFont(line, font, 0).width);
       }
     }
     if (wm === 1) width = w;
-    return { width, height: font.lineHeight * lines };
+    else if (wm === 2) width = Math.min(width, w);
+    // Clamp to the height constraint (Notes scroll layer 2): the
+    // measure used to ignore h/hm and always report the full
+    // wrapped height, so a flex:1 multiline editor could grow its
+    // frame to the note's content height instead of keeping the
+    // bounded frame its parent gave it — and a field whose frame
+    // IS its content has nothing to scroll (maxOffset 0). Exactly
+    // returns the constraint; at-most caps the intrinsic height.
+    let height = font.lineHeight * lines;
+    if (hm === 1) height = h;
+    else if (hm === 2) height = Math.min(height, h);
+    return { width, height };
   });
 }
 
@@ -488,7 +1213,7 @@ function wrapLogicalLine(line, font, maxWidth) {
   let cur = "";
   for (const word of words) {
     const trial = cur ? cur + " " + word : word;
-    if (measureFont(trial, font, 0).width <= maxWidth) {
+    if (measureFont(trial, font, 0).width <= maxWidth + 0.5) {
       cur = trial;
     } else {
       if (cur) lines.push(cur);
@@ -859,8 +1584,77 @@ function gradientsOf(style, w, h) {
 let opsCacheHits = 0;
 let opsCacheMisses = 0;
 
+// RN P3: Animated / opacity / transform paint. Style values may be
+// Animated nodes (__getValue) — resolve them at emit time so a
+// JS-driven animation paints per frame. Opacity inherits as a
+// product down the subtree and rides each op (host parseOps reads
+// it into DrawOp.opacity); translate offsets the emit origin;
+// scale is recorded on ops for the host transform path. A subtree
+// carrying any of these is volatile: it never enters the ops
+// cache, or a cached frame would freeze the animation.
+function resolveStyleNumber(value, fallback) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof value.__getValue === "function") {
+    const n = value.__getValue();
+    if (typeof n === "number" && Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+function styleFx(inst) {
+  const st = flattenStyle(inst.props && inst.props.style);
+  let dx = 0;
+  let dy = 0;
+  let scaleX = 1;
+  let scaleY = 1;
+  let animated = false;
+  const opacity = resolveStyleNumber(st.opacity, 1);
+  if (st.opacity && typeof st.opacity === "object") animated = true;
+  if (Array.isArray(st.transform)) {
+    for (const entry of st.transform) {
+      if (!entry || typeof entry !== "object") continue;
+      for (const key of Object.keys(entry)) {
+        if (entry[key] && typeof entry[key] === "object") animated = true;
+        const n = resolveStyleNumber(entry[key], NaN);
+        if (!Number.isFinite(n)) continue;
+        if (key === "translateX") dx += n;
+        else if (key === "translateY") dy += n;
+        else if (key === "scale") {
+          scaleX *= n;
+          scaleY *= n;
+        } else if (key === "scaleX") scaleX *= n;
+        else if (key === "scaleY") scaleY *= n;
+      }
+    }
+  }
+  // LayoutAnimation in flight: per-instance glide offset + fade.
+  const layoutFx = layoutAnimationFxFor(inst);
+  if (layoutFx) {
+    dx += layoutFx.dx;
+    dy += layoutFx.dy;
+    scaleX *= layoutFx.scaleX;
+    scaleY *= layoutFx.scaleY;
+    animated = true;
+  }
+  return {
+    opacity: Math.max(0, Math.min(1, opacity * (layoutFx ? layoutFx.opacity : 1))),
+    dx,
+    dy,
+    scaleX,
+    scaleY,
+    animated,
+    active:
+      animated || opacity !== 1 || dx !== 0 || dy !== 0 || scaleX !== 1 || scaleY !== 1,
+  };
+}
+function subtreeHasFx(inst) {
+  if (styleFx(inst).active) return true;
+  for (const c of inst.children) if (subtreeHasFx(c)) return true;
+  return false;
+}
+
 function subtreeSnapshot(inst, out) {
   if (inst.type === "TextInput" || inst.type === "ScrollView") return false;
+  if (styleFx(inst).active) return false;
   if (inst === focusedInstance) return false;
   if (textDropCaret && textDropCaret.inst === inst) return false;
   if (inst.props && inst.props.selectable) return false;
@@ -912,13 +1706,74 @@ function fontKeyOf(inst) {
     f.tracking,
     f.mono,
     f.family,
+    f.decoration,
   ].join("|");
 }
 
-function emitInstance(inst, ox, oy, ops, clip) {
+// RefreshControl: the element passed as ScrollView's
+// refreshControl prop (RN shape). Its props carry refreshing /
+// onRefresh / enabled / tintColor / title / colors.
+function refreshControlProps(inst) {
+  const rc = inst.props && inst.props.refreshControl;
+  if (!rc || typeof rc !== "object") return null;
+  const p = rc.props || rc;
+  if (!p || (p.onRefresh == null && p.refreshing == null)) return null;
+  return p;
+}
+const REFRESH_PULL_THRESHOLD = 64;
+const REFRESH_HEADER_H = 48;
+// Spinner header: 8 dots fading around a circle (phase from
+// pull distance, or wall clock while refreshing) + title.
+function emitRefreshHeader(inst, rc, x, y, w, ops) {
+  const pull = refreshDisplayedPull(inst._refreshPull || 0);
+  const phase = rc.refreshing
+    ? Math.floor(Date.now() / 100) % 8
+    : Math.min(7, Math.floor((pull / REFRESH_PULL_THRESHOLD) * 8));
+  const color = rc.tintColor || (Array.isArray(rc.colors) && rc.colors[0]) || "#8e8e93";
+  const cx = x + w / 2;
+  const cy = y + REFRESH_HEADER_H / 2 - (rc.title ? 8 : 0);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const fade = 1 - ((phase - i + 8) % 8) / 8;
+    ops.push({
+      type: "rect",
+      x: cx + Math.cos(a) * 10 - 2,
+      y: cy + Math.sin(a) * 10 - 2,
+      w: 4,
+      h: 4,
+      radius: 2,
+      color: colorWithAlpha(color, 0.25 + 0.75 * fade),
+      nodeId: -1,
+    });
+  }
+  if (rc.title)
+    ops.push({
+      type: "text",
+      x,
+      y: y + REFRESH_HEADER_H - 18,
+      w,
+      h: 16,
+      text: String(rc.title),
+      fontSize: 12,
+      bold: false,
+      lineHeight: 16,
+      letterSpacing: 0,
+      mono: false,
+      family: "",
+      color: rc.titleColor || color,
+      align: "center",
+      nodeId: -1,
+    });
+}
+
+let presentRanges = null;
+let lastPresentOps = null;
+let lastPresentRanges = new Map();
+function emitInstance(inst, ox, oy, ops, clip, fx) {
   if (inst.hidden) return;
+  const rangeStart = ops.length;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
-  const cache = inst._opsCache;
+  const cache = fx && fx.active ? null : inst._opsCache;
   if (
     cache &&
     cache.ox === ox &&
@@ -933,11 +1788,12 @@ function emitInstance(inst, ox, oy, ops, clip) {
   ) {
     opsCacheHits++;
     for (const op of cache.ops) ops.push(op);
+    if (presentRanges) presentRanges.set(inst, [rangeStart, ops.length]);
     return;
   }
   opsCacheMisses++;
   const start = ops.length;
-  emitInstanceBody(inst, ox, oy, ops, clip);
+  emitInstanceBody(inst, ox, oy, ops, clip, fx);
   const snapshot = [];
   if (subtreeSnapshot(inst, snapshot)) {
     inst._opsCache = {
@@ -955,9 +1811,43 @@ function emitInstance(inst, ox, oy, ops, clip) {
   } else {
     inst._opsCache = null;
   }
+  if (presentRanges) presentRanges.set(inst, [rangeStart, ops.length]);
 }
 
-function emitInstanceBody(inst, ox, oy, ops, clip) {
+function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
+  const own = styleFx(inst);
+  const parentFx = fx || {
+    opacity: 1,
+    dx: 0,
+    dy: 0,
+    scaleX: 1,
+    scaleY: 1,
+    active: false,
+  };
+  const effective = {
+    opacity: parentFx.opacity * own.opacity,
+    dx: parentFx.dx + own.dx,
+    dy: parentFx.dy + own.dy,
+    scaleX: parentFx.scaleX * own.scaleX,
+    scaleY: parentFx.scaleY * own.scaleY,
+    active: parentFx.active || own.active,
+  };
+  const start = ops.length;
+  emitInstanceBodyInner(inst, ox + own.dx, oy + own.dy, ops, clip, effective);
+  // Stamp this subtree's ops with the inherited opacity / scale.
+  // Child wrappers already stamped theirs (with the same product),
+  // so only unstamped ops — this instance's own — are filled here.
+  if (effective.active) {
+    for (let i = start; i < ops.length; i++) {
+      if (ops[i].opacity === undefined) ops[i].opacity = effective.opacity;
+      if (ops[i].scaleX === undefined && effective.scaleX !== 1)
+        ops[i].scaleX = effective.scaleX;
+      if (ops[i].scaleY === undefined && effective.scaleY !== 1)
+        ops[i].scaleY = effective.scaleY;
+    }
+  }
+}
+function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
   if (inst.hidden) return;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   const x = ox + l.x;
@@ -965,10 +1855,14 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
   const w = l.width;
   const h = l.height;
   const st = flattenStyle(inst.props && inst.props.style);
-  const pressable = inst.type === "Pressable" || !!(inst.props && inst.props.onPress);
+  const pressable =
+    inst.type === "Pressable" ||
+    !!(inst.props && inst.props.onPress) ||
+    hasResponderHandlers(inst);
   const nodeId = pressable ? inst.yogaId : -1;
 
   if (inst.type === "ScrollView") {
+    emitShadowOps(st, x, y, w, h, ops);
     // Clip to the viewport; children shift by the scroll offset.
     ops.push({ type: "pushClip", x, y, w, h, radius: st.borderRadius || 0 });
     if (st.backgroundColor) {
@@ -982,19 +1876,42 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       // -1, as before — no other ScrollView changes behaviour.
       // Children are emitted after this rect, so a row still wins
       // the hit-test where it overlaps the list surface.
-      ops.push({
-        type: "rect",
-        x,
-        y,
-        w,
-        h,
-        color: st.backgroundColor,
-        radius: st.borderRadius || 0,
-        nodeId:
-          inst.props && (inst.props.onContextMenu || inst.props.onPress)
-            ? inst.yogaId
-            : -1,
-      });
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: st.backgroundColor,
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId:
+              inst.props && (inst.props.onContextMenu || inst.props.onPress)
+                ? inst.yogaId
+                : -1,
+          },
+          strokeFields(st),
+        ),
+      );
+    } else if (borderOf(st).uniform) {
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: "#00000000",
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId: -1,
+          },
+          strokeFields(st),
+        ),
+      );
     }
     // Gradient layers over the colour rect, CSS order (first
     // listed paints on top, so emit in reverse).
@@ -1005,7 +1922,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         y,
         w,
         h,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
         gradient,
         nodeId:
           inst.props && (inst.props.onContextMenu || inst.props.onPress)
@@ -1038,11 +1956,83 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     contentExtent(inst, 0, 0);
     inst.contentWidth = cw;
     inst.contentHeight = ch;
-    const horizontal = st.flexDirection === "row";
+    const horizontal = isHorizontalScrollView(inst);
+    // Clamp the offset to the known content extent: an initial
+    // contentOffset past the end (or content that shrank under a
+    // scrolled position) must not paint blank space. Skipped while
+    // the content extent is still 0 so a starting offset survives
+    // until its content exists.
+    if (!inst._physicsOverscroll) {
+      if (horizontal && cw > 0)
+        inst.scrollX = Math.max(0, Math.min(Math.max(0, cw - w), inst.scrollX));
+      if (!horizontal && ch > 0)
+        inst.scrollY = Math.max(0, Math.min(Math.max(0, ch - h), inst.scrollY));
+    }
     const dx = horizontal ? -inst.scrollX : 0;
-    const dy = horizontal ? 0 : -inst.scrollY;
-    for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true);
+    let dy = horizontal ? 0 : -inst.scrollY;
+    const rc = horizontal ? null : refreshControlProps(inst);
+    if (
+      rc &&
+      inst._refreshWasRefreshing &&
+      !rc.refreshing &&
+      (inst._refreshPull || 0) > 0 &&
+      !inst._refreshSpringTimer
+    )
+      scheduleRefreshSpring(inst);
+    if (rc) inst._refreshWasRefreshing = !!rc.refreshing;
+    if (rc && !rc.refreshing && inst.scrollY > 0) {
+      inst._refreshPull = 0;
+      inst._refreshFired = false;
+    }
+    const refreshShift = rc
+      ? rc.refreshing
+        ? REFRESH_HEADER_H
+        : refreshDisplayedPull(inst._refreshPull || 0) * 0.75
+      : 0;
+    dy += refreshShift;
+    emitInsetShadowOps(st, x, y, w, h, ops);
+    for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true, fx);
+    if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
+      emitRefreshHeader(inst, rc, x, y, w, ops);
     ops.push({ type: "popClip" });
+    if (borderOf(st).any && !borderOf(st).uniform) emitBorderSideOps(st, x, y, w, h, ops);
+    // Scroll indicator thumb on the scroll axis (RN defaults both
+    // shows*ScrollIndicator props to true), painted over the
+    // content edge like the multiline TextInput thumb and never
+    // hit-testable.
+    const p = inst.props || {};
+    const thumb = horizontal
+      ? p.showsHorizontalScrollIndicator !== false
+        ? scrollIndicatorThumb(w, cw, inst.scrollX)
+        : null
+      : p.showsVerticalScrollIndicator !== false
+        ? scrollIndicatorThumb(h, ch, inst.scrollY)
+        : null;
+    if (thumb) {
+      ops.push(
+        horizontal
+          ? {
+              type: "rect",
+              x: x + thumb.position,
+              y: y + h - 6,
+              w: thumb.length,
+              h: 4,
+              radius: 2,
+              color: "#8e8e9388",
+              nodeId: -1,
+            }
+          : {
+              type: "rect",
+              x: x + w - 6,
+              y: y + thumb.position,
+              w: 4,
+              h: thumb.length,
+              radius: 2,
+              color: "#8e8e9388",
+              nodeId: -1,
+            },
+      );
+    }
     return;
   }
 
@@ -1069,7 +2059,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       y,
       w,
       h,
-      radius: st.borderRadius || 0,
+      radius: maxRadiusOf(st),
+      radii: radiiOf(st),
       blurRadius: 2 + intensity * 0.32,
       color: tintHex,
       nodeId,
@@ -1087,17 +2078,24 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // the desktop surface.
     const menuId = inst.props && inst.props.onContextMenu ? inst.yogaId : -1;
     const hitId = nodeId >= 0 ? nodeId : menuId;
-    if (st.backgroundColor) {
-      ops.push({
-        type: "rect",
-        x,
-        y,
-        w,
-        h,
-        color: st.backgroundColor,
-        radius: st.borderRadius || 0,
-        nodeId: hitId,
-      });
+    emitShadowOps(st, x, y, w, h, ops);
+    if (st.backgroundColor || borderOf(st).uniform) {
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: st.backgroundColor || "#00000000",
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId: hitId,
+          },
+          strokeFields(st),
+        ),
+      );
     } else if (pressable || menuId >= 0) {
       // Pressable with no background still needs a hit rect — and
       // so does a View with onContextMenu and no background.
@@ -1113,11 +2111,13 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         y,
         w,
         h,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
         gradient,
         nodeId: hitId,
       });
     }
+    if (borderOf(st).any && !borderOf(st).uniform) emitBorderSideOps(st, x, y, w, h, ops);
   } else if (inst.type === "WebView") {
     // A WebView paints its background rect like a View; the adopted
     // Chromium surface is composited on top of it by Genesis, so the
@@ -1133,7 +2133,8 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         w,
         h,
         color: st.backgroundColor,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
         nodeId: -1,
       });
     }
@@ -1179,28 +2180,133 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         });
       }
     }
-    if (raw) {
-      const text = wrapText(raw, font, w);
-      ops.push({
-        type: "text",
-        x,
-        y,
-        w,
-        h,
-        text,
-        fontSize: font.size,
-        bold: font.bold,
-        lineHeight: font.lineHeight,
-        letterSpacing: font.tracking,
-        mono: font.mono,
-        family: font.family,
-        color: font.color,
-        align: font.align,
-        nodeId,
-      });
+    const runs0 = textRuns(inst);
+    if (raw || runs0.some((r) => r.box)) {
+      const runs = runs0;
+      const uniform =
+        !runs.some((r) => r.box) &&
+        (runs.length <= 1 ||
+          runs.every((r) => fontKey(r.font) === fontKey(runs[0].font)));
+      if (uniform && runs.every((r) => r.font.decoration === "none")) {
+        // Legacy single-op path: one style for the whole
+        // paragraph, host aligns within (x, w).
+        ops.push({
+          type: "text",
+          x,
+          y,
+          w,
+          h,
+          text: wrapText(raw, font, w),
+          fontSize: font.size,
+          bold: font.bold,
+          italic: font.italic,
+          lineHeight: font.lineHeight,
+          letterSpacing: font.tracking,
+          mono: font.mono,
+          family: font.family,
+          color: font.color,
+          align: font.align,
+          nodeId,
+        });
+      } else {
+        // Per-run paint: each wrapped line is positioned by the
+        // paragraph textAlign, each segment by its own font.
+        const lines = layoutTextRuns(runs, w);
+        let ly = y;
+        lines.forEach((line, row) => {
+          let lx = x;
+          let gap = 0;
+          if (font.align === "center") lx = x + Math.max(0, (w - line.width) / 2);
+          else if (font.align === "right") lx = x + Math.max(0, w - line.width);
+          else if (
+            font.align === "justify" &&
+            row < lines.length - 1 &&
+            line.segments.length > 1 &&
+            line.width < w
+          )
+            gap = (w - line.width) / (line.segments.length - 1);
+          for (const seg of line.segments) {
+            if (seg.box) {
+              const by = ly + line.height - seg.box.height;
+              if (seg.box.src)
+                ops.push({
+                  type: "image",
+                  x: lx,
+                  y: by,
+                  w: seg.box.width,
+                  h: seg.box.height,
+                  asset: seg.box.src,
+                  radius: seg.box.radius,
+                  nodeId: -1,
+                });
+              else if (seg.box.backgroundColor)
+                ops.push({
+                  type: "rect",
+                  x: lx,
+                  y: by,
+                  w: seg.box.width,
+                  h: seg.box.height,
+                  color: seg.box.backgroundColor,
+                  radius: seg.box.radius,
+                  nodeId: -1,
+                });
+            } else if (seg.text.trim()) {
+              ops.push({
+                type: "text",
+                x: lx,
+                y: ly,
+                w: seg.width,
+                h: line.height,
+                text: seg.text,
+                fontSize: seg.font.size,
+                bold: seg.font.bold,
+                italic: seg.font.italic,
+                lineHeight: seg.font.lineHeight,
+                letterSpacing: seg.font.tracking,
+                mono: seg.font.mono,
+                family: seg.font.family,
+                color: seg.font.color,
+                align: "left",
+                nodeId,
+              });
+            }
+            const deco = seg.font.decoration || "none";
+            if (deco.includes("underline") || deco.includes("line-through")) {
+              const dy = deco.includes("underline")
+                ? ly + line.height - 2
+                : ly + line.height / 2;
+              ops.push({
+                type: "rect",
+                x: lx,
+                y: dy,
+                w: seg.width,
+                h: 1,
+                color: seg.font.decorationColor || seg.font.color,
+                nodeId: -1,
+              });
+            }
+            lx += seg.width + gap;
+          }
+          ly += line.height;
+        });
+      }
     }
   } else if (inst.type === "Image") {
-    const src = inst.props && inst.props.source;
+    emitShadowOps(st, x, y, w, h, ops);
+    // RN source shapes: string path, {uri}, Metro asset number,
+    // or an array of candidates (first wins here; the shim's
+    // load-event path owns fallback selection).
+    const rawSrc = inst.props && inst.props.source;
+    const src =
+      typeof rawSrc === "number"
+        ? `asset:${rawSrc}`
+        : Array.isArray(rawSrc)
+          ? rawSrc[0] && typeof rawSrc[0] === "object"
+            ? rawSrc[0].uri
+            : rawSrc[0]
+          : rawSrc && typeof rawSrc === "object"
+            ? rawSrc.uri
+            : rawSrc;
     // Cover-fit (CSS object-fit: cover): when the app asks for it,
     // the host crops the source to the target aspect instead of
     // stretching the full source onto the full target rect. Opt-in —
@@ -1240,6 +2346,11 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       if (toks[0]) posX = coord(toks[0]);
       if (toks[1]) posY = coord(toks[1]);
     }
+    const tintColor = (inst.props && inst.props.tintColor) || st.tintColor || undefined;
+    const imageBlurRadius = Math.max(
+      0,
+      Number((inst.props && inst.props.blurRadius) ?? st.blurRadius) || 0,
+    );
     if (src === "camera:live") {
       // Live camera preview: the host paints the current frame from
       // camd's shared-memory framebuffer at present time and
@@ -1259,7 +2370,10 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     } else if (src === "video:remote") {
       // Live remote-video frame (calls): the host paints the current
@@ -1278,7 +2392,10 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     } else if (typeof src === "string" && src.startsWith("video:live:")) {
       // Live video frame (videod): the id is the part after the
@@ -1298,7 +2415,10 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     } else if (src) {
       ops.push({
@@ -1313,9 +2433,30 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
         fit,
         posX,
         posY,
-        radius: st.borderRadius || 0,
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     }
+    if (borderOf(st).uniform)
+      ops.push(
+        Object.assign(
+          {
+            type: "rect",
+            x,
+            y,
+            w,
+            h,
+            color: "#00000000",
+            radius: maxRadiusOf(st),
+            radii: radiiOf(st),
+            nodeId: -1,
+          },
+          strokeFields(st),
+        ),
+      );
+    else if (borderOf(st).any) emitBorderSideOps(st, x, y, w, h, ops);
   } else if (inst.type === "TextInput") {
     const font = fontOf(inst);
     const value =
@@ -1334,27 +2475,70 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     // content box, never flush against the well's border and never
     // past it. Multiline wraps at the content width; single-line
     // scrolls horizontally so the caret stays visible.
-    const { padL, padR } = textInputPadding(inst);
+    const { padL, padR, padT, padB } = textInputPadding(inst);
     const contentX = x + padL;
     const contentW = Math.max(0, w - padL - padR);
     const scrollX = textInputScrollX(inst, contentW);
     const display = multiline ? wrapMultiline(drawn, font, contentW) : drawn;
+    // Multiline vertical scroll (Notes scroll layer 2): the field
+    // is its own scroll container. scrollY is the instance offset
+    // scrollAt writes on wheel/trackpad; paint clamps it to the
+    // content and reveals the caret when an edit/caret move asked
+    // (requestCaretReveal — never on a wheel scroll, so reading
+    // away from the caret sticks). An external value change keeps
+    // the offset (clamped): a toolbar edit must not jump to the
+    // top — an app that swaps documents keys the field by session
+    // (Notes does) to start the new one at the top. Single-line
+    // fields keep their horizontal scroll and top-aligned paint
+    // exactly as before (padT/padB only inset the multiline
+    // viewport).
+    let ml = null;
+    let scrollY = 0;
+    if (multiline) {
+      ml = multilineTextMetrics(inst, w, h);
+      inst.contentWidth = w;
+      inst.contentHeight = ml.contentH + padT + padB;
+      scrollY = Math.max(0, Math.min(ml.maxOffset, inst.scrollY || 0));
+      if (inst._mlRevealCaret) {
+        inst._mlRevealCaret = false;
+        const row = caretRowInLines(ml.lines, caretOffsetFor(inst));
+        const top = row * ml.lineHeight;
+        const bottom = top + ml.lineHeight;
+        if (top < scrollY) scrollY = top;
+        else if (bottom > scrollY + ml.viewportH) scrollY = bottom - ml.viewportH;
+        scrollY = Math.max(0, Math.min(ml.maxOffset, scrollY));
+      }
+      inst.scrollY = scrollY;
+    }
+    const textTop = multiline ? y + padT - scrollY : y;
+    emitShadowOps(st, x, y, w, h, ops);
     // Hit rect (background or transparent) so a click focuses the input.
-    ops.push({
-      type: "rect",
-      x,
-      y,
-      w,
-      h,
-      color: st.backgroundColor || "#00000000",
-      radius: st.borderRadius || 0,
-      nodeId: inst.yogaId,
-    });
+    ops.push(
+      Object.assign(
+        {
+          type: "rect",
+          x,
+          y,
+          w,
+          h,
+          color: st.backgroundColor || "#00000000",
+          radius: maxRadiusOf(st),
+          radii: radiiOf(st),
+          nodeId: inst.yogaId,
+        },
+        strokeFields(st),
+      ),
+    );
+    if (borderOf(st).any && !borderOf(st).uniform) emitBorderSideOps(st, x, y, w, h, ops);
     // Clip the text, highlight, and caret to the content box: long
     // single-line text must scroll inside the well, never paint past
     // it (the old code drew un-wrapped from the node's left edge with
     // no clip, so it spilled over the well's right border).
-    ops.push({ type: "pushClip", x: contentX, y, w: contentW, h });
+    ops.push(
+      multiline
+        ? { type: "pushClip", x: contentX, y: y + padT, w: contentW, h: ml.viewportH }
+        : { type: "pushClip", x: contentX, y, w: contentW, h },
+    );
     // Selection highlight (gap unit 3): the selected range, drawn
     // under the text so the glyphs stay readable — the painter
     // blends the alpha. One rect per visual line the range covers;
@@ -1382,7 +2566,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
           ops.push({
             type: "rect",
             x: contentX + x0 - scrollX,
-            y: y + row * lineH + 1,
+            y: textTop + row * lineH + 1,
             w: Math.max(0, x1 - x0),
             h: Math.max(1, lineH - 2),
             color: "#3b82f680",
@@ -1395,9 +2579,9 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       ops.push({
         type: "text",
         x: contentX - scrollX,
-        y,
+        y: textTop,
         w: contentW,
-        h,
+        h: multiline ? ml.contentH : h,
         text: display,
         fontSize: font.size,
         bold: font.bold,
@@ -1416,16 +2600,15 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     function caretRect(offset, color) {
       const caretText = textInputValueText(inst);
       const lines = visualLines(caretText, font, multiline ? contentW : 0);
-      let line = lines.find((l) => offset >= l.start && offset <= l.end);
-      if (!line) line = lines[lines.length - 1];
-      const row = lines.indexOf(line);
-      const colText = caretText.slice(line.start, offset);
+      const row = caretRowInLines(lines, offset);
+      const line = lines[row];
+      const colText = caretText.slice(line.start, Math.min(offset, line.end));
       const colW = colText ? measureFont(colText, font, 0).width : 0;
       const lineH = font.lineHeight;
       return {
         type: "rect",
         x: contentX + colW - scrollX + 1,
-        y: y + row * lineH + 1,
+        y: textTop + row * lineH + 1,
         w: 2,
         h: Math.max(1, lineH - 2),
         color,
@@ -1444,10 +2627,27 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       ops.push(caretRect(textDropCaret.offset, "#5B5BD6"));
     }
     ops.push({ type: "popClip" });
+    // Scrollbar thumb when the multiline content overflows: the
+    // affordance that there is more below (and where you are in
+    // it), matching the Fabric mount's thumb.
+    if (multiline && ml.maxOffset > 0) {
+      const thumbH = Math.max(24, (ml.viewportH * ml.viewportH) / ml.contentH);
+      const thumbY = y + padT + (ml.viewportH - thumbH) * (scrollY / ml.maxOffset);
+      ops.push({
+        type: "rect",
+        x: x + w - 6,
+        y: thumbY,
+        w: 4,
+        h: thumbH,
+        radius: 2,
+        color: "#8e8e9388",
+        nodeId: -1,
+      });
+    }
   }
 
   // Focus ring: a thin outline around the focused pressable / input.
-  if (focusedInstance === inst && (pressable || inst.type === "TextInput")) {
+  if (focusedInstance === inst) {
     const c = "#f5c518";
     const t = 2;
     ops.push({
@@ -1472,6 +2672,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     ops.push({ type: "rect", x: x + w, y, w: t, h, color: c, nodeId: -1 });
   }
 
+  if (inst.type !== "ScrollView") emitInsetShadowOps(st, x, y, w, h, ops);
   // overflow:"hidden" clips children to this view's rounded
   // bounds (the Fabric mount does the same) — a square photo
   // inside a rounded card must not bleed over the card's corners.
@@ -1482,14 +2683,15 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
       y,
       w,
       h,
-      radius: st.borderRadius || 0,
+      radius: maxRadiusOf(st),
+      radii: radiiOf(st),
     });
-    for (const c of inst.children) emitInstance(c, x, y, ops, true);
+    for (const c of inst.children) emitInstance(c, x, y, ops, true, fx);
     ops.push({ type: "popClip" });
     return;
   }
 
-  for (const c of inst.children) emitInstance(c, x, y, ops, clip);
+  for (const c of inst.children) emitInstance(c, x, y, ops, clip, fx);
 }
 
 // Free a Yoga node and its whole subtree (host deletions only — moves
@@ -1503,6 +2705,8 @@ function freeSubtree(inst) {
     Sevyn.yogaFreeNode(inst.yogaId);
     instancesByYogaId.delete(inst.yogaId);
   }
+  if (inst._paperTag != null && paperInstancesByTag.get(inst._paperTag) === inst)
+    paperInstancesByTag.delete(inst._paperTag);
 }
 
 function detachFromParent(inst) {
@@ -1518,6 +2722,164 @@ function detachFromParent(inst) {
     const i = rootContainer.children.indexOf(inst);
     if (i >= 0) rootContainer.children.splice(i, 1);
   }
+}
+
+// -------------------------------------------------------------------
+// LayoutAnimation (RN P3): configureNext snapshots every instance's
+// absolute box; the next present diffs boxes, moved instances glide
+// from their old position, created instances fade/scale in per the
+// config's create property, over config.duration with the config's
+// easing. Deleted instances are already unmounted and cannot paint
+// (named limit). Frames re-present on a 16ms timer; the completion
+// callback fires once at the end (rn-p3.js also races a guarantee).
+let pendingLayoutAnimation = null;
+let activeLayoutAnimation = null;
+function snapshotBoxes() {
+  const boxes = new Map();
+  function walk(inst) {
+    if (inst.hidden) return;
+    boxes.set(inst, absoluteBox(inst));
+    for (const c of inst.children) walk(c);
+  }
+  if (rootContainer) for (const c of rootContainer.children) walk(c);
+  return boxes;
+}
+function layoutEasing(type, t) {
+  if (type === "linear") return t;
+  if (type === "easeIn") return t * t;
+  if (type === "easeOut") return 1 - (1 - t) * (1 - t);
+  if (type === "spring") {
+    // Damped spring approximation, settles at 1.
+    return 1 - Math.exp(-6 * t) * Math.cos(10 * t);
+  }
+  // easeInEaseOut / keyboard / default
+  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+}
+function animateNextLayout(config, onEnd) {
+  if (!rootContainer) return false;
+  const before = snapshotBoxes();
+  const beforeParents = new Map();
+  before.forEach((_box, inst) => beforeParents.set(inst, inst.parent));
+  pendingLayoutAnimation = {
+    config: config || {},
+    onEnd: typeof onEnd === "function" ? onEnd : null,
+    before,
+    beforeParents,
+    beforeOps: lastPresentOps,
+    beforeRanges: lastPresentRanges,
+  };
+  return true;
+}
+function layoutAnimationFxFor(inst) {
+  const anim = activeLayoutAnimation;
+  if (!anim) return null;
+  const entry = anim.entries.get(inst);
+  if (!entry) return null;
+  const t = Math.min(1, (Date.now() - anim.startAt) / anim.duration);
+  const eased = layoutEasing(anim.type, t);
+  const scaleFor = (axis) =>
+    entry.scale === axis || entry.scale === "scaleXY"
+      ? entry.fromScale
+        ? 1 - eased
+        : eased
+      : 1;
+  return {
+    dx: entry.dx * (1 - eased),
+    dy: entry.dy * (1 - eased),
+    opacity: entry.fade ? eased : 1,
+    scaleX: scaleFor("scaleX"),
+    scaleY: scaleFor("scaleY"),
+  };
+}
+function startLayoutAnimationIfPending() {
+  if (!pendingLayoutAnimation || activeLayoutAnimation) return;
+  const pending = pendingLayoutAnimation;
+  pendingLayoutAnimation = null;
+  const duration =
+    typeof pending.config.duration === "number" ? pending.config.duration : 300;
+  const after = snapshotBoxes();
+  const entries = new Map();
+  const createProperty = pending.config.create && pending.config.create.property;
+  const updateProperty = pending.config.update && pending.config.update.property;
+  after.forEach((box, inst) => {
+    const before = pending.before.get(inst);
+    if (!before) {
+      if (createProperty)
+        entries.set(inst, {
+          dx: 0,
+          dy: 0,
+          fade: createProperty === "opacity",
+          scale:
+            createProperty === "scaleX" ||
+            createProperty === "scaleY" ||
+            createProperty === "scaleXY"
+              ? createProperty
+              : null,
+        });
+      return;
+    }
+    const dx = before.x - box.x;
+    const dy = before.y - box.y;
+    if (dx !== 0 || dy !== 0)
+      entries.set(inst, {
+        dx,
+        dy,
+        fade: updateProperty === "opacity",
+        scale:
+          updateProperty === "scaleX" ||
+          updateProperty === "scaleY" ||
+          updateProperty === "scaleXY"
+            ? updateProperty
+            : null,
+      });
+  });
+  // Deleted views: ghost-paint their last presented ops (cloned,
+  // non-hit-testable) fading/scaling out per the delete config.
+  const deleteProperty = pending.config.delete && pending.config.delete.property;
+  const ghosts = [];
+  if (deleteProperty && pending.beforeOps && pending.beforeRanges) {
+    pending.before.forEach((_box, inst) => {
+      if (after.has(inst)) return;
+      const parent = pending.beforeParents.get(inst);
+      if (parent && !after.has(parent) && pending.before.has(parent))
+        return; // nested under another deleted view: its ghost covers it
+      const range = pending.beforeRanges.get(inst);
+      if (!range || range[1] <= range[0]) return;
+      ghosts.push({
+        ops: pending.beforeOps.slice(range[0], range[1]),
+        property: deleteProperty,
+      });
+    });
+  }
+  if ((entries.size === 0 && ghosts.length === 0) || duration <= 0) {
+    if (pending.onEnd) pending.onEnd();
+    return;
+  }
+  const updateType =
+    (pending.config.update && pending.config.update.type) || "easeInEaseOut";
+  activeLayoutAnimation = {
+    entries,
+    ghosts,
+    duration,
+    type: updateType,
+    startAt: Date.now(),
+    onEnd: pending.onEnd,
+  };
+  const tick = () => {
+    if (!activeLayoutAnimation) return;
+    if (Date.now() - activeLayoutAnimation.startAt >= duration) {
+      const onEnd = activeLayoutAnimation.onEnd;
+      activeLayoutAnimation = null;
+      presentRoot();
+      if (onEnd) onEnd();
+      return;
+    }
+    presentRoot();
+    const timer = setTimeout(tick, 16);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  };
+  const timer = setTimeout(tick, 16);
+  if (timer && typeof timer.unref === "function") timer.unref();
 }
 
 // Rebuild the Yoga child lists from the instance tree, lay out, present.
@@ -1561,9 +2923,41 @@ function presentRoot() {
     if (auto) focusInstance(auto);
   }
   syncYogaChildren(rootContainer);
-  Sevyn.yogaCalculateLayout(rootContainer.yogaId, rootWidth, rootHeight);
+  const rtl =
+    getStatusSnapshot && getStatusSnapshot()["i18n.rtl"] === "1";
+  Sevyn.yogaCalculateLayout(
+    rootContainer.yogaId,
+    rootWidth,
+    rootHeight,
+    rtl ? "rtl" : "ltr",
+  );
+  startLayoutAnimationIfPending();
   const ops = [];
+  presentRanges = new Map();
   for (const c of rootContainer.children) emitInstance(c, 0, 0, ops, false);
+  lastPresentRanges = presentRanges;
+  presentRanges = null;
+  lastPresentOps = ops;
+  if (activeLayoutAnimation && activeLayoutAnimation.ghosts) {
+    const t = Math.min(
+      1,
+      (Date.now() - activeLayoutAnimation.startAt) /
+        activeLayoutAnimation.duration,
+    );
+    const eased = layoutEasing(activeLayoutAnimation.type, t);
+    for (const ghost of activeLayoutAnimation.ghosts) {
+      for (const op of ghost.ops) {
+        const clone = Object.assign({}, op, { nodeId: -1 });
+        if (ghost.property === "opacity")
+          clone.opacity = (op.opacity == null ? 1 : op.opacity) * (1 - eased);
+        if (ghost.property === "scaleX" || ghost.property === "scaleXY")
+          clone.scaleX = (op.scaleX == null ? 1 : op.scaleX) * (1 - eased);
+        if (ghost.property === "scaleY" || ghost.property === "scaleXY")
+          clone.scaleY = (op.scaleY == null ? 1 : op.scaleY) * (1 - eased);
+        ops.push(clone);
+      }
+    }
+  }
   // An empty ops list means the tree is gone — a render error with
   // no boundary unmounts the root (Music, 2026-12-04: the window
   // went blank on play). No app root legitimately renders nothing,
@@ -1581,6 +2975,7 @@ function presentRoot() {
 
 // ------------------------------------------------------------------- focus
 let focusedInstance = null;
+let accessibilityFocusedInstance = null;
 
 // TextInput caret + selection state (gap unit 3, audit #9/#24). The
 // caret offset (character index into the value) lives on the instance;
@@ -1727,6 +3122,9 @@ function applySelectionProp(inst) {
   if (inst.lastAppliedSelection === key) return;
   inst.lastAppliedSelection = key;
   setSelectionState(inst, sel.end, sel.start);
+  // A find jump must land visible: reveal the match in a
+  // multiline field even though the find field holds focus.
+  requestCaretReveal(inst);
 }
 
 // Move the caret, keeping (or starting) a selection: the anchor is
@@ -1785,6 +3183,7 @@ function applyUndoSnapshot(inst, snap) {
   inst.selectionAnchor = anchor;
   inst.selectionStart = anchor == null ? caret : Math.min(anchor, caret);
   inst.selectionEnd = anchor == null ? caret : Math.max(anchor, caret);
+  requestCaretReveal(inst);
   notifySelectionChange(inst, prev, {
     start: inst.selectionStart,
     end: inst.selectionEnd,
@@ -1877,7 +3276,69 @@ function textInputPadding(inst) {
   const st = flattenStyle(inst.props && inst.props.style);
   const padL = st.paddingLeft || st.paddingHorizontal || st.padding || 0;
   const padR = st.paddingRight || st.paddingHorizontal || st.padding || 0;
-  return { padL, padR };
+  const padT = st.paddingTop || st.paddingVertical || st.padding || 0;
+  const padB = st.paddingBottom || st.paddingVertical || st.padding || 0;
+  return { padL, padR, padT, padB };
+}
+
+function isMultilineInput(inst) {
+  return !!(inst && inst.type === "TextInput" && inst.props && inst.props.multiline);
+}
+
+// Multiline scroll metrics for a frame of w x h (Notes scroll
+// layer 2): the wrapped visual lines at the content width, the
+// viewport height inside the vertical padding, the full content
+// height, and the max scroll offset. Paint, scrollAt, drag
+// autoscroll, and caret reveal all read these, so they can never
+// disagree about how far the field can scroll. The placeholder
+// measures as its one line when the value is empty.
+function multilineTextMetrics(inst, w, h) {
+  const font = fontOf(inst);
+  const { padL, padR, padT, padB } = textInputPadding(inst);
+  const contentW = Math.max(0, w - padL - padR);
+  const viewportH = Math.max(0, h - padT - padB);
+  const value = textInputValue(inst);
+  const shown =
+    !value && inst.props && typeof inst.props.placeholder === "string"
+      ? inst.props.placeholder
+      : textInputValueText(inst);
+  const lines = visualLines(shown, font, contentW);
+  const lineHeight = font.lineHeight;
+  const contentH = lines.length * lineHeight;
+  return {
+    font,
+    padL,
+    padR,
+    padT,
+    padB,
+    contentW,
+    viewportH,
+    lines,
+    lineHeight,
+    contentH,
+    maxOffset: Math.max(0, contentH - viewportH),
+  };
+}
+
+// The visual row the caret paints on: the last line starting at or
+// before the offset (a caret in the wrap space between two lines
+// belongs to the line before it; a caret at a line start is on
+// that line).
+function caretRowInLines(lines, offset) {
+  let row = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].start <= offset) row = i;
+    else break;
+  }
+  return row;
+}
+
+// Ask the next paint to reveal the caret (typing, Enter, arrows,
+// undo, a controlled selection jump). Wheel scrolling never sets
+// this, so reading away from the caret sticks — the paint only
+// follows the caret when an edit or a caret move asked it to.
+function requestCaretReveal(inst) {
+  if (isMultilineInput(inst)) inst._mlRevealCaret = true;
 }
 
 // Horizontal scroll (px) for a single-line input: 0 while the caret
@@ -1917,11 +3378,21 @@ function offsetAtPoint(inst, px, py) {
   const isText = inst.type === "Text";
   const multiline = isText || !!(inst.props && inst.props.multiline);
   const text = isText ? textContent(inst) : textInputValueText(inst);
-  const { padL, padR } = isText ? { padL: 0, padR: 0 } : textInputPadding(inst);
+  const { padL, padR, padT } = isText
+    ? { padL: 0, padR: 0, padT: 0 }
+    : textInputPadding(inst);
   const contentW = Math.max(0, box.width - padL - padR);
   const lines = visualLines(text, font, multiline ? contentW : 0);
   const lineH = font.lineHeight;
-  let row = Math.floor((py - box.y) / lineH);
+  // A multiline field paints inside its vertical padding, shifted
+  // by its scroll offset — the click row must use the same origin
+  // or a click after scrolling lands lines away from the glyph
+  // under the pointer. Single-line/Text keep the frame origin.
+  const originY =
+    !isText && inst.props && inst.props.multiline
+      ? box.y + padT - (inst.scrollY || 0)
+      : box.y;
+  let row = Math.floor((py - originY) / lineH);
   row = Math.max(0, Math.min(lines.length - 1, row));
   const line = lines[row];
   // The glyphs start at the content box's left edge, shifted by the
@@ -1986,7 +3457,54 @@ function notifyTextInputActive() {
     );
 }
 
+// RN P3 focus + accessibility. Focusable: Pressable / TextInput
+// (as before), plus any node that opts in with tabIndex >= 0,
+// accessible + an interactive role, or onKeyDown. A plain View
+// with onPress stays a pointer affordance, not a Tab stop (gap
+// unit 13/14 — the shell's first Tab must land on the first dock
+// tile). Disabled / hidden / accessibilityElementsHidden nodes
+// are skipped. Order: positive tabIndex first (ascending), then
+// tree order. onFocus/onBlur fire on transitions; a focus-change
+// handler (AccessibilityInfo announce) observes every move.
+let focusChangeHandler = null;
+function setFocusChangeHandler(fn) {
+  focusChangeHandler = typeof fn === "function" ? fn : null;
+}
+function isDisabled(inst) {
+  const props = inst.props || {};
+  return !!(
+    props.disabled ||
+    (props.accessibilityState && props.accessibilityState.disabled)
+  );
+}
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "search",
+  "adjustable",
+]);
+function isFocusable(inst) {
+  if (!inst || inst.hidden || isDisabled(inst)) return false;
+  const props = inst.props || {};
+  if (props.accessibilityElementsHidden) return false;
+  if (
+    props.importantForAccessibility === "no" ||
+    props.importantForAccessibility === "no-hide-descendants"
+  )
+    return false;
+  if (typeof props.tabIndex === "number") return props.tabIndex >= 0;
+  if (inst.type === "Pressable" || inst.type === "TextInput") return true;
+  if (props.accessible && INTERACTIVE_ROLES.has(props.accessibilityRole)) return true;
+  if (typeof props.onKeyDown === "function") return true;
+  return false;
+}
 function focusInstance(inst) {
+  const previous = focusedInstance;
   focusedInstance = inst;
   notifyTextInputActive();
   if (inst && inst.type === "TextInput") {
@@ -1995,28 +3513,387 @@ function focusInstance(inst) {
     // after this, and a keyboard focus keeps the end position.
     setSelectionState(inst, textInputValue(inst).length, null);
   }
+  if (previous !== inst) {
+    if (previous && previous.props && typeof previous.props.onBlur === "function") {
+      try {
+        previous.props.onBlur({ nativeEvent: { target: previous.yogaId } });
+      } catch {}
+    }
+    if (inst && inst.props && typeof inst.props.onFocus === "function") {
+      try {
+        inst.props.onFocus({ nativeEvent: { target: inst.yogaId } });
+      } catch {}
+    }
+    if (focusChangeHandler) {
+      try {
+        focusChangeHandler(inst, previous);
+      } catch {}
+    }
+  }
+}
+function blurFocused() {
+  if (focusedInstance) focusInstance(null);
 }
 
 function focusables() {
   const out = [];
-  function walk(inst) {
+  function walk(inst, hiddenByAncestor) {
     if (inst.hidden) return;
-    // Only Pressable and TextInput are keyboard controls. A plain
-    // View with onPress (gap unit 13: the Files ScrollView, whose
-    // onPress clears the selection; gap unit 14: the desktop
-    // surface, whose onPress starts the marquee) is a pointer
-    // affordance, not a Tab stop — Tab must skip it, or the shell's
-    // first Tab would land on the desktop surface instead of the
-    // first dock tile and Enter would do nothing (M3 proved it:
-    // Tab + Enter must launch the first app). A View that wants
-    // keyboard activation must be a Pressable.
-    if (inst.type === "Pressable" || inst.type === "TextInput") {
-      out.push(inst);
-    }
-    for (const c of inst.children) walk(c);
+    const props = inst.props || {};
+    const hidden =
+      hiddenByAncestor ||
+      props.accessibilityElementsHidden ||
+      props.importantForAccessibility === "no-hide-descendants";
+    if (!hidden && isFocusable(inst)) out.push(inst);
+    for (const c of inst.children) walk(c, hidden);
   }
-  if (rootContainer) for (const c of rootContainer.children) walk(c);
+  if (rootContainer) for (const c of rootContainer.children) walk(c, false);
+  const tabIndexOf = (inst) =>
+    inst.props && typeof inst.props.tabIndex === "number" && inst.props.tabIndex > 0
+      ? inst.props.tabIndex
+      : 0;
+  return out
+    .map((inst, index) => ({ inst, index }))
+    .sort((a, b) => {
+      const ta = tabIndexOf(a.inst);
+      const tb = tabIndexOf(b.inst);
+      if (ta !== tb) return ta === 0 ? 1 : tb === 0 ? -1 : ta - tb;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.inst);
+}
+
+// Accessibility tree (RN P3): role / label / hint / value / state /
+// bounds / focusable per node, for AccessibilityInfo and the
+// future shell screen reader. An accessible node groups its
+// descendants (label falls back to descendant text); hidden
+// subtrees are omitted.
+function descendantText(inst) {
+  let out = "";
+  function walk(node) {
+    if (node.type === "#text") out += node.text || "";
+    for (const c of node.children) walk(c);
+  }
+  walk(inst);
+  return out.trim();
+}
+function accessibilityRoleOf(inst) {
+  const props = inst.props || {};
+  if (props.accessibilityRole) return props.accessibilityRole;
+  if (inst.type === "Pressable") return "button";
+  if (inst.type === "TextInput") return props.secureTextEntry ? "text" : "search";
+  if (inst.type === "Image") return "image";
+  if (inst.type === "Text") return "text";
+  if (inst.type === "ScrollView") return "scrollbar";
+  return "none";
+}
+function accessibilityLabelOf(inst) {
+  const props = inst.props || {};
+  if (typeof props.accessibilityLabel === "string" && props.accessibilityLabel)
+    return props.accessibilityLabel;
+  if (inst.type === "Text") return descendantText(inst);
+  if (inst.type === "TextInput") return props.placeholder || textInputValue(inst) || "";
+  if (typeof props.title === "string") return props.title;
+  if (props.accessible) return descendantText(inst);
+  return "";
+}
+function getAccessibilityTree() {
+  function build(inst, hiddenByAncestor) {
+    if (inst.hidden || inst.type === "#text") return null;
+    const props = inst.props || {};
+    const hidden =
+      hiddenByAncestor ||
+      props.accessibilityElementsHidden ||
+      props.importantForAccessibility === "no-hide-descendants";
+    if (hidden) return null;
+    const grouped = !!props.accessible;
+    const children = [];
+    if (!grouped) {
+      for (const c of inst.children) {
+        const node = build(c, hidden);
+        if (node) children.push(node);
+      }
+    }
+    const label = accessibilityLabelOf(inst);
+    const role = accessibilityRoleOf(inst);
+    const focusable = isFocusable(inst);
+    // Prune pure layout nodes with no semantics and no children.
+    if (!label && role === "none" && !focusable && children.length === 0) return null;
+    if (!label && role === "none" && !focusable && !grouped) {
+      return children.length === 1 ? children[0] : { children };
+    }
+    const state = props.accessibilityState || {};
+    return {
+      tag: inst.yogaId,
+      type: inst.type,
+      role,
+      label,
+      hint: props.accessibilityHint || "",
+      value: props.accessibilityValue || null,
+      state: {
+        disabled: isDisabled(inst),
+        selected: !!state.selected,
+        checked: state.checked === undefined ? undefined : !!state.checked,
+        expanded: state.expanded === undefined ? undefined : !!state.expanded,
+        busy: !!state.busy,
+      },
+      bounds: absoluteBox(inst),
+      focusable,
+      focused: focusedInstance === inst || accessibilityFocusedInstance === inst,
+      children,
+    };
+  }
+  const roots = [];
+  if (rootContainer) {
+    for (const c of rootContainer.children) {
+      const node = build(c, false);
+      if (node) {
+        if (node.children && !node.tag) roots.push(...node.children);
+        else roots.push(node);
+      }
+    }
+  }
+  return roots;
+}
+function readableAccessibilityNodes() {
+  const out = [];
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      const readable =
+        node.tag != null && (node.label || node.role !== "none" || node.focusable);
+      if (readable) out.push(node);
+      // A labelled interactive element groups its descendants (its
+      // Text child is the same stop, not a second one).
+      if (!(readable && node.label && (node.focusable || node.role !== "none")))
+        walk(node.children);
+    }
+  };
+  walk(getAccessibilityTree());
   return out;
+}
+function setAccessibilityFocus(tag) {
+  const inst = resolveInstance(tag);
+  if (!inst || inst.hidden || isDisabled(inst)) return false;
+  const readable = readableAccessibilityNodes().some((n) => n.tag === inst.yogaId);
+  if (!readable && !isFocusable(inst)) return false;
+  accessibilityFocusedInstance = inst;
+  if (isFocusable(inst)) focusInstance(inst);
+  else if (focusChangeHandler) {
+    try {
+      focusChangeHandler(inst, null);
+    } catch {}
+  }
+  presentRoot();
+  return true;
+}
+function getAccessibilityFocus() {
+  const tag = accessibilityFocusedInstance && accessibilityFocusedInstance.yogaId;
+  if (tag == null) return null;
+  return readableAccessibilityNodes().find((n) => n.tag === tag) || null;
+}
+function moveAccessibilityFocus(dir) {
+  const nodes = readableAccessibilityNodes();
+  if (nodes.length === 0) return null;
+  const currentTag = accessibilityFocusedInstance && accessibilityFocusedInstance.yogaId;
+  let i = nodes.findIndex((n) => n.tag === currentTag);
+  if (i < 0) i = dir < 0 ? 0 : -1;
+  const next = nodes[(i + (dir < 0 ? -1 : 1) + nodes.length) % nodes.length];
+  return setAccessibilityFocus(next.tag) ? getAccessibilityFocus() : null;
+}
+function activateAccessibilityFocus() {
+  const inst = accessibilityFocusedInstance || focusedInstance;
+  if (!inst || isDisabled(inst)) return false;
+  const props = inst.props || {};
+  try {
+    if (typeof props.onAccessibilityTap === "function") {
+      props.onAccessibilityTap({ nativeEvent: { target: inst.yogaId } });
+      return true;
+    }
+    if (
+      Array.isArray(props.accessibilityActions) &&
+      props.accessibilityActions.some((a) => a && a.name === "activate") &&
+      typeof props.onAccessibilityAction === "function"
+    ) {
+      props.onAccessibilityAction({
+        nativeEvent: { actionName: "activate", target: inst.yogaId },
+      });
+      return true;
+    }
+    if (typeof props.onPress === "function") {
+      props.onPress({ nativeEvent: { target: inst.yogaId } });
+      return true;
+    }
+  } catch {}
+  return false;
+}
+// -------------------------------------------------------------------
+// Paper UIManager mount APIs against the real reconciler tree.
+// createView allocates a real Yoga-backed instance under the
+// caller tag; setChildren/manageChildren mutate that same tree and
+// present. This is not a parallel fake tree: paper views paint,
+// measure, hit-test and focus through the renderer paths above.
+const PAPER_TYPE_ALIASES = {
+  RCTView: "View",
+  RCTText: "Text",
+  RCTVirtualText: "Text",
+  RCTImageView: "Image",
+  RCTScrollView: "ScrollView",
+  AndroidHorizontalScrollView: "ScrollView",
+  RCTTextField: "TextInput",
+  RCTTextView: "TextInput",
+  AndroidTextInput: "TextInput",
+  RCTModalHostView: "View",
+  ModalHostView: "View",
+};
+function paperProps(props) {
+  const out = Object.assign({}, props || {});
+  if (!out.style) {
+    const style = {};
+    for (const k of Object.keys(out)) {
+      if (
+        /^(width|height|minWidth|maxWidth|minHeight|maxHeight|flex|flexDirection|flexWrap|alignItems|alignSelf|alignContent|justifyContent|position|left|right|top|bottom|margin|marginTop|marginBottom|marginLeft|marginRight|marginHorizontal|marginVertical|padding|paddingTop|paddingBottom|paddingLeft|paddingRight|paddingHorizontal|paddingVertical|backgroundColor|opacity|borderRadius|borderWidth|borderColor|overflow|gap|rowGap|columnGap|aspectRatio|zIndex|display)$/.test(
+          k,
+        )
+      )
+        style[k] = out[k];
+    }
+    if (Object.keys(style).length) out.style = style;
+  }
+  if (typeof out.text === "string" && out.children == null) out.children = out.text;
+  return out;
+}
+function paperInstall(inst) {
+  applyStyleToNode(inst);
+  if (inst.type === "Text") installTextMeasure(inst);
+  if (inst.type === "Image") installImageMeasure(inst);
+  if (inst.type === "TextInput") installTextInputMeasure(inst);
+}
+function paperCreateView(tag, viewName, rootTag, props) {
+  if (typeof tag !== "number")
+    throw new TypeError("UIManager.createView: reactTag must be a number");
+  const existing = paperInstancesByTag.get(tag);
+  if (existing) {
+    paperUpdateView(tag, viewName, props);
+    return existing;
+  }
+  const type = PAPER_TYPE_ALIASES[viewName] || String(viewName || "View");
+  const inst = makeInstance(type, paperProps(props));
+  inst._paperTag = tag;
+  inst._paperRootTag = rootTag;
+  inst._paperViewName = viewName;
+  if (typeof inst.props.text === "string") inst.text = inst.props.text;
+  paperInstancesByTag.set(tag, inst);
+  paperInstall(inst);
+  return inst;
+}
+function paperUpdateView(tag, viewName, props) {
+  const inst = resolveInstance(tag);
+  if (!inst) throw new Error("UIManager.updateView: unknown reactTag " + tag);
+  inst.props = Object.assign({}, inst.props, paperProps(props));
+  if (typeof inst.props.text === "string") inst.text = inst.props.text;
+  paperInstall(inst);
+  if (rootContainer) presentRoot();
+  return inst;
+}
+function paperDetach(inst) {
+  detachFromParent(inst);
+}
+function paperAttach(parent, child, index) {
+  paperDetach(child);
+  const at =
+    typeof index === "number"
+      ? Math.max(0, Math.min(index, parent.children.length))
+      : parent.children.length;
+  parent.children.splice(at, 0, child);
+  child.parent = parent === rootContainer ? null : parent;
+}
+function paperSetChildren(containerTag, reactTags) {
+  const parent = resolveInstance(containerTag) || rootContainer;
+  if (!parent) throw new Error("UIManager.setChildren: no root container");
+  const next = (reactTags || []).map((tag) => {
+    const child = resolveInstance(tag);
+    if (!child) throw new Error("UIManager.setChildren: unknown reactTag " + tag);
+    return child;
+  });
+  for (const child of Array.from(parent.children))
+    if (!next.includes(child)) paperDetach(child);
+  parent.children = [];
+  next.forEach((child, i) => paperAttach(parent, child, i));
+  presentRoot();
+  return true;
+}
+function paperManageChildren(containerTag, moveFrom, moveTo, addTags, addAt, removeAt) {
+  const parent = resolveInstance(containerTag) || rootContainer;
+  if (!parent) throw new Error("UIManager.manageChildren: no root container");
+  const removed = [];
+  // Removals first, descending so indices stay valid; removed paper
+  // views are freed (paper semantics), moves keep identity.
+  for (const i of Array.from(removeAt || []).sort((a, b) => b - a)) {
+    const child = parent.children[i];
+    if (child) {
+      parent.children.splice(i, 1);
+      child.parent = null;
+      removed.push(child);
+    }
+  }
+  const moves = (moveFrom || [])
+    .map((from, i) => ({ child: parent.children[from], to: (moveTo || [])[i] }))
+    .filter((m) => m.child);
+  for (const m of moves) {
+    const i = parent.children.indexOf(m.child);
+    if (i >= 0) parent.children.splice(i, 1);
+  }
+  for (const m of moves.sort((a, b) => a.to - b.to)) paperAttach(parent, m.child, m.to);
+  (addTags || []).forEach((tag, i) => {
+    const child = resolveInstance(tag);
+    if (!child) throw new Error("UIManager.manageChildren: unknown reactTag " + tag);
+    paperAttach(parent, child, (addAt || [])[i]);
+  });
+  for (const child of removed) freeSubtree(child);
+  presentRoot();
+  return true;
+}
+function paperSendAccessibilityEvent(tag, eventType) {
+  const inst = resolveInstance(tag);
+  if (!inst) return false;
+  // Android AccessibilityEvent types: viewClicked=1, viewFocused=8,
+  // viewAccessibilityFocused=32768. Focus events take real focus;
+  // click activates onPress; others publish on the status channel
+  // via present (tree state) and are recorded on the instance.
+  inst._lastAccessibilityEvent = eventType;
+  if (eventType === 8 || eventType === 32768) {
+    if (isFocusable(inst)) focusInstance(inst);
+  } else if (eventType === 1 && inst.props && typeof inst.props.onPress === "function")
+    inst.props.onPress(pressEventFrom(null));
+  presentRoot();
+  return true;
+}
+
+function measureInstance(input, callback) {
+  const inst = resolveInstance(input);
+  if (!inst || typeof callback !== "function") return false;
+  const box = absoluteBox(inst);
+  const layout = Sevyn.yogaGetLayout(inst.yogaId);
+  callback(layout.x, layout.y, box.width, box.height, box.x, box.y);
+  return true;
+}
+function dispatchCommand(inst, command, args) {
+  const target = resolveInstance(inst);
+  if (!target) return false;
+  if (command === "focus") {
+    focusInstance(target);
+    presentRoot();
+    return true;
+  }
+  if (command === "blur") {
+    if (focusedInstance === target) blurFocused();
+    presentRoot();
+    return true;
+  }
+  if (command === "measure") {
+    return measureInstance(target, args && args[0]);
+  }
+  return false;
 }
 
 // First autoFocus TextInput in tree order, if any.
@@ -2204,6 +4081,9 @@ function textInputChanger(inst) {
     inst.selectionAnchor = null;
     inst.selectionStart = caret;
     inst.selectionEnd = caret;
+    // Typing/Enter/paste/cut keep the caret visible in a
+    // multiline field (the paint reveals it).
+    requestCaretReveal(inst);
     notifySelectionChange(inst, prev, { start: caret, end: caret });
   };
 }
@@ -2420,13 +4300,16 @@ function handleTextInputKey(inst, ev) {
       return true;
     case 103: // Up
     case 108: // Down
+    case 104: // PageUp (multiline: ten visual lines, Fabric parity)
+    case 109: // PageDown
       if (!multiline) {
         // P1 (Terminal history): a single-line input that opts in
         // with onArrowUp/onArrowDown owns the arrow — the app
         // recalls instead of the key being swallowed. Without the
         // prop the key is swallowed exactly as before (the M4
         // behaviour, kept).
-        const arrowCb = ev.key === 103 ? props.onArrowUp : props.onArrowDown;
+        const arrowCb =
+          ev.key === 103 ? props.onArrowUp : ev.key === 108 ? props.onArrowDown : null;
         if (typeof arrowCb === "function") {
           arrowCb();
           return true;
@@ -2435,12 +4318,21 @@ function handleTextInputKey(inst, ev) {
       if (multiline) {
         const font = fontOf(inst);
         const box = measureBox(inst);
-        const lines = visualLines(textInputValueText(inst), font, box.width);
-        let i = lines.findIndex((l) => offset >= l.start && offset <= l.end);
-        if (i < 0) i = lines.length - 1;
+        // Wrap at the content width the paint uses (padding
+        // insets), not the frame width, or Up/Down rows drift
+        // from the painted rows in a padded editor.
+        const { padL, padR } = textInputPadding(inst);
+        const lines = visualLines(
+          textInputValueText(inst),
+          font,
+          Math.max(0, box.width - padL - padR),
+        );
+        const i = caretRowInLines(lines, offset);
         const col = offset - lines[i].start;
-        const j = ev.key === 103 ? i - 1 : i + 1;
-        if (j >= 0 && j < lines.length) {
+        const delta =
+          ev.key === 103 ? -1 : ev.key === 108 ? 1 : ev.key === 104 ? -10 : 10;
+        const j = Math.max(0, Math.min(lines.length - 1, i + delta));
+        if (j !== i) {
           const target = lines[j];
           const next = Math.min(target.start + col, target.end);
           if (ev.shift) extendCaretTo(inst, next);
@@ -2643,6 +4535,29 @@ let appKeyHandler = null;
 function setAppKeyHandler(fn) {
   appKeyHandler = typeof fn === "function" ? fn : null;
 }
+// BackHandler (RN P3): Escape is the desktop back press when no
+// text field owns it. The handler returns true when an app
+// BackHandler consumed the press; otherwise Escape blurs as before.
+let backPressHandler = null;
+function setBackPressHandler(fn) {
+  backPressHandler = typeof fn === "function" ? fn : null;
+}
+const KEY_NAMES = {
+  1: "Escape",
+  15: "Tab",
+  28: "Enter",
+  57: "Space",
+  14: "Backspace",
+  111: "Delete",
+  105: "ArrowLeft",
+  106: "ArrowRight",
+  103: "ArrowUp",
+  108: "ArrowDown",
+  102: "Home",
+  107: "End",
+  104: "PageUp",
+  109: "PageDown",
+};
 
 // Linux keycodes (evdev): Enter 28, Space 57, Tab 15, Left 105,
 // Right 106, Up 103, Down 108, Escape 1, Home 102, End 107,
@@ -2685,7 +4600,14 @@ function handleKey(ev) {
     }
   }
   if (focusedInstance && focusedInstance.type === "TextInput") {
+    const caretBefore = caretOffsetFor(focusedInstance);
     if (handleTextInputKey(focusedInstance, ev)) {
+      // A keyboard caret move (arrows/Home/End/Ctrl+A) reveals
+      // the caret in a multiline field; edits already asked via
+      // textInputChanger. A wheel scroll never reaches here, so
+      // it never fights the reader.
+      if (caretOffsetFor(focusedInstance) !== caretBefore)
+        requestCaretReveal(focusedInstance);
       SevynReconciler.flushSyncWork();
       presentRoot();
       return;
@@ -2699,6 +4621,35 @@ function handleKey(ev) {
     SevynReconciler.flushSyncWork();
     presentRoot();
     return;
+  }
+  // onKeyDown on the focused node (RN P3): a focusable View can
+  // handle keys directly; returning true consumes the key.
+  if (
+    focusedInstance &&
+    focusedInstance.props &&
+    typeof focusedInstance.props.onKeyDown === "function" &&
+    ev.key !== 15
+  ) {
+    let consumed = false;
+    try {
+      consumed =
+        focusedInstance.props.onKeyDown({
+          nativeEvent: {
+            key: KEY_NAMES[ev.key] || KEYMAP[ev.key]?.[ev.shift ? 1 : 0] || "",
+            keyCode: ev.key,
+            shiftKey: !!ev.shift,
+            ctrlKey: !!ev.ctrl,
+            altKey: !!ev.alt,
+            metaKey: !!(ev.meta || ev.super),
+            target: focusedInstance.yogaId,
+          },
+        }) === true;
+    } catch {}
+    if (consumed) {
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+      return;
+    }
   }
   switch (ev.key) {
     case 28: // Enter
@@ -2715,6 +4666,8 @@ function handleKey(ev) {
       moveFocus(-1);
       break;
     case 1: // Escape
+      // BackHandler (RN P3): an app handler gets the press first.
+      if (backPressHandler && backPressHandler()) break;
       // Read-only selection (fix 4d): Escape clears it (and blurs,
       // as before). A TextInput that owns Escape through onEscape
       // never reaches this switch — its selection stays.
@@ -2813,6 +4766,7 @@ function applyInputValue(inst, next, caret) {
   inst.selectionAnchor = null;
   inst.selectionStart = c;
   inst.selectionEnd = c;
+  requestCaretReveal(inst);
   notifySelectionChange(inst, prev, { start: c, end: c });
   return c;
 }
@@ -2918,7 +4872,187 @@ function dispatchTextMenuPick(inst, item) {
   return true;
 }
 
+// -------------------------------------------------------------------
+// Responder system (RN P3, PanResponder): instances carrying
+// panHandlers props (onStartShouldSetResponder /
+// onMoveShouldSetResponder / onResponderGrant|Move|Release|
+// Terminate) claim the pointer. Capture handlers run root->target,
+// bubble handlers target->root; the first claim wins and receives
+// grant, then move events while the button is held, then release
+// (or terminate on leave). A claimed responder suppresses onPress
+// for that press. Events are RN-shaped for PanResponder.create.
+const RESPONDER_PROPS = [
+  "onStartShouldSetResponder",
+  "onStartShouldSetResponderCapture",
+  "onMoveShouldSetResponder",
+  "onMoveShouldSetResponderCapture",
+  "onResponderGrant",
+  "onResponderMove",
+  "onResponderRelease",
+  "onResponderTerminate",
+  "onResponderTerminationRequest",
+  "onResponderStart",
+  "onResponderEnd",
+  "onResponderReject",
+];
+function hasResponderHandlers(inst) {
+  const props = inst && inst.props;
+  if (!props) return false;
+  return RESPONDER_PROPS.some((name) => typeof props[name] === "function");
+}
+let responderInstance = null;
+let pointerButtonHeld = false;
+let pointerPressPoint = null;
+function responderEvent(inst, ev) {
+  const box = inst ? absoluteBox(inst) : { x: 0, y: 0 };
+  const nativeEvent = {
+    pageX: ev.x,
+    pageY: ev.y,
+    locationX: ev.x - box.x,
+    locationY: ev.y - box.y,
+    timestamp: Date.now(),
+    target: inst ? inst.yogaId : -1,
+    touches: [
+      {
+        pageX: ev.x,
+        pageY: ev.y,
+        locationX: ev.x - box.x,
+        locationY: ev.y - box.y,
+        identifier: 0,
+        target: inst ? inst.yogaId : -1,
+      },
+    ],
+    changedTouches: [],
+  };
+  nativeEvent.changedTouches = nativeEvent.touches;
+  return { nativeEvent, touchHistory: { touchBank: [] } };
+}
+function ancestorChain(inst) {
+  const chain = [];
+  let node = inst;
+  while (node && node !== rootContainer) {
+    chain.push(node);
+    node = node.parent;
+  }
+  return chain;
+}
+// Termination negotiation (RN responder system): a ScrollView
+// scroll gesture or another view's move-claim asks the current
+// responder via onResponderTerminationRequest (default: allow).
+// Refusal keeps the responder and suppresses the steal; the
+// would-be claimant gets onResponderReject.
+function requestResponderTermination(ev) {
+  const inst = responderInstance;
+  if (!inst) return true;
+  const handler = inst.props && inst.props.onResponderTerminationRequest;
+  let allowed = true;
+  if (typeof handler === "function") {
+    try {
+      allowed = handler(responderEvent(inst, ev)) !== false;
+    } catch {
+      allowed = true;
+    }
+  }
+  if (!allowed) return false;
+  endResponder(ev, true);
+  return true;
+}
+function claimResponder(inst, ev, phase) {
+  if (!inst) return false;
+  const chain = ancestorChain(inst);
+  const captureName =
+    phase === "start"
+      ? "onStartShouldSetResponderCapture"
+      : "onMoveShouldSetResponderCapture";
+  const bubbleName =
+    phase === "start" ? "onStartShouldSetResponder" : "onMoveShouldSetResponder";
+  const ordered = [
+    ...chain
+      .slice()
+      .reverse()
+      .map((node) => [node, captureName]),
+    ...chain.map((node) => [node, bubbleName]),
+  ];
+  for (const [node, name] of ordered) {
+    const handler = node.props && node.props[name];
+    if (typeof handler !== "function") continue;
+    let claimed = false;
+    try {
+      claimed = handler(responderEvent(node, ev)) === true;
+    } catch (e) {
+      Sevyn.log("responder claim failed: " + (e && e.message ? e.message : e));
+    }
+    if (claimed) {
+      if (responderInstance && responderInstance !== node) {
+        if (!requestResponderTermination(ev)) {
+          const reject = node.props && node.props.onResponderReject;
+          if (typeof reject === "function") {
+            try {
+              reject(responderEvent(node, ev));
+            } catch {}
+          }
+          return false;
+        }
+      }
+      responderInstance = node;
+      const grant = node.props && node.props.onResponderGrant;
+      if (typeof grant === "function") {
+        try {
+          grant(responderEvent(node, pointerPressPoint || ev));
+        } catch {}
+      }
+      const start = node.props && node.props.onResponderStart;
+      if (typeof start === "function") {
+        try {
+          start(responderEvent(node, pointerPressPoint || ev));
+        } catch {}
+      }
+      return true;
+    }
+  }
+  return false;
+}
+function endResponder(ev, terminated) {
+  const inst = responderInstance;
+  responderInstance = null;
+  if (!inst) return;
+  const handler =
+    inst.props &&
+    (terminated ? inst.props.onResponderTerminate : inst.props.onResponderRelease);
+  if (typeof handler === "function") {
+    try {
+      handler(responderEvent(inst, ev));
+    } catch {}
+  }
+  const end = inst.props && inst.props.onResponderEnd;
+  if (typeof end === "function") {
+    try {
+      end(responderEvent(inst, ev));
+    } catch {}
+  }
+}
+
 function handlePointer(ev) {
+  // Responder (RN P3): release/leave ends a claimed gesture before
+  // the drag-select bookkeeping below; motion while held feeds it.
+  if (ev.type === "button" && ev.pressed) {
+    pointerButtonHeld = true;
+    pointerPressPoint = ev;
+  }
+  if (ev.type === "leave" && responderInstance) {
+    endResponder(ev, true);
+    SevynReconciler.flushSyncWork();
+    presentRoot();
+  }
+  if (ev.type === "button" && !ev.pressed) {
+    pointerButtonHeld = false;
+    if (responderInstance) {
+      endResponder(ev, false);
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+    }
+    pointerPressPoint = null;
+  }
   // Drag-select (gap unit 3): a left-button press on a TextInput
   // starts a drag; motion extends the selection from the press
   // anchor; release (or the pointer leaving the surface) ends it.
@@ -3062,8 +5196,24 @@ function handlePointer(ev) {
     // Drag-select: motion while a TextInput drag is active extends
     // the selection from the press anchor to the char under the
     // pointer. Only a moved caret re-presents — motion that stays
-    // inside the same char is a no-op.
+    // inside the same char is a no-op. Dragging past a multiline
+    // field's top/bottom edge autoscrolls it a line per motion
+    // event (Notes scroll layer 2 — the touch-drag path into
+    // below-the-fold text), then the offset is read through the
+    // new scroll position.
     if (textDrag) {
+      if (isMultilineInput(textDrag.inst)) {
+        const box = absoluteBox(textDrag.inst);
+        const ml = multilineTextMetrics(textDrag.inst, box.width, box.height);
+        let next = textDrag.inst.scrollY || 0;
+        if (moveEv.y > box.y + box.height - ml.padB)
+          next = Math.min(ml.maxOffset, next + ml.lineHeight);
+        else if (moveEv.y < box.y + ml.padT) next = Math.max(0, next - ml.lineHeight);
+        if (next !== (textDrag.inst.scrollY || 0)) {
+          textDrag.inst.scrollY = next;
+          changed = true;
+        }
+      }
       const off = offsetAtPoint(textDrag.inst, moveEv.x, moveEv.y);
       if (off !== caretOffsetFor(textDrag.inst)) {
         setSelectionState(textDrag.inst, off, textDrag.anchor);
@@ -3077,6 +5227,34 @@ function handlePointer(ev) {
         Sevyn.log(
           "pointer-move listener failed: " + (e && e.message ? e.message : String(e)),
         );
+      }
+    }
+    if (pointerButtonHeld && moveEv.type !== "leave") {
+      if (responderInstance) {
+        const move = responderInstance.props && responderInstance.props.onResponderMove;
+        if (typeof move === "function") {
+          try {
+            move(responderEvent(responderInstance, moveEv));
+          } catch {}
+          changed = true;
+        }
+      } else if (pointerPressPoint) {
+        // Move-claim: a drag that starts on a panHandlers view
+        // claims on movement (PanResponder's common shape).
+        const hit = instancesByYogaId.get(pointerPressPoint.nodeId);
+        if (hit && claimResponder(hit, moveEv, "move")) changed = true;
+      }
+      // A different view under the pointer may steal on move:
+      // claimResponder asks the current responder to terminate.
+      if (responderInstance && pointerPressPoint) {
+        const hit = instancesByYogaId.get(moveEv.nodeId);
+        if (
+          hit &&
+          hit !== responderInstance &&
+          hasResponderHandlers(hit) &&
+          claimResponder(hit, moveEv, "move")
+        )
+          changed = true;
       }
     }
     if (changed) {
@@ -3243,7 +5421,8 @@ function handlePointer(ev) {
         textDrag = null;
       }
     }
-    if (inst.props && inst.props.onPress) {
+    const responderClaimed = isLeftButton(ev) && claimResponder(inst, ev, "start");
+    if (inst.props && inst.props.onPress && !responderClaimed) {
       // A press carries the modifiers held at the moment of the
       // click (gap unit 13) — Ctrl/Cmd-click and Shift-click in the
       // Files list read them here.
@@ -4131,6 +6310,7 @@ function unmount() {
     Sevyn.yogaFreeNode(rootContainer.yogaId);
     instancesByYogaId.delete(rootContainer.yogaId);
   }
+  paperInstancesByTag.clear();
   currentRoot = null;
   rootContainer = null;
   currentElement = null;
@@ -4142,13 +6322,22 @@ function unmount() {
 // virtualized lists window from these events, and pagination /
 // viewability depend on them. Previously the reconciler never
 // fired onScroll, so a windowed list could not follow scrolling.
-function emitScroll(instance) {
-  const onScroll = instance.props && instance.props.onScroll;
-  if (typeof onScroll !== "function") return;
+// One RN scroll event (onScroll and the drag/momentum lifecycle
+// share the nativeEvent shape). axisOffset, when given, replaces
+// the scroll-axis component of contentOffset — onScrollBeginDrag
+// reports where the gesture started, not where it landed.
+function emitScrollEvent(instance, propName, axisOffset) {
+  const handler = instance.props && instance.props[propName];
+  if (typeof handler !== "function") return;
   const l = Sevyn.yogaGetLayout(instance.yogaId);
-  onScroll({
+  const contentOffset = { x: instance.scrollX, y: instance.scrollY };
+  if (axisOffset != null) {
+    if (isHorizontalScrollView(instance)) contentOffset.x = axisOffset;
+    else contentOffset.y = axisOffset;
+  }
+  handler({
     nativeEvent: {
-      contentOffset: { x: instance.scrollX, y: instance.scrollY },
+      contentOffset,
       contentSize: {
         width: instance.contentWidth,
         height: instance.contentHeight,
@@ -4158,53 +6347,321 @@ function emitScroll(instance) {
   });
 }
 
+function emitScroll(instance) {
+  emitScrollEvent(instance, "onScroll");
+}
+
+// Max scroll offsets for a scroll container: a ScrollView clamps
+// against its content extent; a multiline TextInput against its
+// wrapped content (fresh metrics, so a value change since the
+// last paint cannot clamp against a stale height). Null for
+// anything that does not scroll.
+function maxScrollFor(instance) {
+  if (!instance) return null;
+  const l = Sevyn.yogaGetLayout(instance.yogaId);
+  if (instance.type === "ScrollView") {
+    return {
+      x: Math.max(0, instance.contentWidth - l.width),
+      y: Math.max(0, instance.contentHeight - l.height),
+    };
+  }
+  if (isMultilineInput(instance)) {
+    const ml = multilineTextMetrics(instance, l.width, l.height);
+    instance.contentWidth = l.width;
+    instance.contentHeight = ml.contentH + ml.padT + ml.padB;
+    return { x: 0, y: ml.maxOffset };
+  }
+  return null;
+}
+
+// --- Scroll physics (Track A): momentum glide + refresh spring ---
+// A gesture burst (wheel/trackpad deltas) tracks velocity; 90ms
+// after the last delta the drag ends and momentum glides the
+// offset to its resting point (projected through
+// decelerationRate, snapped when snap props apply, sprung back
+// from edge overscroll when bounces). Frames run on 16ms timers;
+// _flushScrollPhysics runs the same steps synchronously so tests
+// are deterministic. A new gesture or programmatic scroll
+// cancels the glide.
+function cancelScrollPhysics(instance) {
+  const phys = instance._scrollPhysics;
+  if (phys) {
+    if (phys.timer) clearTimeout(phys.timer);
+    if (phys.frameTimer) clearTimeout(phys.frameTimer);
+    instance._scrollPhysics = null;
+  }
+  instance._physicsOverscroll = false;
+}
+function scheduleRefreshSpring(instance) {
+  if (instance._refreshSpringTimer) clearTimeout(instance._refreshSpringTimer);
+  instance._refreshSpringTimer = setTimeout(() => {
+    instance._refreshSpringTimer = null;
+    stepRefreshSpring(instance, false);
+  }, 90);
+}
+function stepRefreshSpring(instance, synchronous) {
+  const rc = refreshControlProps(instance);
+  if (rc && rc.refreshing) {
+    // Hold the header while refreshing. The paint pass watches
+    // the refreshing -> false transition and schedules the
+    // spring then (no polling timer to leak).
+    return;
+  }
+  let guard = 0;
+  const step = () => {
+    const pull = instance._refreshPull || 0;
+    if (pull <= 0.5) {
+      instance._refreshPull = 0;
+      instance._refreshFired = false;
+      presentRoot();
+      return;
+    }
+    instance._refreshPull = pull * 0.65;
+    presentRoot();
+    if (synchronous) {
+      if (++guard < 100) step();
+    } else {
+      instance._refreshSpringTimer = setTimeout(step, 16);
+    }
+  };
+  step();
+}
+function settleScrollMomentum(instance, synchronous) {
+  const phys = instance._scrollPhysics;
+  if (!phys || phys.phase !== "burst") return;
+  phys.phase = "momentum";
+  if (phys.timer) clearTimeout(phys.timer);
+  const horizontal = isHorizontalScrollView(instance);
+  const max = maxScrollFor(instance);
+  const maxOffset = horizontal ? max.x : max.y;
+  const l = Sevyn.yogaGetLayout(instance.yogaId);
+  const viewport = horizontal ? l.width : l.height;
+  const offset = horizontal ? instance.scrollX : instance.scrollY;
+  const p = instance.props || {};
+  emitScrollEvent(instance, "onScrollEndDrag");
+  emitScrollEvent(instance, "onMomentumScrollBegin");
+  const projected = momentumProjectedOffset(offset, phys.velocity, p.decelerationRate);
+  const clampedProjected = Math.max(
+    offset - viewport,
+    Math.min(offset + viewport, projected),
+  );
+  let target = snapScrollOffset(clampedProjected, {
+    pagingEnabled: p.pagingEnabled,
+    snapToInterval: p.snapToInterval,
+    snapToOffsets: p.snapToOffsets,
+    snapToStart: p.snapToStart,
+    snapToEnd: p.snapToEnd,
+    snapToAlignment: p.snapToAlignment,
+    viewport,
+    maxOffset,
+    fromOffset: phys.startOffset,
+    delta: phys.totalDelta,
+  });
+  target = Math.max(0, Math.min(maxOffset, target));
+  const hasSnap = !!(
+    p.pagingEnabled ||
+    p.snapToInterval ||
+    (Array.isArray(p.snapToOffsets) && p.snapToOffsets.length)
+  );
+  if (!hasSnap && Math.abs(phys.velocity) < 0.05 && !instance._physicsOverscroll)
+    target = Math.max(0, Math.min(maxOffset, offset));
+  // Glide time constant from decelerationRate: fast settles
+  // quickly, normal glides.
+  const rate = decelerationRateValue(p.decelerationRate);
+  const tau = Math.max(40, Math.min(400, 0.24 / -Math.log(rate) / 10));
+  let guard = 0;
+  const finish = () => {
+    if (horizontal) instance.scrollX = target;
+    else instance.scrollY = target;
+    instance._physicsOverscroll = false;
+    instance._scrollPhysics = null;
+    presentRoot();
+    emitScroll(instance);
+    emitScrollEvent(instance, "onMomentumScrollEnd");
+  };
+  const step = () => {
+    const current = horizontal ? instance.scrollX : instance.scrollY;
+    const remaining = target - current;
+    if (Math.abs(remaining) < 0.5 || ++guard > 240) {
+      finish();
+      return;
+    }
+    const next = current + remaining * (1 - Math.exp(-16 / tau));
+    if (horizontal) instance.scrollX = next;
+    else instance.scrollY = next;
+    presentRoot();
+    emitScroll(instance);
+    if (synchronous) step();
+    else phys.frameTimer = setTimeout(step, 16);
+  };
+  step();
+}
+function flushScrollPhysics(instance) {
+  const targets = instance
+    ? [instance]
+    : Array.from(instancesByYogaId.values()).filter(
+        (inst) => inst._scrollPhysics || (inst._refreshPull || 0) > 0,
+      );
+  for (const inst of targets) {
+    if (inst._refreshSpringTimer) {
+      clearTimeout(inst._refreshSpringTimer);
+      inst._refreshSpringTimer = null;
+    }
+    if (inst._scrollPhysics) settleScrollMomentum(inst, true);
+    if ((inst._refreshPull || 0) > 0) stepRefreshSpring(inst, true);
+  }
+}
+
+// Move a scroll container by (dx, dy) on its scroll axis. A user
+// gesture on a ScrollView runs the burst/momentum physics
+// above; a programmatic scrollBy snaps immediately and fires
+// onScroll only; a multiline TextInput keeps the discrete path.
+function scrollByGesture(instance, dx, dy, gesture) {
+  // Pull-to-refresh: a user gesture pulling down at the top of
+  // a vertical ScrollView with a refreshControl accumulates
+  // raw pull (painted with rubber-band resistance); crossing
+  // the threshold fires onRefresh once. Pulling back up reduces
+  // the pull; going idle springs it closed (or holds while
+  // refreshing, then springs when refreshing ends).
+  if (
+    gesture &&
+    instance.type === "ScrollView" &&
+    !isHorizontalScrollView(instance) &&
+    instance.scrollY <= 0 &&
+    dy !== 0
+  ) {
+    const rc = refreshControlProps(instance);
+    if (rc && rc.enabled !== false && !rc.refreshing) {
+      if (dy < 0) {
+        cancelScrollPhysics(instance);
+        instance._refreshPull = (instance._refreshPull || 0) + -dy;
+        if (instance._refreshPull >= REFRESH_PULL_THRESHOLD && !instance._refreshFired) {
+          instance._refreshFired = true;
+          if (rc.onRefresh) rc.onRefresh();
+        }
+        presentRoot();
+        scheduleRefreshSpring(instance);
+        return;
+      }
+      if ((instance._refreshPull || 0) > 0) {
+        instance._refreshPull = Math.max(0, instance._refreshPull - dy);
+        if (instance._refreshPull === 0) instance._refreshFired = false;
+        presentRoot();
+        scheduleRefreshSpring(instance);
+        return;
+      }
+    }
+  }
+  const max = maxScrollFor(instance);
+  if (!max) return;
+  const horizontal = isHorizontalScrollView(instance);
+  const delta = horizontal ? dx : dy;
+  const maxOffset = horizontal ? max.x : max.y;
+  const start = horizontal ? instance.scrollX : instance.scrollY;
+  const p = instance.props || {};
+  if (gesture && instance.type === "ScrollView" && delta) {
+    // Burst path: raw delta now, momentum at idle.
+    let phys = instance._scrollPhysics;
+    const now = Date.now();
+    if (!phys || phys.phase !== "burst") {
+      cancelScrollPhysics(instance);
+      phys = {
+        phase: "burst",
+        startOffset: Math.max(0, Math.min(maxOffset, start)),
+        totalDelta: 0,
+        velocity: 0, // one delta carries no velocity; the burst builds it
+        lastT: now,
+        timer: null,
+        frameTimer: null,
+      };
+      instance._scrollPhysics = phys;
+      emitScrollEvent(instance, "onScrollBeginDrag", phys.startOffset);
+    } else {
+      const dt = Math.max(16, now - phys.lastT);
+      const sample = delta / dt;
+      phys.velocity = phys.velocity * 0.6 + sample * 0.4;
+      phys.lastT = now;
+    }
+    phys.totalDelta += delta;
+    let next = start + delta;
+    const bounces = p.bounces !== false;
+    if (next < 0 || next > maxOffset) {
+      if (bounces) {
+        const edge = next < 0 ? 0 : maxOffset;
+        const over = next - edge;
+        next = edge + Math.sign(over) * Math.min(60, Math.abs(over) * 0.35);
+        instance._physicsOverscroll = true;
+      } else {
+        next = Math.max(0, Math.min(maxOffset, next));
+      }
+    }
+    if (horizontal) instance.scrollX = next;
+    else instance.scrollY = next;
+    presentRoot();
+    emitScroll(instance);
+    if (phys.timer) clearTimeout(phys.timer);
+    phys.timer = setTimeout(() => settleScrollMomentum(instance, false), 90);
+    return;
+  }
+  let next = Math.max(0, Math.min(maxOffset, start + delta));
+  if (instance.type === "ScrollView" && delta) {
+    const l = Sevyn.yogaGetLayout(instance.yogaId);
+    next = snapScrollOffset(next, {
+      pagingEnabled: p.pagingEnabled,
+      snapToInterval: p.snapToInterval,
+      snapToOffsets: p.snapToOffsets,
+      snapToStart: p.snapToStart,
+      snapToEnd: p.snapToEnd,
+      snapToAlignment: p.snapToAlignment,
+      viewport: horizontal ? l.width : l.height,
+      maxOffset,
+      fromOffset: start,
+      delta,
+    });
+  }
+  if (horizontal) instance.scrollX = next;
+  else instance.scrollY = next;
+  presentRoot();
+  emitScroll(instance);
+}
+
 function scrollBy(instance, dx, dy) {
-  if (!instance || instance.type !== "ScrollView") return;
-  // Clamp against the viewport size from the last layout.
-  const l = Sevyn.yogaGetLayout(instance.yogaId);
-  const horizontal = flattenStyle(instance.props.style).flexDirection === "row";
-  if (horizontal) {
-    instance.scrollX = Math.max(
-      0,
-      Math.min(instance.contentWidth - l.width, instance.scrollX + dx),
-    );
-  } else {
-    instance.scrollY = Math.max(
-      0,
-      Math.min(instance.contentHeight - l.height, instance.scrollY + dy),
-    );
-  }
-  presentRoot();
-  emitScroll(instance);
+  scrollByGesture(instance, dx, dy, false);
 }
 
+// Programmatic scroll to an exact offset: clamped, never snapped
+// and no drag/momentum lifecycle, as in RN.
 function scrollTo(instance, x, y) {
-  if (!instance || instance.type !== "ScrollView") return;
-  const l = Sevyn.yogaGetLayout(instance.yogaId);
-  const horizontal = flattenStyle(instance.props.style).flexDirection === "row";
-  if (horizontal) {
-    instance.scrollX = Math.max(0, Math.min(instance.contentWidth - l.width, x));
+  const max = maxScrollFor(instance);
+  if (!max) return;
+  cancelScrollPhysics(instance);
+  if (isHorizontalScrollView(instance)) {
+    instance.scrollX = Math.max(0, Math.min(max.x, x));
   } else {
-    instance.scrollY = Math.max(0, Math.min(instance.contentHeight - l.height, y));
+    instance.scrollY = Math.max(0, Math.min(max.y, y));
   }
   presentRoot();
   emitScroll(instance);
 }
 
-// Scroll the topmost ScrollView containing (ev.x, ev.y) — the
-// headless driver's way to reach below-the-fold controls (Tokrah's
-// Go Live screen flexes its preview with the viewport, so its Start
-// button is always below the fold). Walk mirrors emitInstance's
-// coordinate math; the last (topmost) match wins.
+// Scroll the innermost scroll container containing (ev.x, ev.y) —
+// a ScrollView, or a multiline TextInput scrolling its own text
+// (Notes scroll layer 2: scrollAt only knew ScrollViews, so the
+// wheel over a note went nowhere). Also the headless driver's way
+// to reach below-the-fold controls (Tokrah's Go Live screen flexes
+// its preview with the viewport, so its Start button is always
+// below the fold). Walk mirrors emitInstance's coordinate math;
+// the last (topmost) match wins.
 function scrollAt(ev) {
   if (!rootContainer) return;
-  // Collect every ScrollView containing the point, outermost first.
-  // The gesture goes to the INNERMOST one that can actually scroll
-  // in the requested direction: a nested scroller whose content fits
-  // (Tokrah's Go Live screen has a 740x549 nested ScrollView under
-  // the point) must not swallow the gesture — it bubbles to the
-  // outer screen scroller (content 1387) that can scroll. If none
-  // can scroll, the innermost still gets the (no-op) event.
+  // Collect every scroll container containing the point, outermost
+  // first. The gesture goes to the INNERMOST one that can actually
+  // move in the requested direction: a nested scroller whose
+  // content fits (Tokrah's Go Live screen has a 740x549 nested
+  // ScrollView under the point) or that already sits at its edge
+  // must not swallow the gesture — it bubbles to the outer
+  // scroller that can scroll. If none can move, the innermost
+  // still gets the (no-op) event.
   const candidates = [];
   function walk(inst, ox, oy) {
     if (inst.hidden) return;
@@ -4214,11 +6671,12 @@ function scrollAt(ev) {
     if (ev.x < x || ev.y < y || ev.x >= x + l.width || ev.y >= y + l.height) return;
     if (inst.type === "ScrollView") {
       candidates.push(inst);
-      const horizontal = flattenStyle(inst.props.style).flexDirection === "row";
+      const horizontal = isHorizontalScrollView(inst);
       const dx = horizontal ? -inst.scrollX : 0;
       const dy = horizontal ? 0 : -inst.scrollY;
       for (const c of inst.children) walk(c, x + dx, y + dy);
     } else {
+      if (isMultilineInput(inst)) candidates.push(inst);
       for (const c of inst.children) walk(c, x, y);
     }
   }
@@ -4241,17 +6699,31 @@ function scrollAt(ev) {
   let target = candidates[candidates.length - 1];
   for (let i = candidates.length - 1; i >= 0; i--) {
     const inst = candidates[i];
-    const l = Sevyn.yogaGetLayout(inst.yogaId);
-    const canScroll =
-      (dy !== 0 && inst.contentHeight > l.height) ||
-      (dx !== 0 && inst.contentWidth > l.width);
+    const max = maxScrollFor(inst);
+    const horizontal = isHorizontalScrollView(inst);
+    const rc = horizontal ? null : refreshControlProps(inst);
+    const canRefresh =
+      !!rc && rc.enabled !== false && !rc.refreshing && dy < 0 && inst.scrollY <= 0;
+    const canScroll = horizontal
+      ? (dx > 0 && inst.scrollX < max.x) || (dx < 0 && inst.scrollX > 0)
+      : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0) || canRefresh;
     if (canScroll) {
       target = inst;
       break;
     }
   }
+  // ScrollView termination negotiation: a scroll gesture while a
+  // PanResponder holds the pointer asks it to terminate first;
+  // refusal suppresses the scroll (the gesture stays with the
+  // responder, RN semantics).
+  if (responderInstance && pointerButtonHeld) {
+    if (!requestResponderTermination(ev)) return;
+  }
   const before = target.scrollY;
-  scrollBy(target, ev.dx || 0, ev.dy || 0);
+  // A wheel/trackpad axis event is a user gesture: snap applies
+  // as it ends and the drag/momentum lifecycle fires (scrollBy
+  // alone is the programmatic path).
+  scrollByGesture(target, ev.dx || 0, ev.dy || 0, true);
   Sevyn.log(
     "SCROLL (" +
       ev.x +
@@ -4296,7 +6768,69 @@ module.exports = {
   getSurfaceSizeSnapshot,
   setContextMenuKeyHandler,
   setAppKeyHandler,
-  // Exposed for tests: the live instance map and present pass.
+  setBackPressHandler,
+  setFocusChangeHandler,
+  getAccessibilityTree,
+  setAccessibilityFocus,
+  getAccessibilityFocus,
+  moveAccessibilityFocus,
+  activateAccessibilityFocus,
+  animateNextLayout,
+  dispatchCommand,
+  measureInstance,
+  paperCreateView,
+  paperUpdateView,
+  paperSetChildren,
+  paperManageChildren,
+  paperSendAccessibilityEvent,
+  _paperInstancesByTag: paperInstancesByTag,
+  _resolveInstance: resolveInstance,
+  findSubviewIn(inst, point, callback) {
+    const target = resolveInstance(inst);
+    if (!target || typeof callback !== "function") return false;
+    const box = absoluteBox(target);
+    const px = box.x + (point && point[0] ? point[0] : 0);
+    const py = box.y + (point && point[1] ? point[1] : 0);
+    let found = null;
+    function walk(node, ox, oy) {
+      if (node.hidden) return;
+      const l = Sevyn.yogaGetLayout(node.yogaId);
+      const x = ox + l.x;
+      const y = oy + l.y;
+      if (px < x || py < y || px >= x + l.width || py >= y + l.height) return;
+      if (node !== target) found = { node, x, y, width: l.width, height: l.height };
+      for (const c of node.children) walk(c, x, y);
+    }
+    const targetLayout = Sevyn.yogaGetLayout(target.yogaId);
+    walk(target, box.x - targetLayout.x, box.y - targetLayout.y);
+    if (found) callback(found.node.yogaId, found.x, found.y, found.width, found.height);
+    else callback(null, 0, 0, 0, 0);
+    return true;
+  },
+  setJSResponder(tag) {
+    if (tag == null) {
+      if (responderInstance) endResponder(pointerPressPoint || { x: 0, y: 0 }, true);
+      return;
+    }
+    const inst = resolveInstance(tag);
+    if (inst) responderInstance = inst;
+  },
+  blurFocused,
+  _focusables: focusables,
+  _focusedInstance: () => focusedInstance,
+  // Exposed for tests: the live instance map, present pass, and
+  // the pure scroll snap / indicator geometry helpers.
+  _snapScrollOffset: snapScrollOffset,
+  _momentumProjectedOffset: momentumProjectedOffset,
+  _refreshDisplayedPull: refreshDisplayedPull,
+  _flushScrollPhysics: flushScrollPhysics,
+  _scrollIndicatorThumb: scrollIndicatorThumb,
+  _radiiOf: radiiOf,
+  _borderOf: borderOf,
+  _shadowsOf: shadowsOf,
+  _layoutTextRuns: layoutTextRuns,
+  _textRuns: textRuns,
+  _refreshControlProps: refreshControlProps,
   _instancesByYogaId: instancesByYogaId,
   _presentRoot: presentRoot,
   _opsCacheStats: () => ({ hits: opsCacheHits, misses: opsCacheMisses }),

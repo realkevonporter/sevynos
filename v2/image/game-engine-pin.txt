@@ -1,0 +1,65 @@
+# Sevyn game engine (realkevonporter/sevyn-game-engine) pinned
+# commit, consumed by pinned-commit fetch (see
+# v2/image/fetch-game-engine.sh). Not a submodule, not a vendored
+# copy: consumers fetch the tarball below, extract it, verify the
+# extracted tree digest, and build sevyn-gamed / bundle the TS API
+# from the fetched tree. Extracted from sevynos@ec6534ab
+# (#774/#775) on 2026-12-25; platform integration (Fabric
+# SevynGameView, host game client, gamepad/rumble, Runner app,
+# image staging) stays in sevynos. Bumped 2026-12-26 to
+# v0.10.0 (59a5c88b, all-12 realism) for Underground 1.4.0.
+# Bumped 2026-12-26 to v0.11.0 (f09111c7, TAA temporal
+# reconstruction + DRS + benchmark profiles) for Underground
+# 1.5.1.
+# Bumped 2026-12-27 to v0.12.0 (481cd010, clustered lighting +
+# shadow atlas + probe GI/SSR + anim graph/GPU skinning +
+# nav/AI + spatial audio) for Underground 1.5.2.
+# Bumped 2026-12-27 to v0.13.0 (2da7f554, streaming maturity +
+# terrain/vegetation/water/sky + character/ragdoll/cloth/hair +
+# destruction + crowd/traffic + net prediction + cinematic +
+# virtual geometry/texture + shader graph + import fidelity).
+# Tree digest computed via GitHub blob API and validated by
+# reproducing the v0.12.0 digest exactly with the same method.
+# Bumped 2026-12-27 to v0.16.0 (0e30618c, world protocol
+# maturity: actor state sync, streaming residency, cinematic
+# tracks). Digest over codeload extracted tree, method
+# validated reproducing v0.14.0 digest exactly.
+# Bumped 2026-12-27 to v0.15.0 (1131e1f6, sevyn-gamed world
+# protocol: daemon-rendered terrain/water/sky/vegetation/
+# crowd/actors, STATUS worldProtocol:1). Digest validated by
+# reproducing v0.14.0 digest exactly (codeload extracted tree).
+# Bumped 2026-12-27 to v0.14.0 (b554c098, GPU virtualized
+# frame graph: VG cluster cull + VT resolve compute, Naga WGSL
+# validation harness, character/ragdoll/cloth limit closures,
+# QEM simplification, FBX/USDA hierarchy + blend shapes).
+# Tree digest computed via GitHub blob API and validated by
+# reproducing the v0.13.0 digest exactly with the same method.
+# Bumped 2026-12-27 to v0.17.0 (7e0fd865, GPU depth-pyramid
+# Hi-Z generation + BC/ASTC virtual-texture atlas). Digest
+# validated by reproducing v0.16.0 digest exactly.
+#
+# The digest is over the EXTRACTED CONTENT, not the archive bytes
+# (codeload archive bytes are not stable across fetch paths for
+# the same commit; the extracted contents are — see
+# genesis-pin.txt for the proof).
+#
+# Bumped 2026-12-27 to v0.19.0 (1328ee3f, daemon socket
+# ownership + renderer crash marker + surfaceLabel error).
+# Bumped 2026-12-27 to v0.19.1 (428460c9, daemon render-crash
+# fallback: marker covers render, real llvmpipe selection,
+# probe renders a frame, uncaptured-error handler). Digest
+# validated by reproducing v0.19.0 digest exactly.
+# Bumped 2026-12-27 to v0.20.0 (93211bd9, Underground polish:
+# night grade, vehicle paint, flat-seated trees, headlight cap,
+# caching). Digest validated by reproducing v0.19.1 digest
+# exactly (codeload extracted tree).
+# Bumped 2026-12-28 to v0.21.0 (ba6a95b7, Underground perf /
+# Hero quality: culling, batched pass, uniform arenas,
+# severity adaptive + DRS floor/CAS, stateful actors). Digest
+# validated by reproducing v0.20.0 digest exactly (codeload
+# extracted tree, fetch-game-engine.sh digest-v2).
+# Format: <commit sha> <tree digest> (one line; comment lines start #).
+# Tree digest v2: sha256 over symlink targets, the executable-file
+# list, and per-file sha256sums (NUL-safe paths), run in the
+# extracted tree root — see fetch-game-engine.sh.
+ba6a95b70aa5901f3337c83d54230dd876960aeb 51995f1d705ebb01855846d6bbe4ad53dd770454767d38193bc088e336342af7

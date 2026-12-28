@@ -1,0 +1,2660 @@
+// Sevyn Underground — pure game logic (2026-12-26).
+// Original street racer: no EA IP, names, cars, tracks, music
+// or assets. Physics/city come from the Sevyn game engine
+// (@sevynos/game-engine vehicle + city mirrors); this file owns
+// career/economy, race modes, AI racers, traffic, scene
+// instance building and net packing. No React Native imports —
+// unit-tested in v2/apps/test/underground-test.js.
+
+import {
+  buildingAuthoredHeight,
+  buildingModelName,
+  buildingTierForHeight,
+  CITY_HALF,
+  CITY_PITCH,
+  LANE_OFFSET,
+  Material,
+  STOCK_VEHICLE_SPEC,
+  VEHICLE_FIXED_DT,
+  circuitRoute,
+  cityCollisionBoxes,
+  cityGroundHeight,
+  collideVehicleAabbs,
+  collideVehicles,
+  dragRoute,
+  driftRoute,
+  generateCity,
+  isNearMiss,
+  modelAssetPath,
+  nearestLine,
+  newVehicle,
+  renderQualityForTier,
+  roadLine,
+  sprintRoute,
+  stepVehicle,
+  vehicleForward,
+  vehicleLocalVelocity,
+  vehicleRight,
+  vehicleSpeed,
+  type Camera3d,
+  type Checkpoint,
+  type City,
+  type MeshInstance,
+  type Quad,
+  type RenderQuality,
+  type SceneLights,
+  type SpotLight,
+  type Vehicle,
+  type VehicleInput,
+  type VehicleSpec,
+} from "@sevynos/game-engine";
+
+export const APP_ID = "underground";
+/** Keep in lockstep with manifest.json version. */
+export const GAME_VERSION = "1.11.4";
+/** Engine release this build targets (sevyn-gamed STATUS does
+ * not report an engine version, so this compile-time constant
+ * tied to the game-engine pin is the honest source; bump it
+ * with the pin). */
+export const ENGINE_VERSION = "0.14.0";
+
+// ------------------------------------------------------------------
+// Cars, paint, parts (all original names/designs)
+// ------------------------------------------------------------------
+
+export interface CarDef {
+  id: string;
+  name: string;
+  model: string;
+  price: number;
+  blurb: string;
+  spec: VehicleSpec;
+}
+
+export const CARS: CarDef[] = [
+  {
+    id: "hatch",
+    name: "Kite Hatch",
+    model: "car-hatch.glb",
+    price: 0,
+    blurb: "Light, eager, forgiving. The car you start with.",
+    spec: { ...STOCK_VEHICLE_SPEC, engineAccel: 15.5, grip: 7.8, mass: 0.92 },
+  },
+  {
+    id: "coupe",
+    name: "Vandal Coupe",
+    model: "car-coupe.glb",
+    price: 8500,
+    blurb: "Low and loose. Drifts if you look at it wrong.",
+    spec: {
+      ...STOCK_VEHICLE_SPEC,
+      engineAccel: 17.5,
+      grip: 7.1,
+      topSpeedScale: 1.04,
+      mass: 1.0,
+    },
+  },
+  {
+    id: "sedan",
+    name: "Regal Sedan",
+    model: "car-sedan.glb",
+    price: 16000,
+    blurb: "Heavy, planted, fast in a straight line.",
+    spec: {
+      ...STOCK_VEHICLE_SPEC,
+      engineAccel: 18.5,
+      grip: 8.2,
+      topSpeedScale: 1.08,
+      brakeAccel: 26,
+      mass: 1.18,
+    },
+  },
+];
+
+export interface PaintDef {
+  name: string;
+  hex: string;
+  rgb: [number, number, number];
+}
+
+const paint = (name: string, hex: string): PaintDef => ({
+  name,
+  hex,
+  rgb: [
+    parseInt(hex.slice(1, 3), 16) / 255,
+    parseInt(hex.slice(3, 5), 16) / 255,
+    parseInt(hex.slice(5, 7), 16) / 255,
+  ],
+});
+
+export const PAINTS: PaintDef[] = [
+  paint("Midnight Blue", "#1d4ed8"),
+  paint("Signal Red", "#dc2626"),
+  paint("Taxi Yellow", "#facc15"),
+  paint("Mint", "#34d399"),
+  paint("Ultraviolet", "#7c3aed"),
+  paint("Hot Pink", "#ec4899"),
+  paint("Tangerine", "#f97316"),
+  paint("Pearl White", "#f8fafc"),
+  paint("Graphite", "#334155"),
+  paint("British Green", "#166534"),
+  paint("Cyan Pop", "#06b6d4"),
+  paint("Wine", "#881337"),
+];
+
+export const NEONS: PaintDef[] = [
+  paint("Ice Cyan", "#22d3ee"),
+  paint("Magenta", "#e879f9"),
+  paint("Lime", "#a3e635"),
+  paint("Amber", "#fbbf24"),
+  paint("Violet", "#8b5cf6"),
+  paint("Redline", "#ef4444"),
+  paint("Ice White", "#e0f2fe"),
+  paint("Off", "#000000"),
+];
+
+export const WHEEL_STYLES = ["Five-Spoke", "Mesh", "Dish"] as const;
+export const SPOILERS = ["None", "Lip", "GT Wing"] as const;
+
+export type UpgradeKind = "engine" | "tires" | "nitro" | "weight";
+export const UPGRADE_KINDS: UpgradeKind[] = ["engine", "tires", "nitro", "weight"];
+export const UPGRADE_NAMES: Record<UpgradeKind, string> = {
+  engine: "Engine",
+  tires: "Tires",
+  nitro: "Nitro",
+  weight: "Weight Reduction",
+};
+export const UPGRADE_PRICES = [0, 1200, 3200, 7000];
+export const MAX_UPGRADE_TIER = 3;
+
+export interface CarSetup {
+  paint: number;
+  neon: number;
+  wheel: number;
+  rim: number;
+  spoiler: number;
+  upgrades: Record<UpgradeKind, number>;
+}
+
+export function defaultSetup(): CarSetup {
+  return {
+    paint: 0,
+    neon: 0,
+    wheel: 0,
+    rim: 7,
+    spoiler: 0,
+    upgrades: { engine: 0, tires: 0, nitro: 0, weight: 0 },
+  };
+}
+
+/** Apply garage upgrades to a car's stock spec. */
+export function applyUpgrades(car: CarDef, setup: CarSetup): VehicleSpec {
+  const u = setup.upgrades;
+  return {
+    ...car.spec,
+    engineAccel: car.spec.engineAccel * (1 + u.engine * 0.09),
+    topSpeedScale: car.spec.topSpeedScale * (1 + u.engine * 0.025),
+    grip: car.spec.grip * (1 + u.tires * 0.08),
+    brakeAccel: car.spec.brakeAccel * (1 + u.tires * 0.06),
+    nitroAccel: car.spec.nitroAccel * (1 + u.nitro * 0.18),
+    nitroCapacity: car.spec.nitroCapacity * (1 + u.nitro * 0.35),
+    mass: car.spec.mass * (1 - u.weight * 0.05),
+  };
+}
+
+// ------------------------------------------------------------------
+// Career / economy (in-game credits only, local save — no real
+// money, no payments, no network economy)
+// ------------------------------------------------------------------
+
+export interface Career {
+  version: 1;
+  cash: number;
+  rep: number;
+  ownedCars: string[];
+  currentCar: string;
+  setups: Record<string, CarSetup>;
+  /** event id -> best finishing position (1 = won) or drift score. */
+  eventBest: Record<string, number>;
+  shards: number[];
+  wins: number;
+  races: number;
+  bestDrift: number;
+  manualShift: boolean;
+  muted: boolean;
+  /** Realism quality: 0 dry/fast (render tier 0), 1 wet night
+   * (tier 1, GF65-class default), 2 wet night high (tier 2). */
+  wetQuality: number;
+  /** Cached adaptive-quality benchmark profile (see
+   * AdaptiveProfile below); null until first benchmark. */
+  adaptiveProfile: AdaptiveProfile | null;
+  /** County career growth (1.5.0): courier contracts finished,
+   * county places visited, wanted escapes/busts, repairs paid.
+   * Optional in old saves; deserialize fills defaults. */
+  contractsDone: number;
+  countyVisited: string[];
+  wantedEscapes: number;
+  wantedBusts: number;
+  repairsPaid: number;
+  /** 1.6.0: per-car damage persists in the save (zone 0..1),
+   * courier streak, interiors visited, adaptive knobs UI state.
+   * Optional in old saves; deserialize fills/sanitizes. */
+  damageByCar: Record<string, DamageRecord>;
+  contractStreak: number;
+  interiorsVisited: string[];
+  landmarksVisited: string[];
+  adaptiveKnobs: AdaptiveKnobs;
+}
+
+export interface DamageRecord { front: number; rear: number; left: number; right: number }
+export type AdaptiveMode = "auto" | "performance" | "balanced" | "quality";
+export interface AdaptiveKnobs {
+  mode: AdaptiveMode;
+  targetFps: 30 | 60;
+  ssr: boolean;
+  probeGi: boolean;
+  clustered: boolean;
+}
+export function defaultAdaptiveKnobs(): AdaptiveKnobs {
+  return { mode: "auto", targetFps: 60, ssr: true, probeGi: true, clustered: true };
+}
+export function sanitizeAdaptiveKnobs(raw: unknown): AdaptiveKnobs {
+  const d = defaultAdaptiveKnobs();
+  if (typeof raw !== "object" || raw === null) return d;
+  const r = raw as Record<string, unknown>;
+  return {
+    mode: r.mode === "performance" || r.mode === "balanced" || r.mode === "quality" ? r.mode : "auto",
+    targetFps: r.targetFps === 30 ? 30 : 60,
+    ssr: r.ssr !== false,
+    probeGi: r.probeGi !== false,
+    clustered: r.clustered !== false,
+  };
+}
+/** Resolve the knobs UI state + wetQuality tier into the actual
+ * ceiling/target/feature switches the lights rig sends. Mode
+ * moves the ceiling; feature toggles are explicit user choices
+ * (the adaptive walk itself still never disables features). */
+export function resolveAdaptiveKnobs(knobs: AdaptiveKnobs, wetQuality: number): {
+  ceilingTier: number; targetMs: number; ssr: boolean; probeGi: boolean; clustered: boolean;
+} {
+  const base = qualityTier(wetQuality);
+  const ceilingTier = knobs.mode === "performance" ? Math.min(base, 1)
+    : knobs.mode === "quality" ? 2
+    : knobs.mode === "balanced" ? Math.min(Math.max(base, 1), 1)
+    : base;
+  return {
+    ceilingTier,
+    targetMs: knobs.targetFps === 30 ? 33.3 : 16.7,
+    ssr: knobs.ssr, probeGi: knobs.probeGi, clustered: knobs.clustered,
+  };
+}
+export function cycleAdaptiveMode(knobs: AdaptiveKnobs): AdaptiveKnobs {
+  const order: AdaptiveMode[] = ["auto", "performance", "balanced", "quality"];
+  return { ...knobs, mode: order[(order.indexOf(knobs.mode) + 1) % order.length] };
+}
+export function damageForCar(career: Career, carId: string): DamageRecord {
+  const d = career.damageByCar?.[carId];
+  const c = (v: unknown) => Math.max(0, Math.min(1, typeof v === "number" && Number.isFinite(v) ? v : 0));
+  return { front: c(d?.front), rear: c(d?.rear), left: c(d?.left), right: c(d?.right) };
+}
+export function storeDamage(career: Career, carId: string, damage: DamageRecord): void {
+  if (!career.damageByCar) career.damageByCar = {};
+  career.damageByCar[carId] = damageForCar({ ...career, damageByCar: { [carId]: damage } }, carId);
+}
+
+export function newCareer(): Career {
+  return {
+    version: 1,
+    cash: 1500,
+    rep: 0,
+    ownedCars: ["hatch"],
+    currentCar: "hatch",
+    setups: { hatch: defaultSetup() },
+    eventBest: {},
+    shards: [],
+    wins: 0,
+    races: 0,
+    bestDrift: 0,
+    manualShift: false,
+    muted: false,
+    wetQuality: 1,
+    adaptiveProfile: null,
+    contractsDone: 0,
+    countyVisited: [],
+    wantedEscapes: 0,
+    wantedBusts: 0,
+    repairsPaid: 0,
+    damageByCar: {},
+    contractStreak: 0,
+    interiorsVisited: [],
+    landmarksVisited: [],
+    adaptiveKnobs: defaultAdaptiveKnobs(),
+  };
+}
+
+export function careerLevel(career: Career): number {
+  return 1 + Math.floor(Math.sqrt(career.rep / 120));
+}
+
+export function setupFor(career: Career, carId: string): CarSetup {
+  if (!career.setups[carId]) career.setups[carId] = defaultSetup();
+  return career.setups[carId];
+}
+
+export function carById(id: string): CarDef {
+  return CARS.find((c) => c.id === id) ?? CARS[0];
+}
+
+/** Buy/equip helpers return an error string or null on success. */
+export function buyCar(career: Career, carId: string): string | null {
+  const car = carById(carId);
+  if (career.ownedCars.includes(carId)) {
+    career.currentCar = carId;
+    setupFor(career, carId);
+    return null;
+  }
+  if (career.cash < car.price) return "Not enough credits";
+  career.cash -= car.price;
+  career.ownedCars.push(carId);
+  career.currentCar = carId;
+  setupFor(career, carId);
+  return null;
+}
+
+export function buyUpgrade(career: Career, kind: UpgradeKind): string | null {
+  const setup = setupFor(career, career.currentCar);
+  const tier = setup.upgrades[kind];
+  if (tier >= MAX_UPGRADE_TIER) return "Already max tier";
+  const price = UPGRADE_PRICES[tier + 1];
+  if (career.cash < price) return "Not enough credits";
+  career.cash -= price;
+  setup.upgrades[kind] = tier + 1;
+  return null;
+}
+
+export const PAINT_PRICE = 250;
+export const NEON_PRICE = 400;
+export const WHEEL_PRICE = 600;
+export const SPOILER_PRICE = 900;
+
+export function serializeCareer(career: Career): string {
+  const json = JSON.stringify(career);
+  // base64url so the value survives `sevyn settings set` intact.
+  let binary = "";
+  for (let i = 0; i < json.length; i++) binary += String.fromCharCode(json.charCodeAt(i) & 0xff);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function deserializeCareer(encoded: string): Career | null {
+  try {
+    const b64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+    const binary = atob(b64);
+    const parsed = JSON.parse(binary) as Career;
+    if (parsed.version !== 1 || typeof parsed.cash !== "number") return null;
+    const career = { ...newCareer(), ...parsed };
+    career.adaptiveKnobs = sanitizeAdaptiveKnobs(parsed.adaptiveKnobs);
+    career.damageByCar = {};
+    if (parsed.damageByCar && typeof parsed.damageByCar === "object") {
+      for (const carId of Object.keys(parsed.damageByCar)) {
+        career.damageByCar[carId] = damageForCar(
+          { ...career, damageByCar: parsed.damageByCar }, carId);
+      }
+    }
+    career.contractStreak = Math.max(0, Math.min(99, Math.floor(career.contractStreak || 0)));
+    if (!Array.isArray(career.interiorsVisited)) career.interiorsVisited = [];
+    if (!Array.isArray(career.landmarksVisited)) career.landmarksVisited = [];
+    if (!career.ownedCars.includes(career.currentCar)) career.currentCar = "hatch";
+    setupFor(career, career.currentCar);
+    return career;
+  } catch {
+    return null;
+  }
+}
+
+// btoa/atob exist in Hermes; declare for the type checker.
+declare function btoa(data: string): string;
+declare function atob(data: string): string;
+
+
+// ------------------------------------------------------------------
+// Render quality tier + adaptive profile cache (1.4.0 realism)
+//
+// The existing wetQuality setting is the quality setting:
+// 0 -> engine tier 0 (dry/fast), 1 -> tier 1 (wet night,
+// GF65-class default), 2 -> tier 2 (wet night, high). The tier
+// is sent as lights.quality (full preset) and is the CEILING
+// for the daemon's adaptive walk (lights.adaptive).
+//
+// Adaptive profile cache key (Kevon 2026-12-26): hash of
+// (device hardware id/model, game version, engine version,
+// graphics driver version, resolution, refresh rate, HDR,
+// VRR). ANY
+// component change invalidates the cached benchmark and the
+// adaptive walk re-benchmarks from the ceiling. Components the
+// app cannot obtain are keyed as the explicit string "unknown"
+// (never a fabricated value). Driver version, exact refresh,
+// HDR and VRR come from the compositor bridge `display-status`
+// reply (Genesis b3537370: refresh_mhz, driver name/version,
+// hdr_*, vrr_* per output) via the host getDisplayStatus();
+// sevyn-gamed STATUS still reports backend/device/deviceType/
+// software and adaptive/effectiveQuality/frameMsEma. When the
+// compositor cannot be reached the display components key as
+// "unknown" and the DRS target stays at the 33.3 ms baseline.
+// ------------------------------------------------------------------
+
+export function qualityTier(wetQuality: number | undefined): number {
+  if (wetQuality === undefined || !Number.isFinite(wetQuality)) return 1;
+  return Math.max(0, Math.min(2, Math.round(wetQuality)));
+}
+
+export interface AdaptiveProfileComponents {
+  /** GPU/device identity, e.g. "name|Discrete|Vulkan|gpu". */
+  hardware: string;
+  gameVersion: string;
+  engineVersion: string;
+  /** Kernel driver "name version" from display-status, or
+   * "unknown" when unobtainable. */
+  driver: string;
+  /** Render resolution actually used, e.g. "1920x1080". */
+  resolution: string;
+  /** Exact display refresh from display-status, e.g.
+   * "59940mhz" (59.94 Hz never collides with 60), or
+   * "unknown" when unobtainable. */
+  refreshRate: string;
+  /** HDR state from display-status ("sdr", or
+   * "hdr:pq:1000:on"), or "unknown". */
+  hdr: string;
+  /** VRR state from display-status ("fixed", or
+   * "vrr:48-144:on"), or "unknown". */
+  vrr: string;
+}
+
+/** Display components + DRS pacing input parsed from a
+ * compositor `display-status` reply. Every field is honest:
+ * absent data keys as "unknown", never a guessed value. */
+export interface DisplayProfileInfo {
+  driver: string;
+  refreshRate: string;
+  hdr: string;
+  vrr: string;
+  /** Exact refresh in millihertz, null when unreported. */
+  refreshMhz: number | null;
+}
+
+const UNKNOWN_DISPLAY: DisplayProfileInfo = {
+  driver: "unknown",
+  refreshRate: "unknown",
+  hdr: "unknown",
+  vrr: "unknown",
+  refreshMhz: null,
+};
+
+/** Parse the host getDisplayStatus() JSON (bridge
+ * `display-status` reply). Picks the primary enabled output,
+ * else the first enabled, else the first output. Empty or
+ * malformed input yields all-"unknown". */
+export function displayProfileInfo(
+  statusJson: string,
+): DisplayProfileInfo {
+  if (!statusJson) return { ...UNKNOWN_DISPLAY };
+  let outputs: Array<Record<string, unknown>>;
+  try {
+    const parsed = JSON.parse(statusJson) as {
+      outputs?: unknown;
+    };
+    if (!Array.isArray(parsed.outputs)) {
+      return { ...UNKNOWN_DISPLAY };
+    }
+    outputs = parsed.outputs as Array<Record<string, unknown>>;
+  } catch {
+    return { ...UNKNOWN_DISPLAY };
+  }
+  const out =
+    outputs.find((o) => o.primary === true && o.enabled !== false) ??
+    outputs.find((o) => o.enabled !== false) ??
+    outputs[0];
+  if (!out) return { ...UNKNOWN_DISPLAY };
+  const driver = out.driver as
+    | { name?: unknown; version?: unknown }
+    | undefined;
+  const refreshMhz =
+    typeof out.refresh_mhz === "number" &&
+    Number.isFinite(out.refresh_mhz) &&
+    out.refresh_mhz > 0
+      ? Math.round(out.refresh_mhz)
+      : null;
+  const hdr =
+    typeof out.hdr_capable !== "boolean"
+      ? "unknown"
+      : !out.hdr_capable
+        ? "sdr"
+        : "hdr:" +
+          (Array.isArray(out.hdr_eotfs) && out.hdr_eotfs.length > 0
+            ? out.hdr_eotfs.join("+")
+            : "capable") +
+          ":" +
+          (typeof out.hdr_peak_luminance === "number"
+            ? String(out.hdr_peak_luminance)
+            : "unknown") +
+          ":" +
+          (out.hdr_signalled === true ? "on" : "off");
+  const vrr =
+    typeof out.vrr_supported !== "boolean"
+      ? "unknown"
+      : !out.vrr_supported
+        ? "fixed"
+        : "vrr:" +
+          (typeof out.vrr_min_hz === "number"
+            ? String(out.vrr_min_hz)
+            : "?") +
+          "-" +
+          (typeof out.vrr_max_hz === "number"
+            ? String(out.vrr_max_hz)
+            : "?") +
+          ":" +
+          (out.vrr_enabled === true ? "on" : "off");
+  return {
+    driver:
+      driver &&
+      typeof driver.name === "string" &&
+      typeof driver.version === "string"
+        ? driver.name + " " + driver.version
+        : "unknown",
+    refreshRate:
+      refreshMhz !== null
+        ? refreshMhz + "mhz"
+        : typeof out.refresh === "number" && out.refresh > 0
+          ? out.refresh + "hz"
+          : "unknown",
+    hdr,
+    vrr,
+    refreshMhz,
+  };
+}
+
+/** DRS/adaptive frame-time target from the exact refresh:
+ * half the refresh rate (60 Hz -> 33.3 ms, the shipped
+ * baseline; 120 Hz -> 16.7 ms), clamped to [16.7, 33.3] so
+ * a fast panel earns a 60 fps target and nothing ever
+ * targets slower than the baseline. Unknown refresh keeps
+ * 33.3 ms. */
+export function drsTargetMs(refreshMhz: number | null): number {
+  if (
+    refreshMhz === null ||
+    !Number.isFinite(refreshMhz) ||
+    refreshMhz <= 0
+  ) {
+    return 33.3;
+  }
+  const halfRefreshMs = 2000000 / refreshMhz;
+  return Math.round(Math.max(16.7, Math.min(33.3, halfRefreshMs)) * 10) / 10;
+}
+
+/** App-level adaptive perf (1.11.4, GF65 "bad performance"):
+ * the old loop only nudged render scale every 15 ticks
+ * (floor 0.5) and never lowered the quality tier for frame
+ * time, so a slow GPU stayed at full tier-1 effects. This
+ * controller targets a 30 fps floor (33.3 ms roundtrip):
+ * scale moves every rendered frame toward the target with a
+ * 0.55 quality floor; only when scale is pinned at the floor
+ * and roundtrip stays >50 ms for ~45 frames does the tier
+ * cap drop (crowd/traffic, shadow spots, planar/SSR all
+ * follow the tier), restoring some scale in trade. Tier and
+ * scale recover on sustained headroom, tier last. Pure. */
+export const UNDERGROUND_PERF_TARGET_MS = 33.3;
+export const UNDERGROUND_SCALE_FLOOR = 0.55;
+export interface UndergroundPerfState {
+  scale: number;
+  tierCap: number;
+  slowFrames: number;
+  fastFrames: number;
+}
+export function initialUndergroundPerf(userTier: number): UndergroundPerfState {
+  return { scale: 0.75, tierCap: qualityTier(userTier), slowFrames: 0, fastFrames: 0 };
+}
+export function stepUndergroundPerf(
+  state: UndergroundPerfState,
+  emaMs: number,
+  userTier: number,
+): UndergroundPerfState {
+  const user = qualityTier(userTier);
+  let { scale, tierCap, slowFrames, fastFrames } = state;
+  scale = Math.max(UNDERGROUND_SCALE_FLOOR, Math.min(1, scale));
+  tierCap = Math.max(0, Math.min(user, tierCap));
+  if (!Number.isFinite(emaMs) || emaMs <= 0) return { scale, tierCap, slowFrames, fastFrames };
+  if (emaMs > UNDERGROUND_PERF_TARGET_MS * 1.2) {
+    fastFrames = 0;
+    if (scale > UNDERGROUND_SCALE_FLOOR + 0.001) {
+      const factor = Math.max(0.96, Math.min(0.99, Math.sqrt(UNDERGROUND_PERF_TARGET_MS / emaMs)));
+      scale = Math.max(UNDERGROUND_SCALE_FLOOR, Math.round(scale * factor * 1000) / 1000);
+      slowFrames = 0;
+    } else if (emaMs > 50) {
+      slowFrames += 1;
+      if (slowFrames >= 45 && tierCap > 0) {
+        tierCap -= 1;
+        slowFrames = 0;
+        scale = 0.7;
+      }
+    } else {
+      slowFrames = 0;
+    }
+  } else if (emaMs < 22) {
+    slowFrames = 0;
+    if (scale < 1) scale = Math.min(1, Math.round((scale + 0.004) * 1000) / 1000);
+    if (tierCap < user && emaMs < 20 && scale >= 0.9) {
+      fastFrames += 1;
+      if (fastFrames >= 240) {
+        tierCap += 1;
+        fastFrames = 0;
+        scale = 0.75;
+      }
+    } else {
+      fastFrames = 0;
+    }
+  } else {
+    slowFrames = 0;
+    fastFrames = 0;
+  }
+  return { scale, tierCap, slowFrames, fastFrames };
+}
+
+/** Next-tick delay so tick period is max(frameMs, workMs):
+ * gameRender is synchronous, so the old fixed 16 ms sleep
+ * after it added a full frame of latency to every frame
+ * (33 ms roundtrip -> 49 ms period = 20 fps, not 30). */
+export function tickDelayMs(workMs: number, frameMs = 16): number {
+  if (!Number.isFinite(workMs) || workMs <= 0) return frameMs;
+  return Math.max(0, Math.round(frameMs - workMs));
+}
+
+export interface AdaptiveProfile {
+  /** Cache key: hash of every component below. */
+  key: string;
+  components: AdaptiveProfileComponents;
+  /** Quality ceiling tier the benchmark ran under. */
+  tier: number;
+  /** False after invalidation until a settled STATUS sample
+   * is recorded (the re-benchmark). */
+  benchmarked: boolean;
+  /** Daemon effectiveQuality snapshot at benchmark time. */
+  effectiveQuality: Record<string, number> | null;
+  /** Daemon frame-time EMA (ms) at benchmark time. */
+  frameMsEma: number | null;
+}
+
+/** Deterministic non-crypto cache-key hash (FNV-1a 32-bit,
+ * two seeds) over the components in fixed order. */
+export function adaptiveProfileKey(c: AdaptiveProfileComponents): string {
+  const text = [
+    c.hardware,
+    c.gameVersion,
+    c.engineVersion,
+    c.driver,
+    c.resolution,
+    c.refreshRate,
+    c.hdr,
+    c.vrr,
+  ].join("\u0000");
+  const fnv = (seed: number): string => {
+    let hash = seed >>> 0;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i) & 0xff;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+      hash ^= (text.charCodeAt(i) >> 8) & 0xff;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+  };
+  return fnv(0x811c9dc5) + fnv(0x1000193);
+}
+
+/** Resolve the cached profile for these components. A key
+ * mismatch (any component changed) or a ceiling-tier change
+ * invalidates the benchmark: a fresh un-benchmarked profile
+ * replaces the cache and the caller persists it; the daemon
+ * adaptive walk then re-benchmarks from the ceiling and
+ * recordAdaptiveBenchmark stores the settled result. */
+export function resolveAdaptiveProfile(
+  career: Career,
+  components: AdaptiveProfileComponents,
+): { profile: AdaptiveProfile; cacheHit: boolean } {
+  const key = adaptiveProfileKey(components);
+  const tier = qualityTier(career.wetQuality);
+  const cached = career.adaptiveProfile;
+  if (cached && cached.key === key && cached.tier === tier) {
+    return { profile: cached, cacheHit: true };
+  }
+  const profile: AdaptiveProfile = {
+    key,
+    components: { ...components },
+    tier,
+    benchmarked: false,
+    effectiveQuality: null,
+    frameMsEma: null,
+  };
+  career.adaptiveProfile = profile;
+  return { profile, cacheHit: false };
+}
+
+/** Record a settled daemon STATUS sample as the benchmark for
+ * the current components. Refuses (returns false) when the
+ * sample's components no longer match the cached key, so a
+ * stale sample can never bless a changed setup. Returns true
+ * only when the stored benchmark materially changed (caller
+ * persists then, not on every poll). */
+export function recordAdaptiveBenchmark(
+  career: Career,
+  components: AdaptiveProfileComponents,
+  sample: {
+    effectiveQuality?: Record<string, unknown> | null;
+    frameMsEma?: number | null;
+  },
+): boolean {
+  const profile = career.adaptiveProfile;
+  if (!profile || profile.key !== adaptiveProfileKey(components)) return false;
+  if (!sample.effectiveQuality || typeof sample.frameMsEma !== "number")
+    return false;
+  if (!Number.isFinite(sample.frameMsEma) || sample.frameMsEma <= 0)
+    return false;
+  const effective: Record<string, number> = {};
+  for (const [name, value] of Object.entries(sample.effectiveQuality)) {
+    if (typeof value === "number" && Number.isFinite(value))
+      effective[name] = value;
+  }
+  if (Object.keys(effective).length === 0) return false;
+  const changed =
+    !profile.benchmarked ||
+    JSON.stringify(profile.effectiveQuality) !== JSON.stringify(effective);
+  profile.benchmarked = true;
+  profile.effectiveQuality = effective;
+  profile.frameMsEma = sample.frameMsEma;
+  return changed;
+}
+
+/** Spot-shadow allocation by tier. Sums to the engine
+ * v0.12.0 tier preset's spotShadowCount (2/4/8, shadow
+ * atlas): both player headlights always cast; streetlights
+ * join from tier 0 and fill the atlas at tier 2. */
+export function shadowSpotPlan(tier: number): {
+  streetlights: number;
+  headlights: number;
+} {
+  if (tier <= 0) return { streetlights: 1, headlights: 1 };
+  if (tier >= 2) return { streetlights: 6, headlights: 2 };
+  return { streetlights: 2, headlights: 2 };
+}
+
+export interface RealismLightOptions {
+  /** Engine quality tier 0/1/2 (qualityTier of the setting). */
+  tier: number;
+  /** Monotonic frame counter (temporal jitter phase). */
+  frameIndex?: number;
+  /** World Y of the ground plane (planar reflection/height fog). */
+  groundY?: number;
+  /** Mark this many leading spots shadow-casting (Hartford rig:
+   * its spots are the player headlights; the city rig flags
+   * its own streetlight/headlight spots and omits this). */
+  shadowHeadlightSpots?: number;
+  /** Adaptive/DRS frame-time target (ms) from the display
+   * refresh (drsTargetMs); defaults to the 33.3 baseline. */
+  adaptiveTargetMs?: number;
+  /** 1.6.0 adaptive knobs UI: explicit user feature toggles. */
+  knobs?: AdaptiveKnobs;
+}
+
+/** Engine v0.12.0 increment-2 quality knobs per tier:
+ * clustered forward lighting (256 point+spot lights,
+ * frustum-cluster assignment) with its per-cluster cap and
+ * spot shadow atlas, probe-GI irradiance grid, and SSR
+ * (resolution scale + march steps). Values mirror the engine
+ * tier presets (renderQualityForTier) and are pinned here
+ * explicitly so the game's quality contract is visible and
+ * testable; strengths ride on SceneLights (probeGiStrength
+ * 0..2, ssrStrength 0..1, parsed by the daemon protocol).
+ * Tier 0 keeps every feature real at reduced cost, matching
+ * the adaptive walk's never-disable rule. */
+export function engineQualityKnobs(tier: number): {
+  clustered: boolean;
+  maxClusterLights: number;
+  shadowAtlasSize: number;
+  probeGi: boolean;
+  ssrScale: number;
+  ssrSteps: number;
+  probeGiStrength: number;
+  ssrStrength: number;
+} {
+  const t = qualityTier(tier);
+  if (t <= 0)
+    return {
+      clustered: true, maxClusterLights: 16, shadowAtlasSize: 1024,
+      probeGi: true, ssrScale: 0.5, ssrSteps: 24,
+      probeGiStrength: 0.6, ssrStrength: 0.4,
+    };
+  if (t >= 2)
+    return {
+      clustered: true, maxClusterLights: 64, shadowAtlasSize: 4096,
+      probeGi: true, ssrScale: 1, ssrSteps: 64,
+      probeGiStrength: 1.0, ssrStrength: 0.85,
+    };
+  return {
+    clustered: true, maxClusterLights: 32, shadowAtlasSize: 2048,
+    probeGi: true, ssrScale: 0.5, ssrSteps: 48,
+    probeGiStrength: 0.85, ssrStrength: 0.65,
+  };
+}
+
+
+/** Engine v0.13.0 world knobs per tier, mirroring the Rust
+ * `for_tier` presets exactly (terrain.rs TerrainQuality,
+ * water_sky.rs WaterSkyQuality, vegetation.rs
+ * VegetationQuality, crowd_traffic.rs CrowdTrafficConfig,
+ * streaming_maturity.rs StreamingQuality at pin 2da7f554).
+ * The daemon protocol does not yet parse these fields, so
+ * they drive game-side decisions today (terrain/water height
+ * sampling below, crowd/traffic caps, streaming budgets in
+ * the adaptive UI) and are the pinned contract the protocol
+ * wiring must match — never claimed as daemon-rendered. */
+export function engineWorldKnobs(tier: number) {
+  const t = qualityTier(tier);
+  if (t <= 0)
+    return {
+      terrain: { baseResolution: 33, lodDistanceScale: 0.6, morphFraction: 0.2, skirtDepthM: 4, maxSplatLayers: 3 },
+      waterSky: { maxGerstnerWaves: 2, maxDetailWaves: 2, gerstnerEnabled: false, reflectionScale: 0.25, fogInscatterEnabled: false },
+      vegetation: { densityFactor: 0.35, fullDistanceM: 35, billboardDistanceM: 120, maxInstances: 20000, flutterEnabled: false },
+      crowdTraffic: { maxVehicles: 24, maxPedestrians: 40, spawnRadius: 120, despawnRadius: 170, densityScale: 0.5, pedestrianAvoidance: false },
+      streaming: { textureBudgetBytes: 128 * 1024 * 1024, uploadBytesPerFrame: 2 * 1024 * 1024, hlodErrorThresholdPx: 4, hlodAtlasCapPx: 1024, mipBias: 1, prefetchLookaheadS: 3, maxPrefetchRequests: 8, hizEnabled: true },
+    };
+  if (t >= 2)
+    return {
+      terrain: { baseResolution: 129, lodDistanceScale: 1.5, morphFraction: 0.3, skirtDepthM: 8, maxSplatLayers: 6 },
+      waterSky: { maxGerstnerWaves: 8, maxDetailWaves: 8, gerstnerEnabled: true, reflectionScale: 1, fogInscatterEnabled: true },
+      vegetation: { densityFactor: 1, fullDistanceM: 100, billboardDistanceM: 350, maxInstances: 150000, flutterEnabled: true },
+      crowdTraffic: { maxVehicles: 96, maxPedestrians: 180, spawnRadius: 240, despawnRadius: 330, densityScale: 1, pedestrianAvoidance: true },
+      streaming: { textureBudgetBytes: 1024 * 1024 * 1024, uploadBytesPerFrame: 24 * 1024 * 1024, hlodErrorThresholdPx: 1, hlodAtlasCapPx: 4096, mipBias: -0.5, prefetchLookaheadS: 8, maxPrefetchRequests: 64, hizEnabled: true },
+    };
+  return {
+    terrain: { baseResolution: 65, lodDistanceScale: 1, morphFraction: 0.25, skirtDepthM: 6, maxSplatLayers: 4 },
+    waterSky: { maxGerstnerWaves: 4, maxDetailWaves: 4, gerstnerEnabled: true, reflectionScale: 0.5, fogInscatterEnabled: true },
+    vegetation: { densityFactor: 0.65, fullDistanceM: 60, billboardDistanceM: 220, maxInstances: 60000, flutterEnabled: true },
+    crowdTraffic: { maxVehicles: 48, maxPedestrians: 90, spawnRadius: 180, despawnRadius: 250, densityScale: 0.75, pedestrianAvoidance: true },
+    streaming: { textureBudgetBytes: 384 * 1024 * 1024, uploadBytesPerFrame: 8 * 1024 * 1024, hlodErrorThresholdPx: 2, hlodAtlasCapPx: 2048, mipBias: 0, prefetchLookaheadS: 5, maxPrefetchRequests: 24, hizEnabled: true },
+  };
+}
+
+/** Deterministic county-outskirts terrain height (metres):
+ * 3-octave value noise, flat (0) inside the downtown radius
+ * so Hartford streets stay level, rising to rolling hills
+ * outside it. Same seed-free analytic form every machine —
+ * cook/runtime agree, matching terrain.rs determinism. */
+export function terrainHeightAt(x: number, z: number): number {
+  const r = Math.hypot(x, z);
+  const blend = Math.min(1, Math.max(0, (r - 420) / 380));
+  if (blend <= 0) return 0;
+  const n =
+    Math.sin(x * 0.0041 + 1.7) * Math.cos(z * 0.0037 - 0.6) * 14 +
+    Math.sin(x * 0.0113 - 0.4) * Math.cos(z * 0.0091 + 2.1) * 6 +
+    Math.sin((x + z) * 0.027) * 2;
+  return Math.max(0, n) * blend * blend;
+}
+
+/** River/water surface height: Gerstner-style sum of waves,
+ * wave count from the tier's waterSky knobs (tier 0 sine
+ * height only, matching gerstnerEnabled=false). */
+export function waterHeightAt(x: number, z: number, timeS: number, tier: number): number {
+  const k = engineWorldKnobs(tier).waterSky;
+  const waves = k.gerstnerEnabled ? k.maxGerstnerWaves : k.maxDetailWaves;
+  let h = 0;
+  for (let i = 0; i < waves; i++) {
+    const f = 0.08 * (i + 1);
+    const amp = 0.09 / (i + 1);
+    h += amp * Math.sin(x * f + timeS * (1.1 + i * 0.23) + z * f * 0.7);
+  }
+  return h;
+}
+
+/** Crowd/traffic population caps actually spawned at a tier:
+ * engine caps scaled by densityScale (crowd_traffic.rs
+ * effective_max_*), never above the tier cap. */
+export function crowdTrafficPlan(tier: number): { vehicles: number; pedestrians: number; spawnRadius: number; despawnRadius: number } {
+  const c = engineWorldKnobs(tier).crowdTraffic;
+  return {
+    vehicles: Math.round(c.maxVehicles * Math.min(1, c.densityScale)),
+    pedestrians: Math.round(c.maxPedestrians * Math.min(1, c.densityScale)),
+    spawnRadius: c.spawnRadius,
+    despawnRadius: c.despawnRadius,
+  };
+}
+
+/** The intentional wet-night look, applied explicitly to any
+ * night rig (city or Hartford): quality preset + adaptive
+ * ceiling, ground plane, clearcoat paint, height fog,
+ * exposure/wetness/bloom, planar + volumetric switches and
+ * the motion-blur shutter. Tier 0 is the dry/fast variant:
+ * wetness and planar off, everything else still real. */
+export function applyRealismLights(
+  lights: SceneLights,
+  opts: RealismLightOptions,
+): SceneLights {
+  const resolved = opts.knobs ? resolveAdaptiveKnobs(opts.knobs, opts.tier) : null;
+  const tier = resolved ? resolved.ceilingTier : qualityTier(opts.tier);
+  const wet = tier > 0;
+  const knobs = engineQualityKnobs(tier);
+  if (resolved) {
+    if (!resolved.ssr) { knobs.ssrScale = 0.25; knobs.ssrSteps = 12; knobs.ssrStrength = 0; }
+    if (!resolved.probeGi) { knobs.probeGi = false; knobs.probeGiStrength = 0; }
+    if (!resolved.clustered) { knobs.clustered = false; knobs.maxClusterLights = 8; }
+  }
+  const out: SceneLights = {
+    ...lights,
+    quality: {
+      ...(renderQualityForTier(tier) as RenderQuality),
+      clustered: knobs.clustered,
+      maxClusterLights: knobs.maxClusterLights,
+      shadowAtlasSize: knobs.shadowAtlasSize,
+      probeGi: knobs.probeGi,
+      ssrScale: knobs.ssrScale,
+      ssrSteps: knobs.ssrSteps,
+    },
+    probeGiStrength: knobs.probeGiStrength,
+    ssrStrength: knobs.ssrStrength,
+    adaptive: {
+      enabled: true,
+      targetMs: resolved ? Math.min(opts.adaptiveTargetMs ?? 33.3, resolved.targetMs)
+        : opts.adaptiveTargetMs ?? 33.3,
+      drs: true,
+    },
+    groundY: opts.groundY ?? 0,
+    clearcoat: wet
+      ? { amount: 0.85, roughness: 0.08 }
+      : { amount: 0.5, roughness: 0.12 },
+    exposure: 1.15,
+    wetness: wet ? 0.92 : 0,
+    bloom: wet ? 0.55 : 0,
+    fog: {
+      color: lights.fog?.color ?? [0.03, 0.045, 0.095],
+      density: lights.fog?.density ?? 0.0055,
+      // Fog hugs the wet street: density falls exp(-0.055*h)
+      // above groundY, so rooftops clear while the road
+      // stays in the haze the volumetrics march through.
+      // v0.13 water_sky: height fog; inscatter tiers hug lower.
+      heightFalloff: engineWorldKnobs(tier).waterSky.fogInscatterEnabled ? 0.055 : 0.035,
+    },
+    planar: { enabled: wet, budgetMs: opts.adaptiveTargetMs ?? 33.3 },
+    volumetric: { strength: wet ? 0.85 : 0.5 },
+    motionBlurShutter: 0.5,
+  };
+  if (opts.frameIndex !== undefined) out.frameIndex = opts.frameIndex;
+  if (opts.shadowHeadlightSpots !== undefined && out.spots) {
+    const count = Math.max(
+      0,
+      Math.min(opts.shadowHeadlightSpots, out.spots.length),
+    );
+    out.spots = out.spots.map((spot, i) =>
+      i < count ? { ...spot, shadow: true } : spot,
+    );
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------
+// Events
+// ------------------------------------------------------------------
+
+export type RaceMode = "circuit" | "sprint" | "drift" | "drag";
+
+export interface RaceEvent {
+  id: string;
+  name: string;
+  mode: RaceMode;
+  laps: number;
+  aiCount: number;
+  /** AI skill 0..1 (throttle/line quality + car spec scale). */
+  aiSkill: number;
+  /** Base payout for winning; positions scale down from it. */
+  reward: number;
+  repReward: number;
+  /** Career level required. */
+  levelReq: number;
+  /** Drift target score (drift mode). */
+  targetScore?: number;
+  blurb: string;
+}
+
+export const EVENTS: RaceEvent[] = [
+  {
+    id: "neon-circuit",
+    name: "Neon Circuit",
+    mode: "circuit",
+    laps: 2,
+    aiCount: 5,
+    aiSkill: 0.62,
+    reward: 2200,
+    repReward: 90,
+    levelReq: 1,
+    blurb: "Two laps of the inner ring. Learn the city.",
+  },
+  {
+    id: "boulevard-sprint",
+    name: "Boulevard Sprint",
+    mode: "sprint",
+    laps: 1,
+    aiCount: 5,
+    aiSkill: 0.66,
+    reward: 2600,
+    repReward: 110,
+    levelReq: 1,
+    blurb: "South-west to north-east, through the centre.",
+  },
+  {
+    id: "plaza-drift",
+    name: "Plaza Drift",
+    mode: "drift",
+    laps: 1,
+    aiCount: 0,
+    aiSkill: 0,
+    reward: 2400,
+    repReward: 100,
+    levelReq: 1,
+    targetScore: 8000,
+    blurb: "120 seconds sideways in the drift plaza.",
+  },
+  {
+    id: "south-drag",
+    name: "South Drag",
+    mode: "drag",
+    laps: 1,
+    aiCount: 1,
+    aiSkill: 0.7,
+    reward: 1800,
+    repReward: 80,
+    levelReq: 1,
+    blurb: "400 m on the south boulevard. Nail the launch and shifts.",
+  },
+  {
+    id: "ring-pro",
+    name: "Ring Circuit Pro",
+    mode: "circuit",
+    laps: 3,
+    aiCount: 5,
+    aiSkill: 0.82,
+    reward: 5200,
+    repReward: 220,
+    levelReq: 2,
+    blurb: "Three laps, faster field, traffic stays home.",
+  },
+  {
+    id: "crosstown-2",
+    name: "Cross Town Sprint II",
+    mode: "sprint",
+    laps: 1,
+    aiCount: 5,
+    aiSkill: 0.86,
+    reward: 5800,
+    repReward: 240,
+    levelReq: 2,
+    blurb: "The sprint again — they brought better cars.",
+  },
+  {
+    id: "drift-kings",
+    name: "Drift Kings",
+    mode: "drift",
+    laps: 1,
+    aiCount: 0,
+    aiSkill: 0,
+    reward: 6000,
+    repReward: 260,
+    levelReq: 3,
+    targetScore: 18000,
+    blurb: "Chain it or lose it. 18000 points.",
+  },
+  {
+    id: "midnight-drag",
+    name: "Midnight Drag Final",
+    mode: "drag",
+    laps: 1,
+    aiCount: 1,
+    aiSkill: 0.94,
+    reward: 7500,
+    repReward: 320,
+    levelReq: 3,
+    blurb: "One rival, one strip, no excuses.",
+  },
+];
+
+export function routeForMode(mode: RaceMode): Checkpoint[] {
+  switch (mode) {
+    case "circuit":
+      return circuitRoute();
+    case "sprint":
+      return sprintRoute();
+    case "drift":
+      return driftRoute();
+    case "drag":
+      return dragRoute();
+  }
+}
+
+// ------------------------------------------------------------------
+// Racers, AI, traffic, race state
+// ------------------------------------------------------------------
+
+const AI_NAMES = ["Mika", "Dre", "Sable", "Rook", "Vega", "Onyx", "Juno", "Kaito"];
+const AI_PAINTS = [1, 3, 4, 5, 6, 8, 9, 10];
+
+export interface Racer {
+  name: string;
+  isPlayer: boolean;
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  /** Next checkpoint index + completed laps. */
+  gate: number;
+  lap: number;
+  finished: boolean;
+  finishTime: number;
+  /** Lateral line offset for AI variety (-3..3). */
+  lineOffset: number;
+  skill: number;
+  nearMissCooldown: number;
+}
+
+export interface TrafficCar {
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  /** Current travel heading (cardinal) + lane line index. */
+  heading: number;
+  speedTarget: number;
+  honkCooldown: number;
+}
+
+export type RacePhase = "countdown" | "racing" | "finished";
+
+export interface RaceState {
+  event: RaceEvent;
+  phase: RacePhase;
+  countdown: number;
+  time: number;
+  racers: Racer[];
+  traffic: TrafficCar[];
+  route: Checkpoint[];
+  /** Player drift scoring. */
+  driftScore: number;
+  driftChain: number;
+  driftChainTimer: number;
+  driftBestChain: number;
+  nearMisses: number;
+  /** Transient HUD message + expiry time. */
+  message: string;
+  messageUntil: number;
+  /** Drag launch quality for the player. */
+  launchQuality: string;
+  accumulator: number;
+  rngState: number;
+}
+
+function rngNext(state: RaceState): number {
+  state.rngState = (Math.imul(state.rngState, 1103515245) + 12345) & 0x7fffffff;
+  return state.rngState / 0x7fffffff;
+}
+
+const angleDiff = (a: number, b: number): number => {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d <= -Math.PI) d += Math.PI * 2;
+  return d;
+};
+
+/** Grid slot behind the start gate, staggered two-wide. */
+function gridSlot(route: Checkpoint[], index: number): { x: number; z: number; heading: number } {
+  const start = route[0];
+  const fx = Math.sin(start.heading);
+  const fz = Math.cos(start.heading);
+  const rx = Math.cos(start.heading);
+  const rz = -Math.sin(start.heading);
+  const row = Math.floor(index / 2);
+  const side = index % 2 === 0 ? -3.2 : 3.2;
+  const back = 10 + row * 9;
+  return {
+    x: start.x - fx * back + rx * side,
+    z: start.z - fz * back + rz * side,
+    heading: start.heading,
+  };
+}
+
+export function createRace(
+  event: RaceEvent,
+  career: Career,
+  seed = 1234567,
+): RaceState {
+  const route = routeForMode(event.mode);
+  const racers: Racer[] = [];
+  const playerCar = carById(career.currentCar);
+  const playerSetup = setupFor(career, career.currentCar);
+  const total = 1 + event.aiCount;
+  // Player starts mid-grid (drag: side by side).
+  const playerSlot = event.mode === "drag" ? 0 : Math.min(3, total - 1);
+  let aiIndex = 0;
+  for (let slot = 0; slot < total; slot++) {
+    const pos = gridSlot(route, slot);
+    if (slot === playerSlot) {
+      const vehicle = newVehicle(pos.x, pos.z, pos.heading, applyUpgrades(playerCar, playerSetup));
+      vehicle.manualShift = career.manualShift || event.mode === "drag";
+      racers.push({
+        name: "You",
+        isPlayer: true,
+        vehicle,
+        spec: applyUpgrades(playerCar, playerSetup),
+        car: playerCar,
+        setup: playerSetup,
+        gate: 1 % route.length,
+        lap: 0,
+        finished: false,
+        finishTime: 0,
+        lineOffset: 0,
+        skill: 1,
+        nearMissCooldown: 0,
+      });
+    } else {
+      const skill = event.aiSkill * (0.9 + ((aiIndex * 37) % 20) / 100);
+      const car = CARS[aiIndex % CARS.length];
+      const setup = defaultSetup();
+      setup.paint = AI_PAINTS[aiIndex % AI_PAINTS.length];
+      setup.neon = aiIndex % (NEONS.length - 1);
+      setup.wheel = aiIndex % 3;
+      setup.spoiler = aiIndex % 3;
+      const spec = applyUpgrades(car, {
+        ...setup,
+        upgrades: {
+          engine: Math.round(skill * 3),
+          tires: Math.round(skill * 2),
+          nitro: Math.round(skill * 2),
+          weight: Math.round(skill * 2),
+        },
+      });
+      racers.push({
+        name: AI_NAMES[aiIndex % AI_NAMES.length],
+        isPlayer: false,
+        vehicle: newVehicle(pos.x, pos.z, pos.heading, spec),
+        spec,
+        car,
+        setup,
+        gate: 1 % route.length,
+        lap: 0,
+        finished: false,
+        finishTime: 0,
+        lineOffset: ((aiIndex * 53) % 7) - 3,
+        skill,
+        nearMissCooldown: 0,
+      });
+      aiIndex++;
+    }
+  }
+  const state: RaceState = {
+    event,
+    phase: "countdown",
+    countdown: 3.2,
+    time: 0,
+    racers,
+    traffic: [],
+    route,
+    driftScore: 0,
+    driftChain: 0,
+    driftChainTimer: 0,
+    driftBestChain: 0,
+    nearMisses: 0,
+    message: "",
+    messageUntil: 0,
+    launchQuality: "",
+    accumulator: 0,
+    rngState: seed,
+  };
+  if (event.mode === "circuit" || event.mode === "sprint") {
+    state.traffic = createTraffic(state, 8);
+  } else if (event.mode === "drift") {
+    state.traffic = createTraffic(state, 4);
+  }
+  return state;
+}
+
+export function createTraffic(state: RaceState, count: number): TrafficCar[] {
+  const traffic: TrafficCar[] = [];
+  for (let i = 0; i < count; i++) {
+    const vertical = rngNext(state) < 0.5;
+    const line = 1 + Math.floor(rngNext(state) * 6);
+    const along = -220 + rngNext(state) * 440;
+    const dir = rngNext(state) < 0.5 ? 0 : Math.PI;
+    const heading = vertical ? dir : dir + Math.PI / 2;
+    const rx = Math.cos(heading);
+    const rz = -Math.sin(heading);
+    const x = vertical ? roadLine(line) + rx * LANE_OFFSET : along;
+    const z = vertical ? along : roadLine(line) + rz * LANE_OFFSET;
+    const car = CARS[i % CARS.length];
+    const setup = defaultSetup();
+    setup.paint = [8, 7, 9, 2][i % 4];
+    setup.neon = NEONS.length - 1; // off
+    const spec = { ...car.spec, engineAccel: 8, topSpeedScale: 0.5 };
+    traffic.push({
+      vehicle: newVehicle(x, z, heading, spec),
+      spec,
+      car,
+      setup,
+      heading,
+      speedTarget: 9 + rngNext(state) * 5,
+      honkCooldown: 0,
+    });
+  }
+  return traffic;
+}
+
+/** AI driver input: pure-pursuit toward the next gate with a
+ * lateral line offset, curvature braking, traffic avoidance and
+ * honest mild rubber-banding (±8% pace by gap to the player). */
+export function aiInput(
+  state: RaceState,
+  racer: Racer,
+  playerProgress: number,
+  racerProgress: number,
+): VehicleInput {
+  const v = racer.vehicle;
+  const gate = state.route[racer.gate];
+  const rx = Math.cos(gate.heading);
+  const rz = -Math.sin(gate.heading);
+  let tx = gate.x + rx * racer.lineOffset;
+  let tz = gate.z + rz * racer.lineOffset;
+  // Avoid a car directly ahead: shift the target sideways.
+  for (const other of state.racers) {
+    if (other === racer) continue;
+    const dx = other.vehicle.x - v.x;
+    const dz = other.vehicle.z - v.z;
+    const dist = Math.hypot(dx, dz);
+    const [fx, fz] = vehicleForward(v);
+    if (dist < 11 && dx * fx + dz * fz > 4) {
+      const [orx, orz] = vehicleRight(v);
+      const side = dx * orx + dz * orz > 0 ? -3.4 : 3.4;
+      tx += rx * side;
+      tz += rz * side;
+    }
+  }
+  const desired = Math.atan2(tx - v.x, tz - v.z);
+  const diff = angleDiff(desired, v.heading);
+  const steer = Math.max(-1, Math.min(1, diff * 1.7));
+  const speed = vehicleSpeed(v);
+  // Target speed by how sharp the turn at the gate is.
+  const nextGate = state.route[(racer.gate + 1) % state.route.length];
+  const turn = Math.abs(angleDiff(nextGate.heading, gate.heading));
+  const distGate = Math.hypot(gate.x - v.x, gate.z - v.z);
+  let targetSpeed = 62 * (0.72 + racer.skill * 0.38);
+  if (turn > 0.6 && distGate < 70) {
+    targetSpeed = Math.min(targetSpeed, 17 + racer.skill * 9 + distGate * 0.35);
+  }
+  if (Math.abs(diff) > 0.55) targetSpeed = Math.min(targetSpeed, 15);
+  // Rubber-band: honest, capped, and named in the help screen.
+  const gap = playerProgress - racerProgress;
+  targetSpeed *= 1 + Math.max(-0.08, Math.min(0.08, gap / 900));
+  const throttle = speed < targetSpeed ? 1 : 0.15;
+  const brake = speed > targetSpeed + 6 ? 0.85 : 0;
+  const nitro =
+    Math.abs(diff) < 0.12 && speed > 24 && v.nitro > 1.2 && gap > 30;
+  return {
+    steer,
+    throttle,
+    brake,
+    handbrake: false,
+    nitro,
+    shiftUp: false,
+    shiftDown: false,
+  };
+}
+
+/** Traffic driver: lane following with intersection turns and
+ * braking for anything ahead in the lane. */
+export function trafficInput(
+  state: RaceState,
+  car: TrafficCar,
+  obstacles: Vehicle[],
+): VehicleInput {
+  const v = car.vehicle;
+  const fx = Math.sin(car.heading);
+  const fz = Math.cos(car.heading);
+  // Turn at intersections (deterministic per car via rng).
+  const nearX = Math.abs(v.x - roadLine(nearestLine(v.x))) < 3;
+  const nearZ = Math.abs(v.z - roadLine(nearestLine(v.z))) < 3;
+  if (nearX && nearZ && rngNext(state) < 0.006) {
+    car.heading += (rngNext(state) < 0.5 ? 1 : -1) * (Math.PI / 2);
+    // Snap back into the correct lane after the turn.
+    const rx = Math.cos(car.heading);
+    const rz = -Math.sin(car.heading);
+    if (Math.abs(Math.sin(car.heading)) < 0.5) {
+      v.x = roadLine(nearestLine(v.x)) + rx * LANE_OFFSET;
+    } else {
+      v.z = roadLine(nearestLine(v.z)) + rz * LANE_OFFSET;
+    }
+  }
+  // Keep to the lane centre.
+  const rx = Math.cos(car.heading);
+  const rz = -Math.sin(car.heading);
+  const laneX =
+    Math.abs(Math.sin(car.heading)) < 0.5
+      ? roadLine(nearestLine(v.x)) + rx * LANE_OFFSET
+      : v.x + fx * 30;
+  const laneZ =
+    Math.abs(Math.sin(car.heading)) < 0.5
+      ? v.z + fz * 30
+      : roadLine(nearestLine(v.z)) + rz * LANE_OFFSET;
+  const desired = Math.atan2(laneX - v.x, laneZ - v.z);
+  const steer = Math.max(-1, Math.min(1, angleDiff(desired, v.heading) * 2.2));
+  let target = car.speedTarget;
+  for (const other of obstacles) {
+    const dx = other.x - v.x;
+    const dz = other.z - v.z;
+    const ahead = dx * fx + dz * fz;
+    const side = Math.abs(dx * rx + dz * rz);
+    if (ahead > 0 && ahead < 15 && side < 2.6) {
+      target = Math.min(target, Math.max(0, (ahead - 6) * 0.9));
+    }
+  }
+  const speed = vehicleSpeed(v);
+  return {
+    steer,
+    throttle: speed < target ? 0.75 : 0,
+    brake: speed > target + 2 ? 0.8 : 0,
+    handbrake: false,
+    nitro: false,
+    shiftUp: false,
+    shiftDown: false,
+  };
+}
+
+/** Race progress in metres-equivalent for position ordering. */
+export function racerProgress(state: RaceState, racer: Racer): number {
+  const gate = state.route[racer.gate];
+  const dist = Math.hypot(gate.x - racer.vehicle.x, gate.z - racer.vehicle.z);
+  const gatesDone = racer.lap * state.route.length + racer.gate;
+  return gatesDone * 1000 - dist;
+}
+
+export function racePositions(state: RaceState): Racer[] {
+  return [...state.racers].sort((a, b) => {
+    if (a.finished && b.finished) return a.finishTime - b.finishTime;
+    if (a.finished) return -1;
+    if (b.finished) return 1;
+    return racerProgress(state, b) - racerProgress(state, a);
+  });
+}
+
+export function playerRacer(state: RaceState): Racer {
+  return state.racers.find((r) => r.isPlayer) ?? state.racers[0];
+}
+
+export interface StepEvents {
+  impact: number;
+  checkpoint: boolean;
+  lapDone: boolean;
+  nearMiss: boolean;
+  horn: boolean;
+  finished: boolean;
+}
+
+/** Advance the race by real dt (fixed-step accumulator inside).
+ * `boxesNear(x,z)` supplies collision boxes from the caller's
+ * spatial index. */
+export function stepRace(
+  state: RaceState,
+  city: City,
+  playerInput: VehicleInput,
+  dt: number,
+  boxesNear: (x: number, z: number) => [number, number, number, number][],
+): StepEvents {
+  const events: StepEvents = {
+    impact: 0,
+    checkpoint: false,
+    lapDone: false,
+    nearMiss: false,
+    horn: false,
+    finished: false,
+  };
+  state.accumulator = Math.min(state.accumulator + dt, 0.12);
+  const ground = (x: number, z: number): number => cityGroundHeight(city, x, z);
+  while (state.accumulator >= VEHICLE_FIXED_DT) {
+    state.accumulator -= VEHICLE_FIXED_DT;
+    const step = VEHICLE_FIXED_DT;
+    if (state.phase === "countdown") {
+      state.countdown -= step;
+      // Revving on the grid; launch quality judged at GO.
+      const player = playerRacer(state);
+      player.vehicle.rpm = 900 + playerInput.throttle * 5200;
+      if (state.countdown <= 0) {
+        state.phase = "racing";
+        if (state.event.mode === "drag") {
+          const rpm = player.vehicle.rpm;
+          state.launchQuality =
+            rpm > 4200 && rpm < 5600
+              ? "Perfect launch!"
+              : rpm >= 5600
+                ? "Wheelspin — too much rev"
+                : "Bogged down — more rev";
+          if (state.launchQuality.startsWith("Perfect")) {
+            player.vehicle.nitro = Math.min(
+              player.spec.nitroCapacity,
+              player.vehicle.nitro + 1.5,
+            );
+          }
+        }
+        state.message = "GO!";
+        state.messageUntil = state.time + 1.2;
+      }
+      continue;
+    }
+    if (state.phase === "finished") break;
+    state.time += step;
+    const player = playerRacer(state);
+    const playerProgress = racerProgress(state, player);
+    // Drift timer for drift mode: 120 s.
+    if (state.event.mode === "drift" && state.time >= 120 && !player.finished) {
+      player.finished = true;
+      player.finishTime = state.time;
+      state.phase = "finished";
+      events.finished = true;
+    }
+    for (const racer of state.racers) {
+      if (racer.finished && !racer.isPlayer) {
+        // Finished AI keeps cruising slowly.
+        stepVehicle(
+          racer.vehicle,
+          racer.spec,
+          { ...playerInput, steer: 0, throttle: 0.25, brake: 0, handbrake: false, nitro: false },
+          ground,
+          step,
+        );
+        continue;
+      }
+      const input = racer.isPlayer
+        ? playerInput
+        : aiInput(state, racer, playerProgress, racerProgress(state, racer));
+      stepVehicle(racer.vehicle, racer.spec, input, ground, step);
+      const hit = collideVehicleAabbs(
+        racer.vehicle,
+        racer.spec,
+        boxesNear(racer.vehicle.x, racer.vehicle.z),
+      );
+      if (racer.isPlayer && hit.strength > events.impact) events.impact = hit.strength;
+      // Checkpoint progress.
+      const gate = state.route[racer.gate];
+      const dist = Math.hypot(gate.x - racer.vehicle.x, gate.z - racer.vehicle.z);
+      if (dist < 17 && !racer.finished) {
+        racer.gate += 1;
+        if (racer.isPlayer) events.checkpoint = true;
+        if (racer.gate >= state.route.length) {
+          racer.gate = 0;
+          racer.lap += 1;
+          if (racer.isPlayer) events.lapDone = true;
+          if (
+            state.event.mode === "circuit" &&
+            racer.lap >= state.event.laps
+          ) {
+            racer.finished = true;
+            racer.finishTime = state.time;
+          }
+        }
+        if (
+          (state.event.mode === "sprint" || state.event.mode === "drag") &&
+          racer.lap >= 1
+        ) {
+          racer.finished = true;
+          racer.finishTime = state.time;
+        }
+        if (racer.isPlayer && racer.finished) {
+          state.phase = "finished";
+          events.finished = true;
+        }
+      }
+    }
+    // Car-vs-car contact.
+    for (let i = 0; i < state.racers.length; i++) {
+      for (let j = i + 1; j < state.racers.length; j++) {
+        const a = state.racers[i];
+        const b = state.racers[j];
+        const hit = collideVehicles(a.vehicle, a.spec, b.vehicle, b.spec);
+        if ((a.isPlayer || b.isPlayer) && hit.strength > events.impact) {
+          events.impact = hit.strength;
+        }
+      }
+    }
+    // Traffic.
+    const obstacles = state.racers.map((r) => r.vehicle);
+    for (const car of state.traffic) {
+      const input = trafficInput(state, car, obstacles);
+      stepVehicle(car.vehicle, car.spec, input, ground, step);
+      collideVehicleAabbs(car.vehicle, car.spec, boxesNear(car.vehicle.x, car.vehicle.z));
+      car.honkCooldown = Math.max(0, car.honkCooldown - step);
+      const hit = collideVehicles(player.vehicle, player.spec, car.vehicle, car.spec);
+      if (hit.strength > events.impact) events.impact = hit.strength;
+      if (
+        player.nearMissCooldown <= 0 &&
+        isNearMiss(player.vehicle, car.vehicle.x, car.vehicle.z, car.vehicle.vx, car.vehicle.vz)
+      ) {
+        state.nearMisses += 1;
+        player.nearMissCooldown = 2.5;
+        player.vehicle.nitro = Math.min(
+          player.spec.nitroCapacity,
+          player.vehicle.nitro + 0.7,
+        );
+        events.nearMiss = true;
+        state.message = "Near miss +nitro";
+        state.messageUntil = state.time + 1.4;
+        if (car.honkCooldown <= 0) {
+          events.horn = true;
+          car.honkCooldown = 4;
+        }
+      }
+    }
+    player.nearMissCooldown = Math.max(0, player.nearMissCooldown - step);
+    // Drift scoring (all modes feed the chain; drift mode banks it).
+    const pv = player.vehicle;
+    if (pv.drifting) {
+      const gain = Math.abs(pv.slipAngle) * vehicleSpeed(pv) * step * 14;
+      state.driftChain += gain;
+      state.driftChainTimer = 2.2;
+    } else if (state.driftChain > 0) {
+      state.driftChainTimer -= step;
+      if (state.driftChainTimer <= 0 || events.impact > 7) {
+        if (events.impact <= 7) {
+          state.driftScore += Math.round(state.driftChain);
+          state.driftBestChain = Math.max(state.driftBestChain, Math.round(state.driftChain));
+          if (state.driftChain > 400) {
+            state.message = `Drift banked +${Math.round(state.driftChain)}`;
+            state.messageUntil = state.time + 1.6;
+          }
+        } else if (state.driftChain > 400) {
+          state.message = "Chain lost — crash";
+          state.messageUntil = state.time + 1.6;
+        }
+        state.driftChain = 0;
+      }
+    }
+    // AI finishing ends nothing for the player; player finish or
+    // drift timer ends the race (handled above).
+  }
+  return events;
+}
+
+export interface RaceResult {
+  position: number;
+  cash: number;
+  rep: number;
+  won: boolean;
+}
+
+/** Payout + career update at race end. Drift pays by score
+ * fraction of target; position modes pay down the field. */
+export function applyRaceResult(state: RaceState, career: Career): RaceResult {
+  const positions = racePositions(state);
+  const player = playerRacer(state);
+  const position = positions.indexOf(player) + 1;
+  let cash = 0;
+  let rep = 0;
+  let won = false;
+  if (state.event.mode === "drift") {
+    const target = state.event.targetScore ?? 8000;
+    const frac = Math.min(1.4, state.driftScore / target);
+    cash = Math.round(state.event.reward * frac);
+    rep = Math.round(state.event.repReward * Math.min(1, frac));
+    won = state.driftScore >= target;
+    const prev = career.eventBest[state.event.id] ?? 0;
+    career.eventBest[state.event.id] = Math.max(prev, state.driftScore);
+    career.bestDrift = Math.max(career.bestDrift, state.driftScore);
+  } else {
+    const scale = [1, 0.62, 0.45, 0.32, 0.24, 0.18][Math.min(5, position - 1)];
+    cash = Math.round(state.event.reward * scale);
+    rep = Math.round(state.event.repReward * scale);
+    won = position === 1;
+    const prev = career.eventBest[state.event.id] ?? 99;
+    career.eventBest[state.event.id] = Math.min(prev, position);
+  }
+  cash += state.nearMisses * 60;
+  career.cash += cash;
+  career.rep += rep;
+  career.races += 1;
+  if (won) career.wins += 1;
+  return { position, cash, rep, won };
+}
+
+// ------------------------------------------------------------------
+// Free roam
+// ------------------------------------------------------------------
+
+export interface RoamState {
+  vehicle: Vehicle;
+  spec: VehicleSpec;
+  car: CarDef;
+  setup: CarSetup;
+  traffic: TrafficCar[];
+  accumulator: number;
+  rngState: number;
+  nearMissCooldown: number;
+}
+
+export function createRoam(career: Career, city: City): RoamState {
+  const car = carById(career.currentCar);
+  const setup = setupFor(career, career.currentCar);
+  const spec = applyUpgrades(car, setup);
+  const state: RoamState = {
+    vehicle: newVehicle(city.garage[0], city.garage[1] + 24, Math.PI, spec),
+    spec,
+    car,
+    setup,
+    traffic: [],
+    accumulator: 0,
+    rngState: 987654,
+    nearMissCooldown: 0,
+  };
+  const fakeRace = { rngState: state.rngState } as RaceState;
+  state.traffic = createTraffic(fakeRace, 10);
+  state.rngState = fakeRace.rngState;
+  return state;
+}
+
+export function stepRoam(
+  state: RoamState,
+  city: City,
+  input: VehicleInput,
+  dt: number,
+  boxesNear: (x: number, z: number) => [number, number, number, number][],
+): { impact: number; nearMiss: boolean; horn: boolean; shard: number } {
+  const out = { impact: 0, nearMiss: false, horn: false, shard: -1 };
+  state.accumulator = Math.min(state.accumulator + dt, 0.12);
+  const ground = (x: number, z: number): number => cityGroundHeight(city, x, z);
+  const fakeRace = { rngState: state.rngState } as RaceState;
+  while (state.accumulator >= VEHICLE_FIXED_DT) {
+    state.accumulator -= VEHICLE_FIXED_DT;
+    stepVehicle(state.vehicle, state.spec, input, ground, VEHICLE_FIXED_DT);
+    const hit = collideVehicleAabbs(
+      state.vehicle,
+      state.spec,
+      boxesNear(state.vehicle.x, state.vehicle.z),
+    );
+    out.impact = Math.max(out.impact, hit.strength);
+    for (const car of state.traffic) {
+      const tInput = trafficInput(fakeRace, car, [state.vehicle]);
+      stepVehicle(car.vehicle, car.spec, tInput, ground, VEHICLE_FIXED_DT);
+      collideVehicleAabbs(car.vehicle, car.spec, boxesNear(car.vehicle.x, car.vehicle.z));
+      car.honkCooldown = Math.max(0, car.honkCooldown - VEHICLE_FIXED_DT);
+      const contact = collideVehicles(state.vehicle, state.spec, car.vehicle, car.spec);
+      out.impact = Math.max(out.impact, contact.strength);
+      if (
+        state.nearMissCooldown <= 0 &&
+        isNearMiss(state.vehicle, car.vehicle.x, car.vehicle.z, car.vehicle.vx, car.vehicle.vz)
+      ) {
+        state.nearMissCooldown = 2.5;
+        state.vehicle.nitro = Math.min(state.spec.nitroCapacity, state.vehicle.nitro + 0.7);
+        out.nearMiss = true;
+        if (car.honkCooldown <= 0) {
+          out.horn = true;
+          car.honkCooldown = 4;
+        }
+      }
+    }
+    state.nearMissCooldown = Math.max(0, state.nearMissCooldown - VEHICLE_FIXED_DT);
+  }
+  state.rngState = fakeRace.rngState;
+  return out;
+}
+
+/** Reset a car to the nearest road centre, aligned with it. */
+export function resetToRoad(vehicle: Vehicle): void {
+  const lineX = roadLine(nearestLine(vehicle.x));
+  const lineZ = roadLine(nearestLine(vehicle.z));
+  if (Math.abs(vehicle.x - lineX) < Math.abs(vehicle.z - lineZ)) {
+    vehicle.x = lineX;
+    vehicle.heading = vehicleLocalVelocity(vehicle)[0] < 0 ? Math.PI : 0;
+  } else {
+    vehicle.z = lineZ;
+    vehicle.heading = Math.PI / 2;
+  }
+  vehicle.vx = 0;
+  vehicle.vz = 0;
+  vehicle.y = 0.42;
+  vehicle.vy = 0;
+  vehicle.grounded = true;
+}
+
+// ------------------------------------------------------------------
+// Spatial index for collision boxes
+// ------------------------------------------------------------------
+
+export class BoxIndex {
+  private cells = new Map<string, [number, number, number, number][]>();
+  constructor(boxes: [number, number, number, number][]) {
+    for (const box of boxes) {
+      const x0 = Math.floor(box[0] / CITY_PITCH);
+      const x1 = Math.floor(box[2] / CITY_PITCH);
+      const z0 = Math.floor(box[1] / CITY_PITCH);
+      const z1 = Math.floor(box[3] / CITY_PITCH);
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const key = cx + "," + cz;
+          const list = this.cells.get(key) ?? [];
+          list.push(box);
+          this.cells.set(key, list);
+        }
+      }
+    }
+  }
+  near(x: number, z: number): [number, number, number, number][] {
+    const cx = Math.floor(x / CITY_PITCH);
+    const cz = Math.floor(z / CITY_PITCH);
+    const out: [number, number, number, number][] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.cells.get(cx + dx + "," + (cz + dz));
+        if (list) out.push(...list);
+      }
+    }
+    return out;
+  }
+}
+
+// ------------------------------------------------------------------
+// Scene building (static city stream + dynamic cars)
+// ------------------------------------------------------------------
+
+export function modelPath(file: string): string {
+  return modelAssetPath(APP_ID, file);
+}
+
+const STATIC_RADIUS = 235;
+
+export function buildStaticInstances(
+  city: City,
+  centerX: number,
+  centerZ: number,
+  quality = 1,
+): MeshInstance[] {
+  // Quality 0 (dry/fast): buildings stay (they are the city),
+  // but street-prop/storefront/sign LOD radii shrink so the
+  // static stream and draw count drop on weaker GPUs.
+  const propRadius = quality > 0 ? 175 : 110;
+  const signRadius = quality > 0 ? 190 : 120;
+  const out: MeshInstance[] = [];
+  const near = (x: number, z: number, r: number): boolean => {
+    const dx = x - centerX;
+    const dz = z - centerZ;
+    return dx * dx + dz * dz < r * r;
+  };
+  out.push({ model: modelPath("ground.glb"), pos: [0, 0, 0], castShadow: false });
+  // Distant skyline backdrop ring (fog fades it into the haze).
+  out.push({ model: modelPath("skyline.glb"), pos: [0, 0, 0], castShadow: false });
+  // Road segments + intersections.
+  for (let i = 0; i <= 7; i++) {
+    for (let j = 0; j < 7; j++) {
+      const vx = roadLine(i);
+      const vz = roadLine(j) + CITY_PITCH / 2;
+      if (near(vx, vz, STATIC_RADIUS)) {
+        out.push({ model: modelPath("road.glb"), pos: [vx, 0, vz], castShadow: false });
+      }
+      const hx = roadLine(j) + CITY_PITCH / 2;
+      const hz = roadLine(i);
+      if (near(hx, hz, STATIC_RADIUS)) {
+        out.push({
+          model: modelPath("road.glb"),
+          pos: [hx, 0, hz],
+          rotY: Math.PI / 2,
+          castShadow: false,
+        });
+      }
+    }
+    for (let j = 0; j <= 7; j++) {
+      if (near(roadLine(i), roadLine(j), STATIC_RADIUS)) {
+        out.push({
+          model: modelPath("intersection.glb"),
+          pos: [roadLine(i), 0.01, roadLine(j)],
+          castShadow: false,
+        });
+      }
+    }
+  }
+  // Block bases + plaza.
+  for (let bz = 0; bz < 7; bz++) {
+    for (let bx = 0; bx < 7; bx++) {
+      const cx = roadLine(bx) + CITY_PITCH / 2;
+      const cz = roadLine(bz) + CITY_PITCH / 2;
+      if (!near(cx, cz, STATIC_RADIUS)) continue;
+      const isPlaza = Math.abs(cx - city.plaza[0]) < 1 && Math.abs(cz - city.plaza[1]) < 1;
+      out.push({
+        model: modelPath(isPlaza ? "plaza.glb" : "block-base.glb"),
+        pos: [cx, 0, cz],
+        castShadow: false,
+      });
+    }
+  }
+  // Buildings + signs. Facade style x height tier authored at
+  // real floor heights (engine v0.8.0 building realism pass):
+  // Y-scale stays near 1 so windows never smear. Alternate
+  // 180-degree facing varies fire escapes / balconies / sign
+  // boxes along the street at zero extra cost.
+  for (const b of city.buildings) {
+    if (!near(b.x, b.z, STATIC_RADIUS + 30)) continue;
+    const tier = buildingTierForHeight(b.height);
+    out.push({
+      model: modelPath(buildingModelName(b.variant, tier)),
+      pos: [b.x, 0, b.z],
+      rotY:
+        Math.abs(Math.sin(b.x * 12.9898 + b.z * 78.233) * 43758.5453) % 1 > 0.5
+          ? Math.PI
+          : 0,
+      scale3: [b.w / 24, b.height / buildingAuthoredHeight(tier), b.d / 24],
+      castShadow: near(b.x, b.z, 110),
+    });
+    if (b.sign >= 0 && near(b.x, b.z, signRadius)) {
+      const spots: [number, number, number][] = [
+        [b.x, b.z - b.d / 2 - 0.15, Math.PI],
+        [b.x, b.z + b.d / 2 + 0.15, 0],
+        [b.x - b.w / 2 - 0.15, b.z, -Math.PI / 2],
+        [b.x + b.w / 2 + 0.15, b.z, Math.PI / 2],
+      ];
+      const [sx, sz, rot] = spots[b.signWall];
+      out.push({
+        model: modelPath(`sign-${b.sign}.glb`),
+        pos: [sx, Math.min(16, b.height * 0.45), sz],
+        rotY: rot,
+        castShadow: false,
+      });
+    }
+  }
+  // Traffic lights at intersections (one mast per corner pair,
+  // alternating orientation), storefronts + street props along
+  // the sidewalks. Deterministic placement by block hash so
+  // the static stream is stable between rebuilds; LOD radii
+  // keep the draw count GF65-friendly.
+  for (let i = 0; i <= 7; i++) {
+    for (let j = 0; j <= 7; j++) {
+      const ix = roadLine(i);
+      const iz = roadLine(j);
+      if (!near(ix, iz, 195)) continue;
+      const flip = (i + j) % 2 === 0;
+      out.push({
+        model: modelPath("traffic-light.glb"),
+        pos: [ix + (flip ? 9.4 : -9.4), 0.15, iz + (flip ? -9.4 : 9.4)],
+        rotY: flip ? Math.PI : 0,
+        castShadow: false,
+      });
+    }
+  }
+  for (const b of city.buildings) {
+    if (!near(b.x, b.z, propRadius)) continue;
+    // Storefront module on the sign wall face (ground floor).
+    if (b.sign >= 0) {
+      const spots: [number, number, number][] = [
+        [b.x, b.z - b.d / 2 - 0.4, Math.PI],
+        [b.x, b.z + b.d / 2 + 0.4, 0],
+        [b.x - b.w / 2 - 0.4, b.z, -Math.PI / 2],
+        [b.x + b.w / 2 + 0.4, b.z, Math.PI / 2],
+      ];
+      const [sx, sz, rot] = spots[b.signWall];
+      out.push({
+        model: modelPath("storefront.glb"),
+        pos: [sx, 0, sz],
+        rotY: rot,
+        castShadow: false,
+      });
+    }
+  }
+  const propModels = ["bench.glb", "planter.glb", "hydrant.glb", "bus-stop.glb", "dumpster.glb"];
+  for (let bz = 0; bz < 7; bz++) {
+    for (let bx = 0; bx < 7; bx++) {
+      const cx = roadLine(bx) + CITY_PITCH / 2;
+      const cz = roadLine(bz) + CITY_PITCH / 2;
+      if (!near(cx, cz, quality > 0 ? 150 : 100)) continue;
+      // Two props per block on the south sidewalk edge.
+      for (let k = 0; k < 2; k++) {
+        const hash = Math.abs(Math.sin(bx * 127.1 + bz * 311.7 + k * 74.7) * 43758.5453) % 1;
+        const model = propModels[Math.floor(hash * propModels.length)];
+        out.push({
+          model: modelPath(model),
+          pos: [cx - 22 + hash * 44, 0.15, cz - CITY_PITCH / 2 + 9.6],
+          rotY: model === "bus-stop.glb" || model === "bench.glb" ? 0 : hash * Math.PI,
+          castShadow: false,
+        });
+      }
+    }
+  }
+  // Streetlights.
+  for (const lamp of city.streetlights) {
+    if (!near(lamp.x, lamp.z, propRadius)) continue;
+    out.push({
+      model: modelPath("streetlight.glb"),
+      pos: [lamp.x, 0, lamp.z],
+      rotY: lamp.heading,
+      castShadow: false,
+    });
+  }
+  // Plaza ramps + cones.
+  for (const ramp of city.ramps) {
+    out.push({
+      model: modelPath("ramp.glb"),
+      pos: [ramp.x, 0, ramp.z],
+      rotY: ramp.heading,
+      castShadow: false,
+    });
+  }
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    out.push({
+      model: modelPath("cone.glb"),
+      pos: [city.plaza[0] + Math.cos(a) * 20, 0, city.plaza[1] + Math.sin(a) * 20],
+      castShadow: false,
+    });
+  }
+  // Billboards at two fixed corners.
+  out.push({
+    model: modelPath("billboard.glb"),
+    pos: [roadLine(2) - 14, 0, roadLine(2) - 14],
+    rotY: Math.PI / 4,
+    castShadow: false,
+  });
+  out.push({
+    model: modelPath("billboard.glb"),
+    pos: [roadLine(5) + 14, 0, roadLine(5) + 14],
+    rotY: Math.PI + Math.PI / 4,
+    castShadow: false,
+  });
+  // Perimeter wall segments (neon cap in cyan).
+  for (let i = 0; i < 15; i++) {
+    const t = -CITY_HALF + 19 + i * 38;
+    const walls: [number, number, number][] = [
+      [t, -CITY_HALF - 0.6, 0],
+      [t, CITY_HALF + 0.6, 0],
+      [-CITY_HALF - 0.6, t, Math.PI / 2],
+      [CITY_HALF + 0.6, t, Math.PI / 2],
+    ];
+    for (const [x, z, rot] of walls) {
+      if (!near(x, z, STATIC_RADIUS)) continue;
+      out.push({
+        model: modelPath("wall.glb"),
+        pos: [x, 0, z],
+        rotY: rot,
+        neon: [0.1, 0.75, 0.95],
+        castShadow: false,
+      });
+    }
+  }
+  return out;
+}
+
+export interface CarVisual {
+  car: CarDef;
+  setup: CarSetup;
+}
+
+/** Previous-frame vehicle pose for the velocity buffer /
+ * motion blur. The app snapshots each dynamic car every frame
+ * and hands the prior pose back in; static geometry sends no
+ * prev (camera-motion velocity only, which is correct). */
+export interface VehiclePose {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  pitch: number;
+  roll: number;
+  steerAngle: number;
+  wheelSpin: number;
+}
+
+export function vehiclePose(vehicle: Vehicle): VehiclePose {
+  return {
+    x: vehicle.x,
+    y: vehicle.y,
+    z: vehicle.z,
+    heading: vehicle.heading,
+    pitch: vehicle.pitch,
+    roll: vehicle.roll,
+    steerAngle: vehicle.steerAngle,
+    wheelSpin: vehicle.wheelSpin,
+  };
+}
+
+/** Car LOD by distance from the focus car/camera: hero models
+ * (car-*.glb / wheel-*.glb) up close, -lod1 traffic models
+ * mid-range, -lod2 far. The player/garage car passes no
+ * distance and always gets hero. */
+export function carLodForDistance(distance: number | undefined): 0 | 1 | 2 {
+  if (distance === undefined || !Number.isFinite(distance)) return 0;
+  if (distance <= 45) return 0;
+  if (distance <= 110) return 1;
+  return 2;
+}
+
+export function lodModelFile(file: string, lod: 0 | 1 | 2): string {
+  if (lod === 0) return file;
+  return file.replace(/\.glb$/, `-lod${lod}.glb`);
+}
+
+export interface CarInstanceOptions {
+  /** Prior-frame pose; omitted on first frame / after a
+   * teleport (guarded inside). */
+  prev?: VehiclePose;
+  /** Distance from focus for the LOD pick; omit = hero. */
+  lodDistance?: number;
+}
+
+/** Body + wheels + spoiler instances for one car. */
+export function carInstances(
+  vehicle: Vehicle,
+  visual: CarVisual,
+  opts: CarInstanceOptions = {},
+): MeshInstance[] {
+  const paintRgb = PAINTS[visual.setup.paint % PAINTS.length].rgb;
+  const neonRgb = NEONS[visual.setup.neon % NEONS.length].rgb;
+  const rimRgb = PAINTS[visual.setup.rim % PAINTS.length].rgb;
+  const groundY = vehicle.y - 0.42;
+  const lod = carLodForDistance(opts.lodDistance);
+  // A prev pose far from the current one is a teleport/reset/
+  // respawn, not motion: sending it would smear the car across
+  // the city for one frame, so drop it.
+  const prev =
+    opts.prev &&
+    Math.hypot(opts.prev.x - vehicle.x, opts.prev.z - vehicle.z) <= 8
+      ? opts.prev
+      : undefined;
+  const prevGroundY = prev ? prev.y - 0.42 : 0;
+  const [pfx, pfz] = prev
+    ? [Math.sin(prev.heading), Math.cos(prev.heading)]
+    : [0, 0];
+  const [prx, prz] = prev
+    ? [Math.cos(prev.heading), -Math.sin(prev.heading)]
+    : [0, 0];
+  const prevPart = (
+    along: number,
+    side: number,
+    dy: number,
+    rotY: number,
+    rotX: number,
+    rotZ: number,
+  ): Partial<MeshInstance> =>
+    prev
+      ? {
+          prevPos: [
+            prev.x + pfx * along + prx * side,
+            prevGroundY + dy,
+            prev.z + pfz * along + prz * side,
+          ],
+          prevRotY: rotY,
+          prevRotX: rotX,
+          prevRotZ: rotZ,
+        }
+      : {};
+  const out: MeshInstance[] = [
+    {
+      model: modelPath(lodModelFile(visual.car.model, lod)),
+      pos: [vehicle.x, groundY, vehicle.z],
+      rotY: vehicle.heading,
+      rotX: -vehicle.pitch,
+      rotZ: -vehicle.roll,
+      paint: paintRgb,
+      neon: neonRgb,
+      ...(prev
+        ? prevPart(0, 0, 0, prev.heading, -prev.pitch, -prev.roll)
+        : {}),
+    },
+  ];
+  const [fx, fz] = vehicleForward(vehicle);
+  const [rx, rz] = vehicleRight(vehicle);
+  for (const [along, side, front] of [
+    [1.325, -0.82, true],
+    [1.325, 0.82, true],
+    [-1.325, -0.82, false],
+    [-1.325, 0.82, false],
+  ] as [number, number, boolean][]) {
+    out.push({
+      model: modelPath(
+        lodModelFile(`wheel-${visual.setup.wheel % 3}.glb`, lod),
+      ),
+      pos: [
+        vehicle.x + fx * along + rx * side,
+        groundY + 0.34,
+        vehicle.z + fz * along + rz * side,
+      ],
+      rotY: vehicle.heading + (front ? vehicle.steerAngle : 0),
+      rotX: vehicle.wheelSpin,
+      paint: rimRgb,
+      ...(prev
+        ? prevPart(
+            along,
+            side,
+            0.34,
+            prev.heading + (front ? prev.steerAngle : 0),
+            prev.wheelSpin,
+            0,
+          )
+        : {}),
+    });
+  }
+  // Headlight beams + taillight glow (additive-look cones,
+  // neon slot colours them; wet road does the reflections).
+  for (const side of [-0.58, 0.58]) {
+    out.push({
+      model: modelPath("glow-cone.glb"),
+      pos: [
+        vehicle.x + fx * 2.25 + rx * side,
+        groundY + 0.68,
+        vehicle.z + fz * 2.25 + rz * side,
+      ],
+      rotY: vehicle.heading,
+      rotX: 0.045,
+      scale3: [0.85, 0.62, 1.0],
+      neon: [1.0, 0.92, 0.76],
+      castShadow: false,
+      ...(prev ? prevPart(2.25, side, 0.68, prev.heading, 0.045, 0) : {}),
+    });
+    out.push({
+      model: modelPath("glow-cone.glb"),
+      pos: [
+        vehicle.x - fx * 2.25 + rx * side,
+        groundY + 0.74,
+        vehicle.z - fz * 2.25 + rz * side,
+      ],
+      rotY: vehicle.heading + Math.PI,
+      scale3: [0.55, 0.34, 0.30],
+      neon: [1.0, 0.14, 0.18],
+      castShadow: false,
+      ...(prev
+        ? prevPart(-2.25, side, 0.74, prev.heading + Math.PI, 0, 0)
+        : {}),
+    });
+  }
+  if (visual.setup.spoiler > 0) {
+    out.push({
+      model: modelPath(`spoiler-${visual.setup.spoiler - 1}.glb`),
+      pos: [vehicle.x - fx * 2.0, groundY + 0.98, vehicle.z - fz * 2.0],
+      rotY: vehicle.heading,
+      rotX: -vehicle.pitch,
+      rotZ: -vehicle.roll,
+      paint: paintRgb,
+      ...(prev
+        ? prevPart(-2.0, 0, 0.98, prev.heading, -prev.pitch, -prev.roll)
+        : {}),
+    });
+  }
+  return out;
+}
+
+/** Night lighting rig (1.4.0 realism): moon + nearest
+ * streetlights + neon sign pools + headlights, height fog,
+ * wet road, clearcoat, planar/volumetric/SSAO/motion-blur via
+ * the quality tier. quality is the wetQuality setting:
+ * 0 dry/fast tier 0, 1 wet tier 1 (default), 2 wet tier 2.
+ * Streetlights are spots aimed down at the road (point-light
+ * cube shadows are not implemented in the engine; spots get
+ * real shadow maps), re-picked nearest-first every frame as
+ * the car moves; shadow:true follows shadowSpotPlan(tier). */
+const nightLightCache: {
+  city: City | null;
+  tier: number;
+  x: number;
+  z: number;
+  lamps: City["streetlights"];
+  signs: City["buildings"];
+} = { city: null, tier: -1, x: 0, z: 0, lamps: [], signs: [] };
+
+export function nightLights(
+  city: City,
+  vehicle: Vehicle,
+  time = 0,
+  quality = 1,
+  frameIndex?: number,
+  adaptiveTargetMs?: number,
+): SceneLights {
+  const tier = qualityTier(quality);
+  // Nearest lamps/signs are re-sorted only after the car moves
+  // >24 m (was: full streetlight+building sort every frame).
+  const cache = nightLightCache;
+  const fresh =
+    cache.city === city &&
+    cache.tier === tier &&
+    Math.hypot(vehicle.x - cache.x, vehicle.z - cache.z) <= 24;
+  if (!fresh) {
+    cache.city = city;
+    cache.tier = tier;
+    cache.x = vehicle.x;
+    cache.z = vehicle.z;
+    cache.lamps = [...city.streetlights]
+      .sort(
+        (a, b) =>
+          Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+          Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
+      )
+      .slice(0, tier >= 2 ? 6 : 5);
+    cache.signs = city.buildings
+      .filter((b) => b.sign >= 0)
+      .sort(
+        (a, b) =>
+          Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+          Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
+      )
+      .slice(0, 2);
+  }
+  const lamps = cache.lamps;
+  const neonColors: [number, number, number][] = [
+    [1.0, 0.36, 0.66],
+    [0.36, 0.88, 1.0],
+    [1.0, 0.77, 0.25],
+    [0.65, 0.55, 1.0],
+  ];
+  const signs = cache.signs;
+  const [fx, fz] = vehicleForward(vehicle);
+  const [rx, rz] = vehicleRight(vehicle);
+  const headlight = (side: number, shadow: boolean): SpotLight => ({
+    pos: [
+      vehicle.x + fx * 2.1 + rx * side,
+      vehicle.y + 0.35,
+      vehicle.z + fz * 2.1 + rz * side,
+    ],
+    dir: [fx, -0.14, fz],
+    color: [1.0, 0.95, 0.85],
+    intensity: 150,
+    range: 75,
+    inner: 17,
+    outer: 32,
+    shadow,
+  });
+  const plan = shadowSpotPlan(tier);
+  // Nearest lamps first (lamps is distance-sorted above); the
+  // first plan.streetlights cast shadows. Lamp heading tilts
+  // the cone toward the road the arm reaches over.
+  const streetlight = (
+    lamp: (typeof lamps)[number],
+    shadow: boolean,
+  ): SpotLight => ({
+    pos: [lamp.x, 6.3, lamp.z],
+    dir: [Math.sin(lamp.heading) * 0.35, -1, Math.cos(lamp.heading) * 0.35],
+    color: [1.0, 0.72, 0.42],
+    intensity: 85,
+    range: 46,
+    inner: 38,
+    outer: 62,
+    shadow,
+  });
+  const lampSpots = lamps.map((lamp, i) =>
+    streetlight(lamp, i < plan.streetlights),
+  );
+  const headlightSpots = [
+    headlight(-0.62, plan.headlights >= 1),
+    headlight(0.62, plan.headlights >= 2),
+  ];
+  // Shadow-casting spots first (the daemon gives shadow maps
+  // to the first spotShadowCount shadow spots in list order),
+  // then the remaining lamps/headlight as plain spots.
+  const spots: SpotLight[] = [
+    ...headlightSpots.filter((spot) => spot.shadow),
+    ...lampSpots.filter((spot) => spot.shadow),
+    ...lampSpots.filter((spot) => !spot.shadow),
+    ...headlightSpots.filter((spot) => !spot.shadow),
+  ];
+  return applyRealismLights(
+    {
+      sun: {
+        dir: [0.35, 0.8, 0.45],
+        color: [0.45, 0.55, 0.85],
+        intensity: 0.55,
+        shadow: true,
+      },
+      ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.9 },
+      points: [
+        // Neon sign pools: coloured light spilling onto wet asphalt.
+        ...signs.map((b) => ({
+          pos: [b.x, Math.min(14, b.height * 0.42), b.z] as [number, number, number],
+          color: neonColors[b.sign % neonColors.length],
+          intensity: 85,
+          range: 52,
+        })),
+        // Underglow pool under the player car.
+        {
+          pos: [vehicle.x, 0.5, vehicle.z] as [number, number, number],
+          color: [0.2, 0.75, 0.95] as [number, number, number],
+          intensity: 7,
+          range: 7,
+        },
+      ],
+      spots,
+      shadowCenter: [vehicle.x, 0, vehicle.z],
+      shadowRadius: 60,
+      fog: { color: [0.03, 0.045, 0.095], density: 0.0055 },
+      time,
+    },
+    { tier, frameIndex, groundY: 0, adaptiveTargetMs },
+  );
+}
+
+/** Rain streaks: deterministic screen-space streaks falling
+ * with time, denser/longer with speed. Particle-material quads
+ * over the 3D frame (the daemon interleaves by z). */
+export function rainQuads(
+  width: number,
+  height: number,
+  time: number,
+  speed: number,
+  quality: number,
+): Quad[] {
+  if (quality <= 0 || width <= 0 || height <= 0) return [];
+  const count = quality >= 2 ? 240 : 140;
+  const out: Quad[] = [];
+  for (let i = 0; i < count; i++) {
+    const seedA = Math.abs(Math.sin(i * 127.1) * 43758.5453) % 1;
+    const seedB = Math.abs(Math.sin(i * 311.7) * 12543.123) % 1;
+    const fall = (seedB + time * (0.55 + seedA * 0.5)) % 1;
+    const drift = (seedA + time * 0.03 + speed * 0.0006) % 1;
+    out.push({
+      x: drift * width,
+      y: fall * height,
+      w: 1.1,
+      h: 9 + seedA * 15 + speed * 0.12,
+      color: "#a8c8e87a",
+      radius: 0.5,
+      z: 900,
+      material: Material.Particle,
+      phase: 0.85,
+    });
+  }
+  return out;
+}
+
+/** Tire spray: mist fan behind the player car, stronger when
+ * drifting / at speed. Screen-space particles low in frame. */
+export function sprayQuads(
+  vehicle: Vehicle,
+  width: number,
+  height: number,
+  time: number,
+  quality: number,
+): Quad[] {
+  if (quality <= 0 || width <= 0 || height <= 0) return [];
+  const speed = vehicleSpeed(vehicle);
+  const strength = Math.min(1, speed / 26) * (vehicle.drifting ? 1.5 : 0.8);
+  if (strength < 0.12) return [];
+  const out: Quad[] = [];
+  const count = Math.floor((quality >= 2 ? 46 : 32) * strength);
+  for (let i = 0; i < count; i++) {
+    const seedA = Math.abs(Math.sin(i * 71.3 + Math.floor(time * 14) * 13.7) * 24634.63) % 1;
+    const seedB = Math.abs(Math.sin(i * 197.9 + Math.floor(time * 14) * 7.1) * 12543.12) % 1;
+    const side = i % 2 === 0 ? -1 : 1;
+    out.push({
+      x: width / 2 + side * (width * 0.055 + seedA * width * 0.16),
+      y: height * (0.80 + seedB * 0.13),
+      w: 7 + seedB * 22 * strength,
+      h: 5 + seedA * 13 * strength,
+      color: "#c4d6e855",
+      radius: 6,
+      z: 890,
+      material: Material.Particle,
+      phase: 0.55,
+    });
+  }
+  return out;
+}
+
+export function nightSkyQuads(width: number, height: number): Quad[] {
+  return [
+    {
+      x: 0,
+      y: 0,
+      w: width,
+      h: height,
+      color: "#0a1026",
+      radius: 0,
+      z: -1000,
+      material: Material.NightSky,
+      phase: 0,
+    },
+  ];
+}
+
+/** Smoothed chase camera rig. */
+export interface CameraRig {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+}
+
+export function chaseCamera(
+  rig: CameraRig,
+  vehicle: Vehicle,
+  dt: number,
+  mode: number,
+): Camera3d {
+  const speed = vehicleSpeed(vehicle);
+  // Heading follows the car with lag (drift shows the slide).
+  const diff = angleDiff(vehicle.heading, rig.heading);
+  rig.heading += diff * Math.min(1, dt * 4.2);
+  const back = mode === 1 ? 6.2 : 8.6 + speed * 0.055;
+  const height = mode === 1 ? 2.1 : 3.1 + speed * 0.012;
+  const fx = Math.sin(rig.heading);
+  const fz = Math.cos(rig.heading);
+  const targetX = vehicle.x - fx * back;
+  const targetZ = vehicle.z - fz * back;
+  const targetY = vehicle.y + height;
+  const blend = Math.min(1, dt * 7);
+  rig.x += (targetX - rig.x) * blend;
+  rig.z += (targetZ - rig.z) * blend;
+  rig.y += (targetY - rig.y) * blend;
+  const fov = 62 + Math.min(10, speed * 0.14) + (vehicle.nitroActive ? 7 : 0);
+  return {
+    eye: [rig.x, rig.y, rig.z],
+    target: [vehicle.x + fx * 9, vehicle.y + 1.1, vehicle.z + fz * 9],
+    fov,
+  };
+}
+
+export function orbitCameraFor(
+  centerX: number,
+  centerZ: number,
+  time: number,
+  radius = 13,
+  height = 4.5,
+): Camera3d {
+  const a = time * 0.22;
+  return {
+    eye: [centerX + Math.sin(a) * radius, height, centerZ + Math.cos(a) * radius],
+    target: [centerX, 1.0, centerZ],
+    fov: 55,
+  };
+}
+
+// ------------------------------------------------------------------
+// LAN net packing (engine net entity custom[4])
+// ------------------------------------------------------------------
+
+export interface NetCarState {
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  speed: number;
+  carIndex: number;
+  paint: number;
+  neon: number;
+  progress: number;
+}
+
+export function packNetCar(
+  vehicle: Vehicle,
+  car: CarDef,
+  setup: CarSetup,
+  progress: number,
+): [number, number, number, number] {
+  const carIndex = Math.max(0, CARS.findIndex((c) => c.id === car.id));
+  return [
+    vehicleSpeed(vehicle),
+    carIndex + setup.paint / 100,
+    progress,
+    setup.neon,
+  ];
+}
+
+export function unpackNetCar(entity: {
+  pos: [number, number, number];
+  rotY: number;
+  custom: [number, number, number, number];
+}): NetCarState {
+  const carIndex = Math.floor(entity.custom[1]);
+  return {
+    x: entity.pos[0],
+    y: entity.pos[1],
+    z: entity.pos[2],
+    heading: entity.rotY,
+    speed: entity.custom[0],
+    carIndex,
+    paint: Math.round((entity.custom[1] - carIndex) * 100),
+    neon: Math.round(entity.custom[3]),
+    progress: entity.custom[2],
+  };
+}
+
+export function netCarInstances(
+  remote: NetCarState,
+  opts: CarInstanceOptions = {},
+): MeshInstance[] {
+  const car = CARS[remote.carIndex % CARS.length];
+  const setup = defaultSetup();
+  setup.paint = remote.paint % PAINTS.length;
+  setup.neon = remote.neon % NEONS.length;
+  const vehicle = newVehicle(remote.x, remote.z, remote.heading);
+  vehicle.y = remote.y;
+  return carInstances(vehicle, { car, setup }, opts);
+}
+
+/** Pose snapshot from a net state (pitch/roll/steer/spin are
+ * not on the wire; heading + position carry the velocity). */
+export function netCarPose(remote: NetCarState): VehiclePose {
+  return {
+    x: remote.x,
+    y: remote.y,
+    z: remote.z,
+    heading: remote.heading,
+    pitch: 0,
+    roll: 0,
+    steerAngle: 0,
+    wheelSpin: 0,
+  };
+}
+
+// ------------------------------------------------------------------
+// Minimap projection
+// ------------------------------------------------------------------
+
+export function minimapPoint(
+  x: number,
+  z: number,
+  size: number,
+): { left: number; top: number } {
+  const frac = (v: number): number =>
+    Math.max(0, Math.min(1, (v + CITY_HALF) / (CITY_HALF * 2)));
+  return { left: frac(x) * size, top: frac(z) * size };
+}
+
+export { generateCity, cityCollisionBoxes };
+export type { City, Vehicle, VehicleInput };
