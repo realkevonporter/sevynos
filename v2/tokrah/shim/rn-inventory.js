@@ -594,9 +594,9 @@ const TURBO_SPECS = {
       "load-safe spec; fetchSegment/getSegment callback ERR_SEVYNOS_UNSUPPORTED (no segment server/split bundles on SevynOS), never fake success",
   },
   SettingsManager: {
-    status: "partial",
+    status: "real",
     limits:
-      "provided: getConstants settings from persisted store, setValues/deleteValues; no native defaults database",
+      "Track 2: shared defaults database persisted rn-settings.json in app files (registry + Settings export one store), setValues/deleteValues really delete, settingsUpdated observations, host defaults seed missing keys; off-host in-process",
   },
   SevynMaps: {
     status: "partial",
@@ -609,9 +609,9 @@ const TURBO_SPECS = {
       "getConstants scriptURL host bundle URL or sevyn://bundle/app.hbc (non-http, no dev server; resolveAssetSource uses AssetRegistry)",
   },
   StatusBarManager: {
-    status: "partial",
+    status: "real",
     limits:
-      "paint: JS StatusBar stack/setStatus + phone shell consumption; no Fabric native module",
+      "Track 2: native spec module (iOS+Android shapes) getConstants HEIGHT/getHeight/setStyle/setHidden/setColor/setTranslucent forwarding to shell status channel PhoneShell consumes, statusBarFrameDidChange on frame change; HEIGHT 0 in desktop window",
   },
   ToastAndroid: {
     status: "real",
@@ -667,8 +667,9 @@ const TURBO_SPECS = {
   },
   DeviceEventManager: {
     optional: true,
-    status: "partial",
-    limits: "P3: invokeDefaultBackPressHandler exits via Sevyn.closeApp",
+    status: "real",
+    limits:
+      "Track 2: spec is invokeDefaultBackPressHandler only — exits via shared BackHandler/Sevyn.closeApp; singleton with real listener counting",
   },
   DialogManagerAndroid: {
     optional: true,
@@ -776,9 +777,9 @@ const TURBO_SPECS = {
   },
   KeyboardObserver: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "real addListener/removeListeners module; events poll host keyboard signal 250ms, Will fires with Did (no host will phase), changeFrame fires on show/hide/height change",
+      "Track 2: addListener/removeListeners singleton; events from host keyboard signal (250ms poll, no host push/will phase so Will fires immediately before Did), start/end coordinates, duration/easing passthrough, height change is frame-change only",
   },
 };
 

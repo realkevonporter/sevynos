@@ -301,19 +301,31 @@ function makeKeyboardObserverModule() {
     if (typeof h.keyboardVisible === "boolean") return h.keyboardVisible;
     return !!metrics();
   }
+  // Track 2: startCoordinates is the previous frame (RN
+  // semantics — animations interpolate start -> end), duration/
+  // easing pass through from host metrics when published, and a
+  // height change while visible is a frame change only (the old
+  // code re-fired keyboardDidShow, which re-ran show handlers).
+  let trackedFrame = null;
+  function frameFor(coords) {
+    if (coords) return coords;
+    const h = host();
+    const width = h && typeof h.width === "number" && h.width > 0 ? h.width : 800;
+    const height = h && typeof h.height === "number" && h.height > 0 ? h.height : 500;
+    return { height: 0, width, screenX: 0, screenY: height };
+  }
   function emit(type, coords) {
     const emitter = globalThis.__rctDeviceEventEmitter;
     if (!emitter || typeof emitter.emit !== "function") return;
-    const end = coords || {
-      height: 0,
-      width: 800,
-      screenX: 0,
-      screenY: 500,
-    };
+    const end = frameFor(coords);
+    const raw = host() && host().keyboardMetrics;
     emitter.emit(type, {
-      duration: 0,
-      easing: "keyboard",
-      startCoordinates: end,
+      duration:
+        raw && typeof raw.duration === "number" && raw.duration >= 0
+          ? raw.duration
+          : 0,
+      easing: raw && typeof raw.easing === "string" ? raw.easing : "keyboard",
+      startCoordinates: trackedFrame || end,
       endCoordinates: end,
       isEventFromThisApp: true,
     });
@@ -335,11 +347,12 @@ function makeKeyboardObserverModule() {
         emit("keyboardDidHide", null);
         emit("keyboardDidChangeFrame", null);
       }
+      trackedFrame = frameFor(nowVisible ? nowMetrics : null);
     } else if (nowVisible && nowMetrics && nowMetrics.height !== trackedHeight) {
       trackedHeight = nowMetrics.height;
       emit("keyboardWillChangeFrame", nowMetrics);
-      emit("keyboardDidShow", nowMetrics);
       emit("keyboardDidChangeFrame", nowMetrics);
+      trackedFrame = frameFor(nowMetrics);
     }
   }
   const mod = {
@@ -349,6 +362,7 @@ function makeKeyboardObserverModule() {
         trackedVisible = visible();
         const m = trackedVisible ? metrics() : null;
         trackedHeight = m ? m.height : 0;
+        trackedFrame = frameFor(m);
         timer = setInterval(poll, 250);
         if (timer && typeof timer.unref === "function") timer.unref();
       }
@@ -1496,8 +1510,20 @@ function specialModule(name) {
   }
   const p3 = require("./rn-p3.js").specialTurboModule(name);
   if (p3) {
-    Object.defineProperty(p3, "exportedMethods", { value: {}, enumerable: false });
-    Object.defineProperty(p3, "modulesConstants", { value: {}, enumerable: false });
+    // Singleton p3 modules (DeviceEventManager, StatusBarManager)
+    // return the same object on every get(); define once.
+    if (!Object.prototype.hasOwnProperty.call(p3, "exportedMethods"))
+      Object.defineProperty(p3, "exportedMethods", {
+        value: {},
+        enumerable: false,
+        configurable: true,
+      });
+    if (!Object.prototype.hasOwnProperty.call(p3, "modulesConstants"))
+      Object.defineProperty(p3, "modulesConstants", {
+        value: {},
+        enumerable: false,
+        configurable: true,
+      });
     return p3;
   }
   if (name === "Appearance") {
@@ -1567,20 +1593,29 @@ function specialModule(name) {
         removeListeners: () => {},
         getConstants: () => ({}),
       });
-    if (name === "SettingsManager")
+    if (name === "SettingsManager") {
+      // Track 2: shared defaults database (rn-complete module
+      // store) — set/delete persist to rn-settings.json and emit
+      // settingsUpdated; deleteValues really deletes the keys.
+      let listenerCount = 0;
       return p1Special({
         getConstants: () => ({ settings: c.Settings._dump() }),
         setValues: (values) => c.Settings.set(values || {}),
-        deleteValues: (keys) => {
-          const cleared = {};
-          (keys || []).forEach((k) => {
-            cleared[k] = undefined;
-          });
-          c.Settings.set(cleared);
+        deleteValues: (keys) => c.Settings.delete(keys || []),
+        addListener: () => {
+          listenerCount++;
+          return {
+            remove() {
+              listenerCount = Math.max(0, listenerCount - 1);
+            },
+          };
         },
-        addListener: () => ({ remove() {} }),
-        removeListeners: () => {},
+        removeListeners: (count) => {
+          const n = typeof count === "number" && count > 0 ? count : 1;
+          listenerCount = Math.max(0, listenerCount - n);
+        },
       });
+    }
     return p1Special({
       presentLocalNotification: (d) => c.PushNotificationIOS.presentLocalNotification(d),
       scheduleLocalNotification: (d) =>
