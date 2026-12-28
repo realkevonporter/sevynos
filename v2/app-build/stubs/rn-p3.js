@@ -911,6 +911,7 @@ function AnimatedNode() {
   this.__isAnimated = true;
   this._listeners = new Map();
   this._nextListenerId = 1;
+  this._parentLinks = [];
 }
 AnimatedNode.prototype.addListener = function (cb) {
   const id = String(this._nextListenerId++);
@@ -923,6 +924,20 @@ AnimatedNode.prototype.removeListener = function (id) {
 AnimatedNode.prototype.removeAllListeners = function () {
   this._listeners.clear();
 };
+AnimatedNode.prototype.hasListeners = function () {
+  return this._listeners.size > 0;
+};
+// Detach from parents: derived/interpolation nodes stop receiving
+// parent notifications (vendored __detach). Own listeners stay.
+AnimatedNode.prototype.__detach = function () {
+  for (const link of this._parentLinks) link.parent.removeListener(link.id);
+  this._parentLinks = [];
+};
+function linkParent(child, parent) {
+  if (!isAnimatedNode(parent)) return;
+  const id = parent.addListener(() => child.__notify());
+  child._parentLinks.push({ parent, id });
+}
 AnimatedNode.prototype.__notify = function () {
   const value = this.__getValue();
   this._listeners.forEach((cb) => {
@@ -988,8 +1003,19 @@ function AnimatedInterpolation(parent, config) {
   AnimatedNode.call(this);
   this._parent = parent;
   this._config = config;
-  const self = this;
-  parent.addListener(() => self.__notify());
+  const input = config.inputRange;
+  const output = config.outputRange;
+  if (!Array.isArray(input) || input.length < 2)
+    throw new Error("Animated.interpolate: inputRange must have at least 2 values");
+  if (!Array.isArray(output) || output.length !== input.length)
+    throw new Error(
+      "Animated.interpolate: outputRange must have the same length as inputRange",
+    );
+  for (let i = 1; i < input.length; i++) {
+    if (!(input[i] > input[i - 1]))
+      throw new Error("Animated.interpolate: inputRange must be strictly increasing");
+  }
+  linkParent(this, parent);
 }
 inheritNode(AnimatedInterpolation);
 AnimatedInterpolation.prototype.__getValue = function () {
@@ -1043,10 +1069,7 @@ function interpolateString(value, inMin, inMax, outMin, outMax, easing) {
 function AnimatedDerived(compute, parents) {
   AnimatedNode.call(this);
   this._compute = compute;
-  const self = this;
-  for (const parent of parents) {
-    if (isAnimatedNode(parent)) parent.addListener(() => self.__notify());
-  }
+  for (const parent of parents) linkParent(this, parent);
 }
 inheritNode(AnimatedDerived);
 AnimatedDerived.prototype.__getValue = function () {
@@ -1059,6 +1082,8 @@ function AnimatedValueXY(v) {
   this.x = new AnimatedValue(v && typeof v.x === "number" ? v.x : 0);
   this.y = new AnimatedValue(v && typeof v.y === "number" ? v.y : 0);
   this.__isAnimated = true;
+  this._xyListeners = new Map();
+  this._nextXyListenerId = 1;
 }
 AnimatedValueXY.prototype.__getValue = function () {
   return { x: this.x.__getValue(), y: this.y.__getValue() };
@@ -1097,22 +1122,141 @@ AnimatedValueXY.prototype.addListener = function (cb) {
   const fire = () => cb(this.__getValue());
   const xId = this.x.addListener(fire);
   const yId = this.y.addListener(fire);
-  return xId + ":" + yId;
+  const id = String(this._nextXyListenerId++);
+  this._xyListeners.set(id, { xId, yId });
+  return id;
 };
 AnimatedValueXY.prototype.removeListener = function (id) {
-  const parts = String(id).split(":");
-  this.x.removeListener(parts[0]);
-  this.y.removeListener(parts[1]);
+  const entry = this._xyListeners.get(String(id));
+  if (!entry) return;
+  this._xyListeners.delete(String(id));
+  this.x.removeListener(entry.xId);
+  this.y.removeListener(entry.yId);
 };
 AnimatedValueXY.prototype.removeAllListeners = function () {
-  this.x.removeAllListeners();
-  this.y.removeAllListeners();
+  // Only listeners registered through the ValueXY itself; derived
+  // nodes listening to x/y directly keep working (vendored).
+  for (const id of Array.from(this._xyListeners.keys())) this.removeListener(id);
+};
+AnimatedValueXY.prototype.hasListeners = function () {
+  return this._xyListeners.size > 0;
 };
 AnimatedValueXY.prototype.getLayout = function () {
   return { left: this.x, top: this.y };
 };
 AnimatedValueXY.prototype.getTranslateTransform = function () {
   return [{ translateX: this.x }, { translateY: this.y }];
+};
+// Animated.Color: r/g/b/a AnimatedValues; __getValue is an rgba()
+// string painters understand. setValue takes a color string
+// (#rgb/#rrggbb/#rrggbbaa, rgb()/rgba()) or {r,g,b,a} (a 0..1).
+function parseAnimatedColor(value) {
+  if (value && typeof value === "object") {
+    return {
+      r: typeof value.r === "number" ? value.r : 0,
+      g: typeof value.g === "number" ? value.g : 0,
+      b: typeof value.b === "number" ? value.b : 0,
+      a: typeof value.a === "number" ? value.a : 1,
+    };
+  }
+  const str = String(value == null ? "rgba(0,0,0,1)" : value).trim();
+  let m = str.match(/^#([0-9a-f]{3,8})$/i);
+  if (m) {
+    let hex = m[1];
+    if (hex.length === 3 || hex.length === 4)
+      hex = hex
+        .split("")
+        .map((c) => c + c)
+        .join("");
+    if (hex.length === 6) hex += "ff";
+    if (hex.length === 8) {
+      return {
+        r: parseInt(hex.slice(0, 2), 16),
+        g: parseInt(hex.slice(2, 4), 16),
+        b: parseInt(hex.slice(4, 6), 16),
+        a: parseInt(hex.slice(6, 8), 16) / 255,
+      };
+    }
+  }
+  m = str.match(/^rgba?\(([^)]+)\)$/i);
+  if (m) {
+    const parts = m[1].split(",").map((x) => parseFloat(x));
+    return {
+      r: parts[0] || 0,
+      g: parts[1] || 0,
+      b: parts[2] || 0,
+      a: parts.length > 3 ? parts[3] : 1,
+    };
+  }
+  throw unsupportedError("Animated.Color value '" + str + "' — unparseable color");
+}
+function AnimatedColor(value) {
+  AnimatedNode.call(this);
+  const rgba = parseAnimatedColor(value);
+  this.r = new AnimatedValue(rgba.r);
+  this.g = new AnimatedValue(rgba.g);
+  this.b = new AnimatedValue(rgba.b);
+  this.a = new AnimatedValue(rgba.a);
+  linkParent(this, this.r);
+  linkParent(this, this.g);
+  linkParent(this, this.b);
+  linkParent(this, this.a);
+}
+inheritNode(AnimatedColor);
+AnimatedColor.prototype.__getValue = function () {
+  const clamp255 = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const alpha = Math.max(0, Math.min(1, this.a.__getValue()));
+  return (
+    "rgba(" +
+    clamp255(this.r.__getValue()) +
+    "," +
+    clamp255(this.g.__getValue()) +
+    "," +
+    clamp255(this.b.__getValue()) +
+    "," +
+    Math.round(alpha * 1000) / 1000 +
+    ")"
+  );
+};
+AnimatedColor.prototype.setValue = function (value) {
+  const rgba = parseAnimatedColor(value);
+  this.r.setValue(rgba.r);
+  this.g.setValue(rgba.g);
+  this.b.setValue(rgba.b);
+  this.a.setValue(rgba.a);
+};
+AnimatedColor.prototype.setOffset = function (offset) {
+  const rgba = parseAnimatedColor(offset);
+  this.r.setOffset(rgba.r);
+  this.g.setOffset(rgba.g);
+  this.b.setOffset(rgba.b);
+  this.a.setOffset(rgba.a);
+};
+AnimatedColor.prototype.flattenOffset = function () {
+  this.r.flattenOffset();
+  this.g.flattenOffset();
+  this.b.flattenOffset();
+  this.a.flattenOffset();
+};
+AnimatedColor.prototype.extractOffset = function () {
+  this.r.extractOffset();
+  this.g.extractOffset();
+  this.b.extractOffset();
+  this.a.extractOffset();
+};
+AnimatedColor.prototype.stopAnimation = function (cb) {
+  this.r.stopAnimation();
+  this.g.stopAnimation();
+  this.b.stopAnimation();
+  this.a.stopAnimation();
+  if (typeof cb === "function") cb(this.__getValue());
+};
+AnimatedColor.prototype.resetAnimation = function (cb) {
+  this.r.resetAnimation();
+  this.g.resetAnimation();
+  this.b.resetAnimation();
+  this.a.resetAnimation();
+  if (typeof cb === "function") cb(this.__getValue());
 };
 
 // Frame driver: requestAnimationFrame when the host provides it,
@@ -1132,9 +1276,11 @@ function makeAnimation(run) {
   let cancelFrame = null;
   let done = false;
   let endCb = null;
+  let resetValue = null;
   const api = {
     start(cb) {
       endCb = typeof cb === "function" ? cb : null;
+      done = false;
       run(api);
     },
     stop() {
@@ -1145,6 +1291,10 @@ function makeAnimation(run) {
     },
     reset() {
       done = false;
+      if (resetValue) resetValue();
+    },
+    _onReset(fn) {
+      resetValue = fn;
     },
     _frame(cb) {
       cancelFrame = frameTimer(cb);
@@ -1160,15 +1310,40 @@ function makeAnimation(run) {
 }
 function timingAnimation(value, config) {
   const cfg = config || {};
+  if (value instanceof AnimatedValueXY) {
+    const toValue = cfg.toValue || {};
+    return compositeAnimation("parallel", [
+      timingAnimation(
+        value.x,
+        Object.assign({}, cfg, {
+          toValue: isAnimatedNode(toValue) ? toValue : toValue.x,
+        }),
+      ),
+      timingAnimation(
+        value.y,
+        Object.assign({}, cfg, {
+          toValue: isAnimatedNode(toValue) ? toValue : toValue.y,
+        }),
+      ),
+    ]);
+  }
   return makeAnimation((api) => {
     const from = nodeValue(value);
-    const to = nodeValue(cfg.toValue);
+    // Tracking: toValue may be another Animated node; the target
+    // is re-read every frame so the animation follows it.
+    const to = () => nodeValue(cfg.toValue);
     const duration = typeof cfg.duration === "number" ? cfg.duration : 500;
     const delay = typeof cfg.delay === "number" ? cfg.delay : 0;
     const easing =
       typeof cfg.easing === "function" ? cfg.easing : Easing.inOut(Easing.ease);
     const startAt = Date.now() + delay;
     if (value instanceof AnimatedValue) value._animation = api;
+    api._onReset(() => {
+      if (value instanceof AnimatedValue) {
+        value._value = from - value._offset;
+        value.__notify();
+      }
+    });
     const step = () => {
       if (api._stopped()) return;
       const now = Date.now();
@@ -1177,7 +1352,7 @@ function timingAnimation(value, config) {
         return;
       }
       const t = duration <= 0 ? 1 : Math.min(1, (now - startAt) / duration);
-      const next = from + (to - from) * easing(t);
+      const next = from + (to() - from) * easing(t);
       if (value instanceof AnimatedValue) {
         value._value = next - value._offset;
         value.__notify();
@@ -1195,16 +1370,59 @@ function timingAnimation(value, config) {
 }
 function springAnimation(value, config) {
   const cfg = config || {};
+  if (value instanceof AnimatedValueXY) {
+    const toValue = cfg.toValue || {};
+    const velocity = cfg.velocity || {};
+    return compositeAnimation("parallel", [
+      springAnimation(
+        value.x,
+        Object.assign({}, cfg, {
+          toValue: isAnimatedNode(toValue) ? toValue : toValue.x,
+          velocity: typeof velocity === "number" ? velocity : velocity.x,
+        }),
+      ),
+      springAnimation(
+        value.y,
+        Object.assign({}, cfg, {
+          toValue: isAnimatedNode(toValue) ? toValue : toValue.y,
+          velocity: typeof velocity === "number" ? velocity : velocity.y,
+        }),
+      ),
+    ]);
+  }
   return makeAnimation((api) => {
-    const to = nodeValue(cfg.toValue);
+    // Tracking target, re-read per frame (see timing).
+    const to = () => nodeValue(cfg.toValue);
     // RN spring configs: stiffness/damping/mass, or tension/friction
     // (converted with RN's Origami formulas), or bounciness/speed.
     let stiffness = cfg.stiffness;
     let damping = cfg.damping;
     const mass = typeof cfg.mass === "number" ? cfg.mass : 1;
     if (typeof stiffness !== "number" || typeof damping !== "number") {
-      const tension = typeof cfg.tension === "number" ? cfg.tension : 40;
-      const friction = typeof cfg.friction === "number" ? cfg.friction : 7;
+      let tension = typeof cfg.tension === "number" ? cfg.tension : 40;
+      let friction = typeof cfg.friction === "number" ? cfg.friction : 7;
+      if (typeof cfg.bounciness === "number" || typeof cfg.speed === "number") {
+        // Origami bounciness/speed -> tension/friction (vendored
+        // SpringAnimation conversion).
+        const bounciness = typeof cfg.bounciness === "number" ? cfg.bounciness : 8;
+        const speed = typeof cfg.speed === "number" ? cfg.speed : 12;
+        const normalize = (value, start, end) => (value - start) / (end - start);
+        const projectNormal = (n, start, end) => start + n * (end - start);
+        const linearInterpolation = (t, start, end) => t * end + (1 - t) * start;
+        const quadraticOutInterpolation = (t, start, end) =>
+          linearInterpolation(2 * t - t * t, start, end);
+        const b = normalize(bounciness / 1.7, 0, 20);
+        const sNorm = normalize(speed / 1.7, 0, 20);
+        tension = projectNormal(sNorm, 0.5, 200);
+        friction = quadraticOutInterpolation(b, projectNormal(sNorm, 0.5, 200), 0.01);
+        // b3 friction curve from Origami.
+        const b3 = (x) => {
+          const p = 0.05;
+          if (x <= 0.5) return 0.02 * (x / 0.5) * (x / 0.5) * 2;
+          return p + (1 - p) * (1 - Math.pow(1 - (x - 0.5) * 2, 2));
+        };
+        friction = Math.max(0.01, friction * (1 - b3(b)) + 0.01 * b3(b));
+      }
       stiffness = (tension - 30) * 3.62 + 194;
       damping = (friction - 8) * 3 + 25;
     }
@@ -1233,19 +1451,21 @@ function springAnimation(value, config) {
       last = now;
       while (dt > 0) {
         const h = Math.min(dt, 0.008);
-        const force = -stiffness * (position - to) - damping * velocity;
+        const force = -stiffness * (position - to()) - damping * velocity;
         velocity += (force / mass) * h;
         position += velocity * h;
         dt -= h;
       }
+      const target = to();
       const overshoot =
         cfg.overshootClamping &&
-        Math.sign(position - to) !== Math.sign(nodeValue(value) - to);
+        Math.sign(position - target) !== Math.sign(nodeValue(value) - target);
       if (
         overshoot ||
-        (Math.abs(velocity) <= restSpeed && Math.abs(position - to) <= restDisplacement)
+        (Math.abs(velocity) <= restSpeed &&
+          Math.abs(position - target) <= restDisplacement)
       ) {
-        position = to;
+        position = target;
         if (value instanceof AnimatedValue) {
           value._value = position - value._offset;
           value.__notify();
@@ -1265,24 +1485,35 @@ function springAnimation(value, config) {
 }
 function decayAnimation(value, config) {
   const cfg = config || {};
+  if (value instanceof AnimatedValueXY) {
+    const velocity = cfg.velocity || {};
+    return compositeAnimation("parallel", [
+      decayAnimation(value.x, Object.assign({}, cfg, { velocity: velocity.x || 0 })),
+      decayAnimation(value.y, Object.assign({}, cfg, { velocity: velocity.y || 0 })),
+    ]);
+  }
   return makeAnimation((api) => {
-    let position = nodeValue(value);
-    let velocity = typeof cfg.velocity === "number" ? cfg.velocity : 0;
+    const from = nodeValue(value);
+    const velocity = typeof cfg.velocity === "number" ? cfg.velocity : 0;
     const deceleration = typeof cfg.deceleration === "number" ? cfg.deceleration : 0.997;
-    let last = Date.now();
+    const startAt = Date.now() + (typeof cfg.delay === "number" ? cfg.delay : 0);
     if (value instanceof AnimatedValue) value._animation = api;
     const step = () => {
       if (api._stopped()) return;
-      const now = Date.now();
-      const dt = Math.min(64, now - last);
-      last = now;
-      velocity *= Math.pow(deceleration, dt / 16.667);
-      position += (velocity * dt) / 1000;
+      const dt = Date.now() - startAt;
+      if (dt < 0) {
+        api._frame(step);
+        return;
+      }
+      const k = 1 - deceleration;
+      const position =
+        k === 0 ? from + velocity * dt : from + (velocity / k) * (1 - Math.exp(-k * dt));
       if (value instanceof AnimatedValue) {
         value._value = position - value._offset;
         value.__notify();
       }
-      if (Math.abs(velocity) < 0.1) {
+      const currentVelocity = velocity * Math.exp(-k * dt);
+      if (Math.abs(currentVelocity) < 0.1) {
         if (value instanceof AnimatedValue && value._animation === api)
           value._animation = null;
         api._finish();
@@ -1302,9 +1533,17 @@ function compositeAnimation(kind, animations, config) {
     }
     let finished = 0;
     let stopped = false;
+    let anyUnfinished = false;
+    const stopTogether = !config || config.stopTogether !== false;
     const onOne = (result) => {
       if (stopped) return;
       if (!result.finished) {
+        anyUnfinished = true;
+        if (kind === "parallel" && !stopTogether) {
+          finished++;
+          if (finished >= list.length) api.stop();
+          return;
+        }
         stopped = true;
         for (const a of list) a.stop();
         api.stop();
@@ -1315,7 +1554,10 @@ function compositeAnimation(kind, animations, config) {
         list[finished].start(onOne);
         return;
       }
-      if (finished >= list.length) api._finish();
+      if (finished >= list.length) {
+        if (anyUnfinished) api.stop();
+        else api._finish();
+      }
     };
     const originalStop = api.stop;
     api.stop = () => {
@@ -1323,6 +1565,9 @@ function compositeAnimation(kind, animations, config) {
       for (const a of list) a.stop();
       originalStop();
     };
+    api._onReset(() => {
+      for (const a of list) if (typeof a.reset === "function") a.reset();
+    });
     if (kind === "sequence") {
       list[0].start(onOne);
     } else if (kind === "stagger") {
@@ -1372,30 +1617,47 @@ function collectAnimatedNodes(style, out) {
   for (const key of Object.keys(style)) collectAnimatedNodes(style[key], out);
   return out;
 }
+let animatedNodeSeq = 0;
 function createAnimated(React) {
   function createAnimatedComponent(Component) {
-    function AnimatedComponent(props) {
+    function AnimatedComponent(props, ref) {
       const p = props || {};
       const [, setTick] = React.useState(0);
-      const nodesRef = React.useRef([]);
-      const nodes = collectAnimatedNodes(p.style, []);
-      nodesRef.current = nodes;
+      const nodes = collectAnimatedNodes(p, []);
+      const nodesKey = nodes
+        .map((node) => node.__sevynNodeId || (node.__sevynNodeId = ++animatedNodeSeq))
+        .join(",");
       React.useEffect(() => {
-        const ids = nodesRef.current.map((node) =>
-          node.addListener(() => setTick((t) => t + 1)),
-        );
+        const ids = nodes.map((node) => node.addListener(() => setTick((t) => t + 1)));
         return () => {
-          nodesRef.current.forEach((node, i) => node.removeListener(ids[i]));
+          nodes.forEach((node, i) => node.removeListener(ids[i]));
         };
-      }, []);
-      const resolved = Object.assign({}, p, { style: resolveAnimatedStyle(p.style) });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [nodesKey]);
+      const resolved = {};
+      for (const key of Object.keys(p)) {
+        if (key === "style") resolved.style = resolveAnimatedStyle(p.style);
+        else if (isAnimatedNode(p[key])) resolved[key] = p[key].__getValue();
+        else resolved[key] = p[key];
+      }
+      if (ref) resolved.ref = ref;
       return React.createElement(Component, resolved, p.children);
     }
-    return AnimatedComponent;
+    const Wrapped =
+      typeof React.forwardRef === "function"
+        ? React.forwardRef(AnimatedComponent)
+        : AnimatedComponent;
+    const name =
+      typeof Component === "string"
+        ? Component
+        : (Component && (Component.displayName || Component.name)) || "Component";
+    Wrapped.displayName = "Animated(" + name + ")";
+    return Wrapped;
   }
   const Animated = {
     Value: AnimatedValue,
     ValueXY: AnimatedValueXY,
+    Color: AnimatedColor,
     Interpolation: AnimatedInterpolation,
     timing: timingAnimation,
     spring: springAnimation,
@@ -1408,11 +1670,13 @@ function createAnimated(React) {
     loop(animation, config) {
       const iterations =
         config && typeof config.iterations === "number" ? config.iterations : -1;
+      const resetBeforeIteration = !config || config.resetBeforeIteration !== false;
       return makeAnimation((api) => {
         let count = 0;
         const runOnce = () => {
           if (api._stopped()) return;
-          if (typeof animation.reset === "function") animation.reset();
+          if (resetBeforeIteration && typeof animation.reset === "function")
+            animation.reset();
           animation.start((result) => {
             if (!result.finished) {
               api.stop();
@@ -1436,11 +1700,25 @@ function createAnimated(React) {
     },
     event(mapping, config) {
       const listener = config && config.listener;
-      return (event) => {
+      const handler = function () {
+        const event = arguments[0];
         const walk = (map, source) => {
-          if (!map || !source) return;
+          if (map == null || source == null) return;
           if (Array.isArray(map)) {
-            map.forEach((m, i) => walk(m, source[i]));
+            // Mapping array indexes the handler's arguments
+            // (vendored Animated.event), not the event object.
+            map.forEach((m, i) => walk(m, arguments[i]));
+            return;
+          }
+          if (map instanceof AnimatedValueXY && typeof source === "object") {
+            if (typeof source.x === "number") {
+              map.x._value = source.x - map.x._offset;
+              map.x.__notify();
+            }
+            if (typeof source.y === "number") {
+              map.y._value = source.y - map.y._offset;
+              map.y.__notify();
+            }
             return;
           }
           if (typeof map === "object" && !isAnimatedNode(map)) {
@@ -1454,7 +1732,11 @@ function createAnimated(React) {
         };
         walk(mapping, event);
         if (typeof listener === "function") listener(event);
+        if (handler.__sevynForkListeners) {
+          Array.from(handler.__sevynForkListeners).forEach((fn) => fn(event));
+        }
       };
+      return handler;
     },
     add: (a, b) => new AnimatedDerived(() => nodeValue(a) + nodeValue(b), [a, b]),
     subtract: (a, b) => new AnimatedDerived(() => nodeValue(a) - nodeValue(b), [a, b]),
@@ -1472,22 +1754,32 @@ function createAnimated(React) {
     diffClamp: (a, min, max) => {
       let lastValue = nodeValue(a);
       let clamped = Math.min(max, Math.max(min, lastValue));
-      const node = new AnimatedDerived(() => clamped, [a]);
+      const node = new AnimatedDerived(() => clamped, []);
       if (isAnimatedNode(a)) {
-        a.addListener(() => {
+        const id = a.addListener(() => {
           const next = nodeValue(a);
           clamped = Math.min(max, Math.max(min, clamped + (next - lastValue)));
           lastValue = next;
+          node.__notify();
         });
+        node._parentLinks.push({ parent: a, id });
       }
       return node;
     },
     createAnimatedComponent,
-    forkEvent() {
-      warnUnsupported("Animated.forkEvent() — use Animated.event with a listener");
-      return () => {};
+    forkEvent(event, listener) {
+      // Attach an extra listener to an Animated.event handler
+      // (vendored forkEvent): both the mapping and the listener
+      // run per event; unforkEvent detaches it.
+      if (typeof event !== "function" || typeof listener !== "function")
+        throw new TypeError("Animated.forkEvent(event, listener) requires functions");
+      if (!event.__sevynForkListeners) event.__sevynForkListeners = new Set();
+      event.__sevynForkListeners.add(listener);
     },
-    unforkEvent() {},
+    unforkEvent(event, listener) {
+      if (event && event.__sevynForkListeners)
+        event.__sevynForkListeners.delete(listener);
+    },
   };
   Animated.View = createAnimatedComponent("View");
   Animated.Text = createAnimatedComponent("Text");
@@ -1504,7 +1796,10 @@ function createAnimated(React) {
 // panHandlers props (onStartShouldSetResponder etc.) and supplies
 // RN-shaped events; this builds those handlers from the app config
 // exactly like RN: grant/move/release/terminate, dx/dy from the
-// grant point, vx/vy from recent move samples.
+// grant point (centroid for multi-touch), vx/vy in px/ms from
+// recent move samples, termination negotiation via
+// onResponderTerminationRequest (renderer asks before a ScrollView
+// steals the gesture).
 let panResponderId = 1;
 function createPanResponder() {
   return {
@@ -1524,20 +1819,28 @@ function createPanResponder() {
         _accountsForMovesUpTo: 0,
       };
       let samples = [];
-      function touchOf(event) {
+      let granted = false;
+      // Centroid of all active touches (vendored PanResponder
+      // tracks the centroid for multi-touch dx/dy/moveX/moveY).
+      function centroidOf(event) {
         const native = (event && event.nativeEvent) || {};
         const touches =
           native.touches && native.touches.length ? native.touches : [native];
-        const t = touches[0] || {};
+        let x = 0;
+        let y = 0;
+        for (const t of touches) {
+          x += typeof t.pageX === "number" ? t.pageX : native.pageX || 0;
+          y += typeof t.pageY === "number" ? t.pageY : native.pageY || 0;
+        }
         return {
-          x: typeof t.pageX === "number" ? t.pageX : native.pageX || 0,
-          y: typeof t.pageY === "number" ? t.pageY : native.pageY || 0,
+          x: x / touches.length,
+          y: y / touches.length,
           timestamp: typeof native.timestamp === "number" ? native.timestamp : Date.now(),
           count: touches.length,
         };
       }
       function update(event, isGrant) {
-        const t = touchOf(event);
+        const t = centroidOf(event);
         if (isGrant) {
           gestureState.x0 = t.x;
           gestureState.y0 = t.y;
@@ -1552,8 +1855,10 @@ function createPanResponder() {
             samples.shift();
           const first = samples[0];
           const dt = Math.max(1, t.timestamp - first.timestamp);
-          gestureState.vx = (((t.x - first.x) / dt) * 1000) / 1000;
-          gestureState.vy = (((t.y - first.y) / dt) * 1000) / 1000;
+          // Velocity in px/ms (vendored gestureState units;
+          // Animated.decay consumes vx/vy directly).
+          gestureState.vx = (t.x - first.x) / dt;
+          gestureState.vy = (t.y - first.y) / dt;
           gestureState.dx = t.x - gestureState.x0;
           gestureState.dy = t.y - gestureState.y0;
         }
@@ -1569,28 +1874,28 @@ function createPanResponder() {
       };
       const panHandlers = {
         onStartShouldSetResponder(event) {
-          update(event, true);
+          // Record the press point for dx/dy if grant never comes
+          // through the move-claim path, but do not reset an
+          // in-flight gesture: capture+bubble both call this.
+          if (!granted) update(event, true);
           return call("onStartShouldSetPanResponder", event) === true;
         },
         onStartShouldSetResponderCapture(event) {
-          update(event, true);
+          if (!granted) update(event, true);
           return call("onStartShouldSetPanResponderCapture", event) === true;
         },
         onMoveShouldSetResponder(event) {
-          const t = touchOf(event);
-          if (gestureState.x0 === 0 && gestureState.y0 === 0) update(event, true);
-          else {
-            gestureState.dx = t.x - gestureState.x0;
-            gestureState.dy = t.y - gestureState.y0;
-            gestureState.moveX = t.x;
-            gestureState.moveY = t.y;
-          }
+          if (!granted && samples.length === 0) update(event, true);
+          else update(event, false);
           return call("onMoveShouldSetPanResponder", event) === true;
         },
         onMoveShouldSetResponderCapture(event) {
+          if (!granted && samples.length === 0) update(event, true);
+          else update(event, false);
           return call("onMoveShouldSetPanResponderCapture", event) === true;
         },
         onResponderGrant(event) {
+          granted = true;
           update(event, true);
           call("onPanResponderGrant", event);
         },
@@ -1601,10 +1906,14 @@ function createPanResponder() {
         onResponderRelease(event) {
           update(event, false);
           gestureState.numberActiveTouches = 0;
+          granted = false;
+          samples = [];
           call("onPanResponderRelease", event);
         },
         onResponderTerminate(event) {
           gestureState.numberActiveTouches = 0;
+          granted = false;
+          samples = [];
           call("onPanResponderTerminate", event);
         },
         onResponderTerminationRequest(event) {
@@ -1612,12 +1921,16 @@ function createPanResponder() {
           return result === undefined ? true : result === true;
         },
         onResponderReject(event) {
+          granted = false;
           call("onPanResponderReject", event);
         },
         onResponderStart(event) {
+          update(event, false);
           call("onPanResponderStart", event);
         },
         onResponderEnd(event) {
+          const t = centroidOf(event);
+          gestureState.numberActiveTouches = Math.max(0, t.count - 1);
           call("onPanResponderEnd", event);
         },
       };
@@ -2627,6 +2940,50 @@ function specialTurboModule(name) {
     case "PermissionsAndroid":
     case "NativePermissionsAndroid":
       return nativePermissionsModule();
+    case "Networking": {
+      return require("./rn-core.js").networkingTurboModule();
+    }
+    case "NativeIdleCallbacksCxx":
+      return require("./rn-core.js").idleCallbacksModule();
+    case "NativeMicrotasksCxx":
+      return require("./rn-core.js").microtasksModule();
+    case "NativeReactNativeFeatureFlagsCxx": {
+      const core = require("./rn-core.js");
+      return core.featureFlagsModule(core.hostTurboModule(name));
+    }
+    case "NativeDOMCxx": {
+      // Host passthrough (Meta's real NativeDOM JSI object),
+      // shape-validated; absent host = optional null upstream.
+      const mod = require("./rn-core.js").hostTurboModule(name);
+      return mod && typeof mod.getParentNode === "function" ? mod : null;
+    }
+    case "SevynMaps": {
+      const mod = require("./rn-core.js").hostTurboModule(name);
+      return mod &&
+        typeof mod.setCamera === "function" &&
+        typeof mod.setMarkers === "function" &&
+        typeof mod.setRoute === "function" &&
+        typeof mod.getCamera === "function" &&
+        typeof mod.coordinateForPoint === "function" &&
+        typeof mod.pointForCoordinate === "function"
+        ? mod
+        : null;
+    }
+    case "DeviceInfo":
+    case "NativeDeviceInfo": {
+      const core = require("./rn-core.js");
+      return {
+        getConstants: () => ({
+          Dimensions: core.hostDimensions(),
+          isIPhoneX_deprecated: false,
+          isEdgeToEdge: false,
+        }),
+      };
+    }
+    case "PlatformConstants": {
+      const core = require("./rn-core.js");
+      return { getConstants: () => core.hostPlatformConstants() };
+    }
     case "Clipboard": {
       const clipboard = createClipboard();
       return {
@@ -2701,6 +3058,7 @@ module.exports = {
   createAnimated,
   AnimatedValue,
   AnimatedValueXY,
+  AnimatedColor,
   resolveAnimatedStyle,
   createPanResponder,
   createLayoutAnimation,

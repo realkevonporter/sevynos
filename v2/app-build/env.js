@@ -598,8 +598,11 @@
   // files (stage-append/stage-read base64 chunks, fetch
   // --data-stage/--out-stage), so exact bytes — NUL included,
   // multi-MB included — survive both directions. The CLI follows
-  // redirects internally without reporting the final URL, so
-  // Response.url/redirected reflect the request URL on the host.
+  // redirects and reports the final URL on the bytes line, so
+  // Response.url/redirected/XHR.responseURL are truthful. Upload
+  // and download progress fire per staged chunk (real transfer
+  // progress into JS; headers still arrive with the completed
+  // transfer, not at header time).
   // Staged cap is 64 MiB each way (CLI-enforced, loud over it).
   // The Node harness (__sevynHttpRequest) may return a Uint8Array
   // body / bodyBytes for exact binary.
@@ -958,9 +961,201 @@
     blob.size = blob._bytes.length;
     return blob;
   };
+  // Minimal ReadableStream (Track 3): constructor with
+  // start/pull/cancel, getReader (read/cancel/releaseLock),
+  // locked, cancel, tee. Enough for Response.body, Blob.stream
+  // and stream request bodies on hosts without a native one;
+  // a host-provided ReadableStream always wins.
+  function SevynReadableStream(underlyingSource) {
+    const source = underlyingSource || {};
+    this._queue = [];
+    this._closed = false;
+    this._errored = null;
+    this._reader = null;
+    this._pulling = false;
+    this._cancelled = false;
+    const self = this;
+    this._controller = {
+      enqueue: function (chunk) {
+        if (self._closed || self._cancelled)
+          throw new TypeError("ReadableStream controller is closed");
+        self._queue.push(chunk);
+        self._pump();
+      },
+      close: function () {
+        self._closed = true;
+        self._pump();
+      },
+      error: function (e) {
+        self._errored = e || new Error("ReadableStream errored");
+        self._pump();
+      },
+      get desiredSize() {
+        return self._closed ? null : 1 - self._queue.length;
+      },
+    };
+    this._source = source;
+    if (typeof source.start === "function") {
+      const started = source.start(this._controller);
+      if (started && typeof started.catch === "function")
+        started.catch(function (e) {
+          self._controller.error(e);
+        });
+    }
+  }
+  SevynReadableStream.prototype._pump = function () {
+    const reader = this._reader;
+    if (!reader || !reader._pending.length) return;
+    while (reader._pending.length) {
+      if (this._queue.length) {
+        const chunk = this._queue.shift();
+        reader._pending.shift().resolve({ done: false, value: chunk });
+      } else if (this._errored) {
+        reader._pending.shift().reject(this._errored);
+      } else if (this._closed || this._cancelled) {
+        reader._pending.shift().resolve({ done: true, value: undefined });
+      } else {
+        break;
+      }
+    }
+    if (
+      !this._queue.length &&
+      !this._closed &&
+      !this._cancelled &&
+      typeof this._source.pull === "function" &&
+      !this._pulling
+    ) {
+      this._pulling = true;
+      const self = this;
+      Promise.resolve()
+        .then(function () {
+          return self._source.pull(self._controller);
+        })
+        .then(
+          function () {
+            self._pulling = false;
+            self._pump();
+          },
+          function (e) {
+            self._pulling = false;
+            self._controller.error(e);
+          },
+        );
+    }
+  };
+  Object.defineProperty(SevynReadableStream.prototype, "locked", {
+    get: function () {
+      return !!this._reader;
+    },
+  });
+  SevynReadableStream.prototype.getReader = function () {
+    if (this._reader) throw new TypeError("ReadableStream is locked");
+    const stream = this;
+    const reader = {
+      _pending: [],
+      read: function () {
+        return new Promise(function (resolve, reject) {
+          reader._pending.push({ resolve: resolve, reject: reject });
+          stream._pump();
+        });
+      },
+      cancel: function (reason) {
+        return stream.cancel(reason);
+      },
+      releaseLock: function () {
+        if (stream._reader === reader) stream._reader = null;
+        reader._pending.forEach(function (pending) {
+          pending.reject(new TypeError("Reader lock released"));
+        });
+        reader._pending = [];
+      },
+    };
+    reader.closed = new Promise(function (resolve) {
+      reader._resolveClosed = resolve;
+    });
+    this._reader = reader;
+    return reader;
+  };
+  SevynReadableStream.prototype.cancel = function (reason) {
+    this._cancelled = true;
+    this._queue = [];
+    this._pump();
+    if (typeof this._source.cancel === "function")
+      return Promise.resolve(this._source.cancel(reason)).then(function () {
+        return undefined;
+      });
+    return Promise.resolve(undefined);
+  };
+  SevynReadableStream.prototype.tee = function () {
+    if (this._reader) throw new TypeError("ReadableStream is locked");
+    const reader = this.getReader();
+    const branches = [[], []];
+    const controllers = [null, null];
+    let reading = false;
+    const pump = function () {
+      if (reading) return;
+      reading = true;
+      reader.read().then(function (result) {
+        reading = false;
+        if (result.done) {
+          controllers.forEach(function (c) {
+            if (c) c.close();
+          });
+          return;
+        }
+        controllers.forEach(function (c) {
+          if (c) c.enqueue(result.value);
+        });
+        pump();
+      });
+    };
+    const make = function (index) {
+      return new SevynReadableStream({
+        start: function (controller) {
+          controllers[index] = controller;
+        },
+        pull: function () {
+          pump();
+        },
+      });
+    };
+    void branches;
+    return [make(0), make(1)];
+  };
+  function streamFromBytes(bytes) {
+    const StreamCtor =
+      typeof ReadableStream === "function" ? ReadableStream : SevynReadableStream;
+    let offset = 0;
+    return new StreamCtor({
+      pull: function (controller) {
+        if (offset >= bytes.length) {
+          controller.close();
+          return;
+        }
+        const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + 16384));
+        offset += chunk.length;
+        controller.enqueue(copyBytes(chunk));
+      },
+    });
+  }
+  function readStreamToBytes(stream) {
+    const reader = stream.getReader();
+    const parts = [];
+    const step = function () {
+      return reader.read().then(function (result) {
+        if (result.done) return concatBytes(parts);
+        const value = result.value;
+        parts.push(
+          ArrayBuffer.isView(value)
+            ? copyBytes(viewBytes(value))
+            : utf8Encode(String(value)),
+        );
+        return step();
+      });
+    };
+    return step();
+  }
   SevynBlob.prototype.stream = function () {
-    if (typeof ReadableStream !== "function")
-      throw domError("Blob.stream: no ReadableStream on this host", "NotSupportedError");
     const bytes = copyBytes(this._bytes);
     return new ReadableStream({
       start: function (controller) {
@@ -1258,7 +1453,7 @@
     }
     if (body && typeof body === "object" && typeof body.getReader === "function")
       throw domError(
-        "ReadableStream body is not supported by the env transport",
+        "ReadableStream body must go through fetch/XHR send (async read)",
         "NotSupportedError",
       );
     if (
@@ -1413,19 +1608,24 @@
       runCli("sevyn net stage-clear " + id).catch(function () {});
     } catch (e) {}
   }
-  function stageAppendAll(id, bytes) {
+  function stageAppendAll(id, bytes, onProgress) {
     let chain = Promise.resolve();
     for (let off = 0; off < bytes.length; off += 24576) {
       const chunk = bytes.subarray(off, Math.min(bytes.length, off + 24576));
+      const loaded = off + chunk.length;
       chain = chain.then(function () {
-        return runCli("sevyn net stage-append " + id + " " + b64Encode(chunk));
+        return runCli("sevyn net stage-append " + id + " " + b64Encode(chunk)).then(
+          function () {
+            if (onProgress) onProgress(loaded, bytes.length);
+          },
+        );
       });
     }
     return chain;
   }
   // Read a staged file (stage-read) or any file (stage-read-file
   // with a percent-encoded absolute path) back as exact bytes.
-  function stageReadAll(readCmd) {
+  function stageReadAll(readCmd, onProgress) {
     const parts = [];
     let total = null;
     const step = function (off) {
@@ -1438,6 +1638,7 @@
         const chunk = b64Decode(nl >= 0 ? rest.slice(nl + 1) : "");
         if (chunk.length) parts.push(chunk);
         const have = off + chunk.length;
+        if (onProgress) onProgress(have, total);
         if (have < total) {
           if (chunk.length === 0) throw new Error("net stage: staged file truncated");
           return step(have);
@@ -1541,7 +1742,7 @@
     }
     return out;
   }
-  function execRequest(method, url, headers, body) {
+  function execRequest(method, url, headers, body, onProgress) {
     return new Promise((resolve, reject) => {
       setTimeout(() => {
         // Plain promise chain, not async/await: app-build/env.js is
@@ -1586,8 +1787,14 @@
           return runCli(args.join(" "));
         };
         const start = stageRequest
-          ? stageAppendAll(reqId, bytes).then(doFetch)
-          : doFetch();
+          ? stageAppendAll(reqId, bytes, function (loaded, total) {
+              if (onProgress) onProgress("upload", loaded, total);
+            }).then(doFetch)
+          : doFetch().then(function (rest) {
+              if (onProgress && bytes && bytes.length)
+                onProgress("upload", bytes.length, bytes.length);
+              return rest;
+            });
         start
           .then(function (rest) {
             const nl = rest.indexOf("\n");
@@ -1605,16 +1812,34 @@
                 respHeaders = {};
               }
             }
-            return stageReadAll("sevyn net stage-read " + respId).then(
-              function (respBytes) {
-                cleanup();
-                resolve({
-                  status: status,
-                  headers: respHeaders,
-                  bodyBytes: respBytes,
-                });
+            // Final URL after redirects rides the bytes line as
+            // url=<percent-encoded> (sevyn net fetch --out-stage);
+            // older hosts omit it and the request URL stands.
+            let finalUrl = null;
+            const bytesLine = nl2 >= 0 ? rest2.slice(nl2 + 1).split("\n")[0] : "";
+            const urlMatch = /(?:^|\s)url=(\S+)/.exec(bytesLine);
+            if (urlMatch) {
+              try {
+                finalUrl = decodeURIComponent(urlMatch[1]);
+              } catch (e) {
+                finalUrl = urlMatch[1];
+              }
+            }
+            return stageReadAll(
+              "sevyn net stage-read " + respId,
+              function (loaded, total) {
+                if (onProgress) onProgress("download", loaded, total);
               },
-            );
+            ).then(function (respBytes) {
+              cleanup();
+              resolve({
+                status: status,
+                headers: respHeaders,
+                bodyBytes: respBytes,
+                url: finalUrl != null ? finalUrl : String(url),
+                redirected: finalUrl != null && finalUrl !== String(url),
+              });
+            });
           })
           .catch(function (e) {
             cleanup();
@@ -1783,6 +2008,29 @@
   SevynXHR.prototype.send = function (body) {
     if (this.readyState !== 1 || this._sent)
       throw domError("send() requires an opened, unsent request", "InvalidStateError");
+    if (body && typeof body === "object" && typeof body.getReader === "function") {
+      this._sent = true;
+      const streamSelf = this;
+      const streamSendId = ++this._sendId;
+      readStreamToBytes(body).then(
+        function (bytes) {
+          if (streamSendId !== streamSelf._sendId) return;
+          streamSelf._sent = false;
+          streamSelf.send(bytes);
+        },
+        function (e) {
+          if (streamSendId !== streamSelf._sendId) return;
+          streamSelf._sent = false;
+          streamSelf.status = 0;
+          streamSelf._setState(4);
+          streamSelf._emit("error", e instanceof Error ? e : new Error(String(e)));
+          emitEvent(streamSelf.upload, "error");
+          streamSelf._emit("loadend");
+          emitEvent(streamSelf.upload, "loadend");
+        },
+      );
+      return;
+    }
     if (formDataNeedsFiles(body)) {
       this._sent = true;
       const xhrSelf = this;
@@ -1855,12 +2103,31 @@
           }, this.timeout)
         : null;
     let result;
+    let sawDownloadProgress = false;
+    const onTransportProgress = function (phase, loaded, total) {
+      if (done || sendId !== self._sendId) return;
+      const event = {
+        lengthComputable: total > 0,
+        loaded: loaded,
+        total: total,
+      };
+      if (phase === "upload") {
+        emitEvent(self.upload, "progress", event);
+      } else {
+        if (!sawDownloadProgress) {
+          sawDownloadProgress = true;
+          self._setState(3);
+        }
+        self._emit("progress", event);
+      }
+    };
     try {
       result = httpRequest(
         method,
         this._url,
         headersToObject(this._headers),
         serialized.transportBody,
+        onTransportProgress,
       );
     } catch (e) {
       result = Promise.reject(e);
@@ -1894,13 +2161,17 @@
           }
         } else if (type === "document") self._response = null;
         else self._response = self._responseText;
-        self._setState(2);
-        self._setState(3);
-        self._emit("progress", {
-          lengthComputable: true,
-          loaded: bytes.length,
-          total: bytes.length,
-        });
+        if (!sawDownloadProgress) {
+          self._setState(2);
+          self._setState(3);
+          self._emit("progress", {
+            lengthComputable: true,
+            loaded: bytes.length,
+            total: bytes.length,
+          });
+        } else {
+          self._setState(2);
+        }
         self._setState(4);
         const loadEvent = {
           lengthComputable: true,
@@ -2076,8 +2347,24 @@
     this.type = "default";
     this._bytes = serialized ? serialized.bytes : new Uint8Array(0);
     this._disturbed = false;
-    this.body = null; // no ReadableStream body on this transport
+    this.body = null;
     bodyUsedGetter(this);
+    const self = this;
+    Object.defineProperty(this, "body", {
+      enumerable: true,
+      get: function () {
+        if (!self._bodyStream) {
+          if (!self._bytes.length && self._disturbed) return null;
+          self._bodyStream = streamFromBytes(self._bytes);
+          const originalGetReader = self._bodyStream.getReader.bind(self._bodyStream);
+          self._bodyStream.getReader = function () {
+            self._disturbed = true;
+            return originalGetReader();
+          };
+        }
+        return self._bodyStream;
+      },
+    });
   }
   addBodyMethods(SevynResponse.prototype);
   SevynResponse.prototype.clone = function () {
@@ -2123,6 +2410,19 @@
     return response;
   };
   function sevynFetch(input, init) {
+    if (
+      init &&
+      init.body &&
+      typeof init.body === "object" &&
+      typeof init.body.getReader === "function"
+    ) {
+      return readStreamToBytes(init.body).then(function (bytes) {
+        const nextInit = {};
+        for (const k of Object.keys(init)) nextInit[k] = init[k];
+        nextInit.body = bytes;
+        return sevynFetch(input, nextInit);
+      });
+    }
     if (init && formDataNeedsFiles(init.body)) {
       return resolveFormDataFiles(init.body).then(function (resolved) {
         const nextInit = {};
@@ -2230,6 +2530,8 @@
   if (typeof Response === "undefined") globalThis.Response = SevynResponse;
   if (typeof XMLHttpRequest === "undefined") globalThis.XMLHttpRequest = SevynXHR;
   if (typeof fetch === "undefined" && httpRequest) globalThis.fetch = sevynFetch;
+  if (typeof ReadableStream === "undefined")
+    globalThis.ReadableStream = SevynReadableStream;
 
   // These must survive setUpXHR (sign-in hang, 2026-12-09; Tokrah
   // launch throw #11): the vendored setUpXHR lazy-installs fetch /
