@@ -600,6 +600,9 @@ class SevynMount {
       facebook::react::Tag,
       std::shared_ptr<const facebook::react::ImageResponseObserverCoordinator>>
       imageLoadCoordinators_;
+  // Live SHM sources: last uri that fired a load cycle per tag, so
+  // onLoadStart/onLoad/onLoadEnd fire once per source change.
+  std::unordered_map<facebook::react::Tag, std::string> liveImageLoadUri_;
   std::chrono::steady_clock::time_point lastControlTick_{};
   // ActivityIndicator tags already logged at mount (paint runs
   // per tick while spinning; the mount line fires once).

@@ -435,11 +435,50 @@ bool resolveRedirect(const Url& u, const std::string& loc,
 // line + headers, follow one redirect (nextUrl set, return 1) or
 // read the body into `out` (return 0). -1 on failure (error set).
 // Mirrors net_exchange (GET-only, no headers JSON, no request body).
-int exchange(Stream& st, const Url& u, std::vector<uint8_t>& out,
-             long& status, std::string& nextUrl, std::string& error) {
+bool validHeader(const std::string& name, const std::string& value) {
+  if (name.empty() || name.size() > 128 || value.size() > 8192)
+    return false;
+  for (char c : name) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if (!ok)
+      return false;
+  }
+  for (char c : value)
+    if (c == '\r' || c == '\n' || c == '\0')
+      return false;
+  std::string lower = name;
+  for (char& c : lower)
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c + 32);
+  // Hop-by-hop / framing headers are owned by this transport.
+  return lower != "host" && lower != "content-length" &&
+      lower != "connection" && lower != "transfer-encoding";
+}
+
+int exchange(
+    Stream& st, const Url& u, std::vector<uint8_t>& out, long& status,
+    std::string& nextUrl, std::string& error,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
   std::string head = "GET " + u.path + " HTTP/1.1\r\nHost: " +
-      hostport(u) +
-      "\r\nAccept: image/*,*/*;q=0.8\r\nConnection: close\r\n\r\n";
+      hostport(u) + "\r\n";
+  bool hasAccept = false;
+  for (const auto& h : headers) {
+    if (!validHeader(h.first, h.second)) {
+      error = "invalid request header";
+      return -1;
+    }
+    std::string lower = h.first;
+    for (char& c : lower)
+      if (c >= 'A' && c <= 'Z')
+        c = static_cast<char>(c + 32);
+    if (lower == "accept")
+      hasAccept = true;
+    head += h.first + ": " + h.second + "\r\n";
+  }
+  if (!hasAccept)
+    head += "Accept: image/*,*/*;q=0.8\r\n";
+  head += "Connection: close\r\n\r\n";
   if (!st.writeAll(head.data(), head.size())) {
     error = formatError(
         "request failed: %s",
@@ -610,8 +649,10 @@ const char* fetchCaBundle() {
   return env != nullptr && env[0] != '\0' ? env : kCaBundleDefault;
 }
 
-bool fetchUrl(const std::string& url, std::vector<uint8_t>& out,
-              long& status, std::string& error) {
+bool fetchUrl(
+    const std::string& url, std::vector<uint8_t>& out, long& status,
+    std::string& error,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
   out.clear();
   status = 0;
   if (url.size() >= 4096) {
@@ -619,6 +660,7 @@ bool fetchUrl(const std::string& url, std::vector<uint8_t>& out,
     return false;
   }
   std::string cur = url;
+  auto activeHeaders = headers;
   for (int hop = 0; hop <= kMaxFetchRedirects; hop++) {
     Url u;
     if (!parseUrl(cur, u, error))
@@ -640,7 +682,7 @@ bool fetchUrl(const std::string& url, std::vector<uint8_t>& out,
     st.fd = fd;
     st.ssl = ssl;
     std::string next;
-    int rc = exchange(st, u, out, status, next, error);
+    int rc = exchange(st, u, out, status, next, error, activeHeaders);
     if (ssl) {
       SSL_free(ssl);
       SSL_CTX_free(ctx);
@@ -660,6 +702,19 @@ bool fetchUrl(const std::string& url, std::vector<uint8_t>& out,
         error = formatError("refusing https-to-http redirect to %.200s",
                             next.c_str());
         return false;
+      }
+      if (nu.host != u.host) {
+        // Never leak credentials to a different origin on redirect.
+        std::vector<std::pair<std::string, std::string>> kept;
+        for (const auto& h : activeHeaders) {
+          std::string lower = h.first;
+          for (char& c : lower)
+            if (c >= 'A' && c <= 'Z')
+              c = static_cast<char>(c + 32);
+          if (lower != "authorization" && lower != "cookie")
+            kept.push_back(h);
+        }
+        activeHeaders = std::move(kept);
       }
       cur = next;
       out.clear();

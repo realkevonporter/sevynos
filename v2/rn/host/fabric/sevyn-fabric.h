@@ -257,6 +257,7 @@ class FabricRuntime {
   // called on the JS thread; throws nothing the host does not catch
   // (a failed re-layout is logged and the old layout stays).
   __attribute__((weak)) void resizeSurface(int width, int height);
+  __attribute__((weak)) void setLayoutDirectionRtl(bool rtl);
 
   // Feed one raw Genesis keyboard event to Fabric (W6 TextInput).
   // `key` is the Linux evdev keycode (linux/input-event-codes.h);

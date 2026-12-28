@@ -21,6 +21,7 @@ import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-va
 import { appIconPath } from "./icons";
 import { VectorIcon, batteryIconName } from "./vector-icon";
 import { Onboarding } from "./Onboarding";
+import { ToastOverlay } from "./ToastOverlay";
 import {
   getAppsSnapshot,
   getStatusSnapshot,
@@ -638,6 +639,7 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
       {body}
       {dock}
       {launchErrorBanner}
+      <ToastOverlay width={layout.width} height={layout.height} />
       <View
         style={{
           position: "absolute",

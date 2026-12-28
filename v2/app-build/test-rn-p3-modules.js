@@ -280,7 +280,7 @@ async function runSuite(label, RN) {
   assert.throws(() => RN.Vibration.vibrate("nope"), /pattern/);
   passed++;
 
-  // ---- ToastAndroid via notify
+  // ---- ToastAndroid via shell toast pill (status keys, no inbox)
   check(
     at("toast constants"),
     RN.ToastAndroid.SHORT === 0 &&
@@ -289,11 +289,20 @@ async function runSuite(label, RN) {
   );
   RN.ToastAndroid.show("Saved", RN.ToastAndroid.SHORT);
   check(
-    at("toast notifies"),
-    notifyCalls.length === 1 && notifyCalls[0].title === "Saved",
+    at("toast publishes pill status, no notification"),
+    notifyCalls.length === 0 &&
+      statusCalls.some(([k, v]) => k === "toast.message" && v === "Saved") &&
+      statusCalls.some(([k, v]) => k === "toast.gravity" && v === "80"),
   );
   RN.ToastAndroid.showWithGravityAndOffset("Hi", 1, RN.ToastAndroid.CENTER, 5, 6);
-  check(at("toast gravity recorded"), RN.ToastAndroid.__sevynLast().gravity === 17);
+  check(
+    at("toast gravity/offset/duration published"),
+    RN.ToastAndroid.__sevynLast().gravity === 17 &&
+      statusCalls.some(([k, v]) => k === "toast.gravity" && v === "17") &&
+      statusCalls.some(([k, v]) => k === "toast.xOffset" && v === "5") &&
+      statusCalls.some(([k, v]) => k === "toast.yOffset" && v === "6") &&
+      statusCalls.some(([k, v]) => k === "toast.duration" && v === "1"),
+  );
 
   // ---- PermissionsAndroid manifest mapping
   check(
@@ -372,6 +381,18 @@ async function runSuite(label, RN) {
   RN.I18nManager.swapLeftAndRightInRTL(false);
   check(at("i18n swap flag"), RN.I18nManager.doLeftAndRightSwapInRTL === false);
   RN.I18nManager.swapLeftAndRightInRTL(true);
+  check(
+    at("i18n publishes rtl/swap status for Yoga+Fabric"),
+    statusCalls.some(([k, v]) => k === "i18n.rtl" && v === "1") &&
+      statusCalls.some(([k, v]) => k === "i18n.swap" && v === "1"),
+  );
+  check(
+    at("unstable native exports"),
+    RN.unstable_NativeView === "View" &&
+      RN.unstable_NativeText === "Text" &&
+      RN.unstable_TextAncestorContext.displayName === "TextAncestorContext" &&
+      typeof RN.unstable_VirtualView === "function",
+  );
 
   // ---- Clipboard host round-trip
   check(at("clipboard getString host"), (await RN.Clipboard.getString()) === "host-clip");

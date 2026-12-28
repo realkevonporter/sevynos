@@ -11,6 +11,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 #include <unordered_map>
 
 #include <react/renderer/imagemanager/ImageManager.h>
@@ -100,6 +102,9 @@ class SevynImageManager final
   // paint it as soon as the bytes land. The extension is cosmetic
   // (the decoder sniffs magic bytes, never the extension).
   static std::string remoteCachePath(const std::string& uri);
+  static std::string remoteCachePath(
+      const std::string& uri,
+      const std::vector<std::pair<std::string, std::string>>& headers);
 
   // Decoded-image cache lookup by source URI (nullptr on a miss).
   // The mount does not use it — the painter decodes by path; the
@@ -113,6 +118,7 @@ class SevynImageManager final
   // worker thread — never on the JS thread. Must not throw.
   void fetchRemote(
       const std::string& uri,
+      const std::vector<std::pair<std::string, std::string>>& headers,
       const std::shared_ptr<
           const facebook::react::ImageResponseObserverCoordinator>&
           coordinator) const;

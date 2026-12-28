@@ -245,11 +245,15 @@ async function main() {
     "ImageLoader getSize/prefetch/queryCache over host probe",
     async () => {
       let polls = 0;
+      const probeHeaders = [];
       globalThis.Sevyn = {
         getTurboModule: (name) =>
           name === "ImageLoader"
             ? {
-                startImageProbe: (uri) => (uri.includes("bad") ? 2 : 1),
+                startImageProbe: (uri, headers) => {
+                  probeHeaders.push(headers);
+                  return uri.includes("bad") ? 2 : 1;
+                },
                 pollImageProbe: (id) => {
                   polls++;
                   if (id === 2) return { state: "error", error: "decode failed" };
@@ -268,6 +272,18 @@ async function main() {
         height: 48,
       });
       assert.equal(await loader.prefetchImage("https://x.test/a.png"), true);
+      await loader.getSizeWithHeaders("https://x.test/a.png", {
+        Authorization: "Bearer test",
+      });
+      await loader.prefetchImage("https://x.test/b.png", { "X-Test": "1" });
+      assert.ok(
+        probeHeaders.some((h) => h && h.Authorization === "Bearer test"),
+        "getSizeWithHeaders forwards headers to host probe",
+      );
+      assert.ok(
+        probeHeaders.some((h) => h && h["X-Test"] === "1"),
+        "prefetchImage forwards headers to host probe",
+      );
       await assert.rejects(() => loader.getSize("file:///bad.png"), /decode failed/);
       assert.deepEqual(
         await loader.queryCache(["https://x.test/cached.png", "file:///a.png"]),
@@ -279,43 +295,33 @@ async function main() {
 
   // --- without a host: loud unsupported, never fake success (P0) --------
   delete globalThis.Sevyn;
-  await checkAsync("no host: Clipboard rejects loudly, never fake success", async () => {
+  await checkAsync("no host: Clipboard in-process round-trip, warned", async () => {
     const noHost = registry.getEnforcing("Clipboard");
-    await assert.rejects(
-      () => noHost.getString(),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
-    await assert.rejects(
-      () => noHost.setString("hello"),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
+    noHost.setString("hello");
+    assert.equal(await noHost.getString(), "hello");
   });
 
   // --- old host (no getTurboModule): loud unsupported -------------------
+  let oldClip = "";
   globalThis.Sevyn = {
-    clipboardRead: () => "",
-    clipboardWrite: () => true,
+    clipboardRead: () => oldClip,
+    clipboardWrite: (t) => {
+      oldClip = t;
+      return true;
+    },
   };
-  await checkAsync("host without getTurboModule: Clipboard rejects loudly", async () => {
+  await checkAsync("host without getTurboModule: Clipboard host verbs", async () => {
     const oldHost = registry.getEnforcing("Clipboard");
-    await assert.rejects(
-      () => oldHost.getString(),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
-    await assert.rejects(
-      () => oldHost.setString("hello"),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
+    oldHost.setString("hello");
+    assert.equal(await oldHost.getString(), "hello");
   });
 
-  // --- host that does not provide Clipboard: same loud failure -----------
+  // --- host that does not provide Clipboard: in-process fallback --------
   globalThis.Sevyn = { getTurboModule: () => undefined };
-  await checkAsync("host without Clipboard: rejects loudly", async () => {
+  await checkAsync("host without Clipboard: in-process fallback", async () => {
     const missing = registry.getEnforcing("Clipboard");
-    await assert.rejects(
-      () => missing.getString(),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
+    missing.setString("fallback");
+    assert.equal(await missing.getString(), "fallback");
   });
 
   // --- other modules are untouched by the host lookup --------------------

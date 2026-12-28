@@ -132,11 +132,11 @@ function hostModule(name) {
         typeof mod.imageCacheState !== "function"
       )
         return null;
-      const probe = (uri) =>
+      const probe = (uri, headers) =>
         new Promise((resolve, reject) => {
           let id;
           try {
-            id = mod.startImageProbe(String(uri));
+            id = mod.startImageProbe(String(uri), headers || {});
           } catch (e) {
             reject(e);
             return;
@@ -168,8 +168,8 @@ function hostModule(name) {
       return {
         getConstants: () => ({}),
         getSize: (uri) => probe(uri).then(({ width, height }) => [width, height]),
-        getSizeWithHeaders: (uri, _headers) => probe(uri),
-        prefetchImage: (uri) => probe(uri).then(() => true),
+        getSizeWithHeaders: (uri, headers) => probe(uri, headers),
+        prefetchImage: (uri, headers) => probe(uri, headers).then(() => true),
         prefetchImageWithMetadata: (uri) => probe(uri).then(() => true),
         queryCache: (uris) => {
           const out = {};

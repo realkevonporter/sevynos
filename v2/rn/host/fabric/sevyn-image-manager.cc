@@ -112,6 +112,17 @@ std::string sha256Hex(const std::string& input) {
   return out;
 }
 
+std::string cacheKey(
+    const std::string& uri,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  if (headers.empty())
+    return uri;
+  std::string key = uri;
+  for (const auto& h : headers)
+    key += "\n" + h.first + ": " + h.second;
+  return key;
+}
+
 // Write bytes to a file atomically (temp + rename) so the painter
 // never reads a half-written image. False when the directory cannot
 // be created or the write/rename fails — the caller logs and
@@ -177,7 +188,13 @@ std::string SevynImageManager::cacheDir() {
 }
 
 std::string SevynImageManager::remoteCachePath(const std::string& uri) {
-  std::string hash = sha256Hex(uri);
+  return remoteCachePath(uri, {});
+}
+
+std::string SevynImageManager::remoteCachePath(
+    const std::string& uri,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  std::string hash = sha256Hex(cacheKey(uri, headers));
   if (hash.empty())
     return {};
   return cacheDir() + "/" + hash + ".img";
@@ -216,6 +233,7 @@ std::shared_ptr<const sevyn::DecodedImage> SevynImageManager::cachedImage(
 
 void SevynImageManager::fetchRemote(
     const std::string& uri,
+    const std::vector<std::pair<std::string, std::string>>& headers,
     const std::shared_ptr<
         const facebook::react::ImageResponseObserverCoordinator>&
         coordinator) const {
@@ -226,7 +244,7 @@ void SevynImageManager::fetchRemote(
   std::vector<uint8_t> bytes;
   long status = 0;
   std::string error;
-  if (!fetchUrl(uri, bytes, status, error)) {
+  if (!fetchUrl(uri, bytes, status, error, headers)) {
     completeFailed(coordinator, uri, "remote fetch failed (" + error + ")");
     return;
   }
@@ -240,9 +258,9 @@ void SevynImageManager::fetchRemote(
       std::make_shared<const sevyn::DecodedImage>(std::move(fresh));
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    cache_[uri] = decoded;
+    cache_[cacheKey(uri, headers)] = decoded;
   }
-  std::string cachePath = remoteCachePath(uri);
+  std::string cachePath = remoteCachePath(uri, headers);
   if (!cachePath.empty() && !writeCacheFile(cachePath, bytes)) {
     // Best-effort: the in-memory decode still completes the
     // coordinator, so the request succeeds — but the mount cannot
@@ -281,9 +299,9 @@ facebook::react::ImageRequest SevynImageManager::requestImage(
     using CacheStrategy = facebook::react::ImageSource::CacheStategy;
     bool reload = imageSource.cache == CacheStrategy::Reload;
     bool onlyIfCached = imageSource.cache == CacheStrategy::OnlyIfCached;
-    std::string cachePath = remoteCachePath(uri);
+    std::string cachePath = remoteCachePath(uri, imageSource.headers);
     if (!reload) {
-      if (auto decoded = cachedImage(uri)) {
+      if (auto decoded = cachedImage(cacheKey(uri, imageSource.headers))) {
         completeWithImage(coordinator, uri, decoded, cachePath);
         return request;
       }
@@ -294,7 +312,7 @@ facebook::react::ImageRequest SevynImageManager::requestImage(
               std::move(fromDisk));
           {
             std::lock_guard<std::mutex> lock(mutex_);
-            cache_[uri] = decoded;
+            cache_[cacheKey(uri, imageSource.headers)] = decoded;
           }
           completeWithImage(coordinator, uri, decoded, cachePath);
           return request;
@@ -328,9 +346,81 @@ facebook::react::ImageRequest SevynImageManager::requestImage(
                      "unavailable)");
       return request;
     }
-    std::thread([self, uri, coordinator] {
-      self->fetchRemote(uri, coordinator);
+    auto headers = imageSource.headers;
+    std::thread([self, uri, headers, coordinator] {
+      self->fetchRemote(uri, headers, coordinator);
     }).detach();
+    return request;
+  }
+
+  if (uri.rfind("data:", 0) == 0) {
+    // data:[<mime>][;base64],<payload> — decode inline, cache by URI.
+    std::string key = cacheKey(uri, imageSource.headers);
+    if (auto decoded = cachedImage(key)) {
+      completeWithImage(coordinator, uri, decoded, "");
+      return request;
+    }
+    size_t comma = uri.find(',');
+    if (comma == std::string::npos) {
+      completeFailed(coordinator, uri, "malformed data URI");
+      return request;
+    }
+    std::string meta = uri.substr(5, comma - 5);
+    std::string payload = uri.substr(comma + 1);
+    std::vector<uint8_t> bytes;
+    if (meta.find(";base64") != std::string::npos) {
+      static const std::string kB64 =
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      int val = 0, bits = -8;
+      for (char c : payload) {
+        if (c == '=')
+          break;
+        size_t at = kB64.find(c);
+        if (at == std::string::npos)
+          continue;
+        val = (val << 6) | (int)at;
+        bits += 6;
+        if (bits >= 0) {
+          bytes.push_back((uint8_t)((val >> bits) & 0xff));
+          bits -= 8;
+        }
+      }
+    } else {
+      for (size_t i = 0; i < payload.size(); i++) {
+        if (payload[i] == '%' && i + 2 < payload.size()) {
+          auto hex = [](char c) {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+          };
+          int hi = hex(payload[i + 1]), lo = hex(payload[i + 2]);
+          if (hi >= 0 && lo >= 0) {
+            bytes.push_back((uint8_t)(hi * 16 + lo));
+            i += 2;
+            continue;
+          }
+        }
+        bytes.push_back((uint8_t)payload[i]);
+      }
+    }
+    sevyn::DecodedImage fresh;
+    if (!sevyn::decodeImageBytes(bytes.data(), bytes.size(), fresh)) {
+      completeFailed(coordinator, uri, "data URI is not a PNG/JPEG/WebP");
+      return request;
+    }
+    auto decoded =
+        std::make_shared<const sevyn::DecodedImage>(std::move(fresh));
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cache_[key] = decoded;
+    }
+    // Paint path: write the bytes to the disk cache like a remote
+    // fetch, so the mount's image op can paint them.
+    std::string cachePath = remoteCachePath(uri, imageSource.headers);
+    if (!cachePath.empty())
+      writeCacheFile(cachePath, bytes);
+    completeWithImage(coordinator, uri, decoded, cachePath);
     return request;
   }
 

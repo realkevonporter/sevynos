@@ -23,6 +23,7 @@ import { View, Text, Pressable, BlurView } from "./host";
 import { Dock, type DockPosition } from "./Dock";
 import { applyMinimizedChanged, type MinimizedWindow } from "./minimized";
 import { Onboarding } from "./Onboarding";
+import { ToastOverlay } from "./ToastOverlay";
 import { AiButton } from "./AiButton";
 import { AiQuickAsk } from "./AiQuickAsk";
 import { APPS, MINI_PLAYER_APP_ID, type ShellApp } from "./apps";
@@ -2272,6 +2273,10 @@ export function Shell(): React.ReactElement {
               }}
             />
           ) : null}
+          <ToastOverlay
+            width={getSurfaceSizeSnapshot().width}
+            height={getSurfaceSizeSnapshot().height}
+          />
         </React.Fragment>
       ) : (
         <Onboarding

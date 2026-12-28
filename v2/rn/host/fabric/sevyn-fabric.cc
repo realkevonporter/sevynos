@@ -341,6 +341,7 @@ struct FabricRuntime::Impl {
   // bookkeeping (the verdict inside each probe is mutex-guarded).
   std::unordered_map<int, std::shared_ptr<ImageProbeState>> imageProbes;
   int nextImageProbeId = 1;
+  bool layoutRtl = false;
   // W6: the TextInput editing sessions (owned here; the delegate's
   // mount holds a second shared_ptr so it can render from them, and
   // the delegate's command handler routes JS commands back here).
@@ -1608,7 +1609,9 @@ FabricRuntime::FabricRuntime(
   // (button width > 300) failed even though the text rendered.
   constraints.minimumSize = Size{.width = (Float)width, .height = (Float)height};
   constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
-  constraints.layoutDirection = LayoutDirection::LeftToRight;
+  constraints.layoutDirection = impl_->layoutRtl
+      ? LayoutDirection::RightToLeft
+      : LayoutDirection::LeftToRight;
   LayoutContext layoutContext;
   layoutContext.pointScaleFactor = 1.0;
   impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
@@ -1966,7 +1969,7 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
               std::move(fn)));
     };
     setMethod(
-        "startImageProbe", 1,
+        "startImageProbe", 2,
         [impl = impl_.get()](
             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
             size_t count) {
@@ -1993,6 +1996,18 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
               ? facebook::react::ImageSource::Type::Remote
               : facebook::react::ImageSource::Type::Local;
           source.uri = uri;
+          if (count >= 2 && args[1].isObject()) {
+            jsi::Object headers = args[1].asObject(rt);
+            jsi::Array names = headers.getPropertyNames(rt);
+            for (size_t i = 0; i < names.size(rt); i++) {
+              std::string name =
+                  names.getValueAtIndex(rt, i).asString(rt).utf8(rt);
+              jsi::Value v = headers.getProperty(
+                  rt, jsi::PropNameID::forUtf8(rt, name));
+              if (v.isString())
+                source.headers.emplace_back(name, v.asString(rt).utf8(rt));
+            }
+          }
           auto request = impl->imageManager->requestImage(source, 1);
           probe->coordinator = request.getSharedObserverCoordinator();
           probe->coordinator->addObserver(
@@ -2956,7 +2971,9 @@ void FabricRuntime::resizeSurface(int width, int height) {
     LayoutConstraints constraints;
     constraints.minimumSize = Size{.width = (Float)width, .height = (Float)height};
     constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
-    constraints.layoutDirection = LayoutDirection::LeftToRight;
+    constraints.layoutDirection = impl_->layoutRtl
+        ? LayoutDirection::RightToLeft
+        : LayoutDirection::LeftToRight;
     LayoutContext layoutContext;
     layoutContext.pointScaleFactor = 1.0;
     impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
@@ -2965,6 +2982,14 @@ void FabricRuntime::resizeSurface(int width, int height) {
     // stays painted (the pre-fix behaviour) and the failure is logged.
     logLine("HOST Fabric resizeSurface %dx%d failed", width, height);
   }
+}
+
+void FabricRuntime::setLayoutDirectionRtl(bool rtl) {
+  if (!impl_ || impl_->layoutRtl == rtl)
+    return;
+  impl_->layoutRtl = rtl;
+  if (impl_->width > 0 && impl_->height > 0)
+    resizeSurface(impl_->width, impl_->height);
 }
 
 bool FabricRuntime::dispatchKey(
