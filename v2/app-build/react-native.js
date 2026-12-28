@@ -56,6 +56,11 @@ const rnCoreLib = require("./stubs/rn-core.js");
 const rnComplete = require("./stubs/rn-complete.js").createRnComplete({
   getColorScheme: () => Appearance.getColorScheme(),
 });
+// RN unstable virtual-collection exports (Track 4): shared
+// rn-virtual.js, byte-identical in both copies.
+const rnVirtual = require("./stubs/rn-virtual.js").createRnVirtual(React, {
+  getWindowSize: () => ({ width: windowWidth(), height: windowHeight() }),
+});
 
 // ---------------------------------------------------------------- AppRegistry
 const registered = new Map();
@@ -2413,6 +2418,13 @@ const exportsObj = {
   Systrace: rnComplete.Systrace,
   PushNotificationIOS: rnComplete.PushNotificationIOS,
   VirtualViewMode: rnComplete.VirtualViewMode,
+  unstable_VirtualArray: rnVirtual.VirtualArray,
+  unstable_createVirtualCollectionView: rnVirtual.createVirtualCollectionView,
+  unstable_VirtualColumn: rnVirtual.VirtualColumn,
+  unstable_VirtualColumnGenerator: rnVirtual.VirtualColumnGenerator,
+  unstable_VirtualRow: rnVirtual.VirtualRow,
+  unstable_getScrollParent: rnVirtual.getScrollParent,
+  unstable_DEFAULT_INITIAL_NUM_TO_RENDER: rnVirtual.DEFAULT_INITIAL_NUM_TO_RENDER,
   AccessibilityInfo,
   PanResponder,
   Easing,
