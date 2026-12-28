@@ -1,0 +1,496 @@
+"use strict";
+// RN conformance inventory (P0, 2026-12-27). Every vendored RN public
+// export and every native spec name MUST be classified here:
+//   real              — SevynOS-side implementation, semantics tested
+//   partial           — works for named subset; limits stated, P1-P3 owns rest
+//   loud-unsupported  — no real implementation; calls must fail loudly
+//                       (ERR_SEVYNOS_UNSUPPORTED), never silent success
+// Unclassified = CI failure (test-rn-inventory.js) and, for turbo
+// modules, getEnforcing throws / get returns null at runtime.
+// Identical copies: v2/app-build/stubs/ + v2/tokrah/shim/ (parity-tested).
+// Update this file in the same PR that changes any surface's status.
+const RN_EXPORTS = {
+  AccessibilityInfo: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  ActionSheetIOS: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  ActivityIndicator: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Alert: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Animated: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  AppRegistry: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  AppState: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  Appearance: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  AssetRegistry: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  BackHandler: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Button: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  Clipboard: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  DevMenu: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  DevSettings: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  DeviceEventEmitter: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  DeviceInfo: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  Dimensions: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  DrawerLayoutAndroid: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  DynamicColorIOS: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Easing: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  EventEmitter: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  FlatList: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  I18nManager: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Image: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  ImageBackground: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  InputAccessoryView: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  InteractionManager: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Keyboard: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  KeyboardAvoidingView: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  LayoutAnimation: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Linking: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  LogBox: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Modal: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  NativeAppEventEmitter: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  NativeComponentRegistry: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  NativeEventEmitter: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  NativeModules: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  Networking: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  PanResponder: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  PermissionsAndroid: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  PixelRatio: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  Platform: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  PlatformColor: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Pressable: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  ProgressBarAndroid: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  PushNotificationIOS: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  ReactNativeVersion: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  RefreshControl: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  RootTagContext: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  SafeAreaView: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  ScrollView: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  SectionList: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  Settings: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Share: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  StatusBar: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  StyleSheet: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  Switch: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Systrace: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  Text: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  TextInput: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  ToastAndroid: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  Touchable: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  TouchableHighlight: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  TouchableNativeFeedback: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  TouchableOpacity: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  TouchableWithoutFeedback: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  TurboModuleRegistry: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  UIManager: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  UTFSequence: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  Vibration: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  View: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  VirtualViewMode: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  VirtualizedList: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  VirtualizedSectionList: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  codegenNativeCommands: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  codegenNativeComponent: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+  },
+  experimental_LayoutConformance: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  findNodeHandle: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  processColor: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  registerCallableModule: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  requireNativeComponent: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  unstable_DEFAULT_INITIAL_NUM_TO_RENDER: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_VirtualArray: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_VirtualColumn: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_VirtualColumnGenerator: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_VirtualRow: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_createVirtualCollectionView: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_getScrollParent: {
+    status: "partial",
+    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+  },
+  unstable_NativeText: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  unstable_NativeView: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  unstable_TextAncestorContext: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  unstable_VirtualView: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  useAnimatedColor: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  useAnimatedValue: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  useAnimatedValueXY: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  useColorScheme: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  usePressability: {
+    status: "partial",
+    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+  },
+  useWindowDimensions: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+};
+
+const TURBO_SPECS = {
+  AppState: { status: "partial", limits: "active state only, no host event stream" },
+  Appearance: { status: "partial", limits: "light default + override; OS theme P2" },
+  CPUTimeCxx: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  Clipboard: { status: "real", limits: "host TextClipboard/Wayland selection" },
+  DevMenu: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  DevSettings: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  DeviceInfo: { status: "partial", limits: "Dimensions constants only" },
+  ExceptionsManager: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  FileReaderModule: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  ImageEditingManager: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  ImageLoader: { status: "partial", limits: "host image path; load events P1" },
+  ImageStoreManager: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  NativeAnimatedModule: { status: "real", limits: "host AnimatedModule passthrough" },
+  NativeDeviceInfo: {
+    status: "partial",
+    limits: "Dimensions constants only (alias of DeviceInfo)",
+  },
+  NativeDOMCxx: { status: "partial", limits: "host passthrough" },
+  NativeFantomCxx: { status: "loud-unsupported", limits: "test-only" },
+  NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only" },
+  NativeIdleCallbacksCxx: {
+    status: "partial",
+    limits: "setTimeout fallback, IdleDeadline shape",
+  },
+  NativeMicrotasksCxx: {
+    status: "partial",
+    limits: "setTimeout queueMicrotask fallback",
+  },
+  NativePerformanceCxx: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  NativePermissionsAndroid: { status: "partial", limits: "manifest grants" },
+  NativeReactNativeFeatureFlagsCxx: { status: "partial", limits: "two flags" },
+  Networking: { status: "partial", limits: "text fetch/XHR; binary P2" },
+  PermissionsAndroid: { status: "partial", limits: "manifest grants" },
+  PlatformConstants: {
+    status: "partial",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  SampleTurboModule: { status: "loud-unsupported", limits: "sample only" },
+  SegmentFetcher: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  SettingsManager: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  SevynMaps: { status: "partial", limits: "host maps module" },
+  SourceCode: {
+    status: "loud-unsupported",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  StatusBarManager: { status: "loud-unsupported", limits: "P2" },
+  ToastAndroid: { status: "loud-unsupported", limits: "P3" },
+  UIManager: {
+    status: "partial",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+  Vibration: { status: "loud-unsupported", limits: "P3" },
+  WebSocketModule: {
+    status: "real",
+    limits: "no real SevynOS implementation yet; calls fail loudly",
+  },
+};
+
+module.exports = { RN_EXPORTS, TURBO_SPECS };

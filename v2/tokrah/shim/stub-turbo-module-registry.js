@@ -273,9 +273,33 @@ function specialModule(name) {
   return null;
 }
 
-const { unknownModule } = require("./unsupported.js");
+const { unknownModule, unsupportedError } = require("./unsupported.js");
+const { TURBO_SPECS } = require("./rn-inventory.js");
+
+// P0 inventory gate at runtime: a turbo module nobody classified in
+// rn-inventory.js must not silently resolve to a proxy. get() follows
+// real RN semantics (null when absent); getEnforcing() throws, naming
+// the module and the registry to update. Classified partial/loud
+// modules keep the unknown-module proxy: property access is safe for
+// load-time enumeration, method calls reject loudly (money/auth throw).
+function classified(name) {
+  return Object.prototype.hasOwnProperty.call(TURBO_SPECS, name);
+}
 
 module.exports = {
-  get: (name) => hostModule(name) || specialModule(name) || unknownModule(name),
-  getEnforcing: (name) => hostModule(name) || specialModule(name) || unknownModule(name),
+  get: (name) =>
+    hostModule(name) ||
+    specialModule(name) ||
+    (classified(name) ? unknownModule(name) : null),
+  getEnforcing: (name) => {
+    const mod = hostModule(name) || specialModule(name);
+    if (mod) return mod;
+    if (classified(name)) return unknownModule(name);
+    throw unsupportedError(
+      "TurboModuleRegistry.getEnforcing('" +
+        name +
+        "') — unclassified turbo module; classify it in rn-inventory.js " +
+        "(real / partial / loud-unsupported) before use",
+    );
+  },
 };
