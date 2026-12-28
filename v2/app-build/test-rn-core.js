@@ -1157,7 +1157,170 @@ async function envSuite(label, file) {
   check(at("env Blob.stream"), !first.done && first.value.length === 5);
 }
 
+// ---- Track 3 turbo partials conformance: feature flags, idle,
+// microtasks, NativeDOM/SevynMaps validators, both rn-core copies.
+async function track3Suite() {
+  const vendor = path.join(__dirname, "..", "rn", "vendor", "react-native-0.88");
+  // Vendored flag defaults, parsed from the generated JS getters.
+  const flagsSrc = fs.readFileSync(
+    path.join(vendor, "src/private/featureflags/ReactNativeFeatureFlags.js"),
+    "utf8",
+  );
+  const vendoredDefaults = {};
+  for (const m of flagsSrc.matchAll(
+    /createNativeFlagGetter\('(\w+)', (true|false|[\d.]+)\)/g,
+  ))
+    vendoredDefaults[m[1]] =
+      m[2] === "true" ? true : m[2] === "false" ? false : Number(m[2]);
+  const specSrc = fs.readFileSync(
+    path.join(vendor, "src/private/featureflags/specs/NativeReactNativeFeatureFlags.js"),
+    "utf8",
+  );
+  const specFlags = [...specSrc.matchAll(/readonly (\w+)\?: \(\) => (boolean|number);/g)];
+  // Host C++ getter list must cover every spec flag except the one
+  // with no native implementation by design.
+  const fabricSrc = fs.readFileSync(
+    path.join(__dirname, "..", "rn", "host", "fabric", "sevyn-fabric.cc"),
+    "utf8",
+  );
+  const cppFlags = new Set(
+    [...fabricSrc.matchAll(/set(?:Bool|Double)Flag\("(\w+)"/g)].map((m) => m[1]),
+  );
+  check(
+    "track3: host C++ exposes 87 flag getters",
+    cppFlags.size === 87 &&
+      specFlags.every(
+        ([, name]) =>
+          cppFlags.has(name) || name === "commonTestFlagWithoutNativeImplementation",
+      ),
+  );
+  // Vendored NativeDOM Spec method list vs rn-core validator list.
+  const domSrc = fs.readFileSync(
+    path.join(vendor, "src/private/webapis/dom/nodes/specs/NativeDOM.js"),
+    "utf8",
+  );
+  const domSpec = domSrc.slice(
+    domSrc.indexOf("export interface Spec"),
+    domSrc.indexOf("export interface RefinedSpec"),
+  );
+  const domRequired = [...domSpec.matchAll(/readonly (\w+):/g)].map((m) => m[1]);
+  const domOptional = [...domSpec.matchAll(/readonly (\w+)\?:/g)].map((m) => m[1]);
+
+  for (const rel of ["stubs/rn-core.js", "../tokrah/shim/rn-core.js"]) {
+    const core = require(path.join(__dirname, rel));
+    const label = "track3 " + rel + ": ";
+    check(
+      label + "flag defaults table == vendored (88)",
+      Object.keys(core.FEATURE_FLAG_DEFAULTS).length === 88 &&
+        Object.entries(vendoredDefaults).every(
+          ([k, v]) => core.FEATURE_FLAG_DEFAULTS[k] === v,
+        ),
+    );
+    const flags = core.featureFlagsModule(null);
+    check(
+      label + "all 88 flag getters answer vendored defaults off-host",
+      specFlags.every(([, name, type]) => {
+        const expected =
+          name === "cxxNativeAnimatedEnabled" || name === "useSharedAnimatedBackend"
+            ? false
+            : vendoredDefaults[name];
+        return typeof flags[name]() === type && flags[name]() === expected;
+      }),
+    );
+    let liveAnimated = true;
+    const hostFlags = core.featureFlagsModule({
+      cxxNativeAnimatedEnabled: () => liveAnimated,
+      enableFabricLogs: () => true,
+      preparedTextCacheSize: () => "not-a-number",
+    });
+    liveAnimated = false;
+    check(
+      label + "host flag values win live, wrong type falls back",
+      hostFlags.cxxNativeAnimatedEnabled() === false &&
+        hostFlags.enableFabricLogs() === true &&
+        hostFlags.preparedTextCacheSize() === 200 &&
+        hostFlags.useSharedAnimatedBackend() === false,
+    );
+    check(
+      label + "DOM validator list == vendored Spec",
+      JSON.stringify([...core.NATIVE_DOM_METHODS].sort()) ===
+        JSON.stringify([...domRequired].sort()) &&
+        domOptional.sort().join() === "getElementById,linkRootNode",
+    );
+    const fullDom = {};
+    for (const m of core.NATIVE_DOM_METHODS) fullDom[m] = () => null;
+    check(
+      label + "DOM validator full/half/optional shapes",
+      core.validateNativeDOMModule(fullDom) === fullDom &&
+        core.validateNativeDOMModule({ getParentNode: () => null }) === null &&
+        core.validateNativeDOMModule({ ...fullDom, getElementById: 7 }) === null &&
+        core.validateNativeDOMModule(null) === null,
+    );
+    const fullMaps = {};
+    for (const m of core.SEVYN_MAPS_METHODS) fullMaps[m] = () => true;
+    check(
+      label + "Maps validator full/half shapes",
+      core.validateSevynMapsModule(fullMaps) === fullMaps &&
+        core.validateSevynMapsModule({ setCamera: () => true }) === null,
+    );
+    // Microtask ordering: before timers, FIFO, nested in same drain.
+    const micro = core.microtasksModule();
+    const order = [];
+    setTimeout(() => order.push("timer"), 0);
+    micro.queueMicrotask(() => {
+      order.push("micro1");
+      micro.queueMicrotask(() => order.push("micro3"));
+    });
+    micro.queueMicrotask(() => order.push("micro2"));
+    order.push("sync");
+    await sleep(20);
+    check(
+      label + "microtasks FIFO before timers, nested same drain",
+      JSON.stringify(order) ===
+        JSON.stringify(["sync", "micro1", "micro2", "micro3", "timer"]),
+    );
+    // Idle semantics: FIFO, cancel, timeout 0 never times out,
+    // elapsed timeout didTimeout + timeRemaining 0.
+    const idle = core.idleCallbacksModule();
+    const idleOrder = [];
+    idle.requestIdleCallback(() => idleOrder.push("a"));
+    const cancelled = idle.requestIdleCallback(() => idleOrder.push("b"));
+    idle.requestIdleCallback(
+      (d) => {
+        idleOrder.push("c");
+        check(
+          label + "idle timeout 0 didTimeout false, budget > 0",
+          d.didTimeout === false && d.timeRemaining() > 0 && d.timeRemaining() <= 50,
+        );
+      },
+      { timeout: 0 },
+    );
+    idle.cancelIdleCallback(cancelled);
+    idle.cancelIdleCallback(999999);
+    await sleep(20);
+    check(
+      label + "idle FIFO + cancel + unknown cancel no-op",
+      JSON.stringify(idleOrder) === JSON.stringify(["a", "c"]),
+    );
+    const timedOut = await new Promise((resolve) => {
+      // Block the macrotask queue past the 1ms timeout so execution
+      // starts after it elapsed (vendored C++ didTimeout rule).
+      idle.requestIdleCallback(resolve, { timeout: 1 });
+      const until = Date.now() + 15;
+      while (Date.now() < until) {}
+    });
+    check(
+      label + "idle elapsed timeout didTimeout, timeRemaining 0",
+      timedOut.didTimeout === true && timedOut.timeRemaining() === 0,
+    );
+    assert.throws(() => idle.requestIdleCallback(null), TypeError);
+    assert.throws(() => micro.queueMicrotask(null), TypeError);
+    passed += 2;
+  }
+}
+
 async function main() {
+  await track3Suite();
   await runSuite("app-build", appBuildRN);
   await runSuite("tokrah", tokrahRN);
   // Stub turbo registry (Metro surface) both copies.

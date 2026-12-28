@@ -542,21 +542,21 @@ const TURBO_SPECS = {
   },
   NativeDOMCxx: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: host NativeDOM JSI passthrough shape-validated; absent off-host (optional get null), no JS DOM implementation",
+      "host Meta NativeDOM passthrough, full Spec shape-validated (19 required + optional getElementById/linkRootNode); off-host optional get null per vendored contract, no JS DOM implementation",
   },
   NativeFantomCxx: { status: "loud-unsupported", limits: "test-only" },
   NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only" },
   NativeIdleCallbacksCxx: {
     status: "partial",
     limits:
-      "Track 3: requestIdleCallback/cancel with IdleDeadline shape and timeout; blocker: no host idle signal, runs next macrotask with 50ms budget",
+      "host Meta NativeIdleCallbacks on RuntimeScheduler idle queue (50ms deadline, didTimeout); off-host JS FIFO next-macrotask fallback with same deadline semantics — blocker: no idle signal off-host, runs even when busy",
   },
   NativeMicrotasksCxx: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: setTimeout(0) always, never delegates to global queueMicrotask (setUpTimers polyfills the global from this module — delegation recursed unboundedly, Tokrah build46 black window); blocker: macrotask ordering without host microtask queue",
+      "host Meta NativeMicrotasks (Hermes job queue); off-host captured native queueMicrotask/Promise channel, FIFO before timers, poison-guarded setTimeout degradation only when no native channel (never delegates to live global — build46 recursion)",
   },
   NativePerformanceCxx: {
     status: "partial",
@@ -570,9 +570,9 @@ const TURBO_SPECS = {
   },
   NativeReactNativeFeatureFlagsCxx: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: host flags passthrough; off-host cxxNativeAnimatedEnabled/useSharedAnimatedBackend answer, other flags absent so vendored JS defaults run",
+      "full 88-getter vendored surface: host live C++ values per-flag (87 getters; commonTestFlagWithoutNativeImplementation has no native impl by design) merged over conformance-tested vendored defaults table; animated flags live",
   },
   Networking: {
     status: "partial",
@@ -603,7 +603,7 @@ const TURBO_SPECS = {
   SevynMaps: {
     status: "partial",
     limits:
-      "Track 3: host maps commands module passthrough shape-validated; absent off-host loud proxy, no JS maps implementation",
+      "host maps commands module passthrough, full 6-method shape-validated; absent/half-built off-host loud proxy — blocker: no JS maps implementation (map sessions are host-only)",
   },
   SourceCode: {
     status: "real",

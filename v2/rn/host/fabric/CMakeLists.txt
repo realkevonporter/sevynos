@@ -481,6 +481,22 @@ add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/dom react_nativemodule_d
 # that diagnostic here — the same shape as rrc_native below.
 target_compile_options(react_nativemodule_dom PRIVATE
   -Wno-error=pessimizing-move)
+# NativeIdleCallbacks / NativeMicrotasks — Meta's real TurboModules
+# for requestIdleCallback (RuntimeScheduler idle queue) and
+# queueMicrotask (Hermes job queue). OBJECT targets (vendored
+# CMakeLists); their objects join the `fabric` aggregate below.
+# Placed after react_nativemodule_dom — all their link deps
+# (react_codegen_rncore, react_cxxreact, react_cxxstableapi,
+# react_renderer_runtimescheduler) already exist by here.
+add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/idlecallbacks react_nativemodule_idlecallbacks) # react_nativemodule_idlecallbacks
+add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/microtasks react_nativemodule_microtasks) # react_nativemodule_microtasks
+# Host accommodation: react/bridging/Convert.h:57 pessimizing-move,
+# instantiated by NativeIdleCallbacks.cpp via FBReactNativeSpecJSI.h
+# — same downgrade as react_nativemodule_dom above.
+target_compile_options(react_nativemodule_idlecallbacks PRIVATE
+  -Wno-error=pessimizing-move)
+target_compile_options(react_nativemodule_microtasks PRIVATE
+  -Wno-error=pessimizing-move)
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/intersection react_renderer_observers_intersection) # react_renderer_observers_intersection
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/mutation react_renderer_observers_mutation) # react_renderer_observers_mutation
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/resize react_renderer_observers_resize) # react_renderer_observers_resize
@@ -593,6 +609,8 @@ add_library(fabric STATIC
   $<TARGET_OBJECTS:react_bridging>
   $<TARGET_OBJECTS:react_nativemodule_core>
   $<TARGET_OBJECTS:react_nativemodule_dom>
+  $<TARGET_OBJECTS:react_nativemodule_idlecallbacks>
+  $<TARGET_OBJECTS:react_nativemodule_microtasks>
   $<TARGET_OBJECTS:react_renderer_observers_intersection>
   $<TARGET_OBJECTS:react_renderer_observers_mutation>
   $<TARGET_OBJECTS:react_renderer_observers_resize>

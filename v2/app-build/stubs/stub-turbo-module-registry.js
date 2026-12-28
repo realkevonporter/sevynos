@@ -32,9 +32,10 @@
 // module): the host returns Meta's real AnimatedModule as a JSI
 // HostObject (its methodMap_ IS the generated spec's method set, so
 // no shaping is needed — the object passes through as-is), and a
-// plain JSI object for NativeReactNativeFeatureFlagsCxx whose two
-// methods read the live C++ flags (every other flag falls back to its
-// JS default per createNativeFlagGetter). The AnimatedModule is
+// plain JSI object for NativeReactNativeFeatureFlagsCxx whose
+// methods read the live C++ flags (merged over the vendored
+// defaults table in specialModule, so the full 88-getter spec
+// surface answers). The AnimatedModule is
 // created lazily by the host on first use, after the Fabric runtime
 // exists; the flags module must exist by the time the bundle first
 // reads a flag (the JS getters cache on first read), which the host
@@ -82,11 +83,12 @@ function hostModule(name) {
       // Fix 2: Meta's real NativeDOM TurboModule, passed through
       // as-is — its JSI HostObject methods are the generated spec's
       // method set (getParentNode, getChildNodes, ...), so no
-      // shaping is needed. Validate the shape (the responder
-      // negotiation's entry point) so a half-built host falls back
-      // to the no-op Proxy instead of throwing at tap time.
-      if (typeof mod.getParentNode !== "function") return null;
-      return mod;
+      // shaping is needed. Validate the FULL spec shape (rn-core
+      // validateNativeDOMModule: every required Spec method, the
+      // optional getElementById/linkRootNode function-typed when
+      // present) so a half-built host falls back to the optional
+      // null instead of throwing at first DOM use.
+      return require("./rn-core.js").validateNativeDOMModule(mod);
     }
     if (name === "SevynMaps") {
       // Sevyn Maps S5: the host's commands TurboModule (setCamera /
@@ -95,26 +97,32 @@ function hostModule(name) {
       // validate the full shape so a half-built host falls back to
       // the no-op Proxy instead of throwing at first map use. The
       // sevyn-map-view wrapper shape-checks again on its side.
+      return require("./rn-core.js").validateSevynMapsModule(mod);
+    }
+    if (name === "NativeReactNativeFeatureFlagsCxx") {
+      // Not passed through raw: specialModule merges the host's
+      // live C++ getters over the full vendored defaults table
+      // (rn-core featureFlagsModule), so all 88 spec getters answer
+      // even when the host object carries only a subset.
+      return null;
+    }
+    if (name === "NativeIdleCallbacksCxx") {
+      // Meta's real NativeIdleCallbacks (RuntimeScheduler idle
+      // queue), passed through as-is when the full spec shape is
+      // present; otherwise the rn-core JS fallback in
+      // specialModule answers.
       if (
-        typeof mod.setCamera !== "function" ||
-        typeof mod.setMarkers !== "function" ||
-        typeof mod.setRoute !== "function" ||
-        typeof mod.getCamera !== "function" ||
-        typeof mod.coordinateForPoint !== "function" ||
-        typeof mod.pointForCoordinate !== "function"
+        typeof mod.requestIdleCallback !== "function" ||
+        typeof mod.cancelIdleCallback !== "function"
       )
         return null;
       return mod;
     }
-    if (name === "NativeReactNativeFeatureFlagsCxx") {
-      // W5: the flags object, passed through as-is — the two methods
-      // W5 flips must be functions; every other flag falls back to its
-      // JS default when absent.
-      if (
-        typeof mod.cxxNativeAnimatedEnabled !== "function" ||
-        typeof mod.useSharedAnimatedBackend !== "function"
-      )
-        return null;
+    if (name === "NativeMicrotasksCxx") {
+      // Meta's real NativeMicrotasks (Hermes job queue via
+      // runtime.queueMicrotask), passed through as-is; otherwise
+      // the rn-core captured-native-channel fallback answers.
+      if (typeof mod.queueMicrotask !== "function") return null;
       return mod;
     }
     if (name === "ImageLoader") {
@@ -191,53 +199,16 @@ function hostModule(name) {
   }
 }
 
-// Microtask / idle-callback specs (Tokrah launch, throw #6): in
-// bridgeless mode setUpTimers polyfills the globals from the native
-// specs — `queueMicrotask` from NativeMicrotasksCxx.queueMicrotask
-// and `setImmediate` from immediateShim, which itself delegates to
-// global.queueMicrotask — and the scheduler captures that setImmediate
-// at load. The SevynOS host provides NO native microtask queue, so the
-// generic no-op Proxy below resolves queueMicrotask to a bare function
-// that silently drops its callback: the scheduler's scheduled work
-// never flushes, the reconciler never creates a host node, and the
-// bundle loads clean but presents nothing (presents: 0, createNode: 0
-// — proven by probe, 2026-12-09). These two modules therefore get a
-// REAL implementation here, in JS, instead of the no-op Proxy:
-//   - queueMicrotask is a setTimeout(0) fallback — NOT the vendored
-//     promise-based polyfill. The bundle's global Promise is the
-//     `promise/setimmediate` polyfill (vendored Libraries/Promise.js),
-//     which schedules its own `.then` callbacks through the SHIMMED
-//     setImmediate; a promise-based queueMicrotask therefore recurses
-//     synchronously (queueMicrotask -> Promise.then -> setImmediate ->
-//     queueMicrotask -> ...) to a stack overflow — proven by build6.
-//     setTimeout is the one timer setUpTimers never replaces in
-//     bridgeless mode, so it is the safe async boundary on both
-//     Hermes and Node. A macrotask instead of a microtask demotes
-//     React's microtask batching (RN$enableMicrotasksInReact) by one
-//     tick — correct, just later. A throwing callback is re-reported
-//     via a second setTimeout so it is never swallowed.
-//   - requestIdleCallback/cancelIdleCallback (NativeIdleCallbacksCxx)
-//     are the same class of silent drop — setUpTimers polyfills the
-//     globals from this spec too — so they get a setTimeout-based
-//     fallback with the spec's IdleDeadline shape instead of a bare
-//     rejection. The scheduler does not use them; this only stops a
-//     future caller from silently never firing.
-function realQueueMicrotask(callback) {
-  if (typeof callback !== "function") {
-    throw new TypeError("The argument to queueMicrotask must be a function.");
-  }
-  setTimeout(() => {
-    try {
-      callback();
-    } catch (error) {
-      // Report the exception until the next tick.
-      setTimeout(() => {
-        throw error;
-      }, 0);
-    }
-  }, 0);
-}
-
+// Microtask / idle-callback specs: on the host, Meta's real
+// NativeMicrotasks / NativeIdleCallbacks pass through hostModule
+// above (Hermes job queue / RuntimeScheduler idle queue). Off-host
+// the rn-core JS modules answer from specialModule — captured
+// native microtask channel with poison-guarded setTimeout
+// degradation (never delegate to the live global queueMicrotask:
+// setUpTimers replaces it with this module's own function, the
+// Tokrah build46 black-window recursion), and a FIFO idle queue
+// with the vendored 50ms deadline semantics. The full rationale
+// lives with the implementations in rn-core.js.
 // KeyboardObserver (Settings crash, 2026-12-27): the vendored
 // Keyboard module constructs `new NativeEventEmitter(
 // Platform.OS !== 'ios' ? null : NativeKeyboardObserver)` at load
@@ -1539,12 +1510,6 @@ function specialModule(name) {
     if (!keyboardObserverModule) keyboardObserverModule = makeKeyboardObserverModule();
     return keyboardObserverModule;
   }
-  if (name === "NativeMicrotasksCxx") {
-    const mod = { queueMicrotask: realQueueMicrotask };
-    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
-    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
-    return mod;
-  }
   if (name === "AppState") {
     if (!p1AppStateModule) p1AppStateModule = makeAppStateModule();
     return p1AppStateModule;
@@ -1648,23 +1613,6 @@ function specialModule(name) {
   if (name === "LinkingManager") {
     if (!p1LinkingModule) p1LinkingModule = makeLinkingManagerModule();
     return p1LinkingModule;
-  }
-  if (name === "NativeIdleCallbacksCxx") {
-    const mod = {
-      requestIdleCallback: (callback, options) => {
-        const timeout =
-          options && typeof options.timeout === "number" ? options.timeout : 50;
-        return setTimeout(
-          () =>
-            callback({ didTimeout: false, timeRemaining: () => Math.max(0, timeout) }),
-          0,
-        );
-      },
-      cancelIdleCallback: (handle) => clearTimeout(handle),
-    };
-    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
-    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
-    return mod;
   }
   return null;
 }

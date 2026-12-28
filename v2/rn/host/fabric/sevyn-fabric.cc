@@ -41,6 +41,8 @@
 #include <react/featureflags/ReactNativeFeatureFlags.h>
 #include <react/featureflags/ReactNativeFeatureFlagsDefaults.h>
 #include <react/nativemodule/dom/NativeDOM.h>
+#include <react/nativemodule/idlecallbacks/NativeIdleCallbacks.h>
+#include <react/nativemodule/microtasks/NativeMicrotasks.h>
 #include <react/renderer/animated/AnimatedModule.h>
 #include <react/renderer/animated/NativeAnimatedNodesManagerProvider.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProvider.h>
@@ -506,6 +508,17 @@ struct FabricRuntime::Impl {
   // this module the stub registry answered with a no-op Proxy and a
   // Pressable tapped on a child View never fired onPress.
   std::shared_ptr<facebook::react::NativeDOM> nativeDOM;
+  // Meta's real NativeIdleCallbacks / NativeMicrotasks TurboModules
+  // (created lazily on first Sevyn.getTurboModule; one per runtime).
+  // Idle callbacks schedule on the RuntimeScheduler idle queue
+  // (RuntimeSchedulerBinding is installed in the constructor);
+  // microtasks enqueue on the Hermes job queue via
+  // runtime.queueMicrotask, drained by the Modern RuntimeScheduler
+  // after each task. Without these the JS fallback ran idle
+  // callbacks on the next macrotask and demoted microtasks to
+  // setTimeout(0) ordering.
+  std::shared_ptr<facebook::react::NativeIdleCallbacks> nativeIdleCallbacks;
+  std::shared_ptr<facebook::react::NativeMicrotasks> nativeMicrotasks;
   bool surfaceRegistered = false;
   bool surfaceStarted = false;
   int width = 0;
@@ -1828,35 +1841,160 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
     }
     return facebook::jsi::Object::createFromHostObject(runtime, impl_->nativeDOM);
   }
+  if (name == "NativeIdleCallbacksCxx") {
+    // Meta's real NativeIdleCallbacks: requestIdleCallback
+    // schedules on the RuntimeScheduler idle queue with the
+    // vendored 50ms per-callback deadline and didTimeout from the
+    // caller's timeout; cancelIdleCallback cancels the task.
+    // Created lazily on first use, one per runtime.
+    if (!impl_->nativeIdleCallbacks) {
+      auto jsInvoker = std::make_shared<SevynCallInvoker>(impl_->runtimeScheduler);
+      impl_->nativeIdleCallbacks =
+          std::make_shared<NativeIdleCallbacks>(jsInvoker);
+      TurboModuleWithJSIBindings::installJSIBindings(
+          impl_->nativeIdleCallbacks, runtime);
+      logLine("SEVYN_FABRIC NativeIdleCallbacks created");
+    }
+    return facebook::jsi::Object::createFromHostObject(
+        runtime, impl_->nativeIdleCallbacks);
+  }
+  if (name == "NativeMicrotasksCxx") {
+    // Meta's real NativeMicrotasks: queueMicrotask enqueues on the
+    // Hermes job queue (runtime.queueMicrotask); the Modern
+    // RuntimeScheduler drains microtasks after each task, so React
+    // batching (RN$enableMicrotasksInReact) runs before timers —
+    // not demoted to the JS fallback's macrotask. Created lazily
+    // on first use, one per runtime.
+    if (!impl_->nativeMicrotasks) {
+      auto jsInvoker = std::make_shared<SevynCallInvoker>(impl_->runtimeScheduler);
+      impl_->nativeMicrotasks = std::make_shared<NativeMicrotasks>(jsInvoker);
+      TurboModuleWithJSIBindings::installJSIBindings(
+          impl_->nativeMicrotasks, runtime);
+      logLine("SEVYN_FABRIC NativeMicrotasks created");
+    }
+    return facebook::jsi::Object::createFromHostObject(
+        runtime, impl_->nativeMicrotasks);
+  }
   if (name == "NativeReactNativeFeatureFlagsCxx") {
-    // A plain JSI object, not the generated spec class: the JS flag
-    // getters (createNativeFlagGetter) call
-    // NativeReactNativeFeatureFlags?.[configName]?.() lazily and fall
-    // back to the JS default for any missing method — so only the two
-    // flags W5 flips need methods, and they read the live C++ values.
+    // A plain JSI object, not the generated spec class: every flag
+    // with a C++ getter (87 of the 88 spec getters;
+    // commonTestFlagWithoutNativeImplementation has no native
+    // implementation by design and answers its JS default in the
+    // rn-core merge) reads the live ReactNativeFeatureFlags value
+    // — SevynFeatureFlagsProvider's flips included. The getter
+    // list is generated from the vendored
+    // ReactNativeFeatureFlags.h and conformance-checked against
+    // the vendored JS defaults in test-rn-core.js.
     facebook::jsi::Object flags(runtime);
-    flags.setProperty(
-        runtime, "cxxNativeAnimatedEnabled",
-        facebook::jsi::Function::createFromHostFunction(
-            runtime,
-            facebook::jsi::PropNameID::forAscii(runtime, "cxxNativeAnimatedEnabled"),
-            0,
-            [](facebook::jsi::Runtime&, const facebook::jsi::Value&,
-               const facebook::jsi::Value*, size_t) {
-              return facebook::jsi::Value(
-                  ReactNativeFeatureFlags::cxxNativeAnimatedEnabled());
-            }));
-    flags.setProperty(
-        runtime, "useSharedAnimatedBackend",
-        facebook::jsi::Function::createFromHostFunction(
-            runtime,
-            facebook::jsi::PropNameID::forAscii(runtime, "useSharedAnimatedBackend"),
-            0,
-            [](facebook::jsi::Runtime&, const facebook::jsi::Value&,
-               const facebook::jsi::Value*, size_t) {
-              return facebook::jsi::Value(
-                  ReactNativeFeatureFlags::useSharedAnimatedBackend());
-            }));
+    auto setBoolFlag = [&](const char* flagName, bool (*getter)()) {
+      flags.setProperty(
+          runtime, flagName,
+          facebook::jsi::Function::createFromHostFunction(
+              runtime,
+              facebook::jsi::PropNameID::forAscii(runtime, flagName), 0,
+              [getter](facebook::jsi::Runtime&, const facebook::jsi::Value&,
+                       const facebook::jsi::Value*, size_t) {
+                return facebook::jsi::Value(getter());
+              }));
+    };
+    auto setDoubleFlag = [&](const char* flagName, double (*getter)()) {
+      flags.setProperty(
+          runtime, flagName,
+          facebook::jsi::Function::createFromHostFunction(
+              runtime,
+              facebook::jsi::PropNameID::forAscii(runtime, flagName), 0,
+              [getter](facebook::jsi::Runtime&, const facebook::jsi::Value&,
+                       const facebook::jsi::Value*, size_t) {
+                return facebook::jsi::Value(getter());
+              }));
+    };
+    setBoolFlag("commonTestFlag", &ReactNativeFeatureFlags::commonTestFlag);
+    setBoolFlag("cdpInteractionMetricsEnabled", &ReactNativeFeatureFlags::cdpInteractionMetricsEnabled);
+    setBoolFlag("cxxNativeAnimatedEnabled", &ReactNativeFeatureFlags::cxxNativeAnimatedEnabled);
+    setBoolFlag("defaultTextToOverflowHidden", &ReactNativeFeatureFlags::defaultTextToOverflowHidden);
+    setBoolFlag("disableEarlyViewCommandExecution", &ReactNativeFeatureFlags::disableEarlyViewCommandExecution);
+    setBoolFlag("disableImageViewPreallocationAndroid", &ReactNativeFeatureFlags::disableImageViewPreallocationAndroid);
+    setBoolFlag("disableMountItemReorderingAndroid", &ReactNativeFeatureFlags::disableMountItemReorderingAndroid);
+    setBoolFlag("disableSubviewClippingAndroid", &ReactNativeFeatureFlags::disableSubviewClippingAndroid);
+    setBoolFlag("disableTextLayoutManagerCacheAndroid", &ReactNativeFeatureFlags::disableTextLayoutManagerCacheAndroid);
+    setBoolFlag("disableViewPreallocationAndroid", &ReactNativeFeatureFlags::disableViewPreallocationAndroid);
+    setBoolFlag("enableAccessibilityOrder", &ReactNativeFeatureFlags::enableAccessibilityOrder);
+    setBoolFlag("enableAccumulatedUpdatesInRawPropsAndroid", &ReactNativeFeatureFlags::enableAccumulatedUpdatesInRawPropsAndroid);
+    setBoolFlag("enableAndroidTextMeasurementOptimizations", &ReactNativeFeatureFlags::enableAndroidTextMeasurementOptimizations);
+    setBoolFlag("enableBridgelessArchitecture", &ReactNativeFeatureFlags::enableBridgelessArchitecture);
+    setBoolFlag("enableBufferedCallInvoker", &ReactNativeFeatureFlags::enableBufferedCallInvoker);
+    setBoolFlag("enableCppPropsIteratorSetter", &ReactNativeFeatureFlags::enableCppPropsIteratorSetter);
+    setBoolFlag("enableCustomFocusSearchOnClippedElementsAndroid", &ReactNativeFeatureFlags::enableCustomFocusSearchOnClippedElementsAndroid);
+    setBoolFlag("enableDestroyShadowTreeRevisionAsync", &ReactNativeFeatureFlags::enableDestroyShadowTreeRevisionAsync);
+    setBoolFlag("enableDoubleMeasurementFixAndroid", &ReactNativeFeatureFlags::enableDoubleMeasurementFixAndroid);
+    setBoolFlag("enableEagerRootViewAttachment", &ReactNativeFeatureFlags::enableEagerRootViewAttachment);
+    setBoolFlag("enableExclusivePropsUpdateAndroid", &ReactNativeFeatureFlags::enableExclusivePropsUpdateAndroid);
+    setBoolFlag("enableFabricCommitBranching", &ReactNativeFeatureFlags::enableFabricCommitBranching);
+    setBoolFlag("enableFabricLogs", &ReactNativeFeatureFlags::enableFabricLogs);
+    setBoolFlag("enableFlexboxAutoMinSizeInStrictMode", &ReactNativeFeatureFlags::enableFlexboxAutoMinSizeInStrictMode);
+    setBoolFlag("enableFontScaleChangesUpdatingLayout", &ReactNativeFeatureFlags::enableFontScaleChangesUpdatingLayout);
+    setBoolFlag("enableIOSCompressedTextFrameAdjustment", &ReactNativeFeatureFlags::enableIOSCompressedTextFrameAdjustment);
+    setBoolFlag("enableIOSTextBaselineOffsetPerLine", &ReactNativeFeatureFlags::enableIOSTextBaselineOffsetPerLine);
+    setBoolFlag("enableIOSViewClipToPaddingBox", &ReactNativeFeatureFlags::enableIOSViewClipToPaddingBox);
+    setBoolFlag("enableImagePrefetchingAndroid", &ReactNativeFeatureFlags::enableImagePrefetchingAndroid);
+    setBoolFlag("enableImageTransparentTintColor", &ReactNativeFeatureFlags::enableImageTransparentTintColor);
+    setBoolFlag("enableImmediateUpdateModeForContentOffsetChanges", &ReactNativeFeatureFlags::enableImmediateUpdateModeForContentOffsetChanges);
+    setBoolFlag("enableImperativeEvents", &ReactNativeFeatureFlags::enableImperativeEvents);
+    setBoolFlag("enableImperativeFocus", &ReactNativeFeatureFlags::enableImperativeFocus);
+    setBoolFlag("enableInteropViewManagerClassLookUpOptimizationIOS", &ReactNativeFeatureFlags::enableInteropViewManagerClassLookUpOptimizationIOS);
+    setBoolFlag("enableIntersectionObserverByDefault", &ReactNativeFeatureFlags::enableIntersectionObserverByDefault);
+    setBoolFlag("enableKeyEvents", &ReactNativeFeatureFlags::enableKeyEvents);
+    setBoolFlag("enableLayoutAnimationsOnAndroid", &ReactNativeFeatureFlags::enableLayoutAnimationsOnAndroid);
+    setBoolFlag("enableLayoutAnimationsOnIOS", &ReactNativeFeatureFlags::enableLayoutAnimationsOnIOS);
+    setBoolFlag("enableModuleArgumentNSNullConversionIOS", &ReactNativeFeatureFlags::enableModuleArgumentNSNullConversionIOS);
+    setBoolFlag("enableMountingCoordinatorPullModelAndroid", &ReactNativeFeatureFlags::enableMountingCoordinatorPullModelAndroid);
+    setBoolFlag("enableMutationObserverByDefault", &ReactNativeFeatureFlags::enableMutationObserverByDefault);
+    setBoolFlag("enableNativeCSSParsing", &ReactNativeFeatureFlags::enableNativeCSSParsing);
+    setBoolFlag("enablePreparedTextLayout", &ReactNativeFeatureFlags::enablePreparedTextLayout);
+    setBoolFlag("enablePropsUpdateReconciliationAndroid", &ReactNativeFeatureFlags::enablePropsUpdateReconciliationAndroid);
+    setBoolFlag("enableResizeObserverByDefault", &ReactNativeFeatureFlags::enableResizeObserverByDefault);
+    setBoolFlag("enableSwiftUIBasedFilters", &ReactNativeFeatureFlags::enableSwiftUIBasedFilters);
+    setBoolFlag("enableViewCulling", &ReactNativeFeatureFlags::enableViewCulling);
+    setBoolFlag("enableViewRecycling", &ReactNativeFeatureFlags::enableViewRecycling);
+    setBoolFlag("enableViewRecyclingForImage", &ReactNativeFeatureFlags::enableViewRecyclingForImage);
+    setBoolFlag("enableViewRecyclingForScrollView", &ReactNativeFeatureFlags::enableViewRecyclingForScrollView);
+    setBoolFlag("enableViewRecyclingForText", &ReactNativeFeatureFlags::enableViewRecyclingForText);
+    setBoolFlag("enableViewRecyclingForView", &ReactNativeFeatureFlags::enableViewRecyclingForView);
+    setBoolFlag("enableVirtualViewContainerStateExperimental", &ReactNativeFeatureFlags::enableVirtualViewContainerStateExperimental);
+    setBoolFlag("fixDifferentiatorParentTagForUnflattenCase", &ReactNativeFeatureFlags::fixDifferentiatorParentTagForUnflattenCase);
+    setBoolFlag("fixMappingOfEventPrioritiesBetweenFabricAndReact", &ReactNativeFeatureFlags::fixMappingOfEventPrioritiesBetweenFabricAndReact);
+    setBoolFlag("fixYogaFlexBasisFitContentInMainAxis", &ReactNativeFeatureFlags::fixYogaFlexBasisFitContentInMainAxis);
+    setBoolFlag("fuseboxAssertSingleHostState", &ReactNativeFeatureFlags::fuseboxAssertSingleHostState);
+    setBoolFlag("fuseboxEnabledRelease", &ReactNativeFeatureFlags::fuseboxEnabledRelease);
+    setBoolFlag("fuseboxFrameRecordingEnabled", &ReactNativeFeatureFlags::fuseboxFrameRecordingEnabled);
+    setBoolFlag("fuseboxScreenshotCaptureEnabled", &ReactNativeFeatureFlags::fuseboxScreenshotCaptureEnabled);
+    setBoolFlag("fuseboxWebSocketEventsEnabled", &ReactNativeFeatureFlags::fuseboxWebSocketEventsEnabled);
+    setBoolFlag("optimizedAnimatedPropUpdates", &ReactNativeFeatureFlags::optimizedAnimatedPropUpdates);
+    setBoolFlag("overrideBySynchronousMountPropsAtMountingAndroid", &ReactNativeFeatureFlags::overrideBySynchronousMountPropsAtMountingAndroid);
+    setBoolFlag("perfIssuesEnabled", &ReactNativeFeatureFlags::perfIssuesEnabled);
+    setBoolFlag("perfMonitorV2Enabled", &ReactNativeFeatureFlags::perfMonitorV2Enabled);
+    setDoubleFlag("preparedTextCacheSize", &ReactNativeFeatureFlags::preparedTextCacheSize);
+    setBoolFlag("preventShadowTreeCommitExhaustion", &ReactNativeFeatureFlags::preventShadowTreeCommitExhaustion);
+    setBoolFlag("redBoxV2Android", &ReactNativeFeatureFlags::redBoxV2Android);
+    setBoolFlag("redBoxV2IOS", &ReactNativeFeatureFlags::redBoxV2IOS);
+    setBoolFlag("shouldPressibilityUseW3CPointerEventsForHover", &ReactNativeFeatureFlags::shouldPressibilityUseW3CPointerEventsForHover);
+    setBoolFlag("shouldTriggerResponderTransferOnScrollAndroid", &ReactNativeFeatureFlags::shouldTriggerResponderTransferOnScrollAndroid);
+    setBoolFlag("skipActivityIdentityAssertionOnHostPause", &ReactNativeFeatureFlags::skipActivityIdentityAssertionOnHostPause);
+    setBoolFlag("syncAndroidClipBoundsWithOverflow", &ReactNativeFeatureFlags::syncAndroidClipBoundsWithOverflow);
+    setBoolFlag("traceTurboModulePromiseRejectionsOnAndroid", &ReactNativeFeatureFlags::traceTurboModulePromiseRejectionsOnAndroid);
+    setBoolFlag("updateRuntimeShadowNodeReferencesOnCommit", &ReactNativeFeatureFlags::updateRuntimeShadowNodeReferencesOnCommit);
+    setBoolFlag("updateRuntimeShadowNodeReferencesOnCommitThread", &ReactNativeFeatureFlags::updateRuntimeShadowNodeReferencesOnCommitThread);
+    setBoolFlag("useAlwaysAvailableJSErrorHandling", &ReactNativeFeatureFlags::useAlwaysAvailableJSErrorHandling);
+    setBoolFlag("useFabricInterop", &ReactNativeFeatureFlags::useFabricInterop);
+    setBoolFlag("useNativeViewConfigsInBridgelessMode", &ReactNativeFeatureFlags::useNativeViewConfigsInBridgelessMode);
+    setBoolFlag("useNestedScrollViewAndroid", &ReactNativeFeatureFlags::useNestedScrollViewAndroid);
+    setBoolFlag("useSharedAnimatedBackend", &ReactNativeFeatureFlags::useSharedAnimatedBackend);
+    setBoolFlag("useTraitHiddenOnAndroid", &ReactNativeFeatureFlags::useTraitHiddenOnAndroid);
+    setBoolFlag("useTurboModuleInterop", &ReactNativeFeatureFlags::useTurboModuleInterop);
+    setDoubleFlag("viewCullingOutsetRatio", &ReactNativeFeatureFlags::viewCullingOutsetRatio);
+    setBoolFlag("viewTransitionEnabled", &ReactNativeFeatureFlags::viewTransitionEnabled);
+    setBoolFlag("viewTransitionUseHardwareBitmapAndroid", &ReactNativeFeatureFlags::viewTransitionUseHardwareBitmapAndroid);
+    setDoubleFlag("virtualViewPrerenderRatio", &ReactNativeFeatureFlags::virtualViewPrerenderRatio);
     return facebook::jsi::Value(runtime, std::move(flags));
   }
   if (name == "SevynMaps") {

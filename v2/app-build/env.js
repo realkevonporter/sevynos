@@ -118,8 +118,22 @@
       else if (typeof clearTimeout === "function") clearTimeout(id);
     };
   }
+  // Capture the native Promise before any polyfill can replace it:
+  // rn-core's NativeMicrotasksCxx fallback drains its queue through
+  // this constructor for real microtask ordering. The shim below is
+  // marked so rn-core never mistakes it for a native channel (it
+  // closes over the live global Promise, which the
+  // promise/setimmediate polyfill would route back through
+  // setImmediate -> global queueMicrotask — the Tokrah build46
+  // black-window recursion).
+  if (typeof Promise === "function" && !globalThis.__sevynNativePromise) {
+    globalThis.__sevynNativePromise = Promise;
+  }
   if (typeof queueMicrotask === "undefined") {
-    globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
+    const sevynQueueMicrotaskShim = (fn) =>
+      globalThis.__sevynNativePromise.resolve().then(fn);
+    sevynQueueMicrotaskShim.__sevynQueueMicrotaskShim = true;
+    globalThis.queueMicrotask = sevynQueueMicrotaskShim;
   }
   if (typeof requestAnimationFrame === "undefined") {
     globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 16);
