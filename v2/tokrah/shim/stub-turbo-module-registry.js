@@ -189,6 +189,130 @@ function androidPermissionGranted(permission) {
   }
 }
 
+// KeyboardObserver (Settings crash, 2026-12-27): the vendored
+// Keyboard module constructs `new NativeEventEmitter(
+// Platform.OS !== 'ios' ? null : NativeKeyboardObserver)` at load
+// (ScrollView imports Keyboard, Settings imports ScrollView), and
+// Metro bundles with platform 'ios', so a null module throws
+// "`new NativeEventEmitter()` requires a non-null argument" before
+// Settings renders. P0 made get() return null for this spec because
+// the inventory gate only enumerated getEnforcing specs and
+// KeyboardObserver (a get spec) was unclassified. The real fix is a
+// real module, not a proxy: the spec is only addListener(eventName)
+// / removeListeners(count) — the RCTEventEmitter counting surface.
+// Listener events are driven by polling the host keyboard signal
+// (Sevyn.keyboardVisible / keyboardHeight / keyboardMetrics, the
+// same signal the P2 reconciler Keyboard polls) and emitting on
+// RCTDeviceEventEmitter, which is where vendored NativeEventEmitter
+// subscribes. The host publishes no will-show/will-hide phase, so
+// Will fires immediately before Did with the same metrics (labelled
+// approximation, same as P2). Off-host: never visible, no events
+// fabricated. Singleton: every get() returns the same module so
+// listener counts agree across importers.
+let keyboardObserverModule = null;
+function makeKeyboardObserverModule() {
+  let listenerCount = 0;
+  let timer = null;
+  let trackedVisible = false;
+  let trackedHeight = 0;
+  function host() {
+    try {
+      return globalThis.Sevyn || null;
+    } catch {
+      return null;
+    }
+  }
+  function metrics() {
+    const h = host();
+    if (!h) return null;
+    const width = typeof h.width === "number" && h.width > 0 ? h.width : 800;
+    const height = typeof h.height === "number" && h.height > 0 ? h.height : 500;
+    const raw = h.keyboardMetrics;
+    if (raw && typeof raw === "object" && typeof raw.height === "number") {
+      return {
+        height: raw.height,
+        width: typeof raw.width === "number" && raw.width > 0 ? raw.width : width,
+        screenX: typeof raw.screenX === "number" ? raw.screenX : 0,
+        screenY: typeof raw.screenY === "number" ? raw.screenY : height - raw.height,
+      };
+    }
+    if (typeof h.keyboardHeight === "number" && h.keyboardHeight > 0) {
+      return {
+        height: h.keyboardHeight,
+        width,
+        screenX: 0,
+        screenY: height - h.keyboardHeight,
+      };
+    }
+    return null;
+  }
+  function visible() {
+    const h = host();
+    if (!h) return false;
+    if (typeof h.keyboardVisible === "boolean") return h.keyboardVisible;
+    return !!metrics();
+  }
+  function emit(type, coords) {
+    const emitter = globalThis.__rctDeviceEventEmitter;
+    if (!emitter || typeof emitter.emit !== "function") return;
+    const end = coords || {
+      height: 0,
+      width: 800,
+      screenX: 0,
+      screenY: 500,
+    };
+    emitter.emit(type, {
+      duration: 0,
+      easing: "keyboard",
+      startCoordinates: end,
+      endCoordinates: end,
+      isEventFromThisApp: true,
+    });
+  }
+  function poll() {
+    const nowVisible = visible();
+    const nowMetrics = nowVisible ? metrics() : null;
+    if (nowVisible !== trackedVisible) {
+      trackedVisible = nowVisible;
+      trackedHeight = nowVisible && nowMetrics ? nowMetrics.height : 0;
+      if (nowVisible) {
+        emit("keyboardWillShow", nowMetrics);
+        emit("keyboardDidShow", nowMetrics);
+      } else {
+        emit("keyboardWillHide", null);
+        emit("keyboardDidHide", null);
+      }
+    } else if (nowVisible && nowMetrics && nowMetrics.height !== trackedHeight) {
+      trackedHeight = nowMetrics.height;
+      emit("keyboardDidShow", nowMetrics);
+    }
+  }
+  const mod = {
+    addListener: () => {
+      listenerCount++;
+      if (listenerCount === 1 && typeof setInterval === "function") {
+        trackedVisible = visible();
+        const m = trackedVisible ? metrics() : null;
+        trackedHeight = m ? m.height : 0;
+        timer = setInterval(poll, 250);
+        if (timer && typeof timer.unref === "function") timer.unref();
+      }
+    },
+    removeListeners: (count) => {
+      const n = typeof count === "number" && count > 0 ? count : 1;
+      listenerCount = Math.max(0, listenerCount - n);
+      if (listenerCount === 0 && timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    },
+    getConstants: () => ({}),
+  };
+  Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+  Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+  return mod;
+}
+
 function specialModule(name) {
   if (name === "PermissionsAndroid" || name === "NativePermissionsAndroid") {
     // PermissionsAndroid: Tokrah's Android permission calls map to
@@ -220,6 +344,10 @@ function specialModule(name) {
     // the shared appearance state: light by default, app override
     // honoured, "auto" resets. See shim/appearance.js.
     return require("./appearance.js").nativeAppearanceModule();
+  }
+  if (name === "KeyboardObserver") {
+    if (!keyboardObserverModule) keyboardObserverModule = makeKeyboardObserverModule();
+    return keyboardObserverModule;
   }
   if (name === "NativeMicrotasksCxx") {
     const mod = { queueMicrotask: realQueueMicrotask };
@@ -287,10 +415,22 @@ function classified(name) {
 }
 
 module.exports = {
-  get: (name) =>
-    hostModule(name) ||
-    specialModule(name) ||
-    (classified(name) ? unknownModule(name) : null),
+  // get() is RN's optional lookup: a spec the vendor only ever
+  // get()s (inventory `optional: true`) is absent on SevynOS unless
+  // the host or a special case above provides it, so it returns
+  // null and the vendor's own null fallback runs — a proxy here
+  // would flip `isAvailable` checks true and then reject calls the
+  // vendor would never have made. getEnforcing specs keep the
+  // loud unknown-module proxy. KeyboardObserver is the exception
+  // that proved the rule: it is a get spec, but the vendored
+  // Keyboard assumes it exists on 'ios' (our Metro platform), so
+  // it is provided for real above instead of returning null.
+  get: (name) => {
+    const mod = hostModule(name) || specialModule(name);
+    if (mod) return mod;
+    if (!classified(name)) return null;
+    return TURBO_SPECS[name].optional ? null : unknownModule(name);
+  },
   getEnforcing: (name) => {
     const mod = hostModule(name) || specialModule(name);
     if (mod) return mod;

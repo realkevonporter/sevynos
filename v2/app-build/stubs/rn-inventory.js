@@ -404,9 +404,14 @@ const RN_EXPORTS = {
   },
 };
 
+// optional: true = the vendored spec is only ever reached via
+// TurboModuleRegistry.get() (never getEnforcing); get() returns
+// null for it unless host/special provides it, so vendor null
+// fallbacks run. KeyboardObserver is optional in the vendor but
+// provided for real (vendored Keyboard assumes it on 'ios').
 const TURBO_SPECS = {
   AppState: { status: "partial", limits: "active state only, no host event stream" },
-  Appearance: { status: "partial", limits: "P2 JS: OS mode setting + override + change polling; Fabric native module system scheme not fed yet" },
+  Appearance: { optional: true, status: "partial", limits: "P2 JS: OS mode setting + override + change polling; Fabric native module system scheme not fed yet" },
   CPUTimeCxx: {
     status: "loud-unsupported",
     limits: "no real SevynOS implementation yet; calls fail loudly",
@@ -438,12 +443,12 @@ const TURBO_SPECS = {
     status: "loud-unsupported",
     limits: "no real SevynOS implementation yet; calls fail loudly",
   },
-  NativeAnimatedModule: { status: "real", limits: "host AnimatedModule passthrough" },
+  NativeAnimatedModule: { optional: true, status: "real", limits: "host AnimatedModule passthrough" },
   NativeDeviceInfo: {
     status: "partial",
     limits: "Dimensions constants only (alias of DeviceInfo)",
   },
-  NativeDOMCxx: { status: "partial", limits: "host passthrough" },
+  NativeDOMCxx: { optional: true, status: "partial", limits: "host passthrough" },
   NativeFantomCxx: { status: "loud-unsupported", limits: "test-only" },
   NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only" },
   NativeIdleCallbacksCxx: {
@@ -459,9 +464,9 @@ const TURBO_SPECS = {
     limits: "no real SevynOS implementation yet; calls fail loudly",
   },
   NativePermissionsAndroid: { status: "partial", limits: "manifest grants" },
-  NativeReactNativeFeatureFlagsCxx: { status: "partial", limits: "two flags" },
+  NativeReactNativeFeatureFlagsCxx: { optional: true, status: "partial", limits: "two flags" },
   Networking: { status: "partial", limits: "P2 env fetch/XHR binary/Abort/Headers; CLI transport 64KiB, no NUL, binary response UTF-8-bound" },
-  PermissionsAndroid: { status: "partial", limits: "manifest grants" },
+  PermissionsAndroid: { optional: true, status: "partial", limits: "manifest grants" },
   PlatformConstants: {
     status: "partial",
     limits: "no real SevynOS implementation yet; calls fail loudly",
@@ -491,6 +496,34 @@ const TURBO_SPECS = {
     status: "real",
     limits: "no real SevynOS implementation yet; calls fail loudly",
   },
+  AccessibilityInfo: { optional: true, status: "loud-unsupported", limits: "P3 a11y; optional get returns null, vendor fallback runs" },
+  AccessibilityManager: { optional: true, status: "loud-unsupported", limits: "P3 a11y; optional get returns null, vendor fallback runs" },
+  ActionSheetManager: { optional: true, status: "loud-unsupported", limits: "no host action sheet; optional get returns null" },
+  AlertManager: { optional: true, status: "loud-unsupported", limits: "P1 Alert; optional get returns null until real module lands" },
+  BlobModule: { optional: true, status: "loud-unsupported", limits: "env Blob/File are JS; native blob store absent, optional get returns null (BlobManager.isAvailable false)" },
+  DevLoadingView: { optional: true, status: "loud-unsupported", limits: "dev-only; optional get returns null" },
+  DeviceEventManager: { optional: true, status: "loud-unsupported", limits: "no host device-event manager; optional get returns null" },
+  DialogManagerAndroid: { optional: true, status: "loud-unsupported", limits: "Android dialog absent; optional get returns null" },
+  FrameRateLogger: { optional: true, status: "loud-unsupported", limits: "dev perf logger absent; optional get returns null" },
+  HeadlessJsTaskSupport: { optional: true, status: "loud-unsupported", limits: "no headless tasks; optional get returns null" },
+  I18nManager: { optional: true, status: "loud-unsupported", limits: "P3 i18n; optional get returns null, vendor defaults run" },
+  IntentAndroid: { optional: true, status: "loud-unsupported", limits: "Android intents absent; optional get returns null" },
+  JSCHeapCapture: { optional: true, status: "loud-unsupported", limits: "dev-only; optional get returns null" },
+  LinkingManager: { optional: true, status: "loud-unsupported", limits: "P1 Linking; optional get returns null until real module lands" },
+  LogBox: { optional: true, status: "loud-unsupported", limits: "dev-only; optional get returns null" },
+  NativeAnimatedTurboModule: { optional: true, status: "loud-unsupported", limits: "host provides NativeAnimatedModule, not the turbo variant; optional get returns null" },
+  NativeIntersectionObserverCxx: { optional: true, status: "loud-unsupported", limits: "no host observer; optional get returns null" },
+  NativeMutationObserverCxx: { optional: true, status: "loud-unsupported", limits: "no host observer; optional get returns null" },
+  NativeResizeObserverCxx: { optional: true, status: "loud-unsupported", limits: "no host observer; optional get returns null" },
+  NativeViewTransitionCxx: { optional: true, status: "loud-unsupported", limits: "no host view transitions; optional get returns null" },
+  PushNotificationManager: { optional: true, status: "loud-unsupported", limits: "no push service; optional get returns null" },
+  ReactDevToolsRuntimeSettingsModule: { optional: true, status: "loud-unsupported", limits: "dev-only; optional get returns null" },
+  ReactDevToolsSettingsManager: { optional: true, status: "loud-unsupported", limits: "dev-only; optional get returns null" },
+  RedBox: { optional: true, status: "loud-unsupported", limits: "dev-only; optional get returns null" },
+  ShareModule: { optional: true, status: "loud-unsupported", limits: "P1 Share; optional get returns null until real module lands" },
+  SoundManager: { optional: true, status: "loud-unsupported", limits: "no host sound manager module; optional get returns null" },
+  Timing: { optional: true, status: "loud-unsupported", limits: "env timers are JS; native timing absent, optional get returns null" },
+  KeyboardObserver: { optional: true, status: "partial", limits: "real addListener/removeListeners module; events poll host keyboard signal 250ms, Will fires with Did (no host will phase), no changeFrame events" },
 };
 
 module.exports = { RN_EXPORTS, TURBO_SPECS };
