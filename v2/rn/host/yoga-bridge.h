@@ -35,6 +35,7 @@ class YogaBridge {
 
   // Style setters (enum values are the YG* enum ints from yoga/Yoga.h).
   void setFlexDirection(int id, int v);
+  void setDirection(int id, int v);
   void setJustifyContent(int id, int v);
   void setAlignItems(int id, int v);
   void setAlignSelf(int id, int v);
@@ -72,7 +73,7 @@ class YogaBridge {
   void setMarginPercent(int id, int edge, float v);
   void setMarginAuto(int id, int edge);
 
-  void calculateLayout(int rootId, float width, float height);
+  void calculateLayout(int rootId, float width, float height, int direction = 1);
   void getLayout(int id, float& x, float& y, float& w, float& h);
 
   // Called by the Yoga measure thunk (C callback) for a measured node.

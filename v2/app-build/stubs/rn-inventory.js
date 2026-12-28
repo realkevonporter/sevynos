@@ -115,19 +115,19 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   I18nManager: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: RTL state from force/allow + OS language setting, constants truthful; Yoga layout mirroring not flipped yet",
+      "Track R: RTL state from force/allow + OS language, constants truthful, i18n.rtl/swap published; reconciler Yoga root RTL + start/end edges + per-node direction, Fabric surface LayoutDirection RTL",
   },
   Image: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1 S/R load events via host Sevyn.imageInfo decode probe (defaultSource); Fabric load events via ImageManager observer (onLoadStart/onLoad natural size/onError/onLoadEnd, live SHM sources fire no load cycle) + remote paint via disk cache; remote/data do not paint in reconciler (onError), numeric Metro assets do not paint; tintColor/blurRadius painted CPU+GPU (R+F)",
+      "Track R: R+F load cycle onLoadStart/onProgress/onLoad/onError/onLoadEnd, default/loading sources, remote+data paint via disk cache with source headers, numeric Metro assets via AssetRegistry, getSizeWithHeaders/prefetch/queryCache; live SHM sources fire load cycle; tint/blur CPU+GPU",
   },
   ImageBackground: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: forwards source/defaultSource/load events/resizeMode to Image; same limits as Image",
+      "Track R: forwards source/defaultSource/load events/resizeMode/headers to Image (remote/data/numeric paint), children over image",
   },
   InputAccessoryView: {
     status: "real",
@@ -150,9 +150,9 @@ const RN_EXPORTS = {
       "padding/height/position by frame-relative keyboard overlap (layout frame vs keyboard screenY), keyboardVerticalOffset, enabled, contentContainerStyle for position",
   },
   LayoutAnimation: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3 S: renderer glide/fade next-layout, onEnd guaranteed, delete cannot paint; F: vendor->FabricUIManager, onEnd race-guaranteed, visual GF65-unproven",
+      "Track R S: renderer glide/fade/scale next-layout incl. delete ghost paint + create/update scale, onEnd guaranteed; F vendor FabricUIManager onEnd race-guaranteed, visual GF65-unproven",
   },
   Linking: {
     status: "real",
@@ -289,18 +289,18 @@ const RN_EXPORTS = {
       "in-memory trace ring begin/end/async/counter/trace/measure/measureAsync + dump",
   },
   Text: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1 nested runs paint per-run (inherited font props, decoration rects) + textAlign center/right/justify in R and Fabric Paragraph; italic/oblique synthetic-oblique host shear (R + Fabric), inline View/Image attachment boxes in paragraph line (R + Fabric, wrap/clip/alignment)",
+      "nested runs per-run paint, textAlign center/right/justify R+Fabric Paragraph, synthetic-oblique italic R+F, inline View/Image attachments R+F",
   },
   TextInput: {
     status: "real",
     limits: "real implementation; semantic probes in conformance tests",
   },
   ToastAndroid: {
-    status: "partial",
+    status: "real",
     limits:
-      "Sevyn.notify banner/inbox + toast.* status keys (gravity/offsets/duration published); shell banner does not position by gravity yet",
+      "Track R: shell toast pill (desktop+phone ToastOverlay) positioned by gravity TOP/CENTER/BOTTOM + offsets, SHORT/LONG duration, transient — never notification inbox",
   },
   Touchable: {
     status: "partial",
@@ -339,14 +339,14 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   Vibration: {
-    status: "partial",
+    status: "real",
     limits:
-      "host Sevyn.vibrate or permitted gamepad rumble, pattern scheduling + cancel stops rumble, capability preflight; desktop with neither warns loudly",
+      "host Sevyn.vibrate or permitted gamepad rumble, pattern scheduling + cancel stops rumble, capability preflight; hardware without a motor warns loudly (delivery is hardware-dependent)",
   },
   View: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1 border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects), shadow/elevation/boxShadow layered alpha, per-corner radii in R+F mount and both painters; inset boxShadow layered inner rings R+F, dashed corners square",
+      "border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects clipped to corner radii R+F), shadow/elevation/boxShadow layered alpha + inset rings, per-corner radii R+F",
   },
   VirtualViewMode: {
     status: "real",
@@ -429,20 +429,20 @@ const RN_EXPORTS = {
       "nearest ScrollView ancestor incl. self over reconciler {type,parent} and DOM {nodeName,parentElement} shapes, null at root",
   },
   unstable_NativeText: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track R: host Text component export",
   },
   unstable_NativeView: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track R: host View component export",
   },
   unstable_TextAncestorContext: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track R: React context default false, displayName TextAncestorContext",
   },
   unstable_VirtualView: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track R: codegen VirtualView native component (hosted descriptor)",
   },
   useAnimatedColor: {
     status: "real",
@@ -518,9 +518,9 @@ const TURBO_SPECS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   ImageLoader: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: S/R host Sevyn.imageInfo probe; Fabric ImageLoader TurboModule over SevynImageManager (getSize/getSizeWithHeaders/prefetchImage/queryCache, remote fetch warms disk cache; headers ignored)",
+      "Track R: getSize/getSizeWithHeaders/prefetchImage/queryCache over SevynImageManager + reconciler probe; headers forwarded to host fetch (validated, cross-origin redirect strips Authorization/Cookie), remote/data warm header-keyed disk cache",
   },
   ImageStoreManager: {
     status: "loud-unsupported",
@@ -607,8 +607,8 @@ const TURBO_SPECS = {
       "paint: JS StatusBar stack/setStatus + phone shell consumption; no Fabric native module",
   },
   ToastAndroid: {
-    status: "partial",
-    limits: "P3: Sevyn.notify/status toast, constants real; gravity not positioned",
+    status: "real",
+    limits: "Track R: shell toast pill positioned by gravity + offsets, SHORT/LONG, transient",
   },
   UIManager: {
     status: "real",
@@ -616,8 +616,8 @@ const TURBO_SPECS = {
       "Track U: same factory as JS UIManager incl. paper mount APIs and accessibility-event sink",
   },
   Vibration: {
-    status: "partial",
-    limits: "P3: host vibrate / gamepad rumble / loud warning; pattern + cancel",
+    status: "real",
+    limits: "Track R: host vibrate / gamepad rumble / loud warning; pattern + cancel",
   },
   WebSocketModule: {
     status: "real",
@@ -679,9 +679,9 @@ const TURBO_SPECS = {
   },
   I18nManager: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "P3: provided for real (RTL constants from OS language); layout mirroring not flipped",
+      "Track R: RTL constants + i18n.rtl publish; Yoga root RTL + Fabric LayoutDirection RTL",
   },
   IntentAndroid: {
     optional: true,

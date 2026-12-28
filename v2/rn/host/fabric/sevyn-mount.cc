@@ -408,6 +408,7 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         refreshStates_.erase(mutation.oldChildShadowView.tag);
         refreshPull_.erase(mutation.oldChildShadowView.tag);
         imageLoadCoordinators_.erase(mutation.oldChildShadowView.tag);
+        liveImageLoadUri_.erase(mutation.oldChildShadowView.tag);
         activityLogged_.erase(mutation.oldChildShadowView.tag);
         break;
       }
@@ -1689,11 +1690,33 @@ void SevynMount::syncImageLoad(const facebook::react::ShadowView& view) {
   const auto& imageState = concreteState->getData();
   facebook::react::ImageSource source = imageState.getImageSource();
   if (source.uri.empty() ||
-      source.type == facebook::react::ImageSource::Type::Invalid ||
-      SevynImageManager::isLiveSource(source.uri)) {
+      source.type == facebook::react::ImageSource::Type::Invalid) {
     imageLoadCoordinators_.erase(view.tag);
+    liveImageLoadUri_.erase(view.tag);
     return;
   }
+  if (SevynImageManager::isLiveSource(source.uri)) {
+    // Live SHM source: frames paint from shared memory; the load
+    // cycle fires once per source change (start -> load -> end),
+    // matching a decoded image's cycle.
+    auto it = liveImageLoadUri_.find(view.tag);
+    if (it != liveImageLoadUri_.end() && it->second == source.uri)
+      return;
+    liveImageLoadUri_[view.tag] = source.uri;
+    imageLoadCoordinators_.erase(view.tag);
+    auto emitter =
+        std::dynamic_pointer_cast<const facebook::react::ImageEventEmitter>(
+            view.eventEmitter);
+    if (emitter == nullptr)
+      return;
+    logLine("FABRIC image loadStart tag=%d uri=%s (live)", (int)view.tag,
+            source.uri.c_str());
+    emitter->onLoadStart();
+    emitter->onLoad(source);
+    emitter->onLoadEnd();
+    return;
+  }
+  liveImageLoadUri_.erase(view.tag);
   auto coordinator =
       imageState.getImageRequest().getSharedObserverCoordinator();
   auto it = imageLoadCoordinators_.find(view.tag);
@@ -2894,6 +2917,15 @@ void SevynMount::emitNode(
         if (any && !uniform) {
           float fw = (float)frame.size.width;
           float fh = (float)frame.size.height;
+          bool clipped = radius > 0;
+          if (clipped) {
+            sevyn::DrawOp clip;
+            clip.kind = sevyn::DrawOp::Kind::PushClip;
+            clip.x = absX; clip.y = absY; clip.w = fw; clip.h = fh;
+            clip.radius = radius;
+            for (int k = 0; k < 4; k++) clip.radii[k] = radii[k];
+            ops.push_back(clip);
+          }
           auto side = [&](float sx, float sy, float sw, float sh,
                           const facebook::react::SharedColor& c,
                           BorderStyle style, bool horizontal) {
@@ -2937,6 +2969,11 @@ void SevynMount::emitNode(
                (float)bw2.right,
                std::max(0.0f, fh - (float)bw2.top - (float)bw2.bottom),
                bc2.right, bst2.right, false);
+          if (clipped) {
+            sevyn::DrawOp pop;
+            pop.kind = sevyn::DrawOp::Kind::PopClip;
+            ops.push_back(pop);
+          }
         }
       }
     }
@@ -3041,6 +3078,14 @@ void SevynMount::emitNode(
             op.kind = sevyn::DrawOp::Kind::Image;
             op.asset = std::move(path);
             kindName = "image";
+          } else if (uri.rfind("data:", 0) == 0) {
+            std::string cachePath = SevynImageManager::remoteCachePath(
+                uri, imageSource.headers);
+            if (!cachePath.empty()) {
+              op.kind = sevyn::DrawOp::Kind::Image;
+              op.asset = std::move(cachePath);
+              kindName = "image";
+            }
           } else if (SevynImageManager::isRemoteSource(uri)) {
             // B2: the manager fetches the bytes to the disk cache
             // file; the op carries that path from the first mount
@@ -3048,8 +3093,8 @@ void SevynMount::emitNode(
             // loadImage never caches a miss — then paints it on the
             // next present). A failed fetch never lands a file, so
             // the op keeps drawing nothing.
-            std::string cachePath =
-                SevynImageManager::remoteCachePath(uri);
+            std::string cachePath = SevynImageManager::remoteCachePath(
+                uri, imageSource.headers);
             if (!cachePath.empty()) {
               op.kind = sevyn::DrawOp::Kind::Image;
               op.asset = std::move(cachePath);

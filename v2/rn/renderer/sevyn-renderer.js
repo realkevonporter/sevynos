@@ -410,9 +410,8 @@ function emitInsetShadowOps(st, x, y, w, h, ops) {
   ops.push({ type: "popClip" });
 }
 // Per-side / dashed / dotted border as side rects (dashed and
-// dotted segment along each side; corners are square on this
-// path — uniform solid borders take the host stroke SDF and
-// follow the corner radii exactly).
+// dotted segment along each side), clipped to the corner radii
+// so dashed corners follow the rounded box.
 function emitBorderSideOps(st, x, y, w, h, ops) {
   const { sides, style } = borderOf(st);
   const seg = (sx, sy, sw, sh, color, horizontal) => {
@@ -440,6 +439,9 @@ function emitBorderSideOps(st, x, y, w, h, ops) {
     r = sides.right,
     b = sides.bottom,
     l = sides.left;
+  const clipped = maxRadiusOf(st) > 0;
+  if (clipped)
+    ops.push({ type: "pushClip", x, y, w, h, radius: maxRadiusOf(st), radii: radiiOf(st) });
   if (t.width > 0) seg(x, y, w, t.width, t.color, true);
   if (b.width > 0) seg(x, y + h - b.width, w, b.width, b.color, true);
   if (l.width > 0)
@@ -453,6 +455,7 @@ function emitBorderSideOps(st, x, y, w, h, ops) {
       r.color,
       false,
     );
+  if (clipped) ops.push({ type: "popClip" });
 }
 // Stroke fields for a uniform solid border, merged into the
 // background rect op (host cuts the ring with the same radii).
@@ -1476,6 +1479,8 @@ function styleFx(inst) {
   if (layoutFx) {
     dx += layoutFx.dx;
     dy += layoutFx.dy;
+    scaleX *= layoutFx.scaleX;
+    scaleY *= layoutFx.scaleY;
     animated = true;
   }
   return {
@@ -1609,8 +1614,12 @@ function emitRefreshHeader(inst, rc, x, y, w, ops) {
     });
 }
 
+let presentRanges = null;
+let lastPresentOps = null;
+let lastPresentRanges = new Map();
 function emitInstance(inst, ox, oy, ops, clip, fx) {
   if (inst.hidden) return;
+  const rangeStart = ops.length;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   const cache = fx && fx.active ? null : inst._opsCache;
   if (
@@ -1627,6 +1636,7 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
   ) {
     opsCacheHits++;
     for (const op of cache.ops) ops.push(op);
+    if (presentRanges) presentRanges.set(inst, [rangeStart, ops.length]);
     return;
   }
   opsCacheMisses++;
@@ -1649,6 +1659,7 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
   } else {
     inst._opsCache = null;
   }
+  if (presentRanges) presentRanges.set(inst, [rangeStart, ops.length]);
 }
 
 function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
@@ -2594,10 +2605,16 @@ function layoutEasing(type, t) {
 }
 function animateNextLayout(config, onEnd) {
   if (!rootContainer) return false;
+  const before = snapshotBoxes();
+  const beforeParents = new Map();
+  before.forEach((_box, inst) => beforeParents.set(inst, inst.parent));
   pendingLayoutAnimation = {
     config: config || {},
     onEnd: typeof onEnd === "function" ? onEnd : null,
-    before: snapshotBoxes(),
+    before,
+    beforeParents,
+    beforeOps: lastPresentOps,
+    beforeRanges: lastPresentRanges,
   };
   return true;
 }
@@ -2608,10 +2625,18 @@ function layoutAnimationFxFor(inst) {
   if (!entry) return null;
   const t = Math.min(1, (Date.now() - anim.startAt) / anim.duration);
   const eased = layoutEasing(anim.type, t);
+  const scaleFor = (axis) =>
+    entry.scale === axis || entry.scale === "scaleXY"
+      ? entry.fromScale
+        ? 1 - eased
+        : eased
+      : 1;
   return {
     dx: entry.dx * (1 - eased),
     dy: entry.dy * (1 - eased),
     opacity: entry.fade ? eased : 1,
+    scaleX: scaleFor("scaleX"),
+    scaleY: scaleFor("scaleY"),
   };
 }
 function startLayoutAnimationIfPending() {
@@ -2623,18 +2648,58 @@ function startLayoutAnimationIfPending() {
   const after = snapshotBoxes();
   const entries = new Map();
   const createProperty = pending.config.create && pending.config.create.property;
+  const updateProperty = pending.config.update && pending.config.update.property;
   after.forEach((box, inst) => {
     const before = pending.before.get(inst);
     if (!before) {
-      if (createProperty === "opacity" || createProperty === "scaleXY")
-        entries.set(inst, { dx: 0, dy: 0, fade: true });
+      if (createProperty)
+        entries.set(inst, {
+          dx: 0,
+          dy: 0,
+          fade: createProperty === "opacity",
+          scale:
+            createProperty === "scaleX" ||
+            createProperty === "scaleY" ||
+            createProperty === "scaleXY"
+              ? createProperty
+              : null,
+        });
       return;
     }
     const dx = before.x - box.x;
     const dy = before.y - box.y;
-    if (dx !== 0 || dy !== 0) entries.set(inst, { dx, dy, fade: false });
+    if (dx !== 0 || dy !== 0)
+      entries.set(inst, {
+        dx,
+        dy,
+        fade: updateProperty === "opacity",
+        scale:
+          updateProperty === "scaleX" ||
+          updateProperty === "scaleY" ||
+          updateProperty === "scaleXY"
+            ? updateProperty
+            : null,
+      });
   });
-  if (entries.size === 0 || duration <= 0) {
+  // Deleted views: ghost-paint their last presented ops (cloned,
+  // non-hit-testable) fading/scaling out per the delete config.
+  const deleteProperty = pending.config.delete && pending.config.delete.property;
+  const ghosts = [];
+  if (deleteProperty && pending.beforeOps && pending.beforeRanges) {
+    pending.before.forEach((_box, inst) => {
+      if (after.has(inst)) return;
+      const parent = pending.beforeParents.get(inst);
+      if (parent && !after.has(parent) && pending.before.has(parent))
+        return; // nested under another deleted view: its ghost covers it
+      const range = pending.beforeRanges.get(inst);
+      if (!range || range[1] <= range[0]) return;
+      ghosts.push({
+        ops: pending.beforeOps.slice(range[0], range[1]),
+        property: deleteProperty,
+      });
+    });
+  }
+  if ((entries.size === 0 && ghosts.length === 0) || duration <= 0) {
     if (pending.onEnd) pending.onEnd();
     return;
   }
@@ -2642,6 +2707,7 @@ function startLayoutAnimationIfPending() {
     (pending.config.update && pending.config.update.type) || "easeInEaseOut";
   activeLayoutAnimation = {
     entries,
+    ghosts,
     duration,
     type: updateType,
     startAt: Date.now(),
@@ -2705,10 +2771,41 @@ function presentRoot() {
     if (auto) focusInstance(auto);
   }
   syncYogaChildren(rootContainer);
-  Sevyn.yogaCalculateLayout(rootContainer.yogaId, rootWidth, rootHeight);
+  const rtl =
+    getStatusSnapshot && getStatusSnapshot()["i18n.rtl"] === "1";
+  Sevyn.yogaCalculateLayout(
+    rootContainer.yogaId,
+    rootWidth,
+    rootHeight,
+    rtl ? "rtl" : "ltr",
+  );
   startLayoutAnimationIfPending();
   const ops = [];
+  presentRanges = new Map();
   for (const c of rootContainer.children) emitInstance(c, 0, 0, ops, false);
+  lastPresentRanges = presentRanges;
+  presentRanges = null;
+  lastPresentOps = ops;
+  if (activeLayoutAnimation && activeLayoutAnimation.ghosts) {
+    const t = Math.min(
+      1,
+      (Date.now() - activeLayoutAnimation.startAt) /
+        activeLayoutAnimation.duration,
+    );
+    const eased = layoutEasing(activeLayoutAnimation.type, t);
+    for (const ghost of activeLayoutAnimation.ghosts) {
+      for (const op of ghost.ops) {
+        const clone = Object.assign({}, op, { nodeId: -1 });
+        if (ghost.property === "opacity")
+          clone.opacity = (op.opacity == null ? 1 : op.opacity) * (1 - eased);
+        if (ghost.property === "scaleX" || ghost.property === "scaleXY")
+          clone.scaleX = (op.scaleX == null ? 1 : op.scaleX) * (1 - eased);
+        if (ghost.property === "scaleY" || ghost.property === "scaleXY")
+          clone.scaleY = (op.scaleY == null ? 1 : op.scaleY) * (1 - eased);
+        ops.push(clone);
+      }
+    }
+  }
   // An empty ops list means the tree is gone — a render error with
   // no boundary unmounts the root (Music, 2026-12-04: the window
   // went blank on play). No app root legitimately renders nothing,

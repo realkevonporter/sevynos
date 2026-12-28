@@ -2347,22 +2347,67 @@ function RefreshControl(props) {
   );
 }
 
-// Image — load events are real (P1): onLoadStart fires on
-// mount/source change, then exactly one of onLoad/onError,
-// then onLoadEnd. The verdict comes from the host probe
-// (Sevyn.imageInfo — the same decode the painter uses), so
-// onLoad means pixels will paint. Remote/data URIs have no
-// reconciler paint path and report onError honestly (the
-// Fabric path loads them through SevynImageManager);
-// defaultSource paints after an error, loadingIndicatorSource
-// while loading. getSize/prefetch share the probe.
-function imageUriOf(source) {
-  if (source == null) return null;
-  if (typeof source === "number") return `asset:${source}`;
-  if (typeof source === "string") return source;
-  if (Array.isArray(source)) return imageUriOf(source[0]);
-  if (typeof source === "object" && typeof source.uri === "string") return source.uri;
+// Image — load events are real: onLoadStart on mount/source
+// change, then exactly one of onLoad/onError, then onLoadEnd.
+// Local files probe through Sevyn.imageInfo (the painter's
+// decode). Remote (http/https, headers honoured) and data: URIs
+// are fetched/decoded in JS and written to the disk image cache
+// (sevyn files write-base64/append-base64 via the exec bridge),
+// then painted from that file — the same cache-dir contract the
+// Fabric ImageManager uses. Numeric Metro assets resolve through
+// AssetRegistry (uri, or httpServerLocation/name.type) and then
+// follow the same path. defaultSource paints after an error,
+// loadingIndicatorSource while loading.
+function assetUriOf(asset) {
+  if (!asset || typeof asset !== "object") return null;
+  if (typeof asset.uri === "string" && asset.uri) return asset.uri;
+  if (asset.httpServerLocation && asset.name) {
+    const scales = Array.isArray(asset.scales) && asset.scales.length ? asset.scales : [1];
+    const scale = scales.indexOf(2) !== -1 ? 2 : scales[0];
+    const suffix = scale && scale !== 1 ? "@" + scale + "x" : "";
+    const type = asset.type ? "." + String(asset.type).replace(/^\./, "") : "";
+    return (
+      String(asset.httpServerLocation).replace(/\/$/, "") +
+      "/" +
+      asset.name +
+      suffix +
+      type
+    );
+  }
   return null;
+}
+function imageSourceOf(source) {
+  if (source == null) return null;
+  if (typeof source === "number") {
+    const asset =
+      rnCore && rnCore.AssetRegistry
+        ? rnCore.AssetRegistry.getAssetByID(source)
+        : null;
+    const uri = assetUriOf(asset);
+    return {
+      uri: uri || "asset:" + source,
+      headers: (asset && asset.headers) || undefined,
+      width: (asset && asset.width) || 0,
+      height: (asset && asset.height) || 0,
+      scale: (asset && asset.scales && asset.scales[0]) || 1,
+    };
+  }
+  if (typeof source === "string") return { uri: source };
+  if (Array.isArray(source)) return imageSourceOf(source[0]);
+  if (typeof source === "object" && typeof source.uri === "string")
+    return {
+      uri: source.uri,
+      headers: source.headers,
+      width: source.width || 0,
+      height: source.height || 0,
+      scale: source.scale || 1,
+      cache: source.cache,
+    };
+  return null;
+}
+function imageUriOf(source) {
+  const s = imageSourceOf(source);
+  return s ? s.uri : null;
 }
 function probeImage(uri) {
   const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
@@ -2380,28 +2425,178 @@ function probeImage(uri) {
     error: "host image probe unavailable (Sevyn.imageInfo missing)",
   });
 }
+const imageCacheMemory = new Map();
+function imageCachePath(uri, headers) {
+  let hash = 5381;
+  const key = uri + "\n" + JSON.stringify(headers || {});
+  for (let i = 0; i < key.length; i++)
+    hash = ((hash << 5) + hash + key.charCodeAt(i)) >>> 0;
+  return "/data/.sevyn-image-cache/js-" + hash.toString(16) + ".img";
+}
+function bytesToBase64(bytes) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += chars[a >> 2];
+    out += chars[((a & 3) << 4) | (b >> 4)];
+    out += i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : "=";
+    out += i + 2 < bytes.length ? chars[c & 63] : "=";
+  }
+  return out;
+}
+function cliExec(command) {
+  const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
+  if (!sevyn || typeof sevyn.execAsync !== "function")
+    return Promise.reject(
+      new Error("image cache write needs the Sevyn exec bridge (cli.exec)"),
+    );
+  return Promise.resolve(sevyn.execAsync(command)).then((raw) => {
+    const text = String(raw || "");
+    const nl = text.indexOf("\n");
+    const code = nl >= 0 ? parseInt(text.slice(0, nl), 10) : -1;
+    if (code !== 0)
+      throw new Error(
+        "image cache write failed: " + (nl >= 0 ? text.slice(nl + 1) : text).trim(),
+      );
+    return text;
+  });
+}
+function writeImageCache(path, bytes) {
+  const b64 = bytesToBase64(bytes);
+  const chunk = 24000;
+  let chain = cliExec("sevyn files mkdir /data/.sevyn-image-cache").catch(() => "");
+  chain = chain.then(() =>
+    cliExec("sevyn files write-base64 " + path + " " + b64.slice(0, chunk)),
+  );
+  for (let at = chunk; at < b64.length; at += chunk) {
+    const part = b64.slice(at, at + chunk);
+    chain = chain.then(() =>
+      cliExec("sevyn files append-base64 " + path + " " + part),
+    );
+  }
+  return chain.then(() => path);
+}
+function dataUriBytes(uri) {
+  const comma = uri.indexOf(",");
+  if (comma === -1) throw new Error("malformed data URI");
+  const meta = uri.slice(5, comma);
+  const payload = uri.slice(comma + 1);
+  if (/;base64/i.test(meta)) {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const bytes = [];
+    let val = 0;
+    let bits = -8;
+    for (let i = 0; i < payload.length; i++) {
+      const c = payload[i];
+      if (c === "=") break;
+      const at = chars.indexOf(c);
+      if (at === -1) continue;
+      val = (val << 6) | at;
+      bits += 6;
+      if (bits >= 0) {
+        bytes.push((val >> bits) & 255);
+        bits -= 8;
+      }
+    }
+    return new Uint8Array(bytes);
+  }
+  const text = decodeURIComponent(payload);
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 255;
+  return bytes;
+}
+// Resolve any source to a paintable local path + natural size.
+// Rejects with the real reason (fetch status, decode, exec gate).
+function resolveImage(uri, headers, cacheMode) {
+  if (!uri) return Promise.reject(new Error("no image source"));
+  const key = uri + "\n" + JSON.stringify(headers || {});
+  if (cacheMode !== "reload" && imageCacheMemory.has(key))
+    return Promise.resolve(imageCacheMemory.get(key));
+  const remember = (info) => {
+    imageCacheMemory.set(key, info);
+    return info;
+  };
+  if (/^(camera:live|video:remote|video:live:)/.test(uri))
+    return Promise.resolve(remember({ ok: true, path: uri, width: 0, height: 0 }));
+  if (/^asset:/.test(uri))
+    return Promise.reject(
+      new Error("numeric Metro asset " + uri + " is not in AssetRegistry"),
+    );
+  if (/^(https?|data):/i.test(uri)) {
+    const path = imageCachePath(uri, headers);
+    const fromDisk =
+      cacheMode === "reload"
+        ? Promise.resolve(null)
+        : probeImage(path).then((info) =>
+            info && info.ok
+              ? { ok: true, path, width: info.width || 0, height: info.height || 0 }
+              : null,
+          );
+    return fromDisk.then((hit) => {
+      if (hit) return remember(hit);
+      if (cacheMode === "only-if-cached")
+        throw new Error("image not in cache (only-if-cached): " + uri);
+      const bytesPromise = /^data:/i.test(uri)
+        ? Promise.resolve().then(() => dataUriBytes(uri))
+        : typeof fetch === "function"
+          ? fetch(uri, { headers: headers || {} }).then((res) => {
+              if (!res.ok) throw new Error("HTTP " + res.status + " for " + uri);
+              return res.arrayBuffer().then((buf) => new Uint8Array(buf));
+            })
+          : Promise.reject(new Error("fetch unavailable for remote image"));
+      return bytesPromise
+        .then((bytes) => writeImageCache(path, bytes).then(() => bytes.length))
+        .then((total) =>
+          probeImage(path).then((info) => {
+            if (!info || !info.ok)
+              throw new Error((info && info.error) || "image failed to decode: " + uri);
+            return remember({
+              ok: true,
+              path,
+              width: info.width || 0,
+              height: info.height || 0,
+              total,
+            });
+          }),
+        );
+    });
+  }
+  return probeImage(uri).then((info) => {
+    if (!info || !info.ok)
+      throw new Error((info && info.error) || "image failed to load: " + uri);
+    return remember({
+      ok: true,
+      path: info.path || uri,
+      width: info.width || 0,
+      height: info.height || 0,
+    });
+  });
+}
 function SevynImage(props) {
   const p = props || {};
-  const uri = imageUriOf(p.source);
+  const src = imageSourceOf(p.source);
+  const uri = src ? src.uri : null;
+  const headersKey = JSON.stringify((src && src.headers) || {});
   const defaultUri = imageUriOf(p.defaultSource);
   const loadingUri = imageUriOf(p.loadingIndicatorSource);
-  const [state, setState] = React.useState({ uri: null, status: "idle" });
+  const [state, setState] = React.useState({ uri: null, status: "idle", path: null });
   React.useEffect(() => {
     let cancelled = false;
-    setState({ uri, status: "loading" });
+    setState({ uri, status: "loading", path: null });
     if (p.onLoadStart) p.onLoadStart();
     const finish = (ok, info) => {
       if (cancelled) return;
-      setState({ uri, status: ok ? "loaded" : "error" });
+      setState({ uri, status: ok ? "loaded" : "error", path: ok ? info.path : null });
       if (ok) {
+        if (p.onProgress && info.total)
+          p.onProgress({ nativeEvent: { loaded: info.total, total: info.total } });
         if (p.onLoad)
           p.onLoad({
             nativeEvent: {
-              source: {
-                uri,
-                width: (info && info.width) || 0,
-                height: (info && info.height) || 0,
-              },
+              source: { uri, width: info.width || 0, height: info.height || 0 },
             },
           });
       } else if (p.onError) {
@@ -2411,40 +2606,26 @@ function SevynImage(props) {
       }
       if (p.onLoadEnd) p.onLoadEnd();
     };
-    if (!uri) {
-      finish(false, { error: "no image source" });
-      return () => {
-        cancelled = true;
-      };
-    }
-    if (/^(https?|data):/i.test(uri)) {
-      finish(false, {
-        error:
-          "remote/data images do not paint in the reconciler renderer; " +
-          "the Fabric path loads them via SevynImageManager",
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-    probeImage(uri).then(
-      (info) => finish(!!(info && info.ok), info),
+    resolveImage(uri, src && src.headers, src && src.cache).then(
+      (info) => finish(true, info),
       (e) => finish(false, { error: String((e && e.message) || e) }),
     );
     return () => {
       cancelled = true;
     };
-    // Callbacks are read at fire time from this render's props;
-    // the load itself is keyed by uri only, as in RN.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uri]);
+  }, [uri, headersKey]);
   const status = state.uri === uri ? state.status : "loading";
   const paintUri =
-    status === "error" && defaultUri
-      ? defaultUri
-      : status === "loading" && loadingUri
-        ? loadingUri
-        : uri;
+    status === "loaded" && state.path
+      ? state.path
+      : status === "error" && defaultUri
+        ? defaultUri
+        : status === "loading" && loadingUri
+          ? loadingUri
+          : status === "loading" && uri && !/^(https?|data|asset):/i.test(uri)
+            ? uri
+            : null;
   if (paintUri && !/^(https?|data):/i.test(paintUri)) {
     const rest = Object.assign({}, p);
     delete rest.defaultSource;
@@ -2461,29 +2642,56 @@ function SevynImage(props) {
   });
 }
 SevynImage.resolveAssetSource = (source) => {
-  if (source == null) return null;
-  if (typeof source === "number") return { uri: `asset:${source}`, width: 0, height: 0 };
-  if (typeof source === "string") return { uri: source, width: 0, height: 0 };
-  return source;
+  const s = imageSourceOf(source);
+  if (!s) return null;
+  return {
+    uri: s.uri,
+    width: s.width || 0,
+    height: s.height || 0,
+    scale: s.scale || 1,
+    headers: s.headers,
+  };
 };
-SevynImage.getSize = (uri, success, failure) => {
-  probeImage(uri).then((info) => {
-    if (info && info.ok) {
+SevynImage.getSize = (uri, success, failure) =>
+  SevynImage.getSizeWithHeaders(uri, undefined, success, failure);
+SevynImage.getSizeWithHeaders = (uri, headers, success, failure) => {
+  resolveImage(uri, headers).then(
+    (info) => {
       if (success) success(info.width || 0, info.height || 0);
-    } else if (failure) {
-      failure(new Error((info && info.error) || "image failed to load"));
-    }
-  });
+    },
+    (e) => {
+      if (failure) failure(e instanceof Error ? e : new Error(String(e)));
+    },
+  );
 };
-SevynImage.getSizeWithHeaders = (uri, _headers, success, failure) =>
-  SevynImage.getSize(uri, success, failure);
-SevynImage.prefetch = (uri) =>
-  probeImage(uri).then((info) => {
-    if (info && info.ok) return true;
-    throw new Error((info && info.error) || "image prefetch failed");
-  });
-SevynImage.queryCache = () => Promise.resolve({});
-
+SevynImage.prefetch = (uri, headers) =>
+  resolveImage(uri, headers).then(() => true);
+SevynImage.queryCache = (uris) => {
+  const out = {};
+  return Promise.all(
+    (uris || []).map((uri) => {
+      const inMemory = [...imageCacheMemory.keys()].some((k) =>
+        k.startsWith(uri + "\n"),
+      );
+      if (inMemory) {
+        out[uri] = "memory";
+        return null;
+      }
+      if (/^(https?|data):/i.test(uri))
+        return probeImage(imageCachePath(uri)).then((info) => {
+          if (info && info.ok) out[uri] = "disk";
+        });
+      return probeImage(uri).then((info) => {
+        if (info && info.ok) out[uri] = "disk";
+      });
+    }),
+  ).then(() => out);
+};
+const TextAncestorContext =
+  typeof React.createContext === "function"
+    ? React.createContext(false)
+    : { Provider: "TextAncestorProvider", Consumer: "TextAncestorConsumer", _currentValue: false };
+TextAncestorContext.displayName = "TextAncestorContext";
 const exportsObj = {
   View: "View",
   Text: "Text",
@@ -2565,6 +2773,10 @@ const exportsObj = {
   unstable_VirtualRow: rnVirtual.VirtualRow,
   unstable_getScrollParent: rnVirtual.getScrollParent,
   unstable_DEFAULT_INITIAL_NUM_TO_RENDER: rnVirtual.DEFAULT_INITIAL_NUM_TO_RENDER,
+  unstable_NativeView: "View",
+  unstable_NativeText: "Text",
+  unstable_TextAncestorContext: TextAncestorContext,
+  unstable_VirtualView: codegen.codegenNativeComponent("VirtualView"),
   AccessibilityInfo,
   PanResponder,
   Easing,

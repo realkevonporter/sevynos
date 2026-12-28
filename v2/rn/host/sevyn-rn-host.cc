@@ -1883,6 +1883,8 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   // justifyContent (the list omitted "auto") and position (omitted
   // "static"): "center" mapped to FlexStart, "absolute" to Relative.
   // flexDirection: column, column-reverse, row, row-reverse
+  yoga_->setDirection(
+      nodeId, enumVal("direction", {"inherit", "ltr", "rtl"}, 0));
   yoga_->setFlexDirection(
       nodeId, enumVal("flexDirection", {"column", "column-reverse", "row",
                                         "row-reverse"},
@@ -1956,9 +1958,10 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   // Per-edge padding/margin keys.
   static const char* kPadKeys[] = {"paddingLeft", "paddingTop",
                                    "paddingRight", "paddingBottom",
-                                   "paddingHorizontal", "paddingVertical"};
-  static const int kPadEdges[] = {0, 1, 2, 3, 6, 7};
-  for (size_t i = 0; i < 6; i++) {
+                                   "paddingHorizontal", "paddingVertical",
+                                   "paddingStart", "paddingEnd"};
+  static const int kPadEdges[] = {0, 1, 2, 3, 6, 7, 4, 5};
+  for (size_t i = 0; i < 8; i++) {
     if (hasProp(rt, style, kPadKeys[i])) {
       jsi::Value v = jsProp(rt, style, kPadKeys[i]);
       if (v.isNumber())
@@ -1967,12 +1970,14 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   }
   static const char* kMarKeys[] = {"marginLeft", "marginTop", "marginRight",
                                    "marginBottom", "marginHorizontal",
-                                   "marginVertical"};
-  for (size_t i = 0; i < 6; i++) {
+                                   "marginVertical", "marginStart",
+                                   "marginEnd"};
+  static const int kMarEdges[] = {0, 1, 2, 3, 6, 7, 4, 5};
+  for (size_t i = 0; i < 8; i++) {
     if (hasProp(rt, style, kMarKeys[i])) {
       jsi::Value v = jsProp(rt, style, kMarKeys[i]);
       if (v.isNumber())
-        yoga_->setMargin(nodeId, kPadEdges[i], (float)v.asNumber());
+        yoga_->setMargin(nodeId, kMarEdges[i], (float)v.asNumber());
     }
   }
   // Position offsets (top/left/bottom/right) for absolute and
@@ -1980,9 +1985,11 @@ void RnHost::applyStyle(jsi::Runtime& rt, int nodeId,
   // its static position, so floating buttons (Tokrah's Go Live
   // button, bottom:92 right:24) landed on top of the first story
   // tile instead of bottom-right.
-  static const char* kPosKeys[] = {"top", "left", "bottom", "right"};
-  static const int kPosEdges[] = {1, 0, 3, 2}; // YGEdgeTop/Left/Bottom/Right
-  for (size_t i = 0; i < 4; i++) {
+  static const char* kPosKeys[] = {"top", "left", "bottom", "right",
+                                   "start", "end"};
+  // YGEdgeTop/Left/Bottom/Right/Start/End
+  static const int kPosEdges[] = {1, 0, 3, 2, 4, 5};
+  for (size_t i = 0; i < 6; i++) {
     if (!hasProp(rt, style, kPosKeys[i]))
       continue;
     jsi::Value v = jsProp(rt, style, kPosKeys[i]);
@@ -2095,13 +2102,17 @@ void RnHost::installYoga(jsi::Runtime& rt, jsi::Object& sevyn) {
            (void)rt;
            return jsi::Value::undefined();
          });
-  hostFn("yogaCalculateLayout", 3,
+  hostFn("yogaCalculateLayout", 4,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
            if (count >= 3)
-             yoga_->calculateLayout((int)args[0].asNumber(),
-                                    (float)args[1].asNumber(),
-                                    (float)args[2].asNumber());
+             yoga_->calculateLayout(
+                 (int)args[0].asNumber(), (float)args[1].asNumber(),
+                 (float)args[2].asNumber(),
+                 count >= 4 && args[3].isString() &&
+                         args[3].asString(rt).utf8(rt) == "rtl"
+                     ? 2
+                     : 1);
            (void)rt;
            return jsi::Value::undefined();
          });
@@ -6988,8 +6999,16 @@ void RnHost::drainAnimationFrames() {
 }
 
 void RnHost::tickFabricMaps() {
-  if (fabric_)
+  if (fabric_) {
     fabric_->tickMaps();
+    bool rtl = false;
+    {
+      std::lock_guard<std::mutex> lk(statusMutex_);
+      auto it = statusSnapshot_.find("i18n.rtl");
+      rtl = it != statusSnapshot_.end() && it->second == "1";
+    }
+    fabric_->setLayoutDirectionRtl(rtl);
+  }
 }
 
 int RnHost::failOpenLock(int code, const char* reason) {

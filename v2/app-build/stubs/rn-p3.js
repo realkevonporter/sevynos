@@ -573,11 +573,11 @@ function nativeVibrationModule() {
 }
 
 // ------------------------------------------------------------------
-// ToastAndroid: the OS mapping is the notification pipeline
-// (Sevyn.notify — banner + inbox) when the app holds the
-// notifications permission, else the status channel + log. Gravity
-// and offsets are recorded; the shell banner does not position by
-// gravity yet (named limit in the registry).
+// ToastAndroid: the OS mapping is the shell toast pill — the
+// toast.* status keys carry message/gravity/offsets/duration and
+// ToastOverlay in both shells renders it at the requested
+// gravity for SHORT/LONG. A toast is transient: it never posts
+// to the notification inbox/Center.
 const TOAST_CONSTANTS = { SHORT: 0, LONG: 1, TOP: 48, BOTTOM: 80, CENTER: 17 };
 function createToastAndroid() {
   let last = null;
@@ -585,17 +585,10 @@ function createToastAndroid() {
     const text = String(message == null ? "" : message);
     last = { message: text, duration, gravity, xOffset, yOffset, at: Date.now() };
     let delivered = false;
-    const notify = hostFn("notify");
-    if (notify && text) {
-      try {
-        delivered =
-          notify({ title: text.slice(0, 48), body: text.slice(0, 120) }) === true;
-      } catch {}
-    }
     const setStatus = hostFn("setStatus");
     if (setStatus) {
       try {
-        const statusOk = setStatus("toast.message", text.slice(0, 200)) === true;
+        const statusOk = setStatus("toast.message", text.slice(0, 60)) === true;
         setStatus(
           "toast.gravity",
           String(gravity == null ? TOAST_CONSTANTS.BOTTOM : gravity),
@@ -613,7 +606,7 @@ function createToastAndroid() {
     logLine("[toast] " + text);
     if (!delivered) {
       warnUnsupported(
-        "ToastAndroid.show() — notification pipeline refused (notifications permission?) and no status channel",
+        "ToastAndroid.show() — no status channel for the shell toast pill",
       );
     }
   }
@@ -854,10 +847,10 @@ function nativeDeviceEventManagerModule() {
 // ------------------------------------------------------------------
 // I18nManager: RTL state is real and queryable. isRTL is true when
 // forced, or when allowed and the OS language is an RTL language
-// (settings `language`, BCP 47). Layout mirroring itself is
-// Yoga's direction handling, which the renderer does not flip yet
-// (named limit) — the state, constants, and swap flag are truthful
-// so apps can branch on them today.
+// (settings `language`, BCP 47). Changes publish i18n.rtl on the
+// status channel; the reconciler renderer lays the root out with
+// Yoga RTL direction (row mirroring + start/end edges), and a
+// per-node style `direction` reaches Yoga through the host parser.
 const RTL_LANGUAGES = ["ar", "he", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ckb"];
 function createI18nManager() {
   let allowRTL = true;
@@ -874,15 +867,27 @@ function createI18nManager() {
     const lang = String(locale()).toLowerCase().split(/[-_]/)[0];
     return RTL_LANGUAGES.indexOf(lang) !== -1;
   }
+  function publish() {
+    const setStatus = hostFn("setStatus");
+    if (setStatus) {
+      try {
+        setStatus("i18n.rtl", isRTL() ? "1" : "0");
+        setStatus("i18n.swap", doLeftAndRightSwapInRTL ? "1" : "0");
+      } catch {}
+    }
+  }
   const api = {
     allowRTL(value) {
       allowRTL = !!value;
+      publish();
     },
     forceRTL(value) {
       forceRTL = !!value;
+      publish();
     },
     swapLeftAndRightInRTL(value) {
       doLeftAndRightSwapInRTL = !!value;
+      publish();
     },
     getConstants() {
       return {

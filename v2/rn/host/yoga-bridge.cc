@@ -99,10 +99,16 @@ void YogaBridge::callMeasure(int id, float width, int widthMode,
   it->second(width, widthMode, height, heightMode, w, h);
 }
 
-void YogaBridge::calculateLayout(int rootId, float width, float height) {
+void YogaBridge::calculateLayout(int rootId, float width, float height,
+                                 int direction) {
   YGNodeRef n = node(rootId);
   if (n)
-    YGNodeCalculateLayout(n, width, height, YGDirectionLTR);
+    YGNodeCalculateLayout(n, width, height, (YGDirection)direction);
+}
+void YogaBridge::setDirection(int id, int v) {
+  YGNodeRef n = node(id);
+  if (n)
+    YGNodeStyleSetDirection(n, (YGDirection)v);
 }
 
 void YogaBridge::getLayout(int id, float& x, float& y, float& w, float& h) {

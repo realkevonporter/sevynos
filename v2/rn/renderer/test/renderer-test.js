@@ -4935,5 +4935,99 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(!lastPresent().ops.some((o) => o.color === "#fedcba"));
   });
 
+    // Track R: LayoutAnimation delete ghost + create scale
+    {
+      const tree = (show) =>
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          show
+            ? h("View", {
+                style: { width: 100, height: 100, backgroundColor: "#123456" },
+              })
+            : null,
+        );
+      renderer.update(tree(true));
+      let deleteDone = false;
+      renderer.animateNextLayout(
+        { duration: 160, delete: { type: "linear", property: "opacity" } },
+        () => {
+          deleteDone = true;
+        },
+      );
+      renderer.update(tree(false));
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      check("Track R LayoutAnimation delete ghost fades", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#123456",
+        );
+        assert.ok(op, "ghost rect present mid-delete");
+        assert.ok(op.opacity < 1 && op.opacity > 0, "ghost opacity " + op.opacity);
+        assert.equal(op.nodeId, -1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      check("Track R LayoutAnimation delete ghost completes", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#123456",
+        );
+        assert.equal(op, undefined);
+        assert.equal(deleteDone, true);
+      });
+    }
+    // Track R: dashed border clipped to corner radii
+    {
+      renderer.update(
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          h("View", {
+            style: {
+              width: 120,
+              height: 80,
+              borderWidth: 3,
+              borderColor: "#ff00ff",
+              borderStyle: "dashed",
+              borderRadius: 20,
+            },
+          }),
+        ),
+      );
+      check("Track R dashed border corners clipped to radii", () => {
+        const ops = lastPresent().ops;
+        const clipAt = ops.findIndex(
+          (o) => o.type === "pushClip" && o.radius === 20 && o.w === 120,
+        );
+        const dashAt = ops.findIndex(
+          (o) => o.type === "rect" && o.color === "#ff00ff",
+        );
+        assert.ok(clipAt >= 0 && dashAt > clipAt, "clip before dash segments");
+        assert.ok(
+          ops.slice(dashAt).some((o) => o.type === "popClip"),
+          "popClip after dashes",
+        );
+      });
+    }
+    // Track R: I18nManager RTL reaches Yoga root direction
+    {
+      const dirs = [];
+      const origCalc = Sevyn.yogaCalculateLayout;
+      Sevyn.yogaCalculateLayout = function (id, w, hh, dir) {
+        dirs.push(dir);
+        return origCalc.call(Sevyn, id, w, hh);
+      };
+      Sevyn.setStatus("i18n.rtl", "1");
+      renderer.update(
+        h("View", { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } }),
+      );
+      Sevyn.setStatus("i18n.rtl", "0");
+      renderer.update(
+        h("View", { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } }),
+      );
+      Sevyn.yogaCalculateLayout = origCalc;
+      check("Track R i18n.rtl drives Yoga direction", () => {
+        assert.ok(dirs.includes("rtl"), "rtl passed: " + dirs.join(","));
+        assert.equal(dirs[dirs.length - 1], "ltr");
+      });
+    }
   console.log(`\n${passed} renderer checks passed`);
 })();

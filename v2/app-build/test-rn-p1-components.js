@@ -365,22 +365,84 @@ async function runSuite(label, RN) {
       fallback.type === "Image" && fallback.props.source === "/tmp/ok.png",
     );
 
+    // Remote/data/numeric sources resolve to the disk cache and paint.
+    const cacheWrites = [];
+    let fetchHeaders = null;
+    const writtenCache = new Set();
+    global.Sevyn = {
+      imageInfo: (uri) =>
+        writtenCache.has(uri) || uri.endsWith("ok.png")
+          ? { ok: true, width: 320, height: 240, path: uri }
+          : { ok: false, error: "decode failed" },
+      execAsync: async (cmd) => {
+        cacheWrites.push(cmd);
+        const m = cmd.match(/write-base64 (\S+)/);
+        if (m) writtenCache.add(m[1]);
+        return "0\n";
+      },
+    };
+    global.fetch = async (uri, opts) => {
+      fetchHeaders = opts && opts.headers;
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer,
+      };
+    };
     const remoteEvents = [];
     const inst3 = makeInstance();
-    const remote = render(inst3, () =>
-      RN.Image({
-        source: { uri: "https://example.com/x.png" },
-        onError: (e) => remoteEvents.push(e.nativeEvent.error),
-        onLoad: () => remoteEvents.push("load"),
-      }),
-    );
-    await sleep(10);
+    const remoteProps = {
+      source: {
+        uri: "https://example.com/x.png",
+        headers: { Authorization: "Bearer test" },
+      },
+      onError: (e) => remoteEvents.push(["error", e.nativeEvent.error]),
+      onLoad: (e) => remoteEvents.push(["load", e.nativeEvent.source.width]),
+      onLoadEnd: () => remoteEvents.push("end"),
+    };
+    render(inst3, () => RN.Image(remoteProps));
+    await sleep(20);
+    const remotePaint = render(inst3, () => RN.Image(remoteProps));
     check(
-      at("Image remote honestly errors in reconciler"),
-      remote.type === "View" &&
-        remoteEvents.length === 1 &&
-        /Fabric/.test(remoteEvents[0]),
+      at("Image remote fetches with headers, caches, paints"),
+      remotePaint.type === "Image" &&
+        String(remotePaint.props.source).includes(".sevyn-image-cache") &&
+        fetchHeaders.Authorization === "Bearer test" &&
+        cacheWrites.some((c) => c.includes("write-base64")) &&
+        JSON.stringify(remoteEvents) === JSON.stringify([["load", 320], "end"]),
     );
+    const dataSize = await new Promise((resolve) =>
+      RN.Image.getSize(
+        "data:image/png;base64,iVBORw==",
+        (w, h) => resolve([w, h]),
+        () => resolve(null),
+      ),
+    );
+    check(at("Image data URI getSize"), JSON.stringify(dataSize) === "[320,240]");
+    const assetId = RN.AssetRegistry.registerAsset({
+      httpServerLocation: "/assets",
+      name: "logo",
+      type: "png",
+      width: 64,
+      height: 64,
+      scales: [1, 2],
+    });
+    check(
+      at("Image resolveAssetSource numeric"),
+      RN.Image.resolveAssetSource(assetId).uri === "/assets/logo@2x.png",
+    );
+    const cacheState = await RN.Image.queryCache(["https://example.com/x.png"]);
+    check(
+      at("Image queryCache memory"),
+      cacheState["https://example.com/x.png"] === "memory",
+    );
+    delete global.fetch;
+    global.Sevyn = {
+      imageInfo: (uri) =>
+        uri.endsWith("ok.png")
+          ? { ok: true, width: 640, height: 480 }
+          : { ok: false, error: "decode failed" },
+    };
 
     // getSize / prefetch share the probe
     const size = await new Promise((resolve) =>

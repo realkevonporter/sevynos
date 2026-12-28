@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sevyn::fabric {
@@ -32,8 +33,10 @@ namespace sevyn::fabric {
 // (bad URL, DNS, connect/TLS, non-200, over-cap, timeout) returns
 // false and fills `error` with the reason. `status` is the last HTTP
 // status seen (0 when no response arrived).
-bool fetchUrl(const std::string& url, std::vector<uint8_t>& out,
-              long& status, std::string& error);
+bool fetchUrl(
+    const std::string& url, std::vector<uint8_t>& out, long& status,
+    std::string& error,
+    const std::vector<std::pair<std::string, std::string>>& headers = {});
 
 // Caps (see the .cc for the reasoning).
 constexpr size_t kMaxFetchBytes = 32u * 1024u * 1024u; // 32 MB
