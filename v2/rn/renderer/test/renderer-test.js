@@ -4569,6 +4569,81 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(top.every((o) => o.h === 2) && bottom.every((o) => o.h === 4));
   });
 
+  // ---- Tokrah header/tab-bar display (GF65 2026-12-28) -------
+  // Feed header overlay: absolute, zIndex 20, elevation-only,
+  // declared BEFORE the list in tree order — zIndex must still
+  // paint it above the list. Tab pill: shadow-only wrapper
+  // (Shadows.raised, no background) over a white pill rect.
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 480, height: 800, backgroundColor: "#ffffff" } },
+      h(
+        "View",
+        {
+          style: {
+            position: "absolute", left: 0, right: 0, top: 0,
+            zIndex: 20, elevation: 20, height: 68,
+          },
+        },
+        h("View", {
+          style: {
+            height: 58, marginHorizontal: 10, borderRadius: 20,
+            backgroundColor: "rgba(255,255,255,0.97)",
+            shadowColor: "#000000", shadowOffset: { width: 0, height: 5 },
+            shadowOpacity: 0.1, shadowRadius: 14, elevation: 3,
+          },
+        }),
+      ),
+      h("View", {
+        style: { width: 480, height: 800, backgroundColor: "#f5eedd" },
+      }),
+      h(
+        "View",
+        {
+          style: {
+            position: "absolute", left: 67, bottom: 12,
+            width: 300, height: 58, borderRadius: 29,
+            shadowColor: "#000000", shadowOffset: { width: 0, height: 4 },
+            shadowOpacity: 0.35, shadowRadius: 10, elevation: 6,
+          },
+        },
+        h("View", {
+          style: { width: 300, height: 58, borderRadius: 29, backgroundColor: "#ffffff" },
+        }),
+      ),
+    ),
+  );
+  check("zIndex overlay paints above later sibling + elevation/shadow layers", () => {
+    const ops = lastPresent().ops;
+    const feed = ops.find((o) => o.type === "rect" && o.color === "#f5eedd");
+    const header = ops.find(
+      (o) => o.type === "rect" && o.color === "rgba(255,255,255,0.97)",
+    );
+    assert.ok(feed && header, "feed + header rects");
+    assert.ok(ops.indexOf(header) > ops.indexOf(feed), "header above feed");
+    // Elevation-only overlay shadow: layered black rects wider
+    // than the 480 surface, under the header pill.
+    const elev = ops.filter(
+      (o) => o.type === "rect" && /^#000000[0-9a-f]{2}$/.test(o.color) && o.w > 480,
+    );
+    assert.ok(elev.length >= 4, "elevation shadow layers: " + elev.length);
+    assert.ok(ops.indexOf(elev[0]) < ops.indexOf(header), "elevation under header");
+    // Tab pill raised shadow: 8 layers under the white pill.
+    const pill = ops.filter(
+      (o) => o.type === "rect" && o.color === "#ffffff" && o.w === 300 && o.h === 58,
+    ).pop();
+    const pillShadows = ops.filter(
+      (o) => o.type === "rect" && /^#000000[0-9a-f]{2}$/.test(o.color) &&
+        o.w > 300 && o.w < 340 && o.y > 600,
+    );
+    assert.ok(pill, "tab pill rect");
+    assert.ok(pillShadows.length >= 8, "pill shadow layers: " + pillShadows.length);
+    assert.ok(
+      ops.indexOf(pillShadows[pillShadows.length - 1]) < ops.indexOf(pill),
+      "pill shadow under pill",
+    );
+  });
   // ---- paint: inset boxShadow + Image tint/blur -------------
   renderer.update(
     h(

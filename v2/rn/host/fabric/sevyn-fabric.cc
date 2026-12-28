@@ -87,6 +87,7 @@
 #include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
+#include "sevyn-view-props.h"
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
@@ -123,7 +124,8 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   // is a no-op.
   static ComponentDescriptorProviderRegistry providerRegistry;
   providerRegistry.add(concreteComponentDescriptorProvider<RootComponentDescriptor>());
-  providerRegistry.add(concreteComponentDescriptorProvider<ViewComponentDescriptor>());
+  // SevynView: vendored View + elevation (sevyn-view-props.h).
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<ScrollViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<ParagraphComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<TextComponentDescriptor>());

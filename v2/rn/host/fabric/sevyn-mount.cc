@@ -36,6 +36,7 @@
 #include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
+#include "sevyn-view-props.h"
 #include "sevyn-web-view.h"
 #include "sevyn-multiline-text.h"
 #include "sevyn-text-input.h"
@@ -3022,8 +3023,28 @@ void SevynMount::emitNode(
                                  : 0x000000ff,
                              (float)props->shadowOpacity});
         }
+        // Android elevation (sevyn-view-props.h): when no shadow*/
+        // boxShadow describes the shadow, elevation does — dy and
+        // blur scale with depth, opacity is shadowOpacity when set
+        // else the Material-ish 0.3 the reconciler renderer uses.
+        // Tokrah's header overlay is elevation-only (20); without
+        // this it painted flat against the feed.
+        if (shadows.empty()) {
+          auto* viewProps = dynamic_cast<const SevynViewProps*>(props);
+          float elevation =
+              viewProps != nullptr ? (float)viewProps->elevation : 0.0f;
+          if (elevation > 0) {
+            shadows.push_back({0.0f, elevation / 2.0f, elevation, 0,
+                               props->shadowColor
+                                   ? colorToRgba(*props->shadowColor)
+                                   : 0x000000ff,
+                               props->shadowOpacity > 0
+                                   ? (float)props->shadowOpacity
+                                   : 0.3f});
+          }
+        }
         for (const auto& sh : shadows) {
-          int layers = sh.blur > 0 ? 4 : 1;
+          int layers = sh.blur > 0 ? 8 : 1;
           for (int i = layers; i >= 1; i--) {
             float grow = sh.spread + sh.blur * i / layers;
             float alpha = sh.opacity / layers *

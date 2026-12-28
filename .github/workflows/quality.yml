@@ -736,6 +736,12 @@ jobs:
       # pixels on both paint paths.
       - name: Headless Fabric gradient probe (gradient gate)
         run: sh v2/rn/host/test-fabric-gradient.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Tab-bar/header gate: Tokrah's exact header overlay
+      # (zIndex/elevation) + sketch tab bar (shadow-only pill)
+      # prove header-above-list paint and layered shadows incl.
+      # elevation, which Fabric props used to drop.
+      - name: Headless Fabric tabbar/header probe (Tokrah display gate)
+        run: sh v2/rn/host/test-fabric-tabbar-header.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # W6 gate: the Fabric TextInput probe — a fabric bundle with two
       # controlled TextInputs (email + secureTextEntry password) proves
       # the SevynOS TextInput descriptor mounts, a tap focuses a
