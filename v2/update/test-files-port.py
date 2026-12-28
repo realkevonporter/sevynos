@@ -225,11 +225,28 @@ def main():
             ok_shape = False
     check("volumes: every line is mount/label/removable/size/avail",
           ok_shape, r.stdout)
+    # Files update: ESP/boot system mounts are never user volumes,
+    # and /data (the running system) is never removable/ejectable
+    # even when booted from a USB stick.
+    mounts = [line.split("\t")[0] for line in lines]
+    check("volumes: no ESP/boot system mounts exposed",
+          not any(m in ("/esp", "/efi", "/boot", "/boot/efi")
+                  or m.startswith("/boot/") or m.startswith("/efi/")
+                  or (m.startswith("/media/")
+                      and m.rsplit("/", 1)[-1].lower()
+                      in ("esp", "efi", "sevynesp", "boot"))
+                  for m in mounts), r.stdout)
+    check("volumes: /data is never removable",
+          all(line.split("\t")[2] == "0" for line in lines
+              if line.split("\t")[0] == "/data"), r.stdout)
 
     # --- eject: refuses non-removable and unknown volumes -------------
     r = run_cli(binary, ["files", "eject", "/"])
     check("eject /: refused (not removable)", r.returncode == 1, r.stderr)
     check("eject /: says not removable", "not removable" in r.stderr, r.stderr)
+    r = run_cli(binary, ["files", "eject", "/esp"])
+    check("eject /esp: refused (system mount, not a volume)",
+          r.returncode == 1, r.stderr)
     r = run_cli(binary, ["files", "eject", "/media/no-such-stick"])
     check("eject unknown mount: exit 1", r.returncode == 1, r.stderr)
     check("eject unknown mount: says no such volume",

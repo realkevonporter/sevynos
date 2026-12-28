@@ -84,8 +84,17 @@
 // per-folder views are deferred). Trash (gap unit 39): Delete
 // moves to /data/.Trash (`sevyn files trash`); the Trash sidebar
 // row opens it, where Restore / Delete Permanently / Empty Trash
-// act. Out of scope for this port: archive extract, back/forward,
-// Places. Back/forward history (gap unit 41) rides the toolbar.
+// act. Back/forward history (gap unit 41) rides the toolbar.
+//
+// Files update (2026-12-27): listings carry size + modified date
+// (batched `sevyn files stat`), the toolbar Sort button cycles
+// name/size/date, New Folder lives on the toolbar + empty-space
+// menu + Ctrl+N, the info drawer shows size/date and an image or
+// text preview, and the keyboard covers arrows/Home/End/PageUp/
+// PageDown selection, Ctrl+A, Delete, F2 rename, Backspace up,
+// and Alt+Left/Right history. Paste re-reads the shared clipboard
+// before acting and a partial paste keeps only the un-pasted
+// remainder, so a retry never duplicates what already landed.
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
@@ -93,6 +102,7 @@ import { useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import {
   getSurfaceSizeSnapshot,
+  scrollTo,
   setAppKeyHandler,
   subscribeSurfaceSize,
 } from "../../rn/renderer/sevyn-renderer";
@@ -142,6 +152,7 @@ import {
   parseClipboardOutput,
   parseVolumesOutput,
   sortVolumesForSidebar,
+  volumesForSidebar,
   type Volume,
 } from "./volumes";
 import { driveTile, fileTileForEntry, glyphForIcon } from "./file-icons";
@@ -157,6 +168,19 @@ import {
   type FilesView,
 } from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
+import {
+  DEFAULT_FILES_SORT,
+  filesSortLabel,
+  formatModified,
+  freeFolderName,
+  nextFilesSort,
+  parseFilesStatOutput,
+  previewKindForName,
+  quoteCliArg,
+  remainingAfterPartial,
+  sortFileEntries,
+  type FilesSort,
+} from "./files-meta";
 import { VectorIcon } from "./vector-icon";
 import { getOpenFile } from "./open-file";
 import { isArchiveName } from "./archive";
@@ -175,7 +199,7 @@ import {
   type VerifyInfo,
 } from "../../rn/renderer/app-install";
 
-type Entry = { type: string; name: string };
+type Entry = { type: string; name: string; size?: number; mtime?: number };
 
 /** The user's accent (Settings → Appearance), violet default. */
 function readAccent(): FileIconAccent {
@@ -189,16 +213,29 @@ function readFilesView(): FilesView {
   return normalizeFilesView(parseField(out, "filesView"));
 }
 
-// Double-quote one CLI argument (the host's tokenizer strips the
-// quotes and unescapes \" / \\, so names with spaces pass through
-// intact — same helper as DesktopIcons). Without it, a path with a
-// space (e.g. "Artist - Title.mp3") splits into the wrong arg count
-// and the CLI falls through to usage().
-function q(s: string): string {
-  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+/** The Files sort: the global `filesSort` setting ("size:-1"), name ↑ when unset. */
+function readFilesSort(): FilesSort {
+  const { out } = runCli("sevyn settings get filesSort");
+  const raw = parseField(out, "filesSort") ?? "";
+  const [key, dir] = raw.split(":");
+  if (key === "name" || key === "size" || key === "date") {
+    return { key, dir: dir === "-1" ? -1 : 1 };
+  }
+  return DEFAULT_FILES_SORT;
 }
 
-function listDir(path: string): { entries: Entry[]; error: string | null } {
+// Double-quote one CLI argument (files-meta quoteCliArg): the host
+// tokenizer strips the quotes and unescapes \" / \\, so names with
+// spaces pass through intact. Without it, a path with a space
+// (e.g. "Artist - Title.mp3") splits into the wrong arg count and
+// the CLI falls through to usage(). Every path/name argument below
+// goes through q — no operation concatenates a raw user path.
+const q = quoteCliArg;
+
+function listDir(
+  path: string,
+  withMeta = false,
+): { entries: Entry[]; error: string | null } {
   const { code, out } = runCli("sevyn files list " + q(path));
   if (code !== 0) return { entries: [], error: out.trim() || "could not list " + path };
   const entries: Entry[] = [];
@@ -210,6 +247,28 @@ function listDir(path: string): { entries: Entry[]; error: string | null } {
     // /data/.files-clipboard.json, which lives in /data.
     if (name.startsWith(".")) continue;
     if (type === "d" || type === "f" || type === "l") entries.push({ type, name });
+  }
+  if (withMeta && entries.length > 0) {
+    // Size + modified date from the existing stat verb, batched:
+    // the host exec tokenizer caps a command at 64 tokens, so 40
+    // quoted paths per call stays comfortably under it. A failed
+    // batch leaves those entries without metadata (the row shows
+    // blanks) rather than failing the whole listing.
+    for (let i = 0; i < entries.length; i += 40) {
+      const batch = entries.slice(i, i + 40);
+      const stat = runCli(
+        "sevyn files stat " + batch.map((e) => q(joinPath(path, e.name))).join(" "),
+      );
+      if (stat.code !== 0) continue;
+      const meta = parseFilesStatOutput(stat.out);
+      for (const e of batch) {
+        const m = meta[joinPath(path, e.name)];
+        if (m) {
+          e.size = m.size;
+          e.mtime = m.mtime;
+        }
+      }
+    }
   }
   return { entries, error: null };
 }
@@ -252,13 +311,15 @@ declareActions({
       },
       run: ({ path }) => {
         const folder = typeof path === "string" && path !== "" ? path : agentCurrentFolder;
-        const r = listDir(folder);
+        const r = listDir(folder, true);
         if (r.error) agentFail(r.error, "could not list " + folder);
         return {
           folder,
           entries: r.entries.map((e) => ({
             name: e.name,
             kind: e.type === "d" ? "folder" : "file",
+            size: e.size ?? null,
+            modified: formatModified(e.mtime) || null,
           })),
         };
       },
@@ -351,7 +412,10 @@ declareActions({
 function loadVolumes(): Volume[] {
   const { code, out } = runCli("sevyn files volumes");
   if (code !== 0) return [];
-  return sortVolumesForSidebar(parseVolumesOutput(out));
+  // volumesForSidebar drops ESP/boot system mounts and clears the
+  // removable flag on / and /data (booting from a stick must not
+  // offer Eject on the running system).
+  return sortVolumesForSidebar(volumesForSidebar(parseVolumesOutput(out)));
 }
 
 function loadClipboard(): ClipboardEntry | null {
@@ -538,7 +602,7 @@ export function Files(): React.ReactElement {
   // light fill. A mode change applies on the app's next launch.
   const { mode, colors } = useTheme();
   const [entries, setEntries] = React.useState<Entry[]>(() => {
-    const r = listDir("/data");
+    const r = listDir("/data", true);
     if (!r.error) Sevyn.log("FILES listed /data (" + r.entries.length + ")");
     return r.entries;
   });
@@ -577,6 +641,15 @@ export function Files(): React.ReactElement {
   const [query, setQuery] = React.useState("");
   // Info drawer (the redesign): the right-hand details column.
   const [infoOpen, setInfoOpen] = React.useState(false);
+  // Listing sort (Files update): name/size/date, persisted as the
+  // global filesSort setting like filesView.
+  const [sort, setSort] = React.useState<FilesSort>(() => readFilesSort());
+  // Text preview cache for the info drawer, keyed by path so a
+  // re-render never re-reads the file.
+  const [previewText, setPreviewText] = React.useState<{
+    path: string;
+    text: string;
+  } | null>(null);
   // Open context menu (M6): Genesis draws it, so the app keeps
   // only an open-flag (the drag gate — no drag may start under a
   // context menu) and the pending menu's install target in a ref.
@@ -613,35 +686,6 @@ export function Files(): React.ReactElement {
       menuPendingRef.current = null;
       setMenuOpen(false);
     });
-  });
-
-  // Keyboard copy/cut/paste (2A): Ctrl+C / Ctrl+X / Ctrl+V through
-  // the renderer's app key handler slot (see the header comment).
-  // Re-registered after every render (no deps), like the menu
-  // subscription above — the handler always closes over the
-  // current render's selection / clipboard. Plain chords only: a
-  // shifted or alt-modified chord is not a Files shortcut and
-  // falls through to the focus keys below.
-  React.useEffect(() => {
-    setAppKeyHandler((ev) => {
-      if (!ev.pressed || !ev.ctrl || ev.shift || ev.alt || ev.super || ev.meta) {
-        return false;
-      }
-      switch (ev.key) {
-        case 45: // X — cut the selection.
-          cutOrCopy("cut");
-          return true;
-        case 46: // C — copy the selection.
-          cutOrCopy("copy");
-          return true;
-        case 47: // V — paste into the current folder.
-          paste();
-          return true;
-        default:
-          return false;
-      }
-    });
-    return () => setAppKeyHandler(null);
   });
 
   // Open a Genesis inline context menu at (x, y). The open attempt
@@ -690,10 +734,12 @@ export function Files(): React.ReactElement {
   // query is empty, the name-filtered one while searching. Row
   // interactions (press, marquee, drag) work on the shown entries;
   // paste / drop collision checks still use the full `entries`.
-  const shown =
+  const shown = sortFileEntries(
     query === ""
       ? entries
-      : entries.filter((e) => e.name.toLowerCase().includes(query.toLowerCase()));
+      : entries.filter((e) => e.name.toLowerCase().includes(query.toLowerCase())),
+    sort,
+  );
   // The list's window-top: the 48px toolbar plus the 40px
   // selection header while a selection exists (the sidebar never
   // shifts — its hit-test still uses LIST_TOP).
@@ -705,6 +751,7 @@ export function Files(): React.ReactElement {
   // Slots in the grid: the ".." cell first when the path is not
   // the root, then one cell per shown entry.
   const gridSlots = (path !== "/" ? 1 : 0) + shown.length;
+  const inTrash = path === TRASH_DIR;
   // The breadcrumb pills for the current path (the redesign).
   const crumbs = segmentsOf(path);
   // The selection tint, list + grid: the accent fill at the
@@ -718,6 +765,160 @@ export function Files(): React.ReactElement {
   // keyboard focus.
   const windowActive = useWindowActive();
 
+  // Keyboard (2A + Files update): through the renderer's app key
+  // handler slot (see the header comment), re-registered after
+  // every render so it closes over the current selection/clipboard.
+  // The focused TextInput (search, rename) is offered each key
+  // first and consumes typing/editing keys, so Delete/Backspace/
+  // arrows in a field never reach here; what arrives is a genuine
+  // file-manager shortcut. Enter/Space/Tab stay with the renderer's
+  // focus model (Tab + Enter still activates buttons and rows).
+  React.useEffect(() => {
+    setAppKeyHandler((ev) => {
+      if (!ev.pressed) return false;
+      // A dialog owns the keyboard: Escape closes it, everything
+      // else falls through (the rename field, Tab/Enter on the
+      // install buttons).
+      if (renameDialog || installDialog) {
+        if (ev.key === 1) {
+          setRenameDialog(null);
+          setInstallDialog(null);
+          return true;
+        }
+        return false;
+      }
+      if (ev.ctrl && !ev.alt && !ev.super && !ev.meta) {
+        switch (ev.key) {
+          case 45: // X — cut the selection.
+            if (!ev.shift) cutOrCopy("cut");
+            return true;
+          case 46: // C — copy the selection.
+            if (!ev.shift) cutOrCopy("copy");
+            return true;
+          case 47: // V — paste into the current folder.
+            if (!ev.shift) paste();
+            return true;
+          case 30: // A — select everything shown.
+            if (!ev.shift && shown.length > 0) {
+              setSelection({ selected: namesOf(shown), anchor: 0 });
+              setStatus(statusForSelection({ selected: namesOf(shown), anchor: 0 }));
+            }
+            return true;
+          case 49: // N — new folder (Ctrl+N and Ctrl+Shift+N).
+            newFolder();
+            return true;
+          default:
+            return false;
+        }
+      }
+      if (ev.alt && !ev.ctrl && !ev.super && !ev.meta) {
+        if (ev.key === 105) {
+          goBack();
+          return true;
+        }
+        if (ev.key === 106) {
+          goForward();
+          return true;
+        }
+        return false;
+      }
+      if (ev.ctrl || ev.alt || ev.super || ev.meta) return false;
+      switch (ev.key) {
+        case 111: // Delete — move the selection to Trash.
+          if (selection.selected.length === 0) return false;
+          deleteSelected();
+          return true;
+        case 14: // Backspace — up one folder.
+          if (path === "/") return false;
+          navigate(parentOf(path));
+          return true;
+        case 60: // F2 — rename the single selection.
+          if (selection.selected.length !== 1) return false;
+          startRename();
+          return true;
+        case 103: // Up
+          return moveSelectionBy(view === "grid" ? -gridColumns : -1, !!ev.shift);
+        case 108: // Down
+          return moveSelectionBy(view === "grid" ? gridColumns : 1, !!ev.shift);
+        case 105: // Left (grid only; list keeps focus movement)
+          return view === "grid" ? moveSelectionBy(-1, !!ev.shift) : false;
+        case 106: // Right (grid only)
+          return view === "grid" ? moveSelectionBy(1, !!ev.shift) : false;
+        case 102: // Home — first entry.
+          return moveSelectionTo(0, !!ev.shift);
+        case 107: // End — last entry.
+          return moveSelectionTo(shown.length - 1, !!ev.shift);
+        case 104: // PageUp
+          return moveSelectionBy(view === "grid" ? -gridColumns * 4 : -10, !!ev.shift);
+        case 109: // PageDown
+          return moveSelectionBy(view === "grid" ? gridColumns * 4 : 10, !!ev.shift);
+        default:
+          return false;
+      }
+    });
+    return () => setAppKeyHandler(null);
+  });
+
+  // Arrow/Home/End selection movement over the shown (sorted,
+  // filtered) entries. Shift extends the range from the anchor,
+  // like Shift-click. The newly selected row is scrolled into
+  // view so keyboard navigation never walks off-screen.
+  function moveSelectionTo(index: number, extend: boolean): boolean {
+    if (shown.length === 0) return false;
+    const clamped = Math.max(0, Math.min(shown.length - 1, index));
+    let next: SelectionState;
+    if (extend && selection.anchor !== null) {
+      const lo = Math.min(selection.anchor, clamped);
+      const hi = Math.max(selection.anchor, clamped);
+      next = {
+        selected: namesOf(shown.slice(lo, hi + 1)),
+        anchor: selection.anchor,
+      };
+    } else {
+      next = { selected: [shown[clamped].name], anchor: clamped };
+    }
+    setSelection(next);
+    setStatus(statusForSelection(next));
+    scrollEntryIntoView(clamped);
+    return true;
+  }
+
+  function moveSelectionBy(delta: number, extend: boolean): boolean {
+    if (shown.length === 0) return false;
+    const current =
+      selection.anchor ??
+      shown.findIndex((e) => selection.selected.includes(e.name));
+    if (current < 0) return moveSelectionTo(delta < 0 ? shown.length - 1 : 0, extend);
+    return moveSelectionTo(current + delta, extend);
+  }
+
+  function scrollEntryIntoView(index: number): void {
+    const list = listRef.current;
+    if (!list) return;
+    const viewportH = Math.max(
+      ROW_HEIGHT,
+      surfaceSize.height - listTop - STATUS_HEIGHT,
+    );
+    let top: number;
+    let height: number;
+    if (view === "grid") {
+      const rect = filesGridCellRect((path !== "/" ? 1 : 0) + index, gridColumns);
+      top = rect.y;
+      height = rect.height;
+    } else {
+      top = LIST_PAD_TOP + (path !== "/" ? ROW_HEIGHT : 0) + index * ROW_HEIGHT;
+      height = ROW_HEIGHT;
+    }
+    if (top < list.scrollY) scrollTo(list, 0, top);
+    else if (top + height > list.scrollY + viewportH) {
+      scrollTo(list, 0, top + height - viewportH);
+    }
+  }
+
+  // The listing ScrollView, for marquee/drag hit-tests and for
+  // resetting the scroll offset on navigation.
+  const listRef = React.useRef<ScrollViewInstance>(null);
+
   function refreshVolumes(currentPath: string): void {
     const next = loadVolumes();
     for (const v of next) seenMounts.current.add(v.mountPoint);
@@ -729,11 +930,22 @@ export function Files(): React.ReactElement {
     }
   }
 
-  function navigate(next: string, record = true): void {
-    const r = listDir(next);
+  // Navigate to a folder; returns whether the listing succeeded.
+  // Callers that mutate state around a navigation (back/forward
+  // stacks) must wait for this — a folder that vanished or cannot
+  // be read leaves path, entries, and history untouched.
+  function navigate(next: string, record = true): boolean {
+    let r = listDir(next, true);
+    if (r.error && next === TRASH_DIR) {
+      // First use: /data/.Trash does not exist until the first
+      // Delete creates it, but the Trash sidebar row is always
+      // shown — opening it must show an empty Trash, not an error.
+      runCli("sevyn files mkdir " + q(TRASH_DIR));
+      r = listDir(next, true);
+    }
     if (r.error) {
       setError(r.error);
-      return;
+      return false;
     }
     if (record && next !== path) {
       setBackStack((s) => [...s.slice(-49), path]);
@@ -743,6 +955,14 @@ export function Files(): React.ReactElement {
     // Navigating away closes the install dialog (Install/Cancel
     // close it too — it never survives a listing change).
     setInstallDialog(null);
+    if (next !== path && listRef.current) {
+      // A new folder starts at the top: the ScrollView instance
+      // (and its offset) survives the re-render, so without this
+      // the new listing opens scrolled to wherever the old one
+      // was — blank when the new folder is shorter. A refresh of
+      // the same folder (paste/delete/rename) keeps its offset.
+      scrollTo(listRef.current, 0, 0);
+    }
     setPath(next);
     agentCurrentFolder = next;
     setEntries(r.entries);
@@ -753,22 +973,43 @@ export function Files(): React.ReactElement {
     setFavorites(readFavorites());
     Sevyn.log("FILES listed " + next + " (" + r.entries.length + ")");
     refreshVolumes(next);
+    return true;
   }
 
+  // Back/forward: the stacks move only after the target listing
+  // succeeds, so a dead history entry (folder deleted since)
+  // stays put and the other direction is not corrupted.
   function goBack(): void {
     const target = backStack[backStack.length - 1];
     if (target === undefined) return;
+    if (!navigate(target, false)) return;
     setBackStack((s) => s.slice(0, -1));
     setForwardStack((s) => [...s, path]);
-    navigate(target, false);
   }
 
   function goForward(): void {
     const target = forwardStack[forwardStack.length - 1];
     if (target === undefined) return;
+    if (!navigate(target, false)) return;
     setForwardStack((s) => s.slice(0, -1));
     setBackStack((s) => [...s, path]);
-    navigate(target, false);
+  }
+
+  // Cycle the listing sort (toolbar button + empty-space menu) and
+  // persist it like the view choice. The sort applies even if the
+  // write fails — it just will not survive a restart, and the
+  // status line says so.
+  function cycleSort(): void {
+    const next = nextFilesSort(sort);
+    setSort(next);
+    const { code } = runCli(
+      "sevyn settings set filesSort " + next.key + ":" + next.dir,
+    );
+    setStatus(
+      code === 0
+        ? "Sorted by " + filesSortLabel(next)
+        : "Sorted by " + filesSortLabel(next) + " (could not save the choice)",
+    );
   }
 
   // P3 Launcher: a file launch (Sevyn.openFile, the --open <path>
@@ -972,7 +1213,6 @@ export function Files(): React.ReactElement {
   // time now, not at press time. The band draws in content coords
   // inside the ScrollView, so it scrolls with the list and is
   // clipped to the list viewport.
-  const listRef = React.useRef<ScrollViewInstance>(null);
   const marquee = useMarqueeSelection({
     selection,
     onSelection: (next) => {
@@ -1206,11 +1446,17 @@ export function Files(): React.ReactElement {
   // only when the file clipboard holds an item. With an empty
   // clipboard there is nothing to offer, so no menu opens at all.
   function contextMenuForEmptySpace(ev: ContextMenuEvent): void {
-    if (refreshClipboard().length === 0) return;
-    openFilesMenu(ev.nativeEvent.x, ev.nativeEvent.y, [{ id: "paste", label: "Paste" }], {
-      install: null,
-      extract: null,
-    });
+    const canPaste = refreshClipboard().length > 0;
+    openFilesMenu(
+      ev.nativeEvent.x,
+      ev.nativeEvent.y,
+      [
+        { id: "new-folder", label: "New Folder", disabled: inTrash },
+        { id: "paste", label: "Paste", disabled: !canPaste },
+        { id: "sort", label: "Sort: " + filesSortLabel(sort) },
+      ],
+      { install: null, extract: null },
+    );
   }
 
   // The pick dispatch for a row menu (M6): the item id from the
@@ -1249,6 +1495,12 @@ export function Files(): React.ReactElement {
       case "extract":
         if (extract) extractArchive(extract);
         break;
+      case "new-folder":
+        newFolder();
+        break;
+      case "sort":
+        cycleSort();
+        break;
       default:
         break;
     }
@@ -1281,6 +1533,20 @@ export function Files(): React.ReactElement {
       );
       if (code !== 0) {
         setError(out.trim() || "could not set the clipboard");
+        // The file clipboard already holds the entries staged so
+        // far (the last one set) — mirror exactly those in state,
+        // so Paste never acts on a stale pre-cut clipboard.
+        if (items.length > 0) {
+          setClipboard(items[items.length - 1]);
+          setClipboardItems(items);
+          setStatus(
+            (kind === "cut" ? "Cut " : "Copied ") +
+              items.length +
+              " of " +
+              picked.length +
+              " items",
+          );
+        }
         return;
       }
       items.push({ kind, sourcePath: srcPath, sourceName: e.name, sourceKind: srcKind });
@@ -1325,8 +1591,39 @@ export function Files(): React.ReactElement {
     return pasteEntries();
   }
 
+  // Point the clipboard (state + shared file) at exactly `items`:
+  // the file holds the last entry (single-entry protocol), an
+  // empty list clears it. Used after a partial paste so a retry
+  // draws on the remainder only.
+  function setClipboardTo(items: ClipboardEntry[]): void {
+    if (items.length === 0) {
+      runCli("sevyn files clipboard clear");
+      setClipboard(null);
+      setClipboardItems(null);
+      return;
+    }
+    const last = items[items.length - 1];
+    runCli(
+      "sevyn files clipboard set " +
+        last.kind +
+        " " +
+        q(last.sourcePath) +
+        " " +
+        q(last.sourceName) +
+        " " +
+        last.sourceKind,
+    );
+    setClipboard(last);
+    setClipboardItems(items);
+  }
+
   function paste(): void {
-    const items = pasteEntries();
+    // Re-read the shared file clipboard first: a cut/copy (or
+    // clear) in another window since this one opened must win
+    // over this window's mount-time state — the context menu
+    // already refreshed, but Ctrl+V and the action header drew
+    // on the stale copy.
+    const items = refreshClipboard();
     if (items.length === 0) {
       setStatus("Clipboard is empty.");
       return;
@@ -1336,7 +1633,13 @@ export function Files(): React.ReactElement {
       setStatus("Already here.");
       return;
     }
-    const existing = new Set(entries.map((e) => e.name));
+    // Collision names resolve against a live listing, not this
+    // window's possibly stale one — a file that arrived since the
+    // listing must suffix the paste, not be overwritten by it.
+    const live = listDir(path);
+    const existing = new Set(
+      (live.error ? entries : live.entries).map((e) => e.name),
+    );
     const targets = resolveMultiPasteTargets(items, path, existing);
     if (!targets) {
       const refused = items.find((entry) =>
@@ -1364,8 +1667,21 @@ export function Files(): React.ReactElement {
             );
       if (code !== 0) {
         setError(out.trim() || "could not paste " + target.entry.sourceName);
-        if (pasted > 0)
-          setStatus("Pasted " + pasted + " of " + targets.length + " items");
+        // Partial paste: the clipboard keeps only what did not
+        // land, so pressing Paste again finishes the job instead
+        // of duplicating the items that already pasted. The
+        // listing refreshes either way so the landed items show.
+        setClipboardTo(remainingAfterPartial(items, pasted));
+        if (pasted > 0) {
+          setStatus(
+            "Pasted " +
+              pasted +
+              " of " +
+              targets.length +
+              " items — Paste again for the rest",
+          );
+        }
+        navigate(path);
         return;
       }
       pasted += 1;
@@ -1383,7 +1699,33 @@ export function Files(): React.ReactElement {
     navigate(path);
   }
 
-  const inTrash = path === TRASH_DIR;
+  // New Folder (toolbar, empty-space menu, Ctrl+N): create
+  // "untitled folder" (suffixed on collision) in the open folder
+  // and open Rename on it, Finder-style, so the name is typed
+  // straight away. The mkdir verb is quoted like every other op,
+  // so a parent path with spaces works.
+  function newFolder(): void {
+    if (inTrash) {
+      setStatus("Cannot create a folder in the Trash.");
+      return;
+    }
+    const live = listDir(path);
+    const existing = new Set(
+      (live.error ? entries : live.entries).map((e) => e.name),
+    );
+    const name = freeFolderName(existing);
+    const target = joinPath(path, name);
+    const { code, out } = runCli("sevyn files mkdir " + q(target));
+    if (code !== 0) {
+      setError(out.trim() || "could not create a folder here");
+      return;
+    }
+    setStatus("Created " + name);
+    navigate(path);
+    setSelection({ selected: [name], anchor: null });
+    setRenameName(name);
+    setRenameDialog({ path: target, name });
+  }
 
   // Delete (gap unit 39): outside the Trash this moves the
   // selection to /data/.Trash (recoverable); inside the Trash it
@@ -1430,6 +1772,9 @@ export function Files(): React.ReactElement {
       const { code, out } = filesRestore(e.name);
       if (code !== 0) {
         setError(out.trim() || "could not restore " + e.name);
+        if (restored > 0) {
+          setStatus("Restored " + restored + " of " + picked.length + " items");
+        }
         navigate(path);
         return;
       }
@@ -1505,9 +1850,32 @@ export function Files(): React.ReactElement {
       setError(out.trim() || "could not eject " + label);
       return;
     }
-    setStatus("Ejected " + label);
-    refreshVolumes(path);
+    // Browsing the ejected volume: land on Home with the Ejected
+    // status, not on the unplug detector's "Device unplugged".
+    if (path === mountPoint || path.startsWith(mountPoint + "/")) {
+      navigate("/data");
+    }
+    refreshVolumes(path === mountPoint || path.startsWith(mountPoint + "/") ? "/data" : path);
+    setStatus("Ejected " + label + " — safe to remove");
   }
+
+  // Info-drawer text preview: read the first 40 lines of a text
+  // file when the drawer is open on a single selection. Cached by
+  // path in previewText, so re-renders do not re-read; a failed
+  // read previews as empty rather than erroring the drawer.
+  const previewEntry =
+    infoOpen && selection.selected.length === 1 ? selectedEntries()[0] : undefined;
+  const previewPath =
+    previewEntry && previewEntry.type !== "d"
+      ? joinPath(path, previewEntry.name)
+      : null;
+  const previewKind = previewEntry ? previewKindForName(previewEntry.name) : null;
+  React.useEffect(() => {
+    if (!previewPath || previewKind !== "text") return;
+    if (previewText && previewText.path === previewPath) return;
+    const { code, out } = runCli("sevyn files cat " + q(previewPath) + " 1 40");
+    setPreviewText({ path: previewPath, text: code === 0 ? out.slice(0, 2000) : "" });
+  });
 
   const hasClipboard = pasteEntries().length > 0;
   const clipboardLabel =
@@ -1834,6 +2202,49 @@ export function Files(): React.ReactElement {
         >
           {viewToggleSegment("list")}
           {viewToggleSegment("grid")}
+        </Pressable>
+        {/* Sort (Files update): cycles name/size/date, both
+            directions; the label always says the current order. */}
+        <Pressable
+          onPress={cycleSort}
+          style={{
+            height: 28,
+            marginLeft: 8,
+            paddingLeft: 10,
+            paddingRight: 10,
+            borderRadius: 6,
+            backgroundColor: colors.hover,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+            {"Sort: " + filesSortLabel(sort)}
+          </Text>
+        </Pressable>
+        {/* New Folder (Files update): creates and opens Rename. */}
+        <Pressable
+          onPress={newFolder}
+          style={{
+            height: 28,
+            marginLeft: 8,
+            paddingLeft: 10,
+            paddingRight: 10,
+            borderRadius: 6,
+            backgroundColor: colors.hover,
+            justifyContent: "center",
+            alignItems: "center",
+            ...(inTrash ? stateStyle(mode, "disabled") : {}),
+          }}
+        >
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: inTrash ? colors.textMuted : colors.textPrimary,
+            }}
+          >
+            New Folder
+          </Text>
         </Pressable>
         {/* Info drawer toggle (the redesign): a bordered info icon,
             accent-tinted while the drawer is open. */}
@@ -2197,11 +2608,37 @@ export function Files(): React.ReactElement {
                         <Text
                           style={{
                             ...typeStyle("body"),
+                            flex: 1,
                             color:
                               e.type === "d" ? colors.textPrimary : colors.textSecondary,
                           }}
+                          numberOfLines={1}
                         >
                           {e.name}
+                        </Text>
+                        <Text
+                          style={{
+                            ...typeStyle("callout"),
+                            width: 84,
+                            textAlign: "right",
+                            color: colors.textMuted,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {e.type === "d" || e.size === undefined
+                            ? ""
+                            : formatBytes(e.size)}
+                        </Text>
+                        <Text
+                          style={{
+                            ...typeStyle("callout"),
+                            width: 132,
+                            textAlign: "right",
+                            color: colors.textMuted,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {formatModified(e.mtime)}
                         </Text>
                       </View>
                     </Pressable>
@@ -2475,17 +2912,84 @@ export function Files(): React.ReactElement {
                 >
                   {joinPath(path, selection.selected[0])}
                 </Text>
+                {selectedEntries()[0]?.type !== "d" &&
+                selectedEntries()[0]?.size !== undefined ? (
+                  <Text
+                    style={{
+                      ...typeStyle("callout"),
+                      color: colors.textSecondary,
+                      marginTop: 4,
+                    }}
+                  >
+                    {"Size: " + formatBytes(selectedEntries()[0]?.size ?? 0)}
+                  </Text>
+                ) : null}
+                {formatModified(selectedEntries()[0]?.mtime) !== "" ? (
+                  <Text
+                    style={{
+                      ...typeStyle("callout"),
+                      color: colors.textSecondary,
+                      marginTop: 4,
+                    }}
+                  >
+                    {"Modified: " + formatModified(selectedEntries()[0]?.mtime)}
+                  </Text>
+                ) : null}
+                {previewKind === "image" && previewPath ? (
+                  <Image
+                    source={previewPath}
+                    resizeMode="cover"
+                    style={{
+                      width: INFO_DRAWER_WIDTH - 24,
+                      height: 140,
+                      borderRadius: 8,
+                      marginTop: 12,
+                    }}
+                  />
+                ) : null}
+                {previewKind === "text" &&
+                previewText &&
+                previewText.path === previewPath &&
+                previewText.text !== "" ? (
+                  <Text
+                    style={{
+                      ...typeStyle("callout"),
+                      color: colors.textSecondary,
+                      marginTop: 12,
+                    }}
+                    numberOfLines={12}
+                  >
+                    {previewText.text}
+                  </Text>
+                ) : null}
               </React.Fragment>
             ) : selection.selected.length > 1 ? (
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  color: colors.textPrimary,
-                  marginTop: 12,
-                }}
-              >
-                {selection.selected.length + " items selected"}
-              </Text>
+              <React.Fragment>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 12,
+                  }}
+                >
+                  {selection.selected.length + " items selected"}
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("callout"),
+                    color: colors.textSecondary,
+                    marginTop: 4,
+                  }}
+                >
+                  {"Total size: " +
+                    formatBytes(
+                      selectedEntries().reduce(
+                        (sum, e) => sum + (e.type === "d" ? 0 : (e.size ?? 0)),
+                        0,
+                      ),
+                    )}
+                </Text>
+              </React.Fragment>
             ) : (
               <React.Fragment>
                 <Text

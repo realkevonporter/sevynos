@@ -66,6 +66,9 @@ fs.writeFileSync(
     ";\n" +
     "export * as archive from " +
     JSON.stringify(path.join(__dirname, "..", "src", "archive.ts")) +
+    ";\n" +
+    "export * as meta from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "files-meta.ts")) +
     ";\n",
 );
 
@@ -91,6 +94,7 @@ const {
   grid,
   appInstall,
   archive,
+  meta,
 } = require(bundle);
 
 const cutDir = {
@@ -1142,6 +1146,144 @@ check("archive: isArchiveName matches zip/tar/tar.gz/tgz case-insensitively", ()
   assert.equal(archive.isArchiveName("foo.rar"), false);
   assert.equal(archive.isArchiveName("zip"), false);
   assert.equal(archive.isArchiveName(".zip"), false);
+});
+
+// --- Files update (2026-12-27): metadata, sorting, preview, clipboard --
+check("meta: quoteCliArg keeps spaces, quotes and backslashes in one token", () => {
+  assert.equal(meta.quoteCliArg("/data/My Song.mp3"), '"/data/My Song.mp3"');
+  assert.equal(meta.quoteCliArg('/data/a"b\\c.txt'), '"/data/a\\"b\\\\c.txt"');
+  assert.equal(meta.quoteCliArg("/data/plain.txt"), '"/data/plain.txt"');
+});
+
+check("meta: parseFilesStatOutput maps size/mtime by path, skips bad lines", () => {
+  const parsed = meta.parseFilesStatOutput(
+    "123\t1700000000\tf\t/data/My Song.mp3\n" +
+      "0\t1700000100\td\t/data/Photos\n" +
+      "-1\t0\t?\t/data/gone.txt\n" +
+      "garbage\n" +
+      "5\t1700000200\tf\t/data/with\ttab.txt\n",
+  );
+  assert.deepEqual(parsed["/data/My Song.mp3"], { size: 123, mtime: 1700000000 });
+  assert.deepEqual(parsed["/data/Photos"], { size: 0, mtime: 1700000100 });
+  assert.equal(parsed["/data/gone.txt"], undefined);
+  assert.deepEqual(parsed["/data/with\ttab.txt"], { size: 5, mtime: 1700000200 });
+});
+
+check("meta: sortFileEntries groups folders first under every sort", () => {
+  const entries = [
+    { type: "f", name: "big.bin", size: 900, mtime: 100 },
+    { type: "d", name: "zeta", size: 0, mtime: 300 },
+    { type: "f", name: "small.txt", size: 10, mtime: 200 },
+    { type: "d", name: "alpha", size: 0, mtime: 50 },
+  ];
+  const names = (sort) => meta.sortFileEntries(entries, sort).map((e) => e.name);
+  assert.deepEqual(names({ key: "name", dir: 1 }), [
+    "alpha",
+    "zeta",
+    "big.bin",
+    "small.txt",
+  ]);
+  assert.deepEqual(names({ key: "size", dir: -1 }), [
+    "zeta",
+    "alpha",
+    "big.bin",
+    "small.txt",
+  ]);
+  assert.deepEqual(names({ key: "size", dir: 1 }), [
+    "alpha",
+    "zeta",
+    "small.txt",
+    "big.bin",
+  ]);
+  assert.deepEqual(names({ key: "date", dir: -1 }), [
+    "zeta",
+    "alpha",
+    "small.txt",
+    "big.bin",
+  ]);
+  // The input order is not mutated.
+  assert.equal(entries[0].name, "big.bin");
+});
+
+check("meta: nextFilesSort cycles name/size/date both ways and wraps", () => {
+  let sort = meta.DEFAULT_FILES_SORT;
+  const seen = [meta.filesSortLabel(sort)];
+  for (let i = 0; i < 6; i++) {
+    sort = meta.nextFilesSort(sort);
+    seen.push(meta.filesSortLabel(sort));
+  }
+  assert.deepEqual(seen, [
+    "Name ↑",
+    "Name ↓",
+    "Size ↓",
+    "Size ↑",
+    "Date ↓",
+    "Date ↑",
+    "Name ↑",
+  ]);
+});
+
+check("meta: formatModified renders local date+time, blank when unknown", () => {
+  const epoch = Math.floor(new Date(2026, 11, 27, 21, 41).getTime() / 1000);
+  assert.equal(meta.formatModified(epoch), "2026-12-27 21:41");
+  assert.equal(meta.formatModified(0), "");
+  assert.equal(meta.formatModified(undefined), "");
+});
+
+check("meta: previewKindForName picks image/text, nothing else", () => {
+  assert.equal(meta.previewKindForName("photo.JPG"), "image");
+  assert.equal(meta.previewKindForName("notes.md"), "text");
+  assert.equal(meta.previewKindForName("app.tsx"), "text");
+  assert.equal(meta.previewKindForName("clip.mp4"), null);
+  assert.equal(meta.previewKindForName("Makefile"), null);
+  assert.equal(meta.previewKindForName(".hidden"), null);
+});
+
+check("meta: freeFolderName suffixes past collisions", () => {
+  assert.equal(meta.freeFolderName(new Set()), "untitled folder");
+  assert.equal(
+    meta.freeFolderName(new Set(["untitled folder", "untitled folder 2"])),
+    "untitled folder 3",
+  );
+});
+
+check("meta: remainingAfterPartial keeps only the un-pasted remainder", () => {
+  assert.deepEqual(meta.remainingAfterPartial(["a", "b", "c"], 0), ["a", "b", "c"]);
+  assert.deepEqual(meta.remainingAfterPartial(["a", "b", "c"], 2), ["c"]);
+  assert.deepEqual(meta.remainingAfterPartial(["a", "b", "c"], 3), []);
+  assert.deepEqual(meta.remainingAfterPartial(["a"], 9), []);
+});
+
+check("volumes: volumesForSidebar hides ESP/boot and protects / + /data", () => {
+  const vol = (mountPoint, removable) => ({
+    mountPoint,
+    label: mountPoint,
+    removable,
+    sizeBytes: 1000,
+    availableBytes: 500,
+  });
+  const shaped = volumes.volumesForSidebar([
+    vol("/", true), // booted from a stick: still not ejectable
+    vol("/data", true),
+    vol("/esp", true),
+    vol("/boot/efi", false),
+    vol("/media/SEVYNESP", true),
+    vol("/media/ESP", true),
+    vol("/media/MYUSB", true),
+    vol("/media/Photos", false),
+  ]);
+  assert.deepEqual(
+    shaped.map((v) => [v.mountPoint, v.removable]),
+    [
+      ["/", false],
+      ["/data", false],
+      ["/media/MYUSB", true],
+      ["/media/Photos", false],
+    ],
+  );
+  assert.equal(volumes.isSystemMount("/efi"), true);
+  assert.equal(volumes.isSystemMount("/media/usb"), false);
+  assert.equal(volumes.isSystemMount("/data"), false);
 });
 
 console.log(`\nfiles units: ${passed} checks passed`);

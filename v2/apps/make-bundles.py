@@ -132,8 +132,12 @@ OVERRIDES = {
     # status — without status.read the host gates getStatus() /
     # onStatus and the key never arrives (Files already holds it).
     "settings": {"permissions": ["cli.exec", "status.read", "gamepad"]},
+    # Files update (2026-12-27): metadata/sorting/preview/New Folder,
+    # clipboard + history + Trash fixes. Was the indistinguishable
+    # pristine default 1.0.0 build 0 — stamp it so refresh-pristine
+    # and the Store can tell this build from every older one.
     "files": {"permissions": ["status.read", "cli.exec"],
-              "singleInstance": False},
+              "singleInstance": False, "version": "1.1.0", "build": 1},
     "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},
     # Camera is a real app with its own hbc (native camd via
     # `sevyn camera`): cli.exec for the CLI, plus the camera
