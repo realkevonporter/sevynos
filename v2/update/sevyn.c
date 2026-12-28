@@ -784,7 +784,7 @@ static void print_usage(FILE *f)
             "  sevyn notify schedule|list|cancel|cancel-all|due|\n"
             "               presented|dismiss|dismiss-all|badge|badges|\n"
             "               event|events|last-response|permission|\n"
-            "               register|unregister|push|relay\n"
+            "               register|unregister|push|relay|relay-poll\n"
             "                              notification daemon surface\n"
             "                              (persistent schedule, tray,\n"
             "                              badge, response events, on-\n"
@@ -24124,8 +24124,11 @@ static int cmd_notify(int argc, char **argv)
 /*     dismissed / response events to a per-app queue; the app       */
 /*     drains it (the expo-notifications shim polls while listeners  */
 /*     exist). Response = the user tapped the notification.          */
-/* Push tokens stay an honest reject in the shim: there is no push   */
-/* service, and nothing here fabricates one.                         */
+/* Push: the on-device registry (`notify register|push`) plus the   */
+/* Sevyn push relay (https://push.sevynos.org, SEVYN_PUSH_RELAY_URL */
+/* override): `notify relay` reports the configured relay and       */
+/* `notify relay-poll` (overlay tick) drains it per registered app  */
+/* through the same push delivery path, app closed or not.          */
 /*                                                                    */
 /* Deep links: an app declares "schemes": ["tokrah"] in its          */
 /* manifest. `sevyn open <url>` routes http(s) to the Browser and a  */
@@ -25140,11 +25143,29 @@ static int cmd_notify_last_response(int argc, char **argv, int clear)
  * a registered app receives a `remote` event whether it is running
  * or drains the queue on next start. The token is a bearer secret:
  * the store is chmod 0600 and tokens are 24 urandom bytes.
- * Honest boundary: there is no external APNs/FCM-style relay yet, so
- * nothing off-device can reach this registry by itself — `relay`
- * reports that plainly instead of pretending a cloud path exists.
- * A future relay daemon would call `push --token` after verifying
- * the sender; the on-device half it needs is this registry. */
+ * External relay: the Sevyn push relay (default
+ * https://push.sevynos.org, SEVYN_PUSH_RELAY_URL override) mints
+ * ExponentPushToken[sevyn-...] for a registered device token
+ * (expo-notifications getExpoPushTokenAsync) and queues sender
+ * notifications; `relay` reports the configured relay and
+ * `relay-poll` drains it (POST /poll {appId, deviceToken}, drain
+ * semantics) through this same delivery path. The overlay ticks
+ * relay-poll so delivery works with the app closed; a running app
+ * also polls from JS. Whichever polls first delivers — the relay
+ * never returns a drained notification twice. */
+
+/* Configured push relay base URL (no trailing slash). */
+static const char *push_relay_url(void)
+{
+    static char buf[512];
+    const char *url = env_or("SEVYN_PUSH_RELAY_URL",
+                             "https://push.sevynos.org");
+    snprintf(buf, sizeof(buf), "%s", url);
+    size_t len = strlen(buf);
+    while (len > 8 && buf[len - 1] == '/')
+        buf[--len] = '\0';
+    return buf;
+}
 static int push_store_write(char **lines, int n)
 {
     int rc = s4_write_lines(notify_push_path(), lines, n);
@@ -25171,7 +25192,8 @@ static int cmd_notify_register(int argc, char **argv)
         int mine = lapp && ltok && strcmp(lapp, app) == 0;
         if (mine)
             printf("{\"ok\":true,\"app\":\"%s\",\"token\":\"%s\","
-                   "\"relay\":\"none\",\"external\":false}\n", app, ltok);
+                   "\"relay\":\"%s\",\"external\":true}\n", app, ltok,
+                   push_relay_url());
         free(lapp); free(ltok);
         if (mine) { s4_free_lines(lines, n); return 0; }
     }
@@ -25202,7 +25224,8 @@ static int cmd_notify_register(int argc, char **argv)
     if (rc != 0)
         return s4_error("cannot write push registry");
     printf("{\"ok\":true,\"app\":\"%s\",\"token\":\"%s\","
-           "\"relay\":\"none\",\"external\":false}\n", app, token);
+           "\"relay\":\"%s\",\"external\":true}\n", app, token,
+           push_relay_url());
     return 0;
 }
 static int cmd_notify_unregister(int argc, char **argv)
@@ -25230,18 +25253,30 @@ static int cmd_notify_unregister(int argc, char **argv)
     printf("{\"ok\":true,\"app\":\"%s\",\"removed\":%d}\n", app, removed);
     return 0;
 }
-static int cmd_notify_push(int argc, char **argv)
+/* Deliver one remote notification to the app owning `token`:
+ * banner/Center via the inbox + a queued `remote` event for the
+ * app's received listeners. Shared by `notify push` and the relay
+ * poller. 0 on success (app_out/post_id filled when non-NULL);
+ * -1 with *err set to a static reason otherwise. */
+static int notify_push_deliver(const char *token, const char *title,
+                               const char *body, const char *data_b64,
+                               char **app_out, char *post_id,
+                               size_t post_id_cap, const char **err)
 {
-    const char *token = s4_flag(argc, argv, "--token");
-    const char *title = s4_flag(argc, argv, "--title");
-    const char *body = s4_flag(argc, argv, "--body");
-    const char *data_b64 = s4_flag(argc, argv, "--data-b64");
-    if (!token || !*token || !title || !*title)
-        return s4_error("notify push needs --token <t> --title <t>");
+    if (!title || !*title)
+        title = body;
+    if (!body || !*body)
+        body = title;
+    if (!token || !*token || !title || !*title) {
+        *err = "push delivery needs a device token and a title";
+        return -1;
+    }
     char **lines = NULL;
     int n = s4_read_lines(notify_push_path(), &lines);
-    if (n < 0)
-        return s4_error("cannot read push registry");
+    if (n < 0) {
+        *err = "cannot read push registry";
+        return -1;
+    }
     char *app = NULL;
     for (int i = 0; i < n && !app; i++) {
         char *ltok = s4_json_str_field(lines[i], "token");
@@ -25252,38 +25287,47 @@ static int cmd_notify_push(int argc, char **argv)
     s4_free_lines(lines, n);
     if (!app || !valid_app_id(app)) {
         free(app);
-        return s4_error("push delivery refused: unknown device token");
+        *err = "push delivery refused: unknown device token";
+        return -1;
     }
     if (s4_permission_state(app, "notifications") != 2) {
         free(app);
-        return s4_error("push delivery refused: notifications "
-                        "permission revoked for this app");
+        *err = "push delivery refused: notifications "
+               "permission revoked for this app";
+        return -1;
     }
-    char post_id[64];
-    int post_rc = notify_post_inbox(app, title, body ? body : title,
-                                    NULL, NULL, 0, data_b64, NULL,
-                                    post_id, sizeof(post_id));
+    char id_buf[64];
+    int post_rc = notify_post_inbox(app, title, body, NULL, NULL, 0,
+                                    data_b64, NULL, id_buf,
+                                    sizeof(id_buf));
     if (post_rc != 0) {
         free(app);
-        return s4_error("push delivery failed: notification inbox "
-                        "unavailable (statusd unreachable?)");
+        *err = "push delivery failed: notification inbox "
+               "unavailable (statusd unreachable?)";
+        return -1;
     }
     /* Queue the remote event for the app (drained by its JS listener
      * poll, or on next start). Same shape as cmd_notify_event. */
     char *e_title = s4_json_escape(title);
-    char *e_body = s4_json_escape(body ? body : title);
+    char *e_body = s4_json_escape(body);
     char *e_data = s4_json_escape(data_b64 ? data_b64 : "");
+    if (!e_title || !e_body || !e_data) {
+        free(e_title); free(e_body); free(e_data); free(app);
+        *err = "out of memory";
+        return -1;
+    }
     size_t cap = strlen(e_title) + strlen(e_body) + strlen(e_data) + 192;
     char *line = malloc(cap);
     if (!line) {
         free(e_title); free(e_body); free(e_data); free(app);
-        return s4_error("out of memory");
+        *err = "out of memory";
+        return -1;
     }
     snprintf(line, cap,
              "{\"kind\":\"remote\",\"id\":\"%s\",\"identifier\":\"%s\","
              "\"title\":\"%s\",\"body\":\"%s\",\"dataB64\":\"%s\","
              "\"ts\":%lld}",
-             post_id, post_id, e_title, e_body, e_data, s4_now_ms());
+             id_buf, id_buf, e_title, e_body, e_data, s4_now_ms());
     free(e_title); free(e_body); free(e_data);
     char queue[512], last[512];
     s4_event_paths(app, queue, sizeof(queue), last, sizeof(last));
@@ -25291,8 +25335,31 @@ static int cmd_notify_push(int argc, char **argv)
     free(line);
     if (rc != 0) {
         free(app);
-        return s4_error("push banner posted but event queue write failed");
+        *err = "push banner posted but event queue write failed";
+        return -1;
     }
+    if (post_id && post_id_cap > 0)
+        snprintf(post_id, post_id_cap, "%s", id_buf);
+    if (app_out)
+        *app_out = app;
+    else
+        free(app);
+    return 0;
+}
+static int cmd_notify_push(int argc, char **argv)
+{
+    const char *token = s4_flag(argc, argv, "--token");
+    const char *title = s4_flag(argc, argv, "--title");
+    const char *body = s4_flag(argc, argv, "--body");
+    const char *data_b64 = s4_flag(argc, argv, "--data-b64");
+    if (!token || !*token || !title || !*title)
+        return s4_error("notify push needs --token <t> --title <t>");
+    char *app = NULL;
+    char post_id[64];
+    const char *err = NULL;
+    if (notify_push_deliver(token, title, body, data_b64, &app,
+                            post_id, sizeof(post_id), &err) != 0)
+        return s4_error(err ? err : "push delivery failed");
     printf("{\"ok\":true,\"app\":\"%s\",\"id\":\"%s\","
            "\"delivered\":\"device\"}\n", app, post_id);
     free(app);
@@ -25300,9 +25367,179 @@ static int cmd_notify_push(int argc, char **argv)
 }
 static int cmd_notify_relay(void)
 {
-    printf("{\"ok\":true,\"externalRelay\":false,\"relay\":\"none\","
-           "\"reason\":\"no APNs/FCM-style relay service yet; on-device "
-           "push registry delivers via sevyn notify push --token\"}\n");
+    const char *relay = push_relay_url();
+    char *e_relay = s4_json_escape(relay);
+    const char *shown = e_relay ? e_relay : relay;
+    printf("{\"ok\":true,\"externalRelay\":true,\"relay\":\"%s\","
+           "\"register\":\"%s/register\",\"poll\":\"%s/poll\","
+           "\"tokenFormat\":\"ExponentPushToken[sevyn-...]\","
+           "\"reason\":\"Sevyn push relay configured; "
+           "getExpoPushTokenAsync registers the on-device token "
+           "there and relay-poll drains queued notifications "
+           "through sevyn notify push delivery\"}\n",
+           shown, shown, shown);
+    free(e_relay);
+    return 0;
+}
+
+/* One POST to the push relay through the net-fetch transport.
+ * Returns a malloc'd body on HTTP 200, NULL otherwise. */
+static char *push_relay_post(const char *path, const char *json_body,
+                             int *status_out)
+{
+    char url[768];
+    if (snprintf(url, sizeof(url), "%s%s", push_relay_url(), path) >=
+        (int)sizeof(url))
+        return NULL;
+    static char body_buf[NET_FETCH_CAP + 1];
+    struct net_mem_sink mem = { .buf = body_buf, .len = 0,
+                                .cap = NET_FETCH_CAP };
+    struct net_sink sink = { .write = net_mem_write, .ctx = &mem };
+    struct net_result res;
+    res.headers_json[0] = '\0';
+    res.final_url[0] = '\0';
+    res.redirected = 0;
+    if (net_do_request("POST", url,
+                       "Content-Type: application/json\r\n"
+                       "User-Agent: SevynOS/1.0 (push relay poller)",
+                       json_body, strlen(json_body), &sink, 0, 0,
+                       &res) != 0)
+        return NULL;
+    if (status_out)
+        *status_out = res.status;
+    if (res.status != 200)
+        return NULL;
+    body_buf[mem.len] = '\0';
+    return strdup(body_buf);
+}
+
+/* Split the relay's "notifications" array into its top-level object
+ * texts (malloc'd array of malloc'd strings), respecting strings
+ * and nesting — a notification's data object nests inside it. */
+static int relay_notification_objects(const char *body, char ***out)
+{
+    *out = NULL;
+    const char *p = strstr(body, "\"notifications\"");
+    if (!p)
+        return 0;
+    p = strchr(p, '[');
+    if (!p)
+        return 0;
+    p++;
+    char **objs = NULL;
+    int count = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == ',')
+            p++;
+        if (*p == ']' || *p == '\0')
+            break;
+        if (*p != '{')
+            break;
+        const char *start = p;
+        int depth = 0, in_str = 0, esc = 0;
+        for (; *p; p++) {
+            char c = *p;
+            if (in_str) {
+                if (esc)
+                    esc = 0;
+                else if (c == '\\')
+                    esc = 1;
+                else if (c == '"')
+                    in_str = 0;
+                continue;
+            }
+            if (c == '"')
+                in_str = 1;
+            else if (c == '{' || c == '[')
+                depth++;
+            else if (c == '}' || c == ']') {
+                depth--;
+                if (depth == 0) {
+                    p++;
+                    break;
+                }
+            }
+        }
+        size_t len = (size_t)(p - start);
+        char *obj = malloc(len + 1);
+        if (!obj)
+            break;
+        memcpy(obj, start, len);
+        obj[len] = '\0';
+        char **grown = realloc(objs, sizeof(char *) * (size_t)(count + 1));
+        if (!grown) {
+            free(obj);
+            break;
+        }
+        objs = grown;
+        objs[count++] = obj;
+    }
+    *out = objs;
+    return count;
+}
+
+/* `sevyn notify relay-poll` — the device poller. For every
+ * registered app, drain the relay (POST /poll) and deliver each
+ * notification through notify_push_deliver (banner + remote event
+ * queue), so push lands with the app closed. The overlay ticks
+ * this via execAsync. A relay that is unreachable for one app is
+ * reported in the count, never fatal to the others; with no
+ * registered apps it is a no-op success (no network at all). */
+static int cmd_notify_relay_poll(void)
+{
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    int polled = 0, delivered = 0, failed = 0;
+    for (int i = 0; i < n; i++) {
+        char *app = s4_json_str_field(lines[i], "app");
+        char *token = s4_json_str_field(lines[i], "token");
+        if (!app || !token || !valid_app_id(app)) {
+            free(app); free(token);
+            continue;
+        }
+        char *e_app = s4_json_escape(app);
+        char *e_token = s4_json_escape(token);
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "{\"appId\":\"%s\",\"deviceToken\":\"%s\"}",
+                 e_app ? e_app : app, e_token ? e_token : token);
+        free(e_app); free(e_token);
+        int status = 0;
+        char *body = push_relay_post("/poll", req, &status);
+        polled++;
+        if (!body) {
+            failed++;
+            free(app); free(token);
+            continue;
+        }
+        char **objs = NULL;
+        int count = relay_notification_objects(body, &objs);
+        for (int j = 0; j < count; j++) {
+            char *title = s4_json_str_field(objs[j], "title");
+            char *nbody = s4_json_str_field(objs[j], "body");
+            char *data_b64 = s4_json_str_field(objs[j], "dataB64");
+            const char *err = NULL;
+            if (notify_push_deliver(token, title, nbody, data_b64,
+                                    NULL, NULL, 0, &err) == 0)
+                delivered++;
+            else
+                failed++;
+            free(title); free(nbody); free(data_b64); free(objs[j]);
+        }
+        free(objs);
+        free(body);
+        free(app); free(token);
+    }
+    s4_free_lines(lines, n);
+    char *e_relay = s4_json_escape(push_relay_url());
+    printf("{\"ok\":true,\"relay\":\"%s\",\"polled\":%d,"
+           "\"delivered\":%d,\"failed\":%d}\n",
+           e_relay ? e_relay : push_relay_url(), polled, delivered,
+           failed);
+    free(e_relay);
     return 0;
 }
 
@@ -25345,6 +25582,8 @@ static int cmd_notify_subverb(int argc, char **argv)
         return cmd_notify_push(argc, argv);
     if (strcmp(sub, "relay") == 0)
         return cmd_notify_relay();
+    if (strcmp(sub, "relay-poll") == 0)
+        return cmd_notify_relay_poll();
     if (strcmp(sub, "permission") == 0 || strcmp(sub, "request") == 0) {
         const char *app = s4_flag(argc, argv, "--app");
         if (!app || !valid_app_id(app))

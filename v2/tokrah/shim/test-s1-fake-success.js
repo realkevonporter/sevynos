@@ -223,8 +223,9 @@ function treeText(tree) {
     (await N.getPermissionsAsync()).granted === false &&
       (await N.requestPermissionsAsync()).status === "denied",
   );
-  await rejectsUnsupported("notifications push token rejects", () =>
-    N.getExpoPushTokenAsync(),
+  await rejectsUnsupported(
+    "notifications push token rejects off-device (no host to register with the relay)",
+    () => N.getExpoPushTokenAsync(),
   );
   check(
     "notifications badge/channel honest",

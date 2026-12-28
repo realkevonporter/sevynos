@@ -230,7 +230,7 @@ const RN_EXPORTS = {
   PushNotificationIOS: {
     status: "real",
     limits:
-      "Track P: local + scheduled persisted/re-armed, cancel, Dock badge, CLI permissions; remote registration mints persisted per-app device token (sevyn notify register, 0600 registry), register/registrationError events, delivery via sevyn notify push --token to banner + remote event queue (poll/dedupe, initial notification), abandon unregisters; no external APNs/FCM relay yet (sevyn notify relay reports none)",
+      "Track P: local + scheduled persisted/re-armed, cancel, Dock badge, CLI permissions; remote registration mints persisted per-app device token (sevyn notify register, 0600 registry), register/registrationError events, delivery via sevyn notify push --token to banner + remote event queue (poll/dedupe, initial notification), abandon unregisters; external Sevyn push relay at push.sevynos.org (SEVYN_PUSH_RELAY_URL override, sevyn notify relay reports it): expo-notifications getExpoPushTokenAsync registers the device token for ExponentPushToken[sevyn-...] (loud reject if relay unreachable), relay poll (app JS + overlay sevyn notify relay-poll tick) drains queued remote notifications through sevyn notify push to banner + received listeners",
   },
   ReactNativeVersion: {
     status: "real",
@@ -745,7 +745,7 @@ const TURBO_SPECS = {
     optional: true,
     status: "real",
     limits:
-      "Track P: local/schedule/badge + remote device-token registration/delivery via on-device push registry; no external relay yet",
+      "Track P: local/schedule/badge + remote device-token registration/delivery via on-device push registry + Sevyn push relay (push.sevynos.org) drain poll",
   },
   ReactDevToolsRuntimeSettingsModule: {
     optional: true,

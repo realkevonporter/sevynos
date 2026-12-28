@@ -15,8 +15,17 @@
 // registry (`sevyn notify register`, Track P) and returns the real
 // per-app device token; delivery (`sevyn notify push --token`)
 // queues a `remote` event delivered to received listeners here.
-// Honest limit: no external Expo/APNs/FCM relay yet, so
-// getExpoPushTokenAsync still rejects loud. No notification
+// getExpoPushTokenAsync registers that device token with the Sevyn
+// push relay (https://push.sevynos.org, override
+// SEVYN_PUSH_RELAY_URL) and returns the relay-minted
+// ExponentPushToken[sevyn-...]; if the relay is unreachable or
+// answers anything else it rejects loud — a token is never faked.
+// After a successful registration this module polls the relay
+// (POST /poll, drain semantics) and hands each remote notification
+// to `sevyn notify push --token`, so the banner/Center and the
+// per-app `remote` event queue (received listeners) are the exact
+// on-device path; the overlay's `sevyn notify relay-poll` tick does
+// the same with the app closed. No notification
 // channels (Android concept): channel
 // creation resolves null. Off device (no host) the S1 behavior
 // stands: permissions denied, local timers only, repeating triggers
@@ -34,6 +43,12 @@ let handler = null;
 let lastResponse = null;
 let pollTimer = null;
 let polling = false;
+// Push-relay state, set only by a successful relay registration.
+let relayState = null;
+let relayTimer = null;
+let relayPolling = false;
+const relaySeen = new Set();
+const DEFAULT_PUSH_RELAY_URL = "https://push.sevynos.org";
 
 function notificationFromEvent(ev) {
   return {
@@ -115,6 +130,178 @@ function stopPollingIfIdle() {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+}
+
+// --- Sevyn push relay -------------------------------------------------
+// Relay contract (push.sevynos.org):
+//   POST /register {appId, deviceToken, platform:"sevyn"}
+//     -> 200 {ok:true, expoPushToken:"ExponentPushToken[sevyn-...]"}
+//   POST /poll {appId, deviceToken}
+//     -> 200 {ok:true, notifications:[{id,title,body,dataB64,data,ts}]}
+//        Drain semantics: returned notifications are the device's to
+//        deliver; the relay does not return them again. Senders use
+//        the Expo push API shape against the relay with the
+//        ExponentPushToken[sevyn-...] as `to`.
+function pushRelayUrl() {
+  let url = "";
+  try {
+    if (typeof process !== "undefined" && process.env && process.env.SEVYN_PUSH_RELAY_URL)
+      url = String(process.env.SEVYN_PUSH_RELAY_URL);
+  } catch {}
+  if (!url) {
+    const h = svc.host();
+    if (h && typeof h.pushRelayUrl === "string" && h.pushRelayUrl) url = h.pushRelayUrl;
+  }
+  return (url || DEFAULT_PUSH_RELAY_URL).replace(/\/+$/, "");
+}
+
+function relayError(what) {
+  const error = new Error(
+    "[SevynOS push relay] expo-notifications.getExpoPushTokenAsync() " +
+      what +
+      "; no Expo push token was issued (never faked).",
+  );
+  error.code = "ERR_SEVYNOS_PUSH_RELAY";
+  return error;
+}
+
+function relayPost(path, payload) {
+  if (typeof fetch !== "function")
+    return Promise.reject(relayError("has no fetch transport in this runtime"));
+  const url = pushRelayUrl() + path;
+  let attempt;
+  try {
+    attempt = fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return Promise.reject(
+      relayError("relay unreachable at " + url + " (" + (e && e.message) + ")"),
+    );
+  }
+  return Promise.resolve(attempt).then(
+    (res) =>
+      Promise.resolve(res && typeof res.text === "function" ? res.text() : "").then(
+        (text) => {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(text);
+          } catch {}
+          const status = res && typeof res.status === "number" ? res.status : 0;
+          if (!res || res.ok === false || status < 200 || status >= 300) {
+            const reason =
+              parsed && typeof parsed.error === "string" && parsed.error
+                ? parsed.error
+                : "HTTP " + status;
+            throw relayError("relay at " + url + " refused: " + reason);
+          }
+          if (!parsed || typeof parsed !== "object")
+            throw relayError("relay at " + url + " answered non-JSON");
+          return parsed;
+        },
+      ),
+    (e) => {
+      throw relayError(
+        "relay unreachable at " + url + " (" + ((e && e.message) || e) + ")",
+      );
+    },
+  );
+}
+
+function deliverRelayNotification(note) {
+  if (!note || typeof note !== "object" || !relayState) return Promise.resolve(false);
+  const id = note.id != null ? String(note.id) : "";
+  if (id && relaySeen.has(id)) return Promise.resolve(false);
+  const title = String(note.title || note.body || "");
+  if (!title) return Promise.resolve(false);
+  const body = String(note.body || title);
+  const dataB64 =
+    typeof note.dataB64 === "string" && note.dataB64
+      ? note.dataB64
+      : svc.encodeDataB64(note.data);
+  const cmd =
+    "sevyn notify push --token " +
+    svc.quote(relayState.deviceToken) +
+    " --title " +
+    svc.quote(title) +
+    " --body " +
+    svc.quote(body) +
+    (dataB64 ? " --data-b64 " + svc.quote(dataB64) : "");
+  return svc.execJson(cmd).then(() => {
+    if (id) {
+      relaySeen.add(id);
+      if (relaySeen.size > 200) relaySeen.delete(relaySeen.values().next().value);
+    }
+    // Banner posted + `remote` event queued by the CLI; drain the
+    // queue now so received listeners fire without waiting a cycle.
+    ensurePolling();
+    return true;
+  });
+}
+
+function pollRelayOnce() {
+  if (!relayState || relayPolling) return Promise.resolve(0);
+  relayPolling = true;
+  return relayPost("/poll", {
+    appId: svc.appId(),
+    deviceToken: relayState.deviceToken,
+  })
+    .then((reply) => {
+      const notes = Array.isArray(reply.notifications) ? reply.notifications : [];
+      let chain = Promise.resolve(0);
+      notes.forEach((note) => {
+        chain = chain.then((count) =>
+          deliverRelayNotification(note)
+            .then((delivered) => count + (delivered ? 1 : 0))
+            .catch(() => count),
+        );
+      });
+      return chain;
+    })
+    .catch(() => 0)
+    .then((count) => {
+      relayPolling = false;
+      return count;
+    });
+}
+
+function ensureRelayPolling() {
+  if (!relayState) return;
+  pollRelayOnce();
+  if (relayTimer === null) relayTimer = setInterval(pollRelayOnce, 15000);
+  if (relayTimer && typeof relayTimer.unref === "function") relayTimer.unref();
+}
+
+function getExpoPushToken() {
+  if (!svc.hostPresent())
+    return rejectUnsupported(
+      "expo-notifications.getExpoPushTokenAsync() (no SevynOS host; the push relay registers an on-device token)",
+    );
+  return svc
+    .execJson("sevyn notify register --app " + svc.quote(svc.appId()))
+    .then((reply) => {
+      const deviceToken = reply && reply.token;
+      if (!deviceToken) throw relayError("on-device registry gave no device token");
+      return relayPost("/register", {
+        appId: svc.appId(),
+        deviceToken,
+        platform: "sevyn",
+      }).then((registered) => {
+        const token = registered.expoPushToken || registered.token;
+        if (
+          typeof token !== "string" ||
+          !/^ExponentPushToken\[sevyn-[A-Za-z0-9._-]+\]$/.test(token)
+        )
+          throw relayError(
+            "relay answered without an ExponentPushToken[sevyn-...] token",
+          );
+        relayState = { deviceToken, expoPushToken: token, relayUrl: pushRelayUrl() };
+        ensureRelayPolling();
+        return { type: "expo", data: token };
+      });
+    });
 }
 
 function permissionShape(reply) {
@@ -287,10 +474,7 @@ function schedule(request) {
 module.exports = {
   getPermissionsAsync: getPermissions,
   requestPermissionsAsync: requestPermissions,
-  getExpoPushTokenAsync: () =>
-    rejectUnsupported(
-      "expo-notifications.getExpoPushTokenAsync() (no Expo push relay; use getDevicePushTokenAsync)",
-    ),
+  getExpoPushTokenAsync: getExpoPushToken,
   getDevicePushTokenAsync: () => {
     if (!svc.hostPresent())
       return rejectUnsupported(
@@ -471,6 +655,12 @@ module.exports = {
   },
   getNotificationChannelAsync: () => Promise.resolve(null),
   deleteNotificationChannelAsync: () => Promise.resolve(),
+  // SevynOS extensions: relay truth + one poll cycle (tests/overlay).
+  __sevynPushRelay: () =>
+    relayState
+      ? { relayUrl: relayState.relayUrl, expoPushToken: relayState.expoPushToken }
+      : { relayUrl: pushRelayUrl(), expoPushToken: null },
+  __sevynPollRelayOnce: pollRelayOnce,
   AndroidImportance: { NONE: 0, MIN: 1, LOW: 2, DEFAULT: 3, HIGH: 4, MAX: 5 },
   SchedulableTriggerInputTypes: {
     TIME_INTERVAL: "timeInterval",

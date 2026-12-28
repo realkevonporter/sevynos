@@ -44,8 +44,9 @@ global.Sevyn = {
   assert.ok(id);
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(fired.request.content.title, "hi");
-  // S1: no system badge / push service — badge set reports false,
-  // count stays 0, push token rejects, permissions not granted.
+  // No app identity on this host: badge set reports false, count
+  // stays 0, expo push token rejects loud (relay registration needs
+  // an on-device token — never faked), permissions not granted.
   assert.equal(await N.setBadgeCountAsync(3), false);
   assert.equal(await N.getBadgeCountAsync(), 0);
   await assert.rejects(
