@@ -1596,6 +1596,18 @@ const AccessibilityInfo = p3.createAccessibilityInfo({
     typeof renderer.setAccessibilityFocus === "function"
       ? renderer.setAccessibilityFocus(tag)
       : false,
+  getFocus: () =>
+    typeof renderer.getAccessibilityFocus === "function"
+      ? renderer.getAccessibilityFocus()
+      : null,
+  moveFocus: (dir) =>
+    typeof renderer.moveAccessibilityFocus === "function"
+      ? renderer.moveAccessibilityFocus(dir)
+      : null,
+  activateFocus: () =>
+    typeof renderer.activateAccessibilityFocus === "function"
+      ? renderer.activateAccessibilityFocus()
+      : false,
 });
 // Announce focus changes when the screen-reader preference is on.
 if (typeof renderer.setFocusChangeHandler === "function") {

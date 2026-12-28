@@ -4692,6 +4692,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
               accessibilityLabel: "Save",
               accessibilityHint: "Saves the file",
               onFocus: () => focusEvents.push("focus:save"),
+              onPress: () => focusEvents.push("press:save"),
               onBlur: () => focusEvents.push("blur:save"),
               style: { width: 120, height: 44, backgroundColor: "#1f2937" },
             },
@@ -4763,6 +4764,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const save = flat.find((n) => n.label === "Save");
         assert.equal(renderer.setAccessibilityFocus(save.tag), true);
         assert.equal(renderer._focusedInstance().yogaId, save.tag);
+      });
+      check("Track P reader traversal + activate in renderer", () => {
+        assert.equal(renderer.getAccessibilityFocus().label, "Save");
+        assert.equal(renderer.moveAccessibilityFocus(1).label, "Wi-Fi");
+        assert.equal(renderer.moveAccessibilityFocus(-1).label, "Save");
+        focusEvents.length = 0;
+        assert.equal(renderer.activateAccessibilityFocus(), true);
+        assert.deepEqual(focusEvents, ["press:save"]);
       });
       check("P3 Escape consults BackHandler before blur", () => {
         let backs = 0;

@@ -53,6 +53,8 @@ async function main() {
     execAsync: (command) => {
       calls.push(command);
       const reply = (code, obj) => Promise.resolve(code + "\n" + JSON.stringify(obj));
+      if (command.startsWith("sevyn notify register"))
+        return reply(0, { ok: true, token: "sevyn-push-v1.xyz", relay: "none" });
       if (command.startsWith("sevyn notify permission"))
         return reply(0, { ok: true, granted: true, status: "granted" });
       if (command.startsWith("sevyn notify request"))
@@ -173,7 +175,12 @@ async function main() {
   } catch {
     pushRejected = true;
   }
-  check("push token still honest reject", pushRejected);
+  check("expo push token still honest reject (no Expo relay)", pushRejected);
+  const deviceToken = await N.getDevicePushTokenAsync();
+  check(
+    "device push token from on-device registry",
+    deviceToken.type === "sevyn" && deviceToken.data === "sevyn-push-v1.xyz",
+  );
 
   const receivedEvents = [];
   const responseEvents = [];

@@ -572,12 +572,22 @@ function createRnComplete(deps) {
     },
   };
 
-  // PushNotificationIOS: local notifications via host notify; remote
-  // registration honestly rejects (no push service yet).
+  // PushNotificationIOS: local via host notify; remote via the
+  // on-device push registry (`sevyn notify register|push`, Track P).
+  // Registration mints/persists a per-app device token and emits
+  // `register`; delivery posts the banner and queues a `remote`
+  // event this module polls (peek + dedupe, so the expo shim's
+  // drain of the same queue is not stolen). Honest boundary: no
+  // external APNs/FCM relay exists yet (`sevyn notify relay`), so
+  // off-device senders cannot reach the registry by themselves —
+  // registration reports relay:"none" instead of faking a cloud.
   const pushListeners = {};
   const scheduledLocal = new Map();
   let nextLocalId = 1;
   let badgeNumber = 0;
+  let pushToken = null;
+  let pushPollTimer = null;
+  const pushSeen = new Set();
   function persistPush() {
     const s = host();
     if (!s || typeof s.appFileWrite !== "function") return;
@@ -586,6 +596,7 @@ function createRnComplete(deps) {
         "rn-push-local.json",
         JSON.stringify({
           badgeNumber,
+          pushToken,
           nextLocalId,
           scheduled: Array.from(scheduledLocal.values()).map((e) => ({
             id: e.id,
@@ -616,6 +627,7 @@ function createRnComplete(deps) {
       if (typeof raw === "string" && raw) {
         const saved = JSON.parse(raw);
         badgeNumber = saved.badgeNumber || 0;
+        pushToken = saved.pushToken || null;
         nextLocalId = saved.nextLocalId || 1;
         (saved.scheduled || []).forEach((e) => {
           const entry = {
@@ -639,6 +651,142 @@ function createRnComplete(deps) {
       } catch (e) {}
     }
     return { alert: granted, badge: granted, sound: granted };
+  }
+
+  function pushQuote(v) {
+    return (
+      '"' +
+      String(v)
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"')
+        .replace(/\$/g, "\\$")
+        .replace(/`/g, "\\`") +
+      '"'
+    );
+  }
+  function pushExecJson(command) {
+    const s = host();
+    const run =
+      s && typeof s.execAsync === "function"
+        ? s.execAsync
+        : s && typeof s.exec === "function"
+          ? s.exec
+          : null;
+    if (!run || !s.appId)
+      return Promise.reject(loud("PushNotificationIOS — no SevynOS host/app identity"));
+    return Promise.resolve(run(command)).then((raw) => {
+      const text = String(raw == null ? "" : raw);
+      const nl = text.indexOf("\n");
+      if (nl < 0) throw loud("PushNotificationIOS — bad CLI reply");
+      const code = parseInt(text.slice(0, nl), 10);
+      const out = text.slice(nl + 1).trim();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(out);
+      } catch (e) {}
+      if (code !== 0 || (parsed && parsed.ok === false))
+        throw loud(
+          "PushNotificationIOS — " + ((parsed && parsed.error) || out || "exit " + code),
+        );
+      return parsed;
+    });
+  }
+  function pushDecodeData(dataB64) {
+    if (!dataB64) return {};
+    try {
+      const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const bytes = [];
+      let acc = 0;
+      let bits = 0;
+      for (const ch of String(dataB64)) {
+        if (ch === "=") break;
+        const v = B64.indexOf(ch);
+        if (v < 0) continue;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          bytes.push((acc >> bits) & 255);
+        }
+      }
+      let text = "";
+      for (let i = 0; i < bytes.length;) {
+        const b = bytes[i];
+        if (b < 0x80) {
+          text += String.fromCharCode(b);
+          i += 1;
+        } else if ((b & 0xe0) === 0xc0) {
+          text += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+          i += 2;
+        } else if ((b & 0xf0) === 0xe0) {
+          text += String.fromCharCode(
+            ((b & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f),
+          );
+          i += 3;
+        } else {
+          const cp =
+            ((b & 0x07) << 18) |
+            ((bytes[i + 1] & 0x3f) << 12) |
+            ((bytes[i + 2] & 0x3f) << 6) |
+            (bytes[i + 3] & 0x3f);
+          const v = cp - 0x10000;
+          text += String.fromCharCode(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+          i += 4;
+        }
+      }
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === "object" ? parsed : { value: parsed };
+    } catch (e) {
+      return {};
+    }
+  }
+  function emitPush(type, payload) {
+    (pushListeners[type] || []).slice().forEach((fn) => {
+      try {
+        fn(payload);
+      } catch (e) {}
+    });
+  }
+  function remoteNotification(ev) {
+    const data = pushDecodeData(ev.dataB64);
+    return {
+      identifier: ev.identifier || ev.id,
+      alertTitle: ev.title || "",
+      alertBody: ev.body || "",
+      userInfo: data,
+      remote: true,
+      getMessage: () => ev.body || ev.title || "",
+      getData: () => data,
+      getBadgeCount: () => badgeNumber,
+      finish: () => {},
+    };
+  }
+  function pollRemotePush() {
+    const s = host();
+    if (!s || !s.appId) return Promise.resolve([]);
+    return pushExecJson("sevyn notify events --app " + pushQuote(s.appId) + " --peek")
+      .then((reply) => {
+        const events = reply && Array.isArray(reply.events) ? reply.events : [];
+        const fresh = [];
+        events.forEach((ev) => {
+          if (!ev || ev.kind !== "remote") return;
+          const key = String(ev.id || ev.identifier || ev.ts);
+          if (pushSeen.has(key)) return;
+          pushSeen.add(key);
+          if (pushSeen.size > 200) pushSeen.delete(pushSeen.values().next().value);
+          const note = remoteNotification(ev);
+          fresh.push(note);
+          emitPush("notification", note);
+        });
+        return fresh;
+      })
+      .catch(() => []);
+  }
+  function ensurePushPolling() {
+    if (pushPollTimer !== null) return;
+    pollRemotePush();
+    pushPollTimer = setInterval(pollRemotePush, 3000);
+    if (pushPollTimer && typeof pushPollTimer.unref === "function") pushPollTimer.unref();
   }
   const PushNotificationIOS = {
     presentLocalNotification(details) {
@@ -689,29 +837,82 @@ function createRnComplete(deps) {
       cb(Array.from(scheduledLocal.values()).map((e) => e.details));
     },
     requestPermissions() {
+      const s = host();
+      if (s && s.appId && (s.execAsync || s.exec)) {
+        return pushExecJson("sevyn notify request --app " + pushQuote(s.appId))
+          .then((reply) => {
+            const granted = !!(reply && reply.granted);
+            return { alert: granted, badge: granted, sound: granted };
+          })
+          .catch(() => pushPermissions());
+      }
       return Promise.resolve(pushPermissions());
     },
     checkPermissions(cb) {
-      cb(pushPermissions());
+      this.requestPermissions().then((perms) => cb(perms));
     },
     abandonPermissions() {
       badgeNumber = 0;
+      pushToken = null;
+      persistPush();
+      const s = host();
+      if (s && s.appId && (s.execAsync || s.exec)) {
+        pushExecJson("sevyn notify unregister --app " + pushQuote(s.appId)).catch(
+          () => {},
+        );
+      }
     },
     registerForRemoteNotifications() {
-      return Promise.reject(
-        loud("PushNotificationIOS remote registration — no SevynOS push service yet"),
-      );
+      const s = host();
+      if (!s || !s.appId || !(s.execAsync || s.exec)) {
+        const err = loud(
+          "PushNotificationIOS remote registration — no SevynOS host/app identity (external relay: none)",
+        );
+        emitPush("registrationError", err);
+        return Promise.reject(err);
+      }
+      return pushExecJson("sevyn notify register --app " + pushQuote(s.appId))
+        .then((reply) => {
+          if (!reply || !reply.token)
+            throw loud("PushNotificationIOS registration — registry gave no token");
+          pushToken = reply.token;
+          persistPush();
+          ensurePushPolling();
+          emitPush("register", pushToken);
+          return pushToken;
+        })
+        .catch((err) => {
+          emitPush("registrationError", err);
+          throw err;
+        });
     },
     addEventListener(type, handler) {
       (pushListeners[type] = pushListeners[type] || []).push(handler);
+      if (type === "notification") ensurePushPolling();
+      return {
+        remove: () => this.removeEventListener(type, handler),
+      };
     },
     removeEventListener(type, handler) {
       if (pushListeners[type])
         pushListeners[type] = pushListeners[type].filter((h) => h !== handler);
     },
     getInitialNotification() {
-      return Promise.resolve(null);
+      const s = host();
+      if (!s || !s.appId || !(s.execAsync || s.exec)) return Promise.resolve(null);
+      return pushExecJson("sevyn notify events --app " + pushQuote(s.appId) + " --peek")
+        .then((reply) => {
+          const events = reply && Array.isArray(reply.events) ? reply.events : [];
+          for (let i = events.length - 1; i >= 0; i--) {
+            if (events[i].kind === "remote") return remoteNotification(events[i]);
+          }
+          return null;
+        })
+        .catch(() => null);
     },
+    // SevynOS extensions: current device token + relay truth.
+    __sevynPushToken: () => pushToken,
+    __sevynPollRemote: pollRemotePush,
     setApplicationIconBadgeNumber(n) {
       badgeNumber = Math.max(0, Math.floor(n) || 0);
       persistPush();

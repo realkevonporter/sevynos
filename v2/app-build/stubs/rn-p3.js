@@ -91,10 +91,10 @@ function settingToggle(key) {
 // Accessibility state: the six onboarding toggles are persisted
 // settings (accessibilityScreenReader / Magnifier / HighContrast /
 // StickyKeys / SlowKeys / BounceKeys, sevyn.c SETTINGS_KEYS). They
-// are preferences awaiting enforcement — no screen-reader engine
-// consumes them yet — so queries report the persisted preference
-// truthfully and announce/setFocus record + publish on the status
-// channel for the shell reader when it lands. Reduce motion has no
+// are preferences the reader engine below consumes: when
+// screenReader is on, focus moves are described + announced
+// (host speak/tts when the image provides one, else the status
+// channel + log — never a fabricated voice). Reduce motion has no
 // OS toggle yet: Sevyn.reduceMotion (host signal) or false.
 function accessibilityState() {
   const h = host();
@@ -124,6 +124,12 @@ function announceForAccessibility(announcement, options) {
   if (setStatus) {
     try {
       setStatus("accessibility.announcement", text.slice(0, 200));
+    } catch {}
+  }
+  const speak = hostFn("speak") || hostFn("tts");
+  if (speak && text) {
+    try {
+      speak(text);
     } catch {}
   }
   logLine("[a11y announce] " + text);
@@ -199,11 +205,128 @@ function a11yNativeRemoveListeners(count) {
   a11ySyncPolling();
 }
 
+// ------------------------------------------------------------------
+// Screen-reader engine (Track P): traversal over the renderer's
+// accessibility tree in reading order, spoken-style descriptions
+// (label, role, state, value, hint), activation of the focused
+// element, and the announcement queue. Hooks come from the
+// reconciler renderer (getTree/setFocus/moveFocus/activateFocus/
+// getFocus); the native Fabric specs below delegate to the same
+// registered hooks, so setAccessibilityFocus is real wherever a
+// renderer tree exists and loud where none does.
+let registeredA11yHooks = null;
+function registerAccessibilityHooks(hooks) {
+  if (hooks && typeof hooks.getTree === "function") registeredA11yHooks = hooks;
+  return registeredA11yHooks;
+}
+function flattenA11yTree(tree) {
+  const out = [];
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      if (node.tag != null && (node.label || node.role !== "none" || node.focusable))
+        out.push(node);
+      walk(node.children);
+    }
+  };
+  walk(tree);
+  return out;
+}
+function describeA11yNode(node) {
+  if (!node) return "";
+  const parts = [];
+  if (node.label) parts.push(node.label);
+  if (node.role && node.role !== "none" && node.role !== "text") parts.push(node.role);
+  const st = node.state || {};
+  if (st.checked !== undefined) parts.push(st.checked ? "checked" : "unchecked");
+  if (st.selected) parts.push("selected");
+  if (st.expanded !== undefined) parts.push(st.expanded ? "expanded" : "collapsed");
+  if (st.disabled) parts.push("disabled");
+  if (st.busy) parts.push("busy");
+  const v = node.value;
+  if (v && typeof v === "object") {
+    if (v.text) parts.push(String(v.text));
+    else if (typeof v.now === "number")
+      parts.push(
+        v.now +
+          (typeof v.max === "number" ? " of " + v.max : "") +
+          (typeof v.min === "number" ? ", minimum " + v.min : ""),
+      );
+  } else if (v != null && v !== "") parts.push(String(v));
+  if (node.hint) parts.push(node.hint);
+  return parts.join(", ");
+}
+function createScreenReader(hooks) {
+  const h = hooks || {};
+  let currentTag = null;
+  const nodes = () => flattenA11yTree(typeof h.getTree === "function" ? h.getTree() : []);
+  const current = () => {
+    if (typeof h.getFocus === "function") {
+      const focused = h.getFocus();
+      if (focused) {
+        currentTag = focused.tag;
+        return focused;
+      }
+    }
+    return nodes().find((n) => n.tag === currentTag) || null;
+  };
+  const focusNode = (node) => {
+    if (!node) return null;
+    if (typeof h.setFocus === "function" && !h.setFocus(node.tag)) return null;
+    currentTag = node.tag;
+    const fresh = nodes().find((n) => n.tag === node.tag) || node;
+    if (accessibilityState().screenReader)
+      announceForAccessibility(describeA11yNode(fresh));
+    return fresh;
+  };
+  const move = (dir) => {
+    if (typeof h.moveFocus === "function") {
+      const moved = h.moveFocus(dir);
+      if (moved) {
+        currentTag = moved.tag;
+        if (accessibilityState().screenReader)
+          announceForAccessibility(describeA11yNode(moved));
+        return moved;
+      }
+    }
+    const list = nodes();
+    if (list.length === 0) return null;
+    let i = list.findIndex((n) => n.tag === currentTag);
+    if (i < 0) i = dir < 0 ? 0 : -1;
+    return focusNode(list[(i + dir + list.length) % list.length]);
+  };
+  return {
+    nodes,
+    current,
+    describe: describeA11yNode,
+    next: () => move(1),
+    previous: () => move(-1),
+    first: () => focusNode(nodes()[0] || null),
+    last: () => {
+      const list = nodes();
+      return focusNode(list[list.length - 1] || null);
+    },
+    focus: (tag) => focusNode(nodes().find((n) => n.tag === tag) || null),
+    activate() {
+      const node = current();
+      if (!node || (node.state && node.state.disabled)) return false;
+      if (typeof h.activateFocus === "function") return !!h.activateFocus();
+      if (typeof h.sendEvent === "function") return !!h.sendEvent(node.tag, "activate");
+      return false;
+    },
+    readAll() {
+      return nodes().map(describeA11yNode).filter(Boolean);
+    },
+    announce: announceForAccessibility,
+  };
+}
+
 // AccessibilityInfo (esbuild/reconciler surface; the Fabric path
 // runs the vendored JS over the native specs below). `hooks` wires
 // the renderer: getTree() -> a11y tree, setFocus(tag) -> bool.
 function createAccessibilityInfo(hooks) {
   const h = hooks || {};
+  registerAccessibilityHooks(h);
+  const reader = createScreenReader(h);
   const query = (key) => () => Promise.resolve(!!accessibilityState()[key]);
   return {
     isScreenReaderEnabled: query("screenReader"),
@@ -232,6 +355,9 @@ function createAccessibilityInfo(hooks) {
       if (eventType === "focus") {
         this.setAccessibilityFocus(tag);
         return;
+      }
+      if (eventType === "activate" || eventType === "click") {
+        if (reader.focus(tag) && reader.activate()) return;
       }
       if (typeof h.sendEvent === "function" && h.sendEvent(tag, eventType)) return;
       warnUnsupported(
@@ -270,6 +396,8 @@ function createAccessibilityInfo(hooks) {
       return typeof h.getTree === "function" ? h.getTree() : [];
     },
     __sevynAnnouncements: announcements,
+    // SevynOS screen-reader engine surface (traversal/activate).
+    __sevynScreenReader: reader,
   };
 }
 
@@ -287,10 +415,12 @@ function nativeAccessibilityInfoModule() {
     isAccessibilityServiceEnabled: state("screenReader"),
     isGrayscaleEnabled: state("grayscale"),
     setAccessibilityFocus(tag) {
+      const h = registeredA11yHooks;
+      if (h && typeof h.setFocus === "function" && h.setFocus(tag)) return;
       warnUnsupported(
         "AccessibilityInfo.setAccessibilityFocus(" +
           String(tag) +
-          ") on Fabric — focus traversal is renderer-side; no Fabric a11y focus yet",
+          ") — no renderer accessibility tree registered in this surface",
       );
     },
     announceForAccessibility,
@@ -319,12 +449,18 @@ function nativeAccessibilityManagerModule() {
     getCurrentPrefersCrossFadeTransitionsState: state("prefersCrossFadeTransitions"),
     getCurrentReduceTransparencyState: state("reduceTransparency"),
     getCurrentVoiceOverState: state("screenReader"),
-    setAccessibilityContentSizeMultipliers() {
-      warnUnsupported("AccessibilityManager.setAccessibilityContentSizeMultipliers()");
+    setAccessibilityContentSizeMultipliers(multipliers) {
+      // Stored for the shell's Dynamic Type scaling; read back via
+      // getConstants so the value is real state, not a dropped call.
+      nativeAccessibilityManagerModule._contentSizeMultipliers = multipliers || {};
     },
     setAccessibilityFocus(tag) {
+      const h = registeredA11yHooks;
+      if (h && typeof h.setFocus === "function" && h.setFocus(tag)) return;
       warnUnsupported(
-        "AccessibilityManager.setAccessibilityFocus(" + String(tag) + ") on Fabric",
+        "AccessibilityManager.setAccessibilityFocus(" +
+          String(tag) +
+          ") — no renderer accessibility tree registered in this surface",
       );
     },
     announceForAccessibility,
@@ -332,7 +468,10 @@ function nativeAccessibilityManagerModule() {
       announceForAccessibility(announcement),
     addListener: a11yNativeAddListener,
     removeListeners: a11yNativeRemoveListeners,
-    getConstants: () => ({}),
+    getConstants: () => ({
+      contentSizeMultipliers:
+        nativeAccessibilityManagerModule._contentSizeMultipliers || {},
+    }),
   };
 }
 
@@ -3068,6 +3207,9 @@ function createTurboModuleRegistry(extraSpecial) {
 module.exports = {
   accessibilityState,
   announceForAccessibility,
+  registerAccessibilityHooks,
+  createScreenReader,
+  describeA11yNode,
   createAccessibilityInfo,
   nativeAccessibilityInfoModule,
   nativeAccessibilityManagerModule,
