@@ -74,9 +74,9 @@ const RN_EXPORTS = {
       "registered menu items presented in system dialog, chosen handler runs; loud without host",
   },
   DevSettings: {
-    status: "partial",
+    status: "real",
     limits:
-      "addMenuItem registry + DevMenu dialog invokes handlers, onFastRefresh status; reload loud without host reload verb",
+      "Track 1: addMenuItem registry + DevMenu dialog, reload/reloadWithReason via host Sevyn.reload (host re-execs same argv, app restarts in place; loud off-host), onFastRefresh, setProfilingEnabled via Systrace, toggleElementInspector status, shake-to-show recorded (no desktop shake sensor)",
   },
   DeviceEventEmitter: {
     status: "real",
@@ -199,9 +199,9 @@ const RN_EXPORTS = {
       "Track 3: gesture-state machine, multi-touch centroid dx/dy/moveX/moveY, vx/vy px/ms, start/end, termination negotiation (renderer asks before ScrollView steal or move-claim steal, reject on refusal)",
   },
   PermissionsAndroid: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: Android names map to manifest grants (camera/microphone/location/notifications/photos/bluetooth/calendar/contacts), unmapped denied; no runtime prompt, request resolves manifest truth",
+      "Track 1: Android names map to SevynOS permissions, manifest is ceiling (undeclared/unmapped never_ask_again), declared-but-revoked prompts real system dialog via host Sevyn.requestPermission (Allow/Deny/Don't ask again persisted in permissions.json), rationale true when revoked, requestMultiple sequential",
   },
   PixelRatio: {
     status: "real",
@@ -303,9 +303,9 @@ const RN_EXPORTS = {
       "Track R: shell toast pill (desktop+phone ToastOverlay) positioned by gravity TOP/CENTER/BOTTOM + offsets, SHORT/LONG duration, transient — never notification inbox",
   },
   Touchable: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: Mixin over Pressability (touchableHandlePress/LongPress/ActivePressIn/Out, delay constants); blocker: vendored mixin press-rect tracking and responder-grant hooks not reproduced",
+      "Track 1: Mixin full touchableHandle*/touchableGet* contract over Pressability — press-rect tracking (hitSlop+pressRetentionOffset), highlight/long-press/press-out delays, focus/blur defaults + withoutDefaultFocusAndBlur, responder grant/move/release/terminate/start/termination-request",
   },
   TouchableHighlight: {
     status: "real",
@@ -461,9 +461,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   usePressability: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track 3: Pressability state machine (delayPressIn/Out, minPressDuration, long press, terminate, cancelable); limits: press-rect move-out deactivation needs renderer coordinates, hover/focus handlers no-op",
+      "Track 1: Pressability state machine with press-rect move-out deactivation/re-entry (renderer target size + hitSlop/pressRectOffset vendored defaults), long-press 10px deactivation, delayPressIn/Out, minPressDuration, hover delayHoverIn/Out, focus/blur forwarding, terminate/cancelable",
   },
   useWindowDimensions: {
     status: "real",
@@ -498,8 +498,9 @@ const TURBO_SPECS = {
     limits: "menu registry presented in system dialog, chosen handler runs",
   },
   DevSettings: {
-    status: "partial",
-    limits: "real addMenuItem registry; reload via host verb or loud",
+    status: "real",
+    limits:
+      "Track 1: addMenuItem, reload/reloadWithReason host re-exec, onFastRefresh, setProfilingEnabled, toggleElementInspector, shake recorded",
   },
   DeviceInfo: {
     status: "real",
@@ -563,8 +564,9 @@ const TURBO_SPECS = {
       "now/timeOrigin/reportMark/reportMeasure/getMarkTime/clearMarks/clearMeasures/entries/observers real (mark+measure); event/longtask/resource entries, event counts and memory info have no host source (supported types [mark,measure], empty counts/memory), ms resolution",
   },
   NativePermissionsAndroid: {
-    status: "partial",
-    limits: "P3: manifest-grant mapping, unmapped denied, no runtime prompt",
+    status: "real",
+    limits:
+      "Track 1: same runtime-prompt core as PermissionsAndroid (manifest ceiling, revoked prompts, never_ask_again)",
   },
   NativeReactNativeFeatureFlagsCxx: {
     optional: true,

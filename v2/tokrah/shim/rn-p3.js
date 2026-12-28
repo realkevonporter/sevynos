@@ -636,13 +636,17 @@ function nativeToastModule() {
 }
 
 // ------------------------------------------------------------------
-// PermissionsAndroid: SevynOS consent is the manifest grant
-// (appd passes --permissions; Sevyn.hasPermission is the truth).
-// Android permission names map to SevynOS permission names;
-// unmapped permissions have no SevynOS capability and are denied,
-// never faked. There is no runtime prompt yet, so request()
-// resolves the manifest truth (named limit) and rationale is
-// always false.
+// PermissionsAndroid: the manifest is the ceiling (appd passes
+// --permissions; a permission the manifest never declared can
+// never be granted at runtime — request resolves
+// never_ask_again). A declared permission the user revoked in
+// Settings Privacy (or chose "Don't ask again" for) is prompted
+// for real through the host verb Sevyn.requestPermission, which
+// presents the system dialog and persists the answer in
+// /data/permissions.json; Sevyn.hasPermission then reflects it.
+// Unmapped Android names have no SevynOS capability:
+// never_ask_again, never faked. Rationale is true exactly when
+// declared-but-revoked (the user denied before, may re-grant).
 const PERMISSION_MAP = {
   "android.permission.CAMERA": "camera",
   "android.permission.RECORD_AUDIO": "microphone",
@@ -726,8 +730,46 @@ const ANDROID_PERMISSIONS = Object.freeze({
   NEARBY_WIFI_DEVICES: "android.permission.NEARBY_WIFI_DEVICES",
   ACCESS_LOCAL_NETWORK: "android.permission.ACCESS_LOCAL_NETWORK",
 });
+function permissionState(permission) {
+  const sevynName = PERMISSION_MAP[String(permission)];
+  if (!sevynName) return "undeclared";
+  const stateFn = hostFn("permissionState");
+  if (stateFn) {
+    try {
+      const state = stateFn(sevynName);
+      if (state === "granted" || state === "revoked" || state === "never")
+        return state;
+      if (state === "undeclared") return "undeclared";
+    } catch {}
+  }
+  return permissionGranted(permission) ? "granted" : "undeclared";
+}
 function createPermissionsAndroid() {
-  const result = (permission) => (permissionGranted(permission) ? "granted" : "denied");
+  const requestOne = (permission, rationale) => {
+    const sevynName = PERMISSION_MAP[String(permission)];
+    if (!sevynName) return Promise.resolve("never_ask_again");
+    const state = permissionState(permission);
+    if (state === "granted") return Promise.resolve("granted");
+    if (state === "never" || state === "undeclared")
+      return Promise.resolve("never_ask_again");
+    const requestFn = hostFn("requestPermission");
+    if (!requestFn) return Promise.resolve("denied");
+    const title =
+      rationale && typeof rationale.title === "string"
+        ? rationale.title
+        : "Permission request";
+    const message =
+      rationale && typeof rationale.message === "string"
+        ? rationale.message
+        : "Allow this app to use " + sevynName + "?";
+    return Promise.resolve(requestFn(sevynName, title, message)).then(
+      (answer) =>
+        answer === "granted" || answer === "never_ask_again"
+          ? answer
+          : "denied",
+      () => "denied",
+    );
+  };
   return {
     PERMISSIONS: ANDROID_PERMISSIONS,
     RESULTS: Object.freeze({
@@ -737,14 +779,26 @@ function createPermissionsAndroid() {
     }),
     check: (permission) => Promise.resolve(permissionGranted(permission)),
     checkPermission: (permission) => Promise.resolve(permissionGranted(permission)),
-    request: (permission) => Promise.resolve(result(permission)),
-    requestPermission: (permission) => Promise.resolve(result(permission)),
+    request: requestOne,
+    requestPermission: requestOne,
     requestMultiple: (permissions) => {
+      const list = permissions || [];
       const out = {};
-      for (const permission of permissions || []) out[permission] = result(permission);
-      return Promise.resolve(out);
+      // Sequential: one system prompt at a time, in request order.
+      return list
+        .reduce(
+          (chain, permission) =>
+            chain.then(() =>
+              requestOne(permission).then((result) => {
+                out[permission] = result;
+              }),
+            ),
+          Promise.resolve(),
+        )
+        .then(() => out);
     },
-    shouldShowRequestPermissionRationale: () => Promise.resolve(false),
+    shouldShowRequestPermissionRationale: (permission) =>
+      Promise.resolve(permissionState(permission) === "revoked"),
   };
 }
 function nativePermissionsModule() {

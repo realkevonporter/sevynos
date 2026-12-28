@@ -4933,6 +4933,10 @@ function responderEvent(inst, ev) {
     pageY: ev.y,
     locationX: ev.x - box.x,
     locationY: ev.y - box.y,
+    // Responder size so Pressability press-rect tracking can tell
+    // inside from outside (vendored measures the responder node).
+    targetWidth: box.width || 0,
+    targetHeight: box.height || 0,
     timestamp: Date.now(),
     target: inst ? inst.yogaId : -1,
     touches: [

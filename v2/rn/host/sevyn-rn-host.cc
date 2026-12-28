@@ -1325,6 +1325,7 @@ class RnHost {
 
   int run();
   void stopOwnedMediaOnExit();
+  bool reloadRequested() const { return reloadRequested_.load(); }
 
  private:
   // Lock blackout fix: a fatal exit after the lock engaged must
@@ -1475,8 +1476,49 @@ class RnHost {
     size_t vstart = text.find('"', colon);
     if (vstart == std::string::npos)
       return true;
-    return text.compare(vstart + 1, 1, "0") != 0 ||
-           text.size() <= vstart + 2 || text[vstart + 2] != '"';
+    // "0" = revoked, "never" = revoked + don't ask again; both deny.
+    size_t vend = text.find('"', vstart + 1);
+    if (vend == std::string::npos)
+      return true;
+    std::string value = text.substr(vstart + 1, vend - vstart - 1);
+    return value != "0" && value != "never";
+  }
+  // Declared-but-revoked vs never-ask vs undeclared, for the
+  // PermissionsAndroid runtime prompt. The manifest (permissions_)
+  // is the ceiling: undeclared can never be granted at runtime.
+  std::string permissionOverride(const std::string& name) const {
+    const char* env = std::getenv("SEVYN_PERMISSIONS_PATH");
+    std::ifstream in(env && *env ? env : "/data/permissions.json");
+    if (!in)
+      return "";
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    std::string key = "\"" + appId_ + "." + name + "\"";
+    size_t at = text.find(key);
+    if (at == std::string::npos)
+      return "";
+    size_t colon = text.find(':', at + key.size());
+    if (colon == std::string::npos)
+      return "";
+    size_t vstart = text.find('"', colon);
+    if (vstart == std::string::npos)
+      return "";
+    size_t vend = text.find('"', vstart + 1);
+    if (vend == std::string::npos)
+      return "";
+    return text.substr(vstart + 1, vend - vstart - 1);
+  }
+  std::string permissionState(const std::string& name) const {
+    if (appId_.empty())
+      return "granted";
+    if (permissions_.count(name) == 0)
+      return "undeclared";
+    std::string override_ = permissionOverride(name);
+    if (override_ == "never")
+      return "never";
+    if (override_ == "0")
+      return "revoked";
+    return "granted";
   }
 
   int width_, height_;
@@ -1669,6 +1711,7 @@ class RnHost {
   // Set by the window close handler / Sevyn.closeApp(): the main loop
   // exits cleanly (code 0) on the next tick.
   std::atomic<bool> exitRequested_{false};
+  std::atomic<bool> reloadRequested_{false};
 
   // Last presented hit-test list, in draw order.
   struct Hit {
@@ -3052,6 +3095,169 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                 size_t count) {
            if (count >= 1)
              return jsi::Value(hasPermission(jsString(rt, args[0])));
+           return jsi::Value(false);
+         });
+  hostFn("permissionState", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           std::string state =
+               count >= 1 ? permissionState(jsString(rt, args[0]))
+                          : "undeclared";
+           return jsi::String::createFromUtf8(rt, state);
+         });
+  // Sevyn.requestPermission(name, title, message): the runtime
+  // consent prompt behind PermissionsAndroid.request. Granted
+  // resolves immediately; undeclared/never resolves
+  // never_ask_again (manifest is the ceiling); declared-but-
+  // revoked presents the system dialog (Allow / Deny / Don't ask
+  // again) off the JS thread and persists the answer through
+  // `sevyn perm set`, so hasPermission reflects it at once.
+  hostFn("requestPermission", 3,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           std::string name = count >= 1 ? jsString(rt, args[0]) : "";
+           std::string title =
+               count >= 2 ? jsString(rt, args[1]) : "Permission request";
+           std::string message =
+               count >= 3 ? jsString(rt, args[2])
+                          : "Allow this app to use " + name + "?";
+           std::string state = permissionState(name);
+           std::string appId = appId_;
+           return makeAsyncPromise(rt, [name, title, message, state, appId] {
+             if (state == "granted")
+               return std::string("granted");
+             if (state != "revoked")
+               return std::string("never_ask_again");
+             auto validToken = [](const std::string& v) {
+               if (v.empty())
+                 return false;
+               for (char c : v)
+                 if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                       c == '.'))
+                   return false;
+               return true;
+             };
+             if (!validToken(appId) || !validToken(name))
+               return std::string("denied");
+             auto jsonEscape = [](const std::string& v) {
+               std::string out;
+               for (char c : v) {
+                 if (c == '"' || c == '\\')
+                   out += '\\';
+                 if ((unsigned char)c >= 0x20)
+                   out += c;
+               }
+               return out;
+             };
+             std::string payload =
+                 "{\"title\":\"" + jsonEscape(title.substr(0, 120)) +
+                 "\",\"message\":\"" + jsonEscape(message.substr(0, 300)) +
+                 "\",\"buttons\":[{\"text\":\"Allow\"},{\"text\":\"Deny\","
+                 "\"style\":\"cancel\"},{\"text\":\"Don't ask again\"}],"
+                 "\"type\":\"default\"}";
+             static const char* kB64 =
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                 "0123456789+/";
+             std::string encoded;
+             for (size_t i = 0; i < payload.size(); i += 3) {
+               unsigned a = (unsigned char)payload[i];
+               unsigned b = i + 1 < payload.size()
+                                ? (unsigned char)payload[i + 1]
+                                : 0;
+               unsigned c = i + 2 < payload.size()
+                                ? (unsigned char)payload[i + 2]
+                                : 0;
+               encoded += kB64[a >> 2];
+               encoded += kB64[((a & 3) << 4) | (b >> 4)];
+               encoded +=
+                   i + 1 < payload.size() ? kB64[((b & 15) << 2) | (c >> 6)]
+                                          : '=';
+               encoded += i + 2 < payload.size() ? kB64[c & 63] : '=';
+             }
+             std::string id = "perm-" + std::to_string((long long)getpid()) +
+                              "-" + name;
+             for (int attempt = 0; attempt < 120; attempt++) {
+               std::string reply = runSevyn("sevyn dialog request alert " +
+                                            id + " " + encoded);
+               size_t nl = reply.find('\n');
+               std::string code = reply.substr(0, nl);
+               std::string out =
+                   nl == std::string::npos ? "" : reply.substr(nl + 1);
+               if (code == "3" || out.find("busy") != std::string::npos) {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                 continue;
+               }
+               if (code != "0")
+                 return std::string("denied");
+               break;
+             }
+             for (int poll = 0; poll < 600; poll++) {
+               std::string reply =
+                   runSevyn("sevyn dialog poll alert " + id);
+               size_t nl = reply.find('\n');
+               std::string code = reply.substr(0, nl);
+               std::string out =
+                   nl == std::string::npos ? "" : reply.substr(nl + 1);
+               while (!out.empty() &&
+                      (out.back() == '\n' || out.back() == '\r' ||
+                       out.back() == ' '))
+                 out.pop_back();
+               if (code != "0")
+                 return std::string("denied");
+               if (out == "pending") {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                 continue;
+               }
+               if (out.empty() || out == "dismissed")
+                 return std::string("denied");
+               // Answer is base64 JSON {"index":N,...}.
+               std::string decoded;
+               int acc = 0, accBits = 0;
+               for (char ch : out) {
+                 if (ch == '=')
+                   break;
+                 const char* at = strchr(kB64, ch);
+                 if (!at)
+                   continue;
+                 acc = (acc << 6) | (int)(at - kB64);
+                 accBits += 6;
+                 if (accBits >= 8) {
+                   accBits -= 8;
+                   decoded += (char)((acc >> accBits) & 0xff);
+                 }
+               }
+               int index = -1;
+               size_t keyAt = decoded.find("\"index\"");
+               if (keyAt != std::string::npos) {
+                 size_t colon = decoded.find(':', keyAt);
+                 if (colon != std::string::npos)
+                   index = atoi(decoded.c_str() + colon + 1);
+               }
+               if (index == 0) {
+                 runSevyn("sevyn perm set " + appId + " " + name + " 1");
+                 return std::string("granted");
+               }
+               if (index == 2) {
+                 runSevyn("sevyn perm set " + appId + " " + name + " never");
+                 return std::string("never_ask_again");
+               }
+               return std::string("denied");
+             }
+             return std::string("denied");
+           });
+         });
+  // Sevyn.reload(): DevSettings.reload — re-exec this host with
+  // the same argv after the main loop exits cleanly, so the app
+  // restarts in place (same window lifecycle via appd pid). The
+  // shell/lock/overlay never reload this way.
+  hostFn("reload", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+           if (!appId_.empty() && !lockMode_ && !overlayMode_) {
+             reloadRequested_.store(true);
+             exitRequested_.store(true);
+             return jsi::Value(true);
+           }
            return jsi::Value(false);
          });
   hostFn("exec", 1,
@@ -7798,9 +8004,23 @@ int main(int argc, char** argv) {
     if (pidFile)
       pidFile << getpid() << "\n";
   }
-  RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
-              permissions, headless, headlessSeconds, headlessOut,
-              headlessInput, openFile, renderer, lockMode, lockDieAfterMs,
-              overlayMode, slot, dockPosition);
-  return host.run();
+  int exitCode;
+  bool reload;
+  {
+    RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
+                permissions, headless, headlessSeconds, headlessOut,
+                headlessInput, openFile, renderer, lockMode, lockDieAfterMs,
+                overlayMode, slot, dockPosition);
+    exitCode = host.run();
+    reload = host.reloadRequested();
+  }
+  if (reload) {
+    // DevSettings.reload: same argv, fresh process image. The host
+    // object is destroyed first (Wayland/runtime teardown done).
+    sevyn::logLine("HOST reloading (DevSettings.reload) %s", appId.c_str());
+    execv("/proc/self/exe", argv);
+    sevyn::logLine("HOST reload exec failed: %s", strerror(errno));
+    return 1;
+  }
+  return exitCode;
 }

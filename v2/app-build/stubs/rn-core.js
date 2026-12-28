@@ -718,16 +718,17 @@ function networkingTurboModule() {
 }
 
 // ------------------------------------------------------------------
-// Pressability (vendored state machine, desktop-shaped): grant ->
-// pressIn (after delayPressIn), longPress at delayLongPress,
-// release -> pressOut (minPressDuration honoured) + onPress unless
-// long-pressed and onLongPress consumed it, terminate -> pressOut
-// without press. pressRectOffset/hitSlop are accepted; the
-// renderer hit-tests the press rect, so move-out deactivation is
-// driven by onResponderMove coordinates when the event carries
-// locationX/locationY and the config carries a rect — without
-// coordinates the press stays active until release/terminate
-// (mouse capture semantics).
+// Pressability (vendored state machine): grant -> pressIn (after
+// delayPressIn), longPress at delayLongPress (cancelled by moving
+// >10px from grant), release -> pressOut (minPressDuration) +
+// onPress, terminate -> pressOut without press. Press-rect
+// tracking is real: onResponderMove locationX/locationY against
+// the responder size the renderer stamps on the event
+// (targetWidth/targetHeight), expanded by hitSlop +
+// pressRectOffset (vendored defaults top/left/right 20, bottom
+// 30). Leaving the rect deactivates (onPressOut, no onPress on
+// release outside); re-entering reactivates (onPressIn again).
+// Hover (delayHoverIn/Out) and focus/blur forward to config.
 function normalizeDelay(value, fallback) {
   return typeof value === "number" && value >= 0 ? value : fallback;
 }
@@ -740,12 +741,19 @@ function createPressability(initialConfig) {
   let pressInAt = 0;
   let longPressFired = false;
   let grantEvent = null;
+  let hoverInTimer = null;
+  let hoverOutTimer = null;
+  let isHovered = false;
+  let responderSize = null;
 
   function clearTimers() {
     if (pressInTimer) clearTimeout(pressInTimer);
     if (pressOutTimer) clearTimeout(pressOutTimer);
     if (longPressTimer) clearTimeout(longPressTimer);
+    if (hoverInTimer) clearTimeout(hoverInTimer);
+    if (hoverOutTimer) clearTimeout(hoverOutTimer);
     pressInTimer = pressOutTimer = longPressTimer = null;
+    hoverInTimer = hoverOutTimer = null;
   }
   function firePressIn(event) {
     pressInAt = Date.now();
@@ -753,6 +761,55 @@ function createPressability(initialConfig) {
   }
   function firePressOut(event) {
     if (typeof config.onPressOut === "function") config.onPressOut(event);
+  }
+  function normalizeRect(rect) {
+    if (typeof rect === "number")
+      return { top: rect, left: rect, bottom: rect, right: rect };
+    if (rect && typeof rect === "object") return rect;
+    return null;
+  }
+  function touchOf(event) {
+    const ne = (event && event.nativeEvent) || {};
+    if (Array.isArray(ne.touches) && ne.touches.length) return ne.touches[0];
+    if (Array.isArray(ne.changedTouches) && ne.changedTouches.length)
+      return ne.changedTouches[0];
+    return ne;
+  }
+  // null = cannot tell (no coordinates/size); press stays as-is.
+  function withinPressRect(event) {
+    const ne = (event && event.nativeEvent) || {};
+    const touch = touchOf(event);
+    const width =
+      typeof ne.targetWidth === "number"
+        ? ne.targetWidth
+        : responderSize && responderSize.width;
+    const height =
+      typeof ne.targetHeight === "number"
+        ? ne.targetHeight
+        : responderSize && responderSize.height;
+    if (
+      typeof touch.locationX !== "number" ||
+      typeof touch.locationY !== "number" ||
+      typeof width !== "number" ||
+      typeof height !== "number"
+    )
+      return null;
+    const hitSlop = normalizeRect(config.hitSlop) || {};
+    const offset = normalizeRect(config.pressRectOffset);
+    const left = -((hitSlop.left || 0) + (offset && offset.left != null ? offset.left : 20));
+    const top = -((hitSlop.top || 0) + (offset && offset.top != null ? offset.top : 20));
+    const right =
+      width + (hitSlop.right || 0) + (offset && offset.right != null ? offset.right : 20);
+    const bottom =
+      height +
+      (hitSlop.bottom || 0) +
+      (offset && offset.bottom != null ? offset.bottom : 30);
+    return (
+      touch.locationX > left &&
+      touch.locationX < right &&
+      touch.locationY > top &&
+      touch.locationY < bottom
+    );
   }
   const pressability = {
     configure(nextConfig) {
@@ -764,9 +821,11 @@ function createPressability(initialConfig) {
       state = "NOT_RESPONDER";
       longPressFired = false;
       grantEvent = null;
+      responderSize = null;
+      isHovered = false;
     },
     getEventHandlers() {
-      return {
+      const handlers = {
         onStartShouldSetResponder() {
           return !config.disabled;
         },
@@ -774,6 +833,14 @@ function createPressability(initialConfig) {
           if (config.disabled) return;
           grantEvent = event;
           longPressFired = false;
+          {
+            const ne = (event && event.nativeEvent) || {};
+            responderSize =
+              typeof ne.targetWidth === "number" &&
+              typeof ne.targetHeight === "number"
+                ? { width: ne.targetWidth, height: ne.targetHeight }
+                : null;
+          }
           state = "RESPONDER_INACTIVE_PRESS_IN";
           const delayPressIn = normalizeDelay(config.delayPressIn, 0);
           if (delayPressIn > 0) {
@@ -808,8 +875,47 @@ function createPressability(initialConfig) {
           }
         },
         onResponderMove(event) {
-          if (typeof config.onPressMove === "function" && state !== "NOT_RESPONDER")
-            config.onPressMove(event);
+          if (state === "NOT_RESPONDER") return;
+          if (typeof config.onPressMove === "function") config.onPressMove(event);
+          // Long-press deactivation distance (vendored: 10px).
+          if (longPressTimer && grantEvent) {
+            const a = touchOf(grantEvent);
+            const b = touchOf(event);
+            if (
+              typeof a.pageX === "number" &&
+              typeof b.pageX === "number" &&
+              Math.hypot(b.pageX - a.pageX, b.pageY - a.pageY) > 10
+            ) {
+              clearTimeout(longPressTimer);
+              longPressTimer = null;
+            }
+          }
+          const within = withinPressRect(event);
+          if (within === false) {
+            if (state === "RESPONDER_ACTIVE_PRESS_IN") {
+              state = "RESPONDER_ACTIVE_PRESS_OUT";
+              firePressOut(event);
+            } else if (state === "RESPONDER_ACTIVE_LONG_PRESS_IN") {
+              state = "RESPONDER_ACTIVE_LONG_PRESS_OUT";
+              firePressOut(event);
+            } else if (state === "RESPONDER_INACTIVE_PRESS_IN") {
+              state = "RESPONDER_INACTIVE_PRESS_OUT";
+            }
+            if (longPressTimer) {
+              clearTimeout(longPressTimer);
+              longPressTimer = null;
+            }
+          } else if (within === true) {
+            if (state === "RESPONDER_ACTIVE_PRESS_OUT") {
+              state = "RESPONDER_ACTIVE_PRESS_IN";
+              firePressIn(event);
+            } else if (state === "RESPONDER_ACTIVE_LONG_PRESS_OUT") {
+              state = "RESPONDER_ACTIVE_LONG_PRESS_IN";
+              firePressIn(event);
+            } else if (state === "RESPONDER_INACTIVE_PRESS_OUT") {
+              state = "RESPONDER_INACTIVE_PRESS_IN";
+            }
+          }
         },
         onResponderRelease(event) {
           if (state === "NOT_RESPONDER") return;
@@ -817,12 +923,18 @@ function createPressability(initialConfig) {
           const wasActive =
             state === "RESPONDER_ACTIVE_PRESS_IN" ||
             state === "RESPONDER_ACTIVE_LONG_PRESS_IN";
+          const wasPressIn =
+            wasActive || state === "RESPONDER_INACTIVE_PRESS_IN";
           clearTimers();
           state = "NOT_RESPONDER";
           longPressFired = false;
           const finish = () => {
             if (wasActive) firePressOut(event);
-            if (!config.disabled && typeof config.onPress === "function") {
+            if (
+              wasPressIn &&
+              !config.disabled &&
+              typeof config.onPress === "function"
+            ) {
               // Vendored: onPress still fires after long press
               // unless the long-press handler consumed it via
               // config; RN fires both (onLongPress then onPress
@@ -861,9 +973,50 @@ function createPressability(initialConfig) {
           if (state === "NOT_RESPONDER" && typeof config.onPress === "function")
             config.onPress(event);
         },
-        onFocus() {},
-        onBlur() {},
+        onFocus(event) {
+          if (typeof config.onFocus === "function") config.onFocus(event);
+        },
+        onBlur(event) {
+          if (typeof config.onBlur === "function") config.onBlur(event);
+        },
+        onMouseEnter(event) {
+          handlers.onPointerEnter(event);
+        },
+        onMouseLeave(event) {
+          handlers.onPointerLeave(event);
+        },
+        onPointerEnter(event) {
+          if (config.disabled || typeof config.onHoverIn !== "function") return;
+          isHovered = true;
+          if (hoverOutTimer) {
+            clearTimeout(hoverOutTimer);
+            hoverOutTimer = null;
+          }
+          const delay = normalizeDelay(config.delayHoverIn, 0);
+          if (delay > 0) {
+            hoverInTimer = setTimeout(() => {
+              hoverInTimer = null;
+              if (isHovered) config.onHoverIn(event);
+            }, delay);
+          } else config.onHoverIn(event);
+        },
+        onPointerLeave(event) {
+          if (!isHovered || typeof config.onHoverOut !== "function") return;
+          isHovered = false;
+          if (hoverInTimer) {
+            clearTimeout(hoverInTimer);
+            hoverInTimer = null;
+          }
+          const delay = normalizeDelay(config.delayHoverOut, 0);
+          if (delay > 0) {
+            hoverOutTimer = setTimeout(() => {
+              hoverOutTimer = null;
+              if (!isHovered) config.onHoverOut(event);
+            }, delay);
+          } else config.onHoverOut(event);
+        },
       };
+      return handlers;
     },
     _state: () => state,
   };
@@ -1030,24 +1183,44 @@ function createRnCore(deps) {
     return true;
   };
 
-  // Touchable (deprecated vendored mixin surface): Mixin with the
-  // touchableHandle* contract implemented over Pressability state,
-  // plus the delay constants. Modern code uses Pressable; this
-  // keeps createReactClass-era components working.
+  // Touchable (deprecated vendored mixin surface): full
+  // touchableHandle*/touchableGet* contract over Pressability —
+  // press-rect tracking, highlight/long-press/press-out delays,
+  // hitSlop, focus/blur defaults, responder grant/release/
+  // terminate/move/start/termination-request handlers.
   const TouchableMixin = {
     touchableGetInitialState() {
       return { touchable: { pressability: null } };
     },
     componentDidMount() {
       const self = this;
+      const props = this.props || {};
       this.state.touchable.pressability = createPressability({
-        disabled: !!(this.props && this.props.disabled),
+        disabled: !!props.disabled,
+        delayPressIn:
+          typeof self.touchableGetHighlightDelayMS === "function"
+            ? Math.max(self.touchableGetHighlightDelayMS(), 0)
+            : props.delayPressIn,
         delayLongPress:
-          this.props && typeof this.props.delayLongPress === "number"
-            ? this.props.delayLongPress
-            : undefined,
+          typeof self.touchableGetLongPressDelayMS === "function"
+            ? Math.max(self.touchableGetLongPressDelayMS(), 10)
+            : props.delayLongPress,
+        delayPressOut:
+          typeof self.touchableGetPressOutDelayMS === "function"
+            ? self.touchableGetPressOutDelayMS()
+            : props.delayPressOut,
+        hitSlop:
+          typeof self.touchableGetHitSlop === "function"
+            ? self.touchableGetHitSlop()
+            : props.hitSlop,
+        pressRectOffset:
+          typeof self.touchableGetPressRectOffset === "function"
+            ? self.touchableGetPressRectOffset()
+            : props.pressRetentionOffset,
+        cancelable: props.cancelable,
         onPressIn(event) {
-          if (self.touchableHandleActivePressIn) self.touchableHandleActivePressIn(event);
+          if (self.touchableHandleActivePressIn)
+            self.touchableHandleActivePressIn(event);
         },
         onPressOut(event) {
           if (self.touchableHandleActivePressOut)
@@ -1060,6 +1233,12 @@ function createRnCore(deps) {
         onPress(event) {
           if (self.touchableHandlePress) self.touchableHandlePress(event);
         },
+        onFocus(event) {
+          self.touchableHandleFocus(event);
+        },
+        onBlur(event) {
+          self.touchableHandleBlur(event);
+        },
       });
     },
     componentWillUnmount() {
@@ -1070,8 +1249,35 @@ function createRnCore(deps) {
       const pressability = this.state && this.state.touchable.pressability;
       return pressability ? pressability.getEventHandlers() : {};
     },
+    touchableHandleStartShouldSetResponder() {
+      return !(this.props && this.props.disabled);
+    },
+    touchableHandleResponderTerminationRequest() {
+      return !(this.props && this.props.cancelable === false);
+    },
+    touchableHandleResponderGrant(event) {
+      this.touchableGetEventHandlers().onResponderGrant(event);
+    },
+    touchableHandleResponderMove(event) {
+      this.touchableGetEventHandlers().onResponderMove(event);
+    },
+    touchableHandleResponderRelease(event) {
+      this.touchableGetEventHandlers().onResponderRelease(event);
+    },
+    touchableHandleResponderTerminate(event) {
+      this.touchableGetEventHandlers().onResponderTerminate(event);
+    },
+    touchableHandleFocus(event) {
+      if (this.props && this.props.onFocus) this.props.onFocus(event);
+    },
+    touchableHandleBlur(event) {
+      if (this.props && this.props.onBlur) this.props.onBlur(event);
+    },
   };
-  TouchableMixin.withoutDefaultFocusAndBlur = TouchableMixin;
+  TouchableMixin.withoutDefaultFocusAndBlur = Object.assign({}, TouchableMixin, {
+    touchableHandleFocus() {},
+    touchableHandleBlur() {},
+  });
   const Touchable = {
     Mixin: TouchableMixin,
     TOUCHABLE_DELAY_MS: 130,

@@ -418,7 +418,7 @@ async function main() {
       );
       assert.equal(
         await perms.requestPermission("android.permission.SEND_SMS"),
-        "denied",
+        "never_ask_again",
       );
       assert.deepEqual(
         await perms.requestMultiplePermissions([
@@ -427,7 +427,7 @@ async function main() {
         ]),
         {
           "android.permission.CAMERA": "granted",
-          "android.permission.SEND_SMS": "denied",
+          "android.permission.SEND_SMS": "never_ask_again",
         },
       );
     } finally {
