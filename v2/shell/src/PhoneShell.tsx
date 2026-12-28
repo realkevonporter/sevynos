@@ -299,9 +299,15 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
     );
   };
 
-  const statusBar = (
+  const sbHidden = status["statusBar.hidden"] === "true";
+  const sbDark = status["statusBar.barStyle"] === "dark-content";
+  const sbLight = status["statusBar.barStyle"] === "light-content";
+  const sbFg = sbDark ? "#000000" : sbLight ? "#ffffff" : sbFg;
+  const sbFg2 = sbDark ? "#333333" : sbLight ? "#e5e5e5" : sbFg2;
+  const statusBar = sbHidden ? null : (
     <View
       style={{
+        backgroundColor: status["statusBar.translucent"] === "true" ? "transparent" : (status["statusBar.backgroundColor"] || "transparent"),
         position: "absolute",
         left: 0,
         top: 0,
@@ -314,15 +320,15 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
         paddingRight: layout.margin,
       }}
     >
-      <Text style={{ color: colors.textPrimary, fontSize: 15 }}>{formatPhoneClock(now)}</Text>
+      <Text style={{ color: sbFg, fontSize: 15 }}>{formatPhoneClock(now)}</Text>
       <View style={{ flexDirection: "row", alignItems: "center" }}>
         <VectorIcon
           name={telephonyRef.current.hasModem ? "cellular" : "cellular-outline"}
           size={16}
-          color={colors.textSecondary}
+          color={sbFg2}
           style={{ marginRight: 4 }}
         />
-        <Text style={{ color: colors.textSecondary, fontSize: 13 }}>
+        <Text style={{ color: sbFg2, fontSize: 13 }}>
           {telephonyRef.current.hasModem ? "Cellular" : "No modem"}
         </Text>
         {battery ? (
@@ -333,10 +339,10 @@ export function PhoneShell(props: PhoneShellProps): React.ReactElement {
                 status["battery.state"] === "charging",
               )}
               size={20}
-              color={colors.textSecondary}
+              color={sbFg2}
               style={{ marginLeft: 8, marginRight: 4 }}
             />
-            <Text style={{ color: colors.textSecondary, fontSize: 13 }}>{battery}</Text>
+            <Text style={{ color: sbFg2, fontSize: 13 }}>{battery}</Text>
           </React.Fragment>
         ) : null}
       </View>

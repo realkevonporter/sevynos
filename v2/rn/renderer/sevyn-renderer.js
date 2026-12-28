@@ -297,16 +297,16 @@ function colorWithAlpha(color, factor) {
 }
 // Shadow specs from RN shadow* props, Android elevation, and
 // boxShadow (string or array of {offsetX,offsetY,blurRadius,
-// spreadDistance,color,inset}). Inset shadows are not painted
-// (named limit); a shadow with zero opacity/elevation paints
+// spreadDistance,color,inset}). Inset shadows paint as layered
+// inner rings above the background; zero opacity/elevation paints
 // nothing, as in RN.
-function shadowsOf(st) {
+function shadowsOf(st, insetWanted = false) {
   const out = [];
   const bs = st.boxShadow;
   const list = Array.isArray(bs) ? bs : bs ? [bs] : [];
   for (const item of list) {
     if (typeof item === "string") {
-      if (/\binset\b/.test(item)) continue;
+      if (/\binset\b/.test(item) !== insetWanted) continue;
       const nums = item.match(/-?[\d.]+(?:px)?/g) || [];
       const colorMatch = item.match(/#[0-9a-f]{3,8}|rgba?\([^)]*\)/i);
       if (nums.length >= 2)
@@ -318,7 +318,7 @@ function shadowsOf(st) {
           color: colorMatch ? colorMatch[0] : "rgba(0,0,0,0.3)",
           opacity: 1,
         });
-    } else if (item && typeof item === "object" && !item.inset) {
+    } else if (item && typeof item === "object" && !!item.inset === insetWanted) {
       out.push({
         dx: Number(item.offsetX) || 0,
         dy: Number(item.offsetY) || 0,
@@ -329,7 +329,7 @@ function shadowsOf(st) {
       });
     }
   }
-  if (out.length) return out;
+  if (out.length || insetWanted) return out;
   const elev = Number(st.elevation) || 0;
   if (elev > 0)
     out.push({
@@ -378,6 +378,35 @@ function emitShadowOps(st, x, y, w, h, ops) {
       });
     }
   }
+}
+// Inset boxShadow: layered inner stroke rings clipped to the box,
+// offset/spread/blur honoured. Painted above background/gradient
+// and below children (call sites), as CSS requires.
+function emitInsetShadowOps(st, x, y, w, h, ops) {
+  const shadows = shadowsOf(st, true);
+  if (!shadows.length || w <= 0 || h <= 0) return;
+  ops.push({ type: "pushClip", x, y, w, h, radius: maxRadiusOf(st), radii: radiiOf(st) });
+  for (const sh of shadows) {
+    const layers = sh.blur > 0 ? 5 : 1;
+    for (let i = layers; i >= 1; i--) {
+      const ring = Math.max(1, sh.spread + (sh.blur * i) / layers + (sh.blur ? 0 : 1));
+      const alpha = (sh.opacity / layers) * (1 - (i - 1) / (layers + 1));
+      ops.push({
+        type: "rect",
+        x: x + sh.dx,
+        y: y + sh.dy,
+        w,
+        h,
+        color: "#00000000",
+        radius: maxRadiusOf(st),
+        radii: radiiOf(st),
+        strokeWidth: ring,
+        strokeColor: colorWithAlpha(sh.color, alpha),
+        nodeId: -1,
+      });
+    }
+  }
+  ops.push({ type: "popClip" });
 }
 // Per-side / dashed / dotted border as side rects (dashed and
 // dotted segment along each side; corners are square on this
@@ -1739,6 +1768,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         : Math.min(inst._refreshPull || 0, REFRESH_PULL_THRESHOLD) * 0.75
       : 0;
     dy += refreshShift;
+    emitInsetShadowOps(st, x, y, w, h, ops);
     for (const c of inst.children) emitInstance(c, x + dx, y + dy, ops, true, fx);
     if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
       emitRefreshHeader(inst, rc, x, y, w, ops);
@@ -2094,6 +2124,11 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       if (toks[0]) posX = coord(toks[0]);
       if (toks[1]) posY = coord(toks[1]);
     }
+    const tintColor = (inst.props && inst.props.tintColor) || st.tintColor || undefined;
+    const imageBlurRadius = Math.max(
+      0,
+      Number((inst.props && inst.props.blurRadius) ?? st.blurRadius) || 0,
+    );
     if (src === "camera:live") {
       // Live camera preview: the host paints the current frame from
       // camd's shared-memory framebuffer at present time and
@@ -2115,6 +2150,8 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         posY,
         radius: maxRadiusOf(st),
         radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     } else if (src === "video:remote") {
       // Live remote-video frame (calls): the host paints the current
@@ -2135,6 +2172,8 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         posY,
         radius: maxRadiusOf(st),
         radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     } else if (typeof src === "string" && src.startsWith("video:live:")) {
       // Live video frame (videod): the id is the part after the
@@ -2156,6 +2195,8 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         posY,
         radius: maxRadiusOf(st),
         radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     } else if (src) {
       ops.push({
@@ -2172,6 +2213,8 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         posY,
         radius: maxRadiusOf(st),
         radii: radiiOf(st),
+        tintColor,
+        imageBlurRadius,
       });
     }
     if (borderOf(st).uniform)
@@ -2407,6 +2450,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
     ops.push({ type: "rect", x: x + w, y, w: t, h, color: c, nodeId: -1 });
   }
 
+  if (inst.type !== "ScrollView") emitInsetShadowOps(st, x, y, w, h, ops);
   // overflow:"hidden" clips children to this view's rounded
   // bounds (the Fabric mount does the same) — a square photo
   // inside a rounded card must not bleed over the card's corners.

@@ -241,6 +241,8 @@ const char* kTexFragmentShader =
     "uniform vec4 u_rect;\n"
     "uniform vec4 u_radius;\n"
     "uniform vec2 u_blur_step;\n"
+    "uniform vec4 u_image_tint;\n"
+    "uniform float u_image_tint_on;\n"
     "vec3 srgbToLin(vec3 c) {\n"
     "  vec3 lo = c / 12.92;\n"
     "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
@@ -260,9 +262,12 @@ const char* kTexFragmentMain =
     "    gl_FragColor = vec4(rgb, u_tint.a * cov.r * clip);\n"
     "  } else if (u_mode < 1.5) {\n"
     "    vec4 tex = texture2D(u_tex, v_uv);\n"
-    "    vec3 rgb = u_linear > 0.5 ? srgbToLin(tex.rgb) : tex.rgb;\n"
+    "    if (u_blur_step.x > 0.0 || u_blur_step.y > 0.0) { vec4 acc=vec4(0.0); float ws=0.0; for(int i=-2;i<=2;i++) for(int j=-2;j<=2;j++){ float gw=exp(-float(i*i+j*j)/2.0); vec4 t=texture2D(u_tex, v_uv+vec2(float(i),float(j))*u_blur_step); acc+=gw*vec4(t.rgb*t.a,t.a); ws+=gw; } acc/=ws; tex=vec4(acc.a>0.001?acc.rgb/acc.a:vec3(0.0),acc.a); }\n"
+    "    vec3 srcRgb = u_image_tint_on > 0.5 ? u_image_tint.rgb : tex.rgb;\n"
+    "    float srcA = tex.a * (u_image_tint_on > 0.5 ? u_image_tint.a : 1.0);\n"
+    "    vec3 rgb = u_linear > 0.5 ? srgbToLin(srcRgb) : srcRgb;\n"
     "    float mask = roundedCov(v_pos, u_rect, u_radius);\n"
-    "    gl_FragColor = vec4(rgb, tex.a * mask * clip * u_opacity);\n"
+    "    gl_FragColor = vec4(rgb, srcA * mask * clip * u_opacity);\n"
     "  } else if (u_mode < 2.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    gl_FragColor = vec4(cov * clip * u_opacity, 1.0);\n"
@@ -593,6 +598,8 @@ bool GenesisPresenter::initGl() {
   texRect_ = glGetUniformLocation(progTex_, "u_rect");
   texRadius_ = glGetUniformLocation(progTex_, "u_radius");
   texBlurStep_ = glGetUniformLocation(progTex_, "u_blur_step");
+  texImageTint_ = glGetUniformLocation(progTex_, "u_image_tint");
+  texImageTintOn_ = glGetUniformLocation(progTex_, "u_image_tint_on");
   rectClipRect_ = glGetUniformLocation(progRect_, "u_clipRect");
   rectClipRadius_ = glGetUniformLocation(progRect_, "u_clipRadius");
   rectClipCount_ = glGetUniformLocation(progRect_, "u_clipCount");
@@ -1236,6 +1243,19 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
   setAffineUniforms(texAffine_, texAffineT_, op.transform);
   glUniform1f(texOpacity_, op.opacity);
   glUniform4f(texTint_, 1, 1, 1, 1);
+  {
+    float r = 1, g = 1, b = 1, a = 1;
+    if (op.hasImageTint) rgba01(op.imageTint, r, g, b, a);
+    glUniform4f(texImageTint_, r, g, b, a);
+    glUniform1f(texImageTintOn_, op.hasImageTint ? 1 : 0);
+    glUniform2f(texBlurStep_,
+                op.imageBlurRadius > 0
+                    ? op.imageBlurRadius * 0.5f / std::max(1.0f, op.w)
+                    : 0,
+                op.imageBlurRadius > 0
+                    ? op.imageBlurRadius * 0.5f / std::max(1.0f, op.h)
+                    : 0);
+  }
   glUniform1f(texMode_, 1.0f);
   // borderRadius on the image: mask the quad to the rounded rect
   // in the tex shader (avatars / photos / live previews / map
@@ -1522,6 +1542,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               glUniform1f(texOpacity_,
                           lcdGlyph ? ca * op.opacity : op.opacity);
               glUniform4f(texTint_, cr, cg, cb, ca * op.opacity);
+              glUniform1f(texImageTintOn_, 0);
+              glUniform2f(texBlurStep_, 0, 0);
               glUniform4f(texRect_, gx, gy, (float)gw, (float)gh);
               glUniform4f(texRadius_, 0.0f, 0.0f, 0.0f, 0.0f);
               // Color glyphs draw from the RGBA atlas through the
@@ -1577,6 +1599,19 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         setAffineUniforms(texAffine_, texAffineT_, op.transform);
         glUniform1f(texOpacity_, op.opacity);
         glUniform4f(texTint_, 1, 1, 1, 1);
+        {
+          float r = 1, g = 1, b = 1, a = 1;
+          if (op.hasImageTint) rgba01(op.imageTint, r, g, b, a);
+          glUniform4f(texImageTint_, r, g, b, a);
+          glUniform1f(texImageTintOn_, op.hasImageTint ? 1 : 0);
+          glUniform2f(texBlurStep_,
+                      op.imageBlurRadius > 0
+                          ? op.imageBlurRadius * 0.5f / std::max(1.0f, op.w)
+                          : 0,
+                      op.imageBlurRadius > 0
+                          ? op.imageBlurRadius * 0.5f / std::max(1.0f, op.h)
+                          : 0);
+        }
         glUniform1f(texMode_, 1.0f);
         // borderRadius on the image: mask the quad to the
         // rounded rect in the tex shader (avatars / photos /
@@ -1694,6 +1729,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         float cr = 0, cg = 0, cb = 0, ca = 0;
         rgba01(op.color, cr, cg, cb, ca);
         glUniform4f(texTint_, cr, cg, cb, ca);
+        glUniform1f(texImageTintOn_, 0);
+        glUniform2f(texBlurStep_, 0, 0);
         glUniform1f(texMode_, 4.0f);
         glUniform4f(texRect_, op.x, op.y, op.w, op.h);
         setRadiiUniform(texRadius_, op);

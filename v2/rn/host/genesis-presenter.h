@@ -202,7 +202,9 @@ inline bool opsEqual(const DrawOp& a, const DrawOp& b) {
       a.letterSpacing != b.letterSpacing || a.fontMono != b.fontMono ||
       a.fontFamily != b.fontFamily || a.align != b.align ||
       a.asset != b.asset || a.cover != b.cover ||
-      a.blurRadius != b.blurRadius || a.opacity != b.opacity ||
+      a.blurRadius != b.blurRadius || a.hasImageTint != b.hasImageTint ||
+      a.imageTint != b.imageTint || a.imageBlurRadius != b.imageBlurRadius ||
+      a.opacity != b.opacity ||
       !(a.transform == b.transform))
     return false;
   if (a.gradientStops.size() != b.gradientStops.size())
@@ -574,6 +576,7 @@ class GenesisPresenter {
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
   int texRect_ = -1, texRadius_ = -1;
   int texBlurStep_ = -1;
+  int texImageTint_ = -1, texImageTintOn_ = -1;
   uint32_t blurTex_ = 0;
   // Allocated size of blurTex_ (full surface, so screen-space UVs
   // stay valid); 0 = not allocated yet. The backdrop copy itself

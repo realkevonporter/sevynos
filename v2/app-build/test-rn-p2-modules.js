@@ -127,11 +127,11 @@ async function runSuite(label, RN) {
   const sbInst = makeInstance();
   const sbOut0 = render(sbInst, () => RN.StatusBar({ barStyle: "dark-content" }));
   check(at("StatusBar renders null"), sbOut0 === null);
-  sbInst.dispose();
   check(
     at("StatusBar records state off-host"),
     RN.StatusBar.__sevynState.barStyle === "dark-content",
   );
+  sbInst.dispose();
   check(at("StatusBar.currentHeight 0 off-host"), RN.StatusBar.currentHeight === 0);
 
   // ---- Host-backed Platform / Dimensions / PixelRatio
@@ -287,8 +287,32 @@ async function runSuite(label, RN) {
     }),
   );
   check(at("StatusBar component null on host"), sbOut === null);
-  sb2.dispose();
   const statusMap = Object.fromEntries(statusCalls);
+  sb2.dispose();
+  check(
+    at("StatusBar unmount restores defaults"),
+    RN.StatusBar.__sevynState.barStyle === "default" &&
+      RN.StatusBar.__sevynState.hidden === false,
+  );
+  const e1 = RN.StatusBar.pushStackEntry({ barStyle: "dark-content" });
+  const e2 = RN.StatusBar.pushStackEntry({ hidden: true });
+  check(
+    at("StatusBar stack push"),
+    RN.StatusBar.__sevynState.barStyle === "dark-content" &&
+      RN.StatusBar.__sevynState.hidden === true,
+  );
+  RN.StatusBar.popStackEntry(e2);
+  check(
+    at("StatusBar stack pop restores"),
+    RN.StatusBar.__sevynState.hidden === false &&
+      RN.StatusBar.__sevynState.barStyle === "dark-content",
+  );
+  const e1b = RN.StatusBar.replaceStackEntry(e1, { barStyle: "light-content" });
+  check(
+    at("StatusBar stack replace"),
+    RN.StatusBar.__sevynState.barStyle === "light-content",
+  );
+  RN.StatusBar.popStackEntry(e1b);
   check(
     at("StatusBar props forwarded"),
     statusMap["statusBar.barStyle"] === "light-content" &&

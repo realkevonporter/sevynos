@@ -115,7 +115,7 @@ const RN_EXPORTS = {
   Image: {
     status: "partial",
     limits:
-      "P1 S/R load events via host Sevyn.imageInfo decode probe (onLoadStart/onLoad/onError/onLoadEnd, defaultSource, getSize/prefetch); remote/data do not paint in reconciler (onError), numeric Metro assets do not paint; Fabric paints remote via disk cache but emits no load events yet; tintColor/blurRadius not painted",
+      "P1 S/R load events via host Sevyn.imageInfo decode probe (onLoadStart/onLoad/onError/onLoadEnd, defaultSource, getSize/prefetch); remote/data do not paint in reconciler (onError), numeric Metro assets do not paint; Fabric paints remote via disk cache but emits no load events yet; tintColor/blurRadius painted CPU+GPU (R+F)",
   },
   ImageBackground: {
     status: "partial",
@@ -251,7 +251,7 @@ const RN_EXPORTS = {
   StatusBar: {
     status: "partial",
     limits:
-      "P2: state recorded + Sevyn.setStatus forwarded; shell does not consume statusBar.* keys yet, no stack-entry API",
+      "paint: stack-entry API (push/pop/replace, component cleanup restores), Sevyn.setStatus forwarded, phone shell consumes hidden/backgroundColor/barStyle/translucent",
   },
   StyleSheet: {
     status: "real",
@@ -320,7 +320,7 @@ const RN_EXPORTS = {
   View: {
     status: "partial",
     limits:
-      "P1 border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects), shadow/elevation/boxShadow layered alpha, per-corner radii in R+F mount and both painters; inset boxShadow not painted, dashed corners square",
+      "P1 border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects), shadow/elevation/boxShadow layered alpha, per-corner radii in R+F mount and both painters; inset boxShadow layered inner rings R+F, dashed corners square",
   },
   VirtualViewMode: {
     status: "partial",
@@ -549,7 +549,8 @@ const TURBO_SPECS = {
   },
   StatusBarManager: {
     status: "partial",
-    limits: "P2 JS StatusBar state/setStatus; no Fabric native module",
+    limits:
+      "paint: JS StatusBar stack/setStatus + phone shell consumption; no Fabric native module",
   },
   ToastAndroid: {
     status: "partial",

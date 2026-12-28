@@ -2273,6 +2273,14 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
                                   op.cover ? 1 : 0);
       op.imagePosX = (float)jsNumber(rt, jsProp(rt, o, "posX"), 0.5);
       op.imagePosY = (float)jsNumber(rt, jsProp(rt, o, "posY"), 0.5);
+      op.imageBlurRadius = std::max(0.0f, num("imageBlurRadius", 0));
+      if (hasProp(rt, o, "tintColor")) {
+        uint32_t c = 0xffffffff;
+        if (parseColor(jsString(rt, jsProp(rt, o, "tintColor")), c)) {
+          op.hasImageTint = true;
+          op.imageTint = c;
+        }
+      }
     }
     ops.push_back(op);
   }

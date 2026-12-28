@@ -1806,7 +1806,7 @@ void SevynMount::emitNode(
       }
       // Shadow (P1): shadow* props / boxShadow, layered alpha
       // rects under the background — same approximation as the
-      // reconciler renderer. Inset box shadows are not painted.
+      // reconciler renderer. Inset shadows emit below, above bg.
       {
         struct ShadowSpec { float dx, dy, blur, spread; uint32_t color; float opacity; };
         std::vector<ShadowSpec> shadows;
@@ -2247,6 +2247,13 @@ void SevynMount::emitNode(
         for (int k = 0; k < 4; k++) op.radii[k] = radii[k];
         op.cover = cover;
         op.imageFit = imageFit;
+        if (imageProps != nullptr) {
+          op.imageBlurRadius = std::max(0.0f, (float)imageProps->blurRadius);
+          if (imageProps->tintColor) {
+            op.hasImageTint = true;
+            op.imageTint = colorToRgba(*imageProps->tintColor);
+          }
+        }
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         const std::string& uri = imageSource.uri;
         const char* kindName = nullptr;
@@ -2534,6 +2541,44 @@ void SevynMount::emitNode(
       op.color = (dark ? 0x00000000u : 0xffffff00u) | alpha;
       op.nodeId = isPressable(view) ? (int)view.tag : -1;
       ops.push_back(op);
+    }
+  }
+
+  // Inset boxShadow (paint track): layered inner stroke rings
+  // clipped to the box, above background/image, below children.
+  if (componentName != "Text" && componentName != "RawText" &&
+      componentName != "Root" && frame.size.width > 0 &&
+      frame.size.height > 0) {
+    auto* props = dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
+    if (props != nullptr) {
+      bool anyInset = false;
+      for (const auto& bs : props->boxShadow) if (bs.inset) anyInset = true;
+      if (anyInset) {
+        sevyn::DrawOp clip; clip.kind = sevyn::DrawOp::Kind::PushClip;
+        clip.x=absX; clip.y=absY; clip.w=(float)frame.size.width; clip.h=(float)frame.size.height;
+        clip.radius=radius; for(int k=0;k<4;k++) clip.radii[k]=radii[k];
+        ops.push_back(clip);
+        for (const auto& bs : props->boxShadow) {
+          if (!bs.inset) continue;
+          float blur=std::max(0.0f,(float)bs.blurRadius);
+          int layers=blur>0?5:1;
+          uint32_t col=bs.color?colorToRgba(*bs.color):0x0000004d;
+          for(int i=layers;i>=1;i--){
+            float ring=std::max(1.0f,(float)bs.spreadDistance+blur*i/layers+(blur?0:1));
+            float alpha=(1.0f/layers)*(1.0f-(float)(i-1)/(layers+1));
+            sevyn::DrawOp op; op.kind=sevyn::DrawOp::Kind::Rect;
+            op.x=absX+(float)bs.offsetX; op.y=absY+(float)bs.offsetY;
+            op.w=(float)frame.size.width; op.h=(float)frame.size.height;
+            op.color=0x00000000; op.radius=radius;
+            for(int k=0;k<4;k++) op.radii[k]=radii[k];
+            op.strokeWidth=ring;
+            uint32_t a=(uint32_t)std::lround((float)(col&0xff)*alpha);
+            op.strokeColor=(col&0xffffff00u)|a; op.nodeId=-1;
+            ops.push_back(op);
+          }
+        }
+        sevyn::DrawOp pop; pop.kind=sevyn::DrawOp::Kind::PopClip; ops.push_back(pop);
+      }
     }
   }
 
