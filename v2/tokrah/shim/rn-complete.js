@@ -35,6 +35,23 @@ function createRnComplete(deps) {
     queue = [];
     tasks.forEach((t) => {
       try {
+        if (t.gen) {
+          // Generator task ({gen} shape): step it across
+          // macrotasks so a long task never blocks a frame;
+          // resolve with the generator's return value.
+          const iterator = t.gen();
+          const step = () => {
+            try {
+              const next = iterator.next();
+              if (next.done) t.resolve(next.value);
+              else setTimeout(step, 0);
+            } catch (e) {
+              t.reject(e);
+            }
+          };
+          step();
+          return;
+        }
         const r = t.task && t.task();
         if (r && r.then) r.then(t.resolve, t.reject);
         else t.resolve(r);
@@ -56,7 +73,11 @@ function createRnComplete(deps) {
         reject = rej;
       });
       const entry = {
-        task: typeof task === "function" ? task : task && task.gen,
+        task: typeof task === "function" ? task : null,
+        gen:
+          task && typeof task === "object" && typeof task.gen === "function"
+            ? task.gen
+            : null,
         resolve,
         reject,
       };
@@ -218,16 +239,21 @@ function createRnComplete(deps) {
   function DynamicColorIOS(spec) {
     if (!spec || typeof spec !== "object")
       throw loud("DynamicColorIOS requires {light, dark}");
+    if (spec.light == null && spec.dark == null)
+      throw loud("DynamicColorIOS requires at least one of {light, dark}");
     const dark = scheme() === "dark";
     const hc = deps.isHighContrast && deps.isHighContrast();
-    const pick = hc
+    // Fallback chain: high-contrast variant, then scheme variant,
+    // then the other scheme (a one-sided spec still paints).
+    const chain = hc
       ? dark
-        ? spec.highContrastDark
-        : spec.highContrastLight
+        ? [spec.highContrastDark, spec.dark, spec.highContrastLight, spec.light]
+        : [spec.highContrastLight, spec.light, spec.highContrastDark, spec.dark]
       : dark
-        ? spec.dark
-        : spec.light;
-    return pick != null ? pick : dark ? spec.dark : spec.light;
+        ? [spec.dark, spec.light]
+        : [spec.light, spec.dark];
+    for (const pick of chain) if (pick != null) return pick;
+    throw loud("DynamicColorIOS requires {light, dark}");
   }
   const PLATFORM_COLORS = {
     label: { light: "#000000", dark: "#ffffff" },
@@ -264,10 +290,38 @@ function createRnComplete(deps) {
     link: { light: "#007aff", dark: "#0a84ff" },
     opaqueSeparator: { light: "#c6c6c8", dark: "#38383a" },
   };
-  function PlatformColor(name) {
-    const entry = PLATFORM_COLORS[name];
-    if (!entry) throw loud("PlatformColor '" + name + "' — unknown SevynOS system color");
-    return scheme() === "dark" ? entry.dark : entry.light;
+  const ANDROID_COLORS = {
+    "@android:color/white": { light: "#ffffff", dark: "#ffffff" },
+    "@android:color/black": { light: "#000000", dark: "#000000" },
+    "@android:color/transparent": { light: "transparent", dark: "transparent" },
+    "@android:color/background_dark": { light: "#000000", dark: "#000000" },
+    "@android:color/background_light": { light: "#ffffff", dark: "#ffffff" },
+    "@android:color/primary_text_light": { light: "#000000", dark: "#ffffff" },
+    "@android:color/primary_text_dark": { light: "#ffffff", dark: "#ffffff" },
+    "@android:color/secondary_text_light": { light: "#3c3c4399", dark: "#ebebf599" },
+    "@android:color/holo_blue_bright": { light: "#00ddff", dark: "#00ddff" },
+    "@android:color/holo_blue_light": { light: "#33b5e5", dark: "#33b5e5" },
+    "@android:color/holo_blue_dark": { light: "#0099cc", dark: "#0099cc" },
+    "@android:color/holo_green_light": { light: "#99cc00", dark: "#99cc00" },
+    "@android:color/holo_green_dark": { light: "#669900", dark: "#669900" },
+    "@android:color/holo_red_light": { light: "#ff4444", dark: "#ff4444" },
+    "@android:color/holo_red_dark": { light: "#cc0000", dark: "#cc0000" },
+    "@android:color/holo_orange_light": { light: "#ffbb33", dark: "#ffbb33" },
+    "@android:color/holo_orange_dark": { light: "#ff8800", dark: "#ff8800" },
+  };
+  function PlatformColor() {
+    // Vendored: PlatformColor(...names) — first resolvable name
+    // wins (fallback list). Unknown names stay loud when no
+    // fallback resolves.
+    const names = Array.prototype.slice.call(arguments);
+    if (names.length === 0) throw loud("PlatformColor requires a color name");
+    for (const name of names) {
+      const entry = PLATFORM_COLORS[name] || ANDROID_COLORS[name];
+      if (entry) return scheme() === "dark" ? entry.dark : entry.light;
+    }
+    throw loud(
+      "PlatformColor '" + names.join("', '") + "' — unknown SevynOS system color",
+    );
   }
   function processColor(color) {
     if (color == null) return null;

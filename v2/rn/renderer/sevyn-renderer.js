@@ -4411,6 +4411,10 @@ const RESPONDER_PROPS = [
   "onResponderMove",
   "onResponderRelease",
   "onResponderTerminate",
+  "onResponderTerminationRequest",
+  "onResponderStart",
+  "onResponderEnd",
+  "onResponderReject",
 ];
 function hasResponderHandlers(inst) {
   const props = inst && inst.props;
@@ -4453,6 +4457,27 @@ function ancestorChain(inst) {
   }
   return chain;
 }
+// Termination negotiation (RN responder system): a ScrollView
+// scroll gesture or another view's move-claim asks the current
+// responder via onResponderTerminationRequest (default: allow).
+// Refusal keeps the responder and suppresses the steal; the
+// would-be claimant gets onResponderReject.
+function requestResponderTermination(ev) {
+  const inst = responderInstance;
+  if (!inst) return true;
+  const handler = inst.props && inst.props.onResponderTerminationRequest;
+  let allowed = true;
+  if (typeof handler === "function") {
+    try {
+      allowed = handler(responderEvent(inst, ev)) !== false;
+    } catch {
+      allowed = true;
+    }
+  }
+  if (!allowed) return false;
+  endResponder(ev, true);
+  return true;
+}
 function claimResponder(inst, ev, phase) {
   if (!inst) return false;
   const chain = ancestorChain(inst);
@@ -4479,11 +4504,28 @@ function claimResponder(inst, ev, phase) {
       Sevyn.log("responder claim failed: " + (e && e.message ? e.message : e));
     }
     if (claimed) {
+      if (responderInstance && responderInstance !== node) {
+        if (!requestResponderTermination(ev)) {
+          const reject = node.props && node.props.onResponderReject;
+          if (typeof reject === "function") {
+            try {
+              reject(responderEvent(node, ev));
+            } catch {}
+          }
+          return false;
+        }
+      }
       responderInstance = node;
       const grant = node.props && node.props.onResponderGrant;
       if (typeof grant === "function") {
         try {
           grant(responderEvent(node, pointerPressPoint || ev));
+        } catch {}
+      }
+      const start = node.props && node.props.onResponderStart;
+      if (typeof start === "function") {
+        try {
+          start(responderEvent(node, pointerPressPoint || ev));
         } catch {}
       }
       return true;
@@ -4501,6 +4543,12 @@ function endResponder(ev, terminated) {
   if (typeof handler === "function") {
     try {
       handler(responderEvent(inst, ev));
+    } catch {}
+  }
+  const end = inst.props && inst.props.onResponderEnd;
+  if (typeof end === "function") {
+    try {
+      end(responderEvent(inst, ev));
     } catch {}
   }
 }
@@ -4716,6 +4764,18 @@ function handlePointer(ev) {
         // claims on movement (PanResponder's common shape).
         const hit = instancesByYogaId.get(pointerPressPoint.nodeId);
         if (hit && claimResponder(hit, moveEv, "move")) changed = true;
+      }
+      // A different view under the pointer may steal on move:
+      // claimResponder asks the current responder to terminate.
+      if (responderInstance && pointerPressPoint) {
+        const hit = instancesByYogaId.get(moveEv.nodeId);
+        if (
+          hit &&
+          hit !== responderInstance &&
+          hasResponderHandlers(hit) &&
+          claimResponder(hit, moveEv, "move")
+        )
+          changed = true;
       }
     }
     if (changed) {
@@ -6172,6 +6232,13 @@ function scrollAt(ev) {
       break;
     }
   }
+  // ScrollView termination negotiation: a scroll gesture while a
+  // PanResponder holds the pointer asks it to terminate first;
+  // refusal suppresses the scroll (the gesture stays with the
+  // responder, RN semantics).
+  if (responderInstance && pointerButtonHeld) {
+    if (!requestResponderTermination(ev)) return;
+  }
   const before = target.scrollY;
   // A wheel/trackpad axis event is a user gesture: snap applies
   // as it ends and the drag/momentum lifecycle fires (scrollBy
@@ -6228,6 +6295,39 @@ module.exports = {
   animateNextLayout,
   dispatchCommand,
   measureInstance,
+  findSubviewIn(inst, point, callback) {
+    const target =
+      inst && typeof inst === "object" && inst.yogaId !== undefined
+        ? inst
+        : instancesByYogaId.get(inst);
+    if (!target || typeof callback !== "function") return false;
+    const box = absoluteBox(target);
+    const px = box.x + (point && point[0] ? point[0] : 0);
+    const py = box.y + (point && point[1] ? point[1] : 0);
+    let found = null;
+    function walk(node, ox, oy) {
+      if (node.hidden) return;
+      const l = Sevyn.yogaGetLayout(node.yogaId);
+      const x = ox + l.x;
+      const y = oy + l.y;
+      if (px < x || py < y || px >= x + l.width || py >= y + l.height) return;
+      if (node !== target) found = { node, x, y, width: l.width, height: l.height };
+      for (const c of node.children) walk(c, x, y);
+    }
+    const targetLayout = Sevyn.yogaGetLayout(target.yogaId);
+    walk(target, box.x - targetLayout.x, box.y - targetLayout.y);
+    if (found) callback(found.node.yogaId, found.x, found.y, found.width, found.height);
+    else callback(null, 0, 0, 0, 0);
+    return true;
+  },
+  setJSResponder(tag) {
+    if (tag == null) {
+      if (responderInstance) endResponder(pointerPressPoint || { x: 0, y: 0 }, true);
+      return;
+    }
+    const inst = instancesByYogaId.get(tag);
+    if (inst) responderInstance = inst;
+  },
   blurFocused,
   _focusables: focusables,
   _focusedInstance: () => focusedInstance,

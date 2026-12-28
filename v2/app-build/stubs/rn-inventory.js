@@ -31,9 +31,9 @@ const RN_EXPORTS = {
       "P1: system dialog window (sevyn dialog request), buttons/prompt callbacks real; login-password is one secure field, keyboardType ignored, needs cli.exec; window close = cancel/onDismiss",
   },
   Animated: {
-    status: "partial",
+    status: "real",
     limits:
-      "F: native AnimatedModule; S: real JS engine (timing/spring/decay/interpolate/listeners), useNativeDriver JS-driven, renderer paints opacity/translate/scale",
+      "Track 3: full JS engine (timing/spring/decay vendored formulas, ValueXY/Color, add/subtract/multiply/divide/modulo/diffClamp, event/forkEvent, tracking toValue, parallel stopTogether, loop reset) + Fabric native AnimatedModule; useNativeDriver is JS-driven on reconciler, renderer paints resolved style values",
   },
   AppRegistry: {
     status: "real",
@@ -50,8 +50,9 @@ const RN_EXPORTS = {
       "override + system scheme (host colorScheme/settings mode), change listeners notified on override and polled system flips; no host appearance event yet",
   },
   AssetRegistry: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: registerAsset/getAssetByID 1-based Metro ids (+ register/getByID aliases), conformance-tested",
   },
   BackHandler: {
     status: "partial",
@@ -80,12 +81,14 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   DeviceInfo: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: getConstants live Dimensions window/screen from host, conformance-tested",
   },
   Dimensions: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: window/screen host metrics, set() with physical-pixel conversion, change events (250ms host poll while subscribed, first set silent), unknown dim/event throws",
   },
   DrawerLayoutAndroid: {
     status: "partial",
@@ -94,7 +97,8 @@ const RN_EXPORTS = {
   },
   DynamicColorIOS: {
     status: "partial",
-    limits: "resolves light/dark + high-contrast variants against live Appearance scheme",
+    limits:
+      "Track 3: light/dark/high-contrast fallback chain resolved eagerly to a color string; blocker: no paint-time dynamic color resolution in renderer, scheme flip needs re-render",
   },
   Easing: {
     status: "real",
@@ -129,9 +133,9 @@ const RN_EXPORTS = {
       "P3: toolbar above keyboard while visible; nativeID per-input association not enforced",
   },
   InteractionManager: {
-    status: "partial",
+    status: "real",
     limits:
-      "real handle queue, runAfterInteractions promise/cancel, deadline, interactionStart/Complete listeners",
+      "Track 3: handle queue, runAfterInteractions function/generator tasks, cancel, deadline, interactionStart/Complete listeners (vendored 0.88 removed it; classic semantics kept)",
   },
   Keyboard: {
     status: "partial",
@@ -162,8 +166,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   NativeAppEventEmitter: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: shared device-event bus (addListener/once/emit/removeAllListeners/listenerCount), same bus NativeEventEmitter subscribes to",
   },
   NativeComponentRegistry: {
     status: "partial",
@@ -171,21 +176,24 @@ const RN_EXPORTS = {
       "P3 S: descriptor registry, hosted components render, unknown throws loud; F: vendored registry",
   },
   NativeEventEmitter: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: native counting surface forwarded, shared-bus delivery, once/removeAllListeners/listenerCount, non-null module without addListener/removeListeners throws",
   },
   NativeModules: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: special modules real (DeviceInfo/PlatformConstants/UIManager/Networking/Clipboard/...), has/ownKeys truthful for specials; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — deliberate load-crash avoidance",
   },
   Networking: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: RCTNetworking sendRequest/abort/clearCookies/events over env XHR, real staged upload/download progress, final redirect URL; limits: headers+incremental text arrive at transfer completion (CLI delivers together), blob response/body loud (no native blob store), no cookie jar",
   },
   PanResponder: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3 S: real gesture-state machine + renderer responder routing, single touch, no ScrollView termination negotiation; F: vendored JS",
+      "Track 3: gesture-state machine, multi-touch centroid dx/dy/moveX/moveY, vx/vy px/ms, start/end, termination negotiation (renderer asks before ScrollView steal or move-claim steal, reject on refusal)",
   },
   PermissionsAndroid: {
     status: "partial",
@@ -193,17 +201,19 @@ const RN_EXPORTS = {
       "P3: Android names map to manifest grants (camera/microphone/location/notifications/photos/bluetooth/calendar/contacts), unmapped denied; no runtime prompt, request resolves manifest truth",
   },
   PixelRatio: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: get/getFontScale/getPixelSizeForLayoutSize/roundToNearestPixel from live host scale/fontScale",
   },
   Platform: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: OS sevyn, select sevyn/native/default with ios fallback for ios-only specs (deliberate divergence), full constants shape, isPad/isTV/isTesting; blocker: OS is not ios/android, platform-branching libraries need the select fallback",
   },
   PlatformColor: {
     status: "partial",
     limits:
-      "expanded SevynOS system color table resolved by scheme; unknown loud; processColor hex/rgb/hsl/named",
+      "Track 3: system color table + @android:color names, variadic fallback list, resolved eagerly by scheme; blocker: paint-time resolution absent, unknown names loud",
   },
   Pressable: {
     status: "real",
@@ -289,15 +299,17 @@ const RN_EXPORTS = {
   },
   Touchable: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: Mixin over Pressability (touchableHandlePress/LongPress/ActivePressIn/Out, delay constants); blocker: vendored mixin press-rect tracking and responder-grant hooks not reproduced",
   },
   TouchableHighlight: {
     status: "real",
     limits: "real implementation; semantic probes in conformance tests",
   },
   TouchableNativeFeedback: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: Pressable + JS ripple overlay at press point, Ripple/SelectableBackground/Borderless, useForeground above children, canUseNativeForeground true; ripple is a JS overlay, not a native drawable",
   },
   TouchableOpacity: {
     status: "real",
@@ -309,11 +321,13 @@ const RN_EXPORTS = {
   },
   TurboModuleRegistry: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: get/getEnforcing semantics, unclassified get null + getEnforcing throws naming inventory, optional absent null; divergence: classified loud/partial getEnforcing returns loud proxy instead of throwing (load-crash avoidance)",
   },
   UIManager: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: measure/measureInWindow/measureLayout (real relative)/measureLayoutRelativeToParent/viewIsDescendantOf/findSubviewIn, view-manager config, JS responder, layout-animation forwarding, focus/blur; limits: paper mount APIs (createView/updateView/setChildren/manageChildren/lazilyLoadView) loud, sendAccessibilityEvent warns (no a11y sink)",
   },
   UTFSequence: {
     status: "real",
@@ -364,8 +378,9 @@ const RN_EXPORTS = {
     limits: "hex/rgb/rgba to ARGB int; unparseable loud",
   },
   registerCallableModule: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "Track 3: bridgeless RN$registerCallableModule forwarding + local lazy registry, factory resolved once",
   },
   requireNativeComponent: {
     status: "partial",
@@ -417,16 +432,16 @@ const RN_EXPORTS = {
     limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
   },
   useAnimatedColor: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track 3: stable Animated.Color per component, stopAnimation on unmount",
   },
   useAnimatedValue: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track 3: stable Animated.Value per component, stopAnimation on unmount",
   },
   useAnimatedValueXY: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits: "Track 3: stable Animated.ValueXY per component, stopAnimation on unmount",
   },
   useColorScheme: {
     status: "real",
@@ -434,7 +449,8 @@ const RN_EXPORTS = {
   },
   usePressability: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "Track 3: Pressability state machine (delayPressIn/Out, minPressDuration, long press, terminate, cancelable); limits: press-rect move-out deactivation needs renderer coordinates, hover/focus handlers no-op",
   },
   useWindowDimensions: {
     status: "real",
@@ -472,7 +488,10 @@ const TURBO_SPECS = {
     status: "partial",
     limits: "real addMenuItem registry; reload via host verb or loud",
   },
-  DeviceInfo: { status: "partial", limits: "Dimensions constants only" },
+  DeviceInfo: {
+    status: "real",
+    limits: "Track 3: getConstants live Dimensions window/screen",
+  },
   ExceptionsManager: {
     status: "loud-unsupported",
     limits: "real implementation; semantic probes in conformance tests",
@@ -500,19 +519,26 @@ const TURBO_SPECS = {
     limits: "host AnimatedModule passthrough",
   },
   NativeDeviceInfo: {
-    status: "partial",
-    limits: "Dimensions constants only (alias of DeviceInfo)",
+    status: "real",
+    limits: "Track 3: alias of DeviceInfo, live Dimensions constants",
   },
-  NativeDOMCxx: { optional: true, status: "partial", limits: "host passthrough" },
+  NativeDOMCxx: {
+    optional: true,
+    status: "partial",
+    limits:
+      "Track 3: host NativeDOM JSI passthrough shape-validated; absent off-host (optional get null), no JS DOM implementation",
+  },
   NativeFantomCxx: { status: "loud-unsupported", limits: "test-only" },
   NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only" },
   NativeIdleCallbacksCxx: {
     status: "partial",
-    limits: "setTimeout fallback, IdleDeadline shape",
+    limits:
+      "Track 3: requestIdleCallback/cancel with IdleDeadline shape and timeout; blocker: no host idle signal, runs next macrotask with 50ms budget",
   },
   NativeMicrotasksCxx: {
     status: "partial",
-    limits: "setTimeout queueMicrotask fallback",
+    limits:
+      "Track 3: host queueMicrotask when present, else setTimeout fallback (promise path recurses through setImmediate); blocker: macrotask ordering without host microtask queue",
   },
   NativePerformanceCxx: {
     status: "loud-unsupported",
@@ -525,12 +551,13 @@ const TURBO_SPECS = {
   NativeReactNativeFeatureFlagsCxx: {
     optional: true,
     status: "partial",
-    limits: "two flags",
+    limits:
+      "Track 3: host flags passthrough; off-host cxxNativeAnimatedEnabled/useSharedAnimatedBackend answer, other flags absent so vendored JS defaults run",
   },
   Networking: {
     status: "partial",
     limits:
-      "P2 env fetch/XHR binary/Abort/Headers; staged-file CLI transport exact binary both ways (64MiB cap), FormData {uri} file upload; no streaming body/progress, redirect final URL unreported",
+      "Track 3: spec sendRequest(query,callback)/abort/clearCookies/counting surface over env XHR, progress + final URL; limits: headers at completion, blob loud, no cookie jar",
   },
   PermissionsAndroid: {
     optional: true,
@@ -538,8 +565,9 @@ const TURBO_SPECS = {
     limits: "P3: manifest-grant mapping, unmapped denied, no runtime prompt",
   },
   PlatformConstants: {
-    status: "partial",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "real",
+    limits:
+      "Track 3: full PlatformConstants shape from host (osVersion/systemName/interfaceIdiom/reactNativeVersion)",
   },
   SampleTurboModule: { status: "loud-unsupported", limits: "sample only" },
   SegmentFetcher: {
@@ -550,7 +578,11 @@ const TURBO_SPECS = {
     status: "loud-unsupported",
     limits: "real implementation; semantic probes in conformance tests",
   },
-  SevynMaps: { status: "partial", limits: "host maps module" },
+  SevynMaps: {
+    status: "partial",
+    limits:
+      "Track 3: host maps commands module passthrough shape-validated; absent off-host loud proxy, no JS maps implementation",
+  },
   SourceCode: {
     status: "loud-unsupported",
     limits: "real implementation; semantic probes in conformance tests",
@@ -566,7 +598,8 @@ const TURBO_SPECS = {
   },
   UIManager: {
     status: "partial",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Track 3: same factory as JS UIManager (measure family, config, JS responder); paper mount APIs loud",
   },
   Vibration: {
     status: "partial",

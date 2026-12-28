@@ -15700,6 +15700,11 @@ static int net_value_has_chunked(const char *v)
 struct net_result {
     int status;
     char headers_json[8192];
+    /* Final URL after redirects (Track 3): the JS transport
+     * reports Response.url / XHR.responseURL from this instead
+     * of guessing the request URL. */
+    char final_url[4096];
+    int redirected;
 };
 
 /* One request/response exchange on an already-connected stream.
@@ -15942,8 +15947,11 @@ static int net_do_request(const char *method, const char *url,
             SSL_CTX_free(ctx);
         }
         close(fd);
-        if (rc == 0)
+        if (rc == 0) {
+            snprintf(res->final_url, sizeof(res->final_url), "%s", cur);
+            res->redirected = hop > 0;
             return 0;
+        }
         if (rc == 1) {
             /* Refuse an https->http downgrade, fail-closed. */
             struct net_url nu;
@@ -16410,6 +16418,8 @@ static int cmd_net_fetch(int argc, char **argv)
         return 1;
     struct net_result res;
     res.headers_json[0] = '\0';
+    res.final_url[0] = '\0';
+    res.redirected = 0;
     if (a.out) {
         char dir[4096];
         if (ai_dirname(a.out, dir, sizeof(dir)) == 0 &&
@@ -16453,8 +16463,35 @@ static int cmd_net_fetch(int argc, char **argv)
                     NET_STAGE_CAP);
             return 1;
         }
-        printf("%d\n%s\nbytes=%llu path=%s\n", res.status,
-               res.headers_json, fsink.bytes, a.out);
+        /* url= is percent-encoded so the bytes line stays one
+         * space-separated line whatever the final URL holds. */
+        {
+            char enc[12288];
+            size_t o = 0;
+            for (const unsigned char *u =
+                     (const unsigned char *)res.final_url;
+                 *u && o + 4 < sizeof(enc); u++) {
+                int unreserved = (*u >= 'A' && *u <= 'Z') ||
+                                 (*u >= 'a' && *u <= 'z') ||
+                                 (*u >= '0' && *u <= '9') || *u == '-' ||
+                                 *u == '.' || *u == '_' || *u == '~' ||
+                                 *u == ':' || *u == '/' || *u == '?' ||
+                                 *u == '#' || *u == '[' || *u == ']' ||
+                                 *u == '@' || *u == '!' || *u == '$' ||
+                                 *u == '&' || *u == '\'' || *u == '(' ||
+                                 *u == ')' || *u == '*' || *u == '+' ||
+                                 *u == ',' || *u == ';' || *u == '=';
+                if (unreserved)
+                    enc[o++] = (char)*u;
+                else
+                    o += (size_t)snprintf(enc + o, sizeof(enc) - o,
+                                          "%%%02X", *u);
+            }
+            enc[o] = '\0';
+            printf("%d\n%s\nbytes=%llu path=%s url=%s redirected=%d\n",
+                   res.status, res.headers_json, fsink.bytes, a.out,
+                   enc, res.redirected);
+        }
         return 0;
     }
     /* 64 KB body cap, matching the exec bridge. A body over the cap
