@@ -25,6 +25,10 @@ constexpr float kLineHeightFactor = 1.25f;
 // The painter has a regular and a bold face only; semibold and above
 // render bold (same threshold the reconciler's installTextMeasure
 // uses via Sevyn.measureText's bold flag).
+bool isItalic(const facebook::react::TextAttributes& attrs) {
+  return attrs.fontStyle.has_value() &&
+      attrs.fontStyle.value() != facebook::react::FontStyle::Normal;
+}
 bool isBold(const facebook::react::TextAttributes& attrs) {
   return attrs.fontWeight.has_value() &&
       static_cast<int>(attrs.fontWeight.value()) >=
@@ -144,6 +148,7 @@ SevynTextLayoutManager::wrapLinesScaled(
     if (!cur.segments.empty()) {
       PaintSegment& last = cur.segments.back();
       if (last.fontSize == style.fontSize && last.bold == style.bold &&
+          last.italic == style.italic &&
           last.letterSpacing == style.letterSpacing &&
           last.family == style.family && last.color == style.color &&
           last.hasColor == style.hasColor &&
@@ -164,6 +169,7 @@ SevynTextLayoutManager::wrapLinesScaled(
     if (size > curMaxFont) {
       curMaxFont = size;
       cur.bold = bold;
+      cur.italic = style.italic;
       cur.mono = mono;
       cur.letterSpacing = tracking;
       cur.family = family;
@@ -187,6 +193,7 @@ SevynTextLayoutManager::wrapLinesScaled(
     PaintSegment style;
     style.fontSize = size;
     style.bold = bold;
+    style.italic = isItalic(fragment.textAttributes);
     style.letterSpacing = tracking;
     style.family = family;
     if (fragment.textAttributes.foregroundColor) {
@@ -350,6 +357,7 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     seg.width = line.width;
     seg.fontSize = line.fontSize;
     seg.bold = line.bold;
+    seg.italic = line.italic;
     seg.letterSpacing = line.letterSpacing;
     seg.family = line.family;
     if (!line.segments.empty()) {
@@ -394,6 +402,7 @@ SevynTextLayoutManager::paintLines(
     out.height = line.height;
     out.fontSize = line.fontSize;
     out.bold = line.bold;
+    out.italic = line.italic;
     out.letterSpacing = line.letterSpacing;
     out.family = line.family;
     out.segments = line.segments;

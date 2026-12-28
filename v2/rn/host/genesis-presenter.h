@@ -197,6 +197,7 @@ inline bool opsEqual(const DrawOp& a, const DrawOp& b) {
       a.strokeWidth != b.strokeWidth || a.strokeColor != b.strokeColor ||
       a.gradientAngleDeg != b.gradientAngleDeg || a.text != b.text ||
       a.fontSize != b.fontSize || a.fontBold != b.fontBold ||
+      a.fontItalic != b.fontItalic ||
       a.lineHeight != b.lineHeight ||
       a.letterSpacing != b.letterSpacing || a.fontMono != b.fontMono ||
       a.fontFamily != b.fontFamily || a.align != b.align ||
@@ -522,7 +523,7 @@ class GenesisPresenter {
   // blanked the Tokrah tab-bar icons — a PUA codepoint with no
   // family resolves to the painter's empty glyph, never tofu.
   bool atlasGlyph(uint32_t cp, float size, bool bold, bool mono,
-                  const std::string& family, int phase,
+                  const std::string& family, int phase, bool italic,
                   Painter& textSource, float& u0, float& v0, float& u1,
                   float& v1, int& w, int& h, int& bitmapLeft,
                   int& bitmapTop, int& advance26, bool& color,

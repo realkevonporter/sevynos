@@ -186,8 +186,11 @@
 // P1 components (2026-12-27): nested Text runs paint per-run
 // (inherited font props merge root->leaf, textAlign incl.
 // center/right/justify positions each wrapped line, underline /
-// line-through paint as rects; italic has no host face and stays
-// upright — named limit), border width/color/style (uniform via
+// line-through paint as rects; italic/oblique paint as synthetic
+// oblique — the host shears the glyph outline, no oblique face is
+// staged), inline View/Image inside Text lay out as unbreakable
+// boxes in the line (explicit style width/height; baseline =
+// line bottom), border width/color/style (uniform via
 // the host stroke SDF, per-side/dashed/dotted as side rects),
 // shadow/elevation/boxShadow (layered alpha rects), per-corner
 // border radii (radii on every op; host painter+presenter cut
@@ -631,8 +634,36 @@ function textContent(inst) {
 
 // Nested-Text runs: each #text leaf with the font it inherits
 // through its nested Text ancestors. Inline non-Text elements
-// inside a Text contribute their text (inline View/Image layout
-// inside a paragraph is a named limit).
+// (View/Image) with explicit style width/height lay out as
+// unbreakable boxes in the paragraph line; one without explicit
+// size contributes its text instead (never silently dropped).
+function inlineBoxOf(c) {
+  const st = flattenStyle(c.props && c.props.style);
+  const width = Number(st.width);
+  const height = Number(st.height);
+  if (!(width > 0) || !(height > 0)) return null;
+  const rawSrc = c.props && c.props.source;
+  const src =
+    typeof rawSrc === "number"
+      ? `asset:${rawSrc}`
+      : Array.isArray(rawSrc)
+        ? rawSrc[0] && typeof rawSrc[0] === "object"
+          ? rawSrc[0].uri
+          : rawSrc[0]
+        : rawSrc && typeof rawSrc === "object"
+          ? rawSrc.uri
+          : rawSrc;
+  return {
+    box: true,
+    text: "",
+    font: fontOf(c),
+    width,
+    height,
+    src: c.type === "Image" ? src : null,
+    backgroundColor: st.backgroundColor || null,
+    radius: maxRadiusOf(st),
+  };
+}
 function textRuns(inst) {
   const runs = [];
   (function walk(node) {
@@ -641,8 +672,12 @@ function textRuns(inst) {
         if (c.text) runs.push({ text: c.text, font: fontOf(c) });
       } else if (c.type === "Text") walk(c);
       else {
-        const t = textContent(c);
-        if (t) runs.push({ text: t, font: fontOf(c) });
+        const box = inlineBoxOf(c);
+        if (box) runs.push(box);
+        else {
+          const t = textContent(c);
+          if (t) runs.push({ text: t, font: fontOf(c) });
+        }
       }
     }
   })(inst);
@@ -652,6 +687,7 @@ function fontKey(font) {
   return [
     font.size,
     font.bold,
+    font.italic,
     font.color,
     font.lineHeight,
     font.tracking,
@@ -685,6 +721,19 @@ function layoutTextRuns(runs, maxWidth) {
     line.height = Math.max(line.height, font.lineHeight);
   };
   for (const run of runs) {
+    if (run.box) {
+      if (maxWidth > 0 && line.width > 0 && line.width + run.width > maxWidth + 0.5)
+        pushLine();
+      line.segments.push({
+        text: "",
+        font: run.font,
+        width: run.width,
+        box: run,
+      });
+      line.width += run.width;
+      line.height = Math.max(line.height, run.height, run.font.lineHeight);
+      continue;
+    }
     const parts = run.text.split(/(\n|\s+)/);
     for (const part of parts) {
       if (!part) continue;
@@ -1879,10 +1928,13 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         });
       }
     }
-    if (raw) {
-      const runs = textRuns(inst);
+    const runs0 = textRuns(inst);
+    if (raw || runs0.some((r) => r.box)) {
+      const runs = runs0;
       const uniform =
-        runs.length <= 1 || runs.every((r) => fontKey(r.font) === fontKey(runs[0].font));
+        !runs.some((r) => r.box) &&
+        (runs.length <= 1 ||
+          runs.every((r) => fontKey(r.font) === fontKey(runs[0].font)));
       if (uniform && runs.every((r) => r.font.decoration === "none")) {
         // Legacy single-op path: one style for the whole
         // paragraph, host aligns within (x, w).
@@ -1895,6 +1947,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
           text: wrapText(raw, font, w),
           fontSize: font.size,
           bold: font.bold,
+          italic: font.italic,
           lineHeight: font.lineHeight,
           letterSpacing: font.tracking,
           mono: font.mono,
@@ -1921,7 +1974,31 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
           )
             gap = (w - line.width) / (line.segments.length - 1);
           for (const seg of line.segments) {
-            if (seg.text.trim()) {
+            if (seg.box) {
+              const by = ly + line.height - seg.box.height;
+              if (seg.box.src)
+                ops.push({
+                  type: "image",
+                  x: lx,
+                  y: by,
+                  w: seg.box.width,
+                  h: seg.box.height,
+                  asset: seg.box.src,
+                  radius: seg.box.radius,
+                  nodeId: -1,
+                });
+              else if (seg.box.backgroundColor)
+                ops.push({
+                  type: "rect",
+                  x: lx,
+                  y: by,
+                  w: seg.box.width,
+                  h: seg.box.height,
+                  color: seg.box.backgroundColor,
+                  radius: seg.box.radius,
+                  nodeId: -1,
+                });
+            } else if (seg.text.trim()) {
               ops.push({
                 type: "text",
                 x: lx,
@@ -1931,6 +2008,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
                 text: seg.text,
                 fontSize: seg.font.size,
                 bold: seg.font.bold,
+                italic: seg.font.italic,
                 lineHeight: seg.font.lineHeight,
                 letterSpacing: seg.font.tracking,
                 mono: seg.font.mono,

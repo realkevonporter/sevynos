@@ -1028,7 +1028,7 @@ void Painter::beginFrame(uint32_t bg) {
 const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                                         bool bold, bool mono,
                                         const std::string& family,
-                                        int phase) {
+                                        int phase, bool italic) {
   // VS16/VS15 face steering rides in the phase argument's high
   // bits (see isEmojiSequenceModifier): bit 2 = the next codepoint
   // was VS16, prefer the colour emoji face for this base; bit 3 =
@@ -1128,6 +1128,7 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
       ((uint64_t)((kCoverageLoadFlags >> 16) & 0x7) << 59) |
       ((uint64_t)((kCoverageLoadFlags & FT_LOAD_FORCE_AUTOHINT) ? 1 : 0)
        << 62) |
+      ((uint64_t)(italic && !fromEmoji ? 1 : 0) << 63) |
       ((uint64_t)(phase & 0x3) << 46) | ((uint64_t)famId << 48) |
       ((uint64_t)((uint32_t)px & 0x3FFF) << 32) | cp;
   auto it = glyphCache_.find(key);
@@ -1162,21 +1163,21 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
       // DejaVu's .notdef box (charcode 0 loads glyph 0) — visible
       // either way, never blank.
       if (dejaVuHas)
-        g = loadCoverageGlyph(face, renderCp, px, phase);
+        g = loadCoverageGlyph(face, renderCp, px, phase, italic);
       if (!hasInk(g)) {
         logEmojiFailure(cp, "no DejaVu fallback glyph; rendering "
                             ".notdef box");
-        g = loadCoverageGlyph(face, 0, px, phase);
+        g = loadCoverageGlyph(face, 0, px, phase, italic);
       }
     }
   } else if (fromFamily) {
-    g = loadCoverageGlyph(famFace, cp, px, phase);
+    g = loadCoverageGlyph(famFace, cp, px, phase, italic);
   } else if (dejaVuHas) {
-    g = loadCoverageGlyph(face, renderCp, px, phase);
+    g = loadCoverageGlyph(face, renderCp, px, phase, italic);
     if (!hasInk(g) && isEmojiPresentation(cp)) {
       logEmojiFailure(cp, "DejaVu glyph load failed; rendering "
                           ".notdef box");
-      g = loadCoverageGlyph(face, 0, px, phase);
+      g = loadCoverageGlyph(face, 0, px, phase, italic);
     }
   } else if (isEmojiPresentation(cp) || vs16Emoji) {
     // Neither face covers this emoji codepoint (or the emoji face
@@ -1187,7 +1188,7 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                                     "face; rendering .notdef box"
                                   : "emoji face missing and not in "
                                     "DejaVu; rendering .notdef box");
-    g = loadCoverageGlyph(face, 0, px, phase);
+    g = loadCoverageGlyph(face, 0, px, phase, italic);
   }
   // A failed load caches as an empty zero-advance glyph, so a missing
   // codepoint is not re-loaded on every present. (Emoji codepoints
@@ -1198,7 +1199,8 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
 }
 
 Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
-                                         float px, int phase) {
+                                         float px, int phase,
+                                         bool italic) {
   Glyph g;
   FT_Face face = static_cast<FT_Face>(facePtr);
   if (!face)
@@ -1222,6 +1224,18 @@ Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
   if (FT_Load_Char(face, cp, kCoverageLoadFlags) != 0)
     return g;
   FT_GlyphSlot s = face->glyph;
+  if (italic) {
+    // Synthetic oblique (no staged oblique Sans face): shear the
+    // outline x += tan(12deg) * y (y up in outline space, so tops
+    // lean right). Advance/bearings from the load are untouched;
+    // bitmap_left/top come from the sheared outline at render.
+    FT_Matrix shear;
+    shear.xx = 1 << 16;
+    shear.xy = (FT_Fixed)(0.2126 * 65536);
+    shear.yx = 0;
+    shear.yy = 1 << 16;
+    FT_Outline_Transform(&s->outline, &shear);
+  }
   if (phase != 0)
     FT_Outline_Translate(&s->outline, (FT_Pos)(phase * 64 / 3), 0);
   if (FT_Render_Glyph(s, FT_RENDER_MODE_LCD) != 0)
@@ -1328,8 +1342,8 @@ Painter::Glyph Painter::loadEmojiGlyph(uint32_t cp, float px) {
 const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
                                                  bool bold, bool mono,
                                                  const std::string& family,
-                                                 int phase) {
-  const Glyph* g = glyphFor(cp, size, bold, mono, family, phase);
+                                                 int phase, bool italic) {
+  const Glyph* g = glyphFor(cp, size, bold, mono, family, phase, italic);
   if (!g)
     return nullptr;
   glyphBitmapScratch_.advance = g->advance;
@@ -1859,7 +1873,8 @@ void Painter::drawText(const DrawOp& op) {
       // Blit the cached rasterization: glyphFor loads + renders only
       // on first use of this (face, size, codepoint, phase).
       const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold, op.fontMono,
-                                op.fontFamily, phase | steer);
+                                op.fontFamily, phase | steer,
+                                op.fontItalic);
       if (!g)
         continue;
       int gx = (int)penInt + g->bitmapLeft;
