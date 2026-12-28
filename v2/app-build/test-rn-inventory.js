@@ -292,7 +292,7 @@ async function main() {
     assert.equal(typeof Turbo.getEnforcing("DevMenu").addListener().remove, "function");
   });
   check("optional get() spec returns null, vendor fallback runs", () => {
-    assert.equal(Turbo.get("BlobModule"), null);
+    assert.ok(Turbo.get("BlobModule") !== null, "BlobModule real store (final-4)");
     // P3: AccessibilityInfo is provided for real now, not null.
     assert.ok(Turbo.get("AccessibilityInfo") !== null);
     assert.ok(Turbo.get("AccessibilityManager") !== null);

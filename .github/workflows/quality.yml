@@ -913,6 +913,8 @@ jobs:
         run: node v2/app-build/test-rn-complete.js
       - name: Run the RN Track 1 test (PermissionsAndroid prompt/DevSettings reload/Touchable press-rect, both copies)
         run: node v2/app-build/test-rn-track1.js
+      - name: Run the RN final-4 test (NativeModules/Networking blob/Platform/TurboModuleRegistry/BlobModule, both copies)
+        run: node v2/app-build/test-rn-final4.js
       - name: Run the RN core Track 3 test (Animated/AssetRegistry/Dimensions/Networking/PanResponder/Platform/Touchable/UIManager/hooks/turbo specs + env progress/final-URL/stream, both copies)
         run: node v2/app-build/test-rn-core.js
       - name: Run the RN unstable virtual-collection test (VirtualArray/Column/Row/createVirtualCollectionView/getScrollParent, both copies)

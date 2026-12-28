@@ -492,11 +492,11 @@ async function runSuite(label, RN) {
     /unclassified turbo module/,
   );
   passed++;
-  assert.throws(
-    () => RN.TurboModuleRegistry.getEnforcing("BlobModule"),
-    /loud-unsupported/,
+  check(
+    at("Turbo BlobModule real store"),
+    typeof RN.TurboModuleRegistry.getEnforcing("BlobModule").createFromParts ===
+      "function",
   );
-  passed++;
   check(
     at("Turbo optional absent null"),
     RN.TurboModuleRegistry.get("NativeDOMCxx") === null,

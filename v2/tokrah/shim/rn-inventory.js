@@ -184,14 +184,14 @@ const RN_EXPORTS = {
       "Track 3: native counting surface forwarded, shared-bus delivery, once/removeAllListeners/listenerCount, non-null module without addListener/removeListeners throws",
   },
   NativeModules: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track U: special modules real, has/ownKeys/getOwnPropertyDescriptor truthful for specials only; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — deliberate load-crash avoidance, named divergence",
+      "final-4: specials resolve through the turbo registry (NativeModules.X agrees with TurboModuleRegistry.get), has/ownKeys/descriptor truthful over provided specials; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — named divergence, load-crash avoidance",
   },
   Networking: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track U: RCTNetworking sendRequest/abort/events over env XHR, staged progress, final redirect URL, RFC6265 cookie jar (domain/path/expires/secure/httpOnly, clearCookies real, credentials-gated); limits: headers+incremental text arrive at transfer completion (CLI delivers together), blob response/body loud (no native blob store)",
+      "final-4: RCTNetworking sendRequest/abort/events over env XHR, staged progress, headers emitted at HEADERS_RECEIVED when transport exposes them, final redirect URL, RFC6265 cookie jar, blob request/response via real blob store; limit: staged CLI transport delivers headers+body together at completion on-device",
   },
   PanResponder: {
     status: "real",
@@ -209,9 +209,9 @@ const RN_EXPORTS = {
       "Track 3: get/getFontScale/getPixelSizeForLayoutSize/roundToNearestPixel from live host scale/fontScale",
   },
   Platform: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track U audit: OS sevyn, select sevyn/native/default/ios/android precedence, constants shape, isPad/isTV/isVision/isMacCatalyst/isTesting/isDisableAnimations; blocker: OS is not ios/android, direct OS-branching libraries need sevyn/select support",
+      "final-4: OS sevyn (truthful identity), select sevyn/native/default/ios/android precedence, live Version/form-factor getters, constants shape, isPad/isTV/isVision/isMacCatalyst/isTesting/isDisableAnimations; direct OS-branching libraries need sevyn/select support",
   },
   PlatformColor: {
     status: "real",
@@ -325,9 +325,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   TurboModuleRegistry: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track U: get null for unclassified/optional-absent, getEnforcing throws for unclassified and classified loud-unsupported naming inventory; divergence: classified partial without a provider returns loud proxy instead of throwing (load-crash avoidance)",
+      "final-4: get null for unclassified/optional-absent, getEnforcing throws for unclassified and classified loud-unsupported naming inventory, host/special providers shape-validated; divergence: host-only partial without provider returns loud proxy instead of throwing (load-crash avoidance)",
   },
   UIManager: {
     status: "real",
@@ -514,7 +514,7 @@ const TURBO_SPECS = {
   FileReaderModule: {
     status: "real",
     limits:
-      "readAsDataURL/readAsText over env Blob _bytes/arrayBuffer/text/base64 + utf8/utf16/latin1 decode; bare native blobId rejects loud (no native blob store)",
+      "readAsDataURL/readAsText over env Blob _bytes/arrayBuffer/text/base64 + blob-store blobId + utf8/utf16/latin1 decode; unknown blobId rejects loud",
   },
   ImageEditingManager: {
     status: "partial",
@@ -575,9 +575,9 @@ const TURBO_SPECS = {
       "full 88-getter vendored surface: host live C++ values per-flag (87 getters; commonTestFlagWithoutNativeImplementation has no native impl by design) merged over conformance-tested vendored defaults table; animated flags live",
   },
   Networking: {
-    status: "partial",
+    status: "real",
     limits:
-      "Track U: spec sendRequest(query,callback)/abort/clearCookies/counting over env XHR, progress + final URL + cookie jar; limits: headers at completion, blob loud",
+      "final-4: spec sendRequest(query,callback)/abort/clearCookies/counting over env XHR, progress + headers + final URL + cookie jar + blob store; staged transport delivers headers at completion on-device",
   },
   PermissionsAndroid: {
     optional: true,
@@ -658,9 +658,9 @@ const TURBO_SPECS = {
   },
   BlobModule: {
     optional: true,
-    status: "loud-unsupported",
+    status: "real",
     limits:
-      "env Blob/File are JS; native blob store absent, optional get returns null (BlobManager.isAvailable false)",
+      "final-4: real blob store createFromParts/release, Networking blob req/resp, FileReader blobId; sendOverSocket needs host socket sender (loud without)",
   },
   DevLoadingView: {
     optional: true,

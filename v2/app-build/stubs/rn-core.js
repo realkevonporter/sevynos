@@ -301,6 +301,66 @@ function utf8Bytes(str) {
   }
   return new Uint8Array(bytes);
 }
+
+// Blob store (final-4): the native blob registry BlobManager /
+// Networking / FileReader address by blobId. Bytes live here (JS
+// heap, same process as env Blob _bytes); createFromParts assembles
+// string/blob parts exact, release frees, slices address by
+// offset/size without copying. Unknown/released ids fail loud.
+const blobStore = new Map();
+let blobCounter = 0;
+function registerBlob(bytes, type, id) {
+  const blobId = id || "sevyn-blob-" + ++blobCounter + "-" + Date.now().toString(36);
+  const data = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes || []);
+  blobStore.set(blobId, { bytes: data, type: type || "" });
+  return { blobId, offset: 0, size: data.length, type: type || "" };
+}
+function blobBytes(ref) {
+  if (!ref || typeof ref.blobId !== "string") return null;
+  const entry = blobStore.get(ref.blobId);
+  if (!entry) return null;
+  const offset = Math.max(0, Math.min(entry.bytes.length, ref.offset || 0));
+  const size = typeof ref.size === "number" ? ref.size : entry.bytes.length - offset;
+  return entry.bytes.slice(offset, offset + Math.max(0, size));
+}
+let blobModuleSingleton = null;
+function blobModule() {
+  if (blobModuleSingleton) return blobModuleSingleton;
+  const wsHandlers = new Set();
+  blobModuleSingleton = {
+    getConstants: () => ({ BLOB_URI_SCHEME: "sevyn-blob", BLOB_URI_HOST: null }),
+    addNetworkingHandler: () => {},
+    addWebSocketHandler: (id) => { wsHandlers.add(id); },
+    removeWebSocketHandler: (id) => { wsHandlers.delete(id); },
+    sendOverSocket: (blob, socketID) => {
+      const bytes = blobBytes(blob && blob.data ? blob.data : blob);
+      if (!bytes) throw unsupportedError("BlobModule.sendOverSocket — unknown blobId");
+      const send = typeof globalThis !== "undefined" && globalThis.__sevynSendBlobOverSocket;
+      if (typeof send !== "function")
+        throw unsupportedError("BlobModule.sendOverSocket — no host socket sender");
+      send(bytes, socketID);
+    },
+    createFromParts: (parts, withId) => {
+      const chunks = [];
+      for (const part of parts || []) {
+        if (part && part.type === "string") chunks.push(utf8Bytes(String(part.data)));
+        else if (part && part.type === "blob") {
+          const b = blobBytes(part.data);
+          if (!b) throw unsupportedError("BlobModule.createFromParts — unknown part blobId");
+          chunks.push(b);
+        } else throw unsupportedError("BlobModule.createFromParts — bad part type");
+      }
+      let total = 0; chunks.forEach((c) => { total += c.length; });
+      const bytes = new Uint8Array(total); let off = 0;
+      chunks.forEach((c) => { bytes.set(c, off); off += c.length; });
+      registerBlob(bytes, "", withId);
+    },
+    release: (blobId) => { blobStore.delete(blobId); },
+    _wsHandlers: wsHandlers,
+  };
+  return blobModuleSingleton;
+}
+
 // convertRequestBody shapes (vendored): {string} | {base64} |
 // {formData: [{fieldName, string} | {fieldName, uri, name, type}]}
 // | {blob: {blobId, offset, size}}. Returns {body, contentType} for
@@ -367,10 +427,12 @@ function networkingBody(data, headers) {
     void headers;
     return { body, contentType: "multipart/form-data; boundary=" + boundary };
   }
-  if (data.blob)
-    throw unsupportedError(
-      "Networking blob request body — no native blob store on SevynOS",
-    );
+  if (data.blob) {
+    const bytes = blobBytes(data.blob);
+    if (!bytes)
+      throw unsupportedError("Networking blob request body — unknown blobId");
+    return { body: bytes, contentType: data.blob.type || null };
+  }
   return { body: null, contentType: null };
 }
 
@@ -517,14 +579,6 @@ function createNetworking() {
       ]);
       return;
     }
-    if (responseType === "blob") {
-      emit("didCompleteNetworkResponse", [
-        requestId,
-        "Networking blob response — no native blob store on SevynOS",
-        false,
-      ]);
-      return;
-    }
     const xhr = new XHR();
     requests.set(requestId, xhr);
     let completed = false;
@@ -576,7 +630,10 @@ function createNetworking() {
           emit("didReceiveNetworkIncrementalData", [requestId, "", loaded, total]);
         }
       };
-      xhr.onload = () => {
+      let headersEmitted = false;
+      const emitHeaders = () => {
+        if (headersEmitted || !xhr.status) return;
+        headersEmitted = true;
         const respHeaders = {};
         const setCookies = [];
         if (typeof xhr.getSetCookie === "function") {
@@ -609,11 +666,21 @@ function createNetworking() {
           respHeaders,
           xhr.responseURL || url,
         ]);
+        return respHeaders;
+      };
+      xhr.onreadystatechange = () => {
+        if (xhr.readyState >= 2) emitHeaders();
+      };
+      xhr.onload = () => {
+        const respHeaders = emitHeaders() || {};
         const bytes =
           xhr.response instanceof ArrayBuffer
             ? new Uint8Array(xhr.response)
             : new Uint8Array(0);
-        if (responseType === "base64") {
+        if (responseType === "blob") {
+          const type = respHeaders["content-type"] || "";
+          emit("didReceiveNetworkData", [requestId, registerBlob(bytes, type)]);
+        } else if (responseType === "base64") {
           emit("didReceiveNetworkData", [requestId, bytesToBase64(bytes)]);
         } else {
           // Text: decode as UTF-8 (env XHR responseText equivalent).
@@ -2109,6 +2176,9 @@ module.exports = {
   AssetRegistry,
   Networking,
   networkingTurboModule,
+  registerBlob,
+  blobBytes,
+  blobModule,
   registerCallableModule,
   getCallableModule,
   createPressability,

@@ -606,8 +606,10 @@ function p1OpenExec(command) {
   });
 }
 function p1Special(mod) {
-  Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
-  Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+  if (!Object.prototype.hasOwnProperty.call(mod, "exportedMethods"))
+    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+  if (!Object.prototype.hasOwnProperty.call(mod, "modulesConstants"))
+    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
   return mod;
 }
 let p1AlertModule = null;
@@ -1176,6 +1178,11 @@ function blobDataBytes(data) {
   if (data instanceof ArrayBuffer) return Promise.resolve(new Uint8Array(data).slice());
   if (data._bytes && ArrayBuffer.isView(data._bytes))
     return Promise.resolve(data._bytes.slice());
+  if (data.blobId) {
+    const bytes = require("./rn-core.js").blobBytes(data);
+    if (bytes) return Promise.resolve(bytes);
+    return Promise.reject(p1Unsupported("FileReader unknown blobId " + data.blobId));
+  }
   if (data.data && data.data !== data) return blobDataBytes(data.data);
   if (typeof data.arrayBuffer === "function")
     return Promise.resolve(data.arrayBuffer()).then((buf) =>
@@ -1462,6 +1469,9 @@ function specialModule(name) {
   if (name === "NativePerformanceCxx") {
     if (!performanceModule) performanceModule = makePerformanceModule();
     return performanceModule;
+  }
+  if (name === "BlobModule") {
+    return p1Special(require("./rn-core.js").blobModule());
   }
   if (name === "FileReaderModule") {
     if (!fileReaderModule) fileReaderModule = makeFileReaderModule();
