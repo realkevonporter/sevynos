@@ -119,6 +119,7 @@ async function main() {
     "rn-p3-drawer-layout.js",
     "rn-p3-progress-bar.js",
     "rn-p3-input-accessory.js",
+    "rn-virtual.js",
   ]) {
     check("parity app-build == tokrah: " + file, () => {
       const a = fs.readFileSync(path.join(__dirname, "stubs", file));
@@ -230,6 +231,13 @@ async function main() {
       "codegenNativeComponent",
       "codegenNativeCommands",
       "NativeComponentRegistry",
+      "unstable_VirtualArray",
+      "unstable_createVirtualCollectionView",
+      "unstable_VirtualColumn",
+      "unstable_VirtualColumnGenerator",
+      "unstable_VirtualRow",
+      "unstable_getScrollParent",
+      "unstable_DEFAULT_INITIAL_NUM_TO_RENDER",
     ]) {
       assert.ok(appBuildKeys.has(name), name + " missing from app-build exports");
       assert.ok(tokrahKeys.has(name), name + " missing from tokrah exports");

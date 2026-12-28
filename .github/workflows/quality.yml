@@ -896,6 +896,8 @@ jobs:
         run: node v2/app-build/test-rn-complete.js
       - name: Run the RN core Track 3 test (Animated/AssetRegistry/Dimensions/Networking/PanResponder/Platform/Touchable/UIManager/hooks/turbo specs + env progress/final-URL/stream, both copies)
         run: node v2/app-build/test-rn-core.js
+      - name: Run the RN unstable virtual-collection test (VirtualArray/Column/Row/createVirtualCollectionView/getScrollParent, both copies)
+        run: node v2/app-build/test-rn-virtual.js
       - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)
         run: node v2/tokrah/shim/test-stub-appearance.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)

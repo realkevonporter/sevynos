@@ -391,32 +391,32 @@ const RN_EXPORTS = {
       "S: same hosted/loud registry as codegenNativeComponent; F: vendored requireNativeComponent",
   },
   unstable_DEFAULT_INITIAL_NUM_TO_RENDER: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "vendored constant 7, shared rn-virtual.js both copies",
   },
   unstable_VirtualArray: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "copied-array VirtualCollection {size, at}, RangeError out of bounds, input mutation isolated",
   },
   unstable_VirtualColumn: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
   },
   unstable_VirtualColumnGenerator: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "initial 7, spacer height window/7 fallback, next() fill/item-size from DOM siblings or measured item layout",
   },
   unstable_VirtualRow: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "initial 7 + spacer estimate, paginates as spacer enters scroll-parent prerender threshold (window-rect poll, no native intersection signal yet)",
   },
   unstable_createVirtualCollectionView: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "layout+generator contract, item memoization by identity, spacer refinement, Hidden ignored; pagination via spacer window-rect poll",
   },
   unstable_getScrollParent: {
-    status: "partial",
-    limits: "unstable vendor export; named limits in AUDIT P1-P3",
+    status: "real",
+    limits: "nearest ScrollView ancestor incl. self over reconciler {type,parent} and DOM {nodeName,parentElement} shapes, null at root",
   },
   unstable_NativeText: {
     status: "partial",
