@@ -1,5 +1,7 @@
-// SevynOS v2 — About / Force Quit / In-call dialog entry point (evaluated by
-// Hermes in the dialog client, `sevyn dialog about|force-quit|incall`).
+// SevynOS v2 — About / Force Quit / In-call / Alert / Share dialog entry
+// point (evaluated by Hermes in the dialog client, `sevyn dialog
+// about|force-quit|incall`, and `sevyn dialog request alert|share` for
+// the RN Alert/Share system dialog — see AlertShareDialog.tsx).
 //
 // The dialogs live in their own host process as a real toplevel
 // window — NOT in the shell: the shell's surface is a layer-shell
@@ -32,6 +34,7 @@ import { tokens } from "../../rn/renderer/tokens";
 import { AboutDialog } from "./AboutDialog";
 import { ForceQuitDialog } from "./ForceQuitDialog";
 import { InCallDialog } from "./InCallDialog";
+import { AlertShareDialog } from "./AlertShareDialog";
 import { readAboutInfo } from "./about";
 import { normalizeThemeMode, type ThemeMode } from "./theme";
 import { normalizeAccent } from "./icons";
@@ -62,7 +65,11 @@ function Dialog(): React.ReactElement {
       ? "force-quit"
       : Sevyn.appId === "sevyn-incall"
         ? "incall"
-        : "about";
+        : Sevyn.appId === "sevyn-alert"
+          ? "alert"
+          : Sevyn.appId === "sevyn-share"
+            ? "share"
+            : "about";
   // Read once at mount, unconditionally: the hooks below must run
   // in the same order on every render. The About info is only read
   // for the About kind (eight CLI forks); the Force Quit kind never
@@ -98,6 +105,8 @@ function Dialog(): React.ReactElement {
           }}
           onClose={() => Sevyn.closeApp()}
         />
+      ) : kind === "alert" || kind === "share" ? (
+        <AlertShareDialog mode={mode} accent={accent} kind={kind} />
       ) : kind === "incall" ? (
         <InCallDialog mode={mode} accent={accent} onClose={() => Sevyn.closeApp()} />
       ) : about ? (

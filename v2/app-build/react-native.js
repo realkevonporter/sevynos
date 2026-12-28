@@ -484,12 +484,291 @@ const UIManager = {
 };
 const findNodeHandle = () => null;
 
+// ---------------------------------------------------------------- P1 modules
+// Alert / Share / Linking / AppState (RN P1 modules, 2026-12-27).
+// Alert and Share present in the system dialog window
+// (`sevyn dialog request alert|share`, AlertShareDialog in the
+// dialog bundle): the request crosses as base64 JSON through the
+// CLI file exchange in sevyn.c and the user's choice is polled
+// back — the exec bridge caps one call at 10 s, so no call blocks
+// on the user. Closing the dialog window unanswered is a
+// dismissal (cancel/dismissedAction), never a fabricated press.
+// Off-host (no Sevyn exec) Alert/Share fail loudly instead of the
+// old log-only Alert and fake-dismissed Share. Named limits: the
+// dialog exchange needs the cli.exec permission (the same gate
+// Linking/fetch already live under); one alert and one share
+// sheet at a time system-wide (busy requests queue and retry);
+// Share targets are Copy and Open-in-Browser only.
+const p1B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function p1EncodePayload(value) {
+  const json = JSON.stringify(value);
+  const bytes = [];
+  for (let i = 0; i < json.length; i++) {
+    let code = json.charCodeAt(i);
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < json.length) {
+      const next = json.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+        bytes.push(
+          0xf0 | (code >> 18),
+          0x80 | ((code >> 12) & 0x3f),
+          0x80 | ((code >> 6) & 0x3f),
+          0x80 | (code & 0x3f),
+        );
+      } else {
+        bytes.push(0xef, 0xbf, 0xbd);
+      }
+    } else {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += p1B64[a >> 2];
+    out += p1B64[((a & 3) << 4) | (b >> 4)];
+    out += i + 1 < bytes.length ? p1B64[((b & 15) << 2) | (c >> 6)] : "=";
+    out += i + 2 < bytes.length ? p1B64[c & 63] : "=";
+  }
+  return out;
+}
+function p1DecodePayload(b64) {
+  const bytes = [];
+  let acc = 0;
+  let accBits = 0;
+  for (let i = 0; i < b64.length; i++) {
+    const ch = b64[i];
+    if (ch === "=") break;
+    const v = p1B64.indexOf(ch);
+    if (v < 0) continue;
+    acc = (acc << 6) | v;
+    accBits += 6;
+    if (accBits >= 8) {
+      accBits -= 8;
+      bytes.push((acc >> accBits) & 0xff);
+    }
+  }
+  let json = "";
+  for (let i = 0; i < bytes.length;) {
+    const a = bytes[i];
+    if (a < 0x80) {
+      json += String.fromCharCode(a);
+      i += 1;
+    } else if ((a & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+      json += String.fromCharCode(((a & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+      i += 2;
+    } else if ((a & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+      json += String.fromCharCode(
+        ((a & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f),
+      );
+      i += 3;
+    } else if ((a & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+      const code =
+        ((a & 0x07) << 18) |
+        ((bytes[i + 1] & 0x3f) << 12) |
+        ((bytes[i + 2] & 0x3f) << 6) |
+        (bytes[i + 3] & 0x3f);
+      const c = code - 0x10000;
+      json += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+      i += 4;
+    } else {
+      json += "�";
+      i += 1;
+    }
+  }
+  return JSON.parse(json);
+}
+function p1Host() {
+  return typeof Sevyn !== "undefined" ? Sevyn : null;
+}
+function p1Exec(command) {
+  const h = p1Host();
+  const run =
+    h && typeof h.execAsync === "function"
+      ? h.execAsync
+      : h && typeof h.exec === "function"
+        ? h.exec
+        : null;
+  if (!run) return Promise.reject(p1Unsupported("SevynOS host"));
+  return Promise.resolve(run(command)).then((raw) => {
+    const text = String(raw == null ? "" : raw);
+    const nl = text.indexOf("\n");
+    return {
+      code: nl >= 0 ? parseInt(text.slice(0, nl), 10) : 1,
+      out: nl >= 0 ? text.slice(nl + 1).trim() : text.trim(),
+    };
+  });
+}
+function p1Unsupported(what) {
+  const error = new Error(
+    "[SevynOS unsupported] " + what + " is not available here; it did not run.",
+  );
+  error.code = "ERR_SEVYNOS_UNSUPPORTED";
+  return error;
+}
+let p1DialogCounter = 0;
+const p1DialogChains = { alert: Promise.resolve(), share: Promise.resolve() };
+// Present one system dialog; resolves the answer object, or null
+// when the user closed the window unanswered (dismissal). Rejects
+// loudly when the dialog cannot be presented at all.
+function p1PresentDialog(kind, payload) {
+  const run = () =>
+    new Promise((resolve, reject) => {
+      if (!p1Host()) {
+        reject(p1Unsupported(kind === "alert" ? "Alert" : "Share"));
+        return;
+      }
+      const id =
+        kind + "-" + Date.now().toString(36) + "-" + (++p1DialogCounter).toString(36);
+      const encoded = p1EncodePayload(payload);
+      if (encoded.length > 16384) {
+        reject(new Error("Alert/Share payload too large for the system dialog"));
+        return;
+      }
+      let busyRetries = 0;
+      const request = () => {
+        p1Exec("sevyn dialog request " + kind + " " + id + " " + encoded).then(
+          ({ code, out }) => {
+            if (code === 3 || out === "busy") {
+              // Another app's dialog is up: queue behind it.
+              if (++busyRetries > 120) {
+                reject(new Error("System dialog stayed busy; alert not shown"));
+                return;
+              }
+              setTimeout(request, 500);
+              return;
+            }
+            if (code !== 0) {
+              reject(
+                new Error(
+                  "System dialog could not open (sevyn dialog request exit " +
+                    code +
+                    (out ? ": " + out : "") +
+                    ")",
+                ),
+              );
+              return;
+            }
+            poll();
+          },
+          reject,
+        );
+      };
+      const poll = () => {
+        p1Exec("sevyn dialog poll " + kind + " " + id).then(({ code, out }) => {
+          if (code !== 0) {
+            reject(new Error("System dialog poll failed (exit " + code + ")"));
+            return;
+          }
+          if (out === "pending") {
+            setTimeout(poll, 300);
+            return;
+          }
+          if (out === "dismissed" || out === "") {
+            resolve(null);
+            return;
+          }
+          try {
+            resolve(p1DecodePayload(out));
+          } catch (e) {
+            reject(e);
+          }
+        }, reject);
+      };
+      request();
+    });
+  const result = p1DialogChains[kind].then(run, run);
+  // Keep the chain alive past failures so later alerts still show.
+  p1DialogChains[kind] = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+// AppState (RN P1): real state from host signals, polled while
+// anyone listens (the P2 Keyboard pattern). Minimized window =
+// background; another app focused (shell.focusedApp, needs the
+// status.read permission to read) = inactive; otherwise active.
+// Without status.read the focus distinction is unavailable and an
+// unfocused-but-visible app still reports active — a named limit,
+// not a fabricated event stream. memoryWarning never fires (no
+// host signal). Off-host: active, no events fabricated.
+function p1AppStateCurrent() {
+  const h = p1Host();
+  if (!h) return "active";
+  if (h.windowState === "minimized") return "background";
+  try {
+    if (typeof h.getStatus === "function" && h.appId) {
+      const focused = h.getStatus()["shell.focusedApp"];
+      if (focused && focused !== h.appId) return "inactive";
+    }
+  } catch {}
+  return "active";
+}
 const Alert = {
-  alert: (title, message) => {
-    if (typeof Sevyn !== "undefined" && Sevyn.log)
-      Sevyn.log(`[alert] ${title}: ${message || ""}`);
+  alert: (title, message, buttons, options) => {
+    Alert.prompt(title, message, buttons, "default", undefined, undefined, options);
   },
-  prompt: () => {},
+  prompt: (
+    title,
+    message,
+    callbackOrButtons,
+    type,
+    defaultValue,
+    keyboardType,
+    options,
+  ) => {
+    let callbacks = [];
+    let buttonDefs = [];
+    if (typeof callbackOrButtons === "function") {
+      callbacks = [callbackOrButtons];
+      buttonDefs = [{ text: "OK" }];
+    } else if (Array.isArray(callbackOrButtons) && callbackOrButtons.length > 0) {
+      callbacks = callbackOrButtons.map((b) => b && b.onPress);
+      buttonDefs = callbackOrButtons.map((b) => ({
+        text: (b && b.text) || "OK",
+        style: b && b.style,
+        isPreferred: !!(b && b.isPreferred),
+      }));
+    } else {
+      buttonDefs = [{ text: "OK" }];
+    }
+    const cancelIndex = buttonDefs.findIndex((b) => b.style === "cancel");
+    p1PresentDialog("alert", {
+      title: title == null ? "" : String(title),
+      message: message == null ? "" : String(message),
+      buttons: buttonDefs,
+      type: type || "default",
+      defaultValue: defaultValue == null ? "" : String(defaultValue),
+    }).then(
+      (answer) => {
+        if (answer === null) {
+          // Window closed unanswered: the cancel button if there
+          // is one, else onDismiss — never a fabricated OK.
+          if (cancelIndex >= 0 && callbacks[cancelIndex]) callbacks[cancelIndex]("");
+          else if (options && typeof options.onDismiss === "function")
+            options.onDismiss();
+          return;
+        }
+        const cb = callbacks[answer.index];
+        if (cb) cb(answer.value == null ? "" : String(answer.value));
+      },
+      (error) => {
+        // Loud, not silent: the old Alert only logged the title
+        // and the button callback never fired.
+        if (typeof console !== "undefined" && console.error)
+          console.error("[SevynOS] Alert not shown: " + error.message);
+        if (p1Host() && p1Host().log) p1Host().log("[alert-failed] " + error.message);
+      },
+    );
+  },
 };
 // Linking (S4): real deep-link delivery over the host registry
 // (`sevyn open`): http(s) opens in the Browser, a scheme an installed
@@ -568,9 +847,15 @@ function linkingDrain() {
       linkingInitialResolved = true;
     });
 }
+function linkingValidateURL(url) {
+  if (typeof url !== "string")
+    throw new TypeError("Invalid URL: should be a string. Was: " + url);
+  if (!url) throw new TypeError("Invalid URL: cannot be empty");
+  return url;
+}
 const Linking = {
   openURL: (url) => {
-    const target = String(url);
+    const target = linkingValidateURL(url);
     if (!linkingHost()) {
       if (!/^https?:\/\//i.test(target))
         return Promise.reject(
@@ -581,7 +866,7 @@ const Linking = {
     return linkingExec("sevyn open " + linkingQuote(target)).then(() => undefined);
   },
   canOpenURL: (url) => {
-    const target = String(url);
+    const target = linkingValidateURL(url);
     if (/^https?:\/\//i.test(target)) return Promise.resolve(true);
     if (!linkingHost()) return Promise.resolve(false);
     return linkingExec("sevyn open can " + linkingQuote(target))
@@ -612,6 +897,7 @@ const Linking = {
   removeEventListener: (type, fn) => {
     linkingListeners.delete(fn);
   },
+  sendIntent: () => Promise.reject(new Error("Unsupported")),
   openSettings: () => {
     const h = linkingHost();
     try {
@@ -625,18 +911,109 @@ const Linking = {
   },
 };
 const Share = {
-  share: () => Promise.resolve({ action: "dismissedActivity" }),
-  dismiss: () => {},
+  sharedAction: "sharedAction",
+  dismissedAction: "dismissedAction",
+  share: (content, options) => {
+    if (typeof content !== "object" || content === null)
+      throw new TypeError("Content to share must be a valid object");
+    if (typeof content.url !== "string" && typeof content.message !== "string")
+      throw new TypeError("At least one of URL or message is required");
+    const opts = options || {};
+    if (typeof opts !== "object") throw new TypeError("Options must be a valid object");
+    return p1PresentDialog("share", {
+      title: typeof content.title === "string" ? content.title : undefined,
+      message: typeof content.message === "string" ? content.message : undefined,
+      url: typeof content.url === "string" ? content.url : undefined,
+      subject: typeof opts.subject === "string" ? opts.subject : undefined,
+      dialogTitle: typeof opts.dialogTitle === "string" ? opts.dialogTitle : undefined,
+      excludedActivityTypes: Array.isArray(opts.excludedActivityTypes)
+        ? opts.excludedActivityTypes
+        : undefined,
+    }).then((answer) => {
+      if (answer === null || answer.action !== "sharedAction")
+        return { action: "dismissedAction", activityType: null };
+      return {
+        action: "sharedAction",
+        activityType: answer.activityType == null ? null : answer.activityType,
+      };
+    });
+  },
+};
+const appStateListeners = {
+  change: new Set(),
+  focus: new Set(),
+  blur: new Set(),
+  memoryWarning: new Set(),
+};
+let appStateTimer = null;
+let appStateTracked = null;
+function appStateListenerCount() {
+  return (
+    appStateListeners.change.size +
+    appStateListeners.focus.size +
+    appStateListeners.blur.size +
+    appStateListeners.memoryWarning.size
+  );
+}
+function appStateEmit(type, arg) {
+  appStateListeners[type].forEach((fn) => {
+    try {
+      fn(arg);
+    } catch {}
+  });
+}
+function pollAppState() {
+  const now = p1AppStateCurrent();
+  if (appStateTracked === null) {
+    appStateTracked = now;
+    return;
+  }
+  if (now === appStateTracked) return;
+  const wasFocused = appStateTracked === "active";
+  appStateTracked = now;
+  appStateEmit("change", now);
+  if (now === "active" && !wasFocused) appStateEmit("focus");
+  if (now !== "active" && wasFocused) appStateEmit("blur");
+}
+function appStateSyncTimer() {
+  if (appStateListenerCount() > 0 && appStateTimer === null) {
+    appStateTracked = p1AppStateCurrent();
+    appStateTimer = setInterval(pollAppState, 250);
+    if (appStateTimer && typeof appStateTimer.unref === "function") appStateTimer.unref();
+  } else if (appStateListenerCount() === 0 && appStateTimer !== null) {
+    clearInterval(appStateTimer);
+    appStateTimer = null;
+    appStateTracked = null;
+  }
+}
+const AppState = {
+  isAvailable: true,
+  get currentState() {
+    return p1AppStateCurrent();
+  },
+  addEventListener: (type, handler) => {
+    if (!Object.prototype.hasOwnProperty.call(appStateListeners, type))
+      throw new Error("Trying to subscribe to unknown event: " + type);
+    if (typeof handler === "function") {
+      appStateListeners[type].add(handler);
+      appStateSyncTimer();
+    }
+    return {
+      remove() {
+        appStateListeners[type].delete(handler);
+        appStateSyncTimer();
+      },
+    };
+  },
+  removeEventListener: (type, handler) => {
+    if (appStateListeners[type]) appStateListeners[type].delete(handler);
+    appStateSyncTimer();
+  },
 };
 const BackHandler = {
   addEventListener: () => ({ remove() {} }),
   removeEventListener: () => {},
   exitApp: () => {},
-};
-const AppState = {
-  currentState: "active",
-  addEventListener: () => ({ remove() {} }),
-  removeEventListener: () => {},
 };
 // Keyboard (RN P2): listeners for the four RN events, driven by
 // polling the host's keyboard signal (Sevyn.keyboardVisible /

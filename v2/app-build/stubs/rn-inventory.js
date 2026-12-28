@@ -15,8 +15,9 @@ const RN_EXPORTS = {
     limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
   },
   ActionSheetIOS: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits:
+      "P1: options render in the system alert dialog; share sheet targets are Copy/Open-in-Browser only; needs cli.exec",
   },
   ActivityIndicator: {
     status: "partial",
@@ -24,8 +25,9 @@ const RN_EXPORTS = {
       "P1 S/R: animated 8-dot spinner, size/color/animating/hidesWhenStopped; Fabric descriptor not built (empty box there)",
   },
   Alert: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits:
+      "P1: system dialog window (sevyn dialog request), buttons/prompt callbacks real; login-password is one secure field, keyboardType ignored, needs cli.exec; window close = cancel/onDismiss",
   },
   Animated: {
     status: "real",
@@ -37,7 +39,8 @@ const RN_EXPORTS = {
   },
   AppState: {
     status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    limits:
+      "P1: currentState + change/focus/blur from windowState/shell.focusedApp poll 250ms; focus distinction needs status.read; memoryWarning never fires (no host signal)",
   },
   Appearance: {
     status: "partial",
@@ -134,8 +137,9 @@ const RN_EXPORTS = {
     limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
   },
   Linking: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "real",
+    limits:
+      "P1: sevyn open registry on Fabric + shim; url events/initial URL poll 3s; needs cli.exec on host; sendIntent rejects Unsupported (iOS semantics)",
   },
   LogBox: {
     status: "loud-unsupported",
@@ -228,8 +232,9 @@ const RN_EXPORTS = {
     limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
   },
   Share: {
-    status: "loud-unsupported",
-    limits: "no real SevynOS implementation yet; must fail loudly, never silent success",
+    status: "partial",
+    limits:
+      "P1: system share dialog, Promise resolves sharedAction/dismissedAction; targets Copy/Open-in-Browser only; needs cli.exec; off-host rejects, never fake-dismissed",
   },
   StatusBar: {
     status: "partial",
@@ -419,7 +424,11 @@ const RN_EXPORTS = {
 // fallbacks run. KeyboardObserver is optional in the vendor but
 // provided for real (vendored Keyboard assumes it on 'ios').
 const TURBO_SPECS = {
-  AppState: { status: "partial", limits: "active state only, no host event stream" },
+  AppState: {
+    status: "partial",
+    limits:
+      "P1: windowState/shell.focusedApp poll 250ms emits appStateDidChange/FocusChange; focus needs status.read; no memoryWarning signal",
+  },
   Appearance: {
     optional: true,
     status: "partial",
@@ -541,13 +550,14 @@ const TURBO_SPECS = {
   },
   ActionSheetManager: {
     optional: true,
-    status: "loud-unsupported",
-    limits: "no host action sheet; optional get returns null",
+    status: "partial",
+    limits: "P1: share + action sheet via system dialog window; needs cli.exec",
   },
   AlertManager: {
     optional: true,
-    status: "loud-unsupported",
-    limits: "P1 Alert; optional get returns null until real module lands",
+    status: "partial",
+    limits:
+      "P1: alertWithArgs via system dialog window, callback index/value real; needs cli.exec",
   },
   BlobModule: {
     optional: true,
@@ -597,8 +607,9 @@ const TURBO_SPECS = {
   },
   LinkingManager: {
     optional: true,
-    status: "loud-unsupported",
-    limits: "P1 Linking; optional get returns null until real module lands",
+    status: "real",
+    limits:
+      "P1: sevyn open registry, Promise shapes + url events poll 3s; needs cli.exec",
   },
   LogBox: {
     optional: true,
@@ -653,8 +664,8 @@ const TURBO_SPECS = {
   },
   ShareModule: {
     optional: true,
-    status: "loud-unsupported",
-    limits: "P1 Share; optional get returns null until real module lands",
+    status: "partial",
+    limits: "P1: share via system dialog, Copy/Open-in-Browser targets; needs cli.exec",
   },
   SoundManager: {
     optional: true,

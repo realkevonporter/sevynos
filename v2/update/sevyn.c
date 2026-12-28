@@ -382,6 +382,12 @@ static void print_usage(FILE *f)
             "                              as a real toplevel window (its own\n"
             "                              host process, detached; a second\n"
             "                              pick while open is a no-op)\n"
+            "  sevyn dialog request|answer <alert|share> <id> <b64>\n"
+            "  sevyn dialog fetch <alert|share>\n"
+            "  sevyn dialog poll <alert|share> <id>\n"
+            "                              RN Alert/Share system dialog\n"
+            "                              exchange (base64 JSON payloads;\n"
+            "                              request exits 3 while busy)\n"
             "  sevyn id begin [--create] start a Sevyn ID sign-in\n"
             "                              (prints the authorize URL)\n"
             "  sevyn id exchange <code> <state>\n"
@@ -2548,6 +2554,7 @@ static int cmd_files_cat(const char *path, long start, long count)
     }
     if (start <= 1 && count < 0) {
         fputs(text, stdout);
+        printf("\n");
         free(text);
         return 0;
     }
@@ -6276,39 +6283,103 @@ static pid_t dialog_pid(const char *kind)
     return pid;
 }
 
-static int cmd_dialog(int argc, char **argv)
+/* RN P1 modules (2026-12-27): Alert / Share present in the same
+ * dialog window. The requesting app (Fabric AlertManager /
+ * ActionSheetManager / ShareModule, or the reconciler shim's
+ * Alert/Share) cannot render a system dialog from inside its own
+ * window and the exec bridge caps a call at 10 s, so the exchange
+ * is file-based and polled:
+ *   sevyn dialog request <alert|share> <id> <base64-json>
+ *       writes /run/sevyn-dialog-<kind>-request ("<id>\n<b64>\n"),
+ *       clears any stale result, spawns the dialog window.
+ *       Exit 3 ("busy") when that kind's window is already open —
+ *       the caller queues and retries; one system alert at a time.
+ *   sevyn dialog fetch <alert|share>
+ *       the dialog bundle reads its request: prints "<id>\n<b64>".
+ *   sevyn dialog answer <alert|share> <id> <base64-json>
+ *       the dialog bundle posts the user's choice to
+ *       /run/sevyn-dialog-<kind>-result.
+ *   sevyn dialog poll <alert|share> <id>
+ *       prints the result b64 when the id matches, "dismissed"
+ *       when the dialog window is gone with no answer (the user
+ *       closed it), else "pending".
+ * Payloads are opaque base64 JSON here: the CLI never parses app
+ * text, and base64 keeps the whitespace-split exec bridge safe.
+ * Ids and payloads are charset/size validated before any file
+ * write; request/result files are 0600 (a prompt answer can be a
+ * password the app asked for). */
+
+static int dialog_kind_is_request(const char *kind)
 {
-    if (argc != 3)
-        return usage();
-    const char *kind;
-    const char *app_id;
-    const char *name;
-    const char *permissions = "cli.exec";
-    if (strcmp(argv[2], "about") == 0) {
-        kind = "about";
-        app_id = "sevyn-about";
-        name = "About This SevynOS";
-    } else if (strcmp(argv[2], "force-quit") == 0) {
-        kind = "force-quit";
-        app_id = "sevyn-force-quit";
-        name = "Force Quit";
-    } else if (strcmp(argv[2], "incall") == 0) {
-        // Notifications: the centred in-call card. The dialog reads
-        // the call id from the `calls.activeCall` status key (read on
-        // mount, subscribed for changes), and the host gates status
-        // reads on `status.read` — without it the snapshot is empty,
-        // the call id is "", and every effect early-returns (no
-        // timer, no caller name, no call-ended handling). So the
-        // incall kind spawns with cli.exec,status.read; the other
-        // dialogs stay cli.exec only. The overlay answers before
-        // launching; End runs `sevyn comms hangup`.
-        kind = "incall";
-        app_id = "sevyn-incall";
-        name = "In Call";
-        permissions = "cli.exec,status.read";
-    } else {
-        return usage();
+    return strcmp(kind, "alert") == 0 || strcmp(kind, "share") == 0;
+}
+
+static int dialog_id_valid(const char *id)
+{
+    size_t n = strlen(id);
+    if (n == 0 || n > 64)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return 0;
     }
+    return 1;
+}
+
+static int dialog_payload_valid(const char *b64)
+{
+    size_t n = strlen(b64);
+    if (n == 0 || n > 16384)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = b64[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='))
+            return 0;
+    }
+    return 1;
+}
+
+static int dialog_exchange_file(const char *kind, const char *which,
+                                char *out, size_t out_size)
+{
+    if (snprintf(out, out_size, "/run/sevyn-dialog-%s-%s", kind, which) >=
+        (int)out_size)
+        return -1;
+    return 0;
+}
+
+static int dialog_exchange_write(const char *kind, const char *which,
+                                 const char *id, const char *b64)
+{
+    char path[96];
+    if (dialog_exchange_file(kind, which, path, sizeof(path)) != 0)
+        return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return -1;
+    (void)fchmod(fd, 0600);
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    int ok = fprintf(f, "%s\n%s\n", id, b64) >= 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* Spawn one dialog kind's window (detached, single-instance by
+ * pidfile). Returns 0 started/already-open, 1 on failure; sets
+ * *already_open when the window was already up. */
+static int dialog_spawn(const char *kind, const char *app_id,
+                        const char *name, const char *permissions,
+                        int *already_open)
+{
+    *already_open = 0;
     if (access(DIALOG_BUNDLE, R_OK) != 0) {
         fprintf(stderr,
                 "error: dialog bundle not installed (%s)\n",
@@ -6317,6 +6388,7 @@ static int cmd_dialog(int argc, char **argv)
     }
     pid_t pid = dialog_pid(kind);
     if (pid >= 0) {
+        *already_open = 1;
         printf("dialog already open (pid %d)\n", (int)pid);
         return 0;
     }
@@ -6357,6 +6429,139 @@ static int cmd_dialog(int argc, char **argv)
     }
     printf("dialog %s started (pid %d, detached)\n", kind, (int)child);
     return 0;
+}
+
+static int cmd_dialog(int argc, char **argv)
+{
+    /* Request/answer exchange verbs (RN P1 Alert/Share). */
+    if (argc >= 3 && (strcmp(argv[2], "request") == 0 ||
+                      strcmp(argv[2], "answer") == 0)) {
+        if (argc != 6 || !dialog_kind_is_request(argv[3]) ||
+            !dialog_id_valid(argv[4]) || !dialog_payload_valid(argv[5])) {
+            fprintf(stderr,
+                    "error: usage: sevyn dialog %s <alert|share> <id> "
+                    "<base64-json>\n",
+                    argv[2]);
+            return 2;
+        }
+        const char *kind = argv[3];
+        if (strcmp(argv[2], "answer") == 0) {
+            if (dialog_exchange_write(kind, "result", argv[4], argv[5]) != 0) {
+                fprintf(stderr, "error: cannot write dialog result\n");
+                return 1;
+            }
+            printf("answered\n");
+            return 0;
+        }
+        /* request: one system alert/share sheet at a time. */
+        if (dialog_pid(kind) >= 0) {
+            printf("busy\n");
+            return 3;
+        }
+        char result_path[96];
+        if (dialog_exchange_file(kind, "result", result_path,
+                                 sizeof(result_path)) == 0)
+            unlink(result_path);
+        if (dialog_exchange_write(kind, "request", argv[4], argv[5]) != 0) {
+            fprintf(stderr, "error: cannot write dialog request\n");
+            return 1;
+        }
+        int already_open = 0;
+        int rc = dialog_spawn(kind,
+                              strcmp(kind, "alert") == 0 ? "sevyn-alert"
+                                                         : "sevyn-share",
+                              strcmp(kind, "alert") == 0 ? "Alert" : "Share",
+                              "cli.exec", &already_open);
+        if (rc != 0)
+            return rc;
+        if (already_open) {
+            /* Raced another requester between the pid check and the
+             * spawn: our request file is written but the open
+             * window belongs to the other request. Report busy so
+             * the caller retries instead of polling a window that
+             * will never show its alert. */
+            printf("busy\n");
+            return 3;
+        }
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[2], "fetch") == 0) {
+        if (argc != 4 || !dialog_kind_is_request(argv[3]))
+            return usage();
+        char path[96];
+        if (dialog_exchange_file(argv[3], "request", path, sizeof(path)) != 0)
+            return 1;
+        char *text = read_file_cap(path, 20000);
+        if (!text)
+            return 1;
+        fputs(text, stdout);
+        free(text);
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[2], "poll") == 0) {
+        if (argc != 5 || !dialog_kind_is_request(argv[3]) ||
+            !dialog_id_valid(argv[4]))
+            return usage();
+        char path[96];
+        char *text = NULL;
+        if (dialog_exchange_file(argv[3], "result", path, sizeof(path)) == 0)
+            text = read_file_cap(path, 20000);
+        if (text) {
+            char *nl = strchr(text, '\n');
+            if (nl) {
+                *nl = '\0';
+                if (strcmp(text, argv[4]) == 0) {
+                    char *b64 = nl + 1;
+                    char *end = strchr(b64, '\n');
+                    if (end)
+                        *end = '\0';
+                    printf("%s\n", b64);
+                    free(text);
+                    return 0;
+                }
+            }
+            free(text);
+        }
+        if (dialog_pid(argv[3]) < 0) {
+            printf("dismissed\n");
+            return 0;
+        }
+        printf("pending\n");
+        return 0;
+    }
+    if (argc != 3)
+        return usage();
+    const char *kind;
+    const char *app_id;
+    const char *name;
+    const char *permissions = "cli.exec";
+    if (strcmp(argv[2], "about") == 0) {
+        kind = "about";
+        app_id = "sevyn-about";
+        name = "About This SevynOS";
+    } else if (strcmp(argv[2], "force-quit") == 0) {
+        kind = "force-quit";
+        app_id = "sevyn-force-quit";
+        name = "Force Quit";
+    } else if (strcmp(argv[2], "incall") == 0) {
+        // Notifications: the centred in-call card. The dialog reads
+        // the call id from the `calls.activeCall` status key (read on
+        // mount, subscribed for changes), and the host gates status
+        // reads on `status.read` — without it the snapshot is empty,
+        // the call id is "", and every effect early-returns (no
+        // timer, no caller name, no call-ended handling). So the
+        // incall kind spawns with cli.exec,status.read; the other
+        // dialogs stay cli.exec only. The overlay answers before
+        // launching; End runs `sevyn comms hangup`.
+        kind = "incall";
+        app_id = "sevyn-incall";
+        name = "In Call";
+        permissions = "cli.exec,status.read";
+    } else {
+        return usage();
+    }
+    int already_open = 0;
+    return dialog_spawn(kind, app_id, name, permissions, &already_open);
 }
 
 /* ------------------------------------------------------------------ */
