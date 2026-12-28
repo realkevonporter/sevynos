@@ -36,6 +36,13 @@ export interface WorldVegetation {
   seed?: number;
   maxInstances?: number;
   windSpeed?: number;
+  /** v0.20 flat-city seating: seat at this world Y instead
+   * of analytic terrain height (terrain-seated trees floated
+   * over flat city roads, GF65 2026-12-27). Pre-v0.20 daemon
+   * ignores it. */
+  groundY?: number;
+  center?: [number, number];
+  size?: number;
 }
 export interface WorldCrowd {
   pedestrians?: number;
@@ -198,7 +205,17 @@ export function undergroundWorld(opts: {
    * character capsule at the car would be wrong. */
   actors?: WorldActor[];
 }): WorldRequest {
-  const center = opts.center ?? [0, -80];
+  // Quantize the world center to a 25 m grid: the daemon's
+  // v0.20 expansion cache keys on terrain/vegetation center,
+  // so a center that moves every frame (vehicle pos) misses
+  // the cache and rebuilds + re-uploads the world every
+  // frame — the Underground fps sink. Quantized, cache hits
+  // between cell crossings and trees stay seated/stable.
+  const raw = opts.center ?? [0, -80];
+  const center: [number, number] = [
+    Math.round(raw[0] / 25) * 25,
+    Math.round(raw[1] / 25) * 25,
+  ];
   const quality = worldQualityForTier(opts.tier);
   // Residency cells on the 100 m streaming grid around the
   // focus, stable ids from grid coords. Declared bytes are
@@ -234,7 +251,17 @@ export function undergroundWorld(opts: {
       dayOfYear: 200,
       driveLights: true,
     },
-    vegetation: { density: 0.02, seed: 3, maxInstances: 800, windSpeed: 3 },
+    vegetation: {
+      density: 0.02,
+      seed: 3,
+      maxInstances: 800,
+      windSpeed: 3,
+      // Flat city ground: seat trees at y=0, not on the
+      // analytic terrain hills (floating trees, GF65).
+      groundY: 0,
+      center,
+      size: 400,
+    },
     crowd: {
       pedestrians: opts.pedestrians ?? 40,
       vehicles: opts.vehicles ?? 12,

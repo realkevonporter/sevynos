@@ -236,6 +236,9 @@ export function UndergroundApp(): React.ReactElement {
   );
   const presentRef = React.useRef("shm");
   const [worldText, setWorldText] = React.useState("world: probing daemon…");
+  const [perfText, setPerfText] = React.useState("perf: probing…");
+  const perfFramesRef = React.useRef(0);
+  const perfSinceRef = React.useRef(0);
   // Display truth for the adaptive profile + DRS target,
   // refreshed on the ~5 s status poll; baseline until then.
   const displayRef = React.useRef(readDisplayInfo());
@@ -1058,6 +1061,23 @@ export function UndergroundApp(): React.ReactElement {
             else if (renderEmaRef.current < 25 && renderScaleRef.current < 1) renderScaleRef.current = Math.min(1, renderScaleRef.current + 0.02);
           }
           if (tickCount % 120 === 1) setWorldText(worldLabel(reply));
+          // HUD perf line (Gate G0 settler): real rendered
+          // fps over a ~1 s window + roundtrip EMA + tier +
+          // DRS scale/resolution + present mode. Throttled
+          // to the window so HUD re-render stays cheap.
+          if (reply.ok) {
+            if (perfSinceRef.current === 0) perfSinceRef.current = Date.now();
+            perfFramesRef.current += 1;
+            const elapsed = Date.now() - perfSinceRef.current;
+            if (elapsed >= 1000) {
+              const fps = Math.round((perfFramesRef.current * 1000) / elapsed);
+              setPerfText(
+                `perf: tier ${tier} · ${fps} fps · ${Math.round(renderEmaRef.current)} ms roundtrip · scale ${renderScaleRef.current.toFixed(2)} (${w}x${h}) · SHM${reply.software ? " · software GL" : ""}`,
+              );
+              perfFramesRef.current = 0;
+              perfSinceRef.current = Date.now();
+            }
+          }
           if (reply.ok) {
             renderFailRef.current = 0;
             staticDirtyRef.current = false;
@@ -1730,6 +1750,7 @@ export function UndergroundApp(): React.ReactElement {
         <Text style={{ fontSize: 11, color: MUTED }}>{surface.label}</Text>
         <Text style={{ fontSize: 11, color: MUTED }}>{presentText}</Text>
         <Text style={{ fontSize: 11, color: MUTED }}>{worldText}</Text>
+        <Text style={{ fontSize: 11, color: MUTED }}>{perfText}</Text>
         {audioRef.current.unavailable ? (
           <Text style={{ fontSize: 11, color: "#fbbf24" }}>
             Sound unavailable ({audioRef.current.unavailable})
