@@ -393,6 +393,17 @@ std::string runSevynStreaming(
   // 8 s per-operation socket timeouts.
   const bool isNetDownload = tokens.size() >= 3 && tokens[1] == "net" &&
                              tokens[2] == "download";
+  // `sevyn net fetch --out-stage/--data-stage` is the staged-file
+  // fetch/XHR transport: a multi-MB upload/download over real
+  // Wi-Fi exceeds the 10 s exec deadline the same way download
+  // does, so staged fetches share its 90 s deadline. Plain
+  // (unstaged) net fetch keeps 10 s — socket.io long-polls are
+  // held ~5 s by the server and must still die if truly hung.
+  bool isStagedFetch = false;
+  if (tokens.size() >= 3 && tokens[1] == "net" && tokens[2] == "fetch")
+    for (const auto& t : tokens)
+      if (t == "--out-stage" || t == "--data-stage")
+        isStagedFetch = true;
   // `sevyn music dj load` downloads (station track over Wi-Fi) and
   // decodes the WHOLE track to RAM in audiod before it replies —
   // a multi-MB track routinely exceeds the 10 s exec deadline, so
@@ -424,7 +435,7 @@ std::string runSevynStreaming(
                                 ? 180
                                 : (isWifiConnect
                                        ? 150
-                                       : (isNetDownload
+                                       : (isNetDownload || isStagedFetch
                                               ? 90
                                               : (isEmulatorStart
                                                      ? 60

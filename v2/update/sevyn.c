@@ -737,7 +737,18 @@ static void print_usage(FILE *f)
             "  sevyn net fetch --method <m> <url> [--header <N:V>] [--data <b>]\n"
             "                              one HTTP(S) request; prints\n"
             "                              status, headers JSON, body\n"
-            "                              (the host fetch bridge)\n"
+            "                              (the host fetch bridge;\n"
+            "                              --data-file/--out stage exact\n"
+            "                              binary bodies via files)\n"
+            "  sevyn net stage-append <id> <base64>\n"
+            "                              append a base64 chunk to a\n"
+            "                              staged request body file\n"
+            "  sevyn net stage-read <id> <offset> <len>\n"
+            "                              print a staged file chunk as\n"
+            "                              base64 (exact binary)\n"
+            "  sevyn net stage-read-file <path> <offset> <len>\n"
+            "                              print a file chunk as base64\n"
+            "  sevyn net stage-clear <id>  remove a staged file\n"
             "  sevyn net download --method GET <url> --out <path>\n"
             "                              stream a body to a file;\n"
             "                              prints a receipt\n"
@@ -15168,6 +15179,11 @@ static void percent_decode(char *dst, size_t dstsz, const char *src)
 #define NET_CA_BUNDLE_DEFAULT "/etc/ssl/certs/ca-certificates.crt"
 #define NET_MAX_REDIRECTS 5
 #define NET_FETCH_CAP 65536
+/* Staged-file transport cap: exact binary request/response bodies
+ * travel through files, chunked base64 over the exec bridge, so
+ * neither the 64 KiB argv/output cap nor NUL truncation applies.
+ * 64 MiB covers photo/video uploads; over it fails loudly. */
+#define NET_STAGE_CAP (64u * 1024u * 1024u)
 #define NET_TIMEOUT_S 8
 
 static char net_detail[512];
@@ -15695,7 +15711,8 @@ struct net_result {
  * decides — the old fetch contract. */
 static int net_exchange(struct net_stream *st, const struct net_url *u,
                         const char *method, const char *req_headers,
-                        const char *req_body, struct net_sink *sink,
+                        const char *req_body, size_t req_body_len,
+                        struct net_sink *sink,
                         int require_200, int want_headers_json,
                         char *next_url, size_t next_cap,
                         struct net_result *res)
@@ -15710,13 +15727,13 @@ static int net_exchange(struct net_stream *st, const struct net_url *u,
         "Content-Length: %zu\r\nConnection: close\r\n\r\n",
         method, u->path, hostport,
         req_headers[0] ? req_headers : "",
-        req_headers[0] ? "\r\n" : "", strlen(req_body));
+        req_headers[0] ? "\r\n" : "", req_body_len);
     if (n < 0 || (size_t)n >= sizeof(head)) {
         net_set_detail("request too long");
         return -1;
     }
     if (net_stream_write_all(st, head, (size_t)n) != 0 ||
-        net_stream_write_all(st, req_body, strlen(req_body)) != 0) {
+        net_stream_write_all(st, req_body, req_body_len) != 0) {
         net_set_detail("request failed: %s",
                        errno ? strerror(errno) : "connection closed");
         return -1;
@@ -15883,6 +15900,7 @@ static int net_resolve_redirect(const struct net_url *u, const char *loc,
  * failure (net_detail set). */
 static int net_do_request(const char *method, const char *url,
                           const char *req_headers, const char *req_body,
+                          size_t req_body_len,
                           struct net_sink *sink, int require_200,
                           int want_headers_json, struct net_result *res)
 {
@@ -15893,6 +15911,7 @@ static int net_do_request(const char *method, const char *url,
     }
     const char *cur_method = method;
     const char *cur_body = req_body;
+    size_t cur_body_len = req_body_len;
     res->status = 0;
     for (int hop = 0; hop <= NET_MAX_REDIRECTS; hop++) {
         struct net_url u;
@@ -15914,7 +15933,8 @@ static int net_do_request(const char *method, const char *url,
                                  .pos = 0 };
         char next[4096] = "";
         int rc = net_exchange(&st, &u, cur_method, req_headers, cur_body,
-                              sink, require_200, want_headers_json, next,
+                              cur_body_len, sink, require_200,
+                              want_headers_json, next,
                               sizeof(next), res);
         int status = res->status;
         if (ssl) {
@@ -15937,6 +15957,7 @@ static int net_do_request(const char *method, const char *url,
             if (status == 301 || status == 302 || status == 303) {
                 cur_method = "GET";
                 cur_body = "";
+                cur_body_len = 0;
             }
             if (snprintf(cur, sizeof(cur), "%s", next) >=
                 (int)sizeof(cur)) {
@@ -15949,6 +15970,269 @@ static int net_do_request(const char *method, const char *url,
     }
     net_set_detail("too many redirects (over %d)", NET_MAX_REDIRECTS);
     return -1;
+}
+
+
+/* ---- staged-file transport ---------------------------------------
+ * The exec bridge caps argv/output at 64 KiB and hands JS a UTF-8
+ * string, so exact binary / large bodies cannot ride --data or
+ * stdout. They stage through files instead: JS appends base64
+ * chunks (`net stage-append <id> <b64>`), fetch sends the staged
+ * file byte-exact (`--data-file <path>`, NUL included) and can
+ * stream the response to a staged file (`--out <path>` on fetch,
+ * any status), JS reads it back in base64 chunks
+ * (`net stage-read <id> <offset> <len>`), then `stage-clear`.
+ * `net stage-read-file <percent-encoded-path> <offset> <len>`
+ * reads any file the same way — the FormData {uri} file-read
+ * path. Stage ids are [A-Za-z0-9-]{1,64}; files live in
+ * SEVYN_NET_STAGE_DIR (default /tmp/sevyn-net-stage, mode 0700,
+ * files 0600). Total staged size caps at NET_STAGE_CAP, loudly. */
+static const char *net_stage_dir(void)
+{
+    return env_or("SEVYN_NET_STAGE_DIR", "/tmp/sevyn-net-stage");
+}
+
+static int net_stage_id_valid(const char *id)
+{
+    size_t n = strlen(id);
+    if (n == 0 || n > 64)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+static int net_stage_path(const char *id, char *out, size_t cap)
+{
+    if (!net_stage_id_valid(id))
+        return -1;
+    if (snprintf(out, cap, "%s/%s.bin", net_stage_dir(), id) >=
+        (int)cap)
+        return -1;
+    return 0;
+}
+
+static int net_stage_mkdir(void)
+{
+    const char *dir = net_stage_dir();
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+static const char net_b64_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int net_b64_value(char c)
+{
+    const char *hit = strchr(net_b64_alphabet, c);
+    return hit ? (int)(hit - net_b64_alphabet) : -1;
+}
+
+/* Decode base64 into a malloc'd buffer. -1 on bad input. */
+static int net_b64_decode(const char *in, unsigned char **out,
+                          size_t *out_len)
+{
+    size_t n = strlen(in);
+    if (n % 4 != 0)
+        return -1;
+    unsigned char *buf = malloc(n / 4 * 3 + 3);
+    if (!buf)
+        return -1;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        int pad = 0;
+        if (in[i + 3] == '=')
+            pad++;
+        if (in[i + 2] == '=')
+            pad++;
+        int v[4];
+        for (int j = 0; j < 4; j++) {
+            if (j >= 4 - pad) {
+                if (in[i + j] != '=') {
+                    free(buf);
+                    return -1;
+                }
+                v[j] = 0;
+            } else {
+                v[j] = net_b64_value(in[i + j]);
+                if (v[j] < 0) {
+                    free(buf);
+                    return -1;
+                }
+            }
+        }
+        buf[o++] = (unsigned char)((v[0] << 2) | (v[1] >> 4));
+        if (pad < 2)
+            buf[o++] = (unsigned char)(((v[1] & 15) << 4) | (v[2] >> 2));
+        if (pad < 1)
+            buf[o++] = (unsigned char)(((v[2] & 3) << 6) | v[3]);
+    }
+    *out = buf;
+    *out_len = o;
+    return 0;
+}
+
+static void net_b64_print(const unsigned char *in, size_t n)
+{
+    for (size_t i = 0; i < n; i += 3) {
+        size_t left = n - i;
+        unsigned v = (unsigned)in[i] << 16;
+        if (left > 1)
+            v |= (unsigned)in[i + 1] << 8;
+        if (left > 2)
+            v |= in[i + 2];
+        putchar(net_b64_alphabet[(v >> 18) & 63]);
+        putchar(net_b64_alphabet[(v >> 12) & 63]);
+        putchar(left > 1 ? net_b64_alphabet[(v >> 6) & 63] : '=');
+        putchar(left > 2 ? net_b64_alphabet[v & 63] : '=');
+    }
+    putchar('\n');
+}
+
+static int cmd_net_stage_append(int argc, char **argv)
+{
+    if (argc != 5)
+        return usage();
+    char path[4096];
+    if (net_stage_path(argv[3], path, sizeof(path)) != 0 ||
+        net_stage_mkdir() != 0) {
+        fprintf(stderr, "error: net stage-append: bad id or dir\n");
+        return 1;
+    }
+    unsigned char *bytes = NULL;
+    size_t len = 0;
+    if (net_b64_decode(argv[4], &bytes, &len) != 0) {
+        fprintf(stderr, "error: net stage-append: bad base64\n");
+        return 1;
+    }
+    struct stat st;
+    unsigned long long have =
+        stat(path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+    if (have + len > NET_STAGE_CAP) {
+        free(bytes);
+        fprintf(stderr,
+                "error: net stage-append: staged body over %u bytes\n",
+                NET_STAGE_CAP);
+        return 1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) {
+        free(bytes);
+        fprintf(stderr, "error: net stage-append: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    size_t off = 0;
+    int rc = 0;
+    while (off < len) {
+        ssize_t w = write(fd, bytes + off, len - off);
+        if (w <= 0) {
+            rc = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    free(bytes);
+    if (rc != 0) {
+        fprintf(stderr, "error: net stage-append: write failed\n");
+        return 1;
+    }
+    printf("ok bytes=%llu\n", have + len);
+    return 0;
+}
+
+/* Print [offset, offset+len) of a file as one base64 line, plus a
+ * leading "bytes=<total>" line so the caller knows the full size
+ * (and when it has read it all). len caps at 32 KiB per call so
+ * the base64 line stays inside the 64 KiB exec bridge. */
+static int net_stage_read_path(const char *path, const char *off_s,
+                               const char *len_s)
+{
+    char *end = NULL;
+    unsigned long long off = strtoull(off_s, &end, 10);
+    if (!end || *end != '\0')
+        return usage();
+    unsigned long long want = strtoull(len_s, &end, 10);
+    if (!end || *end != '\0' || want == 0 || want > 32768)
+        return usage();
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "error: net stage-read: cannot open %s: %s\n",
+                path, strerror(errno));
+        return 1;
+    }
+    struct stat st;
+    unsigned long long total =
+        stat(path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+    if (total > NET_STAGE_CAP) {
+        fclose(f);
+        fprintf(stderr, "error: net stage-read: file over %u bytes\n",
+                NET_STAGE_CAP);
+        return 1;
+    }
+    unsigned char buf[32768];
+    size_t got = 0;
+    if (off < total) {
+        if (fseeko(f, (off_t)off, SEEK_SET) != 0) {
+            fclose(f);
+            fprintf(stderr, "error: net stage-read: seek failed\n");
+            return 1;
+        }
+        got = fread(buf, 1, (size_t)want, f);
+    }
+    fclose(f);
+    printf("bytes=%llu\n", total);
+    net_b64_print(buf, got);
+    return 0;
+}
+
+static int cmd_net_stage_read(int argc, char **argv)
+{
+    if (argc != 6)
+        return usage();
+    char path[4096];
+    if (net_stage_path(argv[3], path, sizeof(path)) != 0) {
+        fprintf(stderr, "error: net stage-read: bad id\n");
+        return 1;
+    }
+    return net_stage_read_path(path, argv[4], argv[5]);
+}
+
+static int cmd_net_stage_read_file(int argc, char **argv)
+{
+    if (argc != 6)
+        return usage();
+    /* The exec bridge splits on whitespace: the path travels
+     * percent-encoded and decodes here (file:// already stripped
+     * by the caller). */
+    static char path[4096];
+    percent_decode(path, sizeof(path), argv[3]);
+    if (path[0] != '/') {
+        fprintf(stderr,
+                "error: net stage-read-file: path must be absolute\n");
+        return 1;
+    }
+    return net_stage_read_path(path, argv[4], argv[5]);
+}
+
+static int cmd_net_stage_clear(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    char path[4096];
+    if (net_stage_path(argv[3], path, sizeof(path)) != 0) {
+        fprintf(stderr, "error: net stage-clear: bad id\n");
+        return 1;
+    }
+    unlink(path);
+    printf("ok\n");
+    return 0;
 }
 
 /* Shared argv parsing for the net fetch/download verbs.
@@ -15969,6 +16253,8 @@ struct net_args {
     char headers[4096];
     char body_dec[65536];
     const char *body;
+    size_t body_len;
+    char *body_file; /* malloc'd --data-file contents, or NULL */
 };
 
 static int net_parse_args(int argc, char **argv, const char *verb,
@@ -15980,7 +16266,12 @@ static int net_parse_args(int argc, char **argv, const char *verb,
     a->out = NULL;
     a->headers[0] = '\0';
     a->body = "";
+    a->body_len = 0;
+    a->body_file = NULL;
     const char *data = NULL;
+    const char *data_file = NULL;
+    static char data_stage_path[4096];
+    static char out_stage_path[4096];
     size_t hlen = 0;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
@@ -16017,9 +16308,27 @@ static int net_parse_args(int argc, char **argv, const char *verb,
             a->headers[hlen] = '\0';
         } else if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
             data = argv[++i];
+        } else if (strcmp(argv[i], "--data-file") == 0 &&
+                   i + 1 < argc) {
+            data_file = argv[++i];
+        } else if (strcmp(argv[i], "--data-stage") == 0 &&
+                   i + 1 < argc) {
+            if (net_stage_path(argv[++i], data_stage_path,
+                               sizeof(data_stage_path)) != 0) {
+                fprintf(stderr, "error: net %s: bad stage id\n", verb);
+                return 1;
+            }
+            data_file = data_stage_path;
+        } else if (strcmp(argv[i], "--out-stage") == 0 &&
+                   i + 1 < argc) {
+            if (net_stage_path(argv[++i], out_stage_path,
+                               sizeof(out_stage_path)) != 0 ||
+                net_stage_mkdir() != 0) {
+                fprintf(stderr, "error: net %s: bad stage id\n", verb);
+                return 1;
+            }
+            a->out = out_stage_path;
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
-            if (!need_out)
-                return usage();
             a->out = argv[++i];
         } else if (argv[i][0] != '-' && !a->url) {
             a->url = argv[i];
@@ -16037,9 +16346,49 @@ static int net_parse_args(int argc, char **argv, const char *verb,
     }
     if (!a->method)
         a->method = "GET";
+    if (data && data_file) {
+        fprintf(stderr,
+                "error: net %s: --data and --data-file conflict\n",
+                verb);
+        return 1;
+    }
     if (data) {
         percent_decode(a->body_dec, sizeof(a->body_dec), data);
         a->body = a->body_dec;
+        a->body_len = strlen(a->body_dec);
+    }
+    if (data_file) {
+        /* Exact bytes, NUL included — the staged-file path. */
+        FILE *f = fopen(data_file, "rb");
+        if (!f) {
+            fprintf(stderr, "error: net %s: cannot open --data-file "
+                            "%s: %s\n",
+                    verb, data_file, strerror(errno));
+            return 1;
+        }
+        struct stat st;
+        if (stat(data_file, &st) != 0 || st.st_size < 0 ||
+            (unsigned long long)st.st_size > NET_STAGE_CAP) {
+            fclose(f);
+            fprintf(stderr,
+                    "error: net %s: --data-file over %u bytes\n", verb,
+                    NET_STAGE_CAP);
+            return 1;
+        }
+        a->body_file = malloc((size_t)st.st_size + 1);
+        if (!a->body_file ||
+            (st.st_size > 0 &&
+             fread(a->body_file, 1, (size_t)st.st_size, f) !=
+                 (size_t)st.st_size)) {
+            fclose(f);
+            fprintf(stderr, "error: net %s: --data-file read failed\n",
+                    verb);
+            return 1;
+        }
+        fclose(f);
+        a->body_file[st.st_size] = '\0';
+        a->body = a->body_file;
+        a->body_len = (size_t)st.st_size;
     }
     return 0;
 }
@@ -16048,14 +16397,66 @@ static int net_parse_args(int argc, char **argv, const char *verb,
 static int cmd_net_fetch(int argc, char **argv)
 {
     /* sevyn net fetch --method <m> <url> [--header <Name:value>]...
-     *   [--data <body>]
-     * See net_parse_args for the argv contract. The reply shape is
-     * unchanged: "<status>\n<headers-json>\n<body>", exit 0 on any
-     * HTTP response (even 4xx/5xx — the caller decides), exit 1 on
-     * transport errors. */
+     *   [--data <body> | --data-file <path>] [--out <path>]
+     * See net_parse_args for the argv contract. Without --out the
+     * reply shape is unchanged: "<status>\n<headers-json>\n<body>"
+     * (64 KB cap, loud over it). With --out the exact response
+     * bytes stream to that file (any status, staged-file cap) and
+     * stdout is "<status>\n<headers-json>\nbytes=<n> path=<path>".
+     * Exit 0 on any HTTP response (even 4xx/5xx — the caller
+     * decides); exit 1 on transport errors. */
     struct net_args a;
     if (net_parse_args(argc, argv, "fetch", 0, 1, &a) != 0)
         return 1;
+    struct net_result res;
+    res.headers_json[0] = '\0';
+    if (a.out) {
+        char dir[4096];
+        if (ai_dirname(a.out, dir, sizeof(dir)) == 0 &&
+            strcmp(dir, "/") != 0)
+            ai_mkdir_p(dir);
+        FILE *f = fopen(a.out, "wb");
+        if (!f) {
+            fprintf(stderr, "error: net fetch: cannot write %s: %s\n",
+                    a.out, strerror(errno));
+            free(a.body_file);
+            return 1;
+        }
+        EVP_MD_CTX *md = EVP_MD_CTX_new();
+        if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+            if (md)
+                EVP_MD_CTX_free(md);
+            fclose(f);
+            unlink(a.out);
+            free(a.body_file);
+            fprintf(stderr, "error: net fetch: sha256 setup failed\n");
+            return 1;
+        }
+        struct net_file_sink fsink = { .f = f, .md = md, .bytes = 0 };
+        struct net_sink sink = { .write = net_file_write,
+                                 .ctx = &fsink };
+        int rc = net_do_request(a.method, a.url, a.headers, a.body,
+                                a.body_len, &sink, 0, 1, &res);
+        EVP_MD_CTX_free(md);
+        if (fclose(f) != 0)
+            rc = -1;
+        free(a.body_file);
+        if (rc != 0) {
+            unlink(a.out);
+            fprintf(stderr, "error: net fetch: %s\n", net_detail);
+            return 1;
+        }
+        if (fsink.bytes > NET_STAGE_CAP) {
+            unlink(a.out);
+            fprintf(stderr,
+                    "error: net fetch: response over %u bytes\n",
+                    NET_STAGE_CAP);
+            return 1;
+        }
+        printf("%d\n%s\nbytes=%llu path=%s\n", res.status,
+               res.headers_json, fsink.bytes, a.out);
+        return 0;
+    }
     /* 64 KB body cap, matching the exec bridge. A body over the cap
      * fails loudly instead of truncating silently into a
      * half-parsed JSON (see the transport header comment). */
@@ -16063,13 +16464,14 @@ static int cmd_net_fetch(int argc, char **argv)
     struct net_mem_sink mem = { .buf = body_buf, .len = 0,
                                 .cap = NET_FETCH_CAP };
     struct net_sink sink = { .write = net_mem_write, .ctx = &mem };
-    struct net_result res;
-    res.headers_json[0] = '\0';
-    if (net_do_request(a.method, a.url, a.headers, a.body, &sink, 0, 1,
+    if (net_do_request(a.method, a.url, a.headers, a.body, a.body_len,
+                       &sink, 0, 1,
                        &res) != 0) {
+        free(a.body_file);
         fprintf(stderr, "error: net fetch: %s\n", net_detail);
         return 1;
     }
+    free(a.body_file);
     body_buf[mem.len] = '\0';
     printf("%d\n%s\n%s", res.status, res.headers_json, body_buf);
     return 0;
@@ -16092,6 +16494,9 @@ static int cmd_net_download(int argc, char **argv)
     struct net_args a;
     if (net_parse_args(argc, argv, "download", 1, 0, &a) != 0)
         return 1;
+    /* a.body_file is freed on every exit below via the receipt
+     * paths; the process is one-shot, so early returns rely on
+     * exit to reclaim it. */
     /* Parent directory: create it when missing (the Store's
      * /data/store-downloads may not exist on first use). */
     char out_copy[4096];
@@ -16139,8 +16544,8 @@ static int cmd_net_download(int argc, char **argv)
     struct net_file_sink fsink = { .f = f, .md = md, .bytes = 0 };
     struct net_sink sink = { .write = net_file_write, .ctx = &fsink };
     struct net_result res;
-    int rc = net_do_request(a.method, a.url, a.headers, a.body, &sink,
-                            1, 0, &res);
+    int rc = net_do_request(a.method, a.url, a.headers, a.body,
+                            a.body_len, &sink, 1, 0, &res);
     unsigned char digest[32];
     unsigned int digest_len = 0;
     if (rc == 0 &&
@@ -22876,6 +23281,14 @@ static int cmd_net(int argc, char **argv)
     if (strcmp(argv[2], "download") == 0) {
         return cmd_net_download(argc, argv);
     }
+    if (strcmp(argv[2], "stage-append") == 0)
+        return cmd_net_stage_append(argc, argv);
+    if (strcmp(argv[2], "stage-read") == 0)
+        return cmd_net_stage_read(argc, argv);
+    if (strcmp(argv[2], "stage-read-file") == 0)
+        return cmd_net_stage_read_file(argc, argv);
+    if (strcmp(argv[2], "stage-clear") == 0)
+        return cmd_net_stage_clear(argc, argv);
     if (strcmp(argv[2], "tcp") == 0) {
         /* net tcp <host> <port>: is anything listening? A plain TCP
          * connect (no HTTP) — separates "nothing listening" from
@@ -24811,7 +25224,7 @@ static char *s4_http_get(const char *url)
     res.headers_json[0] = '\0';
     if (net_do_request("GET", url, "User-Agent: SevynOS/1.0 "
                                      "(location service)",
-                       "", &sink, 0, 0, &res) != 0)
+                       "", 0, &sink, 0, 0, &res) != 0)
         return NULL;
     if (res.status != 200)
         return NULL;
