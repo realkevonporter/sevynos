@@ -74,8 +74,40 @@ class FakeSocketServer:
 
 
 class GeoHandler(BaseHTTPRequestHandler):
+    # Push-relay stand-in: /poll drains relay_queue (drain semantics).
+    relay_queue = []
+    relay_polls = []
+
     def log_message(self, *args):
         pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode() or "{}")
+        except Exception:
+            payload = {}
+        if self.path.startswith("/poll"):
+            GeoHandler.relay_polls.append(payload)
+            notes = GeoHandler.relay_queue
+            GeoHandler.relay_queue = []
+            body = json.dumps({"ok": True, "notifications": notes})
+        elif self.path.startswith("/register"):
+            body = json.dumps({
+                "ok": True,
+                "expoPushToken": "ExponentPushToken[sevyn-test]",
+            })
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_GET(self):
         if self.path.startswith("/ip"):
@@ -159,6 +191,7 @@ def main():
         "SEVYN_LOCATION_CACHE_PATH": str(data / "location-cache.json"),
         "SEVYN_LOCATION_URL": geo_base + "/ip",
         "SEVYN_GEOCODE_URL": geo_base,
+        "SEVYN_PUSH_RELAY_URL": geo_base,
     })
 
     def run(*args):
@@ -324,13 +357,25 @@ def main():
     check("push register mints device token",
           rc == 0 and token.startswith("sevyn-push-v1.")
           and len(token) == len("sevyn-push-v1.") + 48
-          and out.get("external") is False, str(out))
+          and out.get("external") is True
+          and out.get("relay") == geo_base, str(out))
     rc, out2 = run_json("notify", "register", "--app", "tokrah")
     check("push register idempotent", out2.get("token") == token, str(out2))
     check("push store is 0600",
           oct((data / "push.jsonl").stat().st_mode)[-3:] == "600")
     rc, out = run_json("notify", "relay")
-    check("relay boundary honest", out.get("externalRelay") is False, str(out))
+    check("relay reports configured relay",
+          out.get("externalRelay") is True
+          and out.get("relay") == geo_base
+          and out.get("poll") == geo_base + "/poll", str(out))
+    env_default = dict(env)
+    env_default.pop("SEVYN_PUSH_RELAY_URL", None)
+    r = subprocess.run([str(binary), "notify", "relay"],
+                       capture_output=True, text=True, env=env_default)
+    out_default = json.loads(r.stdout.strip())
+    check("relay defaults to push.sevynos.org",
+          out_default.get("relay") == "https://push.sevynos.org",
+          str(out_default))
     rc, out = run_json("notify", "push", "--token", "sevyn-push-v1.dead",
                        "--title", "Nope")
     check("push unknown token refused", rc != 0, str(out))
@@ -349,6 +394,35 @@ def main():
           and out["events"][0]["kind"] == "remote"
           and out["events"][0]["title"] == "Remote hi"
           and out["events"][0]["dataB64"] == "eyJ4IjoyfQ==", str(out))
+    # Device relay poller: drains the relay, delivers through the
+    # same push path (banner inbox + remote event), drains once.
+    GeoHandler.relay_queue = [{
+        "id": "relay-1", "title": "Relay hi", "body": "from relay",
+        "dataB64": "eyJ4IjozMX0=",
+    }]
+    inbox_before = len(list((data / "inbox").glob("*.json")))
+    rc, out = run_json("notify", "relay-poll")
+    check("relay-poll delivers queued notification",
+          rc == 0 and out.get("delivered") == 1
+          and out.get("polled") == 1 and out.get("failed") == 0,
+          str(out))
+    check("relay-poll poll carried app + device token",
+          GeoHandler.relay_polls
+          and GeoHandler.relay_polls[-1].get("appId") == "tokrah"
+          and GeoHandler.relay_polls[-1].get("deviceToken") == token,
+          str(GeoHandler.relay_polls))
+    check("relay-poll banner landed in inbox",
+          len(list((data / "inbox").glob("*.json"))) == inbox_before + 1)
+    rc, out = run_json("notify", "events", "--app", "tokrah")
+    check("relay-poll remote event queued for app",
+          len(out.get("events", [])) == 1
+          and out["events"][0]["kind"] == "remote"
+          and out["events"][0]["title"] == "Relay hi"
+          and out["events"][0]["dataB64"] == "eyJ4IjozMX0=", str(out))
+    rc, out = run_json("notify", "relay-poll")
+    check("relay-poll drained (second poll delivers nothing)",
+          rc == 0 and out.get("delivered") == 0, str(out))
+
     run("perm", "set", "tokrah", "notifications", "0")
     rc, out = run_json("notify", "push", "--token", token, "--title", "Blocked")
     check("push refused when permission revoked", rc != 0, str(out))

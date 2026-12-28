@@ -312,6 +312,28 @@ export function AiOverlay(): React.ReactElement | null {
     };
     tickDue();
     const dueTimer = setInterval(tickDue, 15000);
+    // Push-relay tick: drain push.sevynos.org for every registered
+    // app (`sevyn notify relay-poll` -> banner + remote event queue)
+    // so remote push lands with the app closed. execAsync (off the
+    // overlay thread — a network round trip must never freeze the
+    // banner), in-flight guarded, slower than the due tick.
+    let relayPollInFlight = false;
+    const tickRelay = (): void => {
+      if (relayPollInFlight) return;
+      relayPollInFlight = true;
+      try {
+        Sevyn.execAsync("sevyn notify relay-poll")
+          .catch(() => undefined)
+          .then(() => {
+            relayPollInFlight = false;
+          });
+      } catch {
+        relayPollInFlight = false;
+        /* CLI absent in harness */
+      }
+    };
+    tickRelay();
+    const relayTimer = setInterval(tickRelay, 30000);
     Sevyn.setStatus(NOTIFICATION_KEYS.focus, notifRef.current.focus ? "on" : "off");
     const st = readCommsStatus();
     ownUserIdRef.current = st && st.loggedIn ? st.userId : null;
@@ -341,6 +363,7 @@ export function AiOverlay(): React.ReactElement | null {
       return () => {
         unsubMove();
         clearInterval(dueTimer);
+        clearInterval(relayTimer);
       };
     const unsubComms = host.subscribeComms((ev) => {
       if (!ev || typeof ev.kind !== "string") return;
@@ -403,6 +426,7 @@ export function AiOverlay(): React.ReactElement | null {
       unsubMove();
       unsubComms();
       clearInterval(dueTimer);
+      clearInterval(relayTimer);
     };
   }, []);
 

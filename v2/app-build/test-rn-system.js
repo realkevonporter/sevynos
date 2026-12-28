@@ -99,7 +99,7 @@ function makeHost() {
       }
       if (command.startsWith("sevyn settings get")) return "0\nmode=dark\n";
       if (command.startsWith("sevyn notify register"))
-        return '0\n{"ok":true,"app":"test-app","token":"sevyn-push-v1.abc","relay":"none","external":false}\n';
+        return '0\n{"ok":true,"app":"test-app","token":"sevyn-push-v1.abc","relay":"https://push.sevynos.org","external":true}\n';
       if (command.startsWith("sevyn notify request"))
         return '0\n{"ok":true,"granted":true}\n';
       if (command.startsWith("sevyn notify events"))

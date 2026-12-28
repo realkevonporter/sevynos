@@ -54,7 +54,27 @@ async function main() {
       calls.push(command);
       const reply = (code, obj) => Promise.resolve(code + "\n" + JSON.stringify(obj));
       if (command.startsWith("sevyn notify register"))
-        return reply(0, { ok: true, token: "sevyn-push-v1.xyz", relay: "none" });
+        return reply(0, {
+          ok: true,
+          token: "sevyn-push-v1.xyz",
+          relay: "https://push.sevynos.org",
+          external: true,
+        });
+      if (command.startsWith("sevyn notify push")) {
+        const title = (command.match(/--title "([^"]*)"/) || [])[1] || "";
+        const body = (command.match(/--body "([^"]*)"/) || [])[1] || "";
+        const dataB64 = (command.match(/--data-b64 "([^"]*)"/) || [])[1] || "";
+        eventQueue.push({
+          kind: "remote",
+          id: "push-1",
+          identifier: "push-1",
+          title,
+          body,
+          dataB64,
+          ts: 999,
+        });
+        return reply(0, { ok: true, app: "tokrah", id: "push-1", delivered: "device" });
+      }
       if (command.startsWith("sevyn notify permission"))
         return reply(0, { ok: true, granted: true, status: "granted" });
       if (command.startsWith("sevyn notify request"))
@@ -169,13 +189,77 @@ async function main() {
     "notify permission granted via host",
     (await N.requestPermissionsAsync()).granted === true,
   );
+  // Push relay: unreachable relay rejects loud (never a fake token);
+  // a reachable relay mints ExponentPushToken[sevyn-...] and the
+  // poller delivers queued remote notifications through
+  // `sevyn notify push` (banner + remote event -> received listener).
+  process.env.SEVYN_PUSH_RELAY_URL = "https://relay.test";
+  const relayCalls = [];
+  let relayDown = true;
+  let relayQueue = [
+    { id: "r1", title: "Remote hi", body: "from relay", data: { room: "9" } },
+  ];
+  globalThis.fetch = (url, opts) => {
+    relayCalls.push(url);
+    if (relayDown) return Promise.reject(new Error("connect refused"));
+    const payload = JSON.parse(opts.body);
+    const json = (obj) =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify(obj)),
+      });
+    if (url === "https://relay.test/register") {
+      check(
+        "relay register carries app + device token",
+        payload.appId === "tokrah" && payload.deviceToken === "sevyn-push-v1.xyz",
+        JSON.stringify(payload),
+      );
+      return json({ ok: true, expoPushToken: "ExponentPushToken[sevyn-abc123]" });
+    }
+    if (url === "https://relay.test/poll") {
+      const notifications = relayQueue;
+      relayQueue = [];
+      return json({ ok: true, notifications });
+    }
+    return Promise.resolve({ ok: false, status: 404, text: () => Promise.resolve("{}") });
+  };
   let pushRejected = false;
   try {
     await N.getExpoPushTokenAsync();
-  } catch {
-    pushRejected = true;
+  } catch (e) {
+    pushRejected = e.code === "ERR_SEVYNOS_PUSH_RELAY";
   }
-  check("expo push token still honest reject (no Expo relay)", pushRejected);
+  check("expo push token rejects loud when relay unreachable", pushRejected);
+  relayDown = false;
+  const expoToken = await N.getExpoPushTokenAsync();
+  check(
+    "expo push token from relay registration",
+    expoToken.type === "expo" && expoToken.data === "ExponentPushToken[sevyn-abc123]",
+    JSON.stringify(expoToken),
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  check(
+    "relay poll delivered via sevyn notify push",
+    calls.some((c) => c.startsWith("sevyn notify push")),
+    calls.join(" | "),
+  );
+  const relayReceived = [];
+  const relaySub = N.addNotificationReceivedListener((n) => relayReceived.push(n));
+  await new Promise((r) => setTimeout(r, 50));
+  check(
+    "relay remote notification reached received listener",
+    relayReceived.length === 1 &&
+      relayReceived[0].request.content.title === "Remote hi" &&
+      relayReceived[0].request.content.data.room === "9",
+    JSON.stringify(relayReceived),
+  );
+  relaySub.remove();
+  check(
+    "relay poll drained (second poll delivers nothing new)",
+    (await N.__sevynPollRelayOnce()) === 0,
+  );
+  delete process.env.SEVYN_PUSH_RELAY_URL;
   const deviceToken = await N.getDevicePushTokenAsync();
   check(
     "device push token from on-device registry",

@@ -761,10 +761,13 @@ function createRnComplete(deps) {
   // Registration mints/persists a per-app device token and emits
   // `register`; delivery posts the banner and queues a `remote`
   // event this module polls (peek + dedupe, so the expo shim's
-  // drain of the same queue is not stolen). Honest boundary: no
-  // external APNs/FCM relay exists yet (`sevyn notify relay`), so
-  // off-device senders cannot reach the registry by themselves —
-  // registration reports relay:"none" instead of faking a cloud.
+  // drain of the same queue is not stolen). External senders reach
+  // the registry through the Sevyn push relay (push.sevynos.org,
+  // `sevyn notify relay` reports the configured relay): the expo
+  // shim registers this device token there for an
+  // ExponentPushToken[sevyn-...], and the relay drain poll (app JS
+  // + overlay `sevyn notify relay-poll`) delivers through
+  // `sevyn notify push` into this same remote-event queue.
   const pushListeners = {};
   const scheduledLocal = new Map();
   let nextLocalId = 1;
@@ -1050,7 +1053,7 @@ function createRnComplete(deps) {
       const s = host();
       if (!s || !s.appId || !(s.execAsync || s.exec)) {
         const err = loud(
-          "PushNotificationIOS remote registration — no SevynOS host/app identity (external relay: none)",
+          "PushNotificationIOS remote registration — no SevynOS host/app identity",
         );
         emitPush("registrationError", err);
         return Promise.reject(err);

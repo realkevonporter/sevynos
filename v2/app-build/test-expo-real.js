@@ -34,5 +34,33 @@ const S = (f) => require(path.join(__dirname, "stubs", f));
   ok(S("stub-expo-device.js").deviceType === 3, "device desktop");
   ok(S("stub-expo-constants.js").default.expoConfig.slug === "test.app", "constants live");
   await assert.rejects(() => S("stub-expo-apple-authentication.js").signInAsync(), /unsupported|unavailable/i); n++;
+  // Push relay: getExpoPushTokenAsync registers the on-device token
+  // with the relay (env override) and returns its sevyn token; an
+  // unreachable relay rejects loud, never a fake token.
+  const pushCalls = [];
+  global.Sevyn.execAsync = async (cmd) => {
+    pushCalls.push(cmd);
+    if (cmd.startsWith("sevyn notify register"))
+      return '0\n{"ok":true,"token":"sevyn-push-v1.dev","relay":"https://push.sevynos.org","external":true}';
+    if (cmd.startsWith("sevyn notify push"))
+      return '0\n{"ok":true,"app":"test.app","id":"p1","delivered":"device"}';
+    return '0\n{"ok":true,"events":[]}';
+  };
+  process.env.SEVYN_PUSH_RELAY_URL = "https://relay.test";
+  const N = S("stub-expo-notifications.js");
+  global.fetch = async () => { throw new Error("down"); };
+  await assert.rejects(() => N.getExpoPushTokenAsync(), (e) => e.code === "ERR_SEVYNOS_PUSH_RELAY"); n++;
+  let relayQueue = [{ id: "r1", title: "Hi", body: "there", data: { x: 1 } }];
+  global.fetch = async (url) => {
+    const body = url.endsWith("/register")
+      ? { ok: true, expoPushToken: "ExponentPushToken[sevyn-test1]" }
+      : { ok: true, notifications: relayQueue.splice(0) };
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+  const expoToken = await N.getExpoPushTokenAsync();
+  ok(expoToken.type === "expo" && expoToken.data === "ExponentPushToken[sevyn-test1]", "expo push token from relay");
+  await new Promise((r) => setTimeout(r, 30));
+  ok(pushCalls.some((c) => c.startsWith("sevyn notify push")), "relay poll delivers via sevyn notify push");
+  delete process.env.SEVYN_PUSH_RELAY_URL;
   console.log("expo-real: " + n + " passed");
 })().catch(e => { console.error(e); process.exit(1); });
