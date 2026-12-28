@@ -723,6 +723,12 @@ jobs:
       # B1c's gate, not this job's.
       - name: Headless Fabric image probe (B1d gate)
         run: sh v2/rn/host/test-fabric-image.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Core-controls gate: Switch/ActivityIndicator/RefreshControl
+      # descriptors mount + paint, a tap toggles the Switch, a
+      # pull-scroll fires onRefresh, and Image load events +
+      # getSize/prefetch round-trip through the ImageManager.
+      - name: Headless Fabric controls probe (core controls gate)
+        run: sh v2/rn/host/test-fabric-controls.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # Gradient gate: a fabric bundle with backgroundImage cards
       # (CSS string, RN array form, corner keyword, alpha fade over
       # backgroundColor) proves JS -> vendored props -> mount ->

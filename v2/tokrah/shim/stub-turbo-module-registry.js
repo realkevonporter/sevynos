@@ -117,6 +117,74 @@ function hostModule(name) {
         return null;
       return mod;
     }
+    if (name === "ImageLoader") {
+      // Image.getSize/prefetch/queryCache (NativeImageLoaderIOS
+      // spec). The host primitives are synchronous
+      // (startImageProbe/pollImageProbe/imageCacheState over the
+      // real SevynImageManager — local decode, remote fetch +
+      // disk cache); shape them into the spec's Promises here.
+      // Polling runs on the JS thread with setTimeout, bounded:
+      // a probe that never settles rejects loudly instead of
+      // hanging the caller forever.
+      if (
+        typeof mod.startImageProbe !== "function" ||
+        typeof mod.pollImageProbe !== "function" ||
+        typeof mod.imageCacheState !== "function"
+      )
+        return null;
+      const probe = (uri) =>
+        new Promise((resolve, reject) => {
+          let id;
+          try {
+            id = mod.startImageProbe(String(uri));
+          } catch (e) {
+            reject(e);
+            return;
+          }
+          const started = Date.now();
+          const poll = () => {
+            let result;
+            try {
+              result = mod.pollImageProbe(id);
+            } catch (e) {
+              reject(e);
+              return;
+            }
+            if (result && result.state === "ok") {
+              resolve({
+                width: result.width || 0,
+                height: result.height || 0,
+              });
+            } else if (result && result.state === "error") {
+              reject(new Error(result.error || "image failed to load"));
+            } else if (Date.now() - started > 30000) {
+              reject(new Error("image probe timed out: " + uri));
+            } else {
+              setTimeout(poll, 25);
+            }
+          };
+          poll();
+        });
+      return {
+        getConstants: () => ({}),
+        getSize: (uri) => probe(uri).then(({ width, height }) => [width, height]),
+        getSizeWithHeaders: (uri, _headers) => probe(uri),
+        prefetchImage: (uri) => probe(uri).then(() => true),
+        prefetchImageWithMetadata: (uri) => probe(uri).then(() => true),
+        queryCache: (uris) => {
+          const out = {};
+          for (const uri of uris || []) {
+            try {
+              const state = mod.imageCacheState(String(uri));
+              if (state) out[uri] = state;
+            } catch {
+              // One bad URI must not fail the whole query.
+            }
+          }
+          return Promise.resolve(out);
+        },
+      };
+    }
     return null;
   } catch {
     return null;

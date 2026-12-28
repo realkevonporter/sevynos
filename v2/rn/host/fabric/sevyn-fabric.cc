@@ -30,6 +30,8 @@
 #include "sevyn-fabric.h"
 
 #include <atomic>
+#include <filesystem>
+#include <mutex>
 #include <cmath>
 #include <queue>
 #include <unordered_map>
@@ -61,6 +63,7 @@
 #include <react/renderer/components/view/ViewProps.h>
 #include <react/renderer/core/EventDispatcher.h>
 #include <react/renderer/core/ReactEventPriority.h>
+#include <react/renderer/imagemanager/ImageResponseObserver.h>
 #include <react/renderer/mounting/ShadowTree.h>
 #include <react/renderer/mounting/ShadowTreeRegistry.h>
 #include <react/renderer/runtimescheduler/RuntimeScheduler.h>
@@ -80,6 +83,7 @@
 #include "sevyn-frame-clock.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
+#include "sevyn-controls.h"
 #include "sevyn-game-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-modal.h"
@@ -140,6 +144,16 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   // Engine slice 2: the native game surface descriptor (name
   // "SevynGameView" — JS uiViewClassName == registry name).
   providerRegistry.add(concreteComponentDescriptorProvider<SevynGameComponentDescriptor>());
+  // Core controls (Switch / ActivityIndicator / RefreshControl):
+  // the vendored JS specs are interfaceOnly, so SevynOS owns these
+  // descriptors (sevyn-controls.h). iOS names are what Metro's
+  // ios-platform bundles render; the Android aliases resolve the
+  // same paint/interaction for an android-platform bundle.
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynSwitchComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynAndroidSwitchComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynActivityIndicatorComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynPullToRefreshComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynAndroidSwipeRefreshComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -257,6 +271,58 @@ bool findPathToTag(
 
 } // namespace
 
+// ImageLoader probe state (getSize/prefetch): one in-flight
+// requestImage whose observer records the verdict here. The JS
+// stub registry polls it on the JS thread (pollImageProbe) and
+// settles the spec Promise there — a JS function is never called
+// from the manager's fetch thread, and no jsi value crosses
+// threads. The coordinator is retained so the request lives
+// until the poll collects it.
+struct ImageProbeState {
+  std::mutex mutex;
+  int state = 0; // 0 pending, 1 ok, 2 error
+  int width = 0;
+  int height = 0;
+  std::string error;
+  std::shared_ptr<
+      const facebook::react::ImageResponseObserverCoordinator>
+      coordinator;
+};
+
+class ImageProbeObserver final
+    : public facebook::react::ImageResponseObserver {
+ public:
+  explicit ImageProbeObserver(std::shared_ptr<ImageProbeState> probe)
+      : probe_(std::move(probe)) {}
+  void didReceiveProgress(float, int64_t, int64_t) const override {}
+  void didReceiveImage(
+      const facebook::react::ImageResponse& response) const override {
+    std::lock_guard<std::mutex> lock(probe_->mutex);
+    if (probe_->state != 0)
+      return;
+    probe_->state = 1;
+    if (auto metadata = std::static_pointer_cast<SevynImageMetadata>(
+            response.getMetadata())) {
+      probe_->width = metadata->width;
+      probe_->height = metadata->height;
+    }
+  }
+  void didReceiveFailure(
+      const facebook::react::ImageLoadError& error) const override {
+    std::lock_guard<std::mutex> lock(probe_->mutex);
+    if (probe_->state != 0)
+      return;
+    probe_->state = 2;
+    probe_->error = "image failed to load";
+    if (auto text =
+            std::static_pointer_cast<std::string>(error.getError()))
+      probe_->error = *text;
+  }
+
+ private:
+  std::shared_ptr<ImageProbeState> probe_;
+};
+
 struct FabricRuntime::Impl {
   // Destruction order is reverse declaration. The Scheduler must die
   // before the RuntimeScheduler (the EventBeat holds a reference to
@@ -271,6 +337,10 @@ struct FabricRuntime::Impl {
   // the runtime; the ContextContainer holds a second shared_ptr to
   // it under ImageManagerKey).
   std::shared_ptr<SevynImageManager> imageManager;
+  // ImageLoader probes (getSize/prefetch), by id; JS-thread only
+  // bookkeeping (the verdict inside each probe is mutex-guarded).
+  std::unordered_map<int, std::shared_ptr<ImageProbeState>> imageProbes;
+  int nextImageProbeId = 1;
   // W6: the TextInput editing sessions (owned here; the delegate's
   // mount holds a second shared_ptr so it can render from them, and
   // the delegate's command handler routes JS commands back here).
@@ -1452,6 +1522,22 @@ FabricRuntime::FabricRuntime(
               command == "scrollTo" || command == "scrollToEnd" ||
               command == "flashScrollIndicators")
             handleScrollCommand(*impl, tag, command, args);
+          else if (
+              command == "setValue" || command == "setNativeValue" ||
+              command == "setNativeRefreshing") {
+            // Core controls: JS's controlled-value correction
+            // (Switch setValue after a rejected onChange,
+            // RefreshControl setNativeRefreshing). Args[0] is the
+            // boolean; anything else is dropped, never guessed.
+            bool flag = args.isArray() && args.size() >= 1 &&
+                dynamicAsBool(args[0], false);
+            if (impl->delegate) {
+              if (command == "setNativeRefreshing")
+                impl->delegate->setNativeRefreshing(tag, flag);
+              else
+                impl->delegate->setSwitchNativeValue(tag, flag);
+            }
+          }
           else
             handleTextInputCommand(*impl, tag, command, args);
         } catch (const std::exception& e) {
@@ -1560,6 +1646,7 @@ void FabricRuntime::induceBeat() {
   if (impl_ && impl_->delegate) {
     impl_->delegate->tickScrollEvents();
     impl_->delegate->tickModals();
+    impl_->delegate->tickControls();
   }
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
@@ -1856,6 +1943,122 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
         });
     logLine("SEVYN_FABRIC SevynMaps TurboModule created");
     return facebook::jsi::Value(runtime, std::move(maps));
+  }
+
+  if (name == "ImageLoader") {
+    // Image.getSize/prefetch/queryCache (NativeImageLoaderIOS
+    // spec, TurboModuleRegistry.getEnforcing('ImageLoader')).
+    // Synchronous primitives shaped into the spec's Promises by
+    // the stub registry (the Clipboard pattern): startImageProbe
+    // runs the real SevynImageManager request (local decode sync,
+    // remote fetch + disk cache async — a prefetch warms the same
+    // cache the mount paints from), pollImageProbe collects the
+    // verdict on the JS thread, imageCacheState answers
+    // queryCache from the memory/disk caches.
+    namespace jsi = facebook::jsi;
+    jsi::Object loader(runtime);
+    auto setMethod = [&](const char* method, int arity,
+                         jsi::HostFunctionType fn) {
+      loader.setProperty(
+          runtime, method,
+          jsi::Function::createFromHostFunction(
+              runtime, jsi::PropNameID::forAscii(runtime, method), arity,
+              std::move(fn)));
+    };
+    setMethod(
+        "startImageProbe", 1,
+        [impl = impl_.get()](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          std::string uri = count >= 1 && args[0].isString()
+              ? args[0].asString(rt).utf8(rt)
+              : "";
+          auto probe = std::make_shared<ImageProbeState>();
+          int id = impl->nextImageProbeId++;
+          impl->imageProbes[id] = probe;
+          if (uri.empty() || impl->imageManager == nullptr) {
+            std::lock_guard<std::mutex> lock(probe->mutex);
+            probe->state = 2;
+            probe->error = uri.empty() ? "no image source"
+                                       : "image manager unavailable";
+            return jsi::Value(id);
+          }
+          if (SevynImageManager::isLiveSource(uri)) {
+            std::lock_guard<std::mutex> lock(probe->mutex);
+            probe->state = 1; // live SHM source: available, 0x0
+            return jsi::Value(id);
+          }
+          facebook::react::ImageSource source;
+          source.type = SevynImageManager::isRemoteSource(uri)
+              ? facebook::react::ImageSource::Type::Remote
+              : facebook::react::ImageSource::Type::Local;
+          source.uri = uri;
+          auto request = impl->imageManager->requestImage(source, 1);
+          probe->coordinator = request.getSharedObserverCoordinator();
+          probe->coordinator->addObserver(
+              std::make_shared<ImageProbeObserver>(probe));
+          logLine(
+              "SEVYN_FABRIC ImageLoader probe id=%d uri=%s", id,
+              uri.c_str());
+          return jsi::Value(id);
+        });
+    setMethod(
+        "pollImageProbe", 1,
+        [impl = impl_.get()](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          int id = count >= 1 && args[0].isNumber()
+              ? (int)args[0].asNumber()
+              : 0;
+          jsi::Object out(rt);
+          auto it = impl->imageProbes.find(id);
+          if (it == impl->imageProbes.end()) {
+            out.setProperty(rt, "state", "error");
+            out.setProperty(rt, "error", "unknown image probe");
+            return jsi::Value(rt, std::move(out));
+          }
+          int state = 0, width = 0, height = 0;
+          std::string error;
+          {
+            std::lock_guard<std::mutex> lock(it->second->mutex);
+            state = it->second->state;
+            width = it->second->width;
+            height = it->second->height;
+            error = it->second->error;
+          }
+          if (state != 0)
+            impl->imageProbes.erase(it); // collected: free the request
+          out.setProperty(
+              rt, "state",
+              state == 1 ? "ok" : state == 2 ? "error" : "pending");
+          out.setProperty(rt, "width", (double)width);
+          out.setProperty(rt, "height", (double)height);
+          out.setProperty(rt, "error", error.c_str());
+          return jsi::Value(rt, std::move(out));
+        });
+    setMethod(
+        "imageCacheState", 1,
+        [impl = impl_.get()](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          std::string uri = count >= 1 && args[0].isString()
+              ? args[0].asString(rt).utf8(rt)
+              : "";
+          if (impl->imageManager != nullptr &&
+              impl->imageManager->cachedImage(uri) != nullptr)
+            return jsi::Value(rt, jsi::String::createFromUtf8(rt, "memory"));
+          if (SevynImageManager::isRemoteSource(uri)) {
+            std::string cachePath =
+                SevynImageManager::remoteCachePath(uri);
+            std::error_code ec;
+            if (!cachePath.empty() &&
+                std::filesystem::exists(cachePath, ec))
+              return jsi::Value(rt, jsi::String::createFromUtf8(rt, "disk"));
+          }
+          return jsi::Value(rt, jsi::String::createFromUtf8(rt, ""));
+        });
+    logLine("SEVYN_FABRIC ImageLoader TurboModule created");
+    return facebook::jsi::Value(runtime, std::move(loader));
   }
   return facebook::jsi::Value::undefined();
 }
@@ -2297,7 +2500,8 @@ void FabricRuntime::dispatchPointer(
     impl_->pointerCaptureTag = target->getTag();
     impl_->dragScrollSuppressed =
         pathHasAdjustable(root, target->getTag()) ||
-        isTextInputComponentName(target->getComponentName());
+        isTextInputComponentName(target->getComponentName()) ||
+        isSwitchComponentName(target->getComponentName());
   } else if (move && impl_->dragActive && leftHeld) {
     double stepX = x - impl_->dragLastX;
     double stepY = y - impl_->dragLastY;
@@ -2434,6 +2638,20 @@ void FabricRuntime::dispatchPointer(
       touchEmitter->onTouchEnd(touchEvent);
     else
       touchEmitter->onTouchMove(touchEvent);
+  }
+  // Core controls: a tap (down/up on the same Switch, no drag
+  // scroll, within 10px) toggles it — the native value flips and
+  // onChange fires through the node's emitter, after the touch
+  // stream above so the JS responder settles first, as on iOS.
+  // A disabled switch's switchTap is a no-op.
+  if (leftUp && impl_->delegate &&
+      impl_->pointerCaptureTag == target->getTag() &&
+      !impl_->dragScrolling &&
+      isSwitchComponentName(target->getComponentName())) {
+    double movedX = x - impl_->dragAnchorX;
+    double movedY = y - impl_->dragAnchorY;
+    if (movedX * movedX + movedY * movedY <= 100.0)
+      impl_->delegate->switchTap(target->getTag());
   }
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,

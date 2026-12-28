@@ -1,0 +1,8 @@
+{
+  "color": "#5B5BD6",
+  "glyph": "C",
+  "id": "rn-fabric-controls",
+  "name": "Fabric Controls",
+  "renderer": "fabric",
+  "version": "1.0.0"
+}

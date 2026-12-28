@@ -240,6 +240,43 @@ async function main() {
     globalThis.Sevyn = sevyn;
   });
 
+  // --- ImageLoader: host probe primitives shaped into the spec --------
+  await checkAsync(
+    "ImageLoader getSize/prefetch/queryCache over host probe",
+    async () => {
+      let polls = 0;
+      globalThis.Sevyn = {
+        getTurboModule: (name) =>
+          name === "ImageLoader"
+            ? {
+                startImageProbe: (uri) => (uri.includes("bad") ? 2 : 1),
+                pollImageProbe: (id) => {
+                  polls++;
+                  if (id === 2) return { state: "error", error: "decode failed" };
+                  return polls < 2
+                    ? { state: "pending" }
+                    : { state: "ok", width: 64, height: 48 };
+                },
+                imageCacheState: (uri) => (uri.includes("cached") ? "disk" : ""),
+              }
+            : undefined,
+      };
+      const loader = registry.getEnforcing("ImageLoader");
+      assert.deepEqual(await loader.getSize("file:///a.png"), [64, 48]);
+      assert.deepEqual(await loader.getSizeWithHeaders("file:///a.png", {}), {
+        width: 64,
+        height: 48,
+      });
+      assert.equal(await loader.prefetchImage("https://x.test/a.png"), true);
+      await assert.rejects(() => loader.getSize("file:///bad.png"), /decode failed/);
+      assert.deepEqual(
+        await loader.queryCache(["https://x.test/cached.png", "file:///a.png"]),
+        { "https://x.test/cached.png": "disk" },
+      );
+      globalThis.Sevyn = sevyn;
+    },
+  );
+
   // --- without a host: loud unsupported, never fake success (P0) --------
   delete globalThis.Sevyn;
   await checkAsync("no host: Clipboard rejects loudly, never fake success", async () => {
