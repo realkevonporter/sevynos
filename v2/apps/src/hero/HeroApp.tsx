@@ -12,6 +12,7 @@ import { Pressable, Text, useWindowDimensions, View } from "react-native";
 import { SevynGameView } from "sevyn-game-view";
 import {
   modelAssetPath,
+  renderQualityForTier,
   surfaceLabel,
   type MeshInstance,
 } from "@sevynos/game-engine";
@@ -30,10 +31,13 @@ import {
   cinematicFrame,
   fighterPose,
   clothSway,
+  heroDrsTargetMs,
+  heroPerfLabel,
   newHero,
+  nextHeroRenderScale,
   ragdollBlend,
   restartHero,
-  stepHero,
+  stepHeroSubsteps,
   type HeroInput,
   type HeroState,
 } from "./hero";
@@ -47,6 +51,13 @@ export function HeroApp(): React.ReactElement {
   const keysRef = React.useRef<Set<number>>(new Set());
   const prevPadRef = React.useRef<boolean[]>([]);
   const staticSentRef = React.useRef(false);
+  const layoutRef = React.useRef<{ x: number; y: number } | null>(null);
+  const presentRef = React.useRef("shm");
+  const presentRectRef = React.useRef("");
+  const scaleRef = React.useRef(1);
+  const emaRef = React.useRef(0);
+  const targetRef = React.useRef(33.3);
+  const [perfText, setPerfText] = React.useState("Perf: measuring…");
   const [, setFrame] = React.useState(0);
   const [surface, setSurface] = React.useState("Present: probing sevyn-gamed…");
   const [worldText, setWorldText] = React.useState("world: probing daemon…");
@@ -70,12 +81,38 @@ export function HeroApp(): React.ReactElement {
   }, []);
 
   React.useEffect(() => {
+    try {
+      const parsed = JSON.parse(Sevyn.getDisplayStatus()) as {
+        outputs?: Array<Record<string, unknown>>;
+      };
+      const out =
+        parsed.outputs?.find((o) => o.primary === true && o.enabled !== false) ??
+        parsed.outputs?.find((o) => o.enabled !== false) ??
+        parsed.outputs?.[0];
+      const mhz =
+        typeof out?.refresh_mhz === "number" && out.refresh_mhz > 0
+          ? out.refresh_mhz
+          : null;
+      targetRef.current = heroDrsTargetMs(mhz);
+    } catch {
+      targetRef.current = heroDrsTargetMs(null);
+    }
+    return () => {
+      try {
+        Sevyn.gamePresent(JSON.stringify({ action: "stop" }));
+      } catch {
+        // SHM path: nothing adopted.
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
     let last = Date.now();
     let tickCount = 0;
     const tick = () => {
       const now = Date.now();
-      const dt = Math.min(0.05, (now - last) / 1000);
+      const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
       tickCount++;
       const state = stateRef.current;
@@ -114,11 +151,50 @@ export function HeroApp(): React.ReactElement {
         // Keyboard/touch still play.
       }
       if (state.phase === "defeat" && input.skipIntro) restartHero(state);
-      stepHero(state, input, dt);
+      stepHeroSubsteps(state, input, dt);
       // Render via sevyn-gamed.
       try {
-        const w = Math.max(320, Math.floor(width));
-        const h = Math.max(240, Math.floor(height));
+        // Direct present (Genesis swapchain adoption) with
+        // labeled SHM fallback, mirroring Underground.
+        const layout = layoutRef.current;
+        if (layout) {
+          const rect = {
+            x: Math.round(layout.x),
+            y: Math.round(layout.y),
+            w: Math.round(width),
+            h: Math.round(height),
+          };
+          const rectKey = JSON.stringify(rect);
+          if (rectKey !== presentRectRef.current) {
+            const first = presentRectRef.current === "";
+            presentRectRef.current = rectKey;
+            try {
+              const pr = Sevyn.gamePresent(
+                JSON.stringify(
+                  first || presentRef.current !== "direct"
+                    ? { action: "start", rect }
+                    : { action: "move", rect, sizeChanged: true },
+                ),
+              );
+              presentRef.current = pr.ok ? "direct" : "shm";
+              if (!pr.ok) {
+                setSurface(
+                  "Present: SHM fallback — " +
+                    (pr.error ?? "direct present unavailable"),
+                );
+              }
+            } catch (e) {
+              presentRef.current = "shm";
+              setSurface(
+                "Present: SHM fallback — " +
+                  (e instanceof Error ? e.message : String(e)),
+              );
+            }
+          }
+        }
+        const scale = scaleRef.current;
+        const w = Math.max(160, Math.floor(width * scale));
+        const h = Math.max(120, Math.floor(height * scale));
         const cine = state.phase === "intro"
           ? blendCinematic(cinematicFrame(state.introTime), state.introBlend)
           : null;
@@ -212,6 +288,12 @@ export function HeroApp(): React.ReactElement {
             spots: [],
             shadowCenter: [0, 0, 0],
             shadowRadius: 24,
+            quality: renderQualityForTier(1),
+            adaptive: {
+              enabled: true,
+              targetMs: targetRef.current,
+              drs: true,
+            },
             exposure: 1.12,
             fog: { color: [0.05, 0.07, 0.14], density: 0.006 },
             time: state.time,
@@ -230,7 +312,32 @@ export function HeroApp(): React.ReactElement {
               },
           STATIC_ID,
         );
+        const renderStart = Date.now();
         const reply = Sevyn.gameRender(SURFACE_ID, payload);
+        const roundtrip = Math.max(1, Date.now() - renderStart);
+        emaRef.current =
+          emaRef.current === 0
+            ? roundtrip
+            : emaRef.current * 0.85 + roundtrip * 0.15;
+        if (tickCount % 15 === 0) {
+          scaleRef.current = nextHeroRenderScale(
+            scaleRef.current,
+            emaRef.current,
+            targetRef.current,
+          );
+        }
+        if (tickCount % 30 === 1) {
+          setPerfText(
+            heroPerfLabel({
+              emaMs: emaRef.current,
+              scale: scaleRef.current,
+              w,
+              h,
+              software: reply.software,
+              present: presentRef.current,
+            }),
+          );
+        }
         if (tickCount % 120 === 1) setWorldText(worldLabel(reply));
         if (reply.ok) {
           staticSentRef.current = true;
@@ -241,8 +348,13 @@ export function HeroApp(): React.ReactElement {
                 (reply.device ? " · " + reply.device : ""),
             );
           }
+        } else if ((reply as { code?: string }).code === "game-restarting") {
+          staticSentRef.current = false;
+          presentRectRef.current = "";
+          setSurface("Present: restarting sevyn-gamed…");
         } else {
           staticSentRef.current = false;
+          presentRectRef.current = "";
           setSurface("Present: unavailable — " + surfaceLabel(reply));
         }
       } catch (e) {
@@ -255,7 +367,7 @@ export function HeroApp(): React.ReactElement {
             }),
         );
       }
-      setFrame((f) => f + 1);
+      if (tickCount % 2 === 0) setFrame((f) => f + 1);
       timer = setTimeout(tick, 16);
     };
     timer = setTimeout(tick, 16);
@@ -270,7 +382,15 @@ export function HeroApp(): React.ReactElement {
   const hp = Math.max(0, state.player.health / state.player.maxHealth);
   const stamina = Math.max(0, state.player.stamina / 100);
   return (
-    <View style={{ flex: 1, backgroundColor: "#070b16" }}>
+    <View
+      style={{ flex: 1, backgroundColor: "#070b16" }}
+      onLayout={(e) => {
+        layoutRef.current = {
+          x: e.nativeEvent.layout.x,
+          y: e.nativeEvent.layout.y,
+        };
+      }}
+    >
       <SevynGameView surfaceId={SURFACE_ID} style={{ flex: 1 }} />
       {bar > 0 ? (
         <>
@@ -376,7 +496,7 @@ export function HeroApp(): React.ReactElement {
           </Text>
         ) : null}
         <Text style={{ fontSize: 10, color: "#94a3b8", marginTop: 4 }}>
-          Proof build: procedural fighters/poses, archetype AI (feints/parries/poise), root-motion strikes. {surface} · {worldText}
+          Proof build: procedural fighters/poses, archetype AI (feints/parries/poise), root-motion strikes. {surface} · {worldText} · {perfText}
         </Text>
         {state.phase === "defeat" ? (
           <Pressable
