@@ -83,14 +83,17 @@
 #include <string>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <react/renderer/attributedstring/AttributedString.h>
 #include <react/renderer/graphics/Point.h>
 #include <react/renderer/graphics/Size.h>
+#include <react/renderer/imagemanager/ImageResponseObserverCoordinator.h>
 #include <react/renderer/mounting/ShadowViewMutation.h>
 
 #include "common.h"
+#include "sevyn-controls.h"
 #include "sevyn-map-view.h"
 #include "sevyn-web-view.h"
 #include "sevyn-text-input.h"
@@ -267,6 +270,26 @@ class SevynMount {
   // modal. True when a modal consumed the key.
   bool requestCloseTopModal();
   bool hasPresentingModal() const;
+
+  // Core controls (sevyn-controls.h). A tap on a Switch: flips
+  // the native value and fires onChange {value, target} through
+  // the node's emitter (the controlled JS value wins back via
+  // the setValue command when JS rejects the change, exactly as
+  // on iOS). False when the tag is not a Switch or it is
+  // disabled. Runs on the JS thread (pointer dispatch).
+  bool switchTap(facebook::react::Tag tag);
+  // setValue / setNativeValue command: set the native value
+  // without firing onChange. True when the tag is a Switch.
+  bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
+  // setNativeRefreshing command: set the native refreshing flag
+  // without firing onRefresh. True when the tag is a
+  // RefreshControl.
+  bool setNativeRefreshing(facebook::react::Tag tag, bool refreshing);
+  // Spinner cadence: true (throttled to ~12fps) while an
+  // animating ActivityIndicator or a refreshing RefreshControl
+  // is mounted, so the delegate re-presents and the dots advance.
+  // Called from the host tick (induceBeat).
+  bool tickControls();
 
  private:
   struct MountedView {
@@ -515,6 +538,69 @@ class SevynMount {
       float offsetX,
       float offsetY,
       sevyn::Affine inheritedTransform = sevyn::Affine{}) const;
+
+  // Core-control native state (sevyn-controls.h): the platform
+  // side of the controlled components. A tap flips the switch's
+  // native value before JS round-trips; a props value CHANGE
+  // clears the native override (JS is the source of truth when it
+  // actually changes the prop), an unchanged re-render keeps it
+  // (the setValue command is JS's rejection path). Same shape
+  // for the refresh control's native refreshing flag, which a
+  // pull sets before onRefresh round-trips.
+  struct SwitchState {
+    bool nativeValue = false;
+    bool hasNative = false;
+    bool lastPropsValue = false;
+    bool hasProps = false;
+  };
+  std::unordered_map<facebook::react::Tag, SwitchState> switchStates_;
+  struct RefreshState {
+    bool nativeRefreshing = false;
+    bool hasNative = false;
+    bool lastPropsRefreshing = false;
+    bool hasProps = false;
+  };
+  std::unordered_map<facebook::react::Tag, RefreshState> refreshStates_;
+  // Pull-to-refresh accumulation per ScrollView tag: overscroll
+  // distance past the top (px) in the current burst. At 64 the
+  // refresh fires once and the accumulation resets.
+  std::unordered_map<facebook::react::Tag, float> refreshPull_;
+  // Image load events: the coordinator already observed per tag,
+  // so a re-render with the same request never re-fires
+  // onLoadStart; a new source (new coordinator) starts a new
+  // load cycle. The observer itself is held by the coordinator.
+  std::unordered_map<
+      facebook::react::Tag,
+      std::shared_ptr<const facebook::react::ImageResponseObserverCoordinator>>
+      imageLoadCoordinators_;
+  std::chrono::steady_clock::time_point lastControlTick_{};
+  // ActivityIndicator tags already logged at mount (paint runs
+  // per tick while spinning; the mount line fires once).
+  std::unordered_set<facebook::react::Tag> activityLogged_;
+  // Sync control native state from a Create/Update's props, and
+  // attach the image load observer for a new Image source.
+  void syncControlProps(const facebook::react::ShadowView& view);
+  void syncImageLoad(const facebook::react::ShadowView& view);
+  bool switchEffectiveValue(
+      facebook::react::Tag tag, const SevynControlProps& props) const;
+  bool refreshEffective(
+      facebook::react::Tag tag, const SevynControlProps& props) const;
+  // The RefreshControl governing a ScrollView: a PullToRefreshView
+  // child (iOS shape) or an AndroidSwipeRefreshLayout parent.
+  // 0 when the ScrollView has none.
+  facebook::react::Tag refreshControlForScroll(
+      facebook::react::Tag scrollTag) const;
+  facebook::react::Tag parentTagOf(facebook::react::Tag tag) const;
+  // Paint the refresh header (spinner + title) over a
+  // ScrollView's top edge when its control is refreshing or a
+  // pull is in progress. Called inside the ScrollView clip,
+  // after its children.
+  void emitRefreshHeader(
+      facebook::react::Tag scrollTag,
+      float absX,
+      float absY,
+      float width,
+      std::vector<sevyn::DrawOp>& ops) const;
 
   std::unordered_map<facebook::react::Tag, MountedView> views_;
   // W5: per-tag animated overrides (see setAnimatedOverride). Applied

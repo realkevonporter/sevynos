@@ -232,6 +232,30 @@ void SevynSchedulerDelegate::tickScrollEvents() {
   if (mount_)
     mount_->tickScrollEvents();
 }
+bool SevynSchedulerDelegate::switchTap(facebook::react::Tag tag) {
+  if (!mount_ || !mount_->switchTap(tag))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::setSwitchNativeValue(
+    facebook::react::Tag tag, bool value) {
+  if (!mount_ || !mount_->setSwitchNativeValue(tag, value))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::setNativeRefreshing(
+    facebook::react::Tag tag, bool refreshing) {
+  if (!mount_ || !mount_->setNativeRefreshing(tag, refreshing))
+    return false;
+  represent();
+  return true;
+}
+void SevynSchedulerDelegate::tickControls() {
+  if (mount_ && mount_->tickControls())
+    represent();
+}
 
 facebook::react::Tag SevynSchedulerDelegate::hitTest(float x, float y) const {
   if (!mount_)

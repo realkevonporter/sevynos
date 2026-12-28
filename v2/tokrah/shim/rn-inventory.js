@@ -23,7 +23,7 @@ const RN_EXPORTS = {
   ActivityIndicator: {
     status: "partial",
     limits:
-      "P1 S/R: animated 8-dot spinner, size/color/animating/hidesWhenStopped; Fabric descriptor not built (empty box there)",
+      "P1 S/R + Fabric descriptor (ActivityIndicatorView): animated 8-dot spinner, size/color/animating/hidesWhenStopped on both paths",
   },
   Alert: {
     status: "partial",
@@ -115,7 +115,7 @@ const RN_EXPORTS = {
   Image: {
     status: "partial",
     limits:
-      "P1 S/R load events via host Sevyn.imageInfo decode probe (onLoadStart/onLoad/onError/onLoadEnd, defaultSource, getSize/prefetch); remote/data do not paint in reconciler (onError), numeric Metro assets do not paint; Fabric paints remote via disk cache but emits no load events yet; tintColor/blurRadius painted CPU+GPU (R+F)",
+      "P1 S/R load events via host Sevyn.imageInfo decode probe (defaultSource); Fabric load events via ImageManager observer (onLoadStart/onLoad natural size/onError/onLoadEnd, live SHM sources fire no load cycle) + remote paint via disk cache; remote/data do not paint in reconciler (onError), numeric Metro assets do not paint; tintColor/blurRadius painted CPU+GPU (R+F)",
   },
   ImageBackground: {
     status: "partial",
@@ -220,7 +220,7 @@ const RN_EXPORTS = {
   RefreshControl: {
     status: "partial",
     limits:
-      "P1 S/R: ScrollView pull-past-64 fires onRefresh once, header spinner/title; Fabric descriptor not built, no drag physics",
+      "P1 S/R + Fabric descriptor (PullToRefreshView/AndroidSwipeRefreshLayout): ScrollView pull-past-64 fires onRefresh once, header spinner/title, setNativeRefreshing; no drag physics/bounce",
   },
   RootTagContext: {
     status: "real",
@@ -260,7 +260,7 @@ const RN_EXPORTS = {
   Switch: {
     status: "partial",
     limits:
-      "P1 S/R: value/disabled/trackColor/thumbColor/onValueChange/onChange; Fabric descriptor not built",
+      "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor, tap toggles + onChange {value,target}, setValue correction; no drag-to-toggle",
   },
   Systrace: {
     status: "partial",
@@ -480,7 +480,7 @@ const TURBO_SPECS = {
   ImageLoader: {
     status: "partial",
     limits:
-      "P1: host Sevyn.imageInfo decode probe backs Image load events/getSize/prefetch in S/R; Fabric ImageManager decodes/fetches but emits no load events",
+      "P1: S/R host Sevyn.imageInfo probe; Fabric ImageLoader TurboModule over SevynImageManager (getSize/getSizeWithHeaders/prefetchImage/queryCache, remote fetch warms disk cache; headers ignored)",
   },
   ImageStoreManager: {
     status: "loud-unsupported",

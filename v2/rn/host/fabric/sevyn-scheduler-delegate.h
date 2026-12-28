@@ -98,6 +98,13 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // onScrollEndDrag/onMomentumScrollEnd for bursts idle >120ms.
   // Called on the host tick before the event beat flushes.
   void tickScrollEvents();
+  // Core controls: switch tap / native-value commands (mount
+  // state + emitter), re-presenting when paint changed; spinner
+  // cadence tick (ActivityIndicator / refreshing header).
+  bool switchTap(facebook::react::Tag tag);
+  bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
+  bool setNativeRefreshing(facebook::react::Tag tag, bool refreshing);
+  void tickControls();
   // Native Modal: advance animations, re-present on change.
   void tickModals();
   bool requestCloseTopModal();
