@@ -223,9 +223,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   RefreshControl: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1 S/R + Fabric descriptor (PullToRefreshView/AndroidSwipeRefreshLayout): ScrollView pull-past-64 fires onRefresh once, header spinner/title, setNativeRefreshing; no drag physics/bounce",
+      "P1 S/R + Fabric descriptor (PullToRefreshView/AndroidSwipeRefreshLayout): pull-past-64 fires onRefresh once, rubber-band resistance past threshold, release spring, refreshing header hold then spring closed, header spinner/title, setNativeRefreshing",
   },
   RootTagContext: {
     status: "real",
@@ -238,7 +238,8 @@ const RN_EXPORTS = {
   },
   ScrollView: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "paging/snapToInterval/snapToOffsets + momentum physics (burst velocity, decelerationRate projection, snap glide, edge bounce) in R and Fabric; semantic probes in conformance tests",
   },
   SectionList: {
     status: "real",
@@ -263,9 +264,9 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   Switch: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor, tap toggles + onChange {value,target}, setValue correction; no drag-to-toggle",
+      "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor, tap and drag-to-toggle (midpoint/flick settle, fires once on change) + onChange {value,target}, setValue correction",
   },
   Systrace: {
     status: "partial",
@@ -275,7 +276,7 @@ const RN_EXPORTS = {
   Text: {
     status: "partial",
     limits:
-      "P1 nested runs paint per-run (inherited font props, decoration rects) + textAlign center/right/justify in R and Fabric Paragraph; italic/oblique synthetic-oblique host shear (R + Fabric), inline View/Image boxes in paragraph line (R; Fabric attachment zero-size)",
+      "P1 nested runs paint per-run (inherited font props, decoration rects) + textAlign center/right/justify in R and Fabric Paragraph; italic/oblique synthetic-oblique host shear (R + Fabric), inline View/Image attachment boxes in paragraph line (R + Fabric, wrap/clip/alignment)",
   },
   TextInput: {
     status: "real",

@@ -58,6 +58,26 @@ function App(): React.ReactElement {
         }}
       />
       <Text>Switch: {switchValue ? "on" : "off"}</Text>
+      <Text>
+        Before{" "}
+        <View
+          style={{ width: 24, height: 24, backgroundColor: "#ff0000" }}
+          onLayout={(event) => {
+            const layout = event.nativeEvent.layout;
+            log(
+              "inline layout x=" +
+                Math.round(layout.x) +
+                " y=" +
+                Math.round(layout.y) +
+                " w=" +
+                Math.round(layout.width) +
+                " h=" +
+                Math.round(layout.height),
+            );
+          }}
+        />{" "}
+        after
+      </Text>
       <ActivityIndicator size="large" color="#5B5BD6" />
       <Image
         source={{ uri: PNG_URI }}
@@ -84,6 +104,9 @@ function App(): React.ReactElement {
       <Text>Image: {imageState}</Text>
       <ScrollView
         style={{ height: 200, marginTop: 8 }}
+        onMomentumScrollEnd={(event) =>
+          log("momentum end y=" + Math.round(event.nativeEvent.contentOffset.y))
+        }
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

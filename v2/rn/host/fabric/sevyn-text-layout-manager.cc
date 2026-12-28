@@ -130,7 +130,7 @@ SevynTextLayoutManager::wrapLinesScaled(
       spaceW =
           painter_->measureTextWidth(" ", size, bold, tracking, mono, family);
     bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
-    if (!noWrap && !cur.text.empty() && cur.width + spaceW + wordW > maxWidth)
+    if (!noWrap && cur.width > 0 && cur.width + spaceW + wordW > maxWidth)
       flushLine();
     float segX = cur.width;
     std::string segText = word;
@@ -178,10 +178,37 @@ SevynTextLayoutManager::wrapLinesScaled(
       curMaxLineHeight = lineHeight;
   };
 
+  int attachmentIndex = 0;
   for (const auto& fragment : attributedString.getFragments()) {
     if (fragment.isAttachment()) {
-      // Attachments (inline images) are measured by the ImageManager
-      // (B1d); B1b gives them a zero-size frame, as the cxx stub does.
+      // Inline attachment (View/Image child of Text): an
+      // unbreakable box whose size ParagraphShadowNode measured
+      // into parentShadowView before text measurement. It wraps
+      // like a word, grows the line height to fit, and sits
+      // bottom-aligned in the line (reconciler parity). The box
+      // itself never shrinks under adjustsFontSizeToFit.
+      const auto& frame = fragment.parentShadowView.layoutMetrics.frame;
+      float aw = std::max(0.0f, (float)frame.size.width);
+      float ah = std::max(0.0f, (float)frame.size.height);
+      bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
+      if (!noWrap && cur.width > 0 && cur.width + aw > maxWidth)
+        flushLine();
+      PaintLine::Attachment att;
+      att.index = attachmentIndex++;
+      att.x = cur.width;
+      att.width = aw;
+      att.height = ah;
+      cur.attachments.push_back(att);
+      cur.width += aw;
+      float size = fontSizeOf(fragment.textAttributes) * scale;
+      if (size > curMaxFont) {
+        curMaxFont = size;
+        cur.bold = isBold(fragment.textAttributes);
+        cur.italic = isItalic(fragment.textAttributes);
+        cur.family = fragment.textAttributes.fontFamily;
+      }
+      if (ah > curMaxLineHeight)
+        curMaxLineHeight = ah;
       continue;
     }
     float size = fontSizeOf(fragment.textAttributes) * scale;
@@ -243,7 +270,7 @@ SevynTextLayoutManager::wrapLinesScaled(
   // The trailing line: push it unless the text ended with a newline
   // (whose flush already emitted the final empty line) — but an empty
   // string still measures as one (empty) line.
-  if (!cur.text.empty() || lines.empty()) {
+  if (!cur.text.empty() || !cur.attachments.empty() || lines.empty()) {
     if (curMaxFont == 0)
       curMaxFont = kDefaultFontSize;
     flushLine();
@@ -300,8 +327,13 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     }
   }
   bool truncated = maxLines > 0 && (int)lines.size() > maxLines;
-  if (truncated)
+  if (truncated) {
+    // Attachments on dropped lines are clipped, not placed.
+    for (size_t i = (size_t)maxLines; i < lines.size(); i++)
+      for (const auto& att : lines[i].attachments)
+        lines[(size_t)maxLines - 1].clippedAttachmentIndices.push_back(att.index);
     lines.resize((size_t)maxLines);
+  }
   if (!bounded || lines.empty())
     return lines;
   auto ellipsize = [&](Line& line, bool moreContent) {
@@ -349,7 +381,15 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
       text += dots;
     }
     line.text = text;
-    line.width = std::min(widthOf(text), maxWidth);
+    float textWidth = std::min(widthOf(text), maxWidth);
+    float keptWidth = textWidth;
+    for (auto& att : line.attachments) {
+      if (att.x + att.width > maxWidth + 0.5f)
+        att.clipped = true;
+      else if (att.x + att.width > keptWidth)
+        keptWidth = att.x + att.width;
+    }
+    line.width = keptWidth;
     // Ellipsized text no longer matches the run segments:
     // collapse to one segment in the line's dominant style.
     PaintSegment seg;
@@ -406,6 +446,7 @@ SevynTextLayoutManager::paintLines(
     out.letterSpacing = line.letterSpacing;
     out.family = line.family;
     out.segments = line.segments;
+    out.attachments = line.attachments;
     float avail = size.width > 0 && !std::isinf(size.width)
         ? std::max(0.0f, size.width - line.width)
         : 0;
@@ -419,6 +460,8 @@ SevynTextLayoutManager::paintLines(
       for (size_t si = 1; si < out.segments.size(); si++)
         out.segments[si].x += gap * (float)si;
     }
+    for (auto& att : out.attachments)
+      att.x += out.x;
     result.push_back(out);
     y += line.height;
   }
@@ -460,14 +503,49 @@ facebook::react::TextMeasurement SevynTextLayoutManager::measure(
 
     facebook::react::TextMeasurement measurement;
     measurement.size = size;
+    // Attachment frames in fragment order: bottom-aligned in
+    // their line, shifted by the paragraph alignment within the
+    // measured width. Anything not placed (dropped line,
+    // ellipsized past the frame, clamped out) is clipped.
+    int attachmentCount = 0;
+    for (const auto& fragment : attributedString.getFragments())
+      if (fragment.isAttachment())
+        attachmentCount++;
+    measurement.attachments.assign(
+        (size_t)attachmentCount,
+        facebook::react::TextMeasurement::Attachment{
+            .frame = {.origin = {.x = 0, .y = 0},
+                      .size = {.width = 0, .height = 0}},
+            .isClipped = true});
+    using Align = facebook::react::TextAlignment;
+    Align align = Align::Natural;
     for (const auto& fragment : attributedString.getFragments()) {
-      if (fragment.isAttachment()) {
-        measurement.attachments.push_back(
-            facebook::react::TextMeasurement::Attachment{
-                .frame = {.origin = {.x = 0, .y = 0},
-                          .size = {.width = 0, .height = 0}},
-                .isClipped = false});
+      if (fragment.textAttributes.alignment) {
+        align = *fragment.textAttributes.alignment;
+        break;
       }
+    }
+    float lineY = 0;
+    for (const auto& line : lines) {
+      float avail = std::max(0.0f, size.width - line.width);
+      float alignX = 0;
+      if (align == Align::Center)
+        alignX = avail / 2;
+      else if (align == Align::Right || align == Align::End)
+        alignX = avail;
+      for (const auto& att : line.attachments) {
+        if (att.index < 0 || att.index >= attachmentCount)
+          continue;
+        auto& out = measurement.attachments[(size_t)att.index];
+        out.frame.origin.x = alignX + att.x;
+        out.frame.origin.y = lineY + std::max(0.0f, line.height - att.height);
+        out.frame.size.width = att.width;
+        out.frame.size.height = att.height;
+        out.isClipped = att.clipped ||
+            out.frame.origin.x + att.width > size.width + 0.5f ||
+            out.frame.origin.y + att.height > size.height + 0.5f;
+      }
+      lineY += line.height;
     }
     return measurement;
   });

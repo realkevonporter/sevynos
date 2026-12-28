@@ -52,7 +52,9 @@ const React = require("react");
 // codegen, Animated, PanResponder, Clipboard, real-or-loud
 // components. This file wires it to the reconciler renderer.
 const p3 = require("./stubs/rn-p3.js");
-const rnComplete = require("./stubs/rn-complete.js").createRnComplete({ getColorScheme: () => Appearance.getColorScheme() });
+const rnComplete = require("./stubs/rn-complete.js").createRnComplete({
+  getColorScheme: () => Appearance.getColorScheme(),
+});
 
 // ---------------------------------------------------------------- AppRegistry
 const registered = new Map();
@@ -1672,18 +1674,32 @@ function Button(props) {
 function TouchableOpacity(props) {
   return React.createElement("Pressable", props, props && props.children);
 }
-// Switch — real toggle (P1): value/disabled/trackColor
-// {false,true}/thumbColor/ios_backgroundColor, onValueChange
-// and onChange({nativeEvent:{value}}) both fire, disabled
-// never fires. Controlled, as in RN: the thumb follows value.
+// Switch — real toggle (P1 + Track A drag): value/disabled/
+// trackColor {false,true}/thumbColor/ios_backgroundColor,
+// onValueChange and onChange({nativeEvent:{value}}) both fire,
+// disabled never fires. Controlled, as in RN: the thumb follows
+// value at rest; a drag moves it continuously and release
+// settles by midpoint (a fast flick wins by direction), firing
+// once only when the settled value changes. A tap still
+// toggles. If the parent rejects the change, the thumb returns
+// to the prop value on re-render.
 function Switch(props) {
   const p = props || {};
   const on = !!p.value;
   const disabled = !!p.disabled;
   const track = p.trackColor || {};
-  const trackColor = on
-    ? track.true || "#34c759"
-    : track.false || p.ios_backgroundColor || "#d1d5db";
+  const [dragFraction, setDragFraction] = React.useState(null);
+  const dragRef = React.useRef(null);
+  const fraction = dragFraction === null ? (on ? 1 : 0) : dragFraction;
+  const trackColor =
+    fraction >= 0.5
+      ? track.true || "#34c759"
+      : track.false || p.ios_backgroundColor || "#d1d5db";
+  const fire = (next) => {
+    if (p.onChange) p.onChange({ nativeEvent: { value: next } });
+    if (p.onValueChange) p.onValueChange(next);
+  };
+  const fractionAt = (locationX) => Math.max(0, Math.min(1, (locationX - 15.5) / 20));
   return React.createElement(
     "Pressable",
     {
@@ -1691,13 +1707,58 @@ function Switch(props) {
       accessibilityLabel: p.accessibilityLabel,
       accessibilityState: { checked: on, disabled },
       disabled,
-      onPress: disabled
+      onStartShouldSetResponder: disabled ? undefined : () => true,
+      onResponderGrant: disabled
+        ? undefined
+        : (e) => {
+            const ne = (e && e.nativeEvent) || {};
+            dragRef.current = {
+              startX: ne.locationX || 0,
+              lastX: ne.locationX || 0,
+              lastT: ne.timestamp || Date.now(),
+              vx: 0,
+              moved: false,
+            };
+            setDragFraction(on ? 1 : 0);
+          },
+      onResponderMove: disabled
+        ? undefined
+        : (e) => {
+            const ne = (e && e.nativeEvent) || {};
+            const drag = dragRef.current;
+            if (!drag) return;
+            const now = ne.timestamp || Date.now();
+            const dt = Math.max(1, now - drag.lastT);
+            drag.vx = ((ne.locationX || 0) - drag.lastX) / dt;
+            drag.lastX = ne.locationX || 0;
+            drag.lastT = now;
+            if (Math.abs(drag.lastX - drag.startX) > 4) drag.moved = true;
+            if (drag.moved) setDragFraction(fractionAt(drag.lastX));
+          },
+      onResponderRelease: disabled
+        ? undefined
+        : (e) => {
+            const ne = (e && e.nativeEvent) || {};
+            const drag = dragRef.current;
+            dragRef.current = null;
+            setDragFraction(null);
+            if (!drag || !drag.moved) {
+              fire(!on);
+              return;
+            }
+            const settled =
+              Math.abs(drag.vx) > 0.3
+                ? drag.vx > 0
+                : fractionAt(ne.locationX || drag.lastX) >= 0.5;
+            if (settled !== on) fire(settled);
+          },
+      onResponderTerminate: disabled
         ? undefined
         : () => {
-            const next = !on;
-            if (p.onChange) p.onChange({ nativeEvent: { value: next } });
-            if (p.onValueChange) p.onValueChange(next);
+            dragRef.current = null;
+            setDragFraction(null);
           },
+      onPress: disabled ? undefined : () => fire(!on),
       style: [
         {
           width: 51,
@@ -1715,7 +1776,7 @@ function Switch(props) {
         borderRadius: 14,
         backgroundColor: alphaColor(p.thumbColor || "#ffffff", disabled ? 0.7 : 1),
         margin: 2,
-        marginLeft: on ? 22 : 2,
+        marginLeft: 2 + 20 * fraction,
         shadowColor: "#000000",
         shadowOffset: { width: 0, height: 1 },
         shadowOpacity: 0.25,

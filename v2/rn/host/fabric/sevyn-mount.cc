@@ -398,6 +398,7 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         textInputCaretMarks_.erase(mutation.oldChildShadowView.tag);
         textInputWrappedLinesCp_.erase(mutation.oldChildShadowView.tag);
         scrollBursts_.erase(mutation.oldChildShadowView.tag);
+        scrollPhysics_.erase(mutation.oldChildShadowView.tag);
         lastContentOffsetProp_.erase(mutation.oldChildShadowView.tag);
         pendingContentOffset_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
@@ -765,6 +766,90 @@ float SevynMount::measureTextWidth(const std::string& text, float fontSize,
   return textLayoutManager_->measureTextWidth(text, fontSize, bold, family);
 }
 
+// --- Scroll physics helpers (Track A, reconciler parity) ---
+// RefreshControl rubber-band: displayed pull past 64 resists.
+float refreshDisplayedPull(float rawPull) {
+  float raw = std::max(0.0f, rawPull);
+  if (raw <= 64.0f)
+    return raw;
+  return std::min(110.0f, 64.0f + (raw - 64.0f) * 0.35f);
+}
+// Snap resting offset: snapToOffsets > snapToInterval >
+// pagingEnabled, alignment for interval, free edges when
+// snapToStart/End are false, and the advance-one-point rule
+// for a gesture that would snap back to its start.
+float snapScrollTarget(
+    const facebook::react::BaseScrollViewProps* props,
+    float offset,
+    float viewport,
+    float maxOffset,
+    float fromOffset,
+    float delta) {
+  auto clampOffset = [&](float v) {
+    return std::max(0.0f, std::min(maxOffset, v));
+  };
+  float clamped = clampOffset(offset);
+  if (props == nullptr || maxOffset <= 0)
+    return clamped;
+  std::vector<float> points;
+  if (!props->snapToOffsets.empty()) {
+    std::vector<float> provided;
+    for (float v : props->snapToOffsets)
+      provided.push_back(clampOffset(v));
+    std::sort(provided.begin(), provided.end());
+    if (!props->snapToStart && clamped < provided.front())
+      return clamped;
+    if (!props->snapToEnd && clamped > provided.back())
+      return clamped;
+    points = provided;
+    if (props->snapToStart)
+      points.push_back(0);
+    if (props->snapToEnd)
+      points.push_back(maxOffset);
+  } else {
+    float interval = props->snapToInterval > 0
+        ? (float)props->snapToInterval
+        : (props->pagingEnabled && viewport > 0 ? viewport : 0);
+    if (interval <= 0)
+      return clamped;
+    float base = 0;
+    if (interval == (float)props->snapToInterval) {
+      using Align = facebook::react::ScrollViewSnapToAlignment;
+      if (props->snapToAlignment == Align::Center)
+        base = -(viewport - interval) / 2;
+      else if (props->snapToAlignment == Align::End)
+        base = -(viewport - interval);
+    }
+    points = {0, maxOffset};
+    for (float anchor : {clamped, clampOffset(fromOffset)}) {
+      int k0 = (int)std::lround((anchor - base) / interval);
+      for (int k = k0 - 2; k <= k0 + 2; k++)
+        if (k >= 0)
+          points.push_back(clampOffset(k * interval + base));
+    }
+  }
+  std::sort(points.begin(), points.end());
+  points.erase(std::unique(points.begin(), points.end()), points.end());
+  float nearest = points.front();
+  for (float point : points)
+    if (std::abs(point - clamped) < std::abs(nearest - clamped))
+      nearest = point;
+  float from = clampOffset(fromOffset);
+  if (delta > 0 && clamped > from && nearest <= from) {
+    for (float point : points)
+      if (point > from)
+        return point;
+  }
+  if (delta < 0 && clamped < from && nearest >= from) {
+    float prev = nearest;
+    for (float point : points)
+      if (point < from)
+        prev = point;
+    return prev;
+  }
+  return nearest;
+}
+
 // Fix 1 — ScrollView in Fabric (see sevyn-mount.h). The offset lives
 // host-side in scrollOffsets_; emitNode reads it when it paints a
 // ScrollView's children, scrollAt/scrollByTag write it on a gesture.
@@ -829,8 +914,27 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
   float maxX = std::max(0.0f, (float)content.width - (float)frame.size.width);
   float maxY = std::max(0.0f, (float)content.height - (float)frame.size.height);
   auto offset = scrollOffsetFor(tag);
-  float newX = std::clamp(offset.x + dX, 0.0f, maxX);
-  float newY = std::clamp(offset.y + dY, 0.0f, maxY);
+  float rawX = offset.x + dX;
+  float rawY = offset.y + dY;
+  float newX = std::clamp(rawX, 0.0f, maxX);
+  float newY = std::clamp(rawY, 0.0f, maxY);
+  // Edge bounce: overscroll past an edge displays damped
+  // (momentum springs it back) when bounces is not false.
+  bool bounces = props == nullptr || props->bounces;
+  if (bounces && (rawX != newX || rawY != newY)) {
+    auto damp = [](float raw, float edge) {
+      float over = raw - edge;
+      return edge + (over > 0 ? 1.0f : -1.0f) *
+          std::min(60.0f, std::abs(over) * 0.35f);
+    };
+    if (rawX != newX)
+      newX = damp(rawX, rawX < 0 ? 0.0f : maxX);
+    // Top overscroll belongs to RefreshControl when one is
+    // mounted (pull accumulation below), not to bounce.
+    if (rawY != newY &&
+        !(rawY < 0 && refreshControlForScroll(tag) != 0))
+      newY = damp(rawY, rawY < 0 ? 0.0f : maxY);
+  }
   if (newX == offset.x && newY == offset.y) {
     // Pull-to-refresh: overscroll past the top of a vertical
     // ScrollView with a RefreshControl accumulates instead of
@@ -855,7 +959,7 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
             endScrollBurst(tag);
           scrollBursts_[tag] = now;
           if (pull >= 64.0f) {
-            refreshPull_[tag] = 0;
+            refreshPull_[tag] = pull;
             RefreshState& state = refreshStates_[controlTag];
             state.nativeRefreshing = true;
             state.hasNative = true;
@@ -875,8 +979,8 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
     }
     return false;
   }
-  if (dY > 0)
-    refreshPull_[tag] = 0;
+  if (dY > 0 && refreshPull_[tag] > 0 && offset.y <= 0)
+    refreshPull_[tag] = std::max(0.0f, refreshPull_[tag] - dY);
   scrollOffsets_[tag] = facebook::react::Point{newX, newY};
   // onScroll, with the same metrics a platform sends:
   // contentOffset + contentSize + layoutMeasurement (containerSize)
@@ -896,8 +1000,27 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
     if (burst != scrollBursts_.end() &&
         now - burst->second > std::chrono::milliseconds(120))
       endScrollBurst(tag);
-    if (scrollBursts_.find(tag) == scrollBursts_.end())
+    float axisDelta = horizontal ? dX : dY;
+    float axisStart = horizontal ? offset.x : offset.y;
+    auto physIt = scrollPhysics_.find(tag);
+    if (physIt == scrollPhysics_.end() || physIt->second.phase != 0) {
+      ScrollPhysics phys;
+      phys.phase = 0;
+      phys.startOffset = axisStart;
+      phys.lastT = now;
+      scrollPhysics_[tag] = phys;
+      physIt = scrollPhysics_.find(tag);
       emitter->onScrollBeginDrag(metrics);
+    } else {
+      double dt = std::chrono::duration<double, std::milli>(
+                      now - physIt->second.lastT)
+                      .count();
+      float sample = axisDelta / (float)std::max(16.0, dt);
+      physIt->second.velocity =
+          physIt->second.velocity * 0.6f + sample * 0.4f;
+      physIt->second.lastT = now;
+    }
+    physIt->second.totalDelta += axisDelta;
     scrollBursts_[tag] = now;
     emitter->onScroll(metrics);
   }
@@ -930,6 +1053,8 @@ bool SevynMount::scrollToTag(
   auto content = contentSizeFor(tag);
   float maxX = std::max(0.0f, (float)content.width - (float)frame.size.width);
   float maxY = std::max(0.0f, (float)content.height - (float)frame.size.height);
+  scrollPhysics_.erase(tag);
+  scrollBursts_.erase(tag);
   auto before = scrollOffsetFor(tag);
   facebook::react::Point target{
       std::clamp(x, 0.0f, maxX), std::clamp(y, 0.0f, maxY)};
@@ -1095,38 +1220,172 @@ void SevynMount::applyScrollAnchors(const std::vector<ScrollAnchor>& anchors) {
 }
 
 void SevynMount::endScrollBurst(facebook::react::Tag tag) {
-  refreshPull_.erase(tag);
   if (scrollBursts_.erase(tag) == 0)
     return;
   auto it = views_.find(tag);
-  if (it == views_.end())
+  if (it == views_.end()) {
+    scrollPhysics_.erase(tag);
     return;
+  }
   const auto& view = it->second.view;
   auto* emitter = dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
       view.eventEmitter.get());
-  if (emitter == nullptr)
+  auto physIt = scrollPhysics_.find(tag);
+  ScrollPhysics phys = physIt != scrollPhysics_.end() ? physIt->second
+                                                       : ScrollPhysics{};
+  auto* props =
+      dynamic_cast<const facebook::react::BaseScrollViewProps*>(view.props.get());
+  bool horizontal = props != nullptr && props->horizontal;
+  const auto& frame = view.layoutMetrics.frame;
+  auto content = contentSizeFor(tag);
+  float viewport = horizontal ? (float)frame.size.width
+                              : (float)frame.size.height;
+  float maxOffset = std::max(
+      0.0f,
+      (horizontal ? (float)content.width : (float)content.height) - viewport);
+  auto offset = scrollOffsetFor(tag);
+  float axisOffset = horizontal ? offset.x : offset.y;
+  // Projected resting offset through decelerationRate
+  // (per-ms retention; RN normal 0.998 / fast 0.99 arrive as
+  // the numeric prop), travel capped at one viewport.
+  float rate = props != nullptr ? (float)props->decelerationRate : 0.998f;
+  rate = std::max(0.9f, std::min(0.9999f, rate));
+  float lambda = -std::log(rate);
+  float projected = axisOffset + phys.velocity / lambda;
+  projected = std::max(
+      axisOffset - viewport, std::min(axisOffset + viewport, projected));
+  float target = snapScrollTarget(
+      props, projected, viewport, maxOffset, phys.startOffset,
+      phys.totalDelta);
+  target = std::max(0.0f, std::min(maxOffset, target));
+  bool hasSnap = props != nullptr &&
+      (props->pagingEnabled || props->snapToInterval > 0 ||
+       !props->snapToOffsets.empty());
+  bool overscrolled = axisOffset < 0 || axisOffset > maxOffset;
+  if (!hasSnap && std::abs(phys.velocity) < 0.05f && !overscrolled)
+    target = std::max(0.0f, std::min(maxOffset, axisOffset));
+  if (emitter != nullptr) {
+    auto metrics = scrollMetrics(offset, content, frame);
+    facebook::react::ScrollEndDragEvent endDrag(metrics);
+    endDrag.targetContentOffset = horizontal
+        ? facebook::react::Point{target, offset.y}
+        : facebook::react::Point{offset.x, target};
+    endDrag.velocity = horizontal
+        ? facebook::react::Point{phys.velocity * 1000.0f, 0}
+        : facebook::react::Point{0, phys.velocity * 1000.0f};
+    emitter->onScrollEndDrag(endDrag);
+    emitter->onMomentumScrollBegin(metrics);
+  }
+  if (std::abs(target - axisOffset) < 0.5f) {
+    if (horizontal)
+      scrollOffsets_[tag] = facebook::react::Point{target, offset.y};
+    else
+      scrollOffsets_[tag] = facebook::react::Point{offset.x, target};
+    scrollPhysics_.erase(tag);
+    if (emitter != nullptr)
+      emitter->onMomentumScrollEnd(
+          scrollMetrics(scrollOffsetFor(tag), content, frame));
     return;
-  auto metrics = scrollMetrics(
-      scrollOffsetFor(tag), contentSizeFor(tag), view.layoutMetrics.frame);
-  facebook::react::ScrollEndDragEvent endDrag(metrics);
-  endDrag.targetContentOffset = metrics.contentOffset;
-  endDrag.velocity = facebook::react::Point{0, 0};
-  emitter->onScrollEndDrag(endDrag);
-  emitter->onMomentumScrollBegin(metrics);
-  emitter->onMomentumScrollEnd(metrics);
+  }
+  phys.phase = 1;
+  phys.target = target;
+  phys.lastStepT = std::chrono::steady_clock::now();
+  scrollPhysics_[tag] = phys;
+  logLine(
+      "FABRIC momentum tag=%d from=%.0f target=%.0f velocity=%.2f",
+      (int)tag, (double)axisOffset, (double)target,
+      (double)phys.velocity);
 }
 
-void SevynMount::tickScrollEvents() {
-  if (scrollBursts_.empty())
-    return;
+bool SevynMount::tickScrollEvents() {
+  bool changed = false;
   auto now = std::chrono::steady_clock::now();
   std::vector<facebook::react::Tag> idle;
   for (const auto& [tag, last] : scrollBursts_) {
     if (now - last > std::chrono::milliseconds(120))
       idle.push_back(tag);
   }
-  for (auto tag : idle)
+  for (auto tag : idle) {
     endScrollBurst(tag);
+    changed = true;
+  }
+  // Momentum glide steps.
+  std::vector<facebook::react::Tag> finished;
+  for (auto& [tag, phys] : scrollPhysics_) {
+    if (phys.phase != 1)
+      continue;
+    auto it = views_.find(tag);
+    if (it == views_.end()) {
+      finished.push_back(tag);
+      continue;
+    }
+    const auto& view = it->second.view;
+    auto* props = dynamic_cast<const facebook::react::BaseScrollViewProps*>(
+        view.props.get());
+    bool horizontal = props != nullptr && props->horizontal;
+    float rate = props != nullptr ? (float)props->decelerationRate : 0.998f;
+    rate = std::max(0.9f, std::min(0.9999f, rate));
+    float tau = std::max(40.0f, std::min(400.0f, 0.024f / -std::log(rate)));
+    double dt = std::chrono::duration<double, std::milli>(now - phys.lastStepT)
+                    .count();
+    phys.lastStepT = now;
+    dt = std::max(1.0, std::min(50.0, dt));
+    auto offset = scrollOffsetFor(tag);
+    float axisOffset = horizontal ? offset.x : offset.y;
+    float remaining = phys.target - axisOffset;
+    float next = std::abs(remaining) < 0.5f
+        ? phys.target
+        : axisOffset + remaining * (1.0f - std::exp(-(float)dt / tau));
+    if (horizontal)
+      scrollOffsets_[tag] = facebook::react::Point{next, offset.y};
+    else
+      scrollOffsets_[tag] = facebook::react::Point{offset.x, next};
+    changed = true;
+    auto* emitter =
+        dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
+            view.eventEmitter.get());
+    if (emitter != nullptr) {
+      auto metrics = scrollMetrics(
+          scrollOffsetFor(tag), contentSizeFor(tag),
+          view.layoutMetrics.frame);
+      emitter->onScroll(metrics);
+      if (next == phys.target)
+        emitter->onMomentumScrollEnd(metrics);
+    }
+    if (next == phys.target)
+      finished.push_back(tag);
+  }
+  for (auto tag : finished)
+    scrollPhysics_.erase(tag);
+  // Refresh spring: pull decays closed when the gesture is idle
+  // and refreshing has ended (held while refreshing).
+  std::vector<facebook::react::Tag> springDone;
+  for (auto& [tag, pull] : refreshPull_) {
+    if (pull <= 0)
+      continue;
+    if (scrollBursts_.find(tag) != scrollBursts_.end())
+      continue; // gesture still active
+    facebook::react::Tag controlTag = refreshControlForScroll(tag);
+    auto controlIt = views_.find(controlTag);
+    bool refreshing = false;
+    if (controlTag != 0 && controlIt != views_.end()) {
+      auto* controlProps = dynamic_cast<const SevynControlProps*>(
+          controlIt->second.view.props.get());
+      refreshing =
+          controlProps != nullptr && refreshEffective(controlTag, *controlProps);
+    }
+    if (refreshing)
+      continue;
+    pull *= 0.65f;
+    if (pull <= 0.5f) {
+      pull = 0;
+      springDone.push_back(tag);
+    }
+    changed = true;
+  }
+  for (auto tag : springDone)
+    refreshPull_.erase(tag);
+  return changed;
 }
 
 
@@ -1202,6 +1461,73 @@ bool SevynMount::switchTap(facebook::react::Tag tag) {
   if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
           it->second.view.eventEmitter.get()))
     emitter->onSwitchChange(next, (int)tag);
+  return true;
+}
+
+bool SevynMount::switchDrag(facebook::react::Tag tag, int phase, float x) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isSwitchComponentName(it->second.view.componentName))
+    return false;
+  auto* props =
+      dynamic_cast<const SevynControlProps*>(it->second.view.props.get());
+  if (props == nullptr || props->disabled || !props->enabled)
+    return false;
+  float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+  if (!frameRectFor(tag, &rectX, &rectY, &rectW, &rectH) || rectW <= 0)
+    return false;
+  SwitchState& state = switchStates_[tag];
+  auto fractionAt = [&](float surfaceX) {
+    float thumbD = std::max(0.0f, rectH - 4);
+    float travel = std::max(1.0f, rectW - thumbD - 4);
+    float f = (surfaceX - rectX - 2 - thumbD / 2) / travel;
+    return std::max(0.0f, std::min(1.0f, f));
+  };
+  auto now = std::chrono::steady_clock::now();
+  if (phase == 0) {
+    state.dragging = true;
+    state.dragMoved = false;
+    state.dragFraction = switchEffectiveValue(tag, *props) ? 1.0f : 0.0f;
+    state.dragStartX = state.dragLastX = x;
+    state.dragVx = 0;
+    state.dragLastT = now;
+    return true;
+  }
+  if (!state.dragging)
+    return false;
+  if (phase == 1) {
+    double dt = std::chrono::duration<double, std::milli>(now - state.dragLastT).count();
+    if (dt > 0)
+      state.dragVx = (x - state.dragLastX) / (float)dt;
+    state.dragLastX = x;
+    state.dragLastT = now;
+    if (std::abs(x - state.dragStartX) > 4)
+      state.dragMoved = true;
+    if (state.dragMoved)
+      state.dragFraction = fractionAt(x);
+    return true;
+  }
+  bool moved = state.dragMoved;
+  float vx = state.dragVx;
+  float fraction = fractionAt(x);
+  state.dragging = false;
+  state.dragMoved = false;
+  if (phase == 3)
+    return true; // cancel: thumb returns, nothing fires
+  bool current = switchEffectiveValue(tag, *props);
+  bool settled = !moved ? !current
+      : (std::abs(vx) > 0.3f ? vx > 0 : fraction >= 0.5f);
+  if (settled == current) {
+    logLine("FABRIC switch drag tag=%d settled=%d (no change)", (int)tag,
+            settled ? 1 : 0);
+    return true;
+  }
+  state.nativeValue = settled;
+  state.hasNative = true;
+  logLine("FABRIC switch drag tag=%d value=%d", (int)tag, settled ? 1 : 0);
+  if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
+          it->second.view.eventEmitter.get()))
+    emitter->onSwitchChange(settled, (int)tag);
   return true;
 }
 
@@ -1314,7 +1640,8 @@ void SevynMount::emitRefreshHeader(
     pull = pullIt->second;
   if (!refreshing && pull <= 0)
     return;
-  float progress = refreshing ? 1.0f : std::min(1.0f, pull / 64.0f);
+  float progress =
+      refreshing ? 1.0f : std::min(1.0f, refreshDisplayedPull(pull) / 64.0f);
   uint32_t tint = pickColor(
       props->tintColor,
       props->colors.empty() ? facebook::react::SharedColor{}
@@ -2992,6 +3319,12 @@ void SevynMount::emitNode(
           dynamic_cast<const SevynControlProps*>(view.props.get());
       if (controlProps != nullptr) {
         bool value = switchEffectiveValue(view.tag, *controlProps);
+        auto switchIt = switchStates_.find(view.tag);
+        float dragFraction =
+            switchIt != switchStates_.end() && switchIt->second.dragging
+                ? switchIt->second.dragFraction
+                : (value ? 1.0f : 0.0f);
+        value = dragFraction >= 0.5f;
         bool disabled = controlProps->disabled || !controlProps->enabled;
         float fw = (float)frame.size.width;
         float fh = (float)frame.size.height;
@@ -3024,7 +3357,7 @@ void SevynMount::emitNode(
         float thumbD = std::max(0.0f, fh - 4);
         sevyn::DrawOp thumbOp;
         thumbOp.kind = sevyn::DrawOp::Kind::Rect;
-        thumbOp.x = value ? absX + fw - thumbD - 2 : absX + 2;
+        thumbOp.x = absX + 2 + dragFraction * std::max(0.0f, fw - thumbD - 4);
         thumbOp.y = absY + 2;
         thumbOp.w = thumbD;
         thumbOp.h = thumbD;
@@ -3112,9 +3445,28 @@ void SevynMount::emitNode(
     ops.push_back(clip);
     stampOwn();
     auto offset = scrollOffsetFor(view.tag);
+    float refreshShift = 0;
+    {
+      facebook::react::Tag controlTag = refreshControlForScroll(view.tag);
+      auto controlIt = views_.find(controlTag);
+      if (controlTag != 0 && controlIt != views_.end()) {
+        auto* controlProps = dynamic_cast<const SevynControlProps*>(
+            controlIt->second.view.props.get());
+        if (controlProps != nullptr) {
+          if (refreshEffective(controlTag, *controlProps))
+            refreshShift = 48.0f;
+          else {
+            auto pullIt = refreshPull_.find(view.tag);
+            if (pullIt != refreshPull_.end())
+              refreshShift = refreshDisplayedPull(pullIt->second) * 0.75f;
+          }
+        }
+      }
+    }
     for (auto child : it->second.children)
-      emitNode(child, ops, absX - offset.x, absY - offset.y, nodeOpacity,
-               nodeTransform, skipModals);
+      emitNode(
+          child, ops, absX - offset.x, absY - offset.y + refreshShift,
+          nodeOpacity, nodeTransform, skipModals);
     // RefreshControl header over the top edge (unscrolled, inside
     // the clip): spinner + title while refreshing or pulling.
     {

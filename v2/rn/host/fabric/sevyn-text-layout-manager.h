@@ -93,6 +93,21 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float letterSpacing = 0;
     std::string family;
     std::vector<PaintSegment> segments;
+    // Inline attachments (View/Image children of Text) placed on
+    // this line: index is the attachment ordinal in fragment order
+    // (the order TextMeasurement.attachments expects), x is the
+    // offset within the line. The box is bottom-aligned in the
+    // line, matching the reconciler's inline boxes.
+    struct Attachment {
+      int index = 0;
+      float x = 0, width = 0, height = 0;
+      bool clipped = false;
+    };
+    std::vector<Attachment> attachments;
+    // Attachment ordinals whose lines were dropped by
+    // maximumNumberOfLines truncation (recorded on the last kept
+    // line so measure() can report them clipped).
+    std::vector<int> clippedAttachmentIndices;
   };
   std::vector<PaintLine> paintLines(
       const facebook::react::AttributedStringBox& attributedStringBox,
@@ -139,6 +154,8 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float letterSpacing = 0;
     std::string family;
     std::vector<PaintSegment> segments;
+    std::vector<PaintLine::Attachment> attachments;
+    std::vector<int> clippedAttachmentIndices;
   };
 
   // Greedy word-wrap of the attributed string at maxWidth (<= 0 or
