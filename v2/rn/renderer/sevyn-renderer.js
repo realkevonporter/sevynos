@@ -165,19 +165,20 @@
 // offsets (snapToStart/snapToEnd, both default true, add the list
 // edges as snap points; false leaves that edge free-scrolling).
 // Precedence is RN's: snapToOffsets over snapToInterval over
-// pagingEnabled. There is no momentum physics here — a wheel /
-// trackpad axis event is one discrete gesture, so the snap is
-// applied as that gesture ends (inside scrollBy, which scrollAt
-// drives) and decelerationRate is accepted but has no effect.
-// A gesture that would snap back to where it started instead
-// advances one snap point in the gesture's direction, so a small
-// wheel tick still turns the page. Programmatic scrollTo is exact
-// (never snapped), as in RN. A wheel gesture that moves the
-// offset synthesizes the RN lifecycle around the one onScroll:
-// onScrollBeginDrag (starting offset), onScroll, onScrollEndDrag,
-// onMomentumScrollBegin, onMomentumScrollEnd (all at the final,
-// snapped offset — the glide is the snap, there is no separate
-// momentum phase to observe). contentOffset sets the starting
+// pagingEnabled. Momentum physics (Track A): a wheel/trackpad
+// burst tracks velocity; when it goes idle the drag ends and a
+// momentum glide carries the offset to its resting point —
+// projected from velocity through decelerationRate ("normal"
+// 0.998, "fast" 0.99, or numeric, RN's values), snapped when
+// snap props name resting points, bouncing back from an edge
+// overscroll when bounces is not false. A gesture that would
+// snap back to where it started instead advances one snap point
+// in the gesture's direction, so a small wheel tick still turns
+// the page. Programmatic scrollTo is exact (never snapped), as
+// in RN. Lifecycle: onScrollBeginDrag at burst start, onScroll
+// during the burst and glide, onScrollEndDrag +
+// onMomentumScrollBegin at idle, onMomentumScrollEnd at rest.
+// contentOffset sets the starting
 // offset only; later prop changes do not move the scroll position.
 // showsVerticalScrollIndicator / showsHorizontalScrollIndicator
 // (both default true, as in RN) paint a thumb on the scroll axis
@@ -552,6 +553,31 @@ function snapScrollOffset(offset, options) {
     }
   }
   return nearest;
+}
+
+// Momentum physics (Track A). decelerationRate is RN's per-ms
+// velocity retention: "normal" 0.998, "fast" 0.99, or a number.
+function decelerationRateValue(rate) {
+  if (rate === "fast") return 0.99;
+  if (typeof rate === "number" && Number.isFinite(rate))
+    return Math.max(0.9, Math.min(0.9999, rate));
+  return 0.998;
+}
+// Resting offset projected from velocity (px/ms) under
+// exponential decay: distance = v / -ln(rate).
+function momentumProjectedOffset(offset, velocity, rate) {
+  const lambda = -Math.log(decelerationRateValue(rate));
+  return offset + velocity / lambda;
+}
+// RefreshControl rubber-band: pull past the threshold displays
+// with resistance, capped, so the header stretches sublinearly.
+function refreshDisplayedPull(rawPull) {
+  const raw = Math.max(0, rawPull || 0);
+  if (raw <= REFRESH_PULL_THRESHOLD) return raw;
+  return Math.min(
+    REFRESH_PULL_THRESHOLD + 46,
+    REFRESH_PULL_THRESHOLD + (raw - REFRESH_PULL_THRESHOLD) * 0.35,
+  );
 }
 
 // Scroll-indicator thumb geometry for one axis: length and
@@ -1520,7 +1546,7 @@ const REFRESH_HEADER_H = 48;
 // Spinner header: 8 dots fading around a circle (phase from
 // pull distance, or wall clock while refreshing) + title.
 function emitRefreshHeader(inst, rc, x, y, w, ops) {
-  const pull = inst._refreshPull || 0;
+  const pull = refreshDisplayedPull(inst._refreshPull || 0);
   const phase = rc.refreshing
     ? Math.floor(Date.now() / 100) % 8
     : Math.min(7, Math.floor((pull / REFRESH_PULL_THRESHOLD) * 8));
@@ -1751,13 +1777,24 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
     // scrolled position) must not paint blank space. Skipped while
     // the content extent is still 0 so a starting offset survives
     // until its content exists.
-    if (horizontal && cw > 0)
-      inst.scrollX = Math.max(0, Math.min(Math.max(0, cw - w), inst.scrollX));
-    if (!horizontal && ch > 0)
-      inst.scrollY = Math.max(0, Math.min(Math.max(0, ch - h), inst.scrollY));
+    if (!inst._physicsOverscroll) {
+      if (horizontal && cw > 0)
+        inst.scrollX = Math.max(0, Math.min(Math.max(0, cw - w), inst.scrollX));
+      if (!horizontal && ch > 0)
+        inst.scrollY = Math.max(0, Math.min(Math.max(0, ch - h), inst.scrollY));
+    }
     const dx = horizontal ? -inst.scrollX : 0;
     let dy = horizontal ? 0 : -inst.scrollY;
     const rc = horizontal ? null : refreshControlProps(inst);
+    if (
+      rc &&
+      inst._refreshWasRefreshing &&
+      !rc.refreshing &&
+      (inst._refreshPull || 0) > 0 &&
+      !inst._refreshSpringTimer
+    )
+      scheduleRefreshSpring(inst);
+    if (rc) inst._refreshWasRefreshing = !!rc.refreshing;
     if (rc && !rc.refreshing && inst.scrollY > 0) {
       inst._refreshPull = 0;
       inst._refreshFired = false;
@@ -1765,7 +1802,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
     const refreshShift = rc
       ? rc.refreshing
         ? REFRESH_HEADER_H
-        : Math.min(inst._refreshPull || 0, REFRESH_PULL_THRESHOLD) * 0.75
+        : refreshDisplayedPull(inst._refreshPull || 0) * 0.75
       : 0;
     dy += refreshShift;
     emitInsetShadowOps(st, x, y, w, h, ops);
@@ -5797,20 +5834,155 @@ function maxScrollFor(instance) {
   return null;
 }
 
-// Move a scroll container by (dx, dy) on its scroll axis. A
-// ScrollView with pagingEnabled / snapToInterval / snapToOffsets
-// snaps as the move ends — a wheel/trackpad axis event is one
-// discrete gesture with no separate release to wait for, and
-// there is no momentum phase for decelerationRate to shape, so
-// the snap lands immediately (snapScrollOffset). A user gesture
-// (scrollAt) that actually moves the offset also synthesizes the
-// RN drag/momentum lifecycle around the onScroll; a programmatic
-// scrollBy fires onScroll only.
+// --- Scroll physics (Track A): momentum glide + refresh spring ---
+// A gesture burst (wheel/trackpad deltas) tracks velocity; 90ms
+// after the last delta the drag ends and momentum glides the
+// offset to its resting point (projected through
+// decelerationRate, snapped when snap props apply, sprung back
+// from edge overscroll when bounces). Frames run on 16ms timers;
+// _flushScrollPhysics runs the same steps synchronously so tests
+// are deterministic. A new gesture or programmatic scroll
+// cancels the glide.
+function cancelScrollPhysics(instance) {
+  const phys = instance._scrollPhysics;
+  if (phys) {
+    if (phys.timer) clearTimeout(phys.timer);
+    if (phys.frameTimer) clearTimeout(phys.frameTimer);
+    instance._scrollPhysics = null;
+  }
+  instance._physicsOverscroll = false;
+}
+function scheduleRefreshSpring(instance) {
+  if (instance._refreshSpringTimer) clearTimeout(instance._refreshSpringTimer);
+  instance._refreshSpringTimer = setTimeout(() => {
+    instance._refreshSpringTimer = null;
+    stepRefreshSpring(instance, false);
+  }, 90);
+}
+function stepRefreshSpring(instance, synchronous) {
+  const rc = refreshControlProps(instance);
+  if (rc && rc.refreshing) {
+    // Hold the header while refreshing. The paint pass watches
+    // the refreshing -> false transition and schedules the
+    // spring then (no polling timer to leak).
+    return;
+  }
+  let guard = 0;
+  const step = () => {
+    const pull = instance._refreshPull || 0;
+    if (pull <= 0.5) {
+      instance._refreshPull = 0;
+      instance._refreshFired = false;
+      presentRoot();
+      return;
+    }
+    instance._refreshPull = pull * 0.65;
+    presentRoot();
+    if (synchronous) {
+      if (++guard < 100) step();
+    } else {
+      instance._refreshSpringTimer = setTimeout(step, 16);
+    }
+  };
+  step();
+}
+function settleScrollMomentum(instance, synchronous) {
+  const phys = instance._scrollPhysics;
+  if (!phys || phys.phase !== "burst") return;
+  phys.phase = "momentum";
+  if (phys.timer) clearTimeout(phys.timer);
+  const horizontal = isHorizontalScrollView(instance);
+  const max = maxScrollFor(instance);
+  const maxOffset = horizontal ? max.x : max.y;
+  const l = Sevyn.yogaGetLayout(instance.yogaId);
+  const viewport = horizontal ? l.width : l.height;
+  const offset = horizontal ? instance.scrollX : instance.scrollY;
+  const p = instance.props || {};
+  emitScrollEvent(instance, "onScrollEndDrag");
+  emitScrollEvent(instance, "onMomentumScrollBegin");
+  const projected = momentumProjectedOffset(offset, phys.velocity, p.decelerationRate);
+  const clampedProjected = Math.max(
+    offset - viewport,
+    Math.min(offset + viewport, projected),
+  );
+  let target = snapScrollOffset(clampedProjected, {
+    pagingEnabled: p.pagingEnabled,
+    snapToInterval: p.snapToInterval,
+    snapToOffsets: p.snapToOffsets,
+    snapToStart: p.snapToStart,
+    snapToEnd: p.snapToEnd,
+    snapToAlignment: p.snapToAlignment,
+    viewport,
+    maxOffset,
+    fromOffset: phys.startOffset,
+    delta: phys.totalDelta,
+  });
+  target = Math.max(0, Math.min(maxOffset, target));
+  const hasSnap = !!(
+    p.pagingEnabled ||
+    p.snapToInterval ||
+    (Array.isArray(p.snapToOffsets) && p.snapToOffsets.length)
+  );
+  if (!hasSnap && Math.abs(phys.velocity) < 0.05 && !instance._physicsOverscroll)
+    target = Math.max(0, Math.min(maxOffset, offset));
+  // Glide time constant from decelerationRate: fast settles
+  // quickly, normal glides.
+  const rate = decelerationRateValue(p.decelerationRate);
+  const tau = Math.max(40, Math.min(400, 0.24 / -Math.log(rate) / 10));
+  let guard = 0;
+  const finish = () => {
+    if (horizontal) instance.scrollX = target;
+    else instance.scrollY = target;
+    instance._physicsOverscroll = false;
+    instance._scrollPhysics = null;
+    presentRoot();
+    emitScroll(instance);
+    emitScrollEvent(instance, "onMomentumScrollEnd");
+  };
+  const step = () => {
+    const current = horizontal ? instance.scrollX : instance.scrollY;
+    const remaining = target - current;
+    if (Math.abs(remaining) < 0.5 || ++guard > 240) {
+      finish();
+      return;
+    }
+    const next = current + remaining * (1 - Math.exp(-16 / tau));
+    if (horizontal) instance.scrollX = next;
+    else instance.scrollY = next;
+    presentRoot();
+    emitScroll(instance);
+    if (synchronous) step();
+    else phys.frameTimer = setTimeout(step, 16);
+  };
+  step();
+}
+function flushScrollPhysics(instance) {
+  const targets = instance
+    ? [instance]
+    : Array.from(instancesByYogaId.values()).filter(
+        (inst) => inst._scrollPhysics || (inst._refreshPull || 0) > 0,
+      );
+  for (const inst of targets) {
+    if (inst._refreshSpringTimer) {
+      clearTimeout(inst._refreshSpringTimer);
+      inst._refreshSpringTimer = null;
+    }
+    if (inst._scrollPhysics) settleScrollMomentum(inst, true);
+    if ((inst._refreshPull || 0) > 0) stepRefreshSpring(inst, true);
+  }
+}
+
+// Move a scroll container by (dx, dy) on its scroll axis. A user
+// gesture on a ScrollView runs the burst/momentum physics
+// above; a programmatic scrollBy snaps immediately and fires
+// onScroll only; a multiline TextInput keeps the discrete path.
 function scrollByGesture(instance, dx, dy, gesture) {
   // Pull-to-refresh: a user gesture pulling down at the top of
   // a vertical ScrollView with a refreshControl accumulates
-  // pull instead of scrolling; crossing the threshold fires
-  // onRefresh once until the pull resets.
+  // raw pull (painted with rubber-band resistance); crossing
+  // the threshold fires onRefresh once. Pulling back up reduces
+  // the pull; going idle springs it closed (or holds while
+  // refreshing, then springs when refreshing ends).
   if (
     gesture &&
     instance.type === "ScrollView" &&
@@ -5821,18 +5993,22 @@ function scrollByGesture(instance, dx, dy, gesture) {
     const rc = refreshControlProps(instance);
     if (rc && rc.enabled !== false && !rc.refreshing) {
       if (dy < 0) {
+        cancelScrollPhysics(instance);
         instance._refreshPull = (instance._refreshPull || 0) + -dy;
         if (instance._refreshPull >= REFRESH_PULL_THRESHOLD && !instance._refreshFired) {
           instance._refreshFired = true;
           if (rc.onRefresh) rc.onRefresh();
         }
         presentRoot();
+        scheduleRefreshSpring(instance);
         return;
       }
       if ((instance._refreshPull || 0) > 0) {
-        instance._refreshPull = 0;
-        instance._refreshFired = false;
+        instance._refreshPull = Math.max(0, instance._refreshPull - dy);
+        if (instance._refreshPull === 0) instance._refreshFired = false;
         presentRoot();
+        scheduleRefreshSpring(instance);
+        return;
       }
     }
   }
@@ -5842,10 +6018,54 @@ function scrollByGesture(instance, dx, dy, gesture) {
   const delta = horizontal ? dx : dy;
   const maxOffset = horizontal ? max.x : max.y;
   const start = horizontal ? instance.scrollX : instance.scrollY;
+  const p = instance.props || {};
+  if (gesture && instance.type === "ScrollView" && delta) {
+    // Burst path: raw delta now, momentum at idle.
+    let phys = instance._scrollPhysics;
+    const now = Date.now();
+    if (!phys || phys.phase !== "burst") {
+      cancelScrollPhysics(instance);
+      phys = {
+        phase: "burst",
+        startOffset: Math.max(0, Math.min(maxOffset, start)),
+        totalDelta: 0,
+        velocity: 0, // one delta carries no velocity; the burst builds it
+        lastT: now,
+        timer: null,
+        frameTimer: null,
+      };
+      instance._scrollPhysics = phys;
+      emitScrollEvent(instance, "onScrollBeginDrag", phys.startOffset);
+    } else {
+      const dt = Math.max(16, now - phys.lastT);
+      const sample = delta / dt;
+      phys.velocity = phys.velocity * 0.6 + sample * 0.4;
+      phys.lastT = now;
+    }
+    phys.totalDelta += delta;
+    let next = start + delta;
+    const bounces = p.bounces !== false;
+    if (next < 0 || next > maxOffset) {
+      if (bounces) {
+        const edge = next < 0 ? 0 : maxOffset;
+        const over = next - edge;
+        next = edge + Math.sign(over) * Math.min(60, Math.abs(over) * 0.35);
+        instance._physicsOverscroll = true;
+      } else {
+        next = Math.max(0, Math.min(maxOffset, next));
+      }
+    }
+    if (horizontal) instance.scrollX = next;
+    else instance.scrollY = next;
+    presentRoot();
+    emitScroll(instance);
+    if (phys.timer) clearTimeout(phys.timer);
+    phys.timer = setTimeout(() => settleScrollMomentum(instance, false), 90);
+    return;
+  }
   let next = Math.max(0, Math.min(maxOffset, start + delta));
   if (instance.type === "ScrollView" && delta) {
     const l = Sevyn.yogaGetLayout(instance.yogaId);
-    const p = instance.props || {};
     next = snapScrollOffset(next, {
       pagingEnabled: p.pagingEnabled,
       snapToInterval: p.snapToInterval,
@@ -5862,14 +6082,7 @@ function scrollByGesture(instance, dx, dy, gesture) {
   if (horizontal) instance.scrollX = next;
   else instance.scrollY = next;
   presentRoot();
-  const moved = gesture && next !== start;
-  if (moved) emitScrollEvent(instance, "onScrollBeginDrag", start);
   emitScroll(instance);
-  if (moved) {
-    emitScrollEvent(instance, "onScrollEndDrag");
-    emitScrollEvent(instance, "onMomentumScrollBegin");
-    emitScrollEvent(instance, "onMomentumScrollEnd");
-  }
 }
 
 function scrollBy(instance, dx, dy) {
@@ -5881,6 +6094,7 @@ function scrollBy(instance, dx, dy) {
 function scrollTo(instance, x, y) {
   const max = maxScrollFor(instance);
   if (!max) return;
+  cancelScrollPhysics(instance);
   if (isHorizontalScrollView(instance)) {
     instance.scrollX = Math.max(0, Math.min(max.x, x));
   } else {
@@ -6020,6 +6234,9 @@ module.exports = {
   // Exposed for tests: the live instance map, present pass, and
   // the pure scroll snap / indicator geometry helpers.
   _snapScrollOffset: snapScrollOffset,
+  _momentumProjectedOffset: momentumProjectedOffset,
+  _refreshDisplayedPull: refreshDisplayedPull,
+  _flushScrollPhysics: flushScrollPhysics,
   _scrollIndicatorThumb: scrollIndicatorThumb,
   _radiiOf: radiiOf,
   _borderOf: borderOf,

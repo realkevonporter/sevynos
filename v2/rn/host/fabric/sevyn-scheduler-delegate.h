@@ -102,6 +102,7 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // state + emitter), re-presenting when paint changed; spinner
   // cadence tick (ActivityIndicator / refreshing header).
   bool switchTap(facebook::react::Tag tag);
+  bool switchDrag(facebook::react::Tag tag, int phase, float x);
   bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
   bool setNativeRefreshing(facebook::react::Tag tag, bool refreshing);
   void tickControls();

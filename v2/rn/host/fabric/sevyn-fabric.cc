@@ -2502,7 +2502,12 @@ void FabricRuntime::dispatchPointer(
         pathHasAdjustable(root, target->getTag()) ||
         isTextInputComponentName(target->getComponentName()) ||
         isSwitchComponentName(target->getComponentName());
+    if (impl_->delegate &&
+        isSwitchComponentName(target->getComponentName()))
+      impl_->delegate->switchDrag(target->getTag(), 0, (float)x);
   } else if (move && impl_->dragActive && leftHeld) {
+    if (impl_->delegate && impl_->pointerCaptureTag != 0)
+      impl_->delegate->switchDrag(impl_->pointerCaptureTag, 1, (float)x);
     double stepX = x - impl_->dragLastX;
     double stepY = y - impl_->dragLastY;
     impl_->dragLastX = x;
@@ -2639,20 +2644,14 @@ void FabricRuntime::dispatchPointer(
     else
       touchEmitter->onTouchMove(touchEvent);
   }
-  // Core controls: a tap (down/up on the same Switch, no drag
-  // scroll, within 10px) toggles it — the native value flips and
-  // onChange fires through the node's emitter, after the touch
-  // stream above so the JS responder settles first, as on iOS.
-  // A disabled switch's switchTap is a no-op.
-  if (leftUp && impl_->delegate &&
-      impl_->pointerCaptureTag == target->getTag() &&
-      !impl_->dragScrolling &&
-      isSwitchComponentName(target->getComponentName())) {
-    double movedX = x - impl_->dragAnchorX;
-    double movedY = y - impl_->dragAnchorY;
-    if (movedX * movedX + movedY * movedY <= 100.0)
-      impl_->delegate->switchTap(target->getTag());
-  }
+  // Core controls: Switch drag-to-toggle (Track A) — begin/move
+  // above tracked the thumb; release settles by midpoint/flick
+  // (a tap toggles) and fires onChange after the touch stream
+  // so the JS responder settles first, as on iOS. A disabled
+  // switch's switchDrag is a no-op.
+  if (leftUp && impl_->delegate && impl_->pointerCaptureTag != 0 &&
+      !impl_->dragScrolling)
+    impl_->delegate->switchDrag(impl_->pointerCaptureTag, 2, (float)x);
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
             target->getTag());

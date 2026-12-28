@@ -229,11 +229,18 @@ bool SevynSchedulerDelegate::requestCloseTopModal() {
   return mount_ && mount_->requestCloseTopModal();
 }
 void SevynSchedulerDelegate::tickScrollEvents() {
-  if (mount_)
-    mount_->tickScrollEvents();
+  if (mount_ && mount_->tickScrollEvents())
+    represent();
 }
 bool SevynSchedulerDelegate::switchTap(facebook::react::Tag tag) {
   if (!mount_ || !mount_->switchTap(tag))
+    return false;
+  represent();
+  return true;
+}
+bool SevynSchedulerDelegate::switchDrag(
+    facebook::react::Tag tag, int phase, float x) {
+  if (!mount_ || !mount_->switchDrag(tag, phase, x))
     return false;
   represent();
   return true;

@@ -102,13 +102,15 @@ async function runSuite(label, RN) {
   // ---- Switch
   {
     const events = [];
-    const el = RN.Switch({
+    const switchInst = makeInstance();
+    const switchProps = {
       value: false,
       trackColor: { false: "#111111", true: "#22cc44" },
       thumbColor: "#ffee00",
       onValueChange: (v) => events.push(["value", v]),
       onChange: (e) => events.push(["change", e.nativeEvent.value]),
-    });
+    };
+    const el = render(switchInst, () => RN.Switch(switchProps));
     check(
       at("Switch renders Pressable switch role"),
       el.type === "Pressable" && el.props.accessibilityRole === "switch",
@@ -131,10 +133,12 @@ async function runSuite(label, RN) {
           ["value", true],
         ]),
     );
-    const on = RN.Switch({
-      value: true,
-      trackColor: { false: "#111111", true: "#22cc44" },
-    });
+    const on = render(makeInstance(), () =>
+      RN.Switch({
+        value: true,
+        trackColor: { false: "#111111", true: "#22cc44" },
+      }),
+    );
     check(
       at("Switch on track + thumb right"),
       flat(on.props.style).backgroundColor === "#22cc44" &&
@@ -145,10 +149,54 @@ async function runSuite(label, RN) {
       on.props.accessibilityState.checked === true,
     );
     let fired = 0;
-    const dis = RN.Switch({ value: false, disabled: true, onValueChange: () => fired++ });
+    const dis = render(makeInstance(), () =>
+      RN.Switch({ value: false, disabled: true, onValueChange: () => fired++ }),
+    );
     check(
       at("Switch disabled has no onPress"),
       dis.props.onPress === undefined && fired === 0,
+    );
+    // Drag-to-toggle: thumb follows the pointer, release past the
+    // midpoint fires once; a short drag back settles off, no fire.
+    const dragEvents = [];
+    const dragInst = makeInstance();
+    const dragProps = {
+      value: false,
+      onValueChange: (v) => dragEvents.push(v),
+    };
+    let dragEl = render(dragInst, () => RN.Switch(dragProps));
+    const ev = (locationX, timestamp) => ({ nativeEvent: { locationX, timestamp } });
+    dragEl.props.onResponderGrant(ev(15, 0));
+    dragEl.props.onResponderMove(ev(25, 100));
+    dragEl = render(dragInst, () => RN.Switch(dragProps));
+    check(
+      at("Switch drag moves thumb continuously"),
+      flat(dragEl.children[0].props.style).marginLeft > 2 &&
+        flat(dragEl.children[0].props.style).marginLeft < 22,
+    );
+    dragEl.props.onResponderMove(ev(45, 200));
+    dragEl.props.onResponderRelease(ev(45, 210));
+    check(
+      at("Switch drag past midpoint fires true once"),
+      JSON.stringify(dragEvents) === "[true]",
+    );
+    dragEl = render(dragInst, () => RN.Switch(dragProps));
+    check(
+      at("Switch rejected drag returns thumb to prop"),
+      flat(dragEl.children[0].props.style).marginLeft === 2,
+    );
+    dragEl.props.onResponderGrant(ev(15, 300));
+    dragEl.props.onResponderMove(ev(22, 400));
+    dragEl.props.onResponderRelease(ev(22, 410));
+    check(
+      at("Switch short drag settles off without firing"),
+      JSON.stringify(dragEvents) === "[true]",
+    );
+    dragEl.props.onResponderGrant(ev(15, 500));
+    dragEl.props.onResponderRelease(ev(15, 510));
+    check(
+      at("Switch tap via responder toggles"),
+      JSON.stringify(dragEvents) === "[true,true]",
     );
   }
 

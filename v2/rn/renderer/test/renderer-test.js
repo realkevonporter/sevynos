@@ -1489,6 +1489,9 @@ function scrollViewInstance() {
 
 function wheel(dx, dy) {
   Sevyn._handlers.scroll({ x: 400, y: 250, dx, dy });
+  // Momentum/refresh physics settle on timers in production;
+  // flush the same steps synchronously for deterministic tests.
+  renderer._flushScrollPhysics();
 }
 
 renderer.update(h(ScrollApp));
@@ -1636,6 +1639,21 @@ check("snap: snapToOffsets wins, edges snap by default", () => {
     "snapToEnd=false scrolls freely after the last offset",
   );
 });
+check("momentum: decelerationRate shapes projected resting offset", () => {
+  const project = renderer._momentumProjectedOffset;
+  const normal = project(0, 1, "normal");
+  const fast = project(0, 1, "fast");
+  const numeric = project(0, 1, 0.995);
+  assert.ok(normal > numeric && numeric > fast, "normal glides furthest");
+  assert.ok(Math.abs(fast - 99.5) < 1, "fast: v/-ln(0.99) ~= 99.5px");
+});
+check("refresh: rubber-band resistance past the threshold", () => {
+  const shown = renderer._refreshDisplayedPull;
+  assert.equal(shown(32), 32, "linear below threshold");
+  assert.equal(shown(64), 64);
+  assert.ok(shown(128) > 64 && shown(128) < 128, "resisted past threshold");
+  assert.ok(shown(10000) <= 110, "capped");
+});
 check("scroll indicator thumb geometry", () => {
   assert.deepEqual(renderer._scrollIndicatorThumb(500, 2000, 750), {
     length: 125,
@@ -1701,13 +1719,17 @@ check("paging: vertical indicator thumb paints by default", () => {
 check("paging: wheel tick turns one page, lifecycle fires in order", () => {
   wheel(0, 120);
   assert.equal(scrollViewInstance().scrollY, 500);
-  assert.deepEqual(pagingEvents, [
-    "beginDrag:0",
-    "scroll:500",
-    "endDrag:500",
-    "momentumBegin:500",
-    "momentumEnd:500",
-  ]);
+  // Burst scroll at the raw offset, drag ends, momentum glides
+  // to the page and ends there.
+  assert.equal(pagingEvents[0], "beginDrag:0");
+  assert.equal(pagingEvents[1], "scroll:120");
+  assert.ok(pagingEvents.includes("endDrag:120"));
+  assert.ok(pagingEvents.includes("momentumBegin:120"));
+  assert.equal(pagingEvents[pagingEvents.length - 1], "momentumEnd:500");
+  assert.ok(
+    pagingEvents.indexOf("endDrag:120") < pagingEvents.indexOf("momentumBegin:120"),
+    "endDrag before momentumBegin",
+  );
   wheel(0, 120);
   assert.equal(scrollViewInstance().scrollY, 1000);
   wheel(0, -120);
@@ -1716,11 +1738,11 @@ check("paging: wheel tick turns one page, lifecycle fires in order", () => {
   assert.equal(scrollViewInstance().scrollY, 1500, "clamps at content end");
   assert.equal(indicatorThumb().y, 375, "thumb tracks to the bottom");
 });
-check("paging: wheel at the edge fires no lifecycle", () => {
+check("paging: wheel at the edge bounces back to the edge", () => {
   pagingEvents.length = 0;
   wheel(0, 120);
-  assert.equal(scrollViewInstance().scrollY, 1500);
-  assert.deepEqual(pagingEvents, ["scroll:1500"]);
+  assert.equal(scrollViewInstance().scrollY, 1500, "bounce returns to edge");
+  assert.equal(pagingEvents[pagingEvents.length - 1], "momentumEnd:1500");
 });
 check("paging: scrollTo is exact, scrollBy snaps, neither drags", () => {
   const sv = scrollViewInstance();
@@ -4548,17 +4570,47 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   });
 
   // ---- paint: inset boxShadow + Image tint/blur -------------
-  renderer.update(h("View",{style:{width:400,height:300,backgroundColor:"#000000"}},
-    h("View",{style:{width:120,height:60,backgroundColor:"#222222",boxShadow:[{offsetX:2,offsetY:3,blurRadius:6,spreadDistance:1,color:"#ff0000",inset:true}]}}),
-    h("Image",{source:{uri:"/tmp/x.png"},tintColor:"#00ff00",blurRadius:4,style:{width:40,height:40}})));
-  check("paint inset shadow rings + image tint/blur ops",()=>{
-    const ops=lastPresent().ops;
-    const rings=ops.filter(o=>o.type==="rect"&&o.strokeColor&&String(o.strokeColor).startsWith("#ff0000"));
-    assert.ok(rings.length>=2,"inset rings "+rings.length);
-    const card=ops.find(o=>o.type==="rect"&&o.color==="#222222");
-    assert.ok(ops.indexOf(rings[0])>ops.indexOf(card),"inset above bg");
-    const img=ops.find(o=>o.type==="image");
-    assert.equal(img.tintColor,"#00ff00"); assert.equal(img.imageBlurRadius,4);
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#000000" } },
+      h("View", {
+        style: {
+          width: 120,
+          height: 60,
+          backgroundColor: "#222222",
+          boxShadow: [
+            {
+              offsetX: 2,
+              offsetY: 3,
+              blurRadius: 6,
+              spreadDistance: 1,
+              color: "#ff0000",
+              inset: true,
+            },
+          ],
+        },
+      }),
+      h("Image", {
+        source: { uri: "/tmp/x.png" },
+        tintColor: "#00ff00",
+        blurRadius: 4,
+        style: { width: 40, height: 40 },
+      }),
+    ),
+  );
+  check("paint inset shadow rings + image tint/blur ops", () => {
+    const ops = lastPresent().ops;
+    const rings = ops.filter(
+      (o) =>
+        o.type === "rect" && o.strokeColor && String(o.strokeColor).startsWith("#ff0000"),
+    );
+    assert.ok(rings.length >= 2, "inset rings " + rings.length);
+    const card = ops.find((o) => o.type === "rect" && o.color === "#222222");
+    assert.ok(ops.indexOf(rings[0]) > ops.indexOf(card), "inset above bg");
+    const img = ops.find((o) => o.type === "image");
+    assert.equal(img.tintColor, "#00ff00");
+    assert.equal(img.imageBlurRadius, 4);
   });
 
   // ---- P1 RefreshControl pull gesture -----------------------
@@ -4595,6 +4647,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       assert.equal(refreshes, 1, "crossed threshold");
       Sevyn._handlers.scroll({ x: 200, y: 150, dx: 0, dy: -50 });
       assert.equal(refreshes, 1, "no refire within one pull");
+      // Release/idle springs the pull closed (Track A physics).
+      renderer._flushScrollPhysics();
+      const settled = lastPresent().ops;
+      assert.ok(
+        !settled.some((o) => o.type === "text" && o.text === "Pull"),
+        "header springs closed after release",
+      );
     });
     renderer.update(
       h(
@@ -4618,216 +4677,222 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         "content shifted by header, y=" + (content && content.y),
       );
     });
-  // --- RN P3: a11y tree + focus, responder, FX paint, LayoutAnimation --
-  {
-    const focusEvents = [];
-    const keyEvents = [];
-    renderer.update(
-      h(
-        "View",
-        { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+    // --- RN P3: a11y tree + focus, responder, FX paint, LayoutAnimation --
+    {
+      const focusEvents = [];
+      const keyEvents = [];
+      renderer.update(
         h(
-          "Pressable",
-          {
-            accessibilityRole: "button",
-            accessibilityLabel: "Save",
-            accessibilityHint: "Saves the file",
-            onFocus: () => focusEvents.push("focus:save"),
-            onBlur: () => focusEvents.push("blur:save"),
-            style: { width: 120, height: 44, backgroundColor: "#1f2937" },
-          },
-          h("Text", { style: { fontSize: 14, color: "#fff" } }, "Save"),
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          h(
+            "Pressable",
+            {
+              accessibilityRole: "button",
+              accessibilityLabel: "Save",
+              accessibilityHint: "Saves the file",
+              onFocus: () => focusEvents.push("focus:save"),
+              onBlur: () => focusEvents.push("blur:save"),
+              style: { width: 120, height: 44, backgroundColor: "#1f2937" },
+            },
+            h("Text", { style: { fontSize: 14, color: "#fff" } }, "Save"),
+          ),
+          h(
+            "View",
+            {
+              accessible: true,
+              accessibilityRole: "switch",
+              accessibilityLabel: "Wi-Fi",
+              accessibilityState: { checked: true },
+              tabIndex: 0,
+              onKeyDown: (e) => {
+                keyEvents.push(e.nativeEvent.key);
+                return true;
+              },
+              style: { width: 120, height: 44, backgroundColor: "#111827" },
+            },
+            h("Text", { style: { fontSize: 14, color: "#fff" } }, "Wi-Fi on"),
+          ),
+          h("View", {
+            accessibilityElementsHidden: true,
+            style: { width: 50, height: 20, backgroundColor: "#000000" },
+          }),
         ),
+      );
+      check("P3 a11y tree: roles/labels/state, hidden pruned", () => {
+        const tree = renderer.getAccessibilityTree();
+        const flat = [];
+        const walk = (nodes) =>
+          nodes.forEach((n) => {
+            flat.push(n);
+            walk(n.children);
+          });
+        walk(tree);
+        const save = flat.find((n) => n.label === "Save");
+        const wifi = flat.find((n) => n.label === "Wi-Fi");
+        assert.ok(
+          save &&
+            save.role === "button" &&
+            save.hint === "Saves the file" &&
+            save.focusable,
+        );
+        assert.ok(
+          wifi && wifi.role === "switch" && wifi.state.checked === true && wifi.focusable,
+        );
+        assert.ok(!flat.some((n) => n.bounds.width === 50), "hidden node pruned");
+        assert.ok(save.bounds.width === 120, "bounds absolute");
+      });
+      check("P3 focus traversal fires onFocus/onBlur, onKeyDown consumes", () => {
+        focusEvents.length = 0;
+        Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Save
+        assert.deepEqual(focusEvents, ["focus:save"]);
+        Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Wi-Fi
+        assert.deepEqual(focusEvents, ["focus:save", "blur:save"]);
+        Sevyn._handlers.key({ key: 57, pressed: true, char: " " }); // Space
+        assert.deepEqual(keyEvents, ["Space"]);
+      });
+      check("P3 setAccessibilityFocus by tag", () => {
+        const tree = renderer.getAccessibilityTree();
+        const flat = [];
+        const walk = (nodes) =>
+          nodes.forEach((n) => {
+            flat.push(n);
+            walk(n.children);
+          });
+        walk(tree);
+        const save = flat.find((n) => n.label === "Save");
+        assert.equal(renderer.setAccessibilityFocus(save.tag), true);
+        assert.equal(renderer._focusedInstance().yogaId, save.tag);
+      });
+      check("P3 Escape consults BackHandler before blur", () => {
+        let backs = 0;
+        renderer.setBackPressHandler(() => {
+          backs++;
+          return true;
+        });
+        Sevyn._handlers.key({ key: 1, pressed: true }); // Escape
+        assert.equal(backs, 1);
+        assert.ok(renderer._focusedInstance(), "focus kept when back consumed");
+        renderer.setBackPressHandler(null);
+      });
+      // Responder routing + PanResponder-shaped props
+      const responderEvents = [];
+      renderer.update(
         h(
           "View",
           {
-            accessible: true,
-            accessibilityRole: "switch",
-            accessibilityLabel: "Wi-Fi",
-            accessibilityState: { checked: true },
-            tabIndex: 0,
-            onKeyDown: (e) => {
-              keyEvents.push(e.nativeEvent.key);
-              return true;
+            style: { width: 800, height: 600, backgroundColor: "#0b0b0f" },
+            onStartShouldSetResponder: () => {
+              responderEvents.push("parent-should");
+              return false;
             },
-            style: { width: 120, height: 44, backgroundColor: "#111827" },
           },
-          h("Text", { style: { fontSize: 14, color: "#fff" } }, "Wi-Fi on"),
+          h("View", {
+            onStartShouldSetResponder: () => true,
+            onResponderGrant: (e) => responderEvents.push("grant:" + e.nativeEvent.pageX),
+            onResponderMove: () => responderEvents.push("move"),
+            onResponderRelease: () => responderEvents.push("release"),
+            style: { width: 200, height: 200, backgroundColor: "#1f2937" },
+          }),
         ),
-        h("View", {
-          accessibilityElementsHidden: true,
-          style: { width: 50, height: 20, backgroundColor: "#000000" },
-        }),
-      ),
-    );
-    check("P3 a11y tree: roles/labels/state, hidden pruned", () => {
-      const tree = renderer.getAccessibilityTree();
-      const flat = [];
-      const walk = (nodes) =>
-        nodes.forEach((n) => {
-          flat.push(n);
-          walk(n.children);
+      );
+      check("P3 responder claim/grant/move/release", () => {
+        const hit = lastPresent().ops.find(
+          (o) => o.nodeId != null && o.nodeId >= 0 && o.w === 200,
+        );
+        assert.ok(hit, "responder hit rect emitted");
+        Sevyn._handlers.pointer({
+          type: "button",
+          x: 50,
+          y: 50,
+          button: 1,
+          pressed: true,
+          nodeId: hit.nodeId,
         });
-      walk(tree);
-      const save = flat.find((n) => n.label === "Save");
-      const wifi = flat.find((n) => n.label === "Wi-Fi");
-      assert.ok(
-        save &&
-          save.role === "button" &&
-          save.hint === "Saves the file" &&
-          save.focusable,
-      );
-      assert.ok(
-        wifi && wifi.role === "switch" && wifi.state.checked === true && wifi.focusable,
-      );
-      assert.ok(!flat.some((n) => n.bounds.width === 50), "hidden node pruned");
-      assert.ok(save.bounds.width === 120, "bounds absolute");
-    });
-    check("P3 focus traversal fires onFocus/onBlur, onKeyDown consumes", () => {
-      focusEvents.length = 0;
-      Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Save
-      assert.deepEqual(focusEvents, ["focus:save"]);
-      Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> Wi-Fi
-      assert.deepEqual(focusEvents, ["focus:save", "blur:save"]);
-      Sevyn._handlers.key({ key: 57, pressed: true, char: " " }); // Space
-      assert.deepEqual(keyEvents, ["Space"]);
-    });
-    check("P3 setAccessibilityFocus by tag", () => {
-      const tree = renderer.getAccessibilityTree();
-      const flat = [];
-      const walk = (nodes) =>
-        nodes.forEach((n) => {
-          flat.push(n);
-          walk(n.children);
+        Sevyn._handlers.pointer({
+          type: "motion",
+          x: 80,
+          y: 60,
+          button: 1,
+          pressed: true,
         });
-      walk(tree);
-      const save = flat.find((n) => n.label === "Save");
-      assert.equal(renderer.setAccessibilityFocus(save.tag), true);
-      assert.equal(renderer._focusedInstance().yogaId, save.tag);
-    });
-    check("P3 Escape consults BackHandler before blur", () => {
-      let backs = 0;
-      renderer.setBackPressHandler(() => {
-        backs++;
-        return true;
+        Sevyn._handlers.pointer({
+          type: "button",
+          x: 80,
+          y: 60,
+          button: 1,
+          pressed: false,
+        });
+        assert.deepEqual(responderEvents, ["grant:50", "move", "release"]);
       });
-      Sevyn._handlers.key({ key: 1, pressed: true }); // Escape
-      assert.equal(backs, 1);
-      assert.ok(renderer._focusedInstance(), "focus kept when back consumed");
-      renderer.setBackPressHandler(null);
-    });
-    // Responder routing + PanResponder-shaped props
-    const responderEvents = [];
-    renderer.update(
-      h(
-        "View",
-        {
-          style: { width: 800, height: 600, backgroundColor: "#0b0b0f" },
-          onStartShouldSetResponder: () => {
-            responderEvents.push("parent-should");
-            return false;
+      // FX paint: opacity + translate + scale reach ops
+      renderer.update(
+        h(
+          "View",
+          { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
+          h("View", {
+            style: {
+              width: 100,
+              height: 100,
+              backgroundColor: "#ff0000",
+              opacity: 0.5,
+              transform: [{ translateX: 30 }, { scale: 2 }],
+            },
+          }),
+        ),
+      );
+      check("P3 opacity/translate/scale stamp ops", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#ff0000",
+        );
+        assert.ok(op, "rect present");
+        assert.equal(op.opacity, 0.5);
+        assert.equal(op.x, 30);
+        assert.equal(op.scaleX, 2);
+        assert.equal(op.scaleY, 2);
+      });
+      // LayoutAnimation glide
+      const layoutTree = (left) =>
+        h(
+          "View",
+          {
+            style: {
+              width: 800,
+              height: 600,
+              flexDirection: "row",
+              backgroundColor: "#0b0b0f",
+            },
           },
+          h("View", { style: { width: left, height: 100 } }),
+          h("View", {
+            style: { width: 100, height: 100, backgroundColor: "#00ff00" },
+          }),
+        );
+      renderer.update(layoutTree(0));
+      let layoutDone = false;
+      renderer.animateNextLayout(
+        { duration: 120, update: { type: "linear", property: "opacity" } },
+        () => {
+          layoutDone = true;
         },
-        h("View", {
-          onStartShouldSetResponder: () => true,
-          onResponderGrant: (e) => responderEvents.push("grant:" + e.nativeEvent.pageX),
-          onResponderMove: () => responderEvents.push("move"),
-          onResponderRelease: () => responderEvents.push("release"),
-          style: { width: 200, height: 200, backgroundColor: "#1f2937" },
-        }),
-      ),
-    );
-    check("P3 responder claim/grant/move/release", () => {
-      const hit = lastPresent().ops.find(
-        (o) => o.nodeId != null && o.nodeId >= 0 && o.w === 200,
       );
-      assert.ok(hit, "responder hit rect emitted");
-      Sevyn._handlers.pointer({
-        type: "button",
-        x: 50,
-        y: 50,
-        button: 1,
-        pressed: true,
-        nodeId: hit.nodeId,
+      renderer.update(layoutTree(200));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      check("P3 LayoutAnimation glides moved view", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#00ff00",
+        );
+        assert.ok(op && op.x > 0 && op.x < 200, "mid-glide x=" + (op && op.x));
       });
-      Sevyn._handlers.pointer({ type: "motion", x: 80, y: 60, button: 1, pressed: true });
-      Sevyn._handlers.pointer({
-        type: "button",
-        x: 80,
-        y: 60,
-        button: 1,
-        pressed: false,
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      check("P3 LayoutAnimation completes at target", () => {
+        const op = lastPresent().ops.find(
+          (o) => o.type === "rect" && o.color === "#00ff00",
+        );
+        assert.equal(op.x, 200);
+        assert.equal(layoutDone, true);
       });
-      assert.deepEqual(responderEvents, ["grant:50", "move", "release"]);
-    });
-    // FX paint: opacity + translate + scale reach ops
-    renderer.update(
-      h(
-        "View",
-        { style: { width: 800, height: 600, backgroundColor: "#0b0b0f" } },
-        h("View", {
-          style: {
-            width: 100,
-            height: 100,
-            backgroundColor: "#ff0000",
-            opacity: 0.5,
-            transform: [{ translateX: 30 }, { scale: 2 }],
-          },
-        }),
-      ),
-    );
-    check("P3 opacity/translate/scale stamp ops", () => {
-      const op = lastPresent().ops.find(
-        (o) => o.type === "rect" && o.color === "#ff0000",
-      );
-      assert.ok(op, "rect present");
-      assert.equal(op.opacity, 0.5);
-      assert.equal(op.x, 30);
-      assert.equal(op.scaleX, 2);
-      assert.equal(op.scaleY, 2);
-    });
-    // LayoutAnimation glide
-    const layoutTree = (left) =>
-      h(
-        "View",
-        {
-          style: {
-            width: 800,
-            height: 600,
-            flexDirection: "row",
-            backgroundColor: "#0b0b0f",
-          },
-        },
-        h("View", { style: { width: left, height: 100 } }),
-        h("View", {
-          style: { width: 100, height: 100, backgroundColor: "#00ff00" },
-        }),
-      );
-    renderer.update(layoutTree(0));
-    let layoutDone = false;
-    renderer.animateNextLayout(
-      { duration: 120, update: { type: "linear", property: "opacity" } },
-      () => {
-        layoutDone = true;
-      },
-    );
-    renderer.update(layoutTree(200));
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    check("P3 LayoutAnimation glides moved view", () => {
-      const op = lastPresent().ops.find(
-        (o) => o.type === "rect" && o.color === "#00ff00",
-      );
-      assert.ok(op && op.x > 0 && op.x < 200, "mid-glide x=" + (op && op.x));
-    });
-    await new Promise((resolve) => setTimeout(resolve, 160));
-    check("P3 LayoutAnimation completes at target", () => {
-      const op = lastPresent().ops.find(
-        (o) => o.type === "rect" && o.color === "#00ff00",
-      );
-      assert.equal(op.x, 200);
-      assert.equal(layoutDone, true);
-    });
-  }
+    }
   }
 
   console.log(`\n${passed} renderer checks passed`);

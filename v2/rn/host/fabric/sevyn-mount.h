@@ -234,7 +234,8 @@ class SevynMount {
   // Without these, handlers that paginate/snap on momentum-end
   // (Reels paging) never run. Called from FabricRuntime::induceBeat
   // on the JS thread, before the beat flushes queued events.
-  void tickScrollEvents();
+  // True when momentum/refresh-spring paint changed.
+  bool tickScrollEvents();
 
   // Pressables hit-test fix — resolve a screen point to the mounted
   // view under it, in the SAME coordinate space emitNode paints in:
@@ -278,6 +279,12 @@ class SevynMount {
   // on iOS). False when the tag is not a Switch or it is
   // disabled. Runs on the JS thread (pointer dispatch).
   bool switchTap(facebook::react::Tag tag);
+  // Drag-to-toggle (Track A): phase 0 begin / 1 move / 2 end /
+  // 3 cancel at surface x. The thumb follows the pointer;
+  // release settles by midpoint (fast flick wins by direction)
+  // and fires onChange once only when the settled value
+  // changes; a tap (no drag) toggles. True when paint changed.
+  bool switchDrag(facebook::react::Tag tag, int phase, float x);
   // setValue / setNativeValue command: set the native value
   // without firing onChange. True when the tag is a Switch.
   bool setSwitchNativeValue(facebook::react::Tag tag, bool value);
@@ -432,6 +439,18 @@ class SevynMount {
   // matching endDrag/momentumEnd are still owed.
   std::unordered_map<facebook::react::Tag, std::chrono::steady_clock::time_point>
       scrollBursts_;
+  // Momentum physics (Track A): per-ScrollView burst velocity
+  // and glide target. Phase 0 = burst (drag), 1 = momentum.
+  struct ScrollPhysics {
+    int phase = 0;
+    float velocity = 0; // axis px/ms
+    float startOffset = 0;
+    float totalDelta = 0;
+    float target = 0;
+    std::chrono::steady_clock::time_point lastT{};
+    std::chrono::steady_clock::time_point lastStepT{};
+  };
+  std::unordered_map<facebook::react::Tag, ScrollPhysics> scrollPhysics_;
   // Fire endDrag + momentumEnd for one burst with current metrics
   // and clear it. No-op when no burst is active for the tag.
   void endScrollBurst(facebook::react::Tag tag);
@@ -552,6 +571,14 @@ class SevynMount {
     bool hasNative = false;
     bool lastPropsValue = false;
     bool hasProps = false;
+    // Drag-to-toggle: fraction 0..1 while dragging.
+    bool dragging = false;
+    bool dragMoved = false;
+    float dragFraction = 0;
+    float dragStartX = 0;
+    float dragLastX = 0;
+    float dragVx = 0; // px/ms
+    std::chrono::steady_clock::time_point dragLastT{};
   };
   std::unordered_map<facebook::react::Tag, SwitchState> switchStates_;
   struct RefreshState {

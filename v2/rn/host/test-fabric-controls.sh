@@ -75,14 +75,18 @@ python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv
 grep -q '"renderer": *"fabric"' "$WORK/bundle/manifest.json" || {
   echo "error: output manifest does not name renderer fabric" >&2; exit 1; }
 
-# --- Timed input: tap the Switch (16,16 + intrinsic 51x31), then
-# pull-scroll the ScrollView (below the image; y ~260 is inside its
-# 200px frame) past the 64px refresh threshold with two -40 deltas.
+# --- Timed input: drag the Switch thumb right (16,16 + intrinsic
+# 51x31) past its midpoint, then pull-scroll the ScrollView
+# (below the image; y ~300 is inside its 200px frame) past the
+# 64px refresh threshold with two -40 deltas.
 INPUT="$WORK/input.txt"
 cat >"$INPUT" <<'EOF'
-1500 tap 41 31
-3000 scroll 400 300 0 -40
-3100 scroll 400 300 0 -40
+1500 pointer down 24 31
+1600 pointer move 44 31
+1700 pointer move 62 31
+1800 pointer up 62 31
+3000 scroll 400 320 0 -40
+3100 scroll 400 320 0 -40
 EOF
 
 # --- Run the host headless ---
@@ -99,8 +103,11 @@ grep -q "SEVYN_FABRIC_BOOTSTRAP" "$LOG" || fail "no SEVYN_FABRIC_BOOTSTRAP (Fabr
 # Descriptors mounted + painted (not empty boxes).
 grep -q "FABRIC mount switch .*value=0" "$LOG" || fail "no switch paint (descriptor/paint missing)"
 grep -q "FABRIC mount activity .*animating=1" "$LOG" || fail "no activity indicator paint"
-# Tap toggled through JS.
-grep -q "CONTROLS switch value=true" "$LOG" || fail "tap did not fire Switch onValueChange(true)"
+# Drag toggled through JS.
+grep -q "FABRIC switch drag .*value=1" "$LOG" || fail "drag did not settle Switch on"
+grep -q "CONTROLS switch value=true" "$LOG" || fail "drag did not fire Switch onValueChange(true)"
+# Inline attachment in Text laid out at real size, offset in line.
+grep -Eq "CONTROLS inline layout x=[1-9][0-9]* y=[0-9]+ w=24 h=24" "$LOG" || fail "inline View in Text did not lay out at 24x24 in-line"
 grep -q "Switch: on" "$LOG" || fail "switch state text never turned on"
 # Image load cycle + ImageLoader.
 grep -q "CONTROLS image loadStart" "$LOG" || fail "no Image onLoadStart"
@@ -111,6 +118,6 @@ grep -q "CONTROLS prefetch ok" "$LOG" || fail "Image.prefetch did not resolve"
 # Pull-to-refresh fired through JS.
 grep -q "FABRIC refresh .*pull=" "$LOG" || fail "pull did not reach the refresh threshold"
 grep -q "CONTROLS refresh onRefresh" "$LOG" || fail "pull did not fire RefreshControl onRefresh"
-echo "PASS: fabric controls (switch toggle, activity paint, image load/getSize/prefetch, pull-to-refresh)"
+echo "PASS: fabric controls (switch drag, inline text attachment, activity paint, image load/getSize/prefetch, pull-to-refresh)"
 
 # CI retrigger: previous run hit the arm64 Hermes cache link failure also present on main.
