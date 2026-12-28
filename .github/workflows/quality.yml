@@ -860,6 +860,10 @@ jobs:
         run: node v2/tokrah/shim/test-stub-multi-slider.js
       - name: Run the app-build list virtualization parity test (fake host, no Hermes)
         run: node v2/app-build/test-list-virtualization.js
+      - name: Run the RN P2 modules test (StatusBar/Keyboard/Dimensions/Appearance/Platform, both shim copies)
+        run: node v2/app-build/test-rn-p2-modules.js
+      - name: Run the env fetch/XHR test (Headers/Request/Response/Abort/FormData/binary, both env copies)
+        run: node v2/app-build/test-env-fetch.mjs
       - name: Run the build-config regression test (vector-icons mainFields + arch-namespaced fabric cache)
         run: node v2/app-build/test-build-config-regression.js
       - name: Run the S1 fake-success purge shim test (toast/location/crypto/ads/unknown-module honest failure; fake host, no Hermes)

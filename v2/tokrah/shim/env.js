@@ -659,48 +659,851 @@
     };
   }
 
-  // ---- HTTP transport -----------------------------------------------
-  // Response shape both transports return: {status, headers, body}
-  // (body is a string; binary bodies are out of scope for M6).
-  // Host transport: one `sevyn net fetch` exec per request. The CLI
-  // verb prints "<status>\n<headers-json>\n<body>". Prefer the async
-  // bridge (Sevyn.execAsync): the synchronous exec blocks the JS
-  // thread for the whole request, and a socket.io long-poll (held
-  // open ~5 s by the server ping) would starve the app — the feed
-  // never paints and taps land on stale layouts. execAsync runs the
-  // CLI on a worker thread and resolves on the main loop. Falls back
-  // to the synchronous exec on hosts that predate it.
+  // ---- HTTP transport + fetch/XHR ----------------------------------
+  // One transport serves fetch and XMLHttpRequest. A transport is
+  // httpRequest(method, url, headersObject, body) -> Promise of
+  // {status, headers, body, statusText?, url?, redirected?}.
+  // Request body: a string for text bodies (the historical contract),
+  // a Uint8Array for binary bodies (Blob/FormData/ArrayBuffer/view).
+  // Response body: a string, or a Uint8Array/ArrayBuffer for exact
+  // binary; a string body with bodyEncoding:"latin1" is read as one
+  // byte per char code, any other string as UTF-8 text.
+  //
+  // Host transport limits (checked against `sevyn net fetch` in
+  // v2/update/sevyn.c, 2026-12-27): the CLI percent-decodes --data
+  // into a 64 KiB buffer and sends strlen(body) bytes, so request
+  // bytes travel percent-encoded exactly EXCEPT a NUL byte, which
+  // would silently truncate the body — execRequest rejects NUL and
+  // over-64 KiB bodies loudly instead. The reply is
+  // "<status>\n<headers-json>\n<body>" printed with printf("%s"),
+  // capped at 64 KiB, and the exec bridge hands JS a UTF-8-decoded
+  // string: a response body therefore survives exactly only when it
+  // is valid UTF-8 with no NUL (arrayBuffer() re-encodes it), and
+  // the CLI follows redirects internally without reporting the
+  // final URL, so Response.url/redirected reflect the request URL
+  // on the host. True binary download stays `sevyn net download`.
+  // The Node harness (__sevynHttpRequest) returns a UTF-8 string
+  // body today; it may return a Uint8Array for exact binary.
+
+  function utf8Encode(str) {
+    const s = String(str);
+    const bytes = [];
+    for (let i = 0; i < s.length; i++) {
+      let c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          c = 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        } else c = 0xfffd;
+      } else if (c >= 0xdc00 && c <= 0xdfff) c = 0xfffd;
+      if (c < 0x80) bytes.push(c);
+      else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c < 0x10000)
+        bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      else
+        bytes.push(
+          0xf0 | (c >> 18),
+          0x80 | ((c >> 12) & 0x3f),
+          0x80 | ((c >> 6) & 0x3f),
+          0x80 | (c & 0x3f),
+        );
+    }
+    return new Uint8Array(bytes);
+  }
+  function utf8Decode(bytes) {
+    let out = "";
+    let i = 0;
+    while (i < bytes.length) {
+      const b0 = bytes[i];
+      let cp = -1;
+      let len = 0;
+      if (b0 < 0x80) {
+        cp = b0;
+        len = 1;
+      } else if ((b0 & 0xe0) === 0xc0 && b0 >= 0xc2) {
+        cp = b0 & 0x1f;
+        len = 2;
+      } else if ((b0 & 0xf0) === 0xe0) {
+        cp = b0 & 0x0f;
+        len = 3;
+      } else if ((b0 & 0xf8) === 0xf0 && b0 <= 0xf4) {
+        cp = b0 & 0x07;
+        len = 4;
+      }
+      if (len === 0 || i + len > bytes.length) {
+        out += "�";
+        i++;
+        continue;
+      }
+      let valid = true;
+      for (let j = 1; j < len; j++) {
+        const bj = bytes[i + j];
+        if ((bj & 0xc0) !== 0x80) {
+          valid = false;
+          break;
+        }
+        cp = (cp << 6) | (bj & 0x3f);
+      }
+      if (
+        !valid ||
+        (len === 3 && cp < 0x800) ||
+        (len === 4 && (cp < 0x10000 || cp > 0x10ffff)) ||
+        (cp >= 0xd800 && cp <= 0xdfff)
+      ) {
+        out += "�";
+        i++;
+        continue;
+      }
+      i += len;
+      if (cp < 0x10000) out += String.fromCharCode(cp);
+      else {
+        cp -= 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      }
+    }
+    return out;
+  }
+  function latin1Decode(str) {
+    const bytes = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i) & 0xff;
+    return bytes;
+  }
+  function isArrayBuffer(v) {
+    return (
+      v != null &&
+      typeof v === "object" &&
+      Object.prototype.toString.call(v) === "[object ArrayBuffer]"
+    );
+  }
+  function viewBytes(v) {
+    return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  }
+  function copyBytes(bytes) {
+    const out = new Uint8Array(bytes.length);
+    out.set(bytes);
+    return out;
+  }
+  function concatBytes(parts) {
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+  function domError(message, name) {
+    if (typeof DOMException === "function") return new DOMException(message, name);
+    const e = new Error(message);
+    e.name = name;
+    return e;
+  }
+  function iteratorOf(items) {
+    let i = 0;
+    const it = {
+      next: function () {
+        return i < items.length
+          ? { value: items[i++], done: false }
+          : { value: undefined, done: true };
+      },
+    };
+    if (typeof Symbol === "function" && Symbol.iterator)
+      it[Symbol.iterator] = function () {
+        return it;
+      };
+    return it;
+  }
+  function emitEvent(target, type, event) {
+    const ev = event || {};
+    if (!ev.type) ev.type = type;
+    if (!ev.target) ev.target = target;
+    if (!ev.currentTarget) ev.currentTarget = target;
+    const h = target["on" + type];
+    if (typeof h === "function") {
+      try {
+        h.call(target, ev);
+      } catch (e) {}
+    }
+    const list = (target._listeners && target._listeners[type]) || [];
+    for (const fn of list.slice()) {
+      try {
+        fn.call(target, ev);
+      } catch (e) {}
+    }
+    return ev;
+  }
+  function addEventTargetMethods(proto) {
+    proto.addEventListener = function (type, fn) {
+      if (typeof fn !== "function") return;
+      if (!this._listeners) this._listeners = {};
+      const list = (this._listeners[type] = this._listeners[type] || []);
+      if (list.indexOf(fn) < 0) list.push(fn);
+    };
+    proto.removeEventListener = function (type, fn) {
+      const list = this._listeners && this._listeners[type];
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    };
+    proto.dispatchEvent = function (event) {
+      if (!event || !event.type) throw new TypeError("dispatchEvent: no event type");
+      emitEvent(this, event.type, event);
+      return true;
+    };
+  }
+
+  // ---- Headers -------------------------------------------------------
+  function SevynHeaders(init) {
+    this._map = {}; // lowercase name -> [values]
+    this._order = []; // lowercase names, first-seen order
+    if (init == null) return;
+    if (init instanceof SevynHeaders) {
+      for (const name of init._order)
+        for (const v of init._map[name]) this.append(name, v);
+      return;
+    }
+    if (
+      typeof init === "object" &&
+      typeof init.forEach === "function" &&
+      typeof init.get === "function"
+    ) {
+      // A foreign Headers (Node/whatwg-fetch): copy via forEach.
+      const self = this;
+      init.forEach(function (value, name) {
+        self.append(name, value);
+      });
+      return;
+    }
+    if (
+      typeof init === "object" &&
+      typeof Symbol === "function" &&
+      Symbol.iterator &&
+      typeof init[Symbol.iterator] === "function"
+    ) {
+      for (const pair of init) {
+        if (!pair || pair.length !== 2)
+          throw new TypeError("Headers: sequence entry must be a [name, value] pair");
+        this.append(pair[0], pair[1]);
+      }
+      return;
+    }
+    if (typeof init === "object" && typeof init.length === "number") {
+      for (let i = 0; i < init.length; i++) {
+        const pair = init[i];
+        if (!pair || pair.length !== 2)
+          throw new TypeError("Headers: sequence entry must be a [name, value] pair");
+        this.append(pair[0], pair[1]);
+      }
+      return;
+    }
+    if (typeof init === "object") {
+      for (const name of Object.keys(init)) {
+        const value = init[name];
+        if (Array.isArray(value)) for (const v of value) this.append(name, v);
+        else if (value != null) this.append(name, value);
+      }
+      return;
+    }
+    throw new TypeError("Headers: unsupported initializer");
+  }
+  SevynHeaders.prototype._name = function (name) {
+    const n = String(name).toLowerCase();
+    if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(n))
+      throw new TypeError("Headers: invalid header name " + JSON.stringify(String(name)));
+    return n;
+  };
+  SevynHeaders.prototype._value = function (value) {
+    const v = String(value).replace(/^[\t ]+|[\t ]+$/g, "");
+    if (/[\0\r\n]/.test(v)) throw new TypeError("Headers: invalid header value");
+    return v;
+  };
+  SevynHeaders.prototype.append = function (name, value) {
+    const n = this._name(name);
+    if (!this._map[n]) {
+      this._map[n] = [];
+      this._order.push(n);
+    }
+    this._map[n].push(this._value(value));
+  };
+  SevynHeaders.prototype.set = function (name, value) {
+    const n = this._name(name);
+    if (!this._map[n]) this._order.push(n);
+    this._map[n] = [this._value(value)];
+  };
+  SevynHeaders.prototype.get = function (name) {
+    const values = this._map[this._name(name)];
+    return values ? values.join(", ") : null;
+  };
+  SevynHeaders.prototype.getSetCookie = function () {
+    return (this._map["set-cookie"] || []).slice();
+  };
+  SevynHeaders.prototype.has = function (name) {
+    return !!this._map[this._name(name)];
+  };
+  SevynHeaders.prototype.delete = function (name) {
+    const n = this._name(name);
+    if (!this._map[n]) return;
+    delete this._map[n];
+    this._order.splice(this._order.indexOf(n), 1);
+  };
+  SevynHeaders.prototype._entriesList = function () {
+    const names = this._order.slice().sort();
+    const out = [];
+    for (const name of names) {
+      if (name === "set-cookie") for (const v of this._map[name]) out.push([name, v]);
+      else out.push([name, this._map[name].join(", ")]);
+    }
+    return out;
+  };
+  SevynHeaders.prototype.entries = function () {
+    return iteratorOf(this._entriesList());
+  };
+  SevynHeaders.prototype.keys = function () {
+    return iteratorOf(
+      this._entriesList().map(function (p) {
+        return p[0];
+      }),
+    );
+  };
+  SevynHeaders.prototype.values = function () {
+    return iteratorOf(
+      this._entriesList().map(function (p) {
+        return p[1];
+      }),
+    );
+  };
+  SevynHeaders.prototype.forEach = function (fn, thisArg) {
+    const entries = this._entriesList();
+    for (const pair of entries) fn.call(thisArg, pair[1], pair[0], this);
+  };
+  if (typeof Symbol === "function" && Symbol.iterator)
+    SevynHeaders.prototype[Symbol.iterator] = SevynHeaders.prototype.entries;
+  function headersToObject(headers) {
+    const obj = {};
+    headers.forEach(function (value, name) {
+      obj[name] = value;
+    });
+    return obj;
+  }
+
+  // ---- Blob / File ---------------------------------------------------
+  function SevynBlob(parts, options) {
+    const chunks = [];
+    if (parts != null) {
+      if (typeof parts === "string" || typeof parts.length !== "number")
+        throw new TypeError("Blob: parts must be a sequence");
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (part instanceof SevynBlob) chunks.push(part._bytes);
+        else if (typeof part === "string") chunks.push(utf8Encode(part));
+        else if (ArrayBuffer.isView(part)) chunks.push(copyBytes(viewBytes(part)));
+        else if (isArrayBuffer(part)) chunks.push(copyBytes(new Uint8Array(part)));
+        else if (
+          part &&
+          typeof part === "object" &&
+          typeof part.arrayBuffer === "function"
+        )
+          throw domError(
+            "foreign Blob part cannot be read synchronously by the env transport",
+            "NotSupportedError",
+          );
+        else chunks.push(utf8Encode(String(part)));
+      }
+    }
+    this._bytes = concatBytes(chunks);
+    this.size = this._bytes.length;
+    let type = options && options.type != null ? String(options.type).toLowerCase() : "";
+    if (/[^\x20-\x7e]/.test(type)) type = "";
+    this.type = type;
+  }
+  SevynBlob.prototype.arrayBuffer = function () {
+    return Promise.resolve(copyBytes(this._bytes).buffer);
+  };
+  SevynBlob.prototype.text = function () {
+    return Promise.resolve(utf8Decode(this._bytes));
+  };
+  SevynBlob.prototype.slice = function (start, end, contentType) {
+    const size = this.size;
+    let s = start == null ? 0 : Math.trunc(Number(start)) || 0;
+    let e = end == null ? size : Math.trunc(Number(end)) || 0;
+    if (s < 0) s = Math.max(size + s, 0);
+    else s = Math.min(s, size);
+    if (e < 0) e = Math.max(size + e, 0);
+    else e = Math.min(e, size);
+    if (e < s) e = s;
+    const blob = new SevynBlob([], { type: contentType || "" });
+    blob._bytes = this._bytes.slice(s, e);
+    blob.size = blob._bytes.length;
+    return blob;
+  };
+  SevynBlob.prototype.stream = function () {
+    if (typeof ReadableStream !== "function")
+      throw domError("Blob.stream: no ReadableStream on this host", "NotSupportedError");
+    const bytes = copyBytes(this._bytes);
+    return new ReadableStream({
+      start: function (controller) {
+        if (bytes.length) controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+  };
+  function SevynFile(parts, name, options) {
+    SevynBlob.call(this, parts, options);
+    this.name = String(name);
+    this.lastModified =
+      options && options.lastModified != null ? Number(options.lastModified) : Date.now();
+  }
+  SevynFile.prototype = Object.create(SevynBlob.prototype);
+  SevynFile.prototype.constructor = SevynFile;
+
+  // ---- FormData ------------------------------------------------------
+  function SevynFormData() {
+    this._entries = []; // [name, string | SevynFile | {_rnFile}]
+  }
+  SevynFormData.prototype._entryValue = function (value, filename) {
+    if (value instanceof SevynBlob) {
+      const name =
+        filename != null
+          ? String(filename)
+          : value.name != null
+            ? String(value.name)
+            : "blob";
+      if (value instanceof SevynFile && value.name === name) return value;
+      return new SevynFile([value], name, { type: value.type });
+    }
+    if (
+      value &&
+      typeof value === "object" &&
+      typeof value.arrayBuffer === "function" &&
+      typeof value.size === "number"
+    )
+      throw domError(
+        "foreign Blob in FormData cannot be read synchronously by the env transport",
+        "NotSupportedError",
+      );
+    if (value && typeof value === "object" && typeof value.uri === "string")
+      return { _rnFile: value }; // RN {uri,name,type}: no file-read path here
+    return String(value);
+  };
+  SevynFormData.prototype.append = function (name, value, filename) {
+    this._entries.push([String(name), this._entryValue(value, filename)]);
+  };
+  SevynFormData.prototype.set = function (name, value, filename) {
+    const n = String(name);
+    const entry = [n, this._entryValue(value, filename)];
+    let replaced = false;
+    const out = [];
+    for (const e of this._entries) {
+      if (e[0] === n) {
+        if (!replaced) {
+          out.push(entry);
+          replaced = true;
+        }
+      } else out.push(e);
+    }
+    if (!replaced) out.push(entry);
+    this._entries = out;
+  };
+  SevynFormData.prototype.get = function (name) {
+    for (const e of this._entries) if (e[0] === String(name)) return e[1];
+    return null;
+  };
+  SevynFormData.prototype.getAll = function (name) {
+    const out = [];
+    for (const e of this._entries) if (e[0] === String(name)) out.push(e[1]);
+    return out;
+  };
+  SevynFormData.prototype.has = function (name) {
+    return this.get(name) !== null;
+  };
+  SevynFormData.prototype.delete = function (name) {
+    const n = String(name);
+    this._entries = this._entries.filter(function (e) {
+      return e[0] !== n;
+    });
+  };
+  SevynFormData.prototype.entries = function () {
+    return iteratorOf(
+      this._entries.map(function (e) {
+        return [e[0], e[1]];
+      }),
+    );
+  };
+  SevynFormData.prototype.keys = function () {
+    return iteratorOf(
+      this._entries.map(function (e) {
+        return e[0];
+      }),
+    );
+  };
+  SevynFormData.prototype.values = function () {
+    return iteratorOf(
+      this._entries.map(function (e) {
+        return e[1];
+      }),
+    );
+  };
+  SevynFormData.prototype.forEach = function (fn, thisArg) {
+    for (const e of this._entries) fn.call(thisArg, e[1], e[0], this);
+  };
+  if (typeof Symbol === "function" && Symbol.iterator)
+    SevynFormData.prototype[Symbol.iterator] = SevynFormData.prototype.entries;
+
+  let boundaryCounter = 0;
+  function serializeFormData(formData) {
+    boundaryCounter++;
+    let boundary =
+      "----SevynFormBoundary" +
+      Date.now().toString(36) +
+      boundaryCounter.toString(36) +
+      Math.floor(Math.random() * 0xffffffff).toString(36);
+    const escapeParam = function (s) {
+      return String(s).replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+    };
+    const build = function () {
+      const parts = [];
+      for (const entry of formData._entries) {
+        const name = entry[0];
+        const value = entry[1];
+        if (value && value._rnFile)
+          throw domError(
+            "FormData file {uri:" +
+              JSON.stringify(value._rnFile.uri) +
+              "} cannot be uploaded: env transport has no file-read path",
+            "NotSupportedError",
+          );
+        if (value instanceof SevynBlob) {
+          parts.push(
+            utf8Encode(
+              "--" +
+                boundary +
+                '\r\nContent-Disposition: form-data; name="' +
+                escapeParam(name) +
+                '"; filename="' +
+                escapeParam(value.name || "blob") +
+                '"\r\nContent-Type: ' +
+                (value.type || "application/octet-stream") +
+                "\r\n\r\n",
+            ),
+          );
+          parts.push(value._bytes);
+          parts.push(utf8Encode("\r\n"));
+        } else {
+          parts.push(
+            utf8Encode(
+              "--" +
+                boundary +
+                '\r\nContent-Disposition: form-data; name="' +
+                escapeParam(name) +
+                '"\r\n\r\n' +
+                String(value) +
+                "\r\n",
+            ),
+          );
+        }
+      }
+      parts.push(utf8Encode("--" + boundary + "--\r\n"));
+      return concatBytes(parts);
+    };
+    // The boundary must not occur inside any entry payload.
+    const boundaryBytes = function () {
+      return utf8Encode(boundary);
+    };
+    const contains = function (haystack, needle) {
+      outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+        for (let j = 0; j < needle.length; j++)
+          if (haystack[i + j] !== needle[j]) continue outer;
+        return true;
+      }
+      return false;
+    };
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const needle = boundaryBytes();
+      let clash = false;
+      for (const entry of formData._entries) {
+        const value = entry[1];
+        const payload =
+          value instanceof SevynBlob ? value._bytes : utf8Encode(String(value));
+        if (contains(payload, needle) || contains(utf8Encode(entry[0]), needle))
+          clash = true;
+      }
+      if (!clash) break;
+      boundary += "x" + attempt.toString(36);
+    }
+    return {
+      bytes: build(),
+      contentType: "multipart/form-data; boundary=" + boundary,
+    };
+  }
+
+  // ---- AbortController / AbortSignal ---------------------------------
+  function SevynAbortSignal() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    this._listeners = {};
+  }
+  addEventTargetMethods(SevynAbortSignal.prototype);
+  SevynAbortSignal.prototype.throwIfAborted = function () {
+    if (this.aborted) throw this.reason;
+  };
+  SevynAbortSignal.prototype._abort = function (reason) {
+    if (this.aborted) return;
+    this.aborted = true;
+    this.reason =
+      reason !== undefined ? reason : domError("The operation was aborted", "AbortError");
+    emitEvent(this, "abort");
+  };
+  SevynAbortSignal.abort = function (reason) {
+    const signal = new SevynAbortSignal();
+    signal._abort(reason);
+    return signal;
+  };
+  SevynAbortSignal.timeout = function (ms) {
+    const signal = new SevynAbortSignal();
+    setTimeout(
+      function () {
+        signal._abort(domError("The operation timed out", "TimeoutError"));
+      },
+      Math.max(0, Number(ms) || 0),
+    );
+    return signal;
+  };
+  SevynAbortSignal.any = function (signals) {
+    const out = new SevynAbortSignal();
+    for (const s of signals || []) {
+      if (!s) continue;
+      if (s.aborted) {
+        out._abort(s.reason);
+        return out;
+      }
+      if (typeof s.addEventListener === "function")
+        s.addEventListener("abort", function () {
+          out._abort(s.reason);
+        });
+    }
+    return out;
+  };
+  function SevynAbortController() {
+    this.signal = new SevynAbortSignal();
+  }
+  SevynAbortController.prototype.abort = function (reason) {
+    this.signal._abort(reason);
+  };
+
+  // ---- Body serialization --------------------------------------------
+  // Returns {bytes, transportBody, contentType}: transportBody is the
+  // string form for text bodies (historical contract) and the exact
+  // Uint8Array for binary bodies.
+  function serializeBody(body) {
+    if (body == null)
+      return { bytes: new Uint8Array(0), transportBody: null, contentType: null };
+    if (typeof body === "string")
+      return {
+        bytes: utf8Encode(body),
+        transportBody: body,
+        contentType: "text/plain;charset=UTF-8",
+      };
+    if (body instanceof SevynFormData) {
+      const serialized = serializeFormData(body);
+      return {
+        bytes: serialized.bytes,
+        transportBody: serialized.bytes,
+        contentType: serialized.contentType,
+      };
+    }
+    if (body instanceof SevynBlob)
+      return {
+        bytes: copyBytes(body._bytes),
+        transportBody: copyBytes(body._bytes),
+        contentType: body.type || null,
+      };
+    if (ArrayBuffer.isView(body)) {
+      const bytes = copyBytes(viewBytes(body));
+      return { bytes: bytes, transportBody: bytes, contentType: null };
+    }
+    if (isArrayBuffer(body)) {
+      const bytes = copyBytes(new Uint8Array(body));
+      return { bytes: bytes, transportBody: bytes, contentType: null };
+    }
+    if (typeof URLSearchParams === "function" && body instanceof URLSearchParams) {
+      const text = body.toString();
+      return {
+        bytes: utf8Encode(text),
+        transportBody: text,
+        contentType: "application/x-www-form-urlencoded;charset=UTF-8",
+      };
+    }
+    if (body && typeof body === "object" && typeof body.getReader === "function")
+      throw domError(
+        "ReadableStream body is not supported by the env transport",
+        "NotSupportedError",
+      );
+    if (
+      body &&
+      typeof body === "object" &&
+      typeof body.arrayBuffer === "function" &&
+      typeof body.size === "number" &&
+      typeof body.type === "string"
+    )
+      throw domError(
+        "foreign Blob body cannot be read synchronously by the env transport",
+        "NotSupportedError",
+      );
+    const text = String(body);
+    return {
+      bytes: utf8Encode(text),
+      transportBody: text,
+      contentType: "text/plain;charset=UTF-8",
+    };
+  }
+  function bodyFromTransport(result) {
+    const raw = result
+      ? result.bodyBytes != null
+        ? result.bodyBytes
+        : result.body
+      : null;
+    if (raw == null) return new Uint8Array(0);
+    if (ArrayBuffer.isView(raw)) return copyBytes(viewBytes(raw));
+    if (isArrayBuffer(raw)) return copyBytes(new Uint8Array(raw));
+    if (typeof raw === "string")
+      return result.bodyEncoding === "latin1" ? latin1Decode(raw) : utf8Encode(raw);
+    return utf8Encode(String(raw));
+  }
+  const STATUS_TEXT = {
+    200: "OK",
+    201: "Created",
+    202: "Accepted",
+    204: "No Content",
+    301: "Moved Permanently",
+    302: "Found",
+    303: "See Other",
+    304: "Not Modified",
+    307: "Temporary Redirect",
+    308: "Permanent Redirect",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    409: "Conflict",
+    422: "Unprocessable Entity",
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+  };
+  function normalizeResult(result, requestUrl) {
+    const r = result || {};
+    const status = typeof r.status === "number" ? r.status : 0;
+    const url = r.url != null ? String(r.url) : requestUrl || "";
+    return {
+      status: status,
+      statusText: r.statusText != null ? String(r.statusText) : STATUS_TEXT[status] || "",
+      headers: new SevynHeaders(r.headers || {}),
+      bytes: bodyFromTransport(r),
+      url: url,
+      redirected: r.redirected != null ? !!r.redirected : url !== (requestUrl || ""),
+    };
+  }
+
+  // Host transport: one `sevyn net fetch` exec per request. Prefer
+  // the async bridge (Sevyn.execAsync): the synchronous exec blocks
+  // the JS thread for the whole request, and a socket.io long-poll
+  // (held open ~5 s by the server ping) would starve the app.
+  // execAsync runs the CLI on a worker thread and resolves on the
+  // main loop. Falls back to the synchronous exec on older hosts.
+  function percentEncodeBytes(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      const unreserved =
+        (b >= 0x41 && b <= 0x5a) ||
+        (b >= 0x61 && b <= 0x7a) ||
+        (b >= 0x30 && b <= 0x39) ||
+        b === 0x2d ||
+        b === 0x2e ||
+        b === 0x5f ||
+        b === 0x7e;
+      out += unreserved
+        ? String.fromCharCode(b)
+        : "%" + (b < 16 ? "0" : "") + b.toString(16).toUpperCase();
+    }
+    return out;
+  }
   function execRequest(method, url, headers, body) {
     return new Promise((resolve, reject) => {
       setTimeout(() => {
-        (async () => {
-          try {
-            // The exec bridge splits on whitespace with no quoting, so
-            // header values and the body travel percent-encoded (the CLI
-            // decodes %XX in --header values and --data); a plain body
-            // with no %XX passes through unchanged.
-            const args = ["sevyn", "net", "fetch", "--method", method, url];
-            for (const k of Object.keys(headers || {}))
-              args.push("--header", k + ":" + encodeURIComponent(headers[k]));
-            if (body != null) args.push("--data", encodeURIComponent(String(body)));
-            const run =
-              typeof Sevyn.execAsync === "function" ? Sevyn.execAsync : Sevyn.exec;
-            const raw = await run(args.join(" "));
+        // Plain promise chain, not async/await: app-build/env.js is
+        // emitted verbatim by Metro and the preset rewrites async
+        // into a bare @babel/runtime/helpers require.
+        let p;
+        try {
+          // The exec bridge splits on whitespace with no quoting, so
+          // header values and the body travel percent-encoded (the
+          // CLI decodes %XX in --header values and --data). Binary
+          // bodies percent-encode byte-for-byte; the CLI then sends
+          // strlen(body) bytes, so NUL / over-64 KiB bodies are
+          // rejected here instead of truncating silently.
+          let dataArg = null;
+          if (body != null) {
+            const bytes = typeof body === "string" ? utf8Encode(body) : body;
+            if (bytes.length > 65535)
+              throw new Error(
+                "net fetch failed: request body over the CLI 64 KiB limit (" +
+                  bytes.length +
+                  " bytes)",
+              );
+            for (let i = 0; i < bytes.length; i++)
+              if (bytes[i] === 0)
+                throw new Error(
+                  "net fetch failed: request body contains a NUL byte, which the CLI transport cannot carry (strlen body)",
+                );
+            dataArg =
+              typeof body === "string"
+                ? encodeURIComponent(body)
+                : percentEncodeBytes(bytes);
+          }
+          const args = [
+            "sevyn",
+            "net",
+            "fetch",
+            "--method",
+            method,
+            String(url).replace(/ /g, "%20"),
+          ];
+          for (const k of Object.keys(headers || {}))
+            args.push("--header", k + ":" + encodeURIComponent(headers[k]));
+          if (dataArg != null) args.push("--data", dataArg);
+          const run =
+            typeof Sevyn.execAsync === "function" ? Sevyn.execAsync : Sevyn.exec;
+          p = run(args.join(" "));
+        } catch (e) {
+          reject(e);
+          return;
+        }
+        // `run` returns a Promise (execAsync) or a plain string
+        // (the synchronous exec fallback).
+        Promise.resolve(p).then(
+          (raw) => {
             // The exec bridge prefixes the CLI's output with its own
             // "<exit-code>\n" line, so raw is
             // "<exit-code>\n<http-status>\n<headers-json>\n<body>".
-            // Parsing the first line as the HTTP status (the old code)
-            // gave every in-guest request status 0, which axios treats
-            // as a never-settling network error — the login spinner
-            // spun forever with no error and no navigation.
             const nl = raw.indexOf("\n");
-            if (nl < 0)
-              return reject(new Error("net fetch failed: " + raw.slice(0, 120)));
+            if (nl < 0) {
+              reject(new Error("net fetch failed: " + raw.slice(0, 120)));
+              return;
+            }
             const exitCode = parseInt(raw.slice(0, nl), 10);
-            if (Number.isNaN(exitCode))
-              return reject(new Error("net fetch failed: " + raw.slice(0, 120)));
-            if (exitCode !== 0)
-              return reject(
+            if (Number.isNaN(exitCode)) {
+              reject(new Error("net fetch failed: " + raw.slice(0, 120)));
+              return;
+            }
+            if (exitCode !== 0) {
+              reject(
                 new Error(
                   "net fetch failed (exit " +
                     exitCode +
@@ -708,14 +1511,19 @@
                     raw.slice(nl + 1, nl + 121),
                 ),
               );
+              return;
+            }
             const rest = raw.slice(nl + 1);
             const nl2 = rest.indexOf("\n");
-            if (nl2 < 0) return reject(new Error("net fetch failed: no status line"));
+            if (nl2 < 0) {
+              reject(new Error("net fetch failed: no status line"));
+              return;
+            }
             const status = parseInt(rest.slice(0, nl2), 10);
-            if (Number.isNaN(status))
-              return reject(
-                new Error("net fetch failed: bad status: " + rest.slice(0, 120)),
-              );
+            if (Number.isNaN(status)) {
+              reject(new Error("net fetch failed: bad status: " + rest.slice(0, 120)));
+              return;
+            }
             const rest2 = rest.slice(nl2 + 1);
             const nl3 = rest2.indexOf("\n");
             let respHeaders = {};
@@ -728,17 +1536,19 @@
               }
               respBody = rest2.slice(nl3 + 1);
             }
-            resolve({ status, headers: respHeaders, body: respBody });
-          } catch (e) {
+            resolve({ status: status, headers: respHeaders, body: respBody });
+          },
+          (e) => {
             reject(e);
-          }
-        })();
+          },
+        );
       }, 0);
     });
   }
   // Node harness installs __sevynHttpRequest (real http/https); the
   // host uses the exec bridge. Neither is present only if the bundle
-  // runs somewhere with no network at all — XHR then errors cleanly.
+  // runs somewhere with no network at all — XHR then errors cleanly
+  // and fetch is not installed (feature detection stays honest).
   const httpRequest =
     typeof globalThis.__sevynHttpRequest === "function"
       ? globalThis.__sevynHttpRequest
@@ -747,201 +1557,605 @@
         : null;
 
   // ---- XMLHttpRequest -------------------------------------------------
-  // Enough of the XHR surface for axios + engine.io-client (polling):
-  // open/send, readyState transitions, status/statusText, responseText,
-  // getResponseHeader(s), onreadystatechange/onload/onerror/ontimeout,
-  // addEventListener, setRequestHeader, abort, timeout.
+  // XHR over the same transport: open/send, readyState, status,
+  // responseText/response (responseType "", "text", "json",
+  // "arraybuffer", "blob"; "document" yields response null),
+  // getResponseHeader(s), overrideMimeType, timeout, abort (fires
+  // abort + loadend), upload loadstart/load/loadend (the transport
+  // reports no progress, so no progress events are faked).
+  function SevynXHRUpload() {
+    this._listeners = {};
+    this.onloadstart = null;
+    this.onprogress = null;
+    this.onload = null;
+    this.onloadend = null;
+    this.onerror = null;
+    this.onabort = null;
+    this.ontimeout = null;
+  }
+  addEventTargetMethods(SevynXHRUpload.prototype);
   function SevynXHR() {
     this.readyState = 0;
     this.status = 0;
     this.statusText = "";
-    this.responseText = "";
-    this.response = "";
+    this.responseURL = "";
+    this.responseType = "";
     this.timeout = 0;
     this.withCredentials = false;
-    this._headers = {};
+    this.upload = new SevynXHRUpload();
+    this._headers = new SevynHeaders();
     this._listeners = {};
+    this._respHeaders = null;
+    this._response = "";
+    this._responseText = "";
+    this._overrideMime = null;
+    this._sent = false;
+    this._sendId = 0;
     this.onreadystatechange = null;
+    this.onloadstart = null;
+    this.onprogress = null;
     this.onload = null;
+    this.onloadend = null;
     this.onerror = null;
+    this.onabort = null;
     this.ontimeout = null;
+    const self = this;
+    Object.defineProperty(this, "response", {
+      enumerable: true,
+      get: function () {
+        return self._response;
+      },
+    });
+    Object.defineProperty(this, "responseText", {
+      enumerable: true,
+      get: function () {
+        if (self.responseType !== "" && self.responseType !== "text")
+          throw domError(
+            "responseText is only available for responseType '' or 'text'",
+            "InvalidStateError",
+          );
+        return self._responseText;
+      },
+    });
+    Object.defineProperty(this, "responseXML", {
+      enumerable: true,
+      get: function () {
+        return null;
+      },
+    });
   }
+  SevynXHR.UNSENT = 0;
+  SevynXHR.OPENED = 1;
+  SevynXHR.HEADERS_RECEIVED = 2;
+  SevynXHR.LOADING = 3;
+  SevynXHR.DONE = 4;
+  SevynXHR.prototype.UNSENT = 0;
+  SevynXHR.prototype.OPENED = 1;
+  SevynXHR.prototype.HEADERS_RECEIVED = 2;
+  SevynXHR.prototype.LOADING = 3;
+  SevynXHR.prototype.DONE = 4;
+  addEventTargetMethods(SevynXHR.prototype);
   SevynXHR.prototype._emit = function (type, ev) {
-    const h = this["on" + type];
-    if (typeof h === "function") {
-      try {
-        h.call(this, ev || {});
-      } catch (e) {}
-    }
-    for (const fn of this._listeners[type] || []) {
-      try {
-        fn.call(this, ev || {});
-      } catch (e) {}
-    }
+    emitEvent(this, type, ev);
   };
   SevynXHR.prototype._setState = function (state) {
     this.readyState = state;
     this._emit("readystatechange");
   };
-  SevynXHR.prototype.addEventListener = function (type, fn) {
-    (this._listeners[type] = this._listeners[type] || []).push(fn);
-  };
-  SevynXHR.prototype.removeEventListener = function (type, fn) {
-    const l = this._listeners[type];
-    if (l) {
-      const i = l.indexOf(fn);
-      if (i >= 0) l.splice(i, 1);
-    }
-  };
   SevynXHR.prototype.open = function (method, url) {
+    // async/user/password arguments are accepted and ignored: the
+    // transport is always async and carries no credentials.
+    this._sendId++;
     this._method = String(method).toUpperCase();
     this._url = String(url);
+    this._headers = new SevynHeaders();
+    this._respHeaders = null;
+    this._response = "";
+    this._responseText = "";
+    this._overrideMime = null;
+    this._sent = false;
+    this.status = 0;
+    this.statusText = "";
+    this.responseURL = "";
     this._setState(1);
   };
   SevynXHR.prototype.setRequestHeader = function (k, v) {
-    this._headers[k] = String(v);
+    this._headers.append(k, v);
+  };
+  SevynXHR.prototype.overrideMimeType = function (mime) {
+    if (this.readyState === 3 || this.readyState === 4)
+      throw domError("overrideMimeType after response started", "InvalidStateError");
+    this._overrideMime = String(mime);
   };
   SevynXHR.prototype.getResponseHeader = function (name) {
-    const h = this._respHeaders || {};
-    const want = String(name).toLowerCase();
-    for (const k of Object.keys(h)) if (k.toLowerCase() === want) return h[k];
-    return null;
+    if (!this._respHeaders) return null;
+    if (String(name).toLowerCase() === "content-type" && this._overrideMime)
+      return this._overrideMime;
+    return this._respHeaders.get(name);
   };
   SevynXHR.prototype.getAllResponseHeaders = function () {
-    const h = this._respHeaders || {};
-    return Object.keys(h)
-      .map((k) => k + ": " + h[k])
-      .join("\r\n");
+    if (!this._respHeaders) return "";
+    let out = "";
+    const override = this._overrideMime;
+    this._respHeaders.forEach(function (value, name) {
+      out +=
+        name + ": " + (name === "content-type" && override ? override : value) + "\r\n";
+    });
+    return out;
   };
   SevynXHR.prototype.abort = function () {
-    this._aborted = true;
-    this._setState(0);
-  };
-  SevynXHR.prototype.send = function (body) {
-    if (!httpRequest) {
-      this._setState(4);
-      this._emit("error", new Error("no HTTP transport on this host"));
+    if (this.readyState === 0 || this.readyState === 4) return;
+    if (!this._sent) {
+      this.readyState = 0;
       return;
     }
+    this._sendId++;
+    this._sent = false;
+    this.status = 0;
+    this.statusText = "";
+    this._response = "";
+    this._responseText = "";
+    this._setState(4);
+    this._emit("abort");
+    emitEvent(this.upload, "abort");
+    this._emit("loadend");
+    emitEvent(this.upload, "loadend");
+    this.readyState = 0;
+  };
+  SevynXHR.prototype.send = function (body) {
+    if (this.readyState !== 1 || this._sent)
+      throw domError("send() requires an opened, unsent request", "InvalidStateError");
+    this._sent = true;
     const self = this;
-    this._setState(2);
+    const sendId = ++this._sendId;
+    const method = this._method || "GET";
+    let serialized;
+    try {
+      serialized =
+        method === "GET" || method === "HEAD"
+          ? { bytes: new Uint8Array(0), transportBody: null, contentType: null }
+          : serializeBody(body);
+    } catch (e) {
+      this._sent = false;
+      throw e;
+    }
+    if (serialized.contentType && !this._headers.has("content-type"))
+      this._headers.set("content-type", serialized.contentType);
+    this._emit("loadstart");
+    emitEvent(this.upload, "loadstart");
+    if (!httpRequest) {
+      this._sent = false;
+      this._setState(4);
+      this._emit("error", new Error("no HTTP transport on this host"));
+      emitEvent(this.upload, "error");
+      this._emit("loadend");
+      emitEvent(this.upload, "loadend");
+      return;
+    }
     let done = false;
+    const finish = function () {
+      done = true;
+      if (timer) clearTimeout(timer);
+      self._sent = false;
+    };
     const timer =
       this.timeout > 0
-        ? setTimeout(() => {
-            if (!done) {
-              done = true;
-              self._emit("timeout");
-            }
+        ? setTimeout(function () {
+            if (done || sendId !== self._sendId) return;
+            finish();
+            self._sendId++;
+            self.status = 0;
+            self.statusText = "";
+            self._setState(4);
+            self._emit("timeout");
+            emitEvent(self.upload, "timeout");
+            self._emit("loadend");
+            emitEvent(self.upload, "loadend");
           }, this.timeout)
         : null;
-    httpRequest(
-      this._method,
-      this._url,
-      this._headers,
-      body == null ? null : String(body),
-    )
-      .then((r) => {
-        if (done || self._aborted) return;
-        done = true;
-        if (timer) clearTimeout(timer);
-        self.status = r.status;
-        self.statusText = r.status >= 200 && r.status < 300 ? "OK" : "";
-        self._respHeaders = r.headers || {};
-        self.responseText = r.body;
-        self.response = r.body;
+    let result;
+    try {
+      result = httpRequest(
+        method,
+        this._url,
+        headersToObject(this._headers),
+        serialized.transportBody,
+      );
+    } catch (e) {
+      result = Promise.reject(e);
+    }
+    Promise.resolve(result).then(
+      function (r) {
+        if (done || sendId !== self._sendId) return;
+        finish();
+        const normalized = normalizeResult(r, self._url);
+        self.status = normalized.status;
+        self.statusText = normalized.statusText;
+        self._respHeaders = normalized.headers;
+        self.responseURL = normalized.url;
+        const bytes = normalized.bytes;
+        self._responseText = utf8Decode(bytes);
+        const type = self.responseType || "";
+        if (type === "" || type === "text") self._response = self._responseText;
+        else if (type === "arraybuffer") self._response = copyBytes(bytes).buffer;
+        else if (type === "blob") {
+          const blobType =
+            self._overrideMime || normalized.headers.get("content-type") || "";
+          const blob = new SevynBlob([], { type: blobType });
+          blob._bytes = copyBytes(bytes);
+          blob.size = blob._bytes.length;
+          self._response = blob;
+        } else if (type === "json") {
+          try {
+            self._response = JSON.parse(self._responseText);
+          } catch (e) {
+            self._response = null;
+          }
+        } else if (type === "document") self._response = null;
+        else self._response = self._responseText;
+        self._setState(2);
         self._setState(3);
+        self._emit("progress", {
+          lengthComputable: true,
+          loaded: bytes.length,
+          total: bytes.length,
+        });
         self._setState(4);
-        self._emit("load");
-      })
-      .catch((e) => {
-        if (done || self._aborted) return;
-        done = true;
-        if (timer) clearTimeout(timer);
+        const loadEvent = {
+          lengthComputable: true,
+          loaded: bytes.length,
+          total: bytes.length,
+        };
+        self._emit("load", loadEvent);
+        emitEvent(self.upload, "load", loadEvent);
+        self._emit("loadend", loadEvent);
+        emitEvent(self.upload, "loadend", loadEvent);
+      },
+      function (e) {
+        if (done || sendId !== self._sendId) return;
+        finish();
+        self.status = 0;
+        self.statusText = "";
         self._setState(4);
-        self._emit("error", e);
-      });
+        self._emit("error", e instanceof Error ? e : new Error(String(e)));
+        emitEvent(self.upload, "error");
+        self._emit("loadend");
+        emitEvent(self.upload, "loadend");
+      },
+    );
   };
-  if (typeof XMLHttpRequest === "undefined") globalThis.XMLHttpRequest = SevynXHR;
 
-  // ---- fetch ----------------------------------------------------------
-  // Minimal fetch over the same transport (Response with .json/.text,
-  // .ok/.status/.headers.get). Enough for livekit-client and any code
-  // that prefers fetch over axios.
-  if (typeof fetch === "undefined" && httpRequest) {
-    globalThis.fetch = (input, init) => {
-      const url = typeof input === "string" ? input : input.url;
-      const method = (init && init.method) || "GET";
-      const headers = (init && init.headers) || {};
-      const body = init && init.body != null ? String(init.body) : null;
-      return httpRequest(method, url, headers, body).then((r) => ({
-        ok: r.status >= 200 && r.status < 300,
-        status: r.status,
-        statusText: "",
-        headers: {
-          get: (name) => {
-            const want = String(name).toLowerCase();
-            for (const k of Object.keys(r.headers || {}))
-              if (k.toLowerCase() === want) return r.headers[k];
-            return null;
-          },
-        },
-        text: () => Promise.resolve(r.body),
-        json: () => Promise.resolve(JSON.parse(r.body)),
-      }));
+  // ---- Request / Response / fetch -------------------------------------
+  function addBodyMethods(proto) {
+    proto._consume = function () {
+      if (this._disturbed)
+        return Promise.reject(new TypeError("Body has already been consumed"));
+      this._disturbed = true;
+      return Promise.resolve(this._bytes || new Uint8Array(0));
+    };
+    proto.text = function () {
+      return this._consume().then(function (bytes) {
+        return utf8Decode(bytes);
+      });
+    };
+    proto.json = function () {
+      return this._consume().then(function (bytes) {
+        return JSON.parse(utf8Decode(bytes));
+      });
+    };
+    proto.arrayBuffer = function () {
+      return this._consume().then(function (bytes) {
+        return copyBytes(bytes).buffer;
+      });
+    };
+    proto.blob = function () {
+      const type = this.headers ? this.headers.get("content-type") || "" : "";
+      return this._consume().then(function (bytes) {
+        const blob = new SevynBlob([], { type: type });
+        blob._bytes = copyBytes(bytes);
+        blob.size = blob._bytes.length;
+        return blob;
+      });
     };
   }
+  function bodyUsedGetter(obj) {
+    Object.defineProperty(obj, "bodyUsed", {
+      enumerable: true,
+      get: function () {
+        return !!obj._disturbed;
+      },
+    });
+  }
+  function SevynRequest(input, init) {
+    const options = init || {};
+    let url;
+    let method = "GET";
+    let headers = null;
+    let body = null;
+    let signal = null;
+    let redirect = "follow";
+    if (input instanceof SevynRequest) {
+      if (input._disturbed && options.body == null)
+        throw new TypeError("Request: input body has already been consumed");
+      url = input.url;
+      method = input.method;
+      headers = new SevynHeaders(input.headers);
+      body = input._bytes && input._bytes.length ? copyBytes(input._bytes) : null;
+      signal = input.signal;
+      redirect = input.redirect;
+    } else if (input && typeof input === "object" && typeof input.url === "string") {
+      url = input.url;
+      method = input.method || "GET";
+      headers = input.headers ? new SevynHeaders(input.headers) : null;
+      signal = input.signal || null;
+      redirect = input.redirect || "follow";
+    } else {
+      url = String(input);
+    }
+    if (options.method != null) method = String(options.method);
+    method = method.toUpperCase();
+    if (options.headers != null) headers = new SevynHeaders(options.headers);
+    if (options.signal !== undefined) signal = options.signal;
+    if (options.redirect != null) redirect = String(options.redirect);
+    if (options.body !== undefined) body = options.body;
+    if ((method === "GET" || method === "HEAD") && body != null)
+      throw new TypeError("Request with GET/HEAD method cannot have body");
+    // Copying a SevynRequest with no body override preserves its
+    // exact transport body (text stays text, binary stays bytes)
+    // instead of re-serializing the byte copy as binary.
+    const copiedTransportBody =
+      input instanceof SevynRequest && options.body === undefined
+        ? input._transportBody
+        : undefined;
+    const serialized = body == null ? null : serializeBody(body);
+    this.url = url;
+    this.method = method;
+    this.headers = headers || new SevynHeaders();
+    if (serialized && serialized.contentType && !this.headers.has("content-type"))
+      this.headers.set("content-type", serialized.contentType);
+    this._bytes = serialized ? serialized.bytes : new Uint8Array(0);
+    this._transportBody =
+      copiedTransportBody !== undefined
+        ? typeof copiedTransportBody === "string" || copiedTransportBody == null
+          ? copiedTransportBody
+          : copyBytes(copiedTransportBody)
+        : serialized
+          ? serialized.transportBody
+          : null;
+    this._disturbed = false;
+    this.signal = signal || new SevynAbortSignal();
+    this.redirect = redirect;
+    this.mode = options.mode != null ? String(options.mode) : "cors";
+    this.credentials =
+      options.credentials != null ? String(options.credentials) : "same-origin";
+    this.cache = options.cache != null ? String(options.cache) : "default";
+    this.referrer = options.referrer != null ? String(options.referrer) : "";
+    this.body = null; // no ReadableStream body on this transport
+    bodyUsedGetter(this);
+  }
+  addBodyMethods(SevynRequest.prototype);
+  SevynRequest.prototype.clone = function () {
+    if (this._disturbed) throw new TypeError("Request.clone: body already consumed");
+    const copy = new SevynRequest(this.url, {
+      method: this.method,
+      headers: this.headers,
+      signal: this.signal,
+      redirect: this.redirect,
+      mode: this.mode,
+      credentials: this.credentials,
+      cache: this.cache,
+      referrer: this.referrer,
+    });
+    copy._bytes = copyBytes(this._bytes);
+    copy._transportBody =
+      typeof this._transportBody === "string"
+        ? this._transportBody
+        : this._transportBody
+          ? copyBytes(this._transportBody)
+          : null;
+    return copy;
+  };
+  function SevynResponse(body, init) {
+    const options = init || {};
+    const status = options.status != null ? Number(options.status) : 200;
+    if (!Number.isInteger(status) || status < 200 || status > 599)
+      throw new RangeError("Response: status must be 200-599");
+    if (body != null && (status === 204 || status === 205 || status === 304))
+      throw new TypeError("Response: null-body status cannot have a body");
+    const serialized = body == null ? null : serializeBody(body);
+    this.status = status;
+    this.statusText =
+      options.statusText != null ? String(options.statusText) : STATUS_TEXT[status] || "";
+    this.headers = new SevynHeaders(options.headers || {});
+    if (serialized && serialized.contentType && !this.headers.has("content-type"))
+      this.headers.set("content-type", serialized.contentType);
+    this.ok = status >= 200 && status < 300;
+    this.url = "";
+    this.redirected = false;
+    this.type = "default";
+    this._bytes = serialized ? serialized.bytes : new Uint8Array(0);
+    this._disturbed = false;
+    this.body = null; // no ReadableStream body on this transport
+    bodyUsedGetter(this);
+  }
+  addBodyMethods(SevynResponse.prototype);
+  SevynResponse.prototype.clone = function () {
+    if (this._disturbed) throw new TypeError("Response.clone: body already consumed");
+    const copy = new SevynResponse(null, {
+      status: this.status === 0 ? 200 : this.status,
+      statusText: this.statusText,
+      headers: this.headers,
+    });
+    copy.status = this.status;
+    copy.ok = this.ok;
+    copy.url = this.url;
+    copy.redirected = this.redirected;
+    copy.type = this.type;
+    copy._bytes = copyBytes(this._bytes);
+    return copy;
+  };
+  SevynResponse.json = function (data, init) {
+    const options = init || {};
+    const headers = new SevynHeaders(options.headers || {});
+    if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    return new SevynResponse(JSON.stringify(data), {
+      status: options.status,
+      statusText: options.statusText,
+      headers: headers,
+    });
+  };
+  SevynResponse.redirect = function (url, status) {
+    const code = status == null ? 302 : Number(status);
+    if ([301, 302, 303, 307, 308].indexOf(code) < 0)
+      throw new RangeError("Response.redirect: invalid status");
+    return new SevynResponse(null, {
+      status: code,
+      headers: { location: String(url) },
+    });
+  };
+  SevynResponse.error = function () {
+    const response = new SevynResponse(null, { status: 200 });
+    response.status = 0;
+    response.statusText = "";
+    response.ok = false;
+    response.type = "error";
+    return response;
+  };
+  function sevynFetch(input, init) {
+    let request;
+    try {
+      request = new SevynRequest(input, init);
+      if (
+        input instanceof SevynRequest &&
+        (!init || init.body === undefined) &&
+        input._bytes.length
+      )
+        input._disturbed = true;
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (!httpRequest)
+      return Promise.reject(
+        new TypeError("fetch failed: no HTTP transport on this host"),
+      );
+    const signal = request.signal;
+    return new Promise(function (resolve, reject) {
+      let settled = false;
+      const onAbort = function () {
+        if (settled) return;
+        settled = true;
+        reject(
+          signal.reason !== undefined
+            ? signal.reason
+            : domError("The operation was aborted", "AbortError"),
+        );
+      };
+      if (signal && signal.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal && typeof signal.addEventListener === "function")
+        signal.addEventListener("abort", onAbort);
+      const cleanup = function () {
+        if (signal && typeof signal.removeEventListener === "function")
+          signal.removeEventListener("abort", onAbort);
+      };
+      let result;
+      try {
+        result = httpRequest(
+          request.method,
+          request.url,
+          headersToObject(request.headers),
+          request._transportBody,
+        );
+      } catch (e) {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(e);
+        }
+        return;
+      }
+      // Abort rejects promptly; the underlying CLI/harness request
+      // cannot be cancelled and its late result is dropped.
+      Promise.resolve(result).then(
+        function (r) {
+          cleanup();
+          if (settled) return;
+          settled = true;
+          const normalized = normalizeResult(r, request.url);
+          const response = new SevynResponse(null, {
+            status: normalized.status >= 200 ? normalized.status : 200,
+            statusText: normalized.statusText,
+            headers: normalized.headers,
+          });
+          response.status = normalized.status;
+          response.ok = normalized.status >= 200 && normalized.status < 300;
+          response.url = normalized.url;
+          response.redirected = normalized.redirected;
+          response._bytes = normalized.bytes;
+          resolve(response);
+        },
+        function (e) {
+          cleanup();
+          if (settled) return;
+          settled = true;
+          reject(e);
+        },
+      );
+    });
+  }
 
-  // Fetch must survive setUpXHR (Tokrah launch, throw #11): the
-  // vendored setUpXHR lazy-installs global fetch from
-  // Libraries/Network/fetch.js, whose `var fetch = global.fetch`
-  // reads the getter re-entrantly and resolves to undefined (the
-  // lazy valueSet guard + Metro's partial-module cache), so the
-  // first read of fetch caches undefined and expo-router's
-  // install.native throws wrapping it. Lock the real fetch in as a
-  // non-configurable WRITABLE data property: setUpXHR's
+  // Install only what the host lacks: Node harness natives and any
+  // host-provided globals keep working untouched; on Hermes these
+  // are the fetch/XHR stack. fetch additionally requires a
+  // transport, so feature detection stays honest offline.
+  if (typeof Headers === "undefined") globalThis.Headers = SevynHeaders;
+  if (typeof Blob === "undefined") globalThis.Blob = SevynBlob;
+  if (typeof File === "undefined") globalThis.File = SevynFile;
+  if (typeof FormData === "undefined") globalThis.FormData = SevynFormData;
+  if (typeof AbortSignal === "undefined") globalThis.AbortSignal = SevynAbortSignal;
+  if (typeof AbortController === "undefined")
+    globalThis.AbortController = SevynAbortController;
+  if (typeof Request === "undefined") globalThis.Request = SevynRequest;
+  if (typeof Response === "undefined") globalThis.Response = SevynResponse;
+  if (typeof XMLHttpRequest === "undefined") globalThis.XMLHttpRequest = SevynXHR;
+  if (typeof fetch === "undefined" && httpRequest) globalThis.fetch = sevynFetch;
+
+  // These must survive setUpXHR (sign-in hang, 2026-12-09; Tokrah
+  // launch throw #11): the vendored setUpXHR lazy-installs fetch /
+  // Headers / Request / Response / XMLHttpRequest / FormData / Blob
+  // from Libraries/Network + Libraries/Blob, whose send() goes
+  // through the native RCTNetworking/BlobModule stubs here, so
+  // requests would vanish silently. Lock the installed globals in
+  // as non-configurable WRITABLE data properties: setUpXHR's
   // polyfillObjectProperty skips non-configurable properties, while
-  // install.native's Object.defineProperty({value: wrapped}) still
-  // succeeds (a value change on a writable non-configurable property
-  // is allowed). Same lock for Headers/Request/Response, which
-  // setUpXHR lazy-installs from the same module (same trap) — in the
-  // harness these are Node's; on the device they are installed later
-  // by whatwg-fetch and the lock does not apply (they do not exist
-  // yet here), so the device side of that trap stays open as a
-  // follow-up if an API call ever reads them first.
-  // Same lock for XMLHttpRequest (sign-in hang, 2026-12-09):
-  // setUpXHR also replaces a configurable XMLHttpRequest with the
-  // vendored XHR class, whose send() goes through the native
-  // RCTNetworking module — a no-op stub here — so axios requests
-  // vanish silently (no event, no error, no timeout) and the
-  // caller waits forever. Locking SevynXHR in keeps the
-  // `sevyn net fetch` transport in place.
-  for (const name of ["fetch", "Headers", "Request", "Response", "XMLHttpRequest"]) {
+  // a later Object.defineProperty({value: wrapped}) (expo-router's
+  // install.native) still succeeds on a writable property.
+  for (const name of [
+    "fetch",
+    "Headers",
+    "Request",
+    "Response",
+    "XMLHttpRequest",
+    "AbortController",
+    "AbortSignal",
+    "FormData",
+    "Blob",
+    "File",
+  ]) {
     if (typeof globalThis[name] === "function") {
-      Object.defineProperty(globalThis, name, {
-        value: globalThis[name],
-        writable: true,
-        enumerable: true,
-        configurable: false,
-      });
+      try {
+        Object.defineProperty(globalThis, name, {
+          value: globalThis[name],
+          writable: true,
+          enumerable: true,
+          configurable: false,
+        });
+      } catch (e) {}
     }
   }
 
-  // FormData / Blob: only the constructor + append surface the mount
-  // path touches (axios multipart uploads are out of M6 scope).
-  if (typeof FormData === "undefined") {
-    globalThis.FormData = function FormData() {
-      this._parts = [];
-    };
-    FormData.prototype.append = function (k, v) {
-      this._parts.push([k, v]);
-    };
-  }
-  if (typeof Blob === "undefined") {
-    globalThis.Blob = function Blob(parts) {
-      this.parts = parts || [];
-    };
-  }
   // Keep the linter honest: isNode is intentionally unused beyond
   // documentation (transport selection is by __sevynHttpRequest /
   // Sevyn.exec presence, not by a Node check).

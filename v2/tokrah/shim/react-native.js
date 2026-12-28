@@ -84,9 +84,42 @@ const StyleSheet = {
   absoluteFillObject: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
 };
 
+// ---------------------------------------------------------------- P2 modules
+// Platform / Dimensions / PixelRatio / Appearance (RN P2, with
+// StatusBar + Keyboard below): real host-backed behaviour where
+// the host publishes a signal, honest defaults off-host. Host
+// signals read: Sevyn.width/height (window), Sevyn.screenWidth/
+// screenHeight, Sevyn.scale (or Sevyn.devicePixelRatio, or the JS
+// devicePixelRatio global), Sevyn.fontScale, Sevyn.colorScheme,
+// Sevyn.version/osVersion, Sevyn.isPad/isTV/formFactor,
+// Sevyn.statusBarHeight, Sevyn.safeAreaInsets,
+// Sevyn.keyboardVisible/keyboardHeight/keyboardMetrics, Sevyn.blur,
+// Sevyn.setStatus, and the `mode` setting via
+// `sevyn settings get mode` (the same setting the shell and the
+// system apps read; dark is its on-device default, so a host that
+// answers exec reports dark until the user picks light). Where the
+// host publishes nothing (Node harness, older host) the defaults
+// are the long-standing shim values: 800x500, scale 1, light, no
+// keyboard, status bar height 0 — never a fabricated device.
+// Change events are polled (the host has no JS event channel for
+// these yet): dimensions/keyboard every 250ms while subscribed,
+// appearance every 2s while subscribed. Timers are unref'd and
+// stop with the last listener.
+function p2Host() {
+  return typeof Sevyn !== "undefined" ? Sevyn : null;
+}
+function p2Positive(value, fallback) {
+  return typeof value === "number" && isFinite(value) && value > 0 ? value : fallback;
+}
+function p2PollTimer(fn, ms) {
+  const timer = setInterval(fn, ms);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return timer;
+}
+
+// ---------------------------------------------------------------- Platform
 const Platform = {
   OS: "sevyn",
-  Version: 1,
   select(obj) {
     if (obj == null) return undefined;
     if ("sevyn" in obj) return obj.sevyn;
@@ -95,55 +128,280 @@ const Platform = {
     return obj.ios;
   },
 };
+// Getters, not snapshots: the host may publish version/form factor
+// after this module loads, and a window resize must not turn a
+// desktop window into a tablet — isPad/isTV come only from host
+// form-factor signals, never from window size. Off-host: Version 1,
+// isPad/isTV false.
+Object.defineProperties(Platform, {
+  Version: {
+    enumerable: true,
+    get() {
+      const h = p2Host();
+      const v = h ? (h.version !== undefined ? h.version : h.osVersion) : undefined;
+      return typeof v === "number" || typeof v === "string" ? v : 1;
+    },
+  },
+  isPad: {
+    enumerable: true,
+    get() {
+      const h = p2Host();
+      return !!(h && (h.isPad === true || h.formFactor === "tablet"));
+    },
+  },
+  isTV: {
+    enumerable: true,
+    get() {
+      const h = p2Host();
+      return !!(h && (h.isTV === true || h.formFactor === "tv"));
+    },
+  },
+  constants: {
+    enumerable: true,
+    get() {
+      return {
+        isTesting: false,
+        // The API level this shim targets (the vendored RN tree).
+        reactNativeVersion: { major: 0, minor: 88, patch: 1 },
+        osVersion: Platform.Version,
+        systemName: "SevynOS",
+        interfaceIdiom: Platform.isPad ? "pad" : Platform.isTV ? "tv" : "desktop",
+      };
+    },
+  },
+});
 
+// ---------------------------------------------------------------- Dimensions
+function displayScale() {
+  const h = p2Host();
+  if (h) {
+    const fromHost = p2Positive(h.scale, 0) || p2Positive(h.devicePixelRatio, 0);
+    if (fromHost) return fromHost;
+  }
+  return p2Positive(typeof devicePixelRatio !== "undefined" ? devicePixelRatio : 0, 1);
+}
+function displayFontScale() {
+  const h = p2Host();
+  return h ? p2Positive(h.fontScale, 1) : 1;
+}
+function dimensionValue(dim) {
+  const h = p2Host();
+  const screen = dim === "screen";
+  return {
+    width: screen && h ? p2Positive(h.screenWidth, windowWidth()) : windowWidth(),
+    height: screen && h ? p2Positive(h.screenHeight, windowHeight()) : windowHeight(),
+    scale: displayScale(),
+    fontScale: displayFontScale(),
+  };
+}
+const dimensionListeners = new Set();
+let dimensionTimer = null;
+let dimensionSnapshot = null;
+function dimensionKey(value) {
+  return [value.width, value.height, value.scale, value.fontScale].join("x");
+}
+function pollDimensions() {
+  const win = dimensionValue("window");
+  const key = dimensionKey(win) + "|" + dimensionKey(dimensionValue("screen"));
+  if (key === dimensionSnapshot) return;
+  dimensionSnapshot = key;
+  const event = { window: win, screen: dimensionValue("screen") };
+  dimensionListeners.forEach((fn) => {
+    try {
+      fn(event);
+    } catch {}
+  });
+}
 const Dimensions = {
-  get() {
+  get(dim) {
+    return dimensionValue(dim);
+  },
+  addEventListener(type, fn) {
+    if (type === "change" && typeof fn === "function") {
+      dimensionListeners.add(fn);
+      if (dimensionTimer === null) {
+        dimensionSnapshot =
+          dimensionKey(dimensionValue("window")) +
+          "|" +
+          dimensionKey(dimensionValue("screen"));
+        dimensionTimer = p2PollTimer(pollDimensions, 250);
+      }
+    }
     return {
-      width: windowWidth(),
-      height: windowHeight(),
-      scale: 1,
-      fontScale: 1,
+      remove() {
+        Dimensions.removeEventListener(type, fn);
+      },
     };
   },
-  addEventListener() {
-    return { remove() {} };
+  removeEventListener(type, fn) {
+    if (type !== "change") return;
+    dimensionListeners.delete(fn);
+    if (dimensionListeners.size === 0 && dimensionTimer !== null) {
+      clearInterval(dimensionTimer);
+      dimensionTimer = null;
+      dimensionSnapshot = null;
+    }
   },
-  removeEventListener() {},
 };
 const PixelRatio = {
-  get: () => 1,
-  getFontScale: () => 1,
-  getPixelSizeForLayoutSize: (n) => Math.round(n),
-  roundToNearestPixel: (n) => Math.round(n),
+  get: () => displayScale(),
+  getFontScale: () => displayFontScale(),
+  getPixelSizeForLayoutSize: (n) => Math.round(n * displayScale()),
+  roundToNearestPixel: (n) => Math.round(n * displayScale()) / displayScale(),
 };
-// Shared with both registry stubs (shim/appearance.js): light by
-// default, app setColorScheme override honoured, "auto" resets —
-// so the reconciler and Fabric paths can never disagree on the
-// scheme (the header-dark bug was exactly that disagreement).
+function useWindowDimensions() {
+  const [dims, setDims] = React.useState(() => Dimensions.get("window"));
+  React.useEffect(() => {
+    setDims(Dimensions.get("window"));
+    const sub = Dimensions.addEventListener("change", (event) => {
+      setDims(event.window);
+    });
+    return () => sub.remove();
+  }, []);
+  return dims;
+}
+
+// ---------------------------------------------------------------- Appearance
+// Tokrah divergence: shared with both registry stubs
+// (shim/appearance.js) so the reconciler and Fabric paths agree
+// where they can: an override set through the Fabric native
+// module is the fallback here, and setColorScheme forwards into
+// that state. Known limit: appearance.js has no system-scheme
+// slot, so when the host system scheme is dark the Fabric path
+// still defaults light until an override is set — closing that
+// needs a setSystemColorScheme in appearance.js.
 const appearanceState = require("./appearance.js");
+function appearanceFallbackScheme() {
+  return appearanceState.getColorScheme();
+}
+function appearanceForwardSetColorScheme(scheme) {
+  appearanceState.setColorScheme(scheme);
+}
+
+// Effective scheme: app override (setColorScheme) > host system
+// scheme (Sevyn.colorScheme, else the `mode` setting read via exec
+// and cached 2s — getColorScheme is called on render paths, so it
+// must not spawn the CLI every time; the system apps read the same
+// setting the same synchronous way on mount) > fallback. The
+// fallback/forward pair is the one documented divergence between
+// the two copies of this file (see appearanceFallbackScheme below).
+let appearanceOverride = null;
+let appearanceSystem = null;
+let appearanceExecAt = 0;
+let appearanceExecPending = false;
+const appearanceListeners = new Set();
+let appearanceTimer = null;
+let appearanceNotified = null;
+function normalizeColorScheme(value) {
+  if (typeof value !== "string") return null;
+  const scheme = value.trim().toLowerCase();
+  return scheme === "dark" || scheme === "light" ? scheme : null;
+}
+function effectiveColorScheme() {
+  return appearanceOverride || appearanceSystem || appearanceFallbackScheme();
+}
+function appearanceNotifyIfChanged() {
+  const scheme = effectiveColorScheme();
+  if (scheme === appearanceNotified) return;
+  appearanceNotified = scheme;
+  const preferences = { colorScheme: scheme };
+  appearanceListeners.forEach((fn) => {
+    try {
+      fn(preferences);
+    } catch {}
+  });
+}
+function parseModeExec(raw) {
+  const text = String(raw == null ? "" : raw);
+  const nl = text.indexOf("\n");
+  const code = nl >= 0 ? parseInt(text.slice(0, nl), 10) : -1;
+  const out = nl >= 0 ? text.slice(nl + 1) : "";
+  const match = out.match(/(?:^|\s)mode[=:][ ]?([^\s]+)/);
+  if (code !== 0 || !match) return null;
+  // The mode setting's own rule (apps theme.ts): light stays light,
+  // anything else is the dark default.
+  return match[1] === "light" ? "light" : "dark";
+}
+function refreshAppearance(force) {
+  const h = p2Host();
+  if (!h) return;
+  const direct = normalizeColorScheme(h.colorScheme);
+  if (direct) {
+    appearanceSystem = direct;
+    appearanceNotifyIfChanged();
+    return;
+  }
+  const now = Date.now();
+  if (!force && now - appearanceExecAt < 2000) return;
+  if (typeof h.exec === "function") {
+    appearanceExecAt = now;
+    try {
+      const scheme = parseModeExec(h.exec("sevyn settings get mode"));
+      if (scheme) appearanceSystem = scheme;
+    } catch {}
+    appearanceNotifyIfChanged();
+    return;
+  }
+  if (typeof h.execAsync === "function" && !appearanceExecPending) {
+    appearanceExecAt = now;
+    appearanceExecPending = true;
+    Promise.resolve(h.execAsync("sevyn settings get mode"))
+      .then((raw) => {
+        const scheme = parseModeExec(raw);
+        if (scheme) appearanceSystem = scheme;
+      })
+      .catch(() => {})
+      .then(() => {
+        appearanceExecPending = false;
+        appearanceNotifyIfChanged();
+      });
+  }
+}
 const Appearance = {
-  getColorScheme: appearanceState.getColorScheme,
-  setColorScheme: appearanceState.setColorScheme,
-  addChangeListener: appearanceState.addChangeListener,
-  removeChangeListener: () => {},
+  getColorScheme() {
+    refreshAppearance(false);
+    return effectiveColorScheme();
+  },
+  setColorScheme(scheme) {
+    // "dark"/"light" pin an app override; "auto"/"unspecified" (or
+    // anything else) clears it back to the system scheme.
+    appearanceOverride = normalizeColorScheme(scheme);
+    appearanceForwardSetColorScheme(scheme);
+    appearanceNotifyIfChanged();
+  },
+  addChangeListener(fn) {
+    if (typeof fn === "function") {
+      refreshAppearance(false);
+      appearanceNotified = effectiveColorScheme();
+      appearanceListeners.add(fn);
+      if (appearanceTimer === null)
+        appearanceTimer = p2PollTimer(() => refreshAppearance(true), 2000);
+    }
+    return {
+      remove() {
+        Appearance.removeChangeListener(fn);
+      },
+    };
+  },
+  removeChangeListener(fn) {
+    appearanceListeners.delete(fn);
+    if (appearanceListeners.size === 0 && appearanceTimer !== null) {
+      clearInterval(appearanceTimer);
+      appearanceTimer = null;
+    }
+  },
 };
-const useColorScheme = () => {
-  const [scheme, setScheme] = React.useState(appearanceState.getColorScheme);
-  React.useEffect(
-    () =>
-      appearanceState.addChangeListener((preferences) =>
-        setScheme(preferences.colorScheme),
-      ).remove,
-    [],
-  );
+function useColorScheme() {
+  const [scheme, setScheme] = React.useState(() => Appearance.getColorScheme());
+  React.useEffect(() => {
+    setScheme(Appearance.getColorScheme());
+    const sub = Appearance.addChangeListener((preferences) => {
+      setScheme(preferences.colorScheme);
+    });
+    return () => sub.remove();
+  }, []);
   return scheme;
-};
-const useWindowDimensions = () => ({
-  width: windowWidth(),
-  height: windowHeight(),
-  scale: 1,
-  fontScale: 1,
-});
+}
 
 function stubFn(name) {
   const fn = () => undefined;
@@ -355,12 +613,241 @@ const AppState = {
   addEventListener: () => ({ remove() {} }),
   removeEventListener: () => {},
 };
+// Keyboard (RN P2): listeners for the four RN events, driven by
+// polling the host's keyboard signal (Sevyn.keyboardVisible /
+// keyboardHeight / keyboardMetrics) while anyone is subscribed.
+// The host publishes no will-show/will-hide phase, so on a detected
+// transition Will fires immediately before Did with the same
+// metrics — an approximation, labelled as such. Off-host (or a host
+// with no keyboard signal): never visible, metrics() undefined, no
+// events fabricated. dismiss() blurs the focused field through the
+// host (Sevyn.blur, else Sevyn.dismissKeyboard) when available.
+const KEYBOARD_EVENTS = [
+  "keyboardWillShow",
+  "keyboardDidShow",
+  "keyboardWillHide",
+  "keyboardDidHide",
+];
+const keyboardListeners = new Map();
+let keyboardTimer = null;
+let keyboardTrackedVisible = false;
+let keyboardTrackedHeight = 0;
+function keyboardHostMetrics() {
+  const h = p2Host();
+  if (!h) return null;
+  const raw = h.keyboardMetrics;
+  if (raw && typeof raw === "object" && typeof raw.height === "number") {
+    return {
+      height: raw.height,
+      width: p2Positive(raw.width, windowWidth()),
+      screenX: typeof raw.screenX === "number" ? raw.screenX : 0,
+      screenY:
+        typeof raw.screenY === "number" ? raw.screenY : windowHeight() - raw.height,
+    };
+  }
+  if (typeof h.keyboardHeight === "number" && h.keyboardHeight > 0) {
+    return {
+      height: h.keyboardHeight,
+      width: windowWidth(),
+      screenX: 0,
+      screenY: windowHeight() - h.keyboardHeight,
+    };
+  }
+  return null;
+}
+function keyboardHostVisible() {
+  const h = p2Host();
+  if (!h) return false;
+  if (typeof h.keyboardVisible === "boolean") return h.keyboardVisible;
+  return !!keyboardHostMetrics();
+}
+function keyboardEvent(metrics) {
+  const coords = metrics || {
+    height: 0,
+    width: windowWidth(),
+    screenX: 0,
+    screenY: windowHeight(),
+  };
+  return {
+    duration: 0,
+    easing: "keyboard",
+    startCoordinates: coords,
+    endCoordinates: coords,
+    isEventFromThisApp: true,
+  };
+}
+function keyboardEmit(type, metrics) {
+  const listeners = keyboardListeners.get(type);
+  if (!listeners) return;
+  const event = keyboardEvent(metrics);
+  listeners.forEach((fn) => {
+    try {
+      fn(event);
+    } catch {}
+  });
+}
+function keyboardTransition(visible, metrics) {
+  keyboardTrackedVisible = visible;
+  keyboardTrackedHeight = visible && metrics ? metrics.height : 0;
+  if (visible) {
+    keyboardEmit("keyboardWillShow", metrics);
+    keyboardEmit("keyboardDidShow", metrics);
+  } else {
+    keyboardEmit("keyboardWillHide", metrics);
+    keyboardEmit("keyboardDidHide", metrics);
+  }
+}
+function pollKeyboard() {
+  const visible = keyboardHostVisible();
+  const metrics = visible ? keyboardHostMetrics() : null;
+  if (visible !== keyboardTrackedVisible) {
+    keyboardTransition(visible, metrics);
+  } else if (visible && metrics && metrics.height !== keyboardTrackedHeight) {
+    // Frame change while visible: RN re-fires DidShow.
+    keyboardTrackedHeight = metrics.height;
+    keyboardEmit("keyboardDidShow", metrics);
+  }
+}
+function keyboardListenerCount() {
+  let count = 0;
+  keyboardListeners.forEach((listeners) => {
+    count += listeners.size;
+  });
+  return count;
+}
+function keyboardSyncTimer() {
+  if (keyboardListenerCount() > 0 && keyboardTimer === null) {
+    keyboardTrackedVisible = keyboardHostVisible();
+    const metrics = keyboardTrackedVisible ? keyboardHostMetrics() : null;
+    keyboardTrackedHeight = metrics ? metrics.height : 0;
+    keyboardTimer = p2PollTimer(pollKeyboard, 250);
+  } else if (keyboardListenerCount() === 0 && keyboardTimer !== null) {
+    clearInterval(keyboardTimer);
+    keyboardTimer = null;
+  }
+}
 const Keyboard = {
-  addListener: () => ({ remove() {} }),
-  removeListener: () => {},
-  dismiss: () => {},
-  isVisible: () => false,
+  addListener(type, fn) {
+    if (KEYBOARD_EVENTS.indexOf(type) >= 0 && typeof fn === "function") {
+      if (!keyboardListeners.has(type)) keyboardListeners.set(type, new Set());
+      keyboardListeners.get(type).add(fn);
+      keyboardSyncTimer();
+    }
+    return {
+      remove() {
+        Keyboard.removeListener(type, fn);
+      },
+    };
+  },
+  removeListener(type, fn) {
+    const listeners = keyboardListeners.get(type);
+    if (listeners) listeners.delete(fn);
+    keyboardSyncTimer();
+  },
+  removeAllListeners(type) {
+    if (type) keyboardListeners.delete(type);
+    else keyboardListeners.clear();
+    keyboardSyncTimer();
+  },
+  dismiss() {
+    const h = p2Host();
+    const wasVisible = keyboardTrackedVisible || keyboardHostVisible();
+    try {
+      if (h && typeof h.blur === "function") h.blur();
+      else if (h && typeof h.dismissKeyboard === "function") h.dismissKeyboard();
+    } catch {}
+    if (wasVisible && keyboardTrackedVisible) keyboardTransition(false, null);
+    else keyboardTrackedVisible = false;
+  },
+  isVisible() {
+    return keyboardHostVisible() || keyboardTrackedVisible;
+  },
+  metrics() {
+    if (!Keyboard.isVisible()) return undefined;
+    return keyboardHostMetrics() || undefined;
+  },
+  scheduleLayoutAnimation() {},
 };
+
+// StatusBar (RN P2): renders null, records the requested state,
+// and forwards it to the host status channel (Sevyn.setStatus,
+// dotted keys like the existing settings.section/ai.overlay keys)
+// when available, so the shell can honour it. No host: the state
+// is still recorded, nothing is pretended to be painted.
+// currentHeight is the host's Sevyn.statusBarHeight, else the top
+// safe-area inset, else 0 (a normal window sits below the top bar
+// and has no status bar of its own).
+const statusBarState = {
+  barStyle: "default",
+  backgroundColor: undefined,
+  hidden: false,
+  translucent: false,
+  networkActivityIndicatorVisible: false,
+};
+function applyStatusBar(patch) {
+  Object.assign(statusBarState, patch);
+  const h = p2Host();
+  if (!h || typeof h.setStatus !== "function") return;
+  const entries = [
+    ["statusBar.barStyle", statusBarState.barStyle],
+    [
+      "statusBar.backgroundColor",
+      statusBarState.backgroundColor == null ? "" : statusBarState.backgroundColor,
+    ],
+    ["statusBar.hidden", statusBarState.hidden ? "true" : "false"],
+    ["statusBar.translucent", statusBarState.translucent ? "true" : "false"],
+    [
+      "statusBar.networkActivityIndicatorVisible",
+      statusBarState.networkActivityIndicatorVisible ? "true" : "false",
+    ],
+  ];
+  for (const [key, value] of entries) {
+    try {
+      h.setStatus(key, String(value));
+    } catch {}
+  }
+}
+function StatusBar(props) {
+  const p = props || {};
+  React.useEffect(() => {
+    const patch = {};
+    if (p.barStyle !== undefined) patch.barStyle = p.barStyle;
+    if (p.backgroundColor !== undefined) patch.backgroundColor = p.backgroundColor;
+    if (p.hidden !== undefined) patch.hidden = !!p.hidden;
+    if (p.translucent !== undefined) patch.translucent = !!p.translucent;
+    if (p.networkActivityIndicatorVisible !== undefined)
+      patch.networkActivityIndicatorVisible = !!p.networkActivityIndicatorVisible;
+    if (Object.keys(patch).length > 0) applyStatusBar(patch);
+  }, [
+    p.barStyle,
+    p.backgroundColor,
+    p.hidden,
+    p.translucent,
+    p.networkActivityIndicatorVisible,
+  ]);
+  return null;
+}
+StatusBar.setBarStyle = (style) => applyStatusBar({ barStyle: style });
+StatusBar.setBackgroundColor = (color) => applyStatusBar({ backgroundColor: color });
+StatusBar.setHidden = (hidden) => applyStatusBar({ hidden: !!hidden });
+StatusBar.setTranslucent = (translucent) =>
+  applyStatusBar({ translucent: !!translucent });
+StatusBar.setNetworkActivityIndicatorVisible = (visible) =>
+  applyStatusBar({ networkActivityIndicatorVisible: !!visible });
+Object.defineProperty(StatusBar, "currentHeight", {
+  enumerable: true,
+  get() {
+    const h = p2Host();
+    if (h && typeof h.statusBarHeight === "number" && h.statusBarHeight >= 0)
+      return h.statusBarHeight;
+    const insets = h && h.safeAreaInsets;
+    if (insets && typeof insets.top === "number" && insets.top > 0) return insets.top;
+    return 0;
+  },
+});
+// Internal record, non-enumerable like the __sevynStub marker:
+// tests and diagnostics read what was requested; it is not RN API.
+Object.defineProperty(StatusBar, "__sevynState", { value: statusBarState });
 const I18nManager = {
   isRTL: false,
   allowRTL: () => {},
@@ -1002,6 +1489,7 @@ const exportsObj = {
   BackHandler,
   AppState,
   Keyboard,
+  StatusBar,
   I18nManager,
   LogBox,
   AccessibilityInfo,
