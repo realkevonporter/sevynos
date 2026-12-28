@@ -4,7 +4,10 @@
 // if any is unclassified in rn-inventory.js, if the registry carries
 // stale entries, or if the app-build / Tokrah copies diverge.
 // Semantic checks: unclassified turbo module get()=null,
-// getEnforcing() throws; classified loud module calls reject with
+// getEnforcing() throws; optional get() specs return null (vendor
+// fallback) except KeyboardObserver, which is real (Settings
+// NativeEventEmitter crash, 2026-12-27); classified loud module
+// calls reject with
 // ERR_SEVYNOS_UNSUPPORTED; money/auth hard-throws; NativeModules
 // unknown calls reject (app-build copy — the S1 port).
 const assert = require("node:assert/strict");
@@ -65,7 +68,15 @@ async function main() {
       if (e.isDirectory()) walk(p);
       else if (e.name.endsWith(".js")) {
         const src = fs.readFileSync(p, "utf8");
-        for (const m of src.matchAll(/getEnforcing(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g)) {
+        // Both lookup forms: getEnforcing specs AND optional get()
+        // specs. Enumerating only getEnforcing missed
+        // KeyboardObserver, so P0 get() returned null for it and
+        // vendored Keyboard threw "`new NativeEventEmitter()`
+        // requires a non-null argument" at load on the GF65
+        // (Settings via ScrollView, 2026-12-27).
+        for (const m of src.matchAll(
+          /TurboModuleRegistry\.(?:get|getEnforcing)(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g,
+        )) {
           specNames.add(m[1]);
         }
       }
@@ -136,6 +147,55 @@ async function main() {
   check("listener registration stays a subscription, not a crash", () => {
     assert.equal(typeof Turbo.getEnforcing("Vibration").addListener().remove, "function");
   });
+  check("optional get() spec returns null, vendor fallback runs", () => {
+    assert.equal(Turbo.get("BlobModule"), null);
+    assert.equal(Turbo.get("AccessibilityInfo"), null);
+  });
+  check("KeyboardObserver is a real non-null emitter module (Settings crash)", () => {
+    const mod = Turbo.get("KeyboardObserver");
+    assert.ok(mod != null, "KeyboardObserver must not be null on 'ios'");
+    assert.equal(typeof mod.addListener, "function");
+    assert.equal(typeof mod.removeListeners, "function");
+    assert.equal(Turbo.get("KeyboardObserver"), mod, "singleton across get()");
+  });
+  await checkAsync(
+    "KeyboardObserver emits keyboard events from host signal",
+    async () => {
+      const events = [];
+      globalThis.__rctDeviceEventEmitter = {
+        emit: (type, event) => events.push([type, event]),
+      };
+      globalThis.Sevyn = {
+        width: 1200,
+        height: 800,
+        keyboardVisible: false,
+        keyboardHeight: 0,
+      };
+      const mod = Turbo.get("KeyboardObserver");
+      mod.addListener("keyboardDidShow");
+      try {
+        globalThis.Sevyn.keyboardVisible = true;
+        globalThis.Sevyn.keyboardHeight = 300;
+        await new Promise((r) => setTimeout(r, 600));
+        assert.deepEqual(
+          events.map(([t]) => t),
+          ["keyboardWillShow", "keyboardDidShow"],
+        );
+        assert.equal(events[1][1].endCoordinates.height, 300);
+        globalThis.Sevyn.keyboardVisible = false;
+        globalThis.Sevyn.keyboardHeight = 0;
+        await new Promise((r) => setTimeout(r, 600));
+        assert.deepEqual(
+          events.map(([t]) => t),
+          ["keyboardWillShow", "keyboardDidShow", "keyboardWillHide", "keyboardDidHide"],
+        );
+      } finally {
+        mod.removeListeners(1);
+        delete globalThis.Sevyn;
+        delete globalThis.__rctDeviceEventEmitter;
+      }
+    },
+  );
   check("classified partial Dimensions constants still answer", () => {
     const dims = Turbo.getEnforcing("NativeDeviceInfo").getConstants().Dimensions;
     assert.ok(dims.window.width > 0 && dims.window.height > 0);
