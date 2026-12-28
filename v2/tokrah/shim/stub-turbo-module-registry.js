@@ -954,6 +954,64 @@ function specialModule(name) {
   // Android names to manifest grants (camera/microphone/location/
   // notifications/photos/bluetooth/calendar/contacts); unmapped
   // permissions are denied, never faked.
+  if (name === "SourceCode") {
+    // Vendored resolveAssetSource getEnforcing()s this at load
+    // (via Image import); loud-unsupported here killed every
+    // Fabric bundle importing Image (Tokrah build44 won't open).
+    // Truthful non-http bundle URL: no dev server on SevynOS, so
+    // resolveAssetSource falls through to AssetRegistry.
+    const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
+    const scriptURL =
+      (sevyn && (sevyn.scriptURL || sevyn.bundleURL || sevyn.bundlePath)) ||
+      "sevyn://bundle/app.hbc";
+    return p1Special({ getConstants: () => ({ scriptURL: String(scriptURL) }) });
+  }
+  if (name === "ExceptionsManager") {
+    // Real reporting sink: fatals must surface, never double-fault
+    // inside the error handler (build44 silent death).
+    const report = (kind, message, stack, id) => {
+      const frames = Array.isArray(stack)
+        ? stack
+            .map(
+              (f) =>
+                "    at " +
+                (f.methodName || "?") +
+                " (" +
+                (f.file || "?") +
+                ":" +
+                (f.lineNumber || 0) +
+                ":" +
+                (f.column || 0) +
+                ")",
+            )
+            .join("\n")
+        : "";
+      const line =
+        "[ExceptionsManager:" +
+        kind +
+        " #" +
+        id +
+        "] " +
+        message +
+        (frames ? "\n" + frames : "");
+      const sevyn = typeof Sevyn !== "undefined" ? Sevyn : null;
+      if (sevyn && typeof sevyn.log === "function") sevyn.log(line);
+      else if (typeof console !== "undefined") console.error(line);
+    };
+    return p1Special({
+      reportFatalException: (m, s, id) => report("fatal", m, s, id),
+      reportSoftException: (m, s, id) => report("soft", m, s, id),
+      reportException: (d) =>
+        report(
+          d && d.isFatal ? "fatal" : "soft",
+          (d && d.message) || "unknown",
+          d && d.stack,
+          d && d.id,
+        ),
+      dismissRedbox: () => {},
+      getConstants: () => ({}),
+    });
+  }
   const p3 = require("./rn-p3.js").specialTurboModule(name);
   if (p3) {
     Object.defineProperty(p3, "exportedMethods", { value: {}, enumerable: false });
