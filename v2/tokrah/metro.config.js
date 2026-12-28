@@ -241,6 +241,10 @@ const DEDICATED = {
   "expo-web-browser": "stub-expo-web-browser.js",
   "expo-screen-capture": "stub-expo-screen-capture.js",
   "expo-keep-awake": "stub-expo-keep-awake.js",
+  // Real expo-updates throws at module scope (no ExpoUpdates native
+  // module); Tokrah ErrorBoundary imports it in _layout — unmapped
+  // was a fatal black window (build46). Disabled/embedded stub.
+  "expo-updates": "stub-expo-updates.js",
   // NOTE (emoji + tab-icons integration): "@expo/vector-icons" is
   // deliberately NOT stubbed. The real createIconSet runs and renders
   // font glyphs; the icon .ttfs ride in the .sevyn

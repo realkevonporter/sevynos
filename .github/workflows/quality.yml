@@ -872,6 +872,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-expo-wave-e.js
       - name: Run the Tokrah crash-fix shim test (reanimated/PermissionStatus/swiper; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-shims.js
+      - name: Run the Tokrah black-window regression test (queueMicrotask polyfill recursion + expo-updates stub; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-tokrah-black-window.js
       - name: Run the multi-slider shim test (responder claim/termination refusal, drag/vertical/two-marker; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-multi-slider.js
       - name: Run the app-build list virtualization parity test (fake host, no Hermes)

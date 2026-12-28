@@ -120,6 +120,7 @@ async function main() {
     "rn-p3-progress-bar.js",
     "rn-p3-input-accessory.js",
     "rn-virtual.js",
+    "stub-expo-updates.js",
   ]) {
     check("parity app-build == tokrah: " + file, () => {
       const a = fs.readFileSync(path.join(__dirname, "stubs", file));
