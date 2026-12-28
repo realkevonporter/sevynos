@@ -1177,21 +1177,23 @@ function idleCallbacksModule() {
   };
 }
 
-// NativeMicrotasksCxx: prefer the host's real queueMicrotask when
-// present; otherwise setTimeout(0) (never a promise — the vendored
+// NativeMicrotasksCxx: ALWAYS setTimeout(0) — never delegate to
+// globalThis.queueMicrotask. Vendored setUpTimers polyfillGlobal
+// replaces global queueMicrotask with THIS module's queueMicrotask,
+// so delegating to the global calls ourselves unboundedly (Tokrah
+// build46 black window: RangeError on first React scheduler flush,
+// before any Fabric commit; env.js had installed a Promise.then
+// queueMicrotask and the __sevynQueueMicrotaskShim marker was set
+// nowhere, host defines none). Also never a promise — the vendored
 // promise polyfill schedules through setImmediate, which delegates
-// back here and recurses; proven by Tokrah build6). A macrotask
-// demotes microtask batching by one tick: correct, just later.
+// back here and recurses (build6). setTimeout is the one timer
+// setUpTimers never replaces. A macrotask demotes microtask
+// batching by one tick: correct, just later.
 function microtasksModule() {
   return {
     queueMicrotask(callback) {
       if (typeof callback !== "function")
         throw new TypeError("The argument to queueMicrotask must be a function.");
-      const g = typeof globalThis !== "undefined" ? globalThis : null;
-      if (g && typeof g.queueMicrotask === "function" && !g.__sevynQueueMicrotaskShim) {
-        g.queueMicrotask(callback);
-        return;
-      }
       setTimeout(() => {
         try {
           callback();

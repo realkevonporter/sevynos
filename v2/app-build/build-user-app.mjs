@@ -713,6 +713,7 @@ for (const [label, p] of [
   ["svg stub", join(toolchain, "stubs", "stub-svg.js")],
   ["skia stub", join(toolchain, "stubs", "stub-skia.js")],
   ["expo-blur stub", join(toolchain, "stubs", "stub-expo-blur.js")],
+  ["expo-updates stub", join(toolchain, "stubs", "stub-expo-updates.js")],
   ["expo-font module", join(toolchain, "stubs", "expo-font.js")],
   ["multi-slider stub", join(toolchain, "stubs", "stub-multi-slider.js")],
   ["reanimated stub", join(toolchain, "stubs", "stub-reanimated.js")],
@@ -854,6 +855,9 @@ if (bundler === "metro") {
       "react-native-svg": join(toolchain, "stubs", "stub-svg.js"),
       "@shopify/react-native-skia": join(toolchain, "stubs", "stub-skia.js"),
       "expo-blur": join(toolchain, "stubs", "stub-expo-blur.js"),
+      // expo-updates: real package throws at module scope (no
+      // ExpoUpdates native module); disabled/embedded stub.
+      "expo-updates": join(toolchain, "stubs", "stub-expo-updates.js"),
       // Real expo-font (host-registry backed, not a stub).
       "expo-font": join(toolchain, "stubs", "expo-font.js"),
       "@ptomasroos/react-native-multi-slider": join(

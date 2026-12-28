@@ -98,6 +98,11 @@ const DEDICATED = {
   "react-native-svg": "stub-svg.js",
   "@shopify/react-native-skia": "stub-skia.js",
   "expo-blur": "stub-expo-blur.js",
+  // expo-updates: real package throws at module scope (no
+  // ExpoUpdates native module — Tokrah build46 black window);
+  // disabled/embedded honest stub, byte-identical to
+  // v2/tokrah/shim/stub-expo-updates.js.
+  "expo-updates": "stub-expo-updates.js",
   // Real expo-font (2026-12-21): host-registry backed;
   // byte-identical to v2/tokrah/shim/expo-font.js.
   "expo-font": "expo-font.js",

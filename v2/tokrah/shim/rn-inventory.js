@@ -555,7 +555,7 @@ const TURBO_SPECS = {
   NativeMicrotasksCxx: {
     status: "partial",
     limits:
-      "Track 3: host queueMicrotask when present, else setTimeout fallback (promise path recurses through setImmediate); blocker: macrotask ordering without host microtask queue",
+      "Track 3: setTimeout(0) always, never delegates to global queueMicrotask (setUpTimers polyfills the global from this module — delegation recursed unboundedly, Tokrah build46 black window); blocker: macrotask ordering without host microtask queue",
   },
   NativePerformanceCxx: {
     status: "partial",
