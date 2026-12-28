@@ -69,7 +69,12 @@ async function main() {
       /UNSUPPORTED/,
     );
     n++;
-    ok(c.VirtualViewMode.Visible === 1, "virtual view mode");
+    ok(
+      c.VirtualViewMode.Visible === 0 &&
+        c.VirtualViewMode.Prerender === 1 &&
+        c.VirtualViewMode.Hidden === 2,
+      "virtual view mode",
+    );
     // Track D: interaction events fire start/complete
     const events = [];
     const sub = c.InteractionManager.addListener("interactionStart", () =>

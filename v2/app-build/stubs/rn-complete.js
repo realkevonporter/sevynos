@@ -568,7 +568,7 @@ function createRnComplete(deps) {
     },
   };
 
-  const VirtualViewMode = { Hidden: 0, Visible: 1 };
+  const VirtualViewMode = Object.freeze({ Visible: 0, Prerender: 1, Hidden: 2 });
 
   return {
     InteractionManager,

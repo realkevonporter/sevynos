@@ -2234,43 +2234,76 @@ function createCodegen(React, hooks) {
     const p = Object.assign({}, props);
     const onModeChange = p.onModeChange;
     const onLayout = p.onLayout;
+    const initialHidden = !!p.initialHidden;
     delete p.initialHidden;
     delete p.renderState;
     delete p.onModeChange;
     const children = p.children;
     delete p.children;
-    // No viewport-intersection signal reaches the reconciler yet:
-    // layout is the honest signal available, so a laid-out
-    // VirtualView reports Visible with its real rect. Offscreen
-    // hiding (Hidden/Prerender) is the named limit in the
-    // inventory — children always render.
+    // Viewport intersection from the real layout rect against the
+    // window (Dimensions when wired, else the layout itself is
+    // taken as visible — the pre-existing honest signal). Modes:
+    // 0 Visible (intersects), 1 Prerender (within one viewport),
+    // 2 Hidden (further out / initialHidden before first layout).
+    // Hidden keeps the placeholder box (same style) so layout does
+    // not collapse, but children do not render.
+    const [mode, setMode] = React.useState(initialHidden ? 2 : 0);
+    const modeRef = React.useRef(mode);
     p.onLayout = (event) => {
       if (typeof onLayout === "function") onLayout(event);
       const layout = (event && event.nativeEvent && event.nativeEvent.layout) || {};
+      const rect = {
+        x: layout.x || 0,
+        y: layout.y || 0,
+        width: layout.width || 0,
+        height: layout.height || 0,
+      };
+      let next = 0;
+      const win =
+        h && h.Dimensions && typeof h.Dimensions.get === "function"
+          ? h.Dimensions.get("window")
+          : null;
+      if (win && win.width > 0 && win.height > 0 && (rect.width > 0 || rect.height > 0)) {
+        const intersects =
+          rect.x < win.width &&
+          rect.y < win.height &&
+          rect.x + rect.width > 0 &&
+          rect.y + rect.height > 0;
+        const near =
+          rect.x < win.width * 2 &&
+          rect.y < win.height * 2 &&
+          rect.x + rect.width > -win.width &&
+          rect.y + rect.height > -win.height;
+        next = intersects ? 0 : near ? 1 : 2;
+      }
+      if (next !== modeRef.current) {
+        modeRef.current = next;
+        setMode(next);
+      }
       if (typeof onModeChange === "function") {
-        const rect = {
-          x: layout.x || 0,
-          y: layout.y || 0,
-          width: layout.width || 0,
-          height: layout.height || 0,
-        };
         onModeChange({
-          nativeEvent: { mode: 0, targetRect: rect, thresholdRect: rect },
+          nativeEvent: { mode: next, targetRect: rect, thresholdRect: rect },
         });
       }
     };
-    return React.createElement("View", p, children);
+    return React.createElement("View", p, mode === 2 ? null : children);
   }
 
   function LayoutConformance(props) {
     const p = Object.assign({}, props);
+    if (p.mode != null && p.mode !== "strict" && p.mode !== "compatibility") {
+      throw unsupportedError(
+        "LayoutConformance mode '" + p.mode + "' — expected 'strict' or 'compatibility'",
+      );
+    }
+    const strict = p.mode !== "compatibility";
     delete p.mode;
     const children = p.children;
     delete p.children;
-    // display:contents container; the strict/compatibility layout
-    // mode itself is not switched (Yoga layout either way) — named
-    // limit in the inventory.
-    p.style = [{ display: "contents" }, p.style];
+    // strict: display:contents (children lay out in the parent,
+    // no intermediate box). compatibility: a real box, matching
+    // the legacy layout path the mode exists to opt back into.
+    p.style = strict ? [{ display: "contents" }, p.style] : [p.style];
     return React.createElement("View", p, children);
   }
 
@@ -2458,36 +2491,63 @@ function createP3Components(React, deps) {
   function KeyboardAvoidingView(props) {
     const p = props || {};
     const [keyboardHeight, setKeyboardHeight] = React.useState(0);
+    const [keyboardScreenY, setKeyboardScreenY] = React.useState(null);
+    const [frame, setFrame] = React.useState(null);
     React.useEffect(() => {
       if (!Keyboard || p.enabled === false) return undefined;
-      const show = Keyboard.addListener("keyboardDidShow", (e) => {
-        const hgt =
-          e && e.endCoordinates && typeof e.endCoordinates.height === "number"
-            ? e.endCoordinates.height
-            : 0;
-        setKeyboardHeight(hgt);
+      const apply = (e) => {
+        const end = e && e.endCoordinates;
+        setKeyboardHeight(end && typeof end.height === "number" ? end.height : 0);
+        setKeyboardScreenY(end && typeof end.screenY === "number" ? end.screenY : null);
+      };
+      const show = Keyboard.addListener("keyboardDidShow", apply);
+      const willShow = Keyboard.addListener("keyboardWillShow", apply);
+      const hide = Keyboard.addListener("keyboardDidHide", () => {
+        setKeyboardHeight(0);
+        setKeyboardScreenY(null);
       });
-      const hide = Keyboard.addListener("keyboardDidHide", () => setKeyboardHeight(0));
+      const willHide = Keyboard.addListener("keyboardWillHide", () => {
+        setKeyboardHeight(0);
+        setKeyboardScreenY(null);
+      });
       if (typeof Keyboard.metrics === "function") {
         const metrics = Keyboard.metrics();
-        if (metrics && typeof metrics.height === "number")
+        if (metrics && typeof metrics.height === "number") {
           setKeyboardHeight(metrics.height);
+          if (typeof metrics.screenY === "number") setKeyboardScreenY(metrics.screenY);
+        }
       }
       return () => {
         show.remove();
+        willShow.remove();
         hide.remove();
+        willHide.remove();
       };
     }, []);
     const offset =
       typeof p.keyboardVerticalOffset === "number" ? p.keyboardVerticalOffset : 0;
-    const displacement = Math.max(0, keyboardHeight - offset);
+    // Frame-relative: only the part of the keyboard that actually
+    // overlaps this view's laid-out frame displaces it. Without a
+    // frame/screenY signal, fall back to full keyboard height.
+    let overlap = keyboardHeight;
+    if (frame && keyboardScreenY !== null && keyboardHeight > 0) {
+      overlap = Math.max(0, frame.y + frame.height - keyboardScreenY);
+      overlap = Math.min(overlap, keyboardHeight);
+    }
+    const displacement = Math.max(0, overlap - offset);
     const behavior = p.behavior || "padding";
     const style = [p.style];
+    let contentStyle = null;
     if (displacement > 0 && p.enabled !== false) {
       if (behavior === "padding") style.push({ paddingBottom: displacement });
       else if (behavior === "height") style.push({ marginBottom: displacement });
-      else if (behavior === "position")
-        style.push({ transform: [{ translateY: -displacement }] });
+      else if (behavior === "position") {
+        contentStyle = [
+          { flex: 1 },
+          p.contentContainerStyle,
+          { transform: [{ translateY: -displacement }] },
+        ];
+      }
     }
     const rest = Object.assign({}, p);
     delete rest.behavior;
@@ -2495,24 +2555,67 @@ function createP3Components(React, deps) {
     delete rest.enabled;
     delete rest.keyboardVerticalOffset;
     delete rest.children;
+    const userOnLayout = rest.onLayout;
+    rest.onLayout = (event) => {
+      const layout = event && event.nativeEvent && event.nativeEvent.layout;
+      if (layout && typeof layout.y === "number") {
+        setFrame({
+          x: layout.x || 0,
+          y: layout.y,
+          width: layout.width || 0,
+          height: layout.height || 0,
+        });
+      }
+      if (typeof userOnLayout === "function") userOnLayout(event);
+    };
+    if (contentStyle) {
+      return React.createElement(
+        View,
+        Object.assign({}, rest, { style }),
+        React.createElement(View, { style: contentStyle }, p.children),
+      );
+    }
     return React.createElement(View, Object.assign({}, rest, { style }), p.children);
   }
 
   function InputAccessoryView(props) {
     const p = props || {};
     const [visible, setVisible] = React.useState(false);
+    const [activeID, setActiveID] = React.useState(undefined);
     React.useEffect(() => {
       if (!Keyboard) return undefined;
-      const show = Keyboard.addListener("keyboardDidShow", () => setVisible(true));
-      const hide = Keyboard.addListener("keyboardDidHide", () => setVisible(false));
-      if (typeof Keyboard.isVisible === "function" && Keyboard.isVisible())
+      const show = Keyboard.addListener("keyboardDidShow", (e) => {
         setVisible(true);
+        setActiveID(
+          e &&
+            (e.inputAccessoryViewID !== undefined
+              ? e.inputAccessoryViewID
+              : e.nativeEvent && e.nativeEvent.inputAccessoryViewID),
+        );
+      });
+      const hide = Keyboard.addListener("keyboardDidHide", () => {
+        setVisible(false);
+        setActiveID(undefined);
+      });
+      if (typeof Keyboard.isVisible === "function" && Keyboard.isVisible()) {
+        setVisible(true);
+        const metrics =
+          typeof Keyboard.metrics === "function" ? Keyboard.metrics() : null;
+        if (metrics && metrics.inputAccessoryViewID !== undefined)
+          setActiveID(metrics.inputAccessoryViewID);
+      }
       return () => {
         show.remove();
         hide.remove();
       };
     }, []);
     if (!visible || !p.children) return null;
+    // nativeID association: when the host/keyboard signal names the
+    // focused input's accessory, only that accessory shows. When no
+    // association signal exists, a lone accessory shows (the prior
+    // honest behaviour) rather than never showing.
+    if (p.nativeID != null && activeID !== undefined && activeID !== p.nativeID)
+      return null;
     const height =
       Keyboard && typeof Keyboard.metrics === "function" && Keyboard.metrics()
         ? Keyboard.metrics().height
@@ -2537,26 +2640,97 @@ function createP3Components(React, deps) {
     );
   }
 
-  // DrawerLayoutAndroid: controlled by ref verbs + gestures on the
-  // edge. State lives in the component; openDrawer/closeDrawer are
-  // exposed through the ref (forwardRefCompat shape: props.ref).
+  // DrawerLayoutAndroid: ref verbs + edge-swipe gesture, scrim,
+  // drawerLockMode, keyboardDismissMode, onDrawerSlide/StateChanged.
   function DrawerLayoutAndroid(props) {
     const p = props || {};
-    const [open, setOpen] = React.useState(false);
+    const [fraction, setFraction] = React.useState(0);
+    const fractionRef = React.useRef(0);
+    const dragRef = React.useRef(null);
     const width = typeof p.drawerWidth === "number" ? p.drawerWidth : 300;
     const position = p.drawerPosition || "left";
-    const setOpenAndNotify = (next) => {
-      setOpen(next);
-      if (next && typeof p.onDrawerOpen === "function") p.onDrawerOpen();
-      if (!next && typeof p.onDrawerClose === "function") p.onDrawerClose();
+    const lockMode = p.drawerLockMode || "unlocked";
+    const win = Dimensions ? Dimensions.get("window") : { width: 800, height: 500 };
+    const setFractionAndNotify = (next, notify) => {
+      const clamped = Math.max(0, Math.min(1, next));
+      const prev = fractionRef.current;
+      fractionRef.current = clamped;
+      setFraction(clamped);
+      if (notify !== false && typeof p.onDrawerSlide === "function" && clamped !== prev)
+        p.onDrawerSlide({ nativeEvent: { offset: clamped } });
+      if (clamped === 1 && prev !== 1 && typeof p.onDrawerOpen === "function")
+        p.onDrawerOpen();
+      if (clamped === 0 && prev !== 0 && typeof p.onDrawerClose === "function")
+        p.onDrawerClose();
     };
-    const handle = {
-      openDrawer: () => setOpenAndNotify(true),
-      closeDrawer: () => setOpenAndNotify(false),
+    const stateChanged = (state) => {
+      if (typeof p.onDrawerStateChanged === "function") p.onDrawerStateChanged(state);
     };
+    const openDrawer = () => {
+      if (lockMode === "locked-closed") return;
+      stateChanged("Settling");
+      setFractionAndNotify(1);
+      stateChanged("Idle");
+    };
+    const closeDrawer = () => {
+      if (lockMode === "locked-open") return;
+      stateChanged("Settling");
+      setFractionAndNotify(0);
+      stateChanged("Idle");
+    };
+    const handle = { openDrawer, closeDrawer };
     if (p.ref && typeof p.ref === "object") p.ref.current = handle;
     if (typeof p.ref === "function") p.ref(handle);
-    const win = Dimensions ? Dimensions.get("window") : { width: 800, height: 500 };
+    const open = fraction > 0;
+    const touchX = (event) => {
+      const ne = (event && event.nativeEvent) || {};
+      return typeof ne.pageX === "number" ? ne.pageX : ne.locationX || 0;
+    };
+    const gestureHandlers =
+      lockMode === "locked-open" || lockMode === "locked-closed"
+        ? {}
+        : {
+            onStartShouldSetResponder: (event) => {
+              const x = touchX(event);
+              if (fractionRef.current > 0) return true;
+              return position === "right" ? x >= win.width - 24 : x <= 24;
+            },
+            onResponderGrant: (event) => {
+              dragRef.current = {
+                startX: touchX(event),
+                startFraction: fractionRef.current,
+                moved: false,
+              };
+              stateChanged("Dragging");
+              if (
+                p.keyboardDismissMode === "on-drag" &&
+                Keyboard &&
+                typeof Keyboard.dismiss === "function"
+              )
+                Keyboard.dismiss();
+            },
+            onResponderMove: (event) => {
+              const drag = dragRef.current;
+              if (!drag) return;
+              const dx = touchX(event) - drag.startX;
+              if (Math.abs(dx) > 2) drag.moved = true;
+              const delta = (position === "right" ? -dx : dx) / width;
+              setFractionAndNotify(drag.startFraction + delta);
+            },
+            onResponderRelease: () => {
+              const drag = dragRef.current;
+              dragRef.current = null;
+              stateChanged("Settling");
+              if (drag && !drag.moved && fractionRef.current > 0) setFractionAndNotify(0);
+              else setFractionAndNotify(fractionRef.current >= 0.5 ? 1 : 0);
+              stateChanged("Idle");
+            },
+            onResponderTerminate: () => {
+              dragRef.current = null;
+              setFractionAndNotify(fractionRef.current >= 0.5 ? 1 : 0);
+              stateChanged("Idle");
+            },
+          };
     const drawer = open
       ? React.createElement(
           View,
@@ -2570,6 +2744,11 @@ function createP3Components(React, deps) {
                 height: win.height,
                 zIndex: 9997,
                 backgroundColor: p.drawerBackgroundColor || "#ffffff",
+                transform: [
+                  {
+                    translateX: (position === "right" ? 1 : -1) * width * (1 - fraction),
+                  },
+                ],
               },
               position === "right" ? { right: 0 } : { left: 0 },
             ],
@@ -2579,7 +2758,7 @@ function createP3Components(React, deps) {
       : null;
     const scrim = open
       ? React.createElement(Pressable, {
-          onPress: () => setOpenAndNotify(false),
+          onPress: () => closeDrawer(),
           style: {
             position: "absolute",
             left: 0,
@@ -2587,23 +2766,58 @@ function createP3Components(React, deps) {
             width: win.width,
             height: win.height,
             zIndex: 9996,
-            backgroundColor: "rgba(0,0,0,0.3)",
+            backgroundColor: "rgba(0,0,0," + (0.3 * fraction).toFixed(3) + ")",
           },
         })
       : null;
+    const statusBarStrip = p.statusBarBackgroundColor
+      ? React.createElement(View, {
+          style: {
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 0,
+            backgroundColor: p.statusBarBackgroundColor,
+            zIndex: 9998,
+          },
+        })
+      : null;
+    const rest = Object.assign({}, p);
+    for (const key of [
+      "drawerWidth",
+      "drawerPosition",
+      "drawerBackgroundColor",
+      "drawerLockMode",
+      "keyboardDismissMode",
+      "onDrawerOpen",
+      "onDrawerClose",
+      "onDrawerSlide",
+      "onDrawerStateChanged",
+      "renderNavigationView",
+      "statusBarBackgroundColor",
+      "children",
+      "ref",
+    ])
+      delete rest[key];
     return React.createElement(
       View,
-      { style: [{ flex: 1 }, p.style] },
+      Object.assign({}, rest, { style: [{ flex: 1 }, p.style] }, gestureHandlers),
       p.children,
       scrim,
       drawer,
+      statusBarStrip,
     );
   }
   DrawerLayoutAndroid.positions = { Left: "left", Right: "right" };
 
-  // ProgressBarAndroid: determinate bar / indeterminate sweep.
+  // ProgressBarAndroid: styleAttr Horizontal (bar) / Normal, Small,
+  // Large, Inverse variants (circular spinner), determinate +
+  // indeterminate, animating gate.
   function ProgressBarAndroid(props) {
     const p = props || {};
+    const styleAttr = p.styleAttr || "Horizontal";
+    const circular = styleAttr !== "Horizontal";
     const indeterminate = p.indeterminate !== false && typeof p.progress !== "number";
     const [phase, setPhase] = React.useState(0);
     React.useEffect(() => {
@@ -2613,6 +2827,52 @@ function createP3Components(React, deps) {
       return () => clearInterval(timer);
     }, [indeterminate, p.animating]);
     const color = p.color || "#5B5BD6";
+    if (circular) {
+      const size =
+        styleAttr === "Small" || styleAttr === "SmallInverse"
+          ? 20
+          : styleAttr === "Large" || styleAttr === "LargeInverse"
+            ? 48
+            : 36;
+      const inverse = /Inverse/.test(styleAttr);
+      const dots = [];
+      const progress = indeterminate ? phase : Math.max(0, Math.min(1, p.progress || 0));
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        const lit = indeterminate ? (i / 8 + phase) % 1 < 0.35 : i / 8 <= progress;
+        dots.push(
+          React.createElement(View, {
+            key: i,
+            style: {
+              position: "absolute",
+              left: size / 2 + Math.cos(a) * (size / 2 - 4) - 3,
+              top: size / 2 + Math.sin(a) * (size / 2 - 4) - 3,
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: lit
+                ? color
+                : inverse
+                  ? "rgba(255,255,255,0.35)"
+                  : "#e5e7eb",
+              opacity: p.animating === false && indeterminate ? 0.4 : 1,
+            },
+          }),
+        );
+      }
+      return React.createElement(
+        View,
+        {
+          style: [{ width: size, height: size }, p.style],
+          accessibilityRole: "progressbar",
+          accessibilityValue: indeterminate
+            ? undefined
+            : { min: 0, max: 1, now: p.progress || 0 },
+          testID: p.testID,
+        },
+        dots,
+      );
+    }
     const trackWidth = 200;
     const fillWidth = indeterminate
       ? trackWidth * 0.35
@@ -2635,6 +2895,7 @@ function createP3Components(React, deps) {
         accessibilityValue: indeterminate
           ? undefined
           : { min: 0, max: 1, now: p.progress || 0 },
+        testID: p.testID,
       },
       React.createElement(View, {
         style: {
@@ -2643,6 +2904,7 @@ function createP3Components(React, deps) {
           borderRadius: 2,
           backgroundColor: color,
           marginLeft: fillLeft,
+          opacity: p.animating === false && indeterminate ? 0.4 : 1,
         },
       }),
     );
