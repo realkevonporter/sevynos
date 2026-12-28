@@ -61,9 +61,16 @@ check("undergroundWorld: systems + crowd counts from plan", () => {
   assert.ok(w.terrain && w.water && w.sky && w.vegetation && w.streaming);
   assert.equal(w.crowd.pedestrians, plan.pedestrians);
   assert.equal(w.crowd.vehicles, plan.vehicles);
-  assert.equal(game.GAME_VERSION, "1.11.2");
+  assert.equal(game.GAME_VERSION, "1.11.3");
   // v0.16 residency: focus/radius/budget + stable grid cells.
-  assert.deepEqual(w.streaming.focus, [10, -20]);
+  // Center quantized to the 25 m grid (daemon expansion
+  // cache stability); vegetation flat-seated at groundY 0.
+  assert.deepEqual(w.streaming.focus, [0, -25]);
+  assert.equal(w.vegetation.groundY, 0);
+  assert.deepEqual(w.vegetation.center, [0, -25]);
+  const nudged = world.undergroundWorld({ tier: 1, time: 3, center: [12, -22] });
+  assert.deepEqual(nudged.terrain.center, w.terrain.center);
+  assert.deepEqual(nudged.vegetation.center, w.vegetation.center);
   assert.equal(w.streaming.radius, 320);
   assert.equal(w.streaming.budgetMb, 384);
   assert.ok(w.streaming.cells.length > 10);
