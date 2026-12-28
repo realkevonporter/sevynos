@@ -65,6 +65,9 @@ import {
   deserializeCareer,
   displayProfileInfo,
   drsTargetMs,
+  initialUndergroundPerf,
+  stepUndergroundPerf,
+  tickDelayMs,
   minimapPoint,
   modelPath,
   netCarInstances,
@@ -251,6 +254,10 @@ export function UndergroundApp(): React.ReactElement {
   const nextRenderTickRef = React.useRef(0);
   const renderScaleRef = React.useRef(0.75);
   const renderEmaRef = React.useRef(0);
+  // Adaptive perf controller (1.11.4): scale + tier cap from
+  // measured roundtrip, targeting the 30 fps floor.
+  const perfRef = React.useRef(initialUndergroundPerf(1));
+  const perfTierRef = React.useRef(-1);
 
   const roamRef = React.useRef<RoamState | null>(null);
   const hartfordRef = React.useRef<HartfordState | null>(null);
@@ -555,7 +562,8 @@ export function UndergroundApp(): React.ReactElement {
     let last = Date.now();
     let tickCount = 0;
     const tick = () => {
-      const now = Date.now();
+      const tickStart = Date.now();
+      const now = tickStart;
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
       tickCount++;
@@ -957,7 +965,16 @@ export function UndergroundApp(): React.ReactElement {
             (currentScreen !== "hartford" &&
               Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38);
           const quality = career.wetQuality ?? 1;
-          const tier = Math.max(0, qualityTier(quality) - renderFailRef.current);
+          const userTier = qualityTier(quality);
+          const tier = Math.max(
+            0,
+            Math.min(userTier, perfRef.current.tierCap) - renderFailRef.current,
+          );
+          if (perfTierRef.current !== -1 && perfTierRef.current !== tier) {
+            // Tier change alters city static density: resend once.
+            staticDirtyRef.current = true;
+          }
+          perfTierRef.current = tier;
           const driving = currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford";
           // Previous camera for the velocity buffer: the world
           // smears, the car (moving with the camera) stays
@@ -990,10 +1007,10 @@ export function UndergroundApp(): React.ReactElement {
                 h,
                 timeRef.current,
                 driving ? vehicleSpeed(focusVehicle) : 0,
-                quality,
+                tier,
               ),
               ...(driving
-                ? sprayQuads(focusVehicle, w, h, timeRef.current, quality)
+                ? sprayQuads(focusVehicle, w, h, timeRef.current, tier)
                 : []),
             ],
             w,
@@ -1021,7 +1038,7 @@ export function UndergroundApp(): React.ReactElement {
                 // there — landmark pools are points, and point
                 // cube shadows are not implemented.)
                 applyRealismLights(
-                  hartfordLights(ensureHartford(), timeRef.current, quality),
+                  hartfordLights(ensureHartford(), timeRef.current, tier),
                   {
                     tier,
                     frameIndex: tickCount,
@@ -1037,7 +1054,7 @@ export function UndergroundApp(): React.ReactElement {
                   city,
                   focusVehicle,
                   timeRef.current,
-                  quality,
+                  tier,
                   tickCount,
                   drsTargetMs(displayRef.current.refreshMhz),
                 ),
@@ -1047,7 +1064,7 @@ export function UndergroundApp(): React.ReactElement {
                   meshes:
                     currentScreen === "hartford"
                       ? hartfordStaticInstances(ensureHartford())
-                      : buildStaticInstances(city, focusVehicle.x, focusVehicle.z, quality),
+                      : buildStaticInstances(city, focusVehicle.x, focusVehicle.z, tier),
                 }
               : undefined,
             staticId,
@@ -1056,9 +1073,13 @@ export function UndergroundApp(): React.ReactElement {
           const reply = Sevyn.gameRender(SURFACE_ID, payload);
           const roundtrip = Math.max(1, Date.now() - renderStart);
           renderEmaRef.current = renderEmaRef.current === 0 ? roundtrip : renderEmaRef.current * 0.85 + roundtrip * 0.15;
-          if (reply.ok && tickCount % 15 === 0) {
-            if (renderEmaRef.current > 50) renderScaleRef.current = Math.max(0.5, renderScaleRef.current * 0.9);
-            else if (renderEmaRef.current < 25 && renderScaleRef.current < 1) renderScaleRef.current = Math.min(1, renderScaleRef.current + 0.02);
+          if (reply.ok) {
+            perfRef.current = stepUndergroundPerf(
+              perfRef.current,
+              renderEmaRef.current,
+              userTier,
+            );
+            renderScaleRef.current = perfRef.current.scale;
           }
           if (tickCount % 120 === 1) setWorldText(worldLabel(reply));
           // HUD perf line (Gate G0 settler): real rendered
@@ -1072,7 +1093,7 @@ export function UndergroundApp(): React.ReactElement {
             if (elapsed >= 1000) {
               const fps = Math.round((perfFramesRef.current * 1000) / elapsed);
               setPerfText(
-                `perf: tier ${tier} · ${fps} fps · ${Math.round(renderEmaRef.current)} ms roundtrip · scale ${renderScaleRef.current.toFixed(2)} (${w}x${h}) · SHM${reply.software ? " · software GL" : ""}`,
+                `perf: tier ${tier} · ${fps} fps · ${Math.round(renderEmaRef.current)} ms roundtrip · scale ${renderScaleRef.current.toFixed(2)} (${w}x${h}) · payload ${(payload.length / 1024).toFixed(1)} KB · SHM${reply.software ? " · software GL" : ""}`,
               );
               perfFramesRef.current = 0;
               perfSinceRef.current = Date.now();
@@ -1184,8 +1205,10 @@ export function UndergroundApp(): React.ReactElement {
           setPresentText("Present: unavailable — " + label);
         }
       }
-      setFrame((f) => f + 1);
-      timer = setTimeout(tick, 16);
+      // HUD re-render at ~1/3 tick rate: full RN tree every
+      // frame competed with the render roundtrip.
+      if (tickCount % 3 === 0) setFrame((f) => f + 1);
+      timer = setTimeout(tick, tickDelayMs(Date.now() - tickStart));
     };
     timer = setTimeout(tick, 16);
     return () => clearTimeout(timer);

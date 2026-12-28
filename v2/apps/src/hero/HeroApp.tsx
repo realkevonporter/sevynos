@@ -33,6 +33,9 @@ import {
   clothSway,
   heroDrsTargetMs,
   heroPerfLabel,
+  heroTickDelayMs,
+  initialHeroTier,
+  stepHeroTier,
   newHero,
   nextHeroRenderScale,
   ragdollBlend,
@@ -55,6 +58,7 @@ export function HeroApp(): React.ReactElement {
   const presentRef = React.useRef("shm");
   const presentRectRef = React.useRef("");
   const scaleRef = React.useRef(1);
+  const tierRef = React.useRef(initialHeroTier());
   const emaRef = React.useRef(0);
   const targetRef = React.useRef(33.3);
   const [perfText, setPerfText] = React.useState("Perf: measuring…");
@@ -111,7 +115,8 @@ export function HeroApp(): React.ReactElement {
     let last = Date.now();
     let tickCount = 0;
     const tick = () => {
-      const now = Date.now();
+      const tickStart = Date.now();
+      const now = tickStart;
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
       tickCount++;
@@ -157,6 +162,7 @@ export function HeroApp(): React.ReactElement {
         // SHM only: direct present regressed on GF65 (0.9.0 worse than 0.8.1);
         // re-enable only behind daemon/host version gate + device proof.
         const scale = scaleRef.current;
+        const tier = tierRef.current.tier;
         const w = Math.max(160, Math.floor(width * scale));
         const h = Math.max(120, Math.floor(height * scale));
         const cine = state.phase === "intro"
@@ -216,14 +222,14 @@ export function HeroApp(): React.ReactElement {
           // v0.16 world protocol: synced actors, residency,
           // intro cinematic tracks. worldLabel in HUD.
           heroWorld({
-            tier: 1,
+            tier,
             time: state.time,
             heroPos: [state.player.x, 0, state.player.z],
             ragdollBlend: Math.max(
               0,
-              ...state.foes.map((f) => ragdollBlend(f, 1)),
+              ...state.foes.map((f) => ragdollBlend(f, tier)),
             ),
-            clothWind: [3 + clothSway(state.player, state.time, 1) * 4, 0, 1],
+            clothWind: [3 + clothSway(state.player, state.time, tier) * 4, 0, 1],
             seq: tickCount,
             heroVel: [state.player.vx, 0, state.player.vz],
             cinematic:
@@ -235,31 +241,56 @@ export function HeroApp(): React.ReactElement {
                 : undefined,
           }),
           {
+            // 0.9.2 quality rig: tier-2 ceiling + explicit
+            // v0.20 quality fields (bloom/clearcoat/volumetric/
+            // probe-GI/SSR strengths, shadow spots). No grade/
+            // sharpen field exists in the v0.20 protocol.
             sun: {
               dir: [0.4, 0.75, 0.35],
               color: [1.0, 0.82, 0.6],
-              intensity: 1.5,
+              intensity: 1.9,
               shadow: true,
             },
             ambient: {
-              sky: [0.22, 0.28, 0.45],
-              ground: [0.1, 0.09, 0.08],
-              intensity: 0.85,
+              sky: [0.3, 0.38, 0.58],
+              ground: [0.14, 0.12, 0.1],
+              intensity: 1.0,
             },
             points: [
               { pos: [0, 7, 0], color: [1.0, 0.6, 0.25], intensity: 90, range: 42 },
+              { pos: [-9, 4, -6], color: [0.35, 0.55, 1.0], intensity: 45, range: 34 },
             ],
-            spots: [],
+            spots: [
+              {
+                pos: [6, 11, 8], dir: [-0.35, -0.85, -0.4],
+                color: [1.0, 0.85, 0.65], intensity: 160, range: 44,
+                inner: 24, outer: 42, shadow: true,
+              },
+              {
+                pos: [-8, 9, -9], dir: [0.45, -0.8, 0.45],
+                color: [0.45, 0.65, 1.0], intensity: 110, range: 40,
+                inner: 22, outer: 40, shadow: true,
+              },
+            ],
             shadowCenter: [0, 0, 0],
             shadowRadius: 24,
-            quality: renderQualityForTier(1),
+            quality: renderQualityForTier(tier),
             adaptive: {
               enabled: true,
               targetMs: targetRef.current,
               drs: true,
             },
-            exposure: 1.12,
-            fog: { color: [0.05, 0.07, 0.14], density: 0.006 },
+            exposure: 1.18,
+            bloom: 0.35,
+            clearcoat: { amount: 0.6, roughness: 0.25 },
+            volumetric: { strength: 0.35 },
+            probeGiStrength: 1.0,
+            ssrStrength: 0.5,
+            groundY: 0,
+            frameIndex: tickCount,
+            sceneId: STATIC_ID,
+            motionBlurShutter: 0.35,
+            fog: { color: [0.05, 0.07, 0.14], density: 0.006, heightFalloff: 0.04 },
             time: state.time,
           },
           staticSentRef.current
@@ -283,7 +314,8 @@ export function HeroApp(): React.ReactElement {
           emaRef.current === 0
             ? roundtrip
             : emaRef.current * 0.85 + roundtrip * 0.15;
-        if (tickCount % 15 === 0) {
+        tierRef.current = stepHeroTier(tierRef.current, emaRef.current);
+        if (tickCount % 10 === 0) {
           scaleRef.current = nextHeroRenderScale(
             scaleRef.current,
             emaRef.current,
@@ -299,6 +331,7 @@ export function HeroApp(): React.ReactElement {
               h,
               software: reply.software,
               present: presentRef.current,
+              tier: tierRef.current.tier,
             }),
           );
         }
@@ -330,7 +363,7 @@ export function HeroApp(): React.ReactElement {
         );
       }
       if (tickCount % 2 === 0) setFrame((f) => f + 1);
-      timer = setTimeout(tick, 16);
+      timer = setTimeout(tick, heroTickDelayMs(Date.now() - tickStart));
     };
     timer = setTimeout(tick, 16);
     return () => clearTimeout(timer);

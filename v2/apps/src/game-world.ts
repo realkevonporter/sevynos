@@ -303,6 +303,12 @@ export function heroWorld(opts: {
   cinematic?: WorldCinematic;
 }): WorldRequest {
   const [x, y, z] = opts.heroPos;
+  // Quantize backdrop/streaming centers to a 10 m grid: a
+  // center moving every frame misses the daemon expansion
+  // cache and rebuilds the world per frame (same sink
+  // Underground fixed in 1.11.3).
+  const qx = Math.round(x / 10) * 10;
+  const qz = Math.round(z / 10) * 10;
   return {
     v: 1,
     tier: worldQualityForTier(opts.tier).tier,
@@ -310,7 +316,7 @@ export function heroWorld(opts: {
     // Backdrop only: low hills far behind the arena. The old
     // amplitude-16 terrain centered z-40 buried the arena and
     // fighters on the v0.16+ daemon (screenshot-proven).
-    terrain: { seed: 11, size: 240, amplitude: 3, center: [x, z - 110], chunks: 2 },
+    terrain: { seed: 11, size: 240, amplitude: 3, center: [qx, qz - 110], chunks: 2 },
     sky: {
       timeHours: opts.timeHours ?? 16.5,
       latitude: 41.76,
@@ -354,13 +360,13 @@ export function heroWorld(opts: {
       virtualGeometry: true,
       virtualTexture: true,
       gpuVirtual: true,
-      focus: [x, z],
+      focus: [qx, qz],
       radius: 180,
       budgetMb: worldQualityForTier(opts.tier).streamingTextureBudgetMb,
       cells: [
         {
           id: 7001,
-          center: [x, z],
+          center: [qx, qz],
           bytes: 4 * 1024 * 1024,
         },
       ],
