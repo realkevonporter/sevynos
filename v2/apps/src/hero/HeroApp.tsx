@@ -154,44 +154,8 @@ export function HeroApp(): React.ReactElement {
       stepHeroSubsteps(state, input, dt);
       // Render via sevyn-gamed.
       try {
-        // Direct present (Genesis swapchain adoption) with
-        // labeled SHM fallback, mirroring Underground.
-        const layout = layoutRef.current;
-        if (layout) {
-          const rect = {
-            x: Math.round(layout.x),
-            y: Math.round(layout.y),
-            w: Math.round(width),
-            h: Math.round(height),
-          };
-          const rectKey = JSON.stringify(rect);
-          if (rectKey !== presentRectRef.current) {
-            const first = presentRectRef.current === "";
-            presentRectRef.current = rectKey;
-            try {
-              const pr = Sevyn.gamePresent(
-                JSON.stringify(
-                  first || presentRef.current !== "direct"
-                    ? { action: "start", rect }
-                    : { action: "move", rect, sizeChanged: true },
-                ),
-              );
-              presentRef.current = pr.ok ? "direct" : "shm";
-              if (!pr.ok) {
-                setSurface(
-                  "Present: SHM fallback — " +
-                    (pr.error ?? "direct present unavailable"),
-                );
-              }
-            } catch (e) {
-              presentRef.current = "shm";
-              setSurface(
-                "Present: SHM fallback — " +
-                  (e instanceof Error ? e.message : String(e)),
-              );
-            }
-          }
-        }
+        // SHM only: direct present regressed on GF65 (0.9.0 worse than 0.8.1);
+        // re-enable only behind daemon/host version gate + device proof.
         const scale = scaleRef.current;
         const w = Math.max(160, Math.floor(width * scale));
         const h = Math.max(120, Math.floor(height * scale));
@@ -350,11 +314,9 @@ export function HeroApp(): React.ReactElement {
           }
         } else if ((reply as { code?: string }).code === "game-restarting") {
           staticSentRef.current = false;
-          presentRectRef.current = "";
           setSurface("Present: restarting sevyn-gamed…");
         } else {
           staticSentRef.current = false;
-          presentRectRef.current = "";
           setSurface("Present: unavailable — " + surfaceLabel(reply));
         }
       } catch (e) {
