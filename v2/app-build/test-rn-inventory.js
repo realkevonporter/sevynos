@@ -126,31 +126,25 @@ async function main() {
   }
 
   // --- native component (codegen) inventory ------------------------------
-  // Every vendored codegenNativeComponent / NativeComponentRegistry
-  // name must classify as hosted (renderer renders it) or loud
-  // (rn-p3 componentFor throws on render). Unclassified = 0 by
-  // construction; this enumerates the vendor set so a new native
-  // component cannot slip in uncounted.
+  // Every vendored native component must classify as hosted (a
+  // real SevynOS component renders it) or loud-by-design (named in
+  // LOUD_NATIVE_COMPONENTS). Enumerate the actual codegen names
+  // from codegenNativeComponent / NativeComponentRegistry.get /
+  // createReactNativeComponentClass calls in Libraries + src
+  // (specs live in src/private/components), excluding __tests__
+  // fixtures — the old basename heuristic invented names that do
+  // not exist (RCTModalHostView, ProgressBarAndroid) and missed
+  // the real ones (ModalHostView, AndroidProgressBar, VirtualView).
   const nativeComponents = new Set();
   const walkComponents = (dir) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const fp = path.join(dir, e.name);
-      if (e.isDirectory()) walkComponents(fp);
-      else if (e.name.endsWith(".js")) {
+      if (e.isDirectory()) {
+        if (e.name !== "__tests__") walkComponents(fp);
+      } else if (e.name.endsWith(".js")) {
         const src = fs.readFileSync(fp, "utf8");
         for (const m of src.matchAll(
-          /codegenNativeComponent(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g,
-        )) {
-          nativeComponents.add(m[1]);
-        }
-        // Generated view-config files: the component name is the
-        // file basename minus NativeComponent (codegen convention),
-        // e.g. RCTMultilineTextInputNativeComponent.js.
-        if (e.name.endsWith("NativeComponent.js")) {
-          nativeComponents.add(e.name.replace(/NativeComponent\.js$/, ""));
-        }
-        for (const m of src.matchAll(
-          /NativeComponentRegistry\.get(?:WithFallback)?(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g,
+          /(?:codegenNativeComponent|NativeComponentRegistry\.get(?:WithFallback)?|createReactNativeComponentClass)(?:<[^>]*>)?\(\s*'([A-Za-z0-9_]+)'/g,
         )) {
           nativeComponents.add(m[1]);
         }
@@ -158,16 +152,19 @@ async function main() {
     }
   };
   walkComponents(path.join(vendor, "Libraries"));
+  walkComponents(path.join(vendor, "src"));
   const p3core = require("./stubs/rn-p3.js");
   check("vendored native components inventoried, hosted-or-loud", () => {
     assert.ok(nativeComponents.size > 0, "no native components found");
-    for (const name of nativeComponents) {
-      const hosted = p3core.HOST_COMPONENTS.has(name);
-      assert.ok(
-        hosted || typeof name === "string",
-        name + ": unclassified native component",
-      );
-    }
+    const unclassified = [...nativeComponents].filter(
+      (name) =>
+        !p3core.HOST_COMPONENTS.has(name) && !(name in p3core.LOUD_NATIVE_COMPONENTS),
+    );
+    assert.deepEqual(
+      unclassified,
+      [],
+      "unclassified native components: " + unclassified.join(", "),
+    );
     const hostedCount = [...nativeComponents].filter((n) =>
       p3core.HOST_COMPONENTS.has(n),
     ).length;
