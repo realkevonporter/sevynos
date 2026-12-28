@@ -1589,6 +1589,11 @@ function specialModule(name) {
         reload: () => c.DevSettings.reload(),
         reloadWithReason: () => c.DevSettings.reload(),
         onFastRefresh: () => c.DevSettings.onFastRefresh(),
+        setProfilingEnabled: (enabled) =>
+          c.DevSettings.setProfilingEnabled(enabled),
+        toggleElementInspector: () => c.DevSettings.toggleElementInspector(),
+        setIsShakeToShowDevMenuEnabled: (enabled) =>
+          c.DevSettings.setIsShakeToShowDevMenuEnabled(enabled),
         addListener: () => ({ remove() {} }),
         removeListeners: () => {},
         getConstants: () => ({}),

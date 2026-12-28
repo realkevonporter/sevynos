@@ -5297,8 +5297,9 @@ static int cmd_settings(int argc, char **argv)
 /*                                                                    */
 /* The manifest grant is the ceiling: an app only ever has what it    */
 /* declared. /data/permissions.json holds user revocations as         */
-/* {"<appId>.<permission>": "0"|"1"} — absent means granted (the      */
-/* install consent), "0" revokes. The RN host reads the same file in  */
+/* {"<appId>.<permission>": "0"|"1"|"never"} — absent means granted    */
+/* (the install consent), "0" revokes, "never" revokes and stops the   */
+/* runtime prompt (PermissionsAndroid Don't ask again). Host reads it. */
 /* hasPermission(), so Settings Privacy toggles take effect on the   */
 /* app's next permission check, no relaunch needed for camera/mic.    */
 /* ------------------------------------------------------------------ */
@@ -5330,7 +5331,7 @@ static int perm_override(const char *app, const char *name)
     if (!text)
         return 1;
     char *v = json_string_after(text, NULL, pattern);
-    int granted = !(v && strcmp(v, "0") == 0);
+    int granted = !(v && (strcmp(v, "0") == 0 || strcmp(v, "never") == 0));
     free(v);
     free(text);
     return granted;
@@ -5351,7 +5352,8 @@ static int cmd_perm(int argc, char **argv)
     if (strcmp(argv[2], "set") == 0) {
         if (argc != 6 || !valid_perm_token(argv[3]) ||
             !valid_perm_token(argv[4]) ||
-            (strcmp(argv[5], "0") != 0 && strcmp(argv[5], "1") != 0))
+            (strcmp(argv[5], "0") != 0 && strcmp(argv[5], "1") != 0 &&
+             strcmp(argv[5], "never") != 0))
             return usage();
         /* Read-modify-write preserving other entries: scan the
          * flat {"k": "v", ...} object we ourselves write. */

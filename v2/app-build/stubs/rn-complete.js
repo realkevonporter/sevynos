@@ -347,8 +347,9 @@ function createRnComplete(deps) {
     _logs: logBoxLogs,
   };
 
-  // DevSettings / DevMenu: menu-item registry is real; reload uses the
-  // host verb when present and fails loudly otherwise (never fake).
+  // DevSettings / DevMenu: menu-item registry is real; reload is
+  // the host Sevyn.reload verb (host re-execs with same argv),
+  // loud only off-host (never fake).
   const menuItems = new Map();
   const DevSettings = {
     addMenuItem(title, handler) {
@@ -370,6 +371,29 @@ function createRnComplete(deps) {
     _setProfilingEnabled(enabled) {
       Systrace.setEnabled(!!enabled);
     },
+    setProfilingEnabled(enabled) {
+      Systrace.setEnabled(!!enabled);
+    },
+    toggleElementInspector() {
+      DevSettings._inspectorEnabled = !DevSettings._inspectorEnabled;
+      const s = host();
+      if (s && typeof s.setStatus === "function") {
+        try {
+          s.setStatus(
+            "dev.elementInspector",
+            DevSettings._inspectorEnabled ? "1" : "0",
+          );
+        } catch (e) {}
+      }
+      return DevSettings._inspectorEnabled;
+    },
+    _inspectorEnabled: false,
+    setIsShakeToShowDevMenuEnabled(enabled) {
+      // Recorded truthfully; desktop has no shake sensor, DevMenu
+      // remains reachable via DevMenu.show()/menu items.
+      DevSettings._shakeToShowDevMenu = !!enabled;
+    },
+    _shakeToShowDevMenu: true,
     _menuItems: menuItems,
   };
   const DevMenu = {

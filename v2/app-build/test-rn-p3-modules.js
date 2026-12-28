@@ -321,8 +321,8 @@ async function runSuite(label, RN) {
       RN.PermissionsAndroid.RESULTS.GRANTED,
   );
   check(
-    at("permission unmapped denied"),
-    (await RN.PermissionsAndroid.request("android.permission.SEND_SMS")) === "denied",
+    at("permission unmapped never_ask_again"),
+    (await RN.PermissionsAndroid.request("android.permission.SEND_SMS")) === "never_ask_again",
   );
   const multi = await RN.PermissionsAndroid.requestMultiple([
     "android.permission.CAMERA",
@@ -331,7 +331,7 @@ async function runSuite(label, RN) {
   check(
     at("permission requestMultiple"),
     multi["android.permission.CAMERA"] === "granted" &&
-      multi["android.permission.SEND_SMS"] === "denied",
+      multi["android.permission.SEND_SMS"] === "never_ask_again",
   );
   check(
     at("permission rationale false"),
