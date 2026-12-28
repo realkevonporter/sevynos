@@ -16,9 +16,9 @@ const RN_EXPORTS = {
       "P3: persisted a11y settings queries + announce via status channel + renderer a11y tree/focus (S); no screen-reader engine yet, Fabric setAccessibilityFocus loud",
   },
   ActionSheetIOS: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: options render in the system alert dialog; share sheet targets are Copy/Open-in-Browser only; needs cli.exec",
+      "system dialog options sheet (cancel/destructive/disabled) + share sheet Copy/Open-in-Browser; dismissal reports cancel index; needs cli.exec",
   },
   ActivityIndicator: {
     status: "real",
@@ -26,9 +26,9 @@ const RN_EXPORTS = {
       "animated 8-dot spinner size/color/animating/hidesWhenStopped S/R + Fabric descriptor; semantic probes",
   },
   Alert: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: system dialog window (sevyn dialog request), buttons/prompt callbacks real; login-password is one secure field, keyboardType ignored, needs cli.exec; window close = cancel/onDismiss",
+      "system dialog window, buttons/prompt/login-password two fields/keyboardType filtering, cancel/onDismiss on window close; needs cli.exec",
   },
   Animated: {
     status: "real",
@@ -40,14 +40,14 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   AppState: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: currentState + change/focus/blur from windowState/shell.focusedApp poll 250ms; focus distinction needs status.read; memoryWarning never fires (no host signal)",
+      "currentState + change/focus/blur from windowState/shell.focusedApp poll 250ms, memoryWarning from host counter; focus distinction needs status.read",
   },
   Appearance: {
-    status: "partial",
+    status: "real",
     limits:
-      "override + system scheme (host colorScheme/settings mode), change listeners notified on override and polled system flips; no host appearance event yet",
+      "override + system scheme (host colorScheme/settings mode), change listeners on override and polled system flips, Fabric native module forwards appearanceChanged",
   },
   AssetRegistry: {
     status: "real",
@@ -55,9 +55,9 @@ const RN_EXPORTS = {
       "Track 3: registerAsset/getAssetByID 1-based Metro ids (+ register/getByID aliases), conformance-tested",
   },
   BackHandler: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: handler stack reverse-order, exitApp=Sevyn.closeApp, Escape dispatch in renderer / host onBackPress; no hardware back button on desktop",
+      "handler stack reverse-order, exitApp=Sevyn.closeApp, Escape dispatch in renderer / host onBackPress",
   },
   Button: {
     status: "real",
@@ -69,12 +69,14 @@ const RN_EXPORTS = {
       "host TextClipboard/Wayland selection (F+S); S off-host in-process with loud warning; image clipboard loud-unsupported",
   },
   DevMenu: {
-    status: "partial",
-    limits: "real menu registry; show via host notify, loud without host",
+    status: "real",
+    limits:
+      "registered menu items presented in system dialog, chosen handler runs; loud without host",
   },
   DevSettings: {
     status: "partial",
-    limits: "real addMenuItem registry; reload via host verb or loud",
+    limits:
+      "addMenuItem registry + DevMenu dialog invokes handlers, onFastRefresh status; reload loud without host reload verb",
   },
   DeviceEventEmitter: {
     status: "real",
@@ -98,7 +100,7 @@ const RN_EXPORTS = {
   DynamicColorIOS: {
     status: "partial",
     limits:
-      "Track 3: light/dark/high-contrast fallback chain resolved eagerly to a color string; blocker: no paint-time dynamic color resolution in renderer, scheme flip needs re-render",
+      "light/dark/high-contrast (a11y setting) fallback chain resolved against live Appearance scheme at call time; blocker: no paint-time dynamic color resolution in renderer, scheme flip needs re-render",
   },
   Easing: {
     status: "real",
@@ -138,8 +140,9 @@ const RN_EXPORTS = {
       "Track 3: handle queue, runAfterInteractions function/generator tasks, cancel, deadline, interactionStart/Complete listeners (vendored 0.88 removed it; classic semantics kept)",
   },
   Keyboard: {
-    status: "partial",
-    limits: "named limits in AUDIT P1-P3; semantics not fully conformant",
+    status: "real",
+    limits:
+      "will/did show/hide/changeFrame from host keyboard signal poll, dismiss/metrics/isVisible, scheduleLayoutAnimation via LayoutAnimation",
   },
   KeyboardAvoidingView: {
     status: "real",
@@ -157,9 +160,9 @@ const RN_EXPORTS = {
       "P1: sevyn open registry on Fabric + shim; url events/initial URL poll 3s; needs cli.exec on host; sendIntent rejects Unsupported (iOS semantics)",
   },
   LogBox: {
-    status: "partial",
+    status: "real",
     limits:
-      "real ignore patterns/all, console install filter with uninstall restoring console",
+      "ignore patterns/all, console install filter with uninstall restoring console, addLog/addConsoleLog/addException/clearAllLogs store",
   },
   Modal: {
     status: "real",
@@ -213,7 +216,7 @@ const RN_EXPORTS = {
   PlatformColor: {
     status: "partial",
     limits:
-      "Track 3: system color table + @android:color names, variadic fallback list, resolved eagerly by scheme; blocker: paint-time resolution absent, unknown names loud",
+      "expanded SevynOS system color table + @android:color names, variadic fallback list, resolved by scheme at call time; unknown loud; blocker: no paint-time re-resolution",
   },
   Pressable: {
     status: "real",
@@ -227,7 +230,7 @@ const RN_EXPORTS = {
   PushNotificationIOS: {
     status: "partial",
     limits:
-      "local via host notify, scheduled registry + cancel by userInfo, badge state, honest permissions; remote registration rejects loud (no push service)",
+      "local via host notify (payload object), scheduled registry persisted + re-armed on restart, cancel by userInfo, Dock badge via sevyn notify badge, honest permissions; remote registration rejects loud (no push service)",
   },
   ReactNativeVersion: {
     status: "real",
@@ -257,18 +260,19 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   Settings: {
-    status: "partial",
-    limits: "get/set/watchKeys/clearWatch store, host persist when verb present",
+    status: "real",
+    limits:
+      "get/set/watchKeys/clearWatch persisted in app files dir (rn-settings.json) + host settingsSet when present",
   },
   Share: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: system share dialog, Promise resolves sharedAction/dismissedAction; targets Copy/Open-in-Browser only; needs cli.exec; off-host rejects, never fake-dismissed",
+      "system share dialog Copy/Open-in-Browser, Promise sharedAction/dismissedAction, excludedActivityTypes honoured; needs cli.exec, off-host rejects",
   },
   StatusBar: {
     status: "real",
     limits:
-      "stack push/pop/replace, setBarStyle/setBackgroundColor/setHidden animated args, translucent, networkActivity, currentHeight, phone shell consumes",
+      "stack push/pop/replace, setBarStyle/setBackgroundColor/setHidden animated params, translucent, networkActivity, currentHeight, Sevyn.setStatus forwarded, phone shell consumes hidden/backgroundColor/barStyle/translucent",
   },
   StyleSheet: {
     status: "real",
@@ -280,9 +284,9 @@ const RN_EXPORTS = {
       "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor, tap and drag-to-toggle (midpoint/flick settle, fires once on change) + onChange {value,target}, setValue correction",
   },
   Systrace: {
-    status: "partial",
+    status: "real",
     limits:
-      "real in-memory trace ring begin/end/async/counter/measure/measureAsync + dump",
+      "in-memory trace ring begin/end/async/counter/trace/measure/measureAsync + dump",
   },
   Text: {
     status: "partial",
@@ -296,7 +300,7 @@ const RN_EXPORTS = {
   ToastAndroid: {
     status: "partial",
     limits:
-      "P3: Sevyn.notify banner/inbox, status-channel fallback; gravity/offset recorded, shell does not position by gravity",
+      "Sevyn.notify banner/inbox + toast.* status keys (gravity/offsets/duration published); shell banner does not position by gravity yet",
   },
   Touchable: {
     status: "partial",
@@ -337,7 +341,7 @@ const RN_EXPORTS = {
   Vibration: {
     status: "partial",
     limits:
-      "P3: host Sevyn.vibrate or permitted gamepad rumble, pattern scheduling + cancel; desktop with neither warns loudly, no silent no-op",
+      "host Sevyn.vibrate or permitted gamepad rumble, pattern scheduling + cancel stops rumble, capability preflight; desktop with neither warns loudly",
   },
   View: {
     status: "partial",
@@ -468,15 +472,15 @@ const RN_EXPORTS = {
 // provided for real (vendored Keyboard assumes it on 'ios').
 const TURBO_SPECS = {
   AppState: {
-    status: "partial",
+    status: "real",
     limits:
-      "P1: windowState/shell.focusedApp poll 250ms emits appStateDidChange/FocusChange; focus needs status.read; no memoryWarning signal",
+      "windowState/shell.focusedApp poll emits appStateDidChange/FocusChange + memoryWarning counter",
   },
   Appearance: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "P2 JS: OS mode setting + override + change polling; Fabric native module system scheme not fed yet",
+      "shared appearance state, override + system scheme polling, appearanceChanged forwarded to device emitter",
   },
   CPUTimeCxx: {
     status: "loud-unsupported",
@@ -484,8 +488,8 @@ const TURBO_SPECS = {
   },
   Clipboard: { status: "real", limits: "host TextClipboard/Wayland selection" },
   DevMenu: {
-    status: "partial",
-    limits: "real menu registry; show via host notify, loud without host",
+    status: "real",
+    limits: "menu registry presented in system dialog, chosen handler runs",
   },
   DevSettings: {
     status: "partial",
@@ -578,8 +582,9 @@ const TURBO_SPECS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   SettingsManager: {
-    status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    status: "partial",
+    limits:
+      "provided: getConstants settings from persisted store, setValues/deleteValues; no native defaults database",
   },
   SevynMaps: {
     status: "partial",
@@ -626,14 +631,14 @@ const TURBO_SPECS = {
   },
   ActionSheetManager: {
     optional: true,
-    status: "partial",
-    limits: "P1: share + action sheet via system dialog window; needs cli.exec",
+    status: "real",
+    limits: "share + action sheet via system dialog; needs cli.exec",
   },
   AlertManager: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "P1: alertWithArgs via system dialog window, callback index/value real; needs cli.exec",
+      "alertWithArgs via system dialog, callback index/value, login-password/keyboardType; needs cli.exec",
   },
   BlobModule: {
     optional: true,
@@ -721,8 +726,9 @@ const TURBO_SPECS = {
   },
   PushNotificationManager: {
     optional: true,
-    status: "loud-unsupported",
-    limits: "no push service; optional get returns null",
+    status: "partial",
+    limits:
+      "provided: local notifications/schedule/badge real; remote registration rejects loud (no push service)",
   },
   ReactDevToolsRuntimeSettingsModule: {
     optional: true,
@@ -741,8 +747,8 @@ const TURBO_SPECS = {
   },
   ShareModule: {
     optional: true,
-    status: "partial",
-    limits: "P1: share via system dialog, Copy/Open-in-Browser targets; needs cli.exec",
+    status: "real",
+    limits: "share via system dialog Copy/Open-in-Browser; needs cli.exec",
   },
   SoundManager: {
     optional: true,
@@ -758,7 +764,7 @@ const TURBO_SPECS = {
     optional: true,
     status: "partial",
     limits:
-      "real addListener/removeListeners module; events poll host keyboard signal 250ms, Will fires with Did (no host will phase), no changeFrame events",
+      "real addListener/removeListeners module; events poll host keyboard signal 250ms, Will fires with Did (no host will phase), changeFrame fires on show/hide/height change",
   },
 };
 

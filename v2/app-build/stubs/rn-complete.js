@@ -124,6 +124,15 @@ function createRnComplete(deps) {
   // Settings (iOS NSUserDefaults shape): in-process store, watchers fire
   // on set; persisted via host Sevyn.settingsSet when present.
   const settingsStore = {};
+  // Persisted in the app's own files dir (host appFileRead/Write) so
+  // values survive restart; off-host the in-process store is truth.
+  try {
+    const s0 = host();
+    if (s0 && typeof s0.appFileRead === "function") {
+      const raw = s0.appFileRead("rn-settings.json");
+      if (typeof raw === "string" && raw) Object.assign(settingsStore, JSON.parse(raw));
+    }
+  } catch (e) {}
   const watchers = new Map();
   let nextWatch = 1;
   const Settings = {
@@ -137,6 +146,13 @@ function createRnComplete(deps) {
         settingsStore[k] = values[k];
       });
       const s = host();
+      if (s && typeof s.appFileWrite === "function") {
+        try {
+          s.appFileWrite("rn-settings.json", JSON.stringify(settingsStore));
+        } catch (e) {
+          /* in-process truth kept */
+        }
+      }
       if (s && typeof s.settingsSet === "function") {
         try {
           s.settingsSet(JSON.stringify(settingsStore));
@@ -156,11 +172,15 @@ function createRnComplete(deps) {
     clearWatch(id) {
       watchers.delete(id);
     },
+    _dump() {
+      return Object.assign({}, settingsStore);
+    },
   };
 
   // LogBox: real ignore-pattern state; shouldIgnore is the filter the
   // console hook consults. install() wraps console.warn/error once.
   const ignorePatterns = [];
+  const logBoxLogs = [];
   let ignoreAll = false;
   let installed = false;
   let savedConsole = null;
@@ -200,6 +220,46 @@ function createRnComplete(deps) {
     isInstalled() {
       return installed;
     },
+    clearAllLogs() {
+      logBoxLogs.length = 0;
+    },
+    addLog(log) {
+      if (!installed || !log) return;
+      const message =
+        log.message && typeof log.message === "object"
+          ? log.message.content || ""
+          : String(log.message || "");
+      if (LogBox.shouldIgnore(message)) return;
+      logBoxLogs.push(log);
+      if (logBoxLogs.length > 100) logBoxLogs.shift();
+    },
+    addConsoleLog(level) {
+      if (!installed) return;
+      const args = Array.prototype.slice.call(arguments, 1);
+      const message = args.map((a) => String(a)).join(" ");
+      if (LogBox.shouldIgnore(message)) return;
+      logBoxLogs.push({ level: level || "warn", message: { content: message } });
+      if (logBoxLogs.length > 100) logBoxLogs.shift();
+    },
+    addException(error) {
+      if (!installed || !error) return;
+      logBoxLogs.push({
+        level: "fatal",
+        message: { content: String(error.message || error) },
+        exception: error,
+      });
+      if (logBoxLogs.length > 100) logBoxLogs.shift();
+      const s = host();
+      if (s && typeof s.notify === "function") {
+        try {
+          s.notify({
+            title: "App error",
+            body: String(error.message || error).slice(0, 120),
+          });
+        } catch (e) {}
+      }
+    },
+    _logs: logBoxLogs,
   };
 
   // DevSettings / DevMenu: menu-item registry is real; reload uses the
@@ -214,20 +274,48 @@ function createRnComplete(deps) {
       if (s && typeof s.reload === "function") return s.reload();
       throw loud("DevSettings.reload — no host reload verb on SevynOS");
     },
-    _setProfilingEnabled() {
-      throw loud("DevSettings._setProfilingEnabled — no profiler host verb");
+    onFastRefresh() {
+      const s = host();
+      if (s && typeof s.setStatus === "function") {
+        try {
+          s.setStatus("dev.fastRefresh", String(Date.now()));
+        } catch (e) {}
+      }
+    },
+    _setProfilingEnabled(enabled) {
+      Systrace.setEnabled(!!enabled);
     },
     _menuItems: menuItems,
   };
   const DevMenu = {
     show() {
+      const titles = Array.from(menuItems.keys());
+      if (typeof deps.presentDialog === "function") {
+        // Real menu: system dialog lists registered items; the
+        // chosen handler actually runs. Cancel/dismiss runs none.
+        return deps
+          .presentDialog("alert", {
+            title: "Dev menu",
+            message: titles.length ? "" : "No dev menu items registered",
+            buttons: titles
+              .map((text) => ({ text }))
+              .concat([{ text: "Cancel", style: "cancel" }]),
+            type: "default",
+          })
+          .then((answer) => {
+            if (!answer || answer.index >= titles.length) return false;
+            const handler = menuItems.get(titles[answer.index]);
+            if (handler) handler();
+            return true;
+          });
+      }
       const s = host();
       if (s && typeof s.notify === "function") {
-        s.notify(
-          "Dev menu",
-          Array.from(menuItems.keys()).join(", ") || "No dev menu items registered",
-        );
-        return true;
+        const ok = s.notify({
+          title: "Dev menu",
+          body: titles.join(", ") || "No dev menu items registered",
+        });
+        if (ok === true) return true;
       }
       throw loud("DevMenu.show — no host surface");
     },
@@ -427,21 +515,39 @@ function createRnComplete(deps) {
     isEnabled() {
       return tracing;
     },
-    beginEvent(name) {
-      if (tracing) trace.push({ type: "begin", name, t: Date.now() });
+    beginEvent(name, args) {
+      const n = typeof name === "function" ? name() : name;
+      if (tracing) trace.push({ type: "begin", name: n, args, t: Date.now() });
     },
-    endEvent() {
-      if (tracing) trace.push({ type: "end", t: Date.now() });
+    endEvent(args) {
+      if (tracing) trace.push({ type: "end", args, t: Date.now() });
     },
-    beginAsyncEvent(name, cookie) {
-      if (tracing) trace.push({ type: "asyncBegin", name, cookie, t: Date.now() });
+    trace(name, fn, args) {
+      Systrace.beginEvent(name, args);
+      try {
+        return fn();
+      } finally {
+        Systrace.endEvent();
+      }
     },
-    endAsyncEvent(name, cookie) {
-      if (tracing) trace.push({ type: "asyncEnd", name, cookie, t: Date.now() });
+    beginAsyncEvent(name, cookieOrArgs) {
+      const n = typeof name === "function" ? name() : name;
+      const cookie =
+        typeof cookieOrArgs === "number" ? cookieOrArgs : Systrace._nextCookie++;
+      const args = typeof cookieOrArgs === "number" ? undefined : cookieOrArgs;
+      if (tracing)
+        trace.push({ type: "asyncBegin", name: n, cookie, args, t: Date.now() });
+      return cookie;
+    },
+    endAsyncEvent(name, cookie, args) {
+      const n = typeof name === "function" ? name() : name;
+      if (tracing) trace.push({ type: "asyncEnd", name: n, cookie, args, t: Date.now() });
     },
     counterEvent(name, value) {
-      if (tracing) trace.push({ type: "counter", name, value, t: Date.now() });
+      const n = typeof name === "function" ? name() : name;
+      if (tracing) trace.push({ type: "counter", name: n, value, t: Date.now() });
     },
+    _nextCookie: 0,
     measure(name, fn) {
       Systrace.beginEvent(name);
       try {
@@ -472,6 +578,58 @@ function createRnComplete(deps) {
   const scheduledLocal = new Map();
   let nextLocalId = 1;
   let badgeNumber = 0;
+  function persistPush() {
+    const s = host();
+    if (!s || typeof s.appFileWrite !== "function") return;
+    try {
+      s.appFileWrite(
+        "rn-push-local.json",
+        JSON.stringify({
+          badgeNumber,
+          nextLocalId,
+          scheduled: Array.from(scheduledLocal.values()).map((e) => ({
+            id: e.id,
+            details: e.details,
+            fireDate: e.fireDate,
+          })),
+        }),
+      );
+    } catch (e) {}
+  }
+  function armLocal(entry) {
+    const when = entry.fireDate ? new Date(entry.fireDate).getTime() - Date.now() : 0;
+    entry.timer = setTimeout(
+      () => {
+        scheduledLocal.delete(entry.id);
+        persistPush();
+        PushNotificationIOS.presentLocalNotification(entry.details);
+      },
+      Math.max(0, when),
+    );
+    if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
+  }
+  // Re-arm scheduled local notifications persisted before restart.
+  try {
+    const s0 = host();
+    if (s0 && typeof s0.appFileRead === "function") {
+      const raw = s0.appFileRead("rn-push-local.json");
+      if (typeof raw === "string" && raw) {
+        const saved = JSON.parse(raw);
+        badgeNumber = saved.badgeNumber || 0;
+        nextLocalId = saved.nextLocalId || 1;
+        (saved.scheduled || []).forEach((e) => {
+          const entry = {
+            id: e.id,
+            details: e.details,
+            fireDate: e.fireDate,
+            timer: null,
+          };
+          scheduledLocal.set(entry.id, entry);
+          armLocal(entry);
+        });
+      }
+    }
+  } catch (e) {}
   function pushPermissions() {
     const s = host();
     let granted = !!(s && typeof s.notify === "function");
@@ -487,30 +645,34 @@ function createRnComplete(deps) {
       const s = host();
       if (!s || typeof s.notify !== "function")
         throw loud("PushNotificationIOS.presentLocalNotification — no host notify");
-      s.notify(details.alertTitle || "Notification", details.alertBody || "");
+      const ok = s.notify({
+        title: details.alertTitle || "Notification",
+        body: details.alertBody || details.alertTitle || "Notification",
+      });
+      if (ok === false)
+        throw loud(
+          "PushNotificationIOS.presentLocalNotification — host notify refused (notifications permission?)",
+        );
+      (pushListeners.localNotification || []).slice().forEach((fn) => {
+        try {
+          fn(details);
+        } catch (e) {}
+      });
       if (typeof details.applicationIconBadgeNumber === "number")
         badgeNumber = details.applicationIconBadgeNumber;
     },
     scheduleLocalNotification(details) {
-      const when = details.fireDate
-        ? new Date(details.fireDate).getTime() - Date.now()
-        : 0;
       const id = nextLocalId++;
       const entry = { id, details, fireDate: details.fireDate || null, timer: null };
-      entry.timer = setTimeout(
-        () => {
-          scheduledLocal.delete(id);
-          PushNotificationIOS.presentLocalNotification(details);
-        },
-        Math.max(0, when),
-      );
-      if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
       scheduledLocal.set(id, entry);
+      armLocal(entry);
+      persistPush();
       return id;
     },
     cancelAllLocalNotifications() {
       scheduledLocal.forEach((e) => clearTimeout(e.timer));
       scheduledLocal.clear();
+      persistPush();
     },
     cancelLocalNotifications(userInfo) {
       const keys = Object.keys(userInfo || {});
@@ -521,6 +683,7 @@ function createRnComplete(deps) {
           scheduledLocal.delete(e.id);
         }
       });
+      persistPush();
     },
     getScheduledLocalNotifications(cb) {
       cb(Array.from(scheduledLocal.values()).map((e) => e.details));
@@ -551,10 +714,19 @@ function createRnComplete(deps) {
     },
     setApplicationIconBadgeNumber(n) {
       badgeNumber = Math.max(0, Math.floor(n) || 0);
+      persistPush();
       const s = host();
       if (s && typeof s.setStatus === "function") {
         try {
           s.setStatus("app.badge", String(badgeNumber));
+        } catch (e) {}
+      }
+      // Real Dock badge store (`sevyn notify badge --set`).
+      if (s && s.appId && typeof s.execAsync === "function") {
+        try {
+          Promise.resolve(
+            s.execAsync("sevyn notify badge --app " + s.appId + " --set " + badgeNumber),
+          ).catch(() => {});
         } catch (e) {}
       }
     },

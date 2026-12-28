@@ -115,8 +115,9 @@ function accessibilityState() {
   };
 }
 const announcements = [];
-function announceForAccessibility(announcement) {
+function announceForAccessibility(announcement, options) {
   const text = String(announcement == null ? "" : announcement);
+  if (options && options.queue === false) announcements.length = 0;
   announcements.push(text);
   if (announcements.length > 50) announcements.shift();
   const setStatus = hostFn("setStatus");
@@ -217,8 +218,8 @@ function createAccessibilityInfo(hooks) {
     isAccessibilityServiceEnabled: query("screenReader"),
     isTouchExplorationEnabled: query("screenReader"),
     announceForAccessibility,
-    announceForAccessibilityWithOptions: (announcement) =>
-      announceForAccessibility(announcement),
+    announceForAccessibilityWithOptions: (announcement, options) =>
+      announceForAccessibility(announcement, options),
     setAccessibilityFocus(tag) {
       if (typeof h.setFocus === "function" && h.setFocus(tag)) return;
       warnUnsupported(
@@ -232,6 +233,7 @@ function createAccessibilityInfo(hooks) {
         this.setAccessibilityFocus(tag);
         return;
       }
+      if (typeof h.sendEvent === "function" && h.sendEvent(tag, eventType)) return;
       warnUnsupported(
         "AccessibilityInfo.sendAccessibilityEvent(" + String(eventType) + ")",
       );
@@ -343,6 +345,7 @@ function nativeAccessibilityManagerModule() {
 function createVibration() {
   let timers = [];
   let last = null;
+  let active = false;
   function buzz(ms) {
     const vibrate = hostFn("vibrate");
     if (vibrate) {
@@ -381,8 +384,16 @@ function createVibration() {
       if (typeof p !== "number" && !Array.isArray(p))
         throw new Error("Vibration pattern should be a number or array");
       api.cancel();
+      active = true;
       last = { pattern: p, repeat: !!repeat, at: Date.now() };
-      const delivered = typeof p === "number" ? buzz(p) : (schedule(p, !!repeat), true);
+      const capable = !!(
+        hostFn("vibrate") ||
+        (hostFn("gamepadRumble") &&
+          hostFn("hasPermission") &&
+          hostFn("hasPermission")("gamepad"))
+      );
+      const delivered =
+        typeof p === "number" ? buzz(p) : capable ? (schedule(p, !!repeat), true) : false;
       if (!delivered) {
         warnUnsupported(
           "Vibration.vibrate() — no vibration motor, host Sevyn.vibrate, or permitted gamepad on this device",
@@ -396,6 +407,13 @@ function createVibration() {
       if (cancel) {
         try {
           cancel();
+        } catch {}
+      }
+      const rumble = active ? hostFn("gamepadRumble") : null;
+      active = false;
+      if (rumble) {
+        try {
+          rumble(0, 0, 0, 0);
         } catch {}
       }
     },
@@ -435,13 +453,23 @@ function createToastAndroid() {
           notify({ title: text.slice(0, 48), body: text.slice(0, 120) }) === true;
       } catch {}
     }
-    if (!delivered) {
-      const setStatus = hostFn("setStatus");
-      if (setStatus) {
-        try {
-          delivered = setStatus("toast.message", text.slice(0, 200)) === true;
-        } catch {}
-      }
+    const setStatus = hostFn("setStatus");
+    if (setStatus) {
+      try {
+        const statusOk = setStatus("toast.message", text.slice(0, 200)) === true;
+        setStatus(
+          "toast.gravity",
+          String(gravity == null ? TOAST_CONSTANTS.BOTTOM : gravity),
+        );
+        setStatus("toast.xOffset", String(xOffset || 0));
+        setStatus("toast.yOffset", String(yOffset || 0));
+        setStatus(
+          "toast.duration",
+          String(duration == null ? TOAST_CONSTANTS.SHORT : duration),
+        );
+        setStatus("toast.at", String(Date.now()));
+        delivered = delivered || statusOk;
+      } catch {}
     }
     logLine("[toast] " + text);
     if (!delivered) {
@@ -501,6 +529,13 @@ const PERMISSION_MAP = {
   "android.permission.READ_CALENDAR": "calendar",
   "android.permission.WRITE_CALENDAR": "calendar",
   "android.permission.READ_CONTACTS": "contacts",
+  "android.permission.WRITE_CONTACTS": "contacts",
+  "android.permission.READ_MEDIA_AUDIO": "photos",
+  "android.permission.ACCESS_MEDIA_LOCATION": "photos",
+  "android.permission.WRITE_EXTERNAL_STORAGE": "photos",
+  "android.permission.BODY_SENSORS": "health",
+  "android.permission.ACTIVITY_RECOGNITION": "health",
+  "android.permission.ACCESS_LOCAL_NETWORK": "network",
 };
 function permissionGranted(permission) {
   const sevynName = PERMISSION_MAP[String(permission)];
