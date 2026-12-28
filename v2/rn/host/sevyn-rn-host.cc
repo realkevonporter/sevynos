@@ -109,6 +109,7 @@
 #include "status.h"
 #include "videod-client.h"
 #include "wayland.h"
+#include "window-self-heal.h"
 #include "yoga-bridge.h"
 
 namespace {
@@ -1414,6 +1415,24 @@ class RnHost {
   // Sevyn.textInputActive hostFn, by the Fabric runtime's focus
   // callback, on window blur, and on exit.
   bool setTextInputActive(bool active);
+  // Window off-screen self-heal (window-self-heal.h): Genesis
+  // places a toplevel before its first commit (size 0x0), so a
+  // window can map mostly off-screen. armWindowSelfHeal
+  // schedules one check ~350 ms out — after the first present
+  // (the first commit gives Genesis the real size) and after an
+  // EVENT FOCUS remap settles (the remap re-places the surface)
+  // — and maybeWindowSelfHeal runs it from the main loop, once
+  // per map, never fighting a later user drag. App windows
+  // only: the shell/lock/overlay/slot surfaces are layer
+  // surfaces Genesis positions itself. healWindowOffScreen is
+  // the check itself (window-status + display-status, then one
+  // window-move to centered-on-primary when the frame is not
+  // substantially on the primary); Sevyn.centerWindow runs it
+  // forced. True when the window ends up on the primary (moved
+  // or already there), false on a skip or a bridge failure.
+  void armWindowSelfHeal(const char* reason);
+  void maybeWindowSelfHeal();
+  bool healWindowOffScreen(bool force, const char* reason);
   void drainStatusQueue();
   void drainAppEventQueue();
   void drainMenuEventQueue();
@@ -1642,6 +1661,14 @@ class RnHost {
   // field, as last reported to the compositor (setTextInputActive
   // dedups on it — the bridge op only goes out on a change).
   bool textInputActive_ = false;
+  // Window off-screen self-heal state: firstPresentSeen_ arms
+  // the initial check exactly once; selfHealDueMs_ is the
+  // pending check's deadline (0 = none armed — a re-arm while
+  // one is pending just pushes the deadline to settle after
+  // the latest map, so coalesced maps cost one check).
+  bool firstPresentSeen_ = false;
+  long long selfHealDueMs_ = 0;
+  std::string selfHealReason_;
   // The audiod client for the RN audio module (Sevyn.audio*): one
   // client per host process, stateless (one short-lived socket
   // connection per call). Copied — never shared — into the worker
@@ -2478,6 +2505,15 @@ void RnHost::doPresent(const std::vector<DrawOp>& ops, uint32_t bg) {
     logHeadlessOps(ops);
   } else {
     wayland_->present(ops, bg);
+    // Off-screen self-heal: the first present is the first
+    // commit — the moment Genesis learns the window's real
+    // size (it placed the toplevel at 0x0). Arm the one check
+    // for this map; it runs from the main loop once the frame
+    // has settled (see armWindowSelfHeal).
+    if (!firstPresentSeen_) {
+      firstPresentSeen_ = true;
+      armWindowSelfHeal("first-present");
+    }
   }
   // B1e: tick the frame clock from the present path — one tick per
   // presented frame, headless included (a headless present is a frame
@@ -4716,6 +4752,21 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  // Sevyn.centerWindow(): center this window on the primary
+  // output now (the forced form of the off-screen self-heal —
+  // window-self-heal.h). App windows only; a maximized /
+  // fullscreen / tiled / minimized window is left alone.
+  // Returns false when the heal was skipped or the bridge op
+  // failed (no compositor is a false, never a throw — the
+  // setWindowSize rule).
+  hostFn("centerWindow", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           (void)rt;
+           (void)args;
+           (void)count;
+           return jsi::Value(healWindowOffScreen(true, "centerWindow"));
+         });
   // Genesis shell follow-ups (pin 79f20e41): the shell/app
   // consumers for the compositor capabilities merged in Genesis
   // #76/#78/#80/#81/#83/#84. Every op is a bridge round trip
@@ -6122,6 +6173,87 @@ void RnHost::drainStatusQueue() {
   }
 }
 
+// Window off-screen self-heal (window-self-heal.h). App windows
+// only: the shell is a fullscreen surface, lock/overlay/slot
+// are layer surfaces — Genesis positions all of those itself,
+// and window-status would not resolve them as windows anyway.
+void RnHost::armWindowSelfHeal(const char* reason) {
+  if (headless_ || appId_.empty() || lockMode_ || overlayMode_ ||
+      !slot_.empty() || !wayland_ || wayland_->isFullscreen() ||
+      wayland_->isSlotMode())
+    return;
+  // ~350 ms settle: the first commit / remap configure round
+  // trip and Genesis's placement (plus any open animation's
+  // first frames) land well inside it, and the check still
+  // feels instant next to the launch it corrects.
+  selfHealDueMs_ = (long long)nowMs() + 350;
+  selfHealReason_ = reason;
+}
+
+void RnHost::maybeWindowSelfHeal() {
+  if (selfHealDueMs_ == 0 || (long long)nowMs() < selfHealDueMs_)
+    return;
+  selfHealDueMs_ = 0;
+  healWindowOffScreen(false, selfHealReason_.c_str());
+}
+
+bool RnHost::healWindowOffScreen(bool force, const char* reason) {
+  if (headless_ || appId_.empty() || lockMode_ || overlayMode_ ||
+      !slot_.empty() || !wayland_ || wayland_->isFullscreen() ||
+      wayland_->isSlotMode() || !runtimeControl_)
+    return false;
+  std::string error;
+  std::string windowJson;
+  if (!runtimeControl_->windowStatus(windowJson, error)) {
+    logLine("HOST window self-heal (%s): window-status failed: %s", reason,
+            error.c_str());
+    return false;
+  }
+  WindowGeometry win;
+  if (!parseWindowStatus(windowJson, win)) {
+    logLine("HOST window self-heal (%s): unparseable window-status", reason);
+    return false;
+  }
+  std::string displayJson;
+  if (!runtimeControl_->displayStatus(displayJson, error)) {
+    logLine("HOST window self-heal (%s): display-status failed: %s", reason,
+            error.c_str());
+    return false;
+  }
+  OutputRect primary;
+  if (!parsePrimaryOutput(displayJson, primary)) {
+    logLine("HOST window self-heal (%s): no primary output in "
+            "display-status",
+            reason);
+    return false;
+  }
+  SelfHealDecision decision = decideWindowSelfHeal(win, primary, force);
+  if (!decision.move) {
+    logLine("HOST window self-heal (%s): surface %d,%d %dx%d primary "
+            "%d,%d %dx%d -> %s",
+            reason, win.x, win.y, win.w, win.h, primary.x, primary.y,
+            primary.w, primary.h, decision.skipReason);
+    // Already on-screen counts as healed; a state skip
+    // (maximized & friends) is not a failure to center, it is
+    // the window legitimately owning its geometry — but
+    // centerWindow's caller asked for a move that did not
+    // happen, so only "on-screen" reads true.
+    return std::string(decision.skipReason) == "on-screen";
+  }
+  std::string moveJson;
+  if (!runtimeControl_->windowMove(decision.x, decision.y, moveJson,
+                                   error)) {
+    logLine("HOST window self-heal (%s): window-move to %d,%d failed: %s",
+            reason, decision.x, decision.y, error.c_str());
+    return false;
+  }
+  logLine("HOST window self-heal (%s): surface %d,%d %dx%d not "
+          "substantially on primary %d,%d %dx%d -> centered %d,%d",
+          reason, win.x, win.y, win.w, win.h, primary.x, primary.y,
+          primary.w, primary.h, decision.x, decision.y);
+  return true;
+}
+
 void RnHost::drainAppEventQueue() {
   // Always drain — app hosts never register a JS onAppEvent handler,
   // so an early return here would let the queue grow forever and the
@@ -6167,6 +6299,12 @@ void RnHost::drainAppEventQueue() {
             // (remap re-applies maximized when it was maximized).
             if (windowState_ == "minimized")
               setWindowState("normal");
+            // Off-screen self-heal: the remap re-places the
+            // surface (cascade / remembered location, again at
+            // whatever size Genesis has), so re-check once it
+            // settles — a FOCUS that lands off-screen brings
+            // the app back onto the primary instead.
+            armWindowSelfHeal("focus-remap");
             continue;
           }
         }
@@ -7781,6 +7919,10 @@ int RnHost::run() {
     // the backstop for compositors that stop sending callbacks
     // (Weston) as well as the once-per-tick bound.
     wayland_->flushPresent();
+    // Off-screen self-heal: run the armed check (first present
+    // / FOCUS remap) once its settle deadline passes — after
+    // the tick's present, so the commit it judges has landed.
+    maybeWindowSelfHeal();
   }
   return 0;
 }

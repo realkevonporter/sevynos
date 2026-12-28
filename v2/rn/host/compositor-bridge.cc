@@ -643,6 +643,28 @@ bool CompositorBridge::windowResize(const std::string& session, int w, int h,
   return sendOp("window-resize", buf, error);
 }
 
+// Window status / move (off-screen self-heal). Both replies
+// carry the window's state, so both go through replyOp and
+// return the reply line itself, like displayStatus.
+bool CompositorBridge::windowStatus(const std::string& session,
+                                    std::string& replyJson,
+                                    std::string& error) {
+  std::string json =
+      "{\"v\":1,\"op\":\"window-status\",\"session\":\"" + session + "\"}";
+  return replyOp("window-status", json, replyJson, error);
+}
+
+bool CompositorBridge::windowMove(const std::string& session, int x, int y,
+                                  std::string& replyJson,
+                                  std::string& error) {
+  char buf[256];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"window-move\",\"session\":\"%s\",\"x\":%d,"
+           "\"y\":%d}",
+           session.c_str(), x, y);
+  return replyOp("window-move", buf, replyJson, error);
+}
+
 // Genesis shell follow-ups (pin 79f20e41). The shapes are the
 // bridge ops Genesis merged in #76/#78/#80/#81/#83/#84; the
 // client-side validation mirrors Genesis's refusals so a bad

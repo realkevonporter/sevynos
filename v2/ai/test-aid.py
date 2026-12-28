@@ -268,6 +268,8 @@ class FakeBridge(threading.Thread):
 def appd_handler(line):
     if line.startswith("LAUNCH "):
         return f"OK launched {line[7:]}\n"
+    if line.startswith("FOCUS "):
+        return f"OK focused {line[6:]}\n"
     if line.startswith("CLOSE "):
         return f"OK closed {line[6:]}\n"
     if line.startswith("INSTALL "):
@@ -909,6 +911,17 @@ def main():
               "LAUNCH files" in fake_appd.recorded())
         check("ALLOW logged",
               "AID ALLOW keyword-ai LAUNCH files" in log_text())
+
+        # 4b. ASK via keyword-ai: FOCUS (allowed under app.launch,
+        # forwards appd FOCUS — the relay bring-on-screen path).
+        c.send("ASK focus files")
+        check("ASK focus files -> allowed=1",
+              c.readline() ==
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
+        check("fake appd saw FOCUS files",
+              "FOCUS files" in fake_appd.recorded())
+        check("FOCUS ALLOW logged",
+              "AID ALLOW keyword-ai FOCUS files" in log_text())
 
         # 5. ASK via keyword-ai: SET (allowed, runs against fake statusd).
         c.send("ASK set volume 42")

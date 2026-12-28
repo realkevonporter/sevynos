@@ -1000,6 +1000,230 @@ def main():
                 appd2.wait()
             log2.close()
 
+    # 15. Loader robustness + RESTORE (GF65: relay LIST got no
+    # reply — a hung loader wedged appd, and stock apps were
+    # missing from the registry). A fake loader that hangs must
+    # be killed at the deadline (SEVYN_LOADER_TIMEOUT_MS=500 so
+    # the test stays fast), every verb must still reply, and
+    # RESTORE must run refresh-pristine on demand. Also: ctl
+    # SUBSCRIBE / unknown / empty lines always log a reply, and
+    # socket empty/unknown lines always reply (CRLF is ONE
+    # terminator, not a command plus an empty command).
+    fake_loader = tmp / "fake-loader.sh"
+    fake_loader_log = tmp / "fake-loader.log"
+    fake_sleep_pid = tmp / "fake-loader-sleep.pid"
+
+    def write_fake_loader(body):
+        fake_loader.write_text(
+            "#!/bin/sh\n"
+            f"echo \"FAKE-LOADER $@\" >> \"{fake_loader_log}\"\n"
+            + body)
+        fake_loader.chmod(0o755)
+
+    def readline_or(client, timeout=5.0):
+        client.s.settimeout(timeout)
+        try:
+            return client.readline()
+        except (socket.timeout, EOFError):
+            return ""
+        finally:
+            client.s.settimeout(10)
+
+    def pid_dead(pid):
+        # Gone entirely, or a zombie awaiting init's reap: either
+        # way the process-group kill reached it.
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return True
+        return stat.rsplit(")", 1)[-1].split()[0] == "Z"
+
+    # 15a. Hung loader: boot refresh, LIST, LAUNCH, INSTALL and
+    # ctl RESTORE all fail with a timeout reply, appd stays up.
+    # The fake spawns a sleep child holding stdout open, so only
+    # a process-group kill (not just killing the shell) frees
+    # the capture pipe.
+    write_fake_loader(
+        "sleep 30 &\n"
+        f"echo $! > \"{fake_sleep_pid}\"\n"
+        "wait\n")
+    env_hung = {**env, "SEVYN_LOADER": str(fake_loader),
+                "SEVYN_LOADER_TIMEOUT_MS": "500",
+                "SEVYN_SESSION_PATH": str(tmp / "session-none.json")}
+    hung_log = open(tmp / "appd-hung.log", "w")
+    appd_hung = subprocess.Popen([str(appd_bin)], env=env_hung,
+                                 stdout=hung_log,
+                                 stderr=subprocess.STDOUT)
+    try:
+        def hung_text():
+            hung_log.flush()
+            return (tmp / "appd-hung.log").read_text(errors="replace")
+        check("appd comes up despite hung boot refresh", wait_for(
+            "hung APPD ready", lambda: "APPD ready" in hung_text()))
+        check("hung boot refresh timed out and was killed",
+              "loader refresh-pristine timed out" in hung_text() and
+              "APPD pristine refresh rc=-2" in hung_text(),
+              hung_text())
+        c3 = SockClient(str(sock_path))
+        c3.send("PING")
+        check("PING ok (hung loader)", readline_or(c3) == "OK pong")
+        t0 = time.monotonic()
+        c3.send("LIST")
+        line = readline_or(c3)
+        elapsed = time.monotonic() - t0
+        check("LIST with hung loader replies ERR loader timeout",
+              line == "ERR loader timeout", line)
+        check("LIST timeout reply is prompt (<5s at 500ms deadline)",
+              elapsed < 5.0, f"{elapsed:.2f}s")
+        sleep_pid = int(fake_sleep_pid.read_text().strip())
+        check("hung loader's sleep child killed too (group kill)",
+              wait_for("sleep child dead", lambda: pid_dead(sleep_pid),
+                       timeout=5.0))
+        c3.send("PING")
+        check("appd still answers after LIST timeout",
+              readline_or(c3) == "OK pong")
+        c3.send("LAUNCH files")
+        check("LAUNCH with hung loader replies ERR loader timeout",
+              readline_or(c3) == "ERR loader timeout")
+        # Empty / unknown / CRLF socket lines: exactly one reply.
+        c3.send("")
+        check("socket empty line replies",
+              readline_or(c3) == "ERR empty command")
+        c3.send("   ")
+        check("socket blank line replies",
+              readline_or(c3) == "ERR empty command")
+        c3.send("BOGUS")
+        check("socket unknown verb replies",
+              readline_or(c3) == "ERR unknown command")
+        c3.s.sendall(b"PING\r\n")
+        check("CRLF PING replies once", readline_or(c3) == "OK pong")
+        c3.send("PING")
+        check("no extra empty reply queued after CRLF",
+              readline_or(c3) == "OK pong")
+        c3.s.sendall(b"\r\n")
+        check("blank CRLF line replies once",
+              readline_or(c3) == "ERR empty command")
+        c3.send("PING")
+        check("no extra reply queued after blank CRLF",
+              readline_or(c3) == "OK pong")
+        # A loader that ignores SIGTERM must be SIGKILLed.
+        write_fake_loader(
+            "trap '' TERM\n"
+            "while :; do sleep 1; done\n")
+        t0 = time.monotonic()
+        c3.send(f"INSTALL {tmp}/whatever.sevyn")
+        line = readline_or(c3)
+        elapsed = time.monotonic() - t0
+        check("INSTALL with TERM-ignoring loader replies ERR timeout",
+              line == "ERR loader timeout", line)
+        check("TERM-ignoring loader killed promptly (<5s)",
+              elapsed < 5.0, f"{elapsed:.2f}s")
+        c3.send("PING")
+        check("appd still answers after SIGKILL escalation",
+              readline_or(c3) == "OK pong")
+        c3.close()
+        # Control serial: every line logs a reply.
+        ctl_w = open(ctl_path, "w")
+        ctl_w.write("SUBSCRIBE\n")
+        ctl_w.flush()
+        check("ctl SUBSCRIBE logs FAIL socket-only", wait_for(
+            "ctl SUBSCRIBE FAIL",
+            lambda: "APPD SUBSCRIBE FAIL socket-only" in hung_text()))
+        ctl_w.write("\n")
+        ctl_w.flush()
+        check("ctl empty line logs a reply", wait_for(
+            "ctl EMPTY FAIL",
+            lambda: "APPD EMPTY FAIL empty command" in hung_text()))
+        ctl_w.write("BOGUS\n")
+        ctl_w.flush()
+        check("ctl unknown verb logs a reply", wait_for(
+            "ctl unknown",
+            lambda: "APPD unknown command: BOGUS" in hung_text()))
+        ctl_w.write("RESTORE\n")
+        ctl_w.flush()
+        check("ctl RESTORE with hung loader logs FAIL timeout",
+              wait_for("ctl RESTORE FAIL", lambda:
+                       "APPD RESTORE FAIL loader timeout"
+                       in hung_text()))
+        ctl_w.close()
+    finally:
+        appd_hung.send_signal(signal.SIGTERM)
+        try:
+            appd_hung.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            appd_hung.kill()
+            appd_hung.wait()
+        hung_log.close()
+    check("appd (hung loader) exits 0 on SIGTERM",
+          appd_hung.returncode == 0, f"rc={appd_hung.returncode}")
+
+    # 15b. RESTORE with a working loader: the fake delegates to
+    # the real loader and logs argv, so the verb's wiring to
+    # refresh-pristine is asserted without depending on the
+    # loader's own self-heal behavior (test-loader.py owns that).
+    write_fake_loader(f"exec \"{loader_bin}\" \"$@\"\n")
+    env_restore = {**env, "SEVYN_LOADER": str(fake_loader),
+                   "SEVYN_SESSION_PATH": str(tmp / "session-none.json")}
+    env_restore.pop("SEVYN_LOADER_TIMEOUT_MS", None)
+    restore_log = open(tmp / "appd-restore.log", "w")
+    appd_restore = subprocess.Popen([str(appd_bin)], env=env_restore,
+                                    stdout=restore_log,
+                                    stderr=subprocess.STDOUT)
+    try:
+        def restore_text():
+            restore_log.flush()
+            return (tmp / "appd-restore.log").read_text(
+                errors="replace")
+        check("appd (restore) starts", wait_for(
+            "restore APPD ready",
+            lambda: "APPD ready" in restore_text()))
+
+        def refresh_count():
+            if not fake_loader_log.exists():
+                return 0
+            return fake_loader_log.read_text().count(
+                "FAKE-LOADER refresh-pristine")
+        before = refresh_count()  # the boot refresh
+        c4 = SockClient(str(sock_path))
+        c4.send("RESTORE")
+        check("socket RESTORE ok", readline_or(c4) == "OK restored")
+        check("RESTORE ran loader refresh-pristine",
+              refresh_count() == before + 1,
+              f"before={before} after={refresh_count()}")
+        c4.send("RESTORE extra")
+        check("RESTORE with an arg is a usage error",
+              readline_or(c4) == "ERR usage: RESTORE")
+        c4.send("LIST")
+        app_lines = []
+        while True:
+            line = readline_or(c4)
+            if line == "OK list" or line == "":
+                break
+            app_lines.append(line)
+        check("LIST works after RESTORE",
+              line == "OK list" and
+              any(l.startswith("APP files|") for l in app_lines),
+              str(app_lines))
+        c4.close()
+        ctl_w = open(ctl_path, "w")
+        ctl_w.write("RESTORE\n")
+        ctl_w.flush()
+        check("ctl RESTORE logs OK", wait_for(
+            "ctl RESTORE OK",
+            lambda: "APPD RESTORE OK" in restore_text()))
+        ctl_w.close()
+    finally:
+        appd_restore.send_signal(signal.SIGTERM)
+        try:
+            appd_restore.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            appd_restore.kill()
+            appd_restore.wait()
+        restore_log.close()
+    check("appd (restore) exits 0 on SIGTERM",
+          appd_restore.returncode == 0,
+          f"rc={appd_restore.returncode}")
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")

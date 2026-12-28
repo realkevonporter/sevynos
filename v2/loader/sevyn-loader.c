@@ -11,8 +11,21 @@
  *   sevyn-loader refresh-pristine        install pristine bundles that
  *                                        are newer (version,build) than
  *                                        the installed app (OS-update
- *                                        stock refresh; never downgrades,
- *                                        never resurrects a deleted app)
+ *                                        stock refresh; never downgrades
+ *                                        a healthy app), and self-heal
+ *                                        stock apps missing from the
+ *                                        registry or with a damaged
+ *                                        entry (app dir/manifest gone)
+ *                                        by reinstalling pristine —
+ *                                        unless the user uninstalled
+ *                                        that stock app, which leaves a
+ *                                        tombstone in removed-stock.json
+ *                                        next to registry.json (written
+ *                                        on uninstall of an app with a
+ *                                        pristine bundle, cleared on
+ *                                        install/reinstall of that id),
+ *                                        so a deliberate deletion stays
+ *                                        deleted across refreshes
  *   sevyn-loader list                    print installed apps
  *   sevyn-loader verify <bundle.sevyn>   verify only, do not install
  *                 On success prints a machine-readable summary to
@@ -153,6 +166,7 @@
 #define DEFAULT_RUN_DIR "/run/sevyn/apps"
 #define DEFAULT_NATIVE_BIN_DIR "/usr/local/bin"
 #define REGISTRY_NAME "registry.json"
+#define REMOVED_STOCK_NAME "removed-stock.json"
 
 /* Written by init when the apps dir could not be bound to the
  * persistent data disk: installs there are lost on the next reboot,
@@ -1629,6 +1643,249 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
     return 0;
 }
 
+/* --- removed-stock tombstones (registry self-heal) ---
+ *
+ * refresh-pristine reinstalls pristine stock apps that are missing
+ * from the registry (a registry that lost entries — GF65 carried
+ * only 6 apps and never recovered, because refresh skipped
+ * not-installed apps). The one missing app it must NOT resurrect is
+ * one the user deliberately uninstalled, so uninstalling an app
+ * that has a pristine bundle records a tombstone here, and
+ * installing/reinstalling that id clears it.
+ *
+ * File: <apps dir>/removed-stock.json,
+ * {"version":1,"removed":["<id>",...]}. A missing file is an empty
+ * list. A corrupt file is an ERROR, never an empty list: treating
+ * it as empty would resurrect every stock app the user deleted, so
+ * callers fail closed (uninstall aborts before removing anything,
+ * refresh skips the missing-app heal but still refreshes/heals
+ * installed entries, which never consult the tombstone). */
+struct removed_stock {
+    char **ids;
+    size_t n, cap;
+};
+
+static void removed_stock_free(struct removed_stock *rs)
+{
+    for (size_t i = 0; i < rs->n; i++)
+        free(rs->ids[i]);
+    free(rs->ids);
+    memset(rs, 0, sizeof(*rs));
+}
+
+static int removed_stock_contains(const struct removed_stock *rs,
+                                  const char *id)
+{
+    for (size_t i = 0; i < rs->n; i++)
+        if (strcmp(rs->ids[i], id) == 0)
+            return 1;
+    return 0;
+}
+
+static int removed_stock_append(struct removed_stock *rs, const char *id)
+{
+    if (rs->n == rs->cap) {
+        size_t ncap = rs->cap ? rs->cap * 2 : 8;
+        char **nb = (char **)realloc(rs->ids, ncap * sizeof(*nb));
+        if (!nb)
+            return -1;
+        rs->ids = nb;
+        rs->cap = ncap;
+    }
+    rs->ids[rs->n] = strdup(id);
+    if (!rs->ids[rs->n])
+        return -1;
+    rs->n++;
+    return 0;
+}
+
+static char *removed_stock_path(void)
+{
+    return path_join(g_apps_dir, REMOVED_STOCK_NAME);
+}
+
+static int removed_stock_load(struct removed_stock *rs, char *err,
+                              size_t errcap)
+{
+    memset(rs, 0, sizeof(*rs));
+    char *path = removed_stock_path();
+    if (!path) {
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    size_t len = 0;
+    char *data = read_file(path, &len);
+    if (!data) {
+        /* Missing tombstone file = nothing removed; a file that
+         * exists but cannot be read is an error (fail closed). */
+        int exists = file_exists(path);
+        free(path);
+        if (!exists)
+            return 0;
+        snprintf(err, errcap, "%s: cannot read", REMOVED_STOCK_NAME);
+        return -1;
+    }
+    free(path);
+    char jerr[256];
+    jval_t *root = json_parse(data, jerr, sizeof(jerr));
+    free(data);
+    if (!root) {
+        snprintf(err, errcap, "%s: parse error: %s", REMOVED_STOCK_NAME,
+                 jerr);
+        return -1;
+    }
+    const jval_t *removed = json_obj_get(root, "removed");
+    if (!removed || removed->type != J_ARR) {
+        json_free(root);
+        snprintf(err, errcap, "%s: missing 'removed' array",
+                 REMOVED_STOCK_NAME);
+        return -1;
+    }
+    size_t n = json_arr_len(removed);
+    for (size_t i = 0; i < n; i++) {
+        const char *id = json_str(json_arr_get(removed, i));
+        /* Entries that are not valid ids can never match a pristine
+         * manifest id (those are validated), so skip them rather
+         * than failing the whole list over one bad entry. */
+        if (!id || !valid_id(id) || removed_stock_contains(rs, id))
+            continue;
+        if (removed_stock_append(rs, id) != 0) {
+            json_free(root);
+            removed_stock_free(rs);
+            snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+    }
+    json_free(root);
+    return 0;
+}
+
+static int removed_stock_save(struct removed_stock *rs, char *err,
+                              size_t errcap)
+{
+    size_t cap = 256, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    buf[0] = '\0';
+#define RS_APPEND(fmt, ...)                                                   \
+    do {                                                                      \
+        int need = snprintf(NULL, 0, fmt, ##__VA_ARGS__);                    \
+        if (need < 0) {                                                     \
+            free(buf);                                                      \
+            snprintf(err, errcap, "out of memory");                         \
+            return -1;                                                      \
+        }                                                                   \
+        while (len + (size_t)need + 1 > cap) {                              \
+            cap *= 2;                                                       \
+            char *nb = (char *)realloc(buf, cap);                           \
+            if (!nb) {                                                      \
+                free(buf);                                                  \
+                snprintf(err, errcap, "out of memory");                     \
+                return -1;                                                  \
+            }                                                               \
+            buf = nb;                                                       \
+        }                                                                   \
+        len += (size_t)snprintf(buf + len, cap - len, fmt, ##__VA_ARGS__);  \
+    } while (0)
+    RS_APPEND("{\"version\":1,\"removed\":[");
+    for (size_t i = 0; i < rs->n; i++) {
+        char *eid = json_escape(rs->ids[i]);
+        if (!eid) {
+            free(buf);
+            snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        RS_APPEND("%s\"%s\"", i ? "," : "", eid);
+        free(eid);
+    }
+    RS_APPEND("]}\n");
+#undef RS_APPEND
+    char *path = removed_stock_path();
+    if (!path) {
+        free(buf);
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    int rc = write_file_atomic(path, buf, len);
+    free(buf);
+    free(path);
+    if (rc != 0) {
+        snprintf(err, errcap, "%s: cannot write: %s", REMOVED_STOCK_NAME,
+                 strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Record that the user deliberately uninstalled stock app `id`.
+ * No-op when already tombstoned. */
+static int removed_stock_add(const char *id, char *err, size_t errcap)
+{
+    struct removed_stock rs;
+    if (removed_stock_load(&rs, err, errcap) != 0)
+        return -1;
+    int rc = 0;
+    if (!removed_stock_contains(&rs, id)) {
+        if (removed_stock_append(&rs, id) != 0) {
+            snprintf(err, errcap, "out of memory");
+            rc = -1;
+        } else if (removed_stock_save(&rs, err, errcap) != 0) {
+            rc = -1;
+        }
+    }
+    removed_stock_free(&rs);
+    return rc;
+}
+
+/* Drop `id`'s tombstone (it was installed/reinstalled). No-op —
+ * and no file written — when there is no tombstone for it. */
+static int removed_stock_clear(const char *id, char *err, size_t errcap)
+{
+    struct removed_stock rs;
+    if (removed_stock_load(&rs, err, errcap) != 0)
+        return -1;
+    int rc = 0;
+    if (removed_stock_contains(&rs, id)) {
+        struct removed_stock kept;
+        memset(&kept, 0, sizeof(kept));
+        for (size_t i = 0; i < rs.n && rc == 0; i++) {
+            if (strcmp(rs.ids[i], id) != 0 &&
+                removed_stock_append(&kept, rs.ids[i]) != 0) {
+                snprintf(err, errcap, "out of memory");
+                rc = -1;
+            }
+        }
+        if (rc == 0)
+            rc = removed_stock_save(&kept, err, errcap);
+        removed_stock_free(&kept);
+    }
+    removed_stock_free(&rs);
+    return rc;
+}
+
+/* Pristine bundles are named <id>.sevyn (make-bundles.py; the same
+ * convention cmd_reinstall relies on). */
+static int pristine_bundle_exists(const char *id)
+{
+    char *dir = path_join(g_pristine_dir, "");
+    if (!dir)
+        return 0;
+    size_t n = strlen(dir) + strlen(id) + 8;
+    char *full = (char *)malloc(n + 1);
+    if (!full) {
+        free(dir);
+        return 0;
+    }
+    snprintf(full, n + 1, "%s%s.sevyn", dir, id);
+    free(dir);
+    int exists = file_exists(full);
+    free(full);
+    return exists;
+}
+
 /* --- running check (pid file written by appd) --- */
 
 /* True when a pid file names a live process: the first instance's
@@ -1987,6 +2244,16 @@ static int cmd_install(const char *bundle_path)
             goto out;
         }
         registry_free(&reg);
+        /* Installing (or reinstalling from pristine, which lands
+         * here) is the user wanting this stock app back: drop any
+         * removed-stock tombstone so a later registry loss heals
+         * instead of treating it as deliberately deleted. The app
+         * is already installed and registered, so a failure here is
+         * a warning, not a failed install; refresh-pristine also
+         * clears tombstones for apps it finds installed. */
+        if (removed_stock_clear(m.id, err, sizeof(err)) != 0)
+            log_line("LOADER install warning: could not clear "
+                     "removed-stock tombstone for %s: %s", m.id, err);
         log_line("LOADER installed %s %s", m.id, m.version);
         rc = 0;
     }
@@ -2026,6 +2293,21 @@ static int cmd_uninstall(const char *id)
         log_line("LOADER uninstall refused: %s is running", id);
         registry_free(&reg);
         return 3;
+    }
+    /* A stock app (one with a pristine bundle) the user uninstalls
+     * must stay uninstalled: record the tombstone BEFORE removing
+     * anything, so a failure here aborts the uninstall with the app
+     * untouched instead of leaving a deletion refresh-pristine
+     * would heal back. If the registry save below then fails, the
+     * app is still installed and refresh ignores (and clears) the
+     * tombstone for installed apps. Non-stock apps need no
+     * tombstone — refresh only ever installs pristine bundles. */
+    if (pristine_bundle_exists(id) &&
+        removed_stock_add(id, err, sizeof(err)) != 0) {
+        log_line("LOADER uninstall failed: cannot record removed "
+                 "stock app %s: %s", id, err);
+        registry_free(&reg);
+        return 2;
     }
     char *dir = strdup(e->path);
     registry_remove(&reg, id);
@@ -2184,20 +2466,35 @@ static char *installed_bundle_hash(const char *app_path)
     return out;
 }
 
-/* OS-update stock refresh: for every pristine bundle whose app is
- * INSTALLED and whose (version, build) is strictly newer than the
- * installed entry, install it through the normal verified path.
- * Same (version, build) with a different bundleHash also refreshes
- * when the pristine bundle is trusted-signed: the image is the
- * stock authority at equal stamps, and a same-stamp Store bundle
- * built from older source must not shadow nightly stock fixes
- * (GF65 Browser fixture, 2026-12-20). Never downgrades (a
- * Store-updated app newer than the image stays), never resurrects
- * a deleted stock app (not installed = skipped), and touches only
- * the app bundle dir — user data lives under /data and is
- * preserved. This breaks the Store bootstrap trap: an OS update
- * carrying a newer pristine Store refreshes the installed Store
- * even though the old Store could not update itself. */
+/* OS-update stock refresh + registry self-heal. For every pristine
+ * bundle, through the normal verified install path:
+ *   - INSTALLED and healthy: install when (version, build) is
+ *     strictly newer than the installed entry. Same (version,
+ *     build) with a different bundleHash also refreshes when the
+ *     pristine bundle is trusted-signed: the image is the stock
+ *     authority at equal stamps, and a same-stamp Store bundle
+ *     built from older source must not shadow nightly stock fixes
+ *     (GF65 Browser fixture, 2026-12-20). Never downgrades a
+ *     healthy app (a Store-updated app newer than the image stays).
+ *   - MISSING from the registry: install it (heal) — a registry
+ *     that lost stock entries must recover on its own (GF65 sat at
+ *     6 apps across builds because not-installed was skipped) —
+ *     UNLESS removed-stock.json carries a tombstone for the id,
+ *     meaning the user deliberately uninstalled it; that stays
+ *     deleted. A corrupt tombstone file blocks the heal (fail
+ *     closed) rather than resurrecting deleted apps.
+ *   - INSTALLED but damaged (app dir or its manifest.json missing):
+ *     reinstall pristine regardless of the version compare — the
+ *     installed copy cannot run, so pristine is the recovery path
+ *     even when it is older than the registry stamp (the heal log
+ *     line shows both stamps). Signature policy still applies via
+ *     cmd_install, so an untrusted pristine bundle cannot replace
+ *     a system entry.
+ * Touches only the app bundle dir — user data lives under /data
+ * and is preserved. This also breaks the Store bootstrap trap: an
+ * OS update carrying a newer pristine Store refreshes the
+ * installed Store even though the old Store could not update
+ * itself. */
 static int cmd_refresh_pristine(void)
 {
     DIR *d = opendir(g_pristine_dir);
@@ -2216,7 +2513,17 @@ static int cmd_refresh_pristine(void)
     }
     closedir(d);
     qsort(names, n, sizeof(char *), cmp_names);
-    int refreshed = 0, failures = 0;
+    /* Tombstones decide missing-app heals only; installed entries
+     * refresh/heal either way. Load once; on error, missing apps
+     * are skipped as failures (fail closed, see removed_stock). */
+    struct removed_stock removed;
+    char rerr[256];
+    int tombstones_ok =
+        removed_stock_load(&removed, rerr, sizeof(rerr)) == 0;
+    if (!tombstones_ok)
+        log_line("LOADER refresh-pristine: %s (missing stock apps "
+                 "will not be healed)", rerr);
+    int refreshed = 0, healed = 0, failures = 0;
     for (size_t i = 0; i < n; i++) {
         char *bundle = path_join(g_pristine_dir, names[i]);
         char *id = NULL, *hash = NULL, ver[32];
@@ -2250,18 +2557,84 @@ static int cmd_refresh_pristine(void)
                 newer = 1;
             free(installed_hash);
         }
+        /* Damaged entry: the registry claims the app but its dir
+         * or manifest is gone, so it cannot launch. */
+        int damaged = 0;
+        if (e) {
+            struct stat st;
+            char *mp = path_join(e->path, "manifest.json");
+            damaged = stat(e->path, &st) != 0 || !S_ISDIR(st.st_mode) ||
+                      !mp || !file_exists(mp);
+            free(mp);
+        }
+        int installed = e != NULL;
         char oldver[32];
         long oldbuild = e ? e->build : 0;
         snprintf(oldver, sizeof(oldver), "%s", e ? e->version : "-");
         registry_free(&reg);
-        if (newer) {
-            if (cmd_install(bundle) == 0) {
-                log_line("LOADER refreshed %s %s/%ld -> %s/%ld from "
-                         "pristine", id, oldver, oldbuild, ver, build);
-                refreshed++;
-            } else {
-                log_line("LOADER refresh-pristine failed %s", id);
+        if (!installed) {
+            /* Self-heal a missing stock app, unless the user
+             * deliberately uninstalled it (tombstone). */
+            if (!tombstones_ok) {
+                log_line("LOADER refresh-pristine: cannot heal "
+                         "missing stock app %s (tombstones "
+                         "unreadable)", id);
                 failures++;
+            } else if (removed_stock_contains(&removed, id)) {
+                log_line("LOADER refresh-pristine: %s stays removed "
+                         "(user uninstalled it)", id);
+            } else if (cmd_install(bundle) == 0) {
+                log_line("LOADER healed missing stock app %s %s/%ld "
+                         "from pristine", id, ver, build);
+                healed++;
+            } else {
+                log_line("LOADER refresh-pristine failed to heal "
+                         "missing stock app %s", id);
+                failures++;
+            }
+        } else {
+            /* Installed wins over a stale tombstone (e.g. an
+             * uninstall that recorded one then failed, or a clear
+             * that failed at install): drop it so a later registry
+             * loss heals. */
+            if (tombstones_ok && removed_stock_contains(&removed, id)) {
+                if (removed_stock_clear(id, err, sizeof(err)) != 0)
+                    log_line("LOADER refresh-pristine warning: could "
+                             "not clear removed-stock tombstone "
+                             "for %s: %s", id, err);
+                for (size_t k = 0; k < removed.n; k++) {
+                    if (strcmp(removed.ids[k], id) == 0) {
+                        free(removed.ids[k]);
+                        memmove(&removed.ids[k], &removed.ids[k + 1],
+                                (removed.n - k - 1) *
+                                    sizeof(*removed.ids));
+                        removed.n--;
+                        break;
+                    }
+                }
+            }
+            if (damaged) {
+                if (cmd_install(bundle) == 0) {
+                    log_line("LOADER healed damaged stock app %s "
+                             "%s/%ld -> %s/%ld from pristine (app "
+                             "dir/manifest missing)", id, oldver,
+                             oldbuild, ver, build);
+                    healed++;
+                } else {
+                    log_line("LOADER refresh-pristine failed to heal "
+                             "damaged stock app %s", id);
+                    failures++;
+                }
+            } else if (newer) {
+                if (cmd_install(bundle) == 0) {
+                    log_line("LOADER refreshed %s %s/%ld -> %s/%ld "
+                             "from pristine", id, oldver, oldbuild,
+                             ver, build);
+                    refreshed++;
+                } else {
+                    log_line("LOADER refresh-pristine failed %s", id);
+                    failures++;
+                }
             }
         }
         free(id);
@@ -2269,8 +2642,9 @@ static int cmd_refresh_pristine(void)
         free(bundle);
         free(names[i]);
     }
+    removed_stock_free(&removed);
     log_line("LOADER refresh-pristine complete (%d refreshed, %d "
-             "failures)", refreshed, failures);
+             "healed, %d failures)", refreshed, healed, failures);
     return failures ? 2 : 0;
 }
 

@@ -65,6 +65,8 @@
  *
  * Backend action lines (one per line, then END):
  *   LAUNCH <id>       app.launch   -> appd LAUNCH
+ *   FOCUS <id>        app.launch   -> appd FOCUS (raise a running
+ *                        app; the host self-heals it on-screen)
  *   CLOSE <id>        app.close    -> appd CLOSE
  *   LIST              app.list     -> appd LIST (count logged)
  *   SET <key> <value> status.set   -> statusd SET
@@ -1245,6 +1247,13 @@ static const char *perm_for_verb(const char *verb)
 {
     if (strcmp(verb, "LAUNCH") == 0)
         return "app.launch";
+    /* FOCUS rides app.launch: raising a running app is a subset
+     * of launching it (appd LAUNCH already raises a running
+     * instance), and the deployed grant files name app.launch
+     * but no app.focus — a new permission would deny FOCUS on
+     * every existing device until its grant migrated. */
+    if (strcmp(verb, "FOCUS") == 0)
+        return "app.launch";
     if (strcmp(verb, "CLOSE") == 0)
         return "app.close";
     if (strcmp(verb, "LIST") == 0)
@@ -1317,11 +1326,12 @@ static int parse_action(const char *line, struct action *a)
      * grant are DENIED, never executed. */
     if (!a->perm)
         return -1;
-    /* Arity: LAUNCH/CLOSE/UNINSTALL/INSTALL/READ take one arg; SET
-     * takes two; LIST/REBOOT take none; EXEC takes the rest of the
-     * line (at least one token). A malformed action is not an
-     * action. */
-    if ((strcmp(verb, "LAUNCH") == 0 || strcmp(verb, "CLOSE") == 0 ||
+    /* Arity: LAUNCH/FOCUS/CLOSE/UNINSTALL/INSTALL/READ take one
+     * arg; SET takes two; LIST/REBOOT take none; EXEC takes the
+     * rest of the line (at least one token). A malformed action
+     * is not an action. */
+    if ((strcmp(verb, "LAUNCH") == 0 || strcmp(verb, "FOCUS") == 0 ||
+         strcmp(verb, "CLOSE") == 0 ||
          strcmp(verb, "UNINSTALL") == 0 ||
          strcmp(verb, "INSTALL") == 0 ||
          strcmp(verb, "READ") == 0) &&
@@ -2281,6 +2291,14 @@ static int execute_action(const struct action *a, char *err,
     char verb_line[LINE_CAP];
     if (strcmp(a->verb, "LAUNCH") == 0) {
         snprintf(verb_line, sizeof(verb_line), "LAUNCH %s", a->arg1);
+        return appd_call(verb_line, err, errcap);
+    }
+    /* FOCUS: appd broadcasts EVENT FOCUS to the most recent
+     * instance; the host remaps (raise) and its off-screen
+     * self-heal centers the window on the primary if the remap
+     * landed off-screen. A not-running app is appd's ERR. */
+    if (strcmp(a->verb, "FOCUS") == 0) {
+        snprintf(verb_line, sizeof(verb_line), "FOCUS %s", a->arg1);
         return appd_call(verb_line, err, errcap);
     }
     if (strcmp(a->verb, "CLOSE") == 0) {

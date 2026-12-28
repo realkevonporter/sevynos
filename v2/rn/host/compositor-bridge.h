@@ -185,6 +185,20 @@ class CompositorBridge {
                        std::string& error);
   bool windowResize(const std::string& session, int w, int h,
                     std::string& error);
+  // Window status / move (off-screen self-heal, Genesis
+  // `window_ops.rs`): windowStatus returns the reply JSON itself
+  // (the nested "window" object carries the surface location,
+  // content size, and minimized/maximized/fullscreen/tiled
+  // flags — window-self-heal.h parses it); windowMove moves the
+  // window to the surface location (x, y) in global compositor
+  // coords and likewise returns the reply (the resulting state).
+  // Same true/false + `error` contract as the other window ops
+  // ("window maximized" / "window fullscreen" refuse a move;
+  // restore first). A move does not raise or focus the window.
+  bool windowStatus(const std::string& session, std::string& replyJson,
+                    std::string& error);
+  bool windowMove(const std::string& session, int x, int y,
+                  std::string& replyJson, std::string& error);
 
   // Workspaces (gap unit 34, Genesis `workspaces.rs`): the dynamic
   // Spaces list and switch. Both return the reply JSON itself (the
