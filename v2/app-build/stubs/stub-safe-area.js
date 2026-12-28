@@ -177,7 +177,7 @@ function SafeAreaProvider(props) {
 // order — the inset style is applied after the user style only
 // for maximum, before it for additive, matching the real package.
 function SafeAreaView(props) {
-  const insets = React.useContext(SafeAreaInsetsContext) || currentMetrics().insets;
+  const insets = useSafeAreaInsets();
   const mode = props && props.mode === "margin" ? "margin" : "padding";
   const edgesProp = props && props.edges;
   const edgeModes = {};
@@ -236,15 +236,32 @@ function SafeAreaView(props) {
   );
 }
 
+function useLiveMetrics() {
+  const [metrics, setMetrics] = React.useState(() => lastHostMetrics || currentMetrics());
+  React.useEffect(() => {
+    ensureHostSubscription();
+    if (lastHostMetrics) setMetrics(lastHostMetrics);
+    const listener = (next) => setMetrics(next);
+    metricListeners.add(listener);
+    return () => metricListeners.delete(listener);
+  }, []);
+  return metrics;
+}
 function useSafeAreaInsets() {
   // Outside a provider the real package throws; Tokrah and
   // navigation libraries read this during first render before a
   // provider mounts, so answer with live host metrics instead of
-  // a stale zero — still truthful, never invented.
-  return React.useContext(SafeAreaInsetsContext) || currentMetrics().insets;
+  // a stale zero — still truthful, never invented. The live
+  // subscription keeps hook consumers current on fullscreen /
+  // top-edge reveal even without a provider above them.
+  const ctx = React.useContext(SafeAreaInsetsContext);
+  const live = useLiveMetrics();
+  return (live && live.hostBacked && live.insets) || ctx || currentMetrics().insets;
 }
 function useSafeAreaFrame() {
-  return React.useContext(SafeAreaFrameContext) || windowFrame();
+  const ctx = React.useContext(SafeAreaFrameContext);
+  const live = useLiveMetrics();
+  return (live && live.hostBacked && live.frame) || ctx || windowFrame();
 }
 // Real package also exports these (some libs probe them).
 const SafeAreaInsetsContextCompat = SafeAreaInsetsContext;

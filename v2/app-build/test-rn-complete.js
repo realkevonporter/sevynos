@@ -70,6 +70,63 @@ async function main() {
     );
     n++;
     ok(c.VirtualViewMode.Visible === 1, "virtual view mode");
+    // Track D: interaction events fire start/complete
+    const events = [];
+    const sub = c.InteractionManager.addListener("interactionStart", () =>
+      events.push("start"),
+    );
+    const sub2 = c.InteractionManager.addListener("interactionComplete", () =>
+      events.push("complete"),
+    );
+    const h2 = c.InteractionManager.createInteractionHandle();
+    c.InteractionManager.clearInteractionHandle(h2);
+    ok(events.join(",") === "start,complete", "interaction events");
+    sub.remove();
+    sub2.remove();
+    // LogBox uninstall restores console
+    const origWarn = console.warn;
+    c.LogBox.install();
+    ok(console.warn !== origWarn, "logbox installs");
+    c.LogBox.uninstall();
+    ok(console.warn === origWarn, "logbox uninstall restores");
+    // processColor named/hsl/percent
+    ok(c.processColor("red") === 0xffff0000, "processColor named");
+    ok(c.processColor("transparent") === 0, "processColor transparent");
+    ok(c.processColor("hsl(120,100%,50%)") === 0xff00ff00, "processColor hsl");
+    ok(c.processColor("rgb(100%,0%,0%)") === 0xffff0000, "processColor percent");
+    ok(c.PlatformColor("systemGray6") === "#1c1c1e", "platform gray6 dark");
+    // Systrace measure
+    c.Systrace._clear();
+    ok(c.Systrace.measure("work", () => 42) === 42, "systrace measure returns");
+    ok(c.Systrace._dump().length === 2, "systrace measure events");
+    // Push scheduled/cancel/badge real state
+    const sid = c.PushNotificationIOS.scheduleLocalNotification({
+      alertBody: "hi",
+      fireDate: Date.now() + 60000,
+      userInfo: { id: "a" },
+    });
+    ok(typeof sid === "number", "push schedule id");
+    let scheduled = null;
+    c.PushNotificationIOS.getScheduledLocalNotifications((list) => {
+      scheduled = list;
+    });
+    ok(
+      scheduled.length === 1 && scheduled[0].alertBody === "hi",
+      "push scheduled listed",
+    );
+    c.PushNotificationIOS.cancelLocalNotifications({ id: "a" });
+    c.PushNotificationIOS.getScheduledLocalNotifications((list) => {
+      scheduled = list;
+    });
+    ok(scheduled.length === 0, "push cancel by userInfo");
+    c.PushNotificationIOS.setApplicationIconBadgeNumber(3);
+    let badge = null;
+    c.PushNotificationIOS.getApplicationIconBadgeNumber((n) => {
+      badge = n;
+    });
+    ok(badge === 3, "push badge state");
+    const perms = await c.PushNotificationIOS.requestPermissions();
+    ok(perms.alert === false, "push permissions honest off-host");
   }
   ok(
     fs.readFileSync(__dirname + "/stubs/rn-complete.js", "utf8") ===

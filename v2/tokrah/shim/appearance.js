@@ -19,7 +19,17 @@
 
 let systemScheme = "light";
 let systemCheckedAt = 0;
+let pollTimer = null;
+function notifyListeners() {
+  const preferences = { colorScheme: getColorScheme() };
+  for (const listener of [...listeners]) {
+    try {
+      listener(preferences);
+    } catch {}
+  }
+}
 function refreshSystemScheme() {
+  const before = systemScheme;
   const now = Date.now();
   if (!globalThis.Sevyn) {
     systemScheme = "light";
@@ -37,6 +47,7 @@ function refreshSystemScheme() {
       if (m) systemScheme = m[1];
     }
   } catch {}
+  if (systemScheme !== before && !override) notifyListeners();
   return systemScheme;
 }
 const SYSTEM_COLOR_SCHEME = "light";
@@ -51,23 +62,29 @@ function setColorScheme(colorScheme) {
   const next = colorScheme === "dark" || colorScheme === "light" ? colorScheme : null;
   if (next === override) return;
   override = next;
-  const preferences = { colorScheme: getColorScheme() };
-  for (const listener of [...listeners]) {
-    try {
-      listener(preferences);
-    } catch {
-      // A throwing app listener must not break setColorScheme.
-    }
-  }
+  notifyListeners();
 }
 
 // JS-side change subscription (reconciler shim's
 // Appearance.addChangeListener). Returns an EventSubscription.
 function addChangeListener(listener) {
   if (typeof listener === "function") listeners.add(listener);
+  // Poll the system scheme while anyone listens so OS theme flips
+  // reach apps (host publishes no appearance event yet).
+  if (listeners.size > 0 && !pollTimer && typeof setInterval === "function") {
+    pollTimer = setInterval(() => {
+      systemCheckedAt = 0;
+      refreshSystemScheme();
+    }, 2000);
+    if (pollTimer && typeof pollTimer.unref === "function") pollTimer.unref();
+  }
   return {
     remove() {
       listeners.delete(listener);
+      if (listeners.size === 0 && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
     },
   };
 }
