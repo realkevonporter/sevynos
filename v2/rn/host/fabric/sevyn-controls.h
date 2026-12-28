@@ -40,6 +40,8 @@
 #include <react/renderer/components/view/ViewEventEmitter.h>
 #include <react/renderer/components/view/ViewProps.h>
 #include <react/renderer/core/ConcreteComponentDescriptor.h>
+#include <react/renderer/core/LayoutConstraints.h>
+#include <react/renderer/core/LayoutContext.h>
 #include <react/renderer/core/PropsParserContext.h>
 #include <react/renderer/core/RawProps.h>
 #include <react/renderer/core/RawValue.h>
@@ -176,8 +178,43 @@ using SevynAndroidSwipeRefreshShadowNode =
     SevynControlShadowNode<SevynAndroidSwipeRefreshComponentName>;
 using SevynDrawerLayoutShadowNode =
     SevynControlShadowNode<SevynDrawerLayoutComponentName>;
-using SevynProgressBarShadowNode =
-    SevynControlShadowNode<SevynProgressBarComponentName>;
+// AndroidProgressBar carries an intrinsic size (the platform
+// measure the vendored AndroidProgressBarShadowNode delegates to
+// its measurements manager): Horizontal 200x12, circular
+// Small 20 / Normal+Inverse 36 / Large 48 — the same sizes the
+// shim ProgressBarAndroid lays out. Measurable (not a pinned
+// setSize) so an explicit style width/height or flex still wins
+// over the intrinsic size, per Yoga measure semantics.
+class SevynProgressBarShadowNode final
+    : public facebook::react::ConcreteViewShadowNode<
+          SevynProgressBarComponentName,
+          SevynControlProps,
+          SevynControlEventEmitter,
+          facebook::react::StateData> {
+ public:
+  using facebook::react::ConcreteViewShadowNode<
+      SevynProgressBarComponentName,
+      SevynControlProps,
+      SevynControlEventEmitter,
+      facebook::react::StateData>::ConcreteViewShadowNode;
+
+  static facebook::react::ShadowNodeTraits BaseTraits() {
+    auto traits = facebook::react::ConcreteViewShadowNode<
+        SevynProgressBarComponentName,
+        SevynControlProps,
+        SevynControlEventEmitter,
+        facebook::react::StateData>::BaseTraits();
+    traits.set(facebook::react::ShadowNodeTraits::Trait::LeafYogaNode);
+    traits.set(
+        facebook::react::ShadowNodeTraits::Trait::MeasurableYogaNode);
+    return traits;
+  }
+
+  facebook::react::Size measureContent(
+      const facebook::react::LayoutContext& layoutContext,
+      const facebook::react::LayoutConstraints& layoutConstraints)
+      const override;
+};
 using SevynInputAccessoryShadowNode =
     SevynControlShadowNode<SevynInputAccessoryComponentName>;
 using SevynDebuggingOverlayShadowNode =

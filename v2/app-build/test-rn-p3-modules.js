@@ -676,6 +676,56 @@ async function runSuite(label, RN) {
   overlayOut = renderOverlay();
   check(at("overlay clear"), overlayOut.children.length === 0);
   overlayInst.dispose();
+  // Track 4 codegen semantics: stable identity across the three
+  // registration surfaces, ref-object unwrapping, method-handle
+  // command dispatch, vendored fallback alias, loud validation.
+  check(
+    at("codegen stable identity"),
+    RN.codegenNativeComponent("RCTView") === HostedView &&
+      RN.requireNativeComponent("RCTView") === HostedView &&
+      RN.NativeComponentRegistry.get("RCTView", () => ({})) === HostedView,
+  );
+  const DrawerCommands = RN.codegenNativeCommands({
+    supportedCommands: ["openDrawer", "closeDrawer"],
+  });
+  let drawerMethodCalls = [];
+  const drawerHandleRef = {
+    current: {
+      openDrawer: () => drawerMethodCalls.push("open"),
+      closeDrawer: () => drawerMethodCalls.push("close"),
+    },
+  };
+  DrawerCommands.openDrawer(drawerHandleRef); // ref object unwrapped
+  DrawerCommands.closeDrawer(drawerHandleRef.current); // method handle
+  check(
+    at("codegen commands ref unwrap + method dispatch"),
+    drawerMethodCalls.join() === "open,close",
+  );
+  check(
+    at("registry fallback deprecated alias"),
+    RN.NativeComponentRegistry.getWithFallback_DEPRECATED(
+      "TotallyNativeThing",
+      () => ({}),
+    )({}) === null,
+  );
+  assert.throws(() => RN.codegenNativeComponent(""), TypeError);
+  assert.throws(() => RN.requireNativeComponent(null), TypeError);
+  assert.throws(
+    () => RN.codegenNativeCommands({ supportedCommands: "focus" }),
+    TypeError,
+  );
+  assert.throws(
+    () => RN.codegenNativeCommands({ supportedCommands: [42] }),
+    TypeError,
+  );
+  passed += 4;
+  check(
+    at("codegen interfaceOnly/excludedPlatforms hosted"),
+    RN.codegenNativeComponent("AndroidProgressBar", {
+      interfaceOnly: true,
+      excludedPlatforms: ["iOS"],
+    })({ children: null }).type.name === "ProgressBarAndroid",
+  );
   // VirtualView reports Visible with its layout rect.
   let modeEvent = null;
   const Virtual = RN.codegenNativeComponent("VirtualView");
@@ -846,6 +896,21 @@ async function runSuite(label, RN) {
         children: "main",
       }),
     );
+    // Android lock semantics: the lock blocks the gesture, not
+    // the app — openDrawer() still opens a locked-closed drawer,
+    // and locked-open starts open.
+    const lockClosedOut = render(lockInst, () =>
+      RN.DrawerLayoutAndroid({
+        ref: lockRef,
+        drawerLockMode: "locked-closed",
+        renderNavigationView: () => "nav",
+        children: "main",
+      }),
+    );
+    check(
+      at("drawer locked-closed no gesture claim"),
+      lockClosedOut.props.onStartShouldSetResponder === undefined,
+    );
     lockRef.current.openDrawer();
     const lockOut = render(lockInst, () =>
       RN.DrawerLayoutAndroid({
@@ -856,10 +921,23 @@ async function runSuite(label, RN) {
       }),
     );
     check(
-      at("drawer locked-closed stays closed"),
-      lockOut.children.filter(Boolean).length === 1,
+      at("drawer locked-closed command still opens"),
+      lockOut.children.filter(Boolean).length === 3,
     );
     lockInst.dispose();
+    const lockOpenInst = makeInstance();
+    const lockOpenOut = render(lockOpenInst, () =>
+      RN.DrawerLayoutAndroid({
+        drawerLockMode: "locked-open",
+        renderNavigationView: () => "nav",
+        children: "main",
+      }),
+    );
+    check(
+      at("drawer locked-open starts open"),
+      lockOpenOut.children.filter(Boolean).length === 3,
+    );
+    lockOpenInst.dispose();
   }
 
   const progressInst = makeInstance();

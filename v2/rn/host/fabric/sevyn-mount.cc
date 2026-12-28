@@ -1458,8 +1458,9 @@ void SevynMount::syncControlProps(const facebook::react::ShadowView& view) {
       state.hasProps = true;
     }
   } else if (isDrawerLayoutComponentName(view.componentName)) {
-    if (drawerStates_.find(view.tag) == drawerStates_.end()) {
-      DrawerState& state = drawerStates_[view.tag];
+    bool first = drawerStates_.find(view.tag) == drawerStates_.end();
+    DrawerState& state = drawerStates_[view.tag];
+    if (first) {
       // locked-open starts open; everything else closed.
       if (props->drawerLockMode == "locked-open") {
         state.fraction = 1;
@@ -1470,6 +1471,25 @@ void SevynMount::syncControlProps(const facebook::react::ShadowView& view) {
           "FABRIC mount drawer tag=%d position=%s lock=%s width=%.0f",
           (int)view.tag, props->drawerPosition.c_str(),
           props->drawerLockMode.c_str(), props->drawerWidth);
+    }
+    if (!state.hasLockMode || state.lastLockMode != props->drawerLockMode) {
+      bool transition = state.hasLockMode;
+      state.hasLockMode = true;
+      state.lastLockMode = props->drawerLockMode;
+      // A lock-mode change forces the drawer to the locked state
+      // (animated, events on settle); unlocking leaves it where
+      // it is. The initial mount above already applied it.
+      if (transition && !state.dragging &&
+          (props->drawerLockMode == "locked-open" ||
+           props->drawerLockMode == "locked-closed")) {
+        state.target =
+            props->drawerLockMode == "locked-open" ? 1.0f : 0.0f;
+        state.animating = true;
+        state.lastTick = std::chrono::steady_clock::now();
+        logLine(
+            "FABRIC drawer tag=%d lock=%s target=%.0f", (int)view.tag,
+            props->drawerLockMode.c_str(), (double)state.target);
+      }
     }
   } else if (isProgressBarComponentName(view.componentName)) {
     if (activityLogged_.insert(view.tag).second)
@@ -1641,6 +1661,165 @@ bool SevynMount::setDrawerOpen(facebook::react::Tag tag, bool open) {
   if (auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
           it->second.view.eventEmitter.get()))
     emitter->onDrawerStateChanged(state.animating ? 2 : 0);
+  return true;
+}
+
+namespace {
+// Nav width the paint walk uses: the nav child's laid-out width,
+// else the drawerWidth prop, else 280 — clamped to the frame.
+float drawerNavWidth(
+    const SevynControlProps& props, float frameW, float navChildW) {
+  float navW = props.drawerWidth > 0 ? (float)props.drawerWidth : 280.0f;
+  if (navChildW > 0)
+    navW = navChildW;
+  return std::max(1.0f, std::min(navW, frameW > 0 ? frameW : navW));
+}
+} // namespace
+
+facebook::react::Tag SevynMount::drawerGestureTagAt(float x, float y) const {
+  facebook::react::Tag best = 0;
+  float bestArea = 0;
+  for (const auto& [tag, mounted] : views_) {
+    if (!isDrawerLayoutComponentName(mounted.view.componentName))
+      continue;
+    auto* props =
+        dynamic_cast<const SevynControlProps*>(mounted.view.props.get());
+    if (props == nullptr || props->drawerLockMode == "locked-open" ||
+        props->drawerLockMode == "locked-closed")
+      continue;
+    float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+    if (!frameRectFor(tag, &rectX, &rectY, &rectW, &rectH) || rectW <= 0 ||
+        rectH <= 0)
+      continue;
+    if (x < rectX || x >= rectX + rectW || y < rectY || y >= rectY + rectH)
+      continue;
+    auto stateIt = drawerStates_.find(tag);
+    float fraction = stateIt == drawerStates_.end()
+        ? 0
+        : stateIt->second.fraction;
+    bool right = props->drawerPosition == "right";
+    bool claim = false;
+    if (fraction <= 0.01f) {
+      // Closed: only the edge strip claims, so content presses
+      // away from the edge keep their stream.
+      claim = right ? x >= rectX + rectW - 24 : x <= rectX + 24;
+    } else {
+      // Open: the scrim claims (tap closes, drag follows); the
+      // nav itself keeps its children's presses.
+      float navChildW = 0;
+      if (mounted.children.size() > 1) {
+        auto navIt = views_.find(mounted.children[1]);
+        if (navIt != views_.end())
+          navChildW =
+              (float)navIt->second.view.layoutMetrics.frame.size.width;
+      }
+      float navW = drawerNavWidth(*props, rectW, navChildW);
+      float navVisible = navW * fraction;
+      claim = right ? x < rectX + rectW - navVisible
+                    : x > rectX + navVisible;
+    }
+    // Nested drawers: the smallest claiming frame wins.
+    float area = rectW * rectH;
+    if (claim && (best == 0 || area < bestArea)) {
+      best = tag;
+      bestArea = area;
+    }
+  }
+  return best;
+}
+
+bool SevynMount::drawerDrag(
+    facebook::react::Tag tag, int phase, float x, float y) {
+  auto it = views_.find(tag);
+  if (it == views_.end() ||
+      !isDrawerLayoutComponentName(it->second.view.componentName))
+    return false;
+  auto* props =
+      dynamic_cast<const SevynControlProps*>(it->second.view.props.get());
+  if (props == nullptr || props->drawerLockMode == "locked-open" ||
+      props->drawerLockMode == "locked-closed")
+    return false;
+  float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+  if (!frameRectFor(tag, &rectX, &rectY, &rectW, &rectH) || rectW <= 0)
+    return false;
+  float navChildW = 0;
+  if (it->second.children.size() > 1) {
+    auto navIt = views_.find(it->second.children[1]);
+    if (navIt != views_.end())
+      navChildW =
+          (float)navIt->second.view.layoutMetrics.frame.size.width;
+  }
+  float navW = drawerNavWidth(*props, rectW, navChildW);
+  bool right = props->drawerPosition == "right";
+  DrawerState& state = drawerStates_[tag];
+  const auto* emitter = dynamic_cast<const SevynControlEventEmitter*>(
+      it->second.view.eventEmitter.get());
+  auto now = std::chrono::steady_clock::now();
+  if (phase == 0) {
+    if (drawerGestureTagAt(x, y) != tag)
+      return false;
+    state.dragging = true;
+    state.dragMoved = false;
+    state.animating = false; // the finger owns the fraction now
+    state.dragStartX = state.dragLastX = x;
+    state.dragStartFraction = state.fraction;
+    state.dragVx = 0;
+    state.dragLastT = now;
+    logLine(
+        "FABRIC drawer gesture tag=%d begin x=%.0f fraction=%.2f",
+        (int)tag, (double)x, (double)state.fraction);
+    if (emitter != nullptr)
+      emitter->onDrawerStateChanged(1); // Dragging
+    return true;
+  }
+  if (!state.dragging)
+    return false;
+  if (phase == 1) {
+    double dtMs =
+        std::chrono::duration<double, std::milli>(now - state.dragLastT)
+            .count();
+    if (dtMs > 0)
+      state.dragVx = (x - state.dragLastX) / (float)dtMs;
+    state.dragLastX = x;
+    state.dragLastT = now;
+    if (std::abs(x - state.dragStartX) > 2)
+      state.dragMoved = true;
+    float delta = (right ? state.dragStartX - x : x - state.dragStartX) /
+        navW;
+    float next = std::max(
+        0.0f, std::min(1.0f, state.dragStartFraction + delta));
+    if (next != state.fraction) {
+      state.fraction = next;
+      if (emitter != nullptr)
+        emitter->onDrawerSlide(state.fraction);
+    }
+    return true;
+  }
+  // End / cancel: settle. A scrim tap (open, no move) closes; an
+  // edge tap (closed, no move) stays closed; a drag settles by
+  // flick direction, else the midpoint. tickControls animates
+  // the remainder and fires state/open/close on settle.
+  bool moved = state.dragMoved;
+  float vx = state.dragVx;
+  state.dragging = false;
+  state.dragMoved = false;
+  float openVelocity = right ? -vx : vx; // px/ms toward open
+  if (phase == 3)
+    state.target = state.fraction >= 0.5f ? 1.0f : 0.0f;
+  else if (!moved)
+    state.target = state.dragStartFraction > 0.01f ? 0.0f : 0.0f;
+  else if (std::abs(openVelocity) > 0.3f)
+    state.target = openVelocity > 0 ? 1.0f : 0.0f;
+  else
+    state.target = state.fraction >= 0.5f ? 1.0f : 0.0f;
+  state.animating = true;
+  state.lastTick = now;
+  logLine(
+      "FABRIC drawer gesture tag=%d %s fraction=%.2f target=%.0f",
+      (int)tag, phase == 3 ? "cancel" : "end", (double)state.fraction,
+      (double)state.target);
+  if (emitter != nullptr)
+    emitter->onDrawerStateChanged(2); // Settling
   return true;
 }
 
@@ -3803,8 +3982,8 @@ void SevynMount::emitNode(
   // in from its edge (native fraction from drawerStates_; the
   // openDrawer/closeDrawer commands animate it in tickControls).
   // Clipped to the drawer frame so a closed nav never paints
-  // outside. Edge-swipe gesture is the reconciler's; Fabric
-  // drawers open via commands (named limit in the inventory).
+  // outside. Edge-swipe / scrim drag drives the same fraction
+  // (drawerDrag, Track 4) alongside the commands.
   if (isDrawerLayoutComponentName(view.componentName)) {
     auto* controlProps =
         dynamic_cast<const SevynControlProps*>(view.props.get());

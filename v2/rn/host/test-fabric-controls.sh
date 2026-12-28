@@ -87,6 +87,12 @@ cat >"$INPUT" <<'EOF'
 1800 pointer up 62 31
 3000 scroll 400 320 0 -40
 3100 scroll 400 320 0 -40
+4000 pointer down 24 820
+4100 pointer move 90 820
+4200 pointer move 160 820
+4300 pointer up 160 820
+5200 pointer down 790 820
+5300 pointer up 790 820
 EOF
 
 # --- Run the host headless ---
@@ -128,6 +134,13 @@ grep -q "FABRIC mount debuggingOverlay" "$LOG" || fail "no debuggingOverlay moun
 grep -q "FABRIC mount virtualView" "$LOG" || fail "no virtualView mount"
 # Drawer command animated open through JS events.
 grep -q "CONTROLS drawer open" "$LOG" || fail "openDrawer did not fire onDrawerOpen"
+# ProgressBar intrinsic measure (no style size in the probe).
+grep -q "CONTROLS progress horizontal layout w=200 h=12" "$LOG" || fail "Horizontal ProgressBar did not lay out at intrinsic 200x12"
+grep -q "CONTROLS progress normal layout w=36 h=36" "$LOG" || fail "Normal ProgressBar did not lay out at intrinsic 36x36"
+# Drawer edge-swipe opened it, scrim tap closed it (Track 4).
+grep -q "FABRIC drawer gesture .*begin" "$LOG" || fail "edge-swipe did not claim the drawer gesture"
+grep -q "CONTROLS drawer gesture open" "$LOG" || fail "edge-swipe did not fire onDrawerOpen"
+grep -q "CONTROLS drawer gesture close" "$LOG" || fail "scrim tap did not fire onDrawerClose"
 # DebuggingOverlay highlight command landed in the mount.
 grep -q "FABRIC overlay .*highlights=1" "$LOG" || fail "highlightElements did not reach mount"
 # VirtualView reported Visible (mode 0) for the on-screen frame.

@@ -174,9 +174,9 @@ const RN_EXPORTS = {
       "Track 3: shared device-event bus (addListener/once/emit/removeAllListeners/listenerCount), same bus NativeEventEmitter subscribes to",
   },
   NativeComponentRegistry: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3 S: descriptor registry, hosted components render, unknown throws loud; F: vendored registry",
+      "Track 4 S: descriptor registry with stable component identity across get/getWithFallback(+_DEPRECATED alias)/codegen/requireNativeComponent, runtime-config provider (first wins), unstable_hasStaticViewConfig, hosted render + unknown loud on render, fallback renders null; F: vendored registry over SevynOS Fabric descriptors",
   },
   NativeEventEmitter: {
     status: "real",
@@ -362,14 +362,14 @@ const RN_EXPORTS = {
     limits: "real implementation; semantic probes in conformance tests",
   },
   codegenNativeCommands: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3 S: dispatch to hosted instance/renderer command handler, unknown loud; F: vendored dispatchCommand",
+      "Track 4 S: dispatch to hosted instance (dispatchCommand or command method), ref-object unwrapping, renderer command handler for tags/instances, validated supportedCommands, unknown loud; F: vendored dispatchCommand routed to mount commands (drawer/overlay/switch/refresh/scroll/textinput/map)",
   },
   codegenNativeComponent: {
-    status: "partial",
+    status: "real",
     limits:
-      "S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect implemented in rn-p3), UnimplementedNativeView loud by design, unknown third-party names throw loud on render, paperComponentNameDeprecated resolution; VirtualView viewport modes Visible/Prerender/Hidden from layout rect vs window (children unmount when Hidden), LayoutConformance strict/compatibility switched, named text effects loud; F: vendored requireNativeComponent + SevynOS Fabric descriptors for Switch/Activity/Refresh/Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView(+Experimental) with mount paint/events/commands (drawer open/close animation + slide/state/open/close events, progress determinate/indeterminate paint, overlay highlight commands, VirtualView mode evaluation vs surface); Fabric drawer edge-swipe gesture not wired (commands only), ProgressBar no intrinsic size (style size required)",
+      "Track 4 S: 27/28 vendored native components hosted on real SevynOS components (codegen names mapped, spec props translated; DebuggingOverlay/VirtualView/LayoutConformance/TextEffect in rn-p3), stable identity, paperComponentName/Deprecated resolution, interfaceOnly/excludedPlatforms recorded, UnimplementedNativeView + unknown third-party names loud by design on render, named text effects loud; VirtualView viewport modes, LayoutConformance strict/compatibility; F: vendored requireNativeComponent + SevynOS Fabric descriptors for Switch/Activity/Refresh/Drawer/Progress/InputAccessory/DebuggingOverlay/VirtualView(+Experimental) with mount paint/events/commands, drawer edge-swipe + scrim drag/tap + lock-mode transitions (gesture blocked while locked, commands still work), ProgressBar intrinsic measure (Horizontal 200x12, Small 20, Normal 36, Large 48; style/flex win)",
   },
   experimental_LayoutConformance: {
     status: "real",
@@ -390,9 +390,9 @@ const RN_EXPORTS = {
       "Track 3: bridgeless RN$registerCallableModule forwarding + local lazy registry, factory resolved once",
   },
   requireNativeComponent: {
-    status: "partial",
+    status: "real",
     limits:
-      "S: same hosted/loud registry as codegenNativeComponent; F: vendored requireNativeComponent",
+      "Track 4 S: same hosted/loud registry + stable identity as codegenNativeComponent, legacy view-config argument recorded, name validated; F: vendored requireNativeComponent",
   },
   unstable_DEFAULT_INITIAL_NUM_TO_RENDER: {
     status: "real",
