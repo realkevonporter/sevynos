@@ -387,6 +387,107 @@ async function main() {
     em.dismissRedbox();
   });
 
+  // --- Eager-loud specs: NativePerformanceCxx et al. (build45) -------
+  // setUpPerformance getEnforcing()s NativePerformanceCxx before
+  // error handling; loud there silently killed Tokrah build45.
+  check("NativePerformanceCxx now/timeOrigin/mark/measure/entries", () => {
+    const perf = registry.getEnforcing("NativePerformanceCxx");
+    assert.equal(typeof perf.now(), "number");
+    assert.ok(perf.now() >= 0);
+    assert.equal(typeof perf.timeOrigin(), "number");
+    perf.clearMarks();
+    perf.clearMeasures();
+    perf.reportMark("tokrah-test-mark", perf.now());
+    perf.reportMeasure("tokrah-test-measure", 0, 5);
+    assert.equal(typeof perf.getMarkTime("tokrah-test-mark"), "number");
+    assert.equal(perf.getMarkTime("tokrah-test-absent"), null);
+    assert.ok(perf.getEntriesByName("tokrah-test-measure", 2)[0].duration === 5);
+    assert.ok(perf.getEntriesByType(1).length >= 1);
+    assert.deepEqual(perf.getSupportedPerformanceEntryTypes(), [1, 2]);
+    assert.deepEqual(perf.getEventCounts(), []);
+    assert.deepEqual(perf.getSimpleMemoryInfo(), {});
+    perf.clearMarks("tokrah-test-mark");
+    assert.equal(perf.getMarkTime("tokrah-test-mark"), null);
+  });
+  await checkAsync("NativePerformanceCxx observer buffered + live", async () => {
+    const perf = registry.getEnforcing("NativePerformanceCxx");
+    perf.reportMark("tokrah-buffered", perf.now());
+    let fired = 0;
+    const handle = perf.createObserver(() => {
+      fired++;
+    });
+    perf.observe(handle, { type: 1, buffered: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(fired >= 1, "buffered observer fired");
+    const records = perf.takeRecords(handle, true);
+    assert.ok(records.some((e) => e.name === "tokrah-buffered"));
+    perf.reportMark("tokrah-live", perf.now());
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(perf.takeRecords(handle, true).some((e) => e.name === "tokrah-live"));
+    assert.equal(perf.getDroppedEntriesCount(handle), 0);
+    perf.disconnect(handle);
+    perf.reportMark("tokrah-after-disconnect", perf.now());
+    assert.deepEqual(perf.takeRecords(handle, true), []);
+  });
+  await checkAsync("FileReaderModule readAsText/readAsDataURL", async () => {
+    const fr = registry.getEnforcing("FileReaderModule");
+    const bytes = new Uint8Array([104, 105]);
+    assert.equal(await fr.readAsText({ _bytes: bytes }, "utf-8"), "hi");
+    assert.equal(
+      await fr.readAsDataURL({ _bytes: bytes, type: "text/plain" }),
+      "data:text/plain;base64,aGk=",
+    );
+    await assert.rejects(
+      fr.readAsText({ blobId: "x", offset: 0, size: 2 }, "utf-8"),
+      /unsupported/i,
+    );
+  });
+  check("ImageStoreManager round-trip + unknown tag error", () => {
+    const store = registry.getEnforcing("ImageStoreManager");
+    let uri = null;
+    store.addImageFromBase64(
+      "aGk=",
+      (u) => {
+        uri = u;
+      },
+      (e) => assert.fail(e.message),
+    );
+    assert.ok(uri);
+    store.hasImageForTag(uri, (has) => assert.equal(has, true));
+    store.getBase64ForTag(
+      uri,
+      (b64) => assert.equal(b64, "aGk="),
+      (e) => assert.fail(e.message),
+    );
+    store.getBase64ForTag(
+      "sevyn-image-store://absent",
+      () => assert.fail("unknown tag must error"),
+      (e) => assert.ok(e.message),
+    );
+    store.removeImageForTag(uri);
+    store.hasImageForTag(uri, (has) => assert.equal(has, false));
+  });
+  await checkAsync("ImageEditingManager crop error is callback, not throw", async () => {
+    const editing = registry.getEnforcing("ImageEditingManager");
+    const message = await new Promise((resolve) => {
+      editing.cropImage(
+        "data:image/png;base64,aGk=",
+        { offset: { x: 0, y: 0 }, size: { width: 1, height: 1 } },
+        () => resolve("unexpected-success"),
+        (e) => resolve(String(e)),
+      );
+    });
+    assert.ok(message !== "unexpected-success", message);
+  });
+  check("SegmentFetcher callbacks loud error, never throws/fakes", () => {
+    const fetcher = registry.getEnforcing("SegmentFetcher");
+    let err = null;
+    fetcher.fetchSegment(7, {}, (e) => {
+      err = e;
+    });
+    assert.equal(err && err.code, "ERR_SEVYNOS_UNSUPPORTED");
+  });
+
   console.log(`\n${passed} passed`);
 }
 

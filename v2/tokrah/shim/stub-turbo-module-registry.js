@@ -898,6 +898,468 @@ function makeAppStateModule() {
   });
 }
 
+// Eager-loud turbo specs (Tokrah build45 won't open, 2026-12-28):
+// vendored setup-env -> setUpPerformance() getEnforcing()s
+// NativePerformanceCxx BEFORE error handling installs, so a
+// loud-unsupported classification there is a silent startup death
+// for every Fabric bundle (build44 SourceCode, build45 this).
+// FileReaderModule / ImageStoreManager / ImageEditingManager /
+// SegmentFetcher are the same class (getEnforcing at import in
+// vendored Blob/Image/segment code) — provided for real here so
+// the next bundle does not whack-a-mole. No fake success: limits
+// are named in rn-inventory.js (performance event/longtask/
+// resource entries have no host source, segment fetch has no
+// segment server and errors via its callback, crop is PNG-only).
+const perfState = {
+  origin: Date.now(),
+  lastNow: 0,
+  entries: [],
+  observers: new Set(),
+};
+function perfNow() {
+  const elapsed = Date.now() - perfState.origin;
+  if (elapsed > perfState.lastNow) perfState.lastNow = elapsed;
+  return perfState.lastNow;
+}
+function perfNotify(entry) {
+  for (const observer of perfState.observers) {
+    if (!observer.types.has(entry.entryType)) continue;
+    if (observer.durationThreshold != null && entry.duration < observer.durationThreshold)
+      continue;
+    if (observer.queue.length >= 1000) {
+      observer.dropped++;
+      continue;
+    }
+    observer.queue.push(entry);
+    if (!observer.scheduled) {
+      observer.scheduled = true;
+      setTimeout(() => {
+        observer.scheduled = false;
+        if (observer.queue.length > 0 && perfState.observers.has(observer)) {
+          try {
+            observer.callback();
+          } catch (e) {
+            setTimeout(() => {
+              throw e;
+            }, 0);
+          }
+        }
+      }, 0);
+    }
+  }
+}
+function perfAddEntry(entry) {
+  perfState.entries.push(entry);
+  if (perfState.entries.length > 1000) perfState.entries.shift();
+  perfNotify(entry);
+}
+let performanceModule = null;
+function makePerformanceModule() {
+  const sorted = (list) => list.slice().sort((a, b) => a.startTime - b.startTime);
+  return p1Special({
+    now: perfNow,
+    timeOrigin: () => perfState.origin,
+    reportMark: (name, startTime) =>
+      perfAddEntry({
+        name: String(name),
+        entryType: 1,
+        startTime: typeof startTime === "number" ? startTime : perfNow(),
+        duration: 0,
+      }),
+    reportMeasure: (name, startTime, duration) =>
+      perfAddEntry({
+        name: String(name),
+        entryType: 2,
+        startTime: typeof startTime === "number" ? startTime : perfNow(),
+        duration: typeof duration === "number" ? duration : 0,
+      }),
+    getMarkTime: (name) => {
+      for (let i = perfState.entries.length - 1; i >= 0; i--) {
+        const e = perfState.entries[i];
+        if (e.entryType === 1 && e.name === String(name)) return e.startTime;
+      }
+      return null;
+    },
+    clearMarks: (name) => {
+      perfState.entries = perfState.entries.filter(
+        (e) => e.entryType !== 1 || (name != null && e.name !== String(name)),
+      );
+    },
+    clearMeasures: (name) => {
+      perfState.entries = perfState.entries.filter(
+        (e) => e.entryType !== 2 || (name != null && e.name !== String(name)),
+      );
+    },
+    getEntries: () => sorted(perfState.entries),
+    getEntriesByName: (name, type) =>
+      sorted(
+        perfState.entries.filter(
+          (e) => e.name === String(name) && (type == null || e.entryType === type),
+        ),
+      ),
+    getEntriesByType: (type) =>
+      sorted(perfState.entries.filter((e) => e.entryType === type)),
+    getEventCounts: () => [],
+    getSimpleMemoryInfo: () => ({}),
+    getReactNativeStartupTiming: () => ({
+      startTime: 0,
+      initializeRuntimeStart: null,
+      executeJavaScriptBundleEntryPointStart: 0,
+      endTime: null,
+    }),
+    createObserver: (callback) => {
+      const observer = {
+        callback,
+        types: new Set(),
+        queue: [],
+        dropped: 0,
+        scheduled: false,
+        durationThreshold: null,
+      };
+      perfState.observers.add(observer);
+      return observer;
+    },
+    getDroppedEntriesCount: (observer) =>
+      observer && typeof observer.dropped === "number" ? observer.dropped : 0,
+    observe: (observer, options) => {
+      if (!observer || !perfState.observers.has(observer)) return;
+      const o = options || {};
+      const types = Array.isArray(o.entryTypes)
+        ? o.entryTypes
+        : o.type != null
+          ? [o.type]
+          : [];
+      for (const t of types) observer.types.add(t);
+      observer.durationThreshold =
+        typeof o.durationThreshold === "number" ? o.durationThreshold : null;
+      if (o.buffered) {
+        for (const e of sorted(perfState.entries)) {
+          if (
+            observer.types.has(e.entryType) &&
+            (observer.durationThreshold == null ||
+              e.duration >= observer.durationThreshold)
+          )
+            observer.queue.push(e);
+        }
+        if (observer.queue.length > 0 && !observer.scheduled) {
+          observer.scheduled = true;
+          setTimeout(() => {
+            observer.scheduled = false;
+            if (observer.queue.length > 0) observer.callback();
+          }, 0);
+        }
+      }
+    },
+    disconnect: (observer) => {
+      if (!observer) return;
+      observer.types.clear();
+      observer.queue = [];
+      perfState.observers.delete(observer);
+    },
+    takeRecords: (observer, sort) => {
+      if (!observer) return [];
+      const records = observer.queue;
+      observer.queue = [];
+      return sort ? sorted(records) : records;
+    },
+    // Only mark/measure have a real source here; claiming
+    // event/longtask/resource would fabricate entries.
+    getSupportedPerformanceEntryTypes: () => [1, 2],
+    clearEventCountsForTesting: () => {},
+    getConstants: () => ({}),
+  });
+}
+
+// Shared byte helpers for FileReader/ImageStore/ImageEditing.
+function bytesToBase64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += p1B64[a >> 2];
+    out += p1B64[((a & 3) << 4) | (b >> 4)];
+    out += i + 1 < bytes.length ? p1B64[((b & 15) << 2) | (c >> 6)] : "=";
+    out += i + 2 < bytes.length ? p1B64[c & 63] : "=";
+  }
+  return out;
+}
+function base64ToBytesValue(text) {
+  const clean = String(text).replace(/\s/g, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 === 1)
+    throw new Error("invalid base64 data");
+  const bytes = [];
+  let acc = 0;
+  let accBits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    if (clean[i] === "=") break;
+    acc = (acc << 6) | p1B64.indexOf(clean[i]);
+    accBits += 6;
+    if (accBits >= 8) {
+      accBits -= 8;
+      bytes.push((acc >> accBits) & 0xff);
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+function utf8EncodeValue(text) {
+  const bytes = [];
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i);
+    if (code < 0x80) bytes.push(code);
+    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+        bytes.push(
+          0xf0 | (code >> 18),
+          0x80 | ((code >> 12) & 0x3f),
+          0x80 | ((code >> 6) & 0x3f),
+          0x80 | (code & 0x3f),
+        );
+      } else bytes.push(0xef, 0xbf, 0xbd);
+    } else
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+  }
+  return Uint8Array.from(bytes);
+}
+function decodeBytesText(bytes, encoding) {
+  const enc = String(encoding || "utf-8").toLowerCase();
+  if (enc === "utf-16le" || enc === "utf-16" || enc === "ucs-2") {
+    let out = "";
+    for (let i = 0; i + 1 < bytes.length; i += 2)
+      out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    return out.replace(/^\uFEFF/, "");
+  }
+  if (enc === "utf-16be") {
+    let out = "";
+    for (let i = 0; i + 1 < bytes.length; i += 2)
+      out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
+    return out.replace(/^\uFEFF/, "");
+  }
+  if (enc === "iso-8859-1" || enc === "latin1" || enc === "ascii") {
+    let out = "";
+    for (const b of bytes) out += String.fromCharCode(b);
+    return out;
+  }
+  if (enc !== "utf-8" && enc !== "utf8")
+    throw p1Unsupported("FileReader encoding " + encoding);
+  let out = "";
+  for (let i = 0; i < bytes.length;) {
+    const a = bytes[i];
+    if (a < 0x80) {
+      out += String.fromCharCode(a);
+      i += 1;
+    } else if ((a & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+      out += String.fromCharCode(((a & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+      i += 2;
+    } else if ((a & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+      out += String.fromCharCode(
+        ((a & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f),
+      );
+      i += 3;
+    } else if ((a & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+      const code =
+        ((a & 0x07) << 18) |
+        ((bytes[i + 1] & 0x3f) << 12) |
+        ((bytes[i + 2] & 0x3f) << 6) |
+        (bytes[i + 3] & 0x3f);
+      const c = code - 0x10000;
+      out += String.fromCharCode(0xd800 + (c >> 10), 0xdc00 + (c & 0x3ff));
+      i += 4;
+    } else {
+      out += "\uFFFD";
+      i += 1;
+    }
+  }
+  return out.replace(/^\uFEFF/, "");
+}
+function blobDataBytes(data) {
+  // Vendored FileReader passes blob.data ({blobId,offset,size} for
+  // native blobs); env SevynBlob carries _bytes; fetch Blobs answer
+  // arrayBuffer(). Native blob store is absent on SevynOS
+  // (BlobModule optional-null), so a bare blobId cannot be read —
+  // reject loudly instead of returning empty text.
+  if (data == null) return Promise.reject(new TypeError("FileReader: no data"));
+  if (typeof data === "string") return Promise.resolve(utf8EncodeValue(data));
+  if (ArrayBuffer.isView(data))
+    return Promise.resolve(
+      new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice(),
+    );
+  if (data instanceof ArrayBuffer) return Promise.resolve(new Uint8Array(data).slice());
+  if (data._bytes && ArrayBuffer.isView(data._bytes))
+    return Promise.resolve(data._bytes.slice());
+  if (data.data && data.data !== data) return blobDataBytes(data.data);
+  if (typeof data.arrayBuffer === "function")
+    return Promise.resolve(data.arrayBuffer()).then((buf) =>
+      ArrayBuffer.isView(buf)
+        ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice()
+        : new Uint8Array(buf).slice(),
+    );
+  if (typeof data.text === "function")
+    return Promise.resolve(data.text()).then(utf8EncodeValue);
+  if (typeof data.base64 === "string")
+    return Promise.resolve(base64ToBytesValue(data.base64));
+  return Promise.reject(
+    p1Unsupported("FileReader native blobId data (no native blob store on SevynOS)"),
+  );
+}
+let fileReaderModule = null;
+function makeFileReaderModule() {
+  return p1Special({
+    readAsDataURL: (data) =>
+      blobDataBytes(data).then((bytes) => {
+        const type =
+          data && typeof data.type === "string" && data.type
+            ? data.type
+            : "application/octet-stream";
+        return "data:" + type + ";base64," + bytesToBase64(bytes);
+      }),
+    readAsText: (data, encoding) =>
+      blobDataBytes(data).then((bytes) => decodeBytesText(bytes, encoding)),
+    getConstants: () => ({}),
+  });
+}
+
+const imageStore = new Map();
+let imageStoreCounter = 0;
+let imageStoreModule = null;
+function makeImageStoreModule() {
+  return p1Special({
+    getConstants: () => ({}),
+    addImageFromBase64: (base64ImageData, successCallback, errorCallback) => {
+      try {
+        const bytes = base64ToBytesValue(base64ImageData);
+        const uri = "sevyn-image-store://" + ++imageStoreCounter;
+        imageStore.set(uri, bytesToBase64(bytes));
+        if (typeof successCallback === "function") successCallback(uri);
+      } catch (e) {
+        if (typeof errorCallback === "function") errorCallback({ message: e.message });
+      }
+    },
+    getBase64ForTag: (uri, successCallback, errorCallback) => {
+      const key = String(uri);
+      if (imageStore.has(key)) {
+        if (typeof successCallback === "function") successCallback(imageStore.get(key));
+        return;
+      }
+      const dataMatch = /^data:[^;,]*;base64,(.*)$/.exec(key);
+      if (dataMatch) {
+        if (typeof successCallback === "function") successCallback(dataMatch[1]);
+        return;
+      }
+      if (typeof errorCallback === "function")
+        errorCallback({ message: "No image stored for tag: " + key });
+    },
+    hasImageForTag: (uri, callback) => {
+      if (typeof callback === "function")
+        callback(imageStore.has(String(uri)) || /^data:/.test(String(uri)));
+    },
+    removeImageForTag: (uri) => {
+      imageStore.delete(String(uri));
+    },
+  });
+}
+
+let imageEditingModule = null;
+function makeImageEditingModule() {
+  const resolveBytes = (uri) => {
+    const key = String(uri);
+    if (imageStore.has(key))
+      return Promise.resolve(base64ToBytesValue(imageStore.get(key)));
+    const dataMatch = /^data:[^;,]*;base64,(.*)$/.exec(key);
+    if (dataMatch) return Promise.resolve(base64ToBytesValue(dataMatch[1]));
+    if (/^https?:\/\//i.test(key) && typeof fetch === "function")
+      return fetch(key)
+        .then((r) => {
+          if (!r.ok) throw new Error("fetch " + key + ": HTTP " + r.status);
+          return r.arrayBuffer();
+        })
+        .then((buf) => new Uint8Array(buf));
+    return Promise.reject(
+      p1Unsupported("ImageEditingManager uri " + key.split(":")[0] + ":"),
+    );
+  };
+  return p1Special({
+    getConstants: () => ({}),
+    cropImage: (uri, cropData, successCallback, errorCallback) => {
+      const fail = (e) => {
+        if (typeof errorCallback === "function")
+          errorCallback(e && e.message ? e.message : String(e));
+      };
+      resolveBytes(uri)
+        .then((bytes) => {
+          // PNG codec lives in stub-skia (pure JS, both copies);
+          // lazy require so registry load never pulls React.
+          let codec;
+          try {
+            codec = require("./stub-skia.js").__test;
+          } catch (e) {
+            throw p1Unsupported("ImageEditingManager PNG codec");
+          }
+          const decoded = codec.decodePng(bytes);
+          if (!decoded)
+            throw p1Unsupported(
+              "ImageEditingManager non-PNG or interlaced/16-bit PNG image",
+            );
+          const offset = (cropData && cropData.offset) || { x: 0, y: 0 };
+          const size = (cropData && cropData.size) || {
+            width: decoded.width,
+            height: decoded.height,
+          };
+          const x0 = Math.max(0, Math.min(decoded.width - 1, Math.round(offset.x || 0)));
+          const y0 = Math.max(0, Math.min(decoded.height - 1, Math.round(offset.y || 0)));
+          const w = Math.max(
+            1,
+            Math.min(decoded.width - x0, Math.round(size.width || decoded.width)),
+          );
+          const h = Math.max(
+            1,
+            Math.min(decoded.height - y0, Math.round(size.height || decoded.height)),
+          );
+          const display = cropData && cropData.displaySize;
+          const outW =
+            display && display.width ? Math.max(1, Math.round(display.width)) : w;
+          const outH =
+            display && display.height ? Math.max(1, Math.round(display.height)) : h;
+          const pixels = new Uint8Array(outW * outH * 4);
+          for (let y = 0; y < outH; y++) {
+            const sy = y0 + Math.min(h - 1, Math.floor((y * h) / outH));
+            for (let x = 0; x < outW; x++) {
+              const sx = x0 + Math.min(w - 1, Math.floor((x * w) / outW));
+              const src = (sy * decoded.width + sx) * 4;
+              const dst = (y * outW + x) * 4;
+              pixels.set(decoded.pixels.subarray(src, src + 4), dst);
+            }
+          }
+          const png = codec.pngEncode(pixels, outW, outH);
+          const outUri = "sevyn-image-store://" + ++imageStoreCounter;
+          imageStore.set(outUri, bytesToBase64(png));
+          if (typeof successCallback === "function") successCallback(outUri);
+        })
+        .catch(fail);
+    },
+  });
+}
+
+let segmentFetcherModule = null;
+function makeSegmentFetcherModule() {
+  // No segment server / split-bundle segments on SevynOS: the spec
+  // contract is callback(error), so importing must not throw and
+  // fetching must not fake success.
+  const fail = (segmentId, callback) => {
+    if (typeof callback === "function")
+      callback(p1Unsupported("SegmentFetcher segment " + segmentId), null);
+  };
+  return p1Special({
+    fetchSegment: (segmentId, options, callback) => fail(segmentId, callback),
+    getSegment: (segmentId, options, callback) => fail(segmentId, callback),
+    getConstants: () => ({}),
+  });
+}
+
 function specialModule(name) {
   // RN core Track 3 specs: DeviceInfo/NativeDeviceInfo,
   // PlatformConstants, Networking, UIManager, idle/microtask/
@@ -1011,6 +1473,26 @@ function specialModule(name) {
       dismissRedbox: () => {},
       getConstants: () => ({}),
     });
+  }
+  if (name === "NativePerformanceCxx") {
+    if (!performanceModule) performanceModule = makePerformanceModule();
+    return performanceModule;
+  }
+  if (name === "FileReaderModule") {
+    if (!fileReaderModule) fileReaderModule = makeFileReaderModule();
+    return fileReaderModule;
+  }
+  if (name === "ImageStoreManager") {
+    if (!imageStoreModule) imageStoreModule = makeImageStoreModule();
+    return imageStoreModule;
+  }
+  if (name === "ImageEditingManager") {
+    if (!imageEditingModule) imageEditingModule = makeImageEditingModule();
+    return imageEditingModule;
+  }
+  if (name === "SegmentFetcher") {
+    if (!segmentFetcherModule) segmentFetcherModule = makeSegmentFetcherModule();
+    return segmentFetcherModule;
   }
   const p3 = require("./rn-p3.js").specialTurboModule(name);
   if (p3) {
