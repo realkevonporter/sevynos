@@ -86,11 +86,41 @@ function makeRendererStub() {
       this.backHandler = fn;
     },
     setFocusChangeHandler() {},
+    a11yFocusTag: null,
+    a11yActivated: [],
     getAccessibilityTree() {
-      return [{ tag: 7, role: "button", label: "Go", focusable: true, children: [] }];
+      const node = (tag, role, label, extra) =>
+        Object.assign(
+          { tag, role, label, focusable: true, children: [], state: {} },
+          extra || {},
+          { focused: this.a11yFocusTag === tag },
+        );
+      return [
+        node(7, "button", "Go"),
+        node(8, "switch", "Wi-Fi", { state: { checked: true } }),
+        node(9, "button", "Delete", { state: { disabled: true } }),
+      ];
     },
     setAccessibilityFocus(tag) {
-      return tag === 7;
+      if (![7, 8, 9].includes(tag)) return false;
+      this.a11yFocusTag = tag;
+      return true;
+    },
+    getAccessibilityFocus() {
+      return this.getAccessibilityTree().find((n) => n.tag === this.a11yFocusTag) || null;
+    },
+    moveAccessibilityFocus(dir) {
+      const tags = [7, 8, 9];
+      let i = tags.indexOf(this.a11yFocusTag);
+      if (i < 0) i = dir < 0 ? 0 : -1;
+      const next = tags[(i + dir + tags.length) % tags.length];
+      this.setAccessibilityFocus(next);
+      return this.getAccessibilityFocus();
+    },
+    activateAccessibilityFocus() {
+      if (this.a11yFocusTag == null || this.a11yFocusTag === 9) return false;
+      this.a11yActivated.push(this.a11yFocusTag);
+      return true;
     },
     animateNextLayout(config, onEnd) {
       this.lastLayoutConfig = config;
@@ -130,6 +160,7 @@ async function runSuite(label, RN) {
 
   // ---- Host fixture
   const statusCalls = [];
+  const speakCalls = [];
   const notifyCalls = [];
   const rumbleCalls = [];
   let clipboard = "host-clip";
@@ -173,6 +204,9 @@ async function runSuite(label, RN) {
       closed = true;
       return true;
     },
+    speak(text) {
+      speakCalls.push(text);
+    },
     log() {},
   };
 
@@ -206,6 +240,32 @@ async function runSuite(label, RN) {
   const a11ySub = RN.AccessibilityInfo.addEventListener("screenReaderChanged", () => {});
   check(at("a11y subscription shape"), typeof a11ySub.remove === "function");
   a11ySub.remove();
+  const reader = RN.AccessibilityInfo.__sevynScreenReader;
+  check(
+    at("reader describes role/state"),
+    reader.describe(reader.nodes()[1]) === "Wi-Fi, switch, checked",
+  );
+  check(
+    at("reader first focuses + announces"),
+    reader.first().label === "Go" && speakCalls.includes("Go, button"),
+  );
+  check(at("reader next traverses"), reader.next().label === "Wi-Fi");
+  check(at("reader previous traverses back"), reader.previous().label === "Go");
+  check(
+    at("reader activate focused"),
+    reader.activate() === true && rendererStub.a11yActivated.includes(7),
+  );
+  check(
+    at("reader last + disabled cannot activate"),
+    reader.last().label === "Delete" && reader.activate() === false,
+  );
+  check(
+    at("reader readAll in order"),
+    reader.readAll().join("|") ===
+      "Go, button|Wi-Fi, switch, checked|Delete, button, disabled",
+  );
+  RN.AccessibilityInfo.sendAccessibilityEvent(8, "activate");
+  check(at("sendAccessibilityEvent activate"), rendererStub.a11yActivated.includes(8));
 
   // ---- Vibration via gamepad rumble
   RN.Vibration.vibrate(120);

@@ -11,9 +11,13 @@
 // that truth; an app that never declared it, or whose grant was
 // revoked, is denied and cannot re-grant itself.
 //
-// Honest limits: there is NO push service — push tokens reject
-// instead of resolving an empty string a caller might register with
-// a server. No notification channels (Android concept): channel
+// Push: getDevicePushTokenAsync registers with the on-device push
+// registry (`sevyn notify register`, Track P) and returns the real
+// per-app device token; delivery (`sevyn notify push --token`)
+// queues a `remote` event delivered to received listeners here.
+// Honest limit: no external Expo/APNs/FCM relay yet, so
+// getExpoPushTokenAsync still rejects loud. No notification
+// channels (Android concept): channel
 // creation resolves null. Off device (no host) the S1 behavior
 // stands: permissions denied, local timers only, repeating triggers
 // reject — nothing pretends a daemon answered.
@@ -48,7 +52,7 @@ function notificationFromEvent(ev) {
 
 function deliver(ev) {
   const notification = notificationFromEvent(ev);
-  if (ev.kind === "presented") {
+  if (ev.kind === "presented" || ev.kind === "remote") {
     if (handler && handler.handleNotification) {
       try {
         handler.handleNotification(notification);
@@ -284,9 +288,18 @@ module.exports = {
   getPermissionsAsync: getPermissions,
   requestPermissionsAsync: requestPermissions,
   getExpoPushTokenAsync: () =>
-    rejectUnsupported("expo-notifications.getExpoPushTokenAsync() (no push service)"),
-  getDevicePushTokenAsync: () =>
-    rejectUnsupported("expo-notifications.getDevicePushTokenAsync() (no push service)"),
+    rejectUnsupported(
+      "expo-notifications.getExpoPushTokenAsync() (no Expo push relay; use getDevicePushTokenAsync)",
+    ),
+  getDevicePushTokenAsync: () => {
+    if (!svc.hostPresent())
+      return rejectUnsupported(
+        "expo-notifications.getDevicePushTokenAsync() (no SevynOS host)",
+      );
+    return svc
+      .execJson("sevyn notify register --app " + svc.quote(svc.appId()))
+      .then((reply) => ({ type: "sevyn", data: reply.token }));
+  },
   setNotificationHandler: (h) => {
     handler = h;
   },

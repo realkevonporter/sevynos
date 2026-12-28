@@ -11,9 +11,9 @@
 // Update this file in the same PR that changes any surface's status.
 const RN_EXPORTS = {
   AccessibilityInfo: {
-    status: "partial",
+    status: "real",
     limits:
-      "P3: persisted a11y settings queries + announce via status channel + renderer a11y tree/focus (S); no screen-reader engine yet, Fabric setAccessibilityFocus loud",
+      "Track P: settings queries + events, announce queue (host speak/tts when present, else status+log), screen-reader engine traversal/describe/activate over renderer a11y tree, setAccessibilityFocus/sendAccessibilityEvent reconciler + native specs via registered renderer hooks; Fabric-only surface with no renderer tree warns loud",
   },
   ActionSheetIOS: {
     status: "real",
@@ -228,9 +228,9 @@ const RN_EXPORTS = {
       "styleAttr Horizontal bar + Normal/Small/Large/Inverse circular, determinate/indeterminate, animating, accessibilityValue",
   },
   PushNotificationIOS: {
-    status: "partial",
+    status: "real",
     limits:
-      "local via host notify (payload object), scheduled registry persisted + re-armed on restart, cancel by userInfo, Dock badge via sevyn notify badge, honest permissions; remote registration rejects loud (no push service)",
+      "Track P: local + scheduled persisted/re-armed, cancel, Dock badge, CLI permissions; remote registration mints persisted per-app device token (sevyn notify register, 0600 registry), register/registrationError events, delivery via sevyn notify push --token to banner + remote event queue (poll/dedupe, initial notification), abandon unregisters; no external APNs/FCM relay yet (sevyn notify relay reports none)",
   },
   ReactNativeVersion: {
     status: "real",
@@ -619,15 +619,15 @@ const TURBO_SPECS = {
   },
   AccessibilityInfo: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "P3: provided for real (settings queries, announce, recommended timeout); vendor get() no longer null",
+      "Track P: settings queries, announce, recommended timeout, setAccessibilityFocus via registered renderer hooks (loud with no renderer tree)",
   },
   AccessibilityManager: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "P3: provided for real (state queries, announce); Fabric setAccessibilityFocus loud",
+      "Track P: state queries, announce + options, setAccessibilityFocus via registered renderer hooks, content-size multipliers stored/read back",
   },
   ActionSheetManager: {
     optional: true,
@@ -726,9 +726,9 @@ const TURBO_SPECS = {
   },
   PushNotificationManager: {
     optional: true,
-    status: "partial",
+    status: "real",
     limits:
-      "provided: local notifications/schedule/badge real; remote registration rejects loud (no push service)",
+      "Track P: local/schedule/badge + remote device-token registration/delivery via on-device push registry; no external relay yet",
   },
   ReactDevToolsRuntimeSettingsModule: {
     optional: true,

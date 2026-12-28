@@ -766,10 +766,12 @@ static void print_usage(FILE *f)
             "                              notifications permission)\n"
             "  sevyn notify schedule|list|cancel|cancel-all|due|\n"
             "               presented|dismiss|dismiss-all|badge|badges|\n"
-            "               event|events|last-response|permission\n"
+            "               event|events|last-response|permission|\n"
+            "               register|unregister|push|relay\n"
             "                              notification daemon surface\n"
             "                              (persistent schedule, tray,\n"
-            "                              badge, response events)\n"
+            "                              badge, response events, on-\n"
+            "                              device push registry)\n"
             "  sevyn open <url>          open a URL: http(s) in the\n"
             "                              Browser, a registered app\n"
             "                              scheme in its app (deep link)\n"
@@ -24412,6 +24414,11 @@ static const char *notify_badges_path(void)
     return env_or("SEVYN_NOTIFY_BADGES_PATH",
                   "/data/.sevyn/notify-badges.json");
 }
+static const char *notify_push_path(void)
+{
+    return env_or("SEVYN_NOTIFY_PUSH_PATH",
+                  "/data/.sevyn/notify-push.jsonl");
+}
 
 /* Parse "--app <id>" style flags shared by the subverbs. Returns the
  * value or NULL. */
@@ -24937,9 +24944,9 @@ static int cmd_notify_event(int argc, char **argv)
     if (!app || !valid_app_id(app) || !kind || !id)
         return s4_error("notify event needs --app --kind --id");
     if (strcmp(kind, "presented") != 0 && strcmp(kind, "dismissed") != 0 &&
-        strcmp(kind, "response") != 0)
-        return s4_error("notify event kind must be presented, dismissed "
-                        "or response");
+        strcmp(kind, "response") != 0 && strcmp(kind, "remote") != 0)
+        return s4_error("notify event kind must be presented, dismissed, "
+                        "response or remote");
     char *e_kind = s4_json_escape(kind);
     char *e_id = s4_json_escape(id);
     char *e_ident = s4_json_escape(identifier ? identifier : id);
@@ -25015,6 +25022,181 @@ static int cmd_notify_last_response(int argc, char **argv, int clear)
     return 0;
 }
 
+
+/* --- on-device push registry -------------------------------------------
+ * Track P: remote-notification registration is real on this device.
+ * `register` mints (once, persisted) a per-app device token;
+ * `push --token` delivers to that app through the same inbox +
+ * statusd banner and per-app event queue as local notifications, so
+ * a registered app receives a `remote` event whether it is running
+ * or drains the queue on next start. The token is a bearer secret:
+ * the store is chmod 0600 and tokens are 24 urandom bytes.
+ * Honest boundary: there is no external APNs/FCM-style relay yet, so
+ * nothing off-device can reach this registry by itself — `relay`
+ * reports that plainly instead of pretending a cloud path exists.
+ * A future relay daemon would call `push --token` after verifying
+ * the sender; the on-device half it needs is this registry. */
+static int push_store_write(char **lines, int n)
+{
+    int rc = s4_write_lines(notify_push_path(), lines, n);
+    if (rc == 0)
+        chmod(notify_push_path(), 0600);
+    return rc;
+}
+static int cmd_notify_register(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify register needs --app <id>");
+    if (s4_permission_state(app, "notifications") != 2)
+        return s4_error("push registration refused: notifications "
+                        "permission not granted (not declared in the "
+                        "app manifest, or revoked in Settings Privacy)");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    for (int i = 0; i < n; i++) {
+        char *lapp = s4_json_str_field(lines[i], "app");
+        char *ltok = s4_json_str_field(lines[i], "token");
+        int mine = lapp && ltok && strcmp(lapp, app) == 0;
+        if (mine)
+            printf("{\"ok\":true,\"app\":\"%s\",\"token\":\"%s\","
+                   "\"relay\":\"none\",\"external\":false}\n", app, ltok);
+        free(lapp); free(ltok);
+        if (mine) { s4_free_lines(lines, n); return 0; }
+    }
+    unsigned char raw[24];
+    FILE *f = fopen("/dev/urandom", "r");
+    if (!f || fread(raw, 1, sizeof(raw), f) != sizeof(raw)) {
+        if (f) fclose(f);
+        s4_free_lines(lines, n);
+        return s4_error("push registration failed: no randomness source");
+    }
+    fclose(f);
+    char token[80];
+    int pos = snprintf(token, sizeof(token), "sevyn-push-v1.");
+    for (size_t i = 0; i < sizeof(raw); i++)
+        pos += snprintf(token + pos, sizeof(token) - (size_t)pos,
+                        "%02x", raw[i]);
+    char line[256];
+    snprintf(line, sizeof(line),
+             "{\"app\":\"%s\",\"token\":\"%s\",\"createdAt\":%lld}",
+             app, token, s4_now_ms());
+    char **grown = realloc(lines, sizeof(char *) * (size_t)(n + 1));
+    if (!grown) { s4_free_lines(lines, n); return s4_error("out of memory"); }
+    lines = grown;
+    lines[n] = strdup(line);
+    if (!lines[n]) { s4_free_lines(lines, n); return s4_error("out of memory"); }
+    int rc = push_store_write(lines, n + 1);
+    s4_free_lines(lines, n + 1);
+    if (rc != 0)
+        return s4_error("cannot write push registry");
+    printf("{\"ok\":true,\"app\":\"%s\",\"token\":\"%s\","
+           "\"relay\":\"none\",\"external\":false}\n", app, token);
+    return 0;
+}
+static int cmd_notify_unregister(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("notify unregister needs --app <id>");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    int kept = 0, removed = 0;
+    for (int i = 0; i < n; i++) {
+        char *lapp = s4_json_str_field(lines[i], "app");
+        int mine = lapp && strcmp(lapp, app) == 0;
+        free(lapp);
+        if (mine) { removed++; free(lines[i]); }
+        else lines[kept++] = lines[i];
+    }
+    int rc = push_store_write(lines, kept);
+    for (int i = 0; i < kept; i++) free(lines[i]);
+    free(lines);
+    if (rc != 0)
+        return s4_error("cannot write push registry");
+    printf("{\"ok\":true,\"app\":\"%s\",\"removed\":%d}\n", app, removed);
+    return 0;
+}
+static int cmd_notify_push(int argc, char **argv)
+{
+    const char *token = s4_flag(argc, argv, "--token");
+    const char *title = s4_flag(argc, argv, "--title");
+    const char *body = s4_flag(argc, argv, "--body");
+    const char *data_b64 = s4_flag(argc, argv, "--data-b64");
+    if (!token || !*token || !title || !*title)
+        return s4_error("notify push needs --token <t> --title <t>");
+    char **lines = NULL;
+    int n = s4_read_lines(notify_push_path(), &lines);
+    if (n < 0)
+        return s4_error("cannot read push registry");
+    char *app = NULL;
+    for (int i = 0; i < n && !app; i++) {
+        char *ltok = s4_json_str_field(lines[i], "token");
+        if (ltok && strcmp(ltok, token) == 0)
+            app = s4_json_str_field(lines[i], "app");
+        free(ltok);
+    }
+    s4_free_lines(lines, n);
+    if (!app || !valid_app_id(app)) {
+        free(app);
+        return s4_error("push delivery refused: unknown device token");
+    }
+    if (s4_permission_state(app, "notifications") != 2) {
+        free(app);
+        return s4_error("push delivery refused: notifications "
+                        "permission revoked for this app");
+    }
+    char post_id[64];
+    int post_rc = notify_post_inbox(app, title, body ? body : title,
+                                    NULL, NULL, 0, data_b64, NULL,
+                                    post_id, sizeof(post_id));
+    if (post_rc != 0) {
+        free(app);
+        return s4_error("push delivery failed: notification inbox "
+                        "unavailable (statusd unreachable?)");
+    }
+    /* Queue the remote event for the app (drained by its JS listener
+     * poll, or on next start). Same shape as cmd_notify_event. */
+    char *e_title = s4_json_escape(title);
+    char *e_body = s4_json_escape(body ? body : title);
+    char *e_data = s4_json_escape(data_b64 ? data_b64 : "");
+    size_t cap = strlen(e_title) + strlen(e_body) + strlen(e_data) + 192;
+    char *line = malloc(cap);
+    if (!line) {
+        free(e_title); free(e_body); free(e_data); free(app);
+        return s4_error("out of memory");
+    }
+    snprintf(line, cap,
+             "{\"kind\":\"remote\",\"id\":\"%s\",\"identifier\":\"%s\","
+             "\"title\":\"%s\",\"body\":\"%s\",\"dataB64\":\"%s\","
+             "\"ts\":%lld}",
+             post_id, post_id, e_title, e_body, e_data, s4_now_ms());
+    free(e_title); free(e_body); free(e_data);
+    char queue[512], last[512];
+    s4_event_paths(app, queue, sizeof(queue), last, sizeof(last));
+    int rc = s4_append_line(queue, line, 100);
+    free(line);
+    if (rc != 0) {
+        free(app);
+        return s4_error("push banner posted but event queue write failed");
+    }
+    printf("{\"ok\":true,\"app\":\"%s\",\"id\":\"%s\","
+           "\"delivered\":\"device\"}\n", app, post_id);
+    free(app);
+    return 0;
+}
+static int cmd_notify_relay(void)
+{
+    printf("{\"ok\":true,\"externalRelay\":false,\"relay\":\"none\","
+           "\"reason\":\"no APNs/FCM-style relay service yet; on-device "
+           "push registry delivers via sevyn notify push --token\"}\n");
+    return 0;
+}
+
 static int cmd_notify_subverb(int argc, char **argv)
 {
     const char *sub = argv[2];
@@ -25046,6 +25228,14 @@ static int cmd_notify_subverb(int argc, char **argv)
         return cmd_notify_last_response(argc, argv, 0);
     if (strcmp(sub, "clear-last-response") == 0)
         return cmd_notify_last_response(argc, argv, 1);
+    if (strcmp(sub, "register") == 0)
+        return cmd_notify_register(argc, argv);
+    if (strcmp(sub, "unregister") == 0)
+        return cmd_notify_unregister(argc, argv);
+    if (strcmp(sub, "push") == 0)
+        return cmd_notify_push(argc, argv);
+    if (strcmp(sub, "relay") == 0)
+        return cmd_notify_relay();
     if (strcmp(sub, "permission") == 0 || strcmp(sub, "request") == 0) {
         const char *app = s4_flag(argc, argv, "--app");
         if (!app || !valid_app_id(app))

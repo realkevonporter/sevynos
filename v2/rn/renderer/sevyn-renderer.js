@@ -2702,6 +2702,7 @@ function presentRoot() {
 
 // ------------------------------------------------------------------- focus
 let focusedInstance = null;
+let accessibilityFocusedInstance = null;
 
 // TextInput caret + selection state (gap unit 3, audit #9/#24). The
 // caret offset (character index into the value) lives on the instance;
@@ -3365,7 +3366,7 @@ function getAccessibilityTree() {
       },
       bounds: absoluteBox(inst),
       focusable,
-      focused: focusedInstance === inst,
+      focused: focusedInstance === inst || accessibilityFocusedInstance === inst,
       children,
     };
   }
@@ -3381,12 +3382,76 @@ function getAccessibilityTree() {
   }
   return roots;
 }
+function readableAccessibilityNodes() {
+  const out = [];
+  const walk = (nodes) => {
+    for (const node of nodes || []) {
+      const readable =
+        node.tag != null && (node.label || node.role !== "none" || node.focusable);
+      if (readable) out.push(node);
+      // A labelled interactive element groups its descendants (its
+      // Text child is the same stop, not a second one).
+      if (!(readable && node.label && (node.focusable || node.role !== "none")))
+        walk(node.children);
+    }
+  };
+  walk(getAccessibilityTree());
+  return out;
+}
 function setAccessibilityFocus(tag) {
   const inst = instancesByYogaId.get(tag);
-  if (!inst || !isFocusable(inst)) return false;
-  focusInstance(inst);
+  if (!inst || inst.hidden || isDisabled(inst)) return false;
+  const readable = readableAccessibilityNodes().some((n) => n.tag === tag);
+  if (!readable && !isFocusable(inst)) return false;
+  accessibilityFocusedInstance = inst;
+  if (isFocusable(inst)) focusInstance(inst);
+  else if (focusChangeHandler) {
+    try {
+      focusChangeHandler(inst, null);
+    } catch {}
+  }
   presentRoot();
   return true;
+}
+function getAccessibilityFocus() {
+  const tag = accessibilityFocusedInstance && accessibilityFocusedInstance.yogaId;
+  if (tag == null) return null;
+  return readableAccessibilityNodes().find((n) => n.tag === tag) || null;
+}
+function moveAccessibilityFocus(dir) {
+  const nodes = readableAccessibilityNodes();
+  if (nodes.length === 0) return null;
+  const currentTag = accessibilityFocusedInstance && accessibilityFocusedInstance.yogaId;
+  let i = nodes.findIndex((n) => n.tag === currentTag);
+  if (i < 0) i = dir < 0 ? 0 : -1;
+  const next = nodes[(i + (dir < 0 ? -1 : 1) + nodes.length) % nodes.length];
+  return setAccessibilityFocus(next.tag) ? getAccessibilityFocus() : null;
+}
+function activateAccessibilityFocus() {
+  const inst = accessibilityFocusedInstance || focusedInstance;
+  if (!inst || isDisabled(inst)) return false;
+  const props = inst.props || {};
+  try {
+    if (typeof props.onAccessibilityTap === "function") {
+      props.onAccessibilityTap({ nativeEvent: { target: inst.yogaId } });
+      return true;
+    }
+    if (
+      Array.isArray(props.accessibilityActions) &&
+      props.accessibilityActions.some((a) => a && a.name === "activate") &&
+      typeof props.onAccessibilityAction === "function"
+    ) {
+      props.onAccessibilityAction({
+        nativeEvent: { actionName: "activate", target: inst.yogaId },
+      });
+      return true;
+    }
+    if (typeof props.onPress === "function") {
+      props.onPress({ nativeEvent: { target: inst.yogaId } });
+      return true;
+    }
+  } catch {}
+  return false;
 }
 function measureInstance(inst, callback) {
   if (!inst || typeof callback !== "function") return false;
@@ -6292,6 +6357,9 @@ module.exports = {
   setFocusChangeHandler,
   getAccessibilityTree,
   setAccessibilityFocus,
+  getAccessibilityFocus,
+  moveAccessibilityFocus,
+  activateAccessibilityFocus,
   animateNextLayout,
   dispatchCommand,
   measureInstance,

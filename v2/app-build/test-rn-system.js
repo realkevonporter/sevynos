@@ -98,6 +98,20 @@ function makeHost() {
         return "0\n" + encode(host.pendingAnswer) + "\n";
       }
       if (command.startsWith("sevyn settings get")) return "0\nmode=dark\n";
+      if (command.startsWith("sevyn notify register"))
+        return '0\n{"ok":true,"app":"test-app","token":"sevyn-push-v1.abc","relay":"none","external":false}\n';
+      if (command.startsWith("sevyn notify request"))
+        return '0\n{"ok":true,"granted":true}\n';
+      if (command.startsWith("sevyn notify events"))
+        return (
+          '0\n{"ok":true,"events":[{"kind":"remote","id":"n_9",' +
+          '"identifier":"n_9","title":"Remote","body":"hello",' +
+          '"dataB64":"' +
+          encode({ room: "42" }) +
+          '","ts":1}]}\n'
+        );
+      if (command.startsWith("sevyn notify unregister"))
+        return '0\n{"ok":true,"removed":1}\n';
       return "0\n{}\n";
     },
   };
@@ -274,6 +288,46 @@ async function completeSuite(label, path) {
   });
   check(at("Push badge persisted"), badge === 4);
   c3.PushNotificationIOS.cancelAllLocalNotifications();
+  // Push remote: registration token + register event + delivery poll
+  const pushEvents = [];
+  c.PushNotificationIOS.addEventListener("register", (t) =>
+    pushEvents.push(["register", t]),
+  );
+  const notes = [];
+  const noteSub = c.PushNotificationIOS.addEventListener("notification", (n) =>
+    notes.push(n),
+  );
+  const token = await c.PushNotificationIOS.registerForRemoteNotifications();
+  check(at("Push remote token registered"), token === "sevyn-push-v1.abc");
+  check(
+    at("Push register event fired"),
+    pushEvents.length === 1 && pushEvents[0][1] === token,
+  );
+  await sleep(20);
+  check(
+    at("Push remote notification delivered with data"),
+    notes.length === 1 &&
+      notes[0].alertTitle === "Remote" &&
+      notes[0].userInfo.room === "42" &&
+      notes[0].remote === true,
+  );
+  const again = await c.PushNotificationIOS.__sevynPollRemote();
+  check(at("Push remote deduped on re-poll"), again.length === 0 && notes.length === 1);
+  const initial = await c.PushNotificationIOS.getInitialNotification();
+  check(
+    at("Push initial notification from queue"),
+    initial && initial.identifier === "n_9",
+  );
+  const remotePerms = await c.PushNotificationIOS.requestPermissions();
+  check(at("Push permissions via CLI"), remotePerms.alert === true);
+  noteSub.remove();
+  c.PushNotificationIOS.abandonPermissions();
+  await sleep(20);
+  check(
+    at("Push abandon unregisters"),
+    c.PushNotificationIOS.__sevynPushToken() === null &&
+      host.execCalls.some((cmd) => cmd.startsWith("sevyn notify unregister")),
+  );
 }
 
 async function main() {
@@ -300,9 +354,10 @@ async function main() {
     "registry: Push local notify payload",
     host.notifyCalls[host.notifyCalls.length - 1].title === "T",
   );
-  await assert.rejects(() => push.registerForRemoteNotifications(), /UNSUPPORTED/);
-  passed++;
-  console.log("ok - registry: Push remote rejects loud");
+  check(
+    "registry: Push remote registration returns device token",
+    (await push.registerForRemoteNotifications()) === "sevyn-push-v1.abc",
+  );
 
   console.log(passed + " passed — RN system modules");
 }

@@ -152,6 +152,7 @@ def main():
         "SEVYN_NOTIFY_SCHEDULE_PATH": str(data / "schedule.jsonl"),
         "SEVYN_NOTIFY_EVENTS_DIR": str(data / "events"),
         "SEVYN_NOTIFY_BADGES_PATH": str(data / "badges.json"),
+        "SEVYN_NOTIFY_PUSH_PATH": str(data / "push.jsonl"),
         "SEVYN_NOTIFICATIONS_PATH": str(data / "notifications.json"),
         "SEVYN_DEEPLINK_DIR": str(data / "deeplinks"),
         "SEVYN_PERMISSIONS_PATH": str(data / "permissions.json"),
@@ -313,6 +314,49 @@ def main():
     run_json("notify", "clear-last-response", "--app", "tokrah")
     rc, out = run_json("notify", "last-response", "--app", "tokrah")
     check("last-response cleared", out.get("response") is None, str(out))
+
+    # --- on-device push registry (Track P) ----------------------------
+    rc, out = run_json("notify", "register", "--app", "plain")
+    check("push register refused without permission",
+          rc != 0 and out.get("ok") is False, str(out))
+    rc, out = run_json("notify", "register", "--app", "tokrah")
+    token = out.get("token") or ""
+    check("push register mints device token",
+          rc == 0 and token.startswith("sevyn-push-v1.")
+          and len(token) == len("sevyn-push-v1.") + 48
+          and out.get("external") is False, str(out))
+    rc, out2 = run_json("notify", "register", "--app", "tokrah")
+    check("push register idempotent", out2.get("token") == token, str(out2))
+    check("push store is 0600",
+          oct((data / "push.jsonl").stat().st_mode)[-3:] == "600")
+    rc, out = run_json("notify", "relay")
+    check("relay boundary honest", out.get("externalRelay") is False, str(out))
+    rc, out = run_json("notify", "push", "--token", "sevyn-push-v1.dead",
+                       "--title", "Nope")
+    check("push unknown token refused", rc != 0, str(out))
+    inbox_before = len(list((data / "inbox").glob("*.json")))
+    rc, out = run_json("notify", "push", "--token", token,
+                       "--title", "Remote hi", "--body", "from push",
+                       "--data-b64", "eyJ4IjoyfQ==")
+    check("push delivers to device",
+          rc == 0 and out.get("app") == "tokrah"
+          and out.get("delivered") == "device", str(out))
+    check("push banner landed in inbox",
+          len(list((data / "inbox").glob("*.json"))) == inbox_before + 1)
+    rc, out = run_json("notify", "events", "--app", "tokrah")
+    check("push remote event queued for app",
+          len(out.get("events", [])) == 1
+          and out["events"][0]["kind"] == "remote"
+          and out["events"][0]["title"] == "Remote hi"
+          and out["events"][0]["dataB64"] == "eyJ4IjoyfQ==", str(out))
+    run("perm", "set", "tokrah", "notifications", "0")
+    rc, out = run_json("notify", "push", "--token", token, "--title", "Blocked")
+    check("push refused when permission revoked", rc != 0, str(out))
+    run("perm", "set", "tokrah", "notifications", "1")
+    rc, out = run_json("notify", "unregister", "--app", "tokrah")
+    check("push unregister removes token", out.get("removed") == 1, str(out))
+    rc, out = run_json("notify", "push", "--token", token, "--title", "Gone")
+    check("push after unregister refused", rc != 0, str(out))
 
     # --- deep links ---------------------------------------------------
     rc, out = run_json("open", "can", "tokrah://chat/42")
