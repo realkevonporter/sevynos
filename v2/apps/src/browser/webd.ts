@@ -202,6 +202,15 @@ export function chooseEngine(
 
 export class CliWebdClient implements WebdClient {
   readonly engine = "wpe" as const;
+  // Tab ownership: this window only ever sees/creates tabs for
+  // its own app id ("browser" or pwa-*). Without it every PWA
+  // window adopted the daemon's one global active tab, so
+  // opening Facebook repointed YouTube and Office at facebook.com
+  // (GF65 2026-12-29).
+  private readonly owner: string;
+  constructor(owner: string = "browser") {
+    this.owner = owner;
+  }
   async status() {
     const { code, data } = await verb<{ version: string; drm: string }>(["status"]);
     return {
@@ -211,11 +220,21 @@ export class CliWebdClient implements WebdClient {
     };
   }
   async tabs() {
-    const { data } = await verb<{ tabs: TabState[]; activeId: string | null }>(["tabs"]);
+    const { data } = await verb<{ tabs: TabState[]; activeId: string | null }>([
+      "tabs",
+      "--owner",
+      this.owner,
+    ]);
     return data ?? { tabs: [], activeId: null };
   }
   async openTab(url: string, opts?: { private?: boolean }) {
-    const args = ["open-tab", ...(opts?.private ? ["--private"] : []), url];
+    const args = [
+      "open-tab",
+      ...(opts?.private ? ["--private"] : []),
+      "--owner",
+      this.owner,
+      url,
+    ];
     const { data } = await verb<{ tab: TabState }>(args);
     if (!data) throw new Error("could not open tab");
     return data.tab;
@@ -396,6 +415,8 @@ export class CliWebdClient implements WebdClient {
   async fileChoosers() {
     const { data } = await verb<{ requests: FileChooserRequest[] }>([
       "file-chooser",
+      "--owner",
+      this.owner,
     ]);
     return data?.requests ?? [];
   }

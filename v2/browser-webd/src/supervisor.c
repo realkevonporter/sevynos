@@ -48,6 +48,8 @@
 
 typedef struct {
     char *id;
+    char *owner;              /* app id owning this tab: "browser" or pwa-* */
+    bool active;              /* active within its owner only */
     Json *state;              /* TabState, contract shape */
     pid_t pid;                /* -1 when crashed/closed */
     int fd;                   /* child socketpair, -1 when crashed */
@@ -97,7 +99,6 @@ static Store *g_store;
 static char *g_state_dir;
 static Tab *g_tabs[MAX_TABS];
 static int g_n_tabs;
-static char *g_active_id;
 static Client g_clients[MAX_CLIENTS];
 static int g_n_clients;
 static FrameRecord *g_frames;
@@ -210,6 +211,47 @@ static Tab *find_tab(const char *id)
     return NULL;
 }
 
+/* Per-app tab ownership (GF65 2026-12-29): Browser and every
+ * PWA window share this daemon, but never each other's tabs.
+ * A tab belongs to exactly one owner app id ("browser" or a
+ * pwa-* id); listing, active-tab selection and file choosers
+ * are scoped to the owner. Cookies/profile stay shared — that
+ * is what makes Office sign-in persist across windows — but
+ * navigation state must never leak between windows: opening
+ * Facebook used to repoint the YouTube and Office windows at
+ * facebook.com because every window adopted the one global
+ * active tab. */
+static bool owner_valid(const char *owner)
+{
+    if (!owner || !*owner || strlen(owner) > 128)
+        return false;
+    for (const char *q = owner; *q; q++)
+        if (!((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') ||
+              *q == '-' || *q == '.'))
+            return false;
+    return true;
+}
+
+static Tab *active_tab_for(const char *owner)
+{
+    Tab *last = NULL;
+    for (int i = 0; i < g_n_tabs; i++) {
+        if (owner && strcmp(g_tabs[i]->owner, owner) != 0)
+            continue;
+        last = g_tabs[i];
+        if (g_tabs[i]->active)
+            return g_tabs[i];
+    }
+    return last;
+}
+
+static void set_active_tab(Tab *tab)
+{
+    for (int i = 0; i < g_n_tabs; i++)
+        if (strcmp(g_tabs[i]->owner, tab->owner) == 0)
+            g_tabs[i]->active = g_tabs[i] == tab;
+}
+
 static bool tab_send(Tab *tab, Json *cmd)   /* takes ownership */
 {
     bool ok = false;
@@ -267,12 +309,32 @@ static Json *chooser_request_json(const PendingChooser *chooser)
     return r;
 }
 
-static Json *chooser_requests_json(void)
+static Json *chooser_requests_json(const char *owner)
 {
     Json *requests = json_new_arr();
-    for (int i = 0; i < g_n_choosers; i++)
+    for (int i = 0; i < g_n_choosers; i++) {
+        if (owner && strcmp(g_choosers[i].tab->owner, owner) != 0)
+            continue;
         json_arr_push(requests, chooser_request_json(&g_choosers[i]));
+    }
     return requests;
+}
+
+static const char *arg_str(Json *args, int i);
+
+/* Parse an optional trailing --owner <app-id> pair. Returns the
+ * owner (default "browser" when absent and defaulted), or NULL
+ * on a malformed/invalid pair. */
+static const char *parse_owner_arg(Json *args, bool default_browser)
+{
+    for (size_t i = 0; args && i < args->len; i++) {
+        const char *a = arg_str(args, (int)i);
+        if (a && strcmp(a, "--owner") == 0) {
+            const char *owner = arg_str(args, (int)i + 1);
+            return owner_valid(owner) ? owner : NULL;
+        }
+    }
+    return default_browser ? "browser" : NULL;
 }
 
 static int find_chooser(const char *id)
@@ -318,10 +380,12 @@ static void clear_choosers_for_tab(Tab *tab)
     }
 }
 
-static Json *default_tab_state(const char *id, const char *url, bool is_private)
+static Json *default_tab_state(const char *id, const char *url, bool is_private,
+                               const char *owner)
 {
     Json *s = json_new_obj();
     json_obj_set(s, "id", json_new_str(id));
+    json_obj_set(s, "owner", json_new_str(owner));
     json_obj_set(s, "url", json_new_str(url));
     char *host = webd_host_of(url);
     const char *title = webd_is_blank_url(url)
@@ -700,7 +764,8 @@ static bool url_acceptable(const char *url);
  * open-tab verb and popup requests (window.open / target=_blank
  * from a page — OAuth popups must land somewhere real). Returns
  * NULL at the tab cap. Caller validates the URL. */
-static Tab *create_tab(const char *url, bool is_private, int width, int height)
+static Tab *create_tab(const char *url, bool is_private, int width, int height,
+                       const char *owner)
 {
     if (g_n_tabs >= MAX_TABS)
         return NULL;
@@ -708,6 +773,7 @@ static Tab *create_tab(const char *url, bool is_private, int width, int height)
     char id[32];
     snprintf(id, sizeof(id), "tab-%lu", ++g_tab_seq);
     tab->id = strdup(id);
+    tab->owner = strdup(owner ? owner : "browser");
     tab->is_private = is_private;
     tab->width = width > 0 ? width : 1280;
     tab->height = height > 0 ? height : 800;
@@ -715,10 +781,9 @@ static Tab *create_tab(const char *url, bool is_private, int width, int height)
     tab->fd = -1;
     tab->err_fd = -1;
     tab->pid = -1;
-    tab->state = default_tab_state(id, url, is_private);
+    tab->state = default_tab_state(id, url, is_private, tab->owner);
     g_tabs[g_n_tabs++] = tab;
-    free(g_active_id);
-    g_active_id = strdup(id);
+    set_active_tab(tab);
     if (!spawn_tab_process(tab)) {
         mark_tab_crashed(tab, "could not start tab process");
     } else if (!webd_is_blank_url(url)) {
@@ -757,6 +822,7 @@ static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
         if (state && state->type == JSON_OBJ) {
             /* Trust the child's page fields, never its identity. */
             json_obj_set(state, "id", json_new_str(tab->id));
+            json_obj_set(state, "owner", json_new_str(tab->owner));
             json_obj_set(state, "private", json_new_bool(tab->is_private));
             Json *old = tab->state;
             tab->state = json_clone(state);
@@ -883,7 +949,8 @@ static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
                     strcmp(last_opener, tab->id) == 0 &&
                     strcmp(last_url, url) == 0 && now_ms - last_ms < 1500;
         if (!dupe && url_acceptable(url) && !webd_is_blank_url(url)) {
-            Tab *popup = create_tab(url, tab->is_private, tab->width, tab->height);
+            Tab *popup = create_tab(url, tab->is_private, tab->width, tab->height,
+                                    tab->owner);
             if (popup)
                 log_msg("tab %s popup -> %s private=%d", tab->id, popup->id,
                         tab->is_private);
@@ -1066,13 +1133,28 @@ static Reply dispatch(const char *verb, Json *args)
         return reply_ok(r);
     }
     if (strcmp(verb, "tabs") == 0) {
+        /* --owner scopes the list + activeId to one app window;
+         * without it, every tab (CLI/diagnostics back-compat). */
+        bool scoped = false;
+        for (size_t i = 0; args && i < args->len; i++) {
+            const char *a = arg_str(args, (int)i);
+            if (a && strcmp(a, "--owner") == 0)
+                scoped = true;
+        }
+        const char *owner = parse_owner_arg(args, false);
+        if (scoped && !owner)
+            return reply_err(2, "usage: tabs [--owner <app-id>]");
         Json *r = json_new_obj();
         Json *tabs = json_new_arr();
-        for (int i = 0; i < g_n_tabs; i++)
+        for (int i = 0; i < g_n_tabs; i++) {
+            if (scoped && strcmp(g_tabs[i]->owner, owner) != 0)
+                continue;
             json_arr_push(tabs, tab_state_clone(g_tabs[i]));
+        }
         json_obj_set(r, "tabs", tabs);
+        Tab *active = active_tab_for(scoped ? owner : NULL);
         json_obj_set(r, "activeId",
-                     g_active_id ? json_new_str(g_active_id) : json_new_null());
+                     active ? json_new_str(active->id) : json_new_null());
         return reply_ok(r);
     }
     if (strcmp(verb, "open-tab") == 0) {
@@ -1081,15 +1163,22 @@ static Reply dispatch(const char *verb, Json *args)
         for (size_t i = 0; args && i < args->len; i++) {
             const char *a = arg_str(args, (int)i);
             if (!a)
-                return reply_err(2, "usage: open-tab [--private] <url>");
+                return reply_err(2, "usage: open-tab [--private] "
+                                    "[--owner <app-id>] <url>");
             if (strcmp(a, "--private") == 0)
                 is_private = true;
+            else if (strcmp(a, "--owner") == 0)
+                i++;            /* value consumed by parse below */
             else
                 url = a;
         }
+        const char *owner = parse_owner_arg(args, true);
+        if (!owner)
+            return reply_err(2, "usage: open-tab [--private] "
+                                "[--owner <app-id>] <url>");
         if (!url_acceptable(url))
             return reply_err(1, "bad-url");
-        Tab *tab = create_tab(url, is_private, 1280, 800);
+        Tab *tab = create_tab(url, is_private, 1280, 800, owner);
         if (!tab)
             return reply_err(1, "too-many-tabs");
         Json *r = json_new_obj();
@@ -1124,8 +1213,9 @@ static Reply dispatch(const char *verb, Json *args)
      * validation (absolute, existing regular file, cap 32) happens
      * in the tab process that hands them to WebKit. */
     if (strcmp(verb, "file-chooser") == 0) {
+        const char *owner = parse_owner_arg(args, false);
         Json *r = json_new_obj();
-        json_obj_set(r, "requests", chooser_requests_json());
+        json_obj_set(r, "requests", chooser_requests_json(owner));
         return reply_ok(r);
     }
     if (strcmp(verb, "file-chooser-resolve") == 0) {
@@ -1158,7 +1248,8 @@ static Reply dispatch(const char *verb, Json *args)
         json_obj_set(cmd, "files", files);   /* takes ownership */
         tab_send(owner, cmd);
         Json *r = json_new_obj();
-        json_obj_set(r, "requests", chooser_requests_json());
+        json_obj_set(r, "requests",
+                     chooser_requests_json(owner->owner));
         return reply_ok(r);
     }
 
@@ -1203,28 +1294,29 @@ static Reply dispatch(const char *verb, Json *args)
                     g_n_tabs--;
                     break;
                 }
-            if (g_active_id && strcmp(g_active_id, id) == 0) {
-                free(g_active_id);
-                g_active_id = g_n_tabs ? strdup(g_tabs[g_n_tabs - 1]->id) : NULL;
+            if (tab->active) {
+                Tab *next = active_tab_for(tab->owner);
+                if (next)
+                    set_active_tab(next);
             }
             Json *r = json_new_obj();
             json_obj_set(r, "closed", json_new_str(id));
             json_free(tab->state);
             free(tab->err_buf);
+            free(tab->owner);
             free(tab->id);
             free(tab);
             return reply_ok(r);
         }
         if (strcmp(verb, "activate") == 0) {
-            Tab *old = find_tab(g_active_id);
+            Tab *old = active_tab_for(tab->owner);
             if (old && old != tab) {
                 Json *cmd = json_new_obj();
                 json_obj_set(cmd, "cmd", json_new_str("focus"));
                 json_obj_set(cmd, "focused", json_new_bool(false));
                 tab_send(old, cmd);
             }
-            free(g_active_id);
-            g_active_id = strdup(id);
+            set_active_tab(tab);
             Json *cmd = json_new_obj();
             json_obj_set(cmd, "cmd", json_new_str("focus"));
             json_obj_set(cmd, "focused", json_new_bool(true));

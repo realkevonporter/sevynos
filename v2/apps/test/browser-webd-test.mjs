@@ -171,7 +171,7 @@ await checkAsync("fileChoosers parses pending requests", async () => {
     '0\n{"requests":[{"id":"fc-1","tabId":"tab-1","host":"www.office.com","multiple":false,"accept":[".docx"]}]}',
   ]);
   const pending = await new CliWebdClient().fileChoosers();
-  assert.equal(calls[0], 'sevyn web "file-chooser"');
+  assert.equal(calls[0], 'sevyn web "file-chooser" "--owner" "browser"');
   assert.deepEqual(pending, [
     {
       id: "fc-1",
@@ -181,6 +181,24 @@ await checkAsync("fileChoosers parses pending requests", async () => {
       accept: [".docx"],
     },
   ]);
+});
+await checkAsync("tabs/openTab are owner-scoped per app window", async () => {
+  const calls = stubExec([
+    '0\n{"tabs":[],"activeId":null}',
+    '0\n{"tab":{"id":"tab-9","owner":"pwa-youtube-test","url":"https://www.youtube.com/","title":"YouTube","private":false,"loading":true,"progress":0,"canGoBack":false,"canGoForward":false,"zoom":1,"readerAvailable":false,"pwaInstallable":false,"trackersBlocked":0}}',
+  ]);
+  const client = new CliWebdClient("pwa-youtube-test");
+  await client.tabs();
+  assert.equal(
+    calls[0],
+    'sevyn web "tabs" "--owner" "pwa-youtube-test"',
+  );
+  const tab = await client.openTab("https://www.youtube.com/");
+  assert.equal(
+    calls[1],
+    'sevyn web "open-tab" "--owner" "pwa-youtube-test" "https://www.youtube.com/"',
+  );
+  assert.equal(tab.owner, "pwa-youtube-test");
 });
 await checkAsync("resolveFileChooser sends JSON paths, returns remaining", async () => {
   const calls = stubExec(['0\n{"requests":[]}']);

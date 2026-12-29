@@ -3,6 +3,8 @@
 
 export interface TabState {
   id: string;
+  /** App window owning this tab: "browser" or a pwa-* id. */
+  owner?: string;
   url: string;
   title: string;
   private: boolean;

@@ -583,12 +583,19 @@ export function Browser(): React.ReactElement {
     active: number;
   } | null>(null);
   // A PWA window (Add to Dock) is this same Browser bundle under a
-  // pwa-* app id: standalone means no sidebar by default and no
-  // nested Add to Dock; navigation chrome stays for safety.
-  const isPwaWindow =
+  // pwa-* app id: standalone means its own tabs (owner-scoped in
+  // webd — never another window's), no sidebar, no nested Add to
+  // Dock, and no Browser chrome at all: no address pill, no tab
+  // strip, no status bar. The window title/icon are the app's
+  // own (shell titlebar); the page fills the window like a native
+  // app (Kevon, GF65 2026-12-29).
+  const ownerId =
     typeof Sevyn !== "undefined" &&
     typeof Sevyn.appId === "string" &&
-    Sevyn.appId.startsWith("pwa-");
+    Sevyn.appId !== ""
+      ? Sevyn.appId
+      : "browser";
+  const isPwaWindow = ownerId.startsWith("pwa-");
   const [sidebar, setSidebar] = React.useState(!isPwaWindow);
   const findSeqRef = React.useRef(0);
   // A launch path delivered before the engine/tab is ready
@@ -640,7 +647,7 @@ export function Browser(): React.ReactElement {
   // daemon in production is an honest error, never a fake page.
   const boot = React.useCallback(async () => {
     setEngine("starting");
-    const cli = new CliWebdClient();
+    const cli = new CliWebdClient(ownerId);
     let running = false;
     for (let attempt = 0; attempt < 20 && !running; attempt++) {
       const st = await cli
@@ -662,14 +669,15 @@ export function Browser(): React.ReactElement {
       setEngine("down");
       return;
     }
-    const client: WebdClient = choice === "wpe" ? cli : new MockWebd();
+    const client: WebdClient =
+      choice === "wpe" ? cli : new MockWebd(ownerId);
     clientRef.current = client;
     setEngine(client.engine);
     const existing = await client.tabs();
     if (existing.tabs.length === 0) await client.openTab("sevyn://start");
     await syncTabs(client);
     await refreshChrome(client);
-  }, [refreshChrome, syncTabs]);
+  }, [refreshChrome, syncTabs, ownerId]);
 
   React.useEffect(() => {
     void boot();
@@ -1730,6 +1738,32 @@ export function Browser(): React.ReactElement {
     return (
       <View style={{ flex: 1, backgroundColor: "#000000" }}>
         {pageSurface}
+        {chooserSheet}
+      </View>
+    );
+  }
+
+  if (isPwaWindow) {
+    return (
+      <View style={{ flex: 1, backgroundColor: p.page }}>
+        {showStart && !reader ? startPage : pageSurface}
+        {notice ? (
+          <View
+            style={{
+              position: "absolute",
+              bottom: 18,
+              alignSelf: "center",
+              backgroundColor: p.card,
+              borderColor: p.border,
+              borderWidth: 1,
+              borderRadius: 10,
+              paddingHorizontal: 14,
+              paddingVertical: 8,
+            }}
+          >
+            <Text style={{ fontSize: 13, color: p.textPrimary }}>{notice}</Text>
+          </View>
+        ) : null}
         {chooserSheet}
       </View>
     );
