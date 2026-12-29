@@ -166,6 +166,10 @@
 #define DEFAULT_RUN_DIR "/run/sevyn/apps"
 #define DEFAULT_NATIVE_BIN_DIR "/usr/local/bin"
 #define REGISTRY_NAME "registry.json"
+/* Previous registry bytes, written before every registry_save
+ * replace. registry_load falls back to it when registry.json is
+ * missing, so a lost registry heals instead of seeding empty. */
+#define REGISTRY_BAK_NAME "registry.json.bak"
 #define REMOVED_STOCK_NAME "removed-stock.json"
 
 /* Written by init when the apps dir could not be bound to the
@@ -303,27 +307,44 @@ static int rm_rf(const char *path)
     return rc;
 }
 
-static char *read_file(const char *path, size_t *out_len)
+/* read_file with the failure errno preserved. Callers that must
+ * distinguish "missing" (ENOENT, a legitimate empty state) from
+ * "unreadable" (anything else — treating it as empty and saving
+ * over it is how the GF65 registry lost its stock apps) use this. */
+static char *read_file_ex(const char *path, size_t *out_len, int *out_errno)
 {
+    if (out_errno)
+        *out_errno = 0;
     FILE *f = fopen(path, "rb");
-    if (!f)
+    if (!f) {
+        if (out_errno)
+            *out_errno = errno;
         return NULL;
+    }
     if (fseek(f, 0, SEEK_END) != 0) {
+        if (out_errno)
+            *out_errno = errno;
         fclose(f);
         return NULL;
     }
     long size = ftell(f);
     if (size < 0) {
+        if (out_errno)
+            *out_errno = errno;
         fclose(f);
         return NULL;
     }
     rewind(f);
     char *buf = (char *)malloc((size_t)size + 1);
     if (!buf) {
+        if (out_errno)
+            *out_errno = ENOMEM;
         fclose(f);
         return NULL;
     }
     if (size > 0 && fread(buf, 1, (size_t)size, f) != (size_t)size) {
+        if (out_errno)
+            *out_errno = errno ? errno : EIO;
         free(buf);
         fclose(f);
         return NULL;
@@ -333,6 +354,11 @@ static char *read_file(const char *path, size_t *out_len)
     if (out_len)
         *out_len = (size_t)size;
     return buf;
+}
+
+static char *read_file(const char *path, size_t *out_len)
+{
+    return read_file_ex(path, out_len, NULL);
 }
 
 static int write_file_atomic(const char *path, const char *data, size_t len)
@@ -1318,6 +1344,12 @@ struct reg_entry {
 struct registry {
     struct reg_entry *entries;
     size_t n, cap;
+    /* Entries present in the file but malformed (not an object, or
+     * missing id/name/version/path). Load keeps the good ones so
+     * LIST still works, but registry_save refuses while skipped > 0:
+     * saving would silently truncate the malformed entries away —
+     * the same loss class as the read-error wipe. */
+    size_t skipped;
 };
 
 static void registry_free(struct registry *r)
@@ -1416,10 +1448,42 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
         return -1;
     }
     size_t len = 0;
-    char *data = read_file(path, &len);
+    int rerr = 0;
+    char *data = read_file_ex(path, &len, &rerr);
     free(path);
-    if (!data)
-        return 0; /* missing registry = empty registry */
+    if (!data && rerr == ENOENT) {
+        /* Missing registry: heal from the backup if one exists
+         * (a deleted/lost registry.json must not seed empty over
+         * a device full of installed apps). Only a missing backup
+         * too means a genuinely fresh, empty registry. */
+        char *bak = path_join(g_apps_dir, REGISTRY_BAK_NAME);
+        if (bak) {
+            int berr = 0;
+            data = read_file_ex(bak, &len, &berr);
+            free(bak);
+            if (data)
+                log_line("LOADER registry.json missing, healed from "
+                         "%s", REGISTRY_BAK_NAME);
+            else if (berr != ENOENT) {
+                snprintf(err, errcap,
+                         "registry: cannot read backup: %s",
+                         strerror(berr));
+                return -1;
+            }
+        }
+        if (!data)
+            return 0; /* fresh install: empty registry */
+    } else if (!data) {
+        /* Unreadable is NOT empty. The old code returned success
+         * with 0 entries for ANY read failure, and the next
+         * install saved that shrunken registry over the real one
+         * (GF65: 6 apps left, permanent across builds). Fail
+         * closed: every caller aborts its mutation on -1. */
+        snprintf(err, errcap,
+                 "registry: cannot read: %s (refusing to treat as "
+                 "empty)", strerror(rerr));
+        return -1;
+    }
     char jerr[256];
     jval_t *root = json_parse(data, jerr, sizeof(jerr));
     free(data);
@@ -1436,14 +1500,18 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
     size_t n = json_arr_len(apps);
     for (size_t i = 0; i < n; i++) {
         const jval_t *o = json_arr_get(apps, i);
-        if (!o || o->type != J_OBJ)
+        if (!o || o->type != J_OBJ) {
+            r->skipped++;
             continue;
+        }
         const char *id = json_str(json_obj_get(o, "id"));
         const char *name = json_str(json_obj_get(o, "name"));
         const char *version = json_str(json_obj_get(o, "version"));
         const char *appath = json_str(json_obj_get(o, "path"));
-        if (!id || !name || !version || !appath)
+        if (!id || !name || !version || !appath) {
+            r->skipped++;
             continue;
+        }
         if (r->n == r->cap) {
             size_t ncap = r->cap ? r->cap * 2 : 8;
             struct reg_entry *nb = (struct reg_entry *)realloc(
@@ -1500,11 +1568,20 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
             e->sig_key_id = strdup(kid);
     }
     json_free(root);
+    if (r->skipped)
+        log_line("LOADER registry: %zu malformed entries skipped "
+                 "(save will refuse until repaired)", r->skipped);
     return 0;
 }
 
 static int registry_save(struct registry *r, char *err, size_t errcap)
 {
+    if (r->skipped) {
+        snprintf(err, errcap,
+                 "registry: refusing to save over %zu malformed "
+                 "entries (would truncate them)", r->skipped);
+        return -1;
+    }
     /* Build the JSON by hand; all values go through json_escape. */
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
@@ -1631,6 +1708,74 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
         free(buf);
         snprintf(err, errcap, "out of memory");
         return -1;
+    }
+    /* Shrink guard + backup, against the bytes actually on disk.
+     * No legitimate save shrinks the registry by more than one
+     * entry (a single uninstall); install/refresh only grow or
+     * replace. A bigger shrink means the load that produced this
+     * state lost entries (the GF65 wipe) — refuse, preserving the
+     * on-disk registry. SEVYN_REGISTRY_ALLOW_SHRINK=1 is the
+     * deliberate-repair escape hatch. Before any replace, the
+     * previous bytes go to registry.json.bak so a lost/corrupt
+     * registry.json heals on next load. */
+    {
+        size_t old_len = 0;
+        int oerr = 0;
+        char *old = read_file_ex(path, &old_len, &oerr);
+        if (!old && oerr != ENOENT) {
+            snprintf(err, errcap,
+                     "registry: cannot read current registry: %s "
+                     "(refusing to overwrite)", strerror(oerr));
+            free(buf);
+            free(path);
+            return -1;
+        }
+        if (old) {
+            char jerr[256];
+            jval_t *root = json_parse(old, jerr, sizeof(jerr));
+            const jval_t *apps =
+                root ? json_obj_get(root, "apps") : NULL;
+            if (!apps || apps->type != J_ARR) {
+                snprintf(err, errcap,
+                         "registry: current registry unparseable "
+                         "(refusing to overwrite; repair or remove "
+                         "it deliberately)");
+                if (root)
+                    json_free(root);
+                free(old);
+                free(buf);
+                free(path);
+                return -1;
+            }
+            size_t disk_n = json_arr_len(apps);
+            json_free(root);
+            const char *allow = getenv("SEVYN_REGISTRY_ALLOW_SHRINK");
+            if (disk_n > r->n + 1 &&
+                !(allow && strcmp(allow, "1") == 0)) {
+                snprintf(err, errcap,
+                         "registry: refusing shrink %zu -> %zu "
+                         "entries (load lost entries?)",
+                         disk_n, r->n);
+                free(old);
+                free(buf);
+                free(path);
+                return -1;
+            }
+            char *bak = path_join(g_apps_dir, REGISTRY_BAK_NAME);
+            if (!bak ||
+                write_file_atomic(bak, old, old_len) != 0) {
+                snprintf(err, errcap,
+                         "registry: cannot write backup: %s",
+                         strerror(errno));
+                free(bak);
+                free(old);
+                free(buf);
+                free(path);
+                return -1;
+            }
+            free(bak);
+            free(old);
+        }
     }
     int rc = write_file_atomic(path, buf, len);
     free(buf);

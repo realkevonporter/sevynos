@@ -297,6 +297,11 @@ def main():
         f"echo \"FAKE-HOST args: $@\" >> \"{fake_host_log}\"\n"
         f"echo \"FAKE-HOST ready-env: ${{SEVYN_SLOT_READY_FILE:-}}\""
         f" >> \"{fake_host_log}\"\n"
+        # fd hygiene: a launched host must inherit NO sockets from
+        # appd (its own LAUNCH connection included) — that leak
+        # exhausted appd's client table on the GF65.
+        f"echo \"FAKE-HOST sockets: $(ls -l /proc/self/fd 2>/dev/null"
+        f" | grep -c socket)\" >> \"{fake_host_log}\"\n"
         # Slot component first-frame proof: the real host writes
         # $SEVYN_SLOT_READY_FILE after its first commit; the fake
         # writes it at startup so appd's unlink-on-reap is
@@ -1223,6 +1228,62 @@ def main():
     check("appd (restore) exits 0 on SIGTERM",
           appd_restore.returncode == 0,
           f"rc={appd_restore.returncode}")
+
+    # fd-leak wedge regression (GF65 2026-12-28): 20 one-shot
+    # LAUNCH connections with hosts staying alive, then LIST.
+    # Before the fix each host inherited its LAUNCH connection,
+    # leaking a client slot per launch; at 16 slots LIST got
+    # accept-then-close with no reply. notes is multi-instance.
+    fd_log = open(tmp / "appd-fd.log", "w")
+    appd_fd = subprocess.Popen([str(appd_bin)], env=env,
+                               stdout=fd_log,
+                               stderr=subprocess.STDOUT)
+    try:
+        def fd_text():
+            fd_log.flush()
+            return (tmp / "appd-fd.log").read_text(errors="replace")
+        check("appd (fd) starts", wait_for(
+            "fd APPD ready", lambda: "APPD ready" in fd_text()))
+        launched = 0
+        for _ in range(20):
+            c = SockClient(str(sock_path))
+            c.send("LAUNCH notes")
+            if readline_or(c).startswith("OK"):
+                launched += 1
+            c.close()
+        check("20 one-shot launches with live hosts", launched == 20,
+              f"launched={launched}")
+        c = SockClient(str(sock_path))
+        c.send("LIST")
+        lines = []
+        while True:
+            line = readline_or(c)
+            if line in ("OK list", ""):
+                break
+            lines.append(line)
+        check("LIST still replies after 20 launches",
+              line == "OK list" and
+              any(l.startswith("APP notes|") for l in lines),
+              str(lines))
+        c.send("PING")
+        check("PING still replies after 20 launches",
+              readline_or(c) == "OK pong")
+        c.close()
+        host_log = fake_host_log.read_text(errors="replace")
+        sock_lines = [l for l in host_log.splitlines()
+                      if l.startswith("FAKE-HOST sockets:")]
+        check("launched hosts inherit no appd sockets",
+              bool(sock_lines) and
+              all(l == "FAKE-HOST sockets: 0" for l in sock_lines),
+              str(sock_lines[-3:]))
+    finally:
+        appd_fd.send_signal(signal.SIGTERM)
+        try:
+            appd_fd.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            appd_fd.kill()
+            appd_fd.wait()
+        fd_log.close()
 
     print()
     if FAILURES:

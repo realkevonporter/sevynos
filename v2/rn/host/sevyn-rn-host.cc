@@ -1667,6 +1667,12 @@ class RnHost {
   // one is pending just pushes the deadline to settle after
   // the latest map, so coalesced maps cost one check).
   bool firstPresentSeen_ = false;
+  // Black-window watchdog: main-loop start + one loud log if no
+  // first present lands within 5 s, so a GF65 app log settles
+  // "host alive, never presented" vs "presented, compositor
+  // dropped it" without a relay session.
+  long long mainLoopStartMs_ = 0;
+  bool noPresentLogged_ = false;
   long long selfHealDueMs_ = 0;
   std::string selfHealReason_;
   // The audiod client for the RN audio module (Sevyn.audio*): one
@@ -7792,6 +7798,10 @@ int RnHost::run() {
       // propagates it, and an uncaught JSError aborts the process
       // with no log. Log it and keep the loop alive instead — the
       // app stays up and the next input event can still land.
+      // Isolated phases: a throw in timers/microtasks must not
+      // starve the animated present (black window) or the queues
+      // behind it, tick after tick. Each phase logs and the loop
+      // continues with the next.
       try {
         fireDueHeadlessInput();
         fireDueTimers(rt);
@@ -7799,7 +7809,17 @@ int RnHost::run() {
         if (fabric_)
           fabric_->drainExecutorQueue(rt);
         induceFabricBeat();
+      } catch (const jsi::JSError& e) {
+        logLine("HOST headless tick failed: %s", e.getMessage().c_str());
+        logLine("HOST headless tick stack: %s", e.getStack().c_str());
+      }
+      try {
         drainAnimationFrames();
+      } catch (const jsi::JSError& e) {
+        logLine("HOST headless animation drain failed: %s",
+                e.getMessage().c_str());
+      }
+      try {
         tickFabricMaps();
         drainStatusQueue();
         drainAppEventQueue();
@@ -7833,7 +7853,15 @@ int RnHost::run() {
   // Main loop: Wayland events drive JS; status + app-event updates
   // drain each tick. A close request (window X or Sevyn.closeApp())
   // exits cleanly with code 0.
+  mainLoopStartMs_ = (long long)nowMs();
   while (true) {
+    if (!firstPresentSeen_ && !noPresentLogged_ &&
+        (long long)nowMs() - mainLoopStartMs_ > 5000) {
+      noPresentLogged_ = true;
+      logLine("HOST no first present after 5s (black window?) "
+              "fabric=%d app=%d",
+              fabric_ ? 1 : 0, isApp ? 1 : 0);
+    }
     if (exitRequested_.load()) {
       logLine("HOST %s exiting (close requested)",
               lockMode_ ? "lock" : (isApp ? "app" : "shell"));
@@ -7880,13 +7908,25 @@ int RnHost::run() {
     wayland_->maybeRepaintLiveImage();
     // Same guard as the headless loop: a throwing microtask must not
     // kill the shell.
+    // Isolated phases, same as the headless loop: a throw in
+    // timers/microtasks must not starve the animated present
+    // (black window) or the queues behind it, tick after tick.
     try {
       fireDueTimers(rt);
       rt.drainMicrotasks();
       if (fabric_)
         fabric_->drainExecutorQueue(rt);
       induceFabricBeat();
+    } catch (const jsi::JSError& e) {
+      logLine("HOST tick failed: %s", e.getMessage().c_str());
+      logLine("HOST tick stack: %s", e.getStack().c_str());
+    }
+    try {
       drainAnimationFrames();
+    } catch (const jsi::JSError& e) {
+      logLine("HOST animation drain failed: %s", e.getMessage().c_str());
+    }
+    try {
       tickFabricMaps();
       drainStatusQueue();
       drainAppEventQueue();

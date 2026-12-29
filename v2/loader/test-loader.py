@@ -960,6 +960,59 @@ def main():
     check("plainapp not healed back (not stock)",
           rc == 0 and not (apps / "plainapp").exists(), out)
 
+    # Registry guard (GF65 wipe): a malformed entry must block the
+    # next save instead of being silently truncated away, and the
+    # on-disk registry must be preserved byte-for-byte.
+    reg_path = apps / "registry.json"
+    reg = json.loads(reg_path.read_text())
+    reg["apps"].append({"id": "broken-entry"})  # no name/version/path
+    reg_path.write_text(json.dumps(reg))
+    before = reg_path.read_bytes()
+    b32 = tmp / "guardapp.sevyn"
+    make_bundle(b32, app_id="guardapp", name="Guard")
+    rc, out = run_loader(env, "install", str(b32))
+    check("malformed registry entry blocks install save",
+          rc != 0 and "malformed" in out, out)
+    check("registry preserved after refused save",
+          reg_path.read_bytes() == before)
+    # Repair by dropping the malformed entry; install then works
+    # and leaves a backup of the previous registry.
+    reg["apps"] = [a for a in reg["apps"]
+                   if a.get("id") != "broken-entry"]
+    reg_path.write_text(json.dumps(reg))
+    rc, out = run_loader(env, "install", str(b32))
+    check("install works after registry repair", rc == 0, out)
+    bak_path = apps / "registry.json.bak"
+    check("registry backup written on save",
+          bak_path.exists() and
+          "guardapp" not in
+          [a["id"] for a in json.loads(bak_path.read_text())["apps"]])
+
+    # Lost registry.json heals from the backup on load (LIST sees
+    # the backed-up apps), and the next install re-materializes
+    # registry.json without losing them.
+    bak_ids = [a["id"] for a in json.loads(bak_path.read_text())["apps"]]
+    reg_path.unlink()
+    rc, out = run_loader(env, "list")
+    check("lost registry heals from backup on list",
+          rc == 0 and all(i in out for i in bak_ids), out)
+    b33 = tmp / "healapp.sevyn"
+    make_bundle(b33, app_id="healapp", name="Heal")
+    rc, out = run_loader(env, "install", str(b33))
+    check("install after registry loss keeps backed-up apps",
+          rc == 0 and reg_path.exists() and
+          all(i in registry_ids() for i in bak_ids) and
+          "healapp" in registry_ids(), out)
+
+    # Unreadable registry (a directory in its place) is NOT an
+    # empty registry: install must fail closed, never save over it.
+    reg_path.unlink()
+    reg_path.mkdir()
+    rc, out = run_loader(env, "install", str(b33))
+    check("unreadable registry fails closed",
+          rc != 0 and reg_path.is_dir(), out)
+    reg_path.rmdir()
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")

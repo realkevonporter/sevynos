@@ -168,6 +168,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -189,7 +190,19 @@
 #define DEFAULT_SETTINGS "/data/settings.json"
 #define DEFAULT_SHELL_RUN_DIR "/run/sevyn-shell"
 #define MAX_APPS 32
-#define MAX_CLIENTS 16
+/* 64, not 16: shell verbs are one-shot connections, and on the GF65
+ * ~15 launches of alive-but-black hosts exhausted 16 slots because
+ * each host inherited a dup of its LAUNCH connection (no CLOEXEC,
+ * no fd close in the child), so appd never saw HUP and every later
+ * verb got accept-then-close with no reply. The fd hygiene below
+ * (accept4 SOCK_CLOEXEC + close_range in every child) is the real
+ * fix; the larger cap + idle reaping are belt and braces so a
+ * burst of one-shot verbs can never wedge the daemon again. */
+#define MAX_CLIENTS 64
+/* A non-subscribed client idle this long is a leaked one-shot
+ * connection (shell died mid-verb); reap it. Subscribers are the
+ * shell's persistent EVENT connection and are exempt. */
+#define CLIENT_IDLE_REAP_MS 120000
 #define LINE_CAP 2048
 
 /* Written by init when the apps dir could not be bound to the
@@ -580,10 +593,38 @@ struct client {
     char *out; /* pending output bytes */
     size_t out_len, out_off;
     int dead;
+    long long last_activity_ms; /* accept/read time, for idle reap */
 };
 
 static struct client g_clients[MAX_CLIENTS];
 static size_t g_nclients = 0;
+
+/* Close every fd above stdio in a forked child, before exec.
+ * THE appd wedge (GF65, 2026-12-28): launch/loader children used to
+ * inherit the listen socket, the control serial, every client
+ * connection and every app log fd. A launched host therefore held
+ * a dup of the very LAUNCH connection that spawned it — the shell
+ * closed its end, but appd never saw HUP while the host lived, so
+ * the client slot leaked. ~15 launches of alive-but-black hosts
+ * exhausted MAX_CLIENTS and every later verb (LIST included) was
+ * accept-then-closed with no reply, on every build, because the
+ * leaked slots were a runtime state, not a code-version state.
+ * CLOEXEC on the daemon's own fds (below) plus this sweep in the
+ * child make inheritance impossible regardless of which fd a
+ * future change forgets to flag. Call AFTER dup2-ing the stdio
+ * the child should keep (capture pipe / log tee). */
+static void close_inherited_fds(void)
+{
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3u, ~0u, 0) == 0)
+        return;
+#endif
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 65536)
+        maxfd = 65536;
+    for (long fd = 3; fd < maxfd; fd++)
+        close((int)fd);
+}
 
 /* Mark a client dead (fd closed, output freed). The slot is compacted
  * out at the end of the poll iteration so the pollfd array stays
@@ -800,6 +841,7 @@ static int run_loader(char *const argv[], char **capture, int timeout_ms)
             dup2(pipefd[1], STDOUT_FILENO);
             close(pipefd[1]);
         }
+        close_inherited_fds();
         execv(g_loader, argv);
         _exit(127);
     }
@@ -1429,7 +1471,8 @@ static int launch_app(const char *id, const char *path, int *opened,
                              log_path) < (int)sizeof(old_path))
                     rename(log_path, old_path);
             }
-            log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND,
+            log_fd = open(log_path,
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
                           0644);
         }
         if (log_fd >= 0 && pipe(log_pipe) == 0) {
@@ -1508,6 +1551,10 @@ static int launch_app(const char *id, const char *path, int *opened,
             if (log_fd >= 0)
                 close(log_fd);
         }
+        /* Never inherit appd's sockets/clients/log fds (see
+         * close_inherited_fds): a host holding its own LAUNCH
+         * connection leaks the client slot for its whole life. */
+        close_inherited_fds();
         const char *argv[32];
         int ai = 0;
         if (use_native) {
@@ -2293,7 +2340,7 @@ int main(int argc, char **argv)
     if (!g_log_dir || !*g_log_dir)
         g_log_dir = DEFAULT_LOG_DIR;
 
-    g_console_fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
+    g_console_fd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -2312,7 +2359,7 @@ int main(int argc, char **argv)
 
     /* Listen socket. */
     unlink(g_sock_path);
-    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd < 0) {
         log_line("APPD socket failed: %s", strerror(errno));
         return 1;
@@ -2329,7 +2376,7 @@ int main(int argc, char **argv)
         log_line("APPD bind failed: %s", strerror(errno));
         return 1;
     }
-    if (listen(listen_fd, 8) != 0) {
+    if (listen(listen_fd, MAX_CLIENTS) != 0) {
         log_line("APPD listen failed: %s", strerror(errno));
         return 1;
     }
@@ -2340,7 +2387,7 @@ int main(int argc, char **argv)
      * it (the socket still serves the shell). */
     int ctl_fd = -1;
     for (int i = 0; i < 50 && ctl_fd < 0 && !g_stop; i++) {
-        ctl_fd = open(g_ctl_path, O_RDONLY | O_NONBLOCK);
+        ctl_fd = open(g_ctl_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (ctl_fd < 0)
             usleep(100 * 1000);
     }
@@ -2400,17 +2447,23 @@ int main(int argc, char **argv)
         /* Listener. */
         if (pfds[idx].revents & POLLIN) {
             for (;;) {
-                int cfd = accept(listen_fd, NULL, NULL);
+                /* SOCK_CLOEXEC: a client fd must never leak into a
+                 * launched host (the slot-leak wedge). The child
+                 * sweep is the second line of defence. */
+                int cfd = accept4(listen_fd, NULL, NULL,
+                                  SOCK_CLOEXEC | SOCK_NONBLOCK);
                 if (cfd < 0)
                     break;
                 if (g_nclients >= MAX_CLIENTS) {
+                    log_line("APPD client table full (%d), refusing",
+                             MAX_CLIENTS);
                     close(cfd);
                     continue;
                 }
-                fcntl(cfd, F_SETFL, O_NONBLOCK);
                 struct client *c = &g_clients[g_nclients++];
                 memset(c, 0, sizeof(*c));
                 c->fd = cfd;
+                c->last_activity_ms = monotonic_ms();
             }
         }
         idx++;
@@ -2466,6 +2519,7 @@ int main(int argc, char **argv)
                         continue;
                     }
                 } else {
+                    c->last_activity_ms = monotonic_ms();
                     for (ssize_t j = 0; j < nread; j++) {
                         char ch = tmp[j];
                         if (ch == '\n' && c->crlf_pending) {
@@ -2496,6 +2550,21 @@ int main(int argc, char **argv)
         (void)napps_polled;
         drain_all_app_logs();
         flush_clients();
+        /* Reap leaked one-shot clients (connected, never finished,
+         * peer gone without HUP reaching us). Subscribers exempt;
+         * a client with a partial line or pending reply gets the
+         * full idle window from its last read either way. */
+        {
+            long long now = monotonic_ms();
+            for (size_t i = 0; i < g_nclients; i++) {
+                struct client *c = &g_clients[i];
+                if (!c->dead && !c->subscribed &&
+                    now - c->last_activity_ms > CLIENT_IDLE_REAP_MS) {
+                    log_line("APPD reaping idle client fd=%d", c->fd);
+                    client_close(c);
+                }
+            }
+        }
         compact_clients();
         reap_children();
     }

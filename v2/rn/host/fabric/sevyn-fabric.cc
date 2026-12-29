@@ -30,6 +30,7 @@
 #include "sevyn-fabric.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <cmath>
@@ -1767,8 +1768,19 @@ void FabricRuntime::onFramePresented(double timestampMs) {
 void FabricRuntime::drainAnimationFrames() {
   if (!impl_)
     return;
-  if (impl_->frameClock)
-    impl_->frameClock->drainPendingFrames();
+  // Finally-flush: if draining the frame clock throws (a JS
+  // animation callback), the batched animated present must still
+  // land — otherwise animatedPresentPending_ starves forever
+  // behind a repeating throw and the window stays black/stale
+  // even though commits happened (the #856 present flaw).
+  try {
+    if (impl_->frameClock)
+      impl_->frameClock->drainPendingFrames();
+  } catch (...) {
+    if (impl_->delegate)
+      impl_->delegate->flushAnimatedPresent();
+    throw;
+  }
   // One batched present for every sync update the frame produced
   // (plus any pushAnimationMutations since the last tick).
   if (impl_->delegate)
@@ -1840,6 +1852,23 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
       logLine("SEVYN_FABRIC NativeDOM created");
     }
     return facebook::jsi::Object::createFromHostObject(runtime, impl_->nativeDOM);
+  }
+  if (name == "NativeIdleCallbacksCxx" ||
+      name == "NativeMicrotasksCxx") {
+    // Black-window A/B (GF65 2026-12-28): #860 moved queueMicrotask
+    // from the JS fallback to Meta's Hermes job queue and
+    // requestIdleCallback to the RuntimeScheduler idle queue; that
+    // channel is the top suspect for alive-but-black Fabric apps.
+    // SEVYN_FABRIC_JS_MICROTASKS=1 withholds both host modules so
+    // the JS registry answers with its real rn-core fallbacks —
+    // one env var on device settles (a) vs (b) without a rebuild
+    // or a blind revert of the real modules.
+    const char* jsMicro = std::getenv("SEVYN_FABRIC_JS_MICROTASKS");
+    if (jsMicro && jsMicro[0] == '1') {
+      logLine("SEVYN_FABRIC %s withheld (SEVYN_FABRIC_JS_MICROTASKS=1, "
+              "JS fallback answers)", name.c_str());
+      return facebook::jsi::Value::undefined();
+    }
   }
   if (name == "NativeIdleCallbacksCxx") {
     // Meta's real NativeIdleCallbacks: requestIdleCallback
