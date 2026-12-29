@@ -58,8 +58,12 @@
 # severity adaptive + DRS floor/CAS, stateful actors). Digest
 # validated by reproducing v0.20.0 digest exactly (codeload
 # extracted tree, fetch-game-engine.sh digest-v2).
+# Bumped 2026-12-29 to v0.21.1 (759a4bdf, steering direction
+# fix + DRS dwell/quantize + CAS soften) for Underground
+# 1.11.5. Digest over codeload extracted tree, method
+# validated reproducing v0.21.0 digest exactly.
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-ba6a95b70aa5901f3337c83d54230dd876960aeb 51995f1d705ebb01855846d6bbe4ad53dd770454767d38193bc088e336342af7
+759a4bdf8c9c700edc92923e2e7fbd2bd34682c8 4ec16fe5c2f7d7e57b5572eb3e0ba684db1f3f3f54fb55d48de60fb2865d29ac
