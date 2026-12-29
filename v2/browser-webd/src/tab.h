@@ -9,11 +9,18 @@
  *               {"cmd":"resize","width":w,"height":h,"scale":s}
  *               {"cmd":"input","event":{…}} {"cmd":"release","seq":n}
  *               {"cmd":"permission",…} {"cmd":"close"}
+ *               {"cmd":"file-chooser-resolve","id":…,"files":[…]}
+ *                 (empty files = cancel)
  * Events out:   {"type":"ready"|"state","state":{TabState}}
  *               {"type":"history","url":…,"title":…}
  *               {"type":"tracker","host":…,"blocked":n}
  *               {"type":"download","download":{…,"_tab":id}}
  *               {"type":"permission-request","host":…,"permission":…}
+ *               {"type":"file-chooser-request","id":"fc-<pid>-<seq>",
+ *                "host":…,"multiple":bool,"accept":[mime|".ext",…]}
+ *               {"type":"event","event":"file-chooser-resolved",
+ *                "id":…,"files":[…]} (resolve, cancel and the tab's
+ *                5-minute auto-cancel all emit this)
  *               {"type":"response","req":n,"result":{…}|"error":…}
  *               {"type":"frame","seq":n,"kind":"dmabuf"|"shm",…}+fds
  */

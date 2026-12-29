@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wpe/headless/wpe-headless.h>
 #include <wpe/webkit.h>
@@ -54,6 +55,13 @@ typedef struct {
     char *host;
     char *permission;
 } PendingPermission;
+
+typedef struct {
+    char *id;                           /* fc-<pid>-<seq> */
+    WebKitFileChooserRequest *request;  /* held ref */
+    gboolean multiple;
+    guint timeout_id;                   /* 5-minute auto-cancel */
+} PendingFileChooser;
 
 typedef struct {
     char *id;
@@ -88,6 +96,9 @@ typedef struct {
     /* downloads */
     GHashTable *downloads;    /* id -> WebKitDownload* (held ref) */
     unsigned long download_seq;
+    /* file chooser (upload) */
+    GHashTable *file_choosers; /* id -> PendingFileChooser* */
+    unsigned long file_chooser_seq;
 } Tab;
 
 static Tab *g_tab;
@@ -891,6 +902,145 @@ static void apply_permission_decision(const char *host, const char *permission,
     }
 }
 
+/* --- file chooser (upload) ---------------------------------------------- */
+
+/* A page <input type=file> (or a site's upload button driving one)
+ * fires "run-file-chooser". There is no GTK dialog in this daemon:
+ * hold the request, ask the shell through the supervisor
+ * (file-chooser-request event + `sevyn web file-chooser` verb), and
+ * answer with select_files/cancel when the shell resolves it
+ * (`sevyn web file-chooser-resolve <id> <json-array>`, empty =
+ * cancel). Returning TRUE claims the chooser; returning FALSE would
+ * leave the page's upload dead with no surface at all. A request
+ * nobody answers auto-cancels after 5 minutes so the page never
+ * wedges on a forgotten picker. Upload progress after selection is
+ * the site's own UI — webd only hands over the paths. */
+#define FILE_CHOOSER_TIMEOUT_SECONDS 300
+#define FILE_CHOOSER_MAX_FILES 32
+
+static void emit_file_chooser_resolved(const char *id, Json *files)
+{
+    Json *ev = json_new_obj();
+    json_obj_set(ev, "type", json_new_str("event"));
+    json_obj_set(ev, "event", json_new_str("file-chooser-resolved"));
+    json_obj_set(ev, "id", json_new_str(id));
+    json_obj_set(ev, "files", files);   /* takes ownership */
+    send_msg(ev);
+}
+
+static void free_pending_file_chooser(PendingFileChooser *pending)
+{
+    g_object_unref(pending->request);
+    free(pending->id);
+    g_free(pending);
+}
+
+static gboolean on_file_chooser_timeout(gpointer data)
+{
+    PendingFileChooser *pending = data;
+    Tab *t = g_tab;
+    if (g_hash_table_lookup(t->file_choosers, pending->id) != pending)
+        return G_SOURCE_REMOVE;         /* already resolved */
+    g_hash_table_remove(t->file_choosers, pending->id);
+    pending->timeout_id = 0;
+    fprintf(stderr, "sevyn-webd tab %s: file chooser %s timed out "
+            "after %ds, cancelling\n", t->id, pending->id,
+            FILE_CHOOSER_TIMEOUT_SECONDS);
+    fflush(stderr);
+    webkit_file_chooser_request_cancel(pending->request);
+    emit_file_chooser_resolved(pending->id, json_new_arr());
+    free_pending_file_chooser(pending);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean on_run_file_chooser(WebKitWebView *view,
+                                    WebKitFileChooserRequest *request,
+                                    gpointer data)
+{
+    (void)data;
+    Tab *t = g_tab;
+    PendingFileChooser *pending = g_new0(PendingFileChooser, 1);
+    char id[64];
+    snprintf(id, sizeof(id), "fc-%d-%lu", (int)getpid(),
+             ++t->file_chooser_seq);
+    pending->id = strdup(id);
+    pending->request = g_object_ref(request);
+    pending->multiple =
+        webkit_file_chooser_request_get_select_multiple(request);
+    pending->timeout_id = g_timeout_add_seconds(
+        FILE_CHOOSER_TIMEOUT_SECONDS, on_file_chooser_timeout, pending);
+    g_hash_table_insert(t->file_choosers, strdup(id), pending);
+
+    char *host = webd_host_of(webkit_web_view_get_uri(view));
+    Json *accept = json_new_arr();
+    const gchar *const *mime_types =
+        webkit_file_chooser_request_get_mime_types(request);
+    if (mime_types)
+        for (int i = 0; mime_types[i] && i < 64; i++)
+            json_arr_push(accept, json_new_str(mime_types[i]));
+    Json *ev = json_new_obj();
+    json_obj_set(ev, "type", json_new_str("file-chooser-request"));
+    json_obj_set(ev, "id", json_new_str(id));
+    json_obj_set(ev, "host", json_new_str(host));
+    json_obj_set(ev, "multiple", json_new_bool(pending->multiple));
+    json_obj_set(ev, "accept", accept);
+    send_msg(ev);
+    free(host);
+    return TRUE;
+}
+
+static void resolve_file_chooser(const char *id, Json *files)
+{
+    Tab *t = g_tab;
+    PendingFileChooser *pending =
+        id ? g_hash_table_lookup(t->file_choosers, id) : NULL;
+    if (!pending) {
+        fprintf(stderr, "sevyn-webd tab %s: file-chooser-resolve "
+                "unknown id %s (no-op)\n", t->id, id ? id : "(null)");
+        fflush(stderr);
+        return;
+    }
+    g_hash_table_remove(t->file_choosers, id);
+    if (pending->timeout_id)
+        g_source_remove(pending->timeout_id);
+
+    /* Only absolute paths to existing readable regular files reach
+     * WebKit, capped at 32 (1 when the page asked for single
+     * selection). Anything else is dropped; if nothing valid
+     * remains the page gets a cancel, never a wedge. */
+    int cap = pending->multiple ? FILE_CHOOSER_MAX_FILES : 1;
+    const gchar **paths = g_new0(const gchar *, (size_t)cap + 1);
+    Json *selected = json_new_arr();
+    int n = 0;
+    if (files && files->type == JSON_ARR) {
+        for (size_t i = 0; i < files->len && n < cap; i++) {
+            Json *item = files->items[i];
+            if (item->type != JSON_STR || item->str[0] != '/')
+                continue;
+            struct stat st;
+            if (stat(item->str, &st) != 0 || !S_ISREG(st.st_mode) ||
+                access(item->str, R_OK) != 0) {
+                fprintf(stderr, "sevyn-webd tab %s: file chooser %s "
+                        "dropping invalid path %s\n", t->id, id,
+                        item->str);
+                fflush(stderr);
+                continue;
+            }
+            paths[n++] = strdup(item->str);
+            json_arr_push(selected, json_new_str(item->str));
+        }
+    }
+    if (n > 0)
+        webkit_file_chooser_request_select_files(pending->request, paths);
+    else
+        webkit_file_chooser_request_cancel(pending->request);
+    emit_file_chooser_resolved(id, selected);
+    for (int i = 0; i < n; i++)
+        free((void *)paths[i]);
+    g_free(paths);
+    free_pending_file_chooser(pending);
+}
+
 /* --- downloads ---------------------------------------------------------- */
 
 static void send_download_state(const char *id, WebKitDownload *download,
@@ -1322,6 +1472,9 @@ static void handle_command(Json *cmd)
             t->downloads, json_obj_get_str(cmd, "id", ""));
         if (download)
             webkit_download_cancel(download);
+    } else if (strcmp(name, "file-chooser-resolve") == 0) {
+        resolve_file_chooser(json_obj_get_str(cmd, "id", NULL),
+                             json_obj_get(cmd, "files"));
     } else if (strcmp(name, "find") == 0) {
         const char *text = json_obj_get_str(cmd, "text", "");
         WebKitFindController *controller =
@@ -1428,6 +1581,8 @@ int tab_process_main(int argc, char **argv)
     }
     t->downloads = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          g_object_unref);
+    t->file_choosers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, NULL);
     fprintf(stderr,
             "sevyn-webd tab %s: starting pid %d uid %d gid %d "
             "private=%d state-dir=%s drm=%s runtime=%s bus=%s\n",
@@ -1567,6 +1722,8 @@ int tab_process_main(int argc, char **argv)
                      G_CALLBACK(on_leave_fullscreen), NULL);
     g_signal_connect(t->view, "permission-request",
                      G_CALLBACK(on_permission_request), NULL);
+    g_signal_connect(t->view, "run-file-chooser",
+                     G_CALLBACK(on_run_file_chooser), NULL);
     g_signal_connect(t->view, "web-process-terminated",
                      G_CALLBACK(on_web_process_terminated), NULL);
     g_signal_connect(t->view, "notify::title", G_CALLBACK(on_notify), NULL);

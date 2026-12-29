@@ -68,6 +68,41 @@ export interface PwaManifest {
   iconUrl?: string | null;
   display: "standalone" | "minimal-ui" | "browser" | "fullscreen";
 }
+/**
+ * A page asked for files (<input type=file>): webd parks the
+ * request until the shell resolves it with absolute paths
+ * (empty = the user cancelled). `accept` is the page's
+ * mime-or-extension list; the picker filters with acceptMatches.
+ */
+export interface FileChooserRequest {
+  id: string;
+  tabId: string;
+  host: string;
+  multiple: boolean;
+  accept: string[];
+}
+
+/**
+ * One entry of the curated web-app catalog (Office / YouTube /
+ * Facebook / Instagram / WhatsApp / X). These are web apps, not
+ * native ports: `webApp: true` is on the wire so no surface can
+ * label them as anything else. Installing packages the site as a
+ * .sevyn PWA bundle (own Dock icon/window, updates from the site).
+ */
+export interface PwaCatalogApp {
+  key: string;
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  startUrl: string;
+  host: string;
+  color: string;
+  glyph: string;
+  display: string;
+  webApp: true;
+}
+
 export interface PageContent {
   // Mock-only surface payload. With the real daemon the page is a
   // DMA-BUF texture (SevynWebView) and this is never sent.
@@ -111,6 +146,14 @@ export interface WebdClient {
   revokeExtensionSite(id: string, host: string): Promise<Extension[]>;
   pwaManifest(id: string): Promise<PwaManifest | null>;
   pwaInstall(id: string): Promise<{ id: string; name: string }>;
+  fileChoosers(): Promise<FileChooserRequest[]>;
+  /** Resolve with absolute paths ([] = cancel); returns what's left. */
+  resolveFileChooser(
+    id: string,
+    paths: string[],
+  ): Promise<FileChooserRequest[]>;
+  pwaCatalog(): Promise<PwaCatalogApp[]>;
+  pwaCatalogInstall(key: string): Promise<{ id: string; name: string }>;
 }
 
 // --- CLI transport -------------------------------------------------
@@ -326,12 +369,19 @@ export class CliWebdClient implements WebdClient {
     }>(["pwa-install", id]);
     if (code !== 0 || !data?.bundle)
       throw new Error(data?.error ?? "pwa-install failed (" + code + ")");
-    // Step 2: install through appd, which owns the registry, the
-    // signature policy and EVENT INSTALLED (dock updates live).
-    // webd runs as the unprivileged browser user and never writes
-    // the registry itself.
+    return this.installBundle(data.bundle);
+  }
+  // Step 2 of every PWA install: install through appd, which owns
+  // the registry, the signature policy and EVENT INSTALLED (dock
+  // updates live). webd runs as the unprivileged browser user and
+  // never writes the registry itself.
+  private async installBundle(bundle: {
+    id: string;
+    name: string;
+    path: string;
+  }): Promise<{ id: string; name: string }> {
     const raw = await Sevyn.execAsync(
-      "sevyn app install " + quoteArg(data.bundle.path),
+      "sevyn app install " + quoteArg(bundle.path),
     );
     const nl = raw.indexOf("\n");
     const installCode = nl < 0 ? -1 : parseInt(raw.slice(0, nl), 10);
@@ -341,6 +391,48 @@ export class CliWebdClient implements WebdClient {
         out.trim().replace(/^ERR\s*/, "") ||
           "app install failed (" + installCode + ")",
       );
-    return { id: data.bundle.id, name: data.bundle.name };
+    return { id: bundle.id, name: bundle.name };
+  }
+  async fileChoosers() {
+    const { data } = await verb<{ requests: FileChooserRequest[] }>([
+      "file-chooser",
+    ]);
+    return data?.requests ?? [];
+  }
+  async resolveFileChooser(id: string, paths: string[]) {
+    // Paths ride as one JSON-array argument; [] is cancel. A
+    // failure throws so the picker sheet stays up with the real
+    // reason instead of pretending the page got its files.
+    const { code, data } = await verb<{
+      requests?: FileChooserRequest[];
+      error?: string;
+    }>(["file-chooser-resolve", id, JSON.stringify(paths)]);
+    if (code !== 0 || !data || data.error)
+      throw new Error(
+        data?.error ?? "file-chooser-resolve failed (" + code + ")",
+      );
+    return data.requests ?? [];
+  }
+  async pwaCatalog() {
+    const { code, data } = await verb<{
+      apps?: PwaCatalogApp[];
+      error?: string;
+    }>(["pwa-catalog"]);
+    if (code !== 0 || !data?.apps)
+      throw new Error(data?.error ?? "pwa-catalog failed (" + code + ")");
+    return data.apps;
+  }
+  async pwaCatalogInstall(key: string) {
+    // Same two steps as pwaInstall: webd packages the curated
+    // site's bundle, appd installs it.
+    const { code, data } = await verb<{
+      bundle?: { id: string; name: string; path: string; startUrl?: string };
+      error?: string;
+    }>(["pwa-catalog-install", key]);
+    if (code !== 0 || !data?.bundle)
+      throw new Error(
+        data?.error ?? "pwa-catalog-install failed (" + code + ")",
+      );
+    return this.installBundle(data.bundle);
   }
 }

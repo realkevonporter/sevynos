@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include "json.h"
 #include "pwa.h"
+#include "pwa_catalog.h"
 #include "proto.h"
 #include "store.h"
 #include "tab.h"
@@ -80,6 +81,18 @@ typedef struct {
     char *text;
 } QueuedPacket;
 
+/* Pending file-chooser (upload) request held by a tab process.
+ * The tab owns the WebKitFileChooserRequest; the supervisor tracks
+ * it so the shell can list/resolve it (`file-chooser` /
+ * `file-chooser-resolve` verbs) and so tab close/crash clears it. */
+typedef struct {
+    char *id;                 /* fc-<tab pid>-<seq> (stub: fc-stub-1) */
+    Tab *tab;                 /* owning tab (cleared before free) */
+    char *host;
+    bool multiple;
+    Json *accept;             /* [mime|".ext", …] */
+} PendingChooser;
+
 static Store *g_store;
 static char *g_state_dir;
 static Tab *g_tabs[MAX_TABS];
@@ -107,6 +120,8 @@ static struct {
 
 static QueuedPacket g_queue[64];
 static int g_n_queue;
+static PendingChooser *g_choosers;
+static int g_n_choosers, g_cap_choosers;
 
 
 /* Drop root to the dedicated browser user before owning any socket,
@@ -237,6 +252,70 @@ static void broadcast_tab_state(Tab *tab)
     json_obj_set(msg, "tab", tab_state_clone(tab));
     broadcast(msg, tab->id, NULL, 0, NULL, NULL);
     json_free(msg);
+}
+
+/* --- pending file choosers ------------------------------------------ */
+
+static Json *chooser_request_json(const PendingChooser *chooser)
+{
+    Json *r = json_new_obj();
+    json_obj_set(r, "id", json_new_str(chooser->id));
+    json_obj_set(r, "tabId", json_new_str(chooser->tab->id));
+    json_obj_set(r, "host", json_new_str(chooser->host));
+    json_obj_set(r, "multiple", json_new_bool(chooser->multiple));
+    json_obj_set(r, "accept", json_clone(chooser->accept));
+    return r;
+}
+
+static Json *chooser_requests_json(void)
+{
+    Json *requests = json_new_arr();
+    for (int i = 0; i < g_n_choosers; i++)
+        json_arr_push(requests, chooser_request_json(&g_choosers[i]));
+    return requests;
+}
+
+static int find_chooser(const char *id)
+{
+    if (!id)
+        return -1;
+    for (int i = 0; i < g_n_choosers; i++)
+        if (strcmp(g_choosers[i].id, id) == 0)
+            return i;
+    return -1;
+}
+
+static void remove_chooser_at(int index)
+{
+    free(g_choosers[index].id);
+    free(g_choosers[index].host);
+    json_free(g_choosers[index].accept);
+    memmove(&g_choosers[index], &g_choosers[index + 1],
+            sizeof(PendingChooser) * (size_t)(g_n_choosers - index - 1));
+    g_n_choosers--;
+}
+
+/* Tab close/crash: its held chooser requests die with the process.
+ * Broadcast a resolved-empty event per request so a shell picker
+ * for that tab dismisses instead of resolving into the void. */
+static void clear_choosers_for_tab(Tab *tab)
+{
+    for (int i = 0; i < g_n_choosers;) {
+        if (g_choosers[i].tab != tab) {
+            i++;
+            continue;
+        }
+        Json *ev = json_new_obj();
+        json_obj_set(ev, "type", json_new_str("event"));
+        json_obj_set(ev, "event",
+                     json_new_str("file-chooser-resolved"));
+        json_obj_set(ev, "id", json_new_str(g_choosers[i].id));
+        json_obj_set(ev, "tabId", json_new_str(tab->id));
+        json_obj_set(ev, "files", json_new_arr());
+        broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+        json_free(ev);
+        remove_chooser_at(i);
+    }
 }
 
 static Json *default_tab_state(const char *id, const char *url, bool is_private)
@@ -473,6 +552,7 @@ static void mark_tab_crashed(Tab *tab, const char *reason)
     json_obj_set(tab->state, "loading", json_new_bool(false));
     json_obj_set(tab->state, "crashed", json_new_str(reason));
     drop_frame_records_for_tab(tab);
+    clear_choosers_for_tab(tab);
     log_msg("tab %s crashed: %s", tab->id, reason);
     broadcast_tab_state(tab);
     if (g_wait.tab == tab && !g_wait.done) {
@@ -725,8 +805,59 @@ static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
             broadcast(ev, tab->id, NULL, 0, NULL, NULL);
             json_free(ev);
         }
+    } else if (strcmp(type, "file-chooser-request") == 0) {
+        /* Upload picker ask from the tab (held WebKit request
+         * there). Track it for the file-chooser verbs and
+         * broadcast it in the host event shape, like
+         * permission-request. A re-ask with the same id replaces
+         * the stale entry (stub re-navigation). */
+        const char *id = json_obj_get_str(msg, "id", "");
+        if (*id) {
+            int existing = find_chooser(id);
+            if (existing >= 0)
+                remove_chooser_at(existing);
+            if (g_n_choosers == g_cap_choosers) {
+                g_cap_choosers = g_cap_choosers ? g_cap_choosers * 2 : 8;
+                g_choosers = realloc(g_choosers, sizeof(PendingChooser) *
+                                     (size_t)g_cap_choosers);
+            }
+            Json *accept = json_obj_get(msg, "accept");
+            PendingChooser *chooser = &g_choosers[g_n_choosers++];
+            chooser->id = strdup(id);
+            chooser->tab = tab;
+            chooser->host = strdup(json_obj_get_str(msg, "host", ""));
+            chooser->multiple = json_obj_get_bool(msg, "multiple", false);
+            chooser->accept = accept && accept->type == JSON_ARR
+                                  ? json_clone(accept)
+                                  : json_new_arr();
+            Json *ev = json_new_obj();
+            json_obj_set(ev, "type", json_new_str("event"));
+            json_obj_set(ev, "event",
+                         json_new_str("file-chooser-request"));
+            json_obj_set(ev, "id", json_new_str(chooser->id));
+            json_obj_set(ev, "tabId", json_new_str(tab->id));
+            json_obj_set(ev, "host", json_new_str(chooser->host));
+            json_obj_set(ev, "multiple",
+                         json_new_bool(chooser->multiple));
+            json_obj_set(ev, "accept", json_clone(chooser->accept));
+            broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+            json_free(ev);
+            log_msg("tab %s file chooser %s host=%s multiple=%d",
+                    tab->id, chooser->id, chooser->host,
+                    chooser->multiple);
+        }
     } else if (strcmp(type, "permission-request") == 0 ||
                strcmp(type, "event") == 0) {
+        /* A tab-side resolution (shell resolve landing, or the
+         * tab's 5-minute auto-cancel) clears the pending entry;
+         * the verb path already removed it in the common case. */
+        if (strcmp(type, "event") == 0 &&
+            strcmp(json_obj_get_str(msg, "event", ""),
+                   "file-chooser-resolved") == 0) {
+            int index = find_chooser(json_obj_get_str(msg, "id", ""));
+            if (index >= 0)
+                remove_chooser_at(index);
+        }
         Json *ev = json_clone(msg);
         json_obj_set(ev, "type", json_new_str("event"));
         json_obj_set(ev, "tabId", json_new_str(tab->id));
@@ -884,6 +1015,45 @@ static Reply tab_request(Tab *tab, const char *cmd, Json *extra, int timeout_ms)
     return r;
 }
 
+/* Package a validated PWA as a .sevyn bundle under <state>/pwa/
+ * and build the {bundle:{id,name,path,startUrl}} reply. Shared by
+ * pwa-install (Add to Dock, manifest fetched from the tab) and
+ * pwa-catalog-install (curated entry). The Browser app / Store
+ * then installs it through appd (`sevyn app install`), which owns
+ * the registry, the signature policy and EVENT INSTALLED — webd
+ * runs as the unprivileged browser user and must never write the
+ * registry itself. Caller keeps ownership of app. */
+static Reply write_pwa_bundle_reply(PwaApp *app)
+{
+    const char *hbc = getenv("SEVYN_PWA_BROWSER_HBC");
+    char hbc_buf[4096];
+    if (!hbc || !*hbc) {
+        const char *apps = getenv("SEVYN_APPS_DIR");
+        snprintf(hbc_buf, sizeof(hbc_buf), "%s/browser/app.hbc",
+                 apps && *apps ? apps : "/var/lib/sevyn/apps");
+        hbc = hbc_buf;
+    }
+    char dir[2048], out_path[4096], perr[256];
+    snprintf(dir, sizeof(dir), "%s/pwa", g_state_dir);
+    if (webd_mkdir_p(dir) != 0)
+        return reply_err(1, "cannot write bundle");
+    snprintf(out_path, sizeof(out_path), "%s/%s.sevyn", dir, app->id);
+    long build = (long)(time(NULL) / 60);
+    if (pwa_write_bundle(app, hbc, out_path, build, perr,
+                         sizeof(perr)) != 0)
+        return reply_err(1, perr);
+    Json *r = json_new_obj();
+    Json *bundle = json_new_obj();
+    json_obj_set(bundle, "id", json_new_str(app->id));
+    json_obj_set(bundle, "name", json_new_str(app->name));
+    json_obj_set(bundle, "path", json_new_str(out_path));
+    json_obj_set(bundle, "startUrl", json_new_str(app->start_url));
+    json_obj_set(r, "bundle", bundle);
+    log_msg("pwa bundle %s (%s) -> %s", app->id, app->start_url,
+            out_path);
+    return reply_ok(r);
+}
+
 static Reply dispatch(const char *verb, Json *args)
 {
     /* status / tabs */
@@ -927,6 +1097,71 @@ static Reply dispatch(const char *verb, Json *args)
         return reply_ok(r);
     }
 
+    /* Curated PWA catalog (Store major apps as web apps). */
+    if (strcmp(verb, "pwa-catalog") == 0) {
+        Json *r = json_new_obj();
+        json_obj_set(r, "apps", pwa_catalog_list_json());
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "pwa-catalog-install") == 0) {
+        const char *key = arg_str(args, 0);
+        if (!key)
+            return reply_err(2, "usage: pwa-catalog-install <key>");
+        const PwaCatalogEntry *entry = pwa_catalog_find(key);
+        if (!entry)
+            return reply_err(1, "unknown-catalog-key");
+        PwaApp app;
+        char perr[256];
+        if (pwa_catalog_validate(entry, &app, perr, sizeof(perr)) != 0)
+            return reply_err(1, perr);
+        Reply reply = write_pwa_bundle_reply(&app);
+        pwa_app_free(&app);
+        return reply;
+    }
+
+    /* File chooser (upload picker): list pending asks, resolve
+     * one with a JSON array of paths (empty = cancel). Path
+     * validation (absolute, existing regular file, cap 32) happens
+     * in the tab process that hands them to WebKit. */
+    if (strcmp(verb, "file-chooser") == 0) {
+        Json *r = json_new_obj();
+        json_obj_set(r, "requests", chooser_requests_json());
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "file-chooser-resolve") == 0) {
+        const char *id = arg_str(args, 0);
+        const char *files_json = arg_str(args, 1);
+        if (!id || !files_json)
+            return reply_err(2, "usage: file-chooser-resolve <id> "
+                                "<json-array>");
+        Json *files = json_parse(files_json);
+        bool files_ok = files && files->type == JSON_ARR;
+        if (files_ok)
+            for (size_t i = 0; i < files->len; i++)
+                if (files->items[i]->type != JSON_STR)
+                    files_ok = false;
+        if (!files_ok) {
+            json_free(files);
+            return reply_err(2, "usage: file-chooser-resolve <id> "
+                                "<json-array of paths>");
+        }
+        int index = find_chooser(id);
+        if (index < 0) {
+            json_free(files);
+            return reply_err(1, "no-such-file-chooser");
+        }
+        Tab *owner = g_choosers[index].tab;
+        remove_chooser_at(index);
+        Json *cmd = json_new_obj();
+        json_obj_set(cmd, "cmd", json_new_str("file-chooser-resolve"));
+        json_obj_set(cmd, "id", json_new_str(id));
+        json_obj_set(cmd, "files", files);   /* takes ownership */
+        tab_send(owner, cmd);
+        Json *r = json_new_obj();
+        json_obj_set(r, "requests", chooser_requests_json());
+        return reply_ok(r);
+    }
+
     /* Verbs taking a tab id first. */
     static const char *const tab_verbs[] = {
         "close-tab", "activate", "navigate", "back", "forward", "reload",
@@ -960,6 +1195,7 @@ static Reply dispatch(const char *verb, Json *args)
             if (tab->pid > 0)
                 kill(tab->pid, SIGTERM);
             drop_frame_records_for_tab(tab);
+            clear_choosers_for_tab(tab);
             for (int i = 0; i < g_n_tabs; i++)
                 if (g_tabs[i] == tab) {
                     memmove(&g_tabs[i], &g_tabs[i + 1],
@@ -1149,40 +1385,9 @@ static Reply dispatch(const char *verb, Json *args)
                 return reply_err(1, perr);
             }
             json_free(mr.result);
-            const char *hbc = getenv("SEVYN_PWA_BROWSER_HBC");
-            char hbc_buf[4096];
-            if (!hbc || !*hbc) {
-                const char *apps = getenv("SEVYN_APPS_DIR");
-                snprintf(hbc_buf, sizeof(hbc_buf), "%s/browser/app.hbc",
-                         apps && *apps ? apps : "/var/lib/sevyn/apps");
-                hbc = hbc_buf;
-            }
-            char dir[2048], out_path[4096];
-            snprintf(dir, sizeof(dir), "%s/pwa", g_state_dir);
-            if (webd_mkdir_p(dir) != 0) {
-                pwa_app_free(&app);
-                return reply_err(1, "cannot write bundle");
-            }
-            snprintf(out_path, sizeof(out_path), "%s/%s.sevyn", dir,
-                     app.id);
-            long build = (long)(time(NULL) / 60);
-            if (pwa_write_bundle(&app, hbc, out_path, build, perr,
-                                 sizeof(perr)) != 0) {
-                pwa_app_free(&app);
-                return reply_err(1, perr);
-            }
-            Json *r = json_new_obj();
-            Json *bundle = json_new_obj();
-            json_obj_set(bundle, "id", json_new_str(app.id));
-            json_obj_set(bundle, "name", json_new_str(app.name));
-            json_obj_set(bundle, "path", json_new_str(out_path));
-            json_obj_set(bundle, "startUrl",
-                         json_new_str(app.start_url));
-            json_obj_set(r, "bundle", bundle);
-            log_msg("pwa bundle %s (%s) -> %s", app.id, app.start_url,
-                    out_path);
+            Reply reply = write_pwa_bundle_reply(&app);
             pwa_app_free(&app);
-            return reply_ok(r);
+            return reply;
         }
         Json *r = json_new_obj();
         json_obj_set(r, "tab", tab_state_clone(tab));
@@ -1610,7 +1815,20 @@ static void pump_once(int timeout_ms)
                     if (errno == EAGAIN || errno == EWOULDBLOCK)
                         break;
                     if (!tab->closing) {
-                        reap_children();   /* get the signal/exit code */
+                        /* Get the signal/exit code: the channel
+                         * HUP can land a beat before the child is
+                         * a zombie, and marking the generic reason
+                         * first loses the real exit code forever
+                         * (mark_tab_crashed clears the pid reap
+                         * matches on). Give reap a short window;
+                         * only a still-running tab that closed
+                         * its channel gets the generic reason. */
+                        for (int attempt = 0;
+                             attempt < 50 && tab->fd >= 0; attempt++) {
+                            reap_children();
+                            if (tab->fd >= 0)
+                                usleep(10000);
+                        }
                         if (tab->fd >= 0)
                             mark_tab_crashed(tab,
                                              "tab process closed its channel");

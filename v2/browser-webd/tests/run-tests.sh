@@ -135,6 +135,52 @@ then echo "ok: pwa bundle contents"; else echo "FAIL: pwa bundle contents"; FAIL
 OUT=$(web pwa-install tab-1)
 check "pwa re-add dedupes same id" "$OUT" "\"id\":\"$PWA_ID\""
 
+# Curated PWA catalog: 6 major apps, all webApp, real bundle install.
+OUT=$(web pwa-catalog)
+check "pwa-catalog exit 0" "$OUT" "exit:0"
+CATALOG_COUNT=$(echo "$OUT" | grep -o '"key":' | wc -l)
+check "pwa-catalog lists 6 apps" "$CATALOG_COUNT" "6"
+WEBAPP_COUNT=$(echo "$OUT" | grep -o '"webApp":true' | wc -l)
+check "pwa-catalog all webApp true" "$WEBAPP_COUNT" "6"
+for KEY in office youtube facebook instagram whatsapp x; do
+  check "pwa-catalog has $KEY" "$OUT" "\"key\":\"$KEY\""
+done
+check "pwa-catalog office name" "$OUT" '"name":"Microsoft Office"'
+check "pwa-catalog youtube startUrl" "$OUT" '"startUrl":"https://www.youtube.com/?feature=ytca"'
+check "pwa-catalog youtube id" "$OUT" '"id":"pwa-www-youtube-com-'
+check "pwa-catalog whatsapp host" "$OUT" '"host":"web.whatsapp.com"'
+OUT=$(web pwa-catalog-install youtube)
+check "pwa-catalog-install exit 0" "$OUT" "exit:0"
+check "pwa-catalog-install bundle name" "$OUT" '"name":"YouTube"'
+check "pwa-catalog-install bundle startUrl" "$OUT" '"startUrl":"https://www.youtube.com/?feature=ytca"'
+CATALOG_BUNDLE=$(echo "$OUT" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+CATALOG_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(pwa-[^"]*\)".*/\1/p')
+if python3 - "$CATALOG_BUNDLE" "$CATALOG_ID" <<'PYEOF'
+import json, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None, "zip crc"
+names = z.namelist()
+assert names == ["manifest.json", "app.hbc", "assets/icon.png"], names
+m = json.loads(z.read("manifest.json"))
+assert m["id"] == sys.argv[2], m
+assert m["name"] == "YouTube" and m["system"] is False
+assert m["pwa"]["startUrl"] == "https://www.youtube.com/?feature=ytca", m["pwa"]
+assert m["pwa"]["scope"] == "https://www.youtube.com/", m["pwa"]
+assert m["pwa"]["display"] == "minimal-ui", m["pwa"]
+assert m["icon"] == "assets/icon.png" and m["iconLight"] == "assets/icon.png"
+assert m["color"] == "#ff0000" and m["glyph"] == "Y"
+assert z.read("app.hbc") == b"fake-browser-hbc"
+assert z.read("assets/icon.png")[:8] == b"\x89PNG\r\n\x1a\n"
+assert z.read("assets/icon.png") == open("catalog-icons/youtube.png", "rb").read(), \
+    "embedded icon round-trips byte-exact"
+PYEOF
+then echo "ok: pwa-catalog bundle contents"; else echo "FAIL: pwa-catalog bundle contents"; FAIL=1; fi
+OUT=$(web pwa-catalog-install office)
+check "pwa-catalog-install office" "$OUT" '"name":"Microsoft Office"'
+OUT=$(web pwa-catalog-install nope)
+check "pwa-catalog-install unknown key" "$OUT" "unknown-catalog-key"
+check "pwa-catalog-install unknown exit 1" "$OUT" "exit:1"
+
 # Private tab: no history, flagged in tabs.
 OUT=$(web open-tab --private "https://private.example/secret")
 check "private tab flagged" "$OUT" '"private":true'
@@ -231,10 +277,55 @@ else
   echo "FAIL: could not find private tab pid"; FAIL=1
 fi
 
-OUT=$(web close-tab "$PRIVATE_ID")
-check "close private tab" "$OUT" '"closed"'
+# File chooser: stub tab asks on a "file-chooser" URL; supervisor
+# tracks it, the shell resolves with paths or [] (cancel), and tab
+# close clears a pending ask.
+wait_chooser() { # poll file-chooser until needle appears
+  for _ in $(seq 1 50); do
+    OUT=$(web file-chooser)
+    case "$OUT" in *"$1"*) echo "$OUT"; return 0 ;; esac
+    sleep 0.1
+  done
+  echo "$OUT"
+}
+OUT=$(web file-chooser)
+check "file-chooser empty initially" "$OUT" '"requests":[]'
+printf 'upload-me' >"$TMP/upload.txt"
+OUT=$(web navigate tab-1 "https://upload.example/file-chooser")
+OUT=$(wait_chooser 'fc-stub-1')
+check "file-chooser pending listed" "$OUT" '"id":"fc-stub-1"'
+check "file-chooser pending tabId" "$OUT" '"tabId":"tab-1"'
+check "file-chooser pending host" "$OUT" '"host":"upload.example"'
+check "file-chooser pending multiple" "$OUT" '"multiple":true'
+check "file-chooser pending accept" "$OUT" '"accept":["image/*",".pdf"]'
+OUT=$(web file-chooser-resolve fc-stub-1 "[\"$TMP/upload.txt\"]")
+check "file-chooser resolve exit 0" "$OUT" "exit:0"
+check "file-chooser resolve empties pending" "$OUT" '"requests":[]'
+OUT=$(web file-chooser)
+check "file-chooser empty after resolve" "$OUT" '"requests":[]'
+# Cancel path: ask again, resolve with an empty array.
+OUT=$(web navigate tab-1 "https://upload.example/file-chooser?again=1")
+OUT=$(wait_chooser 'fc-stub-1')
+check "file-chooser pending again" "$OUT" '"id":"fc-stub-1"'
+OUT=$(web file-chooser-resolve fc-stub-1 '[]')
+check "file-chooser cancel exit 0" "$OUT" "exit:0"
+check "file-chooser cancel empties pending" "$OUT" '"requests":[]'
+OUT=$(web file-chooser-resolve fc-nope '[]')
+check "file-chooser resolve unknown id" "$OUT" "no-such-file-chooser"
+check "file-chooser resolve unknown exit 1" "$OUT" "exit:1"
+OUT=$(web file-chooser-resolve fc-stub-1 'not-json')
+check "file-chooser resolve bad json usage" "$OUT" "exit:2"
+# Tab close clears its pending ask.
+OUT=$(web navigate tab-1 "https://upload.example/file-chooser?close=1")
+OUT=$(wait_chooser 'fc-stub-1')
+check "file-chooser pending before close" "$OUT" '"id":"fc-stub-1"'
 OUT=$(web close-tab tab-1)
 check "close tab" "$OUT" '"closed":"tab-1"'
+OUT=$(web file-chooser)
+check "file-chooser cleared on tab close" "$OUT" '"requests":[]'
+
+OUT=$(web close-tab "$PRIVATE_ID")
+check "close private tab" "$OUT" '"closed"'
 OUT=$(web tabs)
 check "tabs empty after close" "$OUT" '"tabs":[]'
 OUT=$(web clear-history)

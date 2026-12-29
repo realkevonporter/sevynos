@@ -206,7 +206,7 @@ OVERRIDES = {
     # catalog, or refresh-pristine cannot replace a stale Store
     # bundle. Republishing stamps catalog == these values.
     "store": {"permissions": ["cli.exec"], "sign": True,
-              "version": "1.2.0", "build": 10},
+              "version": "1.2.0", "build": 11},
 }
 
 
@@ -627,10 +627,10 @@ def main():
             # Above Store catalog (2.0.3 build 7, 2026-12-20):
             # the stale Store Browser (fixture) shadowed nightly
             # Browser fixes on the GF65 until this stamp passed it.
-            # Build 10: PWA Add to Dock (real install + honest
-            # errors); refresh-pristine needs the bump to land it.
+            # Build 12: file upload chooser picker; refresh-pristine
+            # needs the bump to land it.
             "version": "2.1.0",
-            "build": 11,
+            "build": 12,
             "singleInstance": True,
         }
 

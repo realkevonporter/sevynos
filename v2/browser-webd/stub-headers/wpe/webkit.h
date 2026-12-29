@@ -25,6 +25,7 @@ typedef struct _WebKitURIResponse WebKitURIResponse;
 typedef struct _WebKitURIRequest WebKitURIRequest;
 typedef struct _WebKitWebResource WebKitWebResource;
 typedef struct _WebKitPermissionRequest WebKitPermissionRequest;
+typedef struct _WebKitFileChooserRequest WebKitFileChooserRequest;
 typedef struct _WebKitNetworkProxySettings WebKitNetworkProxySettings;
 typedef struct _WebKitPolicyDecision WebKitPolicyDecision;
 typedef struct _WebKitNavigationPolicyDecision WebKitNavigationPolicyDecision;
@@ -186,6 +187,18 @@ guint64 webkit_download_get_received_data_length(WebKitDownload *download);
 /* Permissions */
 void webkit_permission_request_allow(WebKitPermissionRequest *request);
 void webkit_permission_request_deny(WebKitPermissionRequest *request);
+
+/* File chooser ("run-file-chooser" on WebKitWebView): the embedder
+ * holds the request, then answers with select_files (NULL-terminated
+ * absolute paths) or cancel. get_mime_types returns the accept list
+ * (MIME types and/or ".ext" entries), NULL-terminated, or NULL. */
+const gchar *const *webkit_file_chooser_request_get_mime_types(
+    WebKitFileChooserRequest *request);
+gboolean webkit_file_chooser_request_get_select_multiple(
+    WebKitFileChooserRequest *request);
+void webkit_file_chooser_request_select_files(
+    WebKitFileChooserRequest *request, const gchar *const *files);
+void webkit_file_chooser_request_cancel(WebKitFileChooserRequest *request);
 
 G_END_DECLS
 #endif

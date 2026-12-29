@@ -223,7 +223,8 @@ static void decode_icon(const char *data_url, PwaApp *app)
     if (!buf)
         return;
     size_t n = 0;
-    int acc = 0, nbits = 0;
+    unsigned int acc = 0;
+    int nbits = 0;
     for (size_t i = 0; i < blen; i++) {
         if (b64[i] == '=')
             break;
@@ -232,11 +233,14 @@ static void decode_icon(const char *data_url, PwaApp *app)
             free(buf);
             return;
         }
-        acc = (acc << 6) | v;
+        acc = (acc << 6) | (unsigned int)v;
         nbits += 6;
         if (nbits >= 8) {
             nbits -= 8;
             buf[n++] = (unsigned char)(acc >> nbits);
+            /* Keep only the un-emitted low bits: acc must not
+             * grow across a long icon (signed-overflow UB). */
+            acc &= nbits ? ((1u << nbits) - 1) : 0;
         }
     }
     static const unsigned char png_magic[8] =
