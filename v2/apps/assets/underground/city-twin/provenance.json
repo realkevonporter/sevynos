@@ -1,0 +1,42 @@
+{
+ "city": "hartford",
+ "legacySnapshot": true,
+ "note": "Committed hartford.json was cooked 2026-12-26 (meta.generated_utc) before city-twin/fetch-city.py existed; the raw Overpass response was not retained, so this snapshot is reproducible from the committed hartford.json (hash below) but not re-fetchable byte-for-byte. fetch-city.py now caches raw responses + provenance for every future refresh; a refresh is a deliberate reviewed data update.",
+ "cooked": "../hartford.json",
+ "cookedSha256": "434c1efb67836407385cff109084fb22e663fc676c853321cc4c37ade7e4ef66",
+ "cookedBytes": 612947,
+ "generatedUtc": "2026-12-26T22:09:18+00:00",
+ "counts": {
+  "roads": 4135,
+  "buildings": 1142,
+  "landmarks": 170,
+  "water": 14,
+  "parks": 194
+ },
+ "sources": [
+  {
+   "kind": "osm-overpass",
+   "url": "https://www.openstreetmap.org (via Overpass API)",
+   "license": "ODbL-1.0",
+   "licenseUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+   "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0."
+  },
+  {
+   "kind": "elevation-srtm",
+   "url": "https://api.opentopodata.org/v1/srtm30m",
+   "license": "Public domain (NASA/USGS SRTM)",
+   "attribution": "Elevation: NASA/USGS SRTM via OpenTopoData."
+  }
+ ],
+ "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0. Elevation: NASA/USGS SRTM via OpenTopoData.",
+ "bbox": {
+  "south": 41.755,
+  "west": -72.685,
+  "north": 41.775,
+  "east": -72.655
+ },
+ "center": {
+  "lat": 41.7658,
+  "lon": -72.6734
+ }
+}
