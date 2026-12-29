@@ -998,6 +998,11 @@ class Wayland {
   // stale framePending_ would block every later frame request).
   wl_callback* frameCallback_ = nullptr;
   bool configured_ = false;
+  // One loud log when a present is gated on !configured_ (black
+  // stock apps round 2: the gate returned silently, so a GF65
+  // log could not distinguish "JS never presented" from
+  // "presented, configure never arrived").
+  bool loggedPresentNotConfigured_ = false;
 
   // Maximized state from the compositor's configure states array
   // (xdg_toplevel state MAXIMIZED). Set only by the configure

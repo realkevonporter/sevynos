@@ -2611,6 +2611,65 @@ static char *installed_bundle_hash(const char *app_path)
     return out;
 }
 
+/* Are the installed bundle CONTENTS damaged? The manifest alone
+ * proves nothing about the files beside it: a truncated/corrupt
+ * app.hbc (or a missing signed asset/font) with an intact
+ * manifest and equal/newer stamps used to survive every
+ * refresh-pristine, so the app launched black forever and no
+ * stamp bump could heal it (GF65 black stock apps, Dec 28-29:
+ * registry loss + appd wedge, previous build also black, /data
+ * persistent). Verify what install verified: app.hbc against
+ * manifest bundleHash, and every signature.files entry against
+ * its sha256. Extra files are ignored (runtime caches must not
+ * cause a reinstall loop); a missing/unreadable/mismatched
+ * listed file, an unparseable manifest, or a missing bundleHash
+ * is damage. Returns 1 damaged, 0 contents verified. */
+static int installed_contents_damaged(const char *app_path)
+{
+    char *mp = path_join(app_path, "manifest.json");
+    size_t len = 0;
+    char *data = mp ? read_file(mp, &len) : NULL;
+    free(mp);
+    if (!data)
+        return 1;
+    char jerr[128];
+    jval_t *root = json_parse(data, jerr, sizeof(jerr));
+    free(data);
+    if (!root)
+        return 1;
+    int damaged = 0;
+    const char *bundle_hash = json_str(json_obj_get(root, "bundleHash"));
+    char *hbc = path_join(app_path, "app.hbc");
+    char hash[65];
+    if (!bundle_hash || !hbc ||
+        sha256_file_hex(hbc, hash) != 0 ||
+        strcmp(hash, bundle_hash) != 0)
+        damaged = 1;
+    free(hbc);
+    const jval_t *sig = json_obj_get(root, "signature");
+    const jval_t *files = sig ? json_obj_get(sig, "files") : NULL;
+    if (!damaged && files) {
+        if (files->type != J_OBJ) {
+            damaged = 1;
+        } else {
+            for (size_t i = 0; i < files->len && !damaged; i++) {
+                const char *want = json_str(files->items[i]);
+                if (!want || !valid_bundle_relpath(files->keys[i])) {
+                    damaged = 1;
+                    break;
+                }
+                char *full = path_join(app_path, files->keys[i]);
+                if (!full || sha256_file_hex(full, hash) != 0 ||
+                    strcmp(hash, want) != 0)
+                    damaged = 1;
+                free(full);
+            }
+        }
+    }
+    json_free(root);
+    return damaged;
+}
+
 /* OS-update stock refresh + registry self-heal. For every pristine
  * bundle, through the normal verified install path:
  *   - INSTALLED and healthy: install when (version, build) is
@@ -2628,8 +2687,10 @@ static char *installed_bundle_hash(const char *app_path)
  *     meaning the user deliberately uninstalled it; that stays
  *     deleted. A corrupt tombstone file blocks the heal (fail
  *     closed) rather than resurrecting deleted apps.
- *   - INSTALLED but damaged (app dir or its manifest.json missing):
- *     reinstall pristine regardless of the version compare — the
+ *   - INSTALLED but damaged (app dir/manifest.json missing, or
+ *     installed contents failing their manifest hashes — see
+ *     installed_contents_damaged): reinstall pristine regardless
+ *     of the version compare — the
  *     installed copy cannot run, so pristine is the recovery path
  *     even when it is older than the registry stamp (the heal log
  *     line shows both stamps). Signature policy still applies via
@@ -2703,13 +2764,15 @@ static int cmd_refresh_pristine(void)
             free(installed_hash);
         }
         /* Damaged entry: the registry claims the app but its dir
-         * or manifest is gone, so it cannot launch. */
+         * or manifest is gone, or its contents no longer match
+         * the manifest hashes, so it cannot launch/paint. */
         int damaged = 0;
         if (e) {
             struct stat st;
             char *mp = path_join(e->path, "manifest.json");
             damaged = stat(e->path, &st) != 0 || !S_ISDIR(st.st_mode) ||
-                      !mp || !file_exists(mp);
+                      !mp || !file_exists(mp) ||
+                      installed_contents_damaged(e->path);
             free(mp);
         }
         int installed = e != NULL;
@@ -2762,7 +2825,8 @@ static int cmd_refresh_pristine(void)
                 if (cmd_install(bundle) == 0) {
                     log_line("LOADER healed damaged stock app %s "
                              "%s/%ld -> %s/%ld from pristine (app "
-                             "dir/manifest missing)", id, oldver,
+                             "dir/manifest missing or contents "
+                             "hash mismatch)", id, oldver,
                              oldbuild, ver, build);
                     healed++;
                 } else {

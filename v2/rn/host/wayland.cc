@@ -2950,8 +2950,15 @@ void Wayland::requestFrame() {
 }
 
 void Wayland::doPresent() {
-  if (!configured_ || !surface_)
+  if (!configured_ || !surface_) {
+    if (!loggedPresentNotConfigured_) {
+      loggedPresentNotConfigured_ = true;
+      logLine("WAYLAND present gated: configured=%d surface=%d "
+              "(frame held until configure)",
+              configured_ ? 1 : 0, surface_ ? 1 : 0);
+    }
     return;
+  }
   // P9a overlay: while hidden the surface stays detached — a present
   // must never re-attach an opaque buffer over the desktop. (The
   // painter is XRGB8888 and the GPU presenter clears opaque, so a
@@ -3196,8 +3203,15 @@ void Wayland::flushPresent() {
 }
 
 void Wayland::replayLastPresent(const char* reason) {
-  if (!surface_ || pendingOps_.empty())
+  if (!surface_ || pendingOps_.empty()) {
+    // Never silent (round 2): a replay that does not fire must
+    // say why, or the log reads as "replay never armed".
+    logLine("WAYLAND replay last present skipped (%s): surface=%d "
+            "pendingOps=%zu",
+            reason ? reason : "?", surface_ ? 1 : 0,
+            pendingOps_.size());
     return;
+  }
   // Full damage at both layers: the Wayland damage diff and the
   // Genesis presenter's own identical-frame skip must both let
   // this commit through even though the ops are unchanged — the

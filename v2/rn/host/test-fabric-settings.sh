@@ -64,7 +64,7 @@ LOG="$WORK/host.log"
   --width 800 --height 500 \
   --app settings --name "Settings" --color "#6b7280" --glyph S \
   --permissions cli.exec,status.read,gamepad \
-  --headless --headless-seconds 8 >"$LOG" 2>&1 || {
+  --headless --headless-seconds 8 --headless-out "$WORK/ops.json" >"$LOG" 2>&1 || {
   echo "error: host exited non-zero; log:" >&2; cat "$LOG" >&2; exit 1; }
 
 # --- Assertions (each is a hard failure when absent) ---
@@ -77,4 +77,17 @@ grep -qE '"t":"(Settings|Wi-Fi|Appearance|About)"' "$LOG" || fail "no Settings t
 # The black-window assertion: at least one present reached the surface.
 grep -qE "HOST headless run complete \([0-9]+ seconds, [1-9][0-9]* presents\)" "$LOG" || \
   fail "zero presents (black window: bundle ran but never presented)"
+# Non-black root assert (round 2): the largest rect must cover
+# >=90% of the window, be opaque (alpha 255, opacity 1), and not
+# be pure black — a presented-but-black frame fails here.
+python3 - "$WORK/ops.json" <<'PYEOF' || fail "root frame is black/transparent/clipped"
+import json, sys
+d = json.load(open(sys.argv[1]))
+rects = [o for o in d["ops"] if o.get("type") == "rect"]
+assert rects, "no rect ops"
+root = max(rects, key=lambda o: o["w"] * o["h"])
+assert root["w"] * root["h"] >= 0.9 * d["width"] * d["height"], root
+assert root.get("alpha", 255) == 255 and root.get("opacity", 1) == 1, root
+assert root["color"].lower() not in ("#000000", "#000"), root
+PYEOF
 echo "PASS: fabric settings mounted and presented"
