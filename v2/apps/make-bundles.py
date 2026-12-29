@@ -630,8 +630,9 @@ def main():
             # Build 12: file upload chooser picker; refresh-pristine
             # needs the bump to land it.
             # Build 13: PWA root registration under runtime appId.
+            # Build 14: PWA standalone chrome + per-app tab ownership.
             "version": "2.1.0",
-            "build": 13,
+            "build": 14,
             "singleInstance": True,
         }
 

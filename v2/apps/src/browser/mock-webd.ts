@@ -172,6 +172,10 @@ const nextId = (p: string) => p + "-" + ++seq;
 
 export class MockWebd implements WebdClient {
   readonly engine = "mock" as const;
+  private readonly owner: string;
+  constructor(owner: string = "browser") {
+    this.owner = owner;
+  }
   private tabsMap = new Map<string, MockTab>();
   private activeId: string | null = null;
   private historyLog: HistoryEntry[] = [];
@@ -322,6 +326,7 @@ export class MockWebd implements WebdClient {
     const tab: MockTab = {
       state: {
         id: nextId("tab"),
+        owner: this.owner,
         url,
         title: "",
         private: !!opts?.private,

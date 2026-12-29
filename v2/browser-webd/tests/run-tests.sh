@@ -331,6 +331,36 @@ check "tabs empty after close" "$OUT" '"tabs":[]'
 OUT=$(web clear-history)
 check "clear history" "$OUT" '"cleared":'
 
+# Per-app tab ownership (GF65 2026-12-29): two PWA windows plus
+# Browser share the daemon, never each other's tabs/active tab.
+# Opening Facebook must not repoint YouTube/Office.
+OUT=$(web open-tab --owner pwa-youtube-test "https://www.youtube.com/")
+check "pwa youtube tab owner" "$OUT" '"owner":"pwa-youtube-test"'
+YT_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(tab-[0-9]*\)".*/\1/p')
+OUT=$(web open-tab --owner pwa-office-test "https://www.office.com/")
+OFFICE_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(tab-[0-9]*\)".*/\1/p')
+OUT=$(web open-tab --owner pwa-facebook-test "https://www.facebook.com/")
+FB_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(tab-[0-9]*\)".*/\1/p')
+OUT=$(web tabs --owner pwa-youtube-test)
+check "youtube window sees only youtube" "$OUT" 'youtube.com'
+check_not "youtube window never sees facebook" "$OUT" 'facebook.com'
+check_not "youtube window never sees office" "$OUT" 'office.com'
+check "youtube active is its own tab" "$OUT" "\"activeId\":\"$YT_ID\""
+OUT=$(web tabs --owner pwa-office-test)
+check "office active is its own tab" "$OUT" "\"activeId\":\"$OFFICE_ID\""
+check_not "office window never sees facebook" "$OUT" 'facebook.com'
+OUT=$(web tabs --owner browser)
+check "browser window sees no pwa tabs" "$OUT" '"tabs":[]'
+OUT=$(web activate "$FB_ID")
+OUT=$(web tabs --owner pwa-youtube-test)
+check "activating facebook leaves youtube active" "$OUT" "\"activeId\":\"$YT_ID\""
+OUT=$(web open-tab --owner 'bad owner!' "https://example.com/")
+check "invalid owner rejected" "$OUT" "exit:2"
+OUT=$(web close-tab "$YT_ID"); OUT=$(web close-tab "$OFFICE_ID")
+OUT=$(web close-tab "$FB_ID")
+OUT=$(web tabs)
+check "owner tabs cleaned up" "$OUT" '"tabs":[]'
+
 # Exec-failure diagnosis (round 4 silent 127): a tab whose execv
 # fails must log errno verbatim (prefixed) and exit 125, distinct
 # from orphan 124 and loader 127 — never silent.
