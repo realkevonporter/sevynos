@@ -6,12 +6,21 @@
 // committed hartford.json. Attribution is shown in-game:
 // HARTFORD_ATTRIBUTION (ODbL 1.0).
 //
+// City-twin pipeline: v2/apps/assets/underground/city-twin/
+// (fetch/config/provenance/licences/gates). Cooked cells carry
+// per-type procedural facades, park trees/paths, bridge
+// piers/parapets/towers, and landmark massing at documented
+// heights (Travelers Tower 161 m tapered, Capitol 87 m incl.
+// dome, PeoplesBank Arena bowl). No floating gold markers.
+//
 // Honest limits, labelled in the HUD/help:
 // - Building heights are real only where OSM tags them
-//   (94/1142); the rest are estimates from the source data.
-// - Capitol dome / Memorial Arch / Old State House cupola are
-//   simple original silhouettes at the real OSM positions.
-// - Bridge decks sit a flat +7 m over local terrain.
+//   (94/1142) or a documented landmark override applies; the
+//   rest are estimates from the source data.
+// - Landmark silhouettes are original procedural massing at the
+//   real OSM positions, not surveyed models.
+// - Bridge decks sit a flat +7 m over local terrain; piers /
+//   towers / cables are generic procedural structure.
 // - Elevation is coarse SRTM 30 m (river ~0 m game y, Capitol
 //   terrace ~+20 m), bilinear-interpolated; it drives the car
 //   ground height, so hills are real but smooth.
@@ -117,7 +126,34 @@ const CELLS = HARTFORD_DATA.cells as unknown as {
   cz: number;
   file: string;
   bytes: number;
+  lod1File: string;
+  lod1Bytes: number;
 }[];
+export const HARTFORD_LANDMARK_HEIGHTS =
+  HARTFORD_DATA.landmarkHeightsM as unknown as Record<string, number>;
+
+/** LOD policy (mirrors city-twin-report.json lodPolicy, gated by
+ * verify-city-twin.py): full-detail cells within 380 m of the
+ * car, massing-only LOD1 twins beyond, 40 m hysteresis so a
+ * cell on the boundary does not flip-flop. Load radius grew
+ * 430 -> 700 m because far cells now cost LOD1 bytes/tris;
+ * worst simulated resident set is ~5.4 MiB of the 26 MiB
+ * streaming budget. */
+export const HARTFORD_LOD0_MAX_DIST = 380;
+const HARTFORD_LOD_HYSTERESIS = 40;
+
+export function hartfordCellLod(
+  dist: number,
+  previous: 0 | 1 | undefined,
+): 0 | 1 {
+  if (previous === 0) {
+    return dist > HARTFORD_LOD0_MAX_DIST + HARTFORD_LOD_HYSTERESIS ? 1 : 0;
+  }
+  if (previous === 1) {
+    return dist < HARTFORD_LOD0_MAX_DIST - HARTFORD_LOD_HYSTERESIS ? 0 : 1;
+  }
+  return dist <= HARTFORD_LOD0_MAX_DIST ? 0 : 1;
+}
 const CLIP = HARTFORD_DATA.clip as unknown as [number, number, number, number];
 
 /** Bilinear SRTM elevation as game y (river level = 0). */
@@ -394,6 +430,8 @@ export interface HartfordState {
   setup: CarSetup;
   streaming: StreamingWorld;
   residentKey: string;
+  /** Per-cell LOD choice ("cx,cz" -> 0|1) for hysteresis. */
+  lodByCell: Record<string, 0 | 1>;
   props: HartfordProp[];
   accumulator: number;
   time: number;
@@ -431,11 +469,11 @@ export function createHartford(career: Career): HartfordState {
   const streaming = new StreamingWorld({
     cellSize: HARTFORD_CELL_SIZE,
     budgetBytes: 26 * 1024 * 1024,
-    maxResidentCells: 30,
-    loadRadius: 430,
-    unloadRadius: 580,
+    maxResidentCells: 44,
+    loadRadius: 700,
+    unloadRadius: 850,
     prefetchTime: 2.5,
-    prefetchRadius: 520,
+    prefetchRadius: 760,
     maxConcurrentLoads: 6,
     maxLoadsPerUpdate: 6,
     maxUnloadsPerUpdate: 8,
@@ -449,7 +487,9 @@ export function createHartford(career: Career): HartfordState {
   for (const cell of CELLS) {
     streaming.register({
       coord: { x: cell.cx, z: cell.cz },
-      bytes: cell.bytes,
+      // Charged at the LOD0/LOD1 mean: far cells resident as
+      // LOD1, near cells upgrade to LOD0 in place.
+      bytes: Math.round((cell.bytes + cell.lod1Bytes) / 2),
       itemCount: 1,
     });
   }
@@ -460,6 +500,7 @@ export function createHartford(career: Career): HartfordState {
     setup,
     streaming,
     residentKey: "",
+    lodByCell: {},
     props: placeProps(),
     accumulator: 0,
     time: 0,
@@ -491,10 +532,21 @@ function updateStreaming(state: HartfordState): boolean {
     { x: v.x, y: v.y, z: v.z },
     { x: v.vx, y: 0, z: v.vz },
   );
-  const key = update.resident
-    .map((c) => c.x + "," + c.z)
-    .sort()
-    .join(";");
+  // Resident set + per-cell LOD choice: crossing the 380 m
+  // boundary (with hysteresis) changes the key, so the static
+  // scene rebuilds with the other twin.
+  const parts: string[] = [];
+  for (const c of update.resident) {
+    const cellKey = c.x + "," + c.z;
+    const dist = Math.hypot(
+      (c.x + 0.5) * HARTFORD_CELL_SIZE - v.x,
+      (c.z + 0.5) * HARTFORD_CELL_SIZE - v.z,
+    );
+    const lod = hartfordCellLod(dist, state.lodByCell[cellKey]);
+    state.lodByCell[cellKey] = lod;
+    parts.push(cellKey + ":L" + lod);
+  }
+  const key = parts.sort().join(";");
   const changed = key !== state.residentKey;
   state.residentKey = key;
   return changed;
@@ -857,7 +909,12 @@ export function resetHartfordToRoad(state: HartfordState): void {
  * geometry is authored in world coordinates, so instances sit
  * at the origin; the daemon frustum-culls per model bounds. */
 export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
-  const resident = new Set(state.residentKey.split(";").filter(Boolean));
+  const resident = new Set(
+    state.residentKey
+      .split(";")
+      .filter(Boolean)
+      .map((part) => part.split(":")[0]),
+  );
   const out: MeshInstance[] = [];
   // County road ribbons outside the detailed downtown clip,
   // rebuilt when the player crosses a 1 km county cell.
@@ -876,9 +933,11 @@ export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
     });
   }
   for (const cell of CELLS) {
-    if (!resident.has(cell.cx + "," + cell.cz)) continue;
+    const cellKey = cell.cx + "," + cell.cz;
+    if (!resident.has(cellKey)) continue;
+    const lod = state.lodByCell[cellKey] ?? 0;
     out.push({
-      model: modelPath(cell.file),
+      model: modelPath(lod === 1 ? cell.lod1File : cell.file),
       pos: [0, 0, 0],
       castShadow: false,
     });
@@ -913,8 +972,11 @@ export function hartfordPropInstances(state: HartfordState): MeshInstance[] {
 
 export function hartfordStatsLabel(state: HartfordState): string {
   const s = state.streaming.stats();
+  const lod0 = Object.values(state.lodByCell).filter((l) => l === 0).length;
+  const lod1 = Object.values(state.lodByCell).filter((l) => l === 1).length;
   return (
-    `Streaming: ${s.residentCells}/${s.registeredCells} cells resident · ` +
+    `Streaming: ${s.residentCells}/${s.registeredCells} cells resident ` +
+    `(LOD0 ${lod0} · LOD1 ${lod1}) · ` +
     `${(s.residentBytes / 1048576).toFixed(1)} MiB · ` +
     `loads ${s.loadsCompleted} · evictions ${s.evictions}`
   );
@@ -934,8 +996,19 @@ export function hartfordGroundProbe(state: HartfordState): number {
   return hit ? v.y + 30 - hit.distance : hartfordGroundY(v.x, v.z);
 }
 
+const FLOODLIT_LANDMARKS = new Set([
+  "Connecticut State Capitol",
+  "Travelers Tower",
+  "Soldiers and Sailors Memorial Arch",
+  "Old State House",
+  "PeoplesBank Arena",
+  "Colt Armory",
+]);
+
 /** Night rig for Hartford: moon + headlights + underglow +
- * landmark gold pools near the car. */
+ * floodlights on the major landmarks near the car (the real
+ * Capitol/Travelers are floodlit; minor landmarks get no
+ * marker light — discovery is HUD/minimap, not 3D). */
 export function hartfordLights(
   state: HartfordState,
   time: number,
@@ -958,7 +1031,9 @@ export function hartfordLights(
     outer: 32,
   });
   const pools = HARTFORD_LANDMARKS.filter(
-    (lm) => Math.hypot(lm.x - vehicle.x, lm.z - vehicle.z) < 150,
+    (lm) =>
+      FLOODLIT_LANDMARKS.has(lm.n) &&
+      Math.hypot(lm.x - vehicle.x, lm.z - vehicle.z) < 320,
   )
     .slice(0, 4)
     .map((lm) => ({

@@ -1,0 +1,90 @@
+{
+ "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0. Elevation: NASA/USGS SRTM via OpenTopoData.",
+ "bridgeCables": 42,
+ "bridgePiers": 620,
+ "bridgeTowers": 6,
+ "cellSize": 256.0,
+ "city": "hartford",
+ "clip": [
+  -1050.0,
+  -1150.0,
+  1600.0,
+  1350.0
+ ],
+ "counts": {
+  "buildings": 1142,
+  "landmarks": 170,
+  "parks": 194,
+  "roads": 4135,
+  "water": 14
+ },
+ "facades": {
+  "apartments": 58,
+  "boathouse:no-windows": 1,
+  "bridge:no-windows": 11,
+  "church": 13,
+  "civic": 4,
+  "college": 1,
+  "commercial": 19,
+  "construction:no-windows": 1,
+  "deck:no-windows": 4,
+  "garage:no-windows": 4,
+  "hospital": 2,
+  "hotel": 6,
+  "house": 25,
+  "industrial": 1,
+  "office": 25,
+  "parking": 15,
+  "public": 1,
+  "retail": 1,
+  "roof:no-windows": 51,
+  "school": 3,
+  "semidetached_house": 1,
+  "service:no-windows": 6,
+  "shed:no-windows": 2,
+  "skybridge:no-windows": 1,
+  "stadium": 1,
+  "train_station": 1,
+  "university": 2,
+  "yes:lowrise": 807,
+  "yes:midrise": 67,
+  "yes:tower": 8
+ },
+ "goldMarkers": 0,
+ "landmarkHeightsM": {
+  "City Place I": 164.0,
+  "Colt Armory dome": 30.4,
+  "Connecticut State Capitol": 87.0,
+  "Old State House cupola": 27.2,
+  "PeoplesBank Arena": 29.5,
+  "Soldiers and Sailors Memorial Arch": 29.4,
+  "Travelers Tower": 161.0
+ },
+ "license": "https://opendatacommons.org/licenses/odbl/1-0/",
+ "lodPolicy": {
+  "budgetBytes": 27262976,
+  "loadRadiusM": 700,
+  "lod0MaxDistM": 380,
+  "note": "runtime picks LOD1 beyond lod0MaxDistM (hysteresis 40 m); resident bytes charged at the selected LOD",
+  "unloadRadiusM": 850
+ },
+ "lods": {
+  "lod0": {
+   "bytes": 29513284,
+   "cells": 132,
+   "tris": 297279,
+   "verts": 589825
+  },
+  "lod1": {
+   "bytes": 7078572,
+   "cells": 132,
+   "tris": 53355,
+   "verts": 100015
+  }
+ },
+ "parkPaths": 65,
+ "source": "hartford.json",
+ "sourceSha256": "434c1efb67836407385cff109084fb22e663fc676c853321cc4c37ade7e4ef66",
+ "trees": 1596,
+ "windows": 81370
+}

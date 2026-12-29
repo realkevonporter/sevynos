@@ -5,11 +5,23 @@ elevation; see hartford.json meta.attribution, ODbL 1.0).
 
 Outputs (all committed; rerun after replacing hartford.json):
   models/hartford-cell-<cx>-<cz>.glb  one streaming chunk per
-      256 m cell: elevation ground, road ribbons + centre paint,
-      extruded building footprints with lit windows, parks,
-      Connecticut River, streetlights, landmark markers and
-      simple original hand-modelled Capitol dome / Memorial
-      Arch / Old State House cupola silhouettes.
+      256 m cell (LOD0) plus a -lod1.glb twin (massing only:
+      no windows/paint/lights/trees, coarse ground) selected
+      by distance at runtime within the streaming budget:
+      elevation ground, road ribbons + centre paint, extruded
+      building footprints with per-type procedural facades,
+      parks with trees/paths, Connecticut River, bridges with
+      piers/parapets/towers, streetlights, and original
+      landmark massing (Capitol dome to 87 m, Travelers Tower
+      tapered to 161 m, PeoplesBank Arena, Memorial Arch,
+      Old State House cupola). No floating landmark markers:
+      landmarks are the buildings themselves; discovery is a
+      HUD/minimap concern, not 3D geometry.
+  city-twin-report.json               deterministic cook report
+      (facade histogram, landmark heights, bridge/tree counts,
+      LOD0/LOD1 tris+bytes, source hash, attribution) checked
+      by city-twin/verify-city-twin.py.
+  Pipeline (fetch/config/provenance/licences): city-twin/.
   asset-manifest.json                 re-cooked entries for the
       new chunks (existing entries preserved verbatim).
   ../../src/underground/hartford-data.ts
@@ -72,6 +84,11 @@ MATERIALS = [
     ("marble", (0.62, 0.60, 0.55), (0.04, 0.04, 0.03), 0.0, 0.55),
     ("lamp", (0.5, 0.4, 0.2), (1.0, 0.72, 0.38), 0.0, 0.4),
     ("pole", (0.10, 0.10, 0.12), (0, 0, 0), 0.7, 0.45),
+    ("tree-canopy", (0.05, 0.17, 0.06), (0, 0, 0), 0.0, 0.96),
+    ("tree-trunk", (0.16, 0.10, 0.06), (0, 0, 0), 0.0, 0.95),
+    ("bridge-steel", (0.20, 0.26, 0.30), (0, 0, 0), 0.65, 0.45),
+    ("arena-panel", (0.34, 0.36, 0.40), (0, 0, 0), 0.25, 0.60),
+    ("path", (0.42, 0.36, 0.27), (0, 0, 0), 0.0, 0.94),
 ]
 MAT = {name: i for i, (name, *_rest) in enumerate(MATERIALS)}
 WALLS = ["wall-brick", "wall-stone", "wall-concrete", "wall-glass",
@@ -110,6 +127,8 @@ UV_SCALE = {
     "wall-slate": 6.0, "wall-white": 6.0,
     "win-warm": 1.5, "win-cool": 1.5, "win-dark": 1.5,
     "gold": 4.0, "marble": 6.0, "lamp": 1.0, "pole": 2.0,
+    "tree-canopy": 3.0, "tree-trunk": 1.5, "bridge-steel": 4.0,
+    "arena-panel": 6.0, "path": 3.0,
 }
 # Albedo edge length (px, power of two). Normal/MR are half.
 TEX_SIZE = {
@@ -120,6 +139,8 @@ TEX_SIZE = {
     "wall-slate": 128, "wall-white": 128,
     "paint": 64, "win-warm": 64, "win-cool": 64, "win-dark": 64,
     "gold": 64, "lamp": 64, "pole": 64,
+    "tree-canopy": 64, "tree-trunk": 64, "bridge-steel": 64,
+    "arena-panel": 128, "path": 64,
 }
 NORMAL_SCALE = {
     "asphalt": 0.7, "pavement": 0.8, "ground": 0.6, "park": 0.7,
@@ -492,19 +513,49 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
         height = grain * 0.3 + rust * 0.2
         rough = _lerp(115.0, 210.0, rust)
         metal = _lerp(178.0, 40.0, rust)
+    elif name == "tree-canopy":
+        leaf = _hash_lattice(int(u * 24), int(v * 24), 0x7EEE)
+        col = (26 + leaf * 30 + grain * 16, 74 + leaf * 52 + grain * 22,
+               30 + leaf * 26)
+        height = leaf * 0.8 + grain * 0.4
+        rough = 245.0
+    elif name == "tree-trunk":
+        bark = 0.5 + 0.5 * math.sin(u * 18 * 2 * math.pi + grain * 5)
+        col = tuple(c * (0.7 + bark * 0.5) for c in col)
+        height = bark * 0.6
+        rough = 242.0
+    elif name == "bridge-steel":
+        seam = (u * 8) % 1.0 < 0.05
+        col = tuple(c * (0.85 + grain * 0.3) for c in col)
+        if seam:
+            col = _blend3(col, (34, 40, 46), 0.8)
+        height = grain * 0.2 - (0.6 if seam else 0.0)
+        rough, metal = 115.0, 165.0
+    elif name == "arena-panel":
+        panel = (u * 6) % 1.0 < 0.04 or (v * 3) % 1.0 < 0.05
+        col = tuple(c * (0.88 + grain * 0.24) for c in col)
+        if panel:
+            col = _blend3(col, (70, 74, 82), 0.8)
+        height = grain * 0.2 - (0.6 if panel else 0.0)
+        rough, metal = 153.0, 64.0
+    elif name == "path":
+        col = tuple(c * (0.85 + grain * 0.3) + speckle * 10 for c in col)
+        height = grain * 0.35 + speckle * 0.15
+        rough = 240.0
     return col, height, rough, metal, emissive
 
 
 _MAPS_CACHE = {}
 
 
-def material_maps(name):
+def material_maps(name, size=None):
     """{base, normal, mr, emissive?} -> (png_name, png_bytes,
     size) plus raw roughness stats for tests/report. Cached:
     every cell embeds byte-identical maps for a material."""
-    if name in _MAPS_CACHE:
-        return _MAPS_CACHE[name]
-    size = TEX_SIZE[name]
+    if size is None:
+        size = TEX_SIZE[name]
+    if (name, size) in _MAPS_CACHE:
+        return _MAPS_CACHE[(name, size)]
     seed = 0x5EED + MAT[name] * 0x1F3D
     n1 = _Noise(seed, 4)
     n2 = _Noise(seed ^ 0x9E37, 8)
@@ -573,7 +624,7 @@ def material_maps(name):
         maps["emissive"] = ("hartford-%s-lit.png" % name,
                             _png_encode(size, size, bytes(emissive), 10),
                             size)
-    _MAPS_CACHE[name] = maps
+    _MAPS_CACHE[(name, size)] = maps
     return maps
 
 
@@ -785,11 +836,130 @@ def cell_of(x, z):
     return (math.floor(x / CELL), math.floor(z / CELL))
 
 
-def build_chunks(data, elev):
+# ---------------------------------------------------------------------
+# City-twin cook (2026-12-29): per-type procedural facades,
+# landmark massing at documented heights, park trees/paths,
+# bridge structure, LOD1 massing twins. Deterministic: every
+# choice is a seeded hash of stable inputs (footprint centroid,
+# building type, grid cell) -- no random module, no wall clock.
+# Generic over the cooked-city schema (city-twin/): another city
+# supplies its own <city>.json + landmark overrides and reuses
+# this cook unchanged.
+# ---------------------------------------------------------------------
+
+# Documented architectural heights (metres) overriding OSM tags
+# that are wrong/partial for these landmarks. Sources are cited
+# in city-twin/cities/hartford.json; silhouettes are original
+# procedural massing, not surveyed models.
+LANDMARK_HEIGHTS = {
+    "Travelers Tower": 161.0,          # 527 ft, tapered tiers
+    "Connecticut State Capitol": 87.0,  # 287 ft incl. dome/cupola
+    "City Place I": 164.0,             # 537 ft (OSM tag 179 = antenna)
+    "PeoplesBank Arena": 26.0,         # arena massing (approx.)
+}
+
+# Per-type facade recipe: palette (seed picks within the type's
+# own palette, never across types), floor height, window column
+# spacing, lit ratio at night, window size, tone. Types not
+# listed fall back by height (see facade_for).
+#   wall palette, floor_m, col_m, lit, win_w, win_h, tone
+FACADE_BY_TYPE = {
+    "office":      (["wall-glass", "wall-dark", "wall-concrete"], 3.6, 3.0, 0.50, 1.9, 2.2, "cool"),
+    "commercial":  (["wall-stone", "wall-sand", "wall-concrete"], 3.4, 3.6, 0.45, 2.0, 2.0, "warm"),
+    "retail":      (["wall-brick", "wall-stone"], 3.4, 3.6, 0.55, 2.2, 2.2, "warm"),
+    "apartments":  (["wall-brick", "wall-stone", "wall-sand"], 3.1, 3.4, 0.55, 1.4, 1.7, "warm"),
+    "house":       (["wall-sand", "wall-white", "wall-brick"], 2.9, 3.8, 0.50, 1.2, 1.5, "warm"),
+    "semidetached_house": (["wall-sand", "wall-white"], 2.9, 3.8, 0.50, 1.2, 1.5, "warm"),
+    "church":     (["wall-stone", "wall-sand"], 6.0, 5.0, 0.30, 1.6, 3.6, "warm"),
+    "civic":      (["marble", "wall-stone"], 4.2, 2.6, 0.35, 1.2, 2.8, "warm"),
+    "public":     (["wall-stone", "wall-concrete"], 4.0, 3.2, 0.40, 1.5, 2.4, "warm"),
+    "hotel":      (["wall-concrete", "wall-dark", "wall-stone"], 3.2, 3.2, 0.62, 1.6, 1.9, "warm"),
+    "hospital":   (["wall-white", "wall-concrete"], 3.6, 3.4, 0.50, 1.7, 2.0, "cool"),
+    "school":     (["wall-brick", "wall-sand"], 3.6, 3.6, 0.35, 1.8, 2.2, "warm"),
+    "university": (["wall-brick", "wall-stone"], 3.6, 3.6, 0.40, 1.7, 2.2, "warm"),
+    "college":    (["wall-brick", "wall-stone"], 3.6, 3.6, 0.40, 1.7, 2.2, "warm"),
+    "industrial": (["wall-dark", "wall-concrete"], 4.5, 6.0, 0.20, 3.0, 2.4, "cool"),
+    "train_station": (["wall-stone", "wall-brick"], 5.0, 4.0, 0.45, 2.0, 3.0, "warm"),
+    "parking":    (["wall-concrete"], 3.0, 4.0, 0.0, 0.0, 0.0, "cool"),  # open decks
+    "stadium":    (["arena-panel"], 4.0, 4.0, 0.0, 0.0, 0.0, "cool"),   # arena massing
+}
+NO_WINDOW_TYPES = {"roof", "shed", "garage", "service", "boathouse",
+                   "deck", "bridge", "skybridge", "construction"}
+
+
+def facade_for(b, height, seed):
+    """(wall, floor_m, col_m, lit, win_w, win_h, tone, label).
+    Deterministic per building: palette choice is seeded by the
+    footprint, recipe by OSM building type (height fallback for
+    the 882 building=yes footprints)."""
+    t = b.get("t") or "yes"
+    if t in NO_WINDOW_TYPES:
+        return ("wall-concrete" if t != "roof" else "roof",
+                3.2, 4.0, 0.0, 0.0, 0.0, "cool", t + ":no-windows")
+    if t in FACADE_BY_TYPE:
+        palette, fl, col, lit, ww, wh, tone = FACADE_BY_TYPE[t]
+        if t == "office" and height > 45:
+            palette = ["wall-glass", "wall-dark"]
+        wall = palette[int(seed * len(palette)) % len(palette)]
+        return (wall, fl, col, lit, ww, wh, tone, t)
+    # building=yes / unknown: height-banded downtown recipe.
+    if height > 45:
+        palette, label = ["wall-glass", "wall-dark", "wall-slate"], "yes:tower"
+        return (palette[int(seed * 3) % 3], 3.6, 3.0, 0.50, 1.9, 2.2, "cool", label)
+    if height > 18:
+        palette = ["wall-concrete", "wall-brick", "wall-stone", "wall-slate"]
+        return (palette[int(seed * 4) % 4], 3.3, 3.4, 0.50, 1.6, 1.9, "warm", "yes:midrise")
+    palette = ["wall-brick", "wall-sand", "wall-white", "wall-concrete"]
+    return (palette[int(seed * 4) % 4], 3.1, 3.6, 0.50, 1.4, 1.7, "warm", "yes:lowrise")
+
+
+def _point_in_poly(x, z, poly):
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x0, z0 = poly[i]
+        x1, z1 = poly[(i + 1) % n]
+        if (z0 > z) != (z1 > z):
+            if x < (x1 - x0) * (z - z0) / (z1 - z0) + x0:
+                inside = not inside
+    return inside
+
+
+def _poly_area(poly):
+    return abs(signed_area(poly))
+
+
+def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
+    """lod 0 = full detail; lod 1 = massing twin (extrusions,
+    decks, silhouettes; no windows/paint/lights/trees/parapets,
+    coarse ground). Same cells, same footprints, so LOD swap
+    never moves a wall."""
+    detail = lod == 0
+    if stats is None:
+        stats = {}
+    for k in ("trees", "park_paths", "bridge_piers", "bridge_towers",
+              "bridge_cables", "windows", "facades", "landmarks"):
+        stats.setdefault(k, {} if k in ("facades", "landmarks") else 0)
     chunks = {}
 
     def chunk_for(x, z):
         return chunks.setdefault(cell_of(x, z), Chunk())
+
+    def tree(ch, x, z, seed):
+        y = elev.at(x, z)
+        h = 4.5 + seed * 3.5
+        r = 1.7 + seed * 1.3
+        ch.box("tree-trunk", x, y + h * 0.3, z, 0.32, h * 0.6, 0.32)
+        cy = y + h * 0.62
+        seg = 6
+        top = (x, cy + r * 1.5, z)
+        bot = (x, cy - r * 0.55, z)
+        ring = [(x + r * math.cos(s / seg * 2 * math.pi), cy,
+                 z + r * math.sin(s / seg * 2 * math.pi)) for s in range(seg)]
+        for s in range(seg):
+            ch.tri("tree-canopy", top, ring[s], ring[(s + 1) % seg])
+            ch.tri("tree-canopy", bot, ring[(s + 1) % seg], ring[s])
+        stats["trees"] += 1
 
     # Parks + water (skip underground tunnel conduits).
     for park in data["parks"]:
@@ -802,6 +972,53 @@ def build_chunks(data, elev):
             tri = [(pts[k][0], elev.at(pts[k][0], pts[k][1]) + 0.03, pts[k][1])
                    for k in (ia, ib, ic)]
             ch.tri("park", tri[0], tri[2], tri[1])
+        if not detail or park.get("k") in ("cemetery",):
+            continue
+        area = _poly_area(poly)
+        name = park.get("n") or ""
+        # Bushnell Park / Capitol grounds / riverfront get the
+        # dense treatment; every sizeable green gets trees so no
+        # park reads as a flat decal.
+        hero = any(k in name for k in ("Bushnell", "Capitol", "Riverfront",
+                                       "Riverside", "Great River", "Colt Park"))
+        if area < 2500 and not hero:
+            continue
+        spacing = 15.0 if hero else 21.0
+        xs = [p[0] for p in poly]
+        zs = [p[1] for p in poly]
+        gx = math.floor(min(xs) / spacing) * spacing
+        placed = 0
+        while gx <= max(xs) and placed < 420:
+            gz = math.floor(min(zs) / spacing) * spacing
+            while gz <= max(zs) and placed < 420:
+                seed = hash01(gx * 0.37, gz * 0.53)
+                x = gx + (seed - 0.5) * spacing * 0.7
+                z = gz + (hash01(gz * 0.41, gx * 0.29) - 0.5) * spacing * 0.7
+                if seed > 0.22 and _point_in_poly(x, z, poly):
+                    tree(chunk_for(x, z), x, z, seed)
+                    placed += 1
+                gz += spacing
+            gx += spacing
+        # Park paths: spokes from the centroid to boundary
+        # points (Bushnell's real paths radiate from the Arch /
+        # fountain; generic parks get the same readable layout).
+        if hero or area > 12000:
+            step = max(1, len(poly) // 7)
+            for i in range(0, len(poly), step):
+                x1, z1 = poly[i]
+                # Stop short of the boundary (path stays in park).
+                ex, ez = cxm + (x1 - cxm) * 0.92, czm + (z1 - czm) * 0.92
+                ln = math.hypot(ex - cxm, ez - czm)
+                if ln < 18:
+                    continue
+                px, pz = -(ez - czm) / ln * 1.6, (ex - cxm) / ln * 1.6
+                y0 = elev.at(cxm, czm) + 0.09
+                y1 = elev.at(ex, ez) + 0.09
+                chunk_for((cxm + ex) / 2, (czm + ez) / 2).quad(
+                    "path",
+                    (cxm - px, y0, czm - pz), (cxm + px, y0, czm + pz),
+                    (ex + px, y1, ez + pz), (ex - px, y1, ez - pz))
+                stats["park_paths"] += 1
     for water in data["water"]:
         if water.get("tunnel"):
             continue
@@ -818,6 +1035,8 @@ def build_chunks(data, elev):
 
     # Roads: ribbons. Drivable asphalt + centre paint; footways
     # as pavement detail; steps/cycleway/path skipped (labelled).
+    # Bridges get structure: paired piers, parapets, and on long
+    # river spans towers + cable stays (procedural, labelled).
     for road in data["roads"]:
         cls = road["c"]
         if cls in ("steps", "cycleway", "path", "elevator"):
@@ -826,6 +1045,17 @@ def build_chunks(data, elev):
         half = max(road["w"], 2.0) / 2.0
         pts = road["p"]
         bridge = bool(road.get("bridge"))
+        total_len = sum(math.hypot(pts[i + 1][0] - pts[i][0],
+                                   pts[i + 1][1] - pts[i][1])
+                        for i in range(len(pts) - 1))
+        river_span = (bridge and total_len > 240
+                      and min(p[0] for p in pts) < 430
+                      and max(p[0] for p in pts) > 560)
+        dist_along = 0.0
+        next_pier = 21.0
+        tower_at = [total_len / 3.0, 2.0 * total_len / 3.0] if river_span else []
+        tower_tops = []
+        deck_points = []  # (dist, x, y, z) for cables
         for i in range(len(pts) - 1):
             (x0, z0), (x1, z1) = pts[i], pts[i + 1]
             dx, dz = x1 - x0, z1 - z0
@@ -839,12 +1069,58 @@ def build_chunks(data, elev):
             ch.quad(mat,
                     (x0 - px, y0, z0 - pz), (x0 + px, y0, z0 + pz),
                     (x1 + px, y1, z1 + pz), (x1 - px, y1, z1 - pz))
-            if bridge and i % 2 == 0:
-                my = min(y0, y1)
-                ch.box("pole", (x0 + x1) / 2, my / 2 - 0.5, (z0 + z1) / 2,
-                       1.6, max(my, 1.0), 1.6)
-            if cls in PAINTED:
-                # Centre dashes every ~9 m.
+            if bridge:
+                # Deck edge girder + parapet rail (LOD0).
+                if detail:
+                    for sgn in (-1, 1):
+                        ch.quad("bridge-steel",
+                                (x0 + px * sgn, y0 - 0.9, z0 + pz * sgn),
+                                (x1 + px * sgn, y1 - 0.9, z1 + pz * sgn),
+                                (x1 + px * sgn, y1 + 1.05, z1 + pz * sgn),
+                                (x0 + px * sgn, y0 + 1.05, z0 + pz * sgn))
+                # Paired piers every ~42 m down to water/ground.
+                while next_pier <= dist_along + ln:
+                    t = (next_pier - dist_along) / ln
+                    mx, mz = x0 + dx * t, z0 + dz * t
+                    my = y0 + (y1 - y0) * t
+                    foot = min(elev.at(mx, mz), 0.0) - 1.0
+                    pch = chunk_for(mx, mz)
+                    for sgn in (-1, 1):
+                        ox, oz = px * 0.72 * sgn, pz * 0.72 * sgn
+                        pch.box("wall-concrete", mx + ox, (my + foot) / 2,
+                                mz + oz, 1.7, max(my - foot, 1.0), 1.7)
+                        stats["bridge_piers"] += 1
+                    # Cross beam under the deck.
+                    pch.box("wall-concrete", mx, my - 1.1, mz,
+                            max(half * 1.6, 2.0), 1.1, 1.4,
+                            rot=math.atan2(dx, dz))
+                    next_pier += 42.0
+                if river_span:
+                    step = 14.0
+                    d = math.ceil(dist_along / step) * step
+                    while d <= dist_along + ln:
+                        t = (d - dist_along) / ln
+                        deck_points.append((d, x0 + dx * t,
+                                            y0 + (y1 - y0) * t, z0 + dz * t))
+                        d += step
+                for td in list(tower_at):
+                    if dist_along <= td <= dist_along + ln:
+                        t = (td - dist_along) / ln
+                        mx, mz = x0 + dx * t, z0 + dz * t
+                        my = y0 + (y1 - y0) * t
+                        tch = chunk_for(mx, mz)
+                        for sgn in (-1, 1):
+                            ox, oz = px * 0.95 * sgn, pz * 0.95 * sgn
+                            tch.box("bridge-steel", mx + ox, my + 13.0,
+                                    mz + oz, 1.5, 27.0, 1.5)
+                        tch.box("bridge-steel", mx, my + 24.5, mz,
+                                max(half * 2.1, 3.0), 1.6, 1.6,
+                                rot=math.atan2(dx, dz))
+                        tower_tops.append((td, mx, my + 26.5, mz))
+                        stats["bridge_towers"] += 1
+                        tower_at.remove(td)
+            dist_along += ln
+            if detail and cls in PAINTED:
                 steps = max(1, int(ln // 9))
                 for s in range(steps):
                     t0 = (s * 9 + 1.0) / ln
@@ -859,8 +1135,7 @@ def build_chunks(data, elev):
                     ch.quad("paint",
                             (ax - qx, ay, az - qz), (ax + qx, ay, az + qz),
                             (bx + qx, by, bz + qz), (bx - qx, by, bz - qz))
-            # Streetlights on bigger roads every ~36 m.
-            if cls in ("primary", "secondary", "tertiary") and ln > 8:
+            if detail and cls in ("primary", "secondary", "tertiary") and ln > 8:
                 count = int(ln // 48)
                 for s in range(count):
                     t = (s * 48 + 24) / ln
@@ -869,28 +1144,26 @@ def build_chunks(data, elev):
                     ly = elev.at(lx, lz)
                     ch.box("pole", lx, ly + 3.0, lz, 0.18, 6.0, 0.18)
                     ch.box("lamp", lx, ly + 6.1, lz, 0.55, 0.22, 0.55)
+        # Cable stays from tower tops to deck anchor points.
+        if detail:
+            for (td, tx, ty, tz) in tower_tops:
+                for (dd, ddx, ddy, ddz) in deck_points:
+                    if abs(dd - td) < 24 or abs(dd - td) > 120:
+                        continue
+                    if int(dd) % 28 >= 14:
+                        continue
+                    cch = chunk_for((tx + ddx) / 2, (tz + ddz) / 2)
+                    # Thin vertical ribbon along the cable line.
+                    cch.quad("bridge-steel",
+                             (tx, ty, tz), (ddx, ddy + 1.0, ddz),
+                             (ddx, ddy + 1.35, ddz), (tx, ty + 0.35, tz))
+                    stats["bridge_cables"] += 1
 
-    # Buildings: extruded footprints + seeded lit windows.
-    for b in data["buildings"]:
-        poly = b["p"]
-        if len(poly) < 3:
-            continue
-        cxm = sum(p[0] for p in poly) / len(poly)
-        czm = sum(p[1] for p in poly) / len(poly)
-        ch = chunk_for(cxm, czm)
-        base = elev.at(cxm, czm) - 0.4
-        height = max(b["h"], 2.5)
-        top = base + height
-        seed = hash01(cxm, czm)
-        wall = WALLS[int(seed * len(WALLS)) % len(WALLS)]
-        if b.get("t") in ("office", "commercial") and height > 40:
-            wall = "wall-glass"
-        if b.get("n") and "Capitol" in b["n"]:
-            wall = "marble"
-        pts = poly[:-1] if len(poly) > 1 and poly[0] == poly[-1] else poly
-        # Ensure CCW in xz (x east, z south) for outward walls.
-        if signed_area(pts) < 0:
-            pts = pts[::-1]
+    # Buildings: extruded footprints, per-type facades.
+    def extrude(ch, pts, base, top, wall, facade, seed, cxm, czm,
+                roof=True, parapet=True):
+        _w, floor_m, col_m, lit, win_w, win_h, tone, _label = facade
+        height = top - base
         windows = 0
         for i in range(len(pts)):
             x0, z0 = pts[i]
@@ -899,69 +1172,164 @@ def build_chunks(data, elev):
             ln = math.hypot(dx, dz)
             if ln < 0.3:
                 continue
-            # Outward normal for CCW (x,z-south) ring.
             nx, nz = dz / ln, -dx / ln
             ch.quad(wall, (x0, base, z0), (x1, base, z1),
-                    (x1, top, z1), (x0, top, z0),
-                    normal=(nx, 0, nz))
-            # Windows.
-            if height < 5 or ln < 5 or windows > 900:
+                    (x1, top, z1), (x0, top, z0), normal=(nx, 0, nz))
+            if parapet and detail and height > 12:
+                ch.quad("roof", (x0, top, z0), (x1, top, z1),
+                        (x1, top + 0.7, z1), (x0, top + 0.7, z0))
+            if not detail or lit <= 0 or height < 5 or ln < 5:
                 continue
-            floors = int((height - 2.5) // 3.2)
-            cols = int(ln // 4.4)
+            floors = int((height - 2.2) // floor_m)
+            cols = max(1, int(ln // col_m))
             for f in range(floors):
-                wy = base + 2.2 + f * 3.2
+                wy = base + 1.6 + f * floor_m
+                if wy + win_h > top - 0.4:
+                    break
                 for cix in range(cols):
-                    if windows > 900:
+                    if windows > 1400:
                         break
-                    r = hash01(cxm + f * 7.1, czm + cix * 13.7 + i)
-                    if r < 0.55:
-                        continue  # unlit: wall shows through
-                    mat = "win-warm" if r < 0.82 else (
-                        "win-cool" if r < 0.94 else "win-dark")
+                    r = hash01(cxm + f * 7.1 + seed * 31.0,
+                               czm + cix * 13.7 + i * 3.3)
+                    if r > lit + 0.22:
+                        continue  # dark floor: wall/curtain shows
+                    if r <= lit:
+                        mat = "win-warm" if tone == "warm" else "win-cool"
+                        if r > lit * 0.86:
+                            mat = "win-cool" if tone == "warm" else "win-warm"
+                    else:
+                        mat = "win-dark"
                     t = (cix + 0.5) / cols
                     wx, wz = x0 + dx * t, z0 + dz * t
-                    ux, uz = dx / ln * 0.75, dz / ln * 0.75
+                    ux, uz = dx / ln * win_w / 2, dz / ln * win_w / 2
                     ox, oz = nx * 0.07, nz * 0.07
                     ch.quad(mat,
                             (wx - ux + ox, wy, wz - uz + oz),
                             (wx + ux + ox, wy, wz + uz + oz),
-                            (wx + ux + ox, wy + 1.7, wz + uz + oz),
-                            (wx - ux + ox, wy + 1.7, wz - uz + oz),
+                            (wx + ux + ox, wy + win_h, wz + uz + oz),
+                            (wx - ux + ox, wy + win_h, wz - uz + oz),
                             normal=(nx, 0, nz),
                             uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
                     windows += 1
-        tris, rpts = earcut(pts)
-        for ia, ib, ic in tris:
-            tri = [(rpts[k][0], top, rpts[k][1]) for k in (ia, ib, ic)]
-            ch.tri("roof", tri[0], tri[2], tri[1])
-        # Parapet lip on taller blocks.
-        if height > 12:
+        if roof:
+            tris, rpts = earcut(pts)
+            for ia, ib, ic in tris:
+                tri = [(rpts[k][0], top, rpts[k][1]) for k in (ia, ib, ic)]
+                ch.tri("roof", tri[0], tri[2], tri[1])
+        stats["windows"] += windows
+        return windows
+
+    for b in data["buildings"]:
+        poly = b["p"]
+        if len(poly) < 3:
+            continue
+        cxm = sum(p[0] for p in poly) / len(poly)
+        czm = sum(p[1] for p in poly) / len(poly)
+        ch = chunk_for(cxm, czm)
+        base = elev.at(cxm, czm) - 0.4
+        name = b.get("n") or ""
+        height = max(b["h"], 2.5)
+        if name in LANDMARK_HEIGHTS and name != "Connecticut State Capitol":
+            height = LANDMARK_HEIGHTS[name]
+            stats["landmarks"].setdefault(name, height)
+        seed = hash01(cxm, czm)
+        facade = facade_for(b, height, seed)
+        wall = facade[0]
+        if "Capitol" in name and "Hotel" not in name:
+            wall = "marble"
+            height = 24.0  # walls; dome stack reaches 87 m total
+        stats["facades"][facade[7]] = stats["facades"].get(facade[7], 0) + 1
+        pts = poly[:-1] if len(poly) > 1 and poly[0] == poly[-1] else poly
+        if signed_area(pts) < 0:
+            pts = pts[::-1]
+
+        if name == "Travelers Tower":
+            # Tapered stepped tiers to the documented 161 m:
+            # stone podium/shaft, setbacks, crown + beacon.
+            tiers = [(0.0, 41.0, 1.00), (41.0, 95.0, 0.86),
+                     (95.0, 132.0, 0.68), (132.0, 152.0, 0.52),
+                     (152.0, 159.0, 0.38)]
+            for (h0, h1, scale) in tiers:
+                tpts = [(cxm + (x - cxm) * scale, czm + (z - czm) * scale)
+                        for (x, z) in pts]
+                extrude(ch, tpts, base + h0, base + h1, "wall-stone",
+                        facade, seed, cxm, czm,
+                        roof=(h1 >= 159.0), parapet=False)
+            ch.box("wall-stone", cxm, base + 160.0, czm, 3.2, 2.0, 3.2)
+            ch.box("lamp", cxm, base + 161.0, czm, 0.8, 1.2, 0.8)
+            stats["landmarks"]["Travelers Tower"] = 161.0
+            continue
+        if name == "PeoplesBank Arena" or b.get("t") == "stadium":
+            # Arena massing: panelled bowl wall, lit concourse
+            # band, inset raised roof slab, entrance canopy.
+            extrude(ch, pts, base, base + height, "arena-panel",
+                    facade, seed, cxm, czm, roof=True, parapet=False)
+            if detail:
+                for i in range(len(pts)):
+                    x0, z0 = pts[i]
+                    x1, z1 = pts[(i + 1) % len(pts)]
+                    ln = math.hypot(x1 - x0, z1 - z0)
+                    if ln < 4:
+                        continue
+                    nx, nz = (z1 - z0) / ln, -(x1 - x0) / ln
+                    ox, oz = nx * 0.12, nz * 0.12
+                    ch.quad("win-cool",
+                            (x0 + ox, base + height * 0.68, z0 + oz),
+                            (x1 + ox, base + height * 0.68, z1 + oz),
+                            (x1 + ox, base + height * 0.80, z1 + oz),
+                            (x0 + ox, base + height * 0.80, z0 + oz),
+                            normal=(nx, 0, nz))
+            rpts = [(cxm + (x - cxm) * 0.80, czm + (z - czm) * 0.80)
+                    for (x, z) in pts]
+            extrude(ch, rpts, base + height, base + height + 3.5,
+                    "arena-panel", facade, seed, cxm, czm,
+                    roof=True, parapet=False)
+            ch.box("lamp", cxm, base + height + 4.2, czm,
+                   10.0, 0.7, 3.0)
+            stats["landmarks"]["PeoplesBank Arena"] = height + 3.5
+            continue
+
+        extrude(ch, pts, base, base + height, wall, facade, seed, cxm, czm)
+        if detail and b.get("t") == "parking":
+            # Open-deck bands instead of windows.
+            deck = 3.0
+            while deck < height - 0.5:
+                for i in range(len(pts)):
+                    x0, z0 = pts[i]
+                    x1, z1 = pts[(i + 1) % len(pts)]
+                    ln = math.hypot(x1 - x0, z1 - z0)
+                    if ln < 1:
+                        continue
+                    nx, nz = (z1 - z0) / ln, -(x1 - x0) / ln
+                    ox, oz = nx * 0.09, nz * 0.09
+                    ch.quad("win-dark",
+                            (x0 + ox, base + deck, z0 + oz),
+                            (x1 + ox, base + deck, z1 + oz),
+                            (x1 + ox, base + deck + 1.1, z1 + oz),
+                            (x0 + ox, base + deck + 1.1, z0 + oz),
+                            normal=(nx, 0, nz))
+                deck += 3.0
+        if detail and b.get("t") in ("commercial", "retail") and height >= 5:
+            # Ground-floor storefront glazing band.
             for i in range(len(pts)):
                 x0, z0 = pts[i]
                 x1, z1 = pts[(i + 1) % len(pts)]
-                if math.hypot(x1 - x0, z1 - z0) < 0.3:
+                ln = math.hypot(x1 - x0, z1 - z0)
+                if ln < 6:
                     continue
-                ch.quad("roof", (x0, top, z0), (x1, top, z1),
-                        (x1, top + 0.7, z1), (x0, top + 0.7, z0))
+                nx, nz = (z1 - z0) / ln, -(x1 - x0) / ln
+                ox, oz = nx * 0.09, nz * 0.09
+                ch.quad("win-warm",
+                        (x0 + ox, base + 0.5, z0 + oz),
+                        (x1 + ox, base + 0.5, z1 + oz),
+                        (x1 + ox, base + 3.1, z1 + oz),
+                        (x0 + ox, base + 3.1, z0 + oz),
+                        normal=(nx, 0, nz))
 
-    # Landmark markers: gold diamond + pillar at every landmark.
-    for lm in data["landmarks"]:
-        x, z = lm["x"], lm["z"]
-        ch = chunk_for(x, z)
-        y = elev.at(x, z)
-        ch.box("gold", x, y + 7.0, z, 0.28, 14.0, 0.28)
-        cy = y + 15.2
-        r = 1.15
-        top_p, bot_p = (x, cy + r, z), (x, cy - r, z)
-        ring = [(x + r, cy, z), (x, cy, z + r), (x - r, cy, z), (x, cy, z - r)]
-        for i in range(4):
-            ch.tri("gold", top_p, ring[i], ring[(i + 1) % 4])
-            ch.tri("gold", bot_p, ring[(i + 1) % 4], ring[i])
-
-    # Hand-modelled silhouettes (original, simple): Capitol dome,
-    # Memorial Arch, Old State House cupola. Positions from OSM
-    # landmarks; shapes are approximations, labelled in-game.
+    # Landmark silhouettes (original, simple). Positions from OSM
+    # landmarks; heights documented in LANDMARK_HEIGHTS / config.
+    # NOTE: no floating gold markers -- removed 2026-12-29; the
+    # landmarks themselves are the geometry.
     def landmark(name):
         for lm in data["landmarks"]:
             if lm["n"] == name:
@@ -972,19 +1340,23 @@ def build_chunks(data, elev):
     if pos:
         x, z = pos
         ch = chunk_for(x, z)
-        y = elev.at(x, z)
-        # Drum + gold dome (cone stack) above the extruded base.
-        for i, (r, h) in enumerate([(11, 6), (9.5, 5), (7.5, 5), (5, 4.5), (2.6, 4)]):
-            cy = y + 24 + i * 4.6
-            seg = 14
+        y = elev.at(x, z) - 0.4
+        # Drum + gold dome + cupola + finial: 24 m walls (above)
+        # to 87 m total (287 ft documented architectural height).
+        tiers = [(11.0, 24.0, 38.0, "marble"), (9.5, 38.0, 50.0, "gold"),
+                 (7.6, 50.0, 61.0, "gold"), (5.2, 61.0, 70.0, "gold"),
+                 (3.0, 70.0, 78.0, "gold"), (1.5, 78.0, 84.0, "marble")]
+        seg = 16 if detail else 10
+        for (r, h0, h1, mat) in tiers:
             for s in range(seg):
                 a0, a1 = s / seg * 2 * math.pi, (s + 1) / seg * 2 * math.pi
-                ch.quad("gold" if i > 0 else "marble",
-                        (x + r * math.cos(a0), cy, z + r * math.sin(a0)),
-                        (x + r * math.cos(a1), cy, z + r * math.sin(a1)),
-                        (x + r * 0.82 * math.cos(a1), cy + h, z + r * 0.82 * math.sin(a1)),
-                        (x + r * 0.82 * math.cos(a0), cy + h, z + r * 0.82 * math.sin(a0)))
-        ch.box("gold", x, y + 50, z, 0.7, 6.0, 0.7)
+                ch.quad(mat,
+                        (x + r * math.cos(a0), y + h0, z + r * math.sin(a0)),
+                        (x + r * math.cos(a1), y + h0, z + r * math.sin(a1)),
+                        (x + r * 0.80 * math.cos(a1), y + h1, z + r * 0.80 * math.sin(a1)),
+                        (x + r * 0.80 * math.cos(a0), y + h1, z + r * 0.80 * math.sin(a0)))
+        ch.box("gold", x, y + 85.5, z, 0.7, 3.0, 0.7)  # finial -> 87 m
+        stats["landmarks"]["Connecticut State Capitol"] = 87.0
     pos = landmark("Soldiers and Sailors Memorial Arch")
     if pos:
         x, z = pos
@@ -994,6 +1366,7 @@ def build_chunks(data, elev):
         ch.box("marble", x + 5.5, y + 11, z, 3.2, 22, 3.2)
         ch.box("marble", x, y + 24.5, z, 15.5, 5.0, 3.6)
         ch.box("gold", x, y + 28.2, z, 4.0, 2.4, 2.0)
+        stats["landmarks"]["Soldiers and Sailors Memorial Arch"] = 29.4
     pos = landmark("Old State House")
     if pos:
         x, z = pos
@@ -1010,11 +1383,33 @@ def build_chunks(data, elev):
                         (x + r * math.cos(a1), cy, z + r * math.sin(a1)),
                         (x + r * 0.7 * math.cos(a1), cy + 2.4, z + r * 0.7 * math.sin(a1)),
                         (x + r * 0.7 * math.cos(a0), cy + 2.4, z + r * 0.7 * math.sin(a0)))
+        stats["landmarks"]["Old State House cupola"] = 27.2
+    pos = landmark("Colt Armory")
+    if pos:
+        # Colt's blue onion dome with gold stars (silhouette only).
+        x, z = pos
+        ch = chunk_for(x, z)
+        y = elev.at(x, z)
+        ch.box("wall-brick", x, y + 16, z, 7.0, 8.0, 7.0)
+        for i, r in enumerate([4.6, 3.6, 2.0, 0.8]):
+            cy = y + 20 + i * 2.6
+            seg = 12 if detail else 8
+            for s in range(seg):
+                a0, a1 = s / seg * 2 * math.pi, (s + 1) / seg * 2 * math.pi
+                ch.quad("wall-slate" if i < 3 else "gold",
+                        (x + r * math.cos(a0), cy, z + r * math.sin(a0)),
+                        (x + r * math.cos(a1), cy, z + r * math.sin(a1)),
+                        (x + r * 0.72 * math.cos(a1), cy + 2.6, z + r * 0.72 * math.sin(a1)),
+                        (x + r * 0.72 * math.cos(a0), cy + 2.6, z + r * 0.72 * math.sin(a0)))
+        stats["landmarks"]["Colt Armory dome"] = 30.4
 
     # Ground: elevation grid, only cells with content or next
-    # to content (the map edge is labelled in-game; empty far
-    # cells would bloat the bundle for nothing).
+    # to content. LOD1 ground is coarse (2x2 per cell).
     content = set(chunks.keys())
+    if extra_cells:
+        # LOD1 must cover exactly the LOD0 cell set (tree/path-only
+        # cells would otherwise fall back to full-detail files).
+        content |= set(extra_cells)
     ground_cells = set()
     for (cx, cz) in content:
         for dx in (-1, 0, 1):
@@ -1025,7 +1420,11 @@ def build_chunks(data, elev):
                 and CLIP[1] - CELL <= cz * CELL <= CLIP[3]):
             continue
         ch = chunks.setdefault((cx, cz), Chunk())
-        n = 8
+        # Coarse LOD1 ground, except at the clip boundary where
+        # 2x2 sub-quads would all clip away and hole the edge.
+        interior = (CLIP[0] <= cx * CELL and (cx + 1) * CELL <= CLIP[2]
+                    and CLIP[1] <= cz * CELL and (cz + 1) * CELL <= CLIP[3])
+        n = 8 if detail or not interior else 2
         for i in range(n):
             for j in range(n):
                 x0 = cx * CELL + i * CELL / n
@@ -1036,14 +1435,9 @@ def build_chunks(data, elev):
                 c = (x1, elev.at(x1, z1) - 0.08, z1)
                 d = (x0, elev.at(x0, z1) - 0.08, z1)
                 ch.quad("ground", a, d, c, b)
-
-    # Drop empty ground-only far cells with nothing else? Keep:
-    # ground continuity matters when driving. But prune cells
-    # whose ground is all water-level and no other geometry.
     return chunks
 
-
-def write_glb(path, chunk, name):
+def write_glb(path, chunk, name, lod=0):
     """GLB with embedded PBR maps. Only materials actually
     present in the chunk are emitted (with their albedo /
     normal / metallic-roughness / emissive PNGs); identical
@@ -1093,7 +1487,11 @@ def write_glb(path, chunk, name):
     for mname in present:
         _n, _base, emissive, _metallic, _rough = \
             MATERIALS[MAT[mname]]
-        maps = material_maps(mname)
+        # LOD1 embeds half-resolution maps: at 380 m+ the texel
+        # density loss is invisible and the twin stays smaller
+        # than LOD0 even in texture-dominated ground cells.
+        maps = material_maps(
+            mname, max(32, TEX_SIZE[mname] // 2) if lod else None)
         pbr = {
             # Texture carries colour/roughness/metallic; glTF
             # multiplies factor x texture, so factors are 1.
@@ -1171,43 +1569,91 @@ def write_glb(path, chunk, name):
     return os.path.getsize(path), len(images)
 
 def main():
-    data = json.load(open(os.path.join(HERE, "hartford.json")))
+    raw_source = open(os.path.join(HERE, "hartford.json"), "rb").read()
+    data = json.loads(raw_source)
     grid = processed_grid(data["elevation"]["grid"])
     elev = Elev(grid)
-    chunks = build_chunks(data, elev)
 
-    # Remove stale hartford chunks from a previous run.
+    # Remove stale hartford chunks (both LODs) from a previous run.
     for f in os.listdir(MODELS):
         if f.startswith("hartford-cell-") and f.endswith(".glb"):
             os.remove(os.path.join(MODELS, f))
 
     cells = []
-    total_bytes = 0
-    for (cx, cz) in sorted(chunks):
-        chunk = chunks[(cx, cz)]
-        if chunk.tris() == 0:
-            continue
-        fname = "hartford-cell-%d-%d.glb" % (cx, cz)
-        size, ntex = write_glb(os.path.join(MODELS, fname), chunk,
-                               fname[:-4])
-        total_bytes += size
-        cells.append({"cx": cx, "cz": cz, "file": fname, "bytes": size,
-                      "tris": chunk.tris(), "verts": chunk.verts(),
-                      "textures": ntex})
-    print("cells %d total %.2f MiB tris %d" % (
-        len(cells), total_bytes / 1048576,
-        sum(c["tris"] for c in cells)))
+    report_lods = {}
+    stats0 = {}
+    lod0_coords = []
+    for lod in (0, 1):
+        stats = stats0 if lod == 0 else {}
+        chunks = build_chunks(data, elev, lod=lod, stats=stats,
+                              extra_cells=lod0_coords if lod == 1 else None)
+        if lod == 0:
+            lod0_coords = [(c["cx"], c["cz"]) for c in
+                           [{"cx": k[0], "cz": k[1]} for k in chunks]]
+        suffix = "" if lod == 0 else "-lod1"
+        total_bytes = 0
+        lod_cells = []
+        for (cx, cz) in sorted(chunks):
+            chunk = chunks[(cx, cz)]
+            if chunk.tris() == 0:
+                continue
+            fname = "hartford-cell-%d-%d%s.glb" % (cx, cz, suffix)
+            size, ntex = write_glb(os.path.join(MODELS, fname), chunk,
+                                   fname[:-4], lod=lod)
+            total_bytes += size
+            entry = {"cx": cx, "cz": cz, "file": fname, "bytes": size,
+                     "tris": chunk.tris(), "verts": chunk.verts(),
+                     "textures": ntex, "lod": lod}
+            lod_cells.append(entry)
+            if lod == 0:
+                cells.append(entry)
+            else:
+                for c in cells:
+                    if c["cx"] == cx and c["cz"] == cz:
+                        c["lod1File"] = fname
+                        c["lod1Bytes"] = size
+                        c["lod1Tris"] = entry["tris"]
+                        c["lod1Verts"] = entry["verts"]
+                        c["lod1Textures"] = entry["textures"]
+                        break
+                else:
+                    # LOD1-only cell (ground ring): register it so
+                    # the far field has no holes.
+                    cells.append({"cx": cx, "cz": cz, "file": fname,
+                                  "bytes": size, "tris": entry["tris"],
+                                  "verts": entry["verts"],
+                                  "textures": ntex, "lod": 1,
+                                  "lod1File": fname, "lod1Bytes": size,
+                                  "lod1Tris": entry["tris"]})
+        report_lods["lod%d" % lod] = {
+            "cells": len(lod_cells), "bytes": total_bytes,
+            "tris": sum(c["tris"] for c in lod_cells),
+            "verts": sum(c["verts"] for c in lod_cells),
+        }
+        print("lod%d cells %d total %.2f MiB tris %d" % (
+            lod, len(lod_cells), total_bytes / 1048576,
+            report_lods["lod%d" % lod]["tris"]))
+    cells.sort(key=lambda c: (c["cx"], c["cz"]))
 
     # Re-cook asset-manifest.json: preserve non-hartford entries.
     manifest_path = os.path.join(HERE, "asset-manifest.json")
     manifest = json.load(open(manifest_path))
     kept = [a for a in manifest["assets"]
             if not os.path.basename(a["path"]).startswith("hartford-cell-")]
+    manifest_cells = []
     for c in cells:
-        raw = open(os.path.join(MODELS, c["file"]), "rb").read()
+        manifest_cells.append((c["file"], c))
+        if c.get("lod1File") and c["lod1File"] != c["file"]:
+            manifest_cells.append((c["lod1File"],
+                                   {"bytes": c["lod1Bytes"],
+                                    "tris": c["lod1Tris"],
+                                    "verts": c.get("lod1Verts", 0),
+                                    "textures": c.get("lod1Textures", 0)}))
+    for fname, c in manifest_cells:
+        raw = open(os.path.join(MODELS, fname), "rb").read()
         kept.append({
             "bytes": len(raw), "kind": "model",
-            "path": "assets/models/" + c["file"],
+            "path": "assets/models/" + fname,
             "sha256": hashlib.sha256(raw).hexdigest(),
             "textures": c["textures"], "triangles": c["tris"],
             "vertices": c["verts"],
@@ -1219,6 +1665,41 @@ def main():
         json.dump(manifest, f, separators=(",", ":"))
         f.write("\n")
     print("manifest assets %d" % len(kept))
+
+    # Deterministic cook report (no timestamps): the gate in
+    # city-twin/verify-city-twin.py asserts against this.
+    report = {
+        "city": "hartford",
+        "source": "hartford.json",
+        "sourceSha256": hashlib.sha256(raw_source).hexdigest(),
+        "attribution": data["meta"]["attribution"],
+        "license": data["meta"]["license"],
+        "counts": data["meta"]["counts"],
+        "cellSize": CELL,
+        "clip": list(CLIP),
+        "lods": report_lods,
+        "facades": dict(sorted(stats0["facades"].items())),
+        "windows": stats0["windows"],
+        "trees": stats0["trees"],
+        "parkPaths": stats0["park_paths"],
+        "bridgePiers": stats0["bridge_piers"],
+        "bridgeTowers": stats0["bridge_towers"],
+        "bridgeCables": stats0["bridge_cables"],
+        "landmarkHeightsM": dict(sorted(stats0["landmarks"].items())),
+        "goldMarkers": 0,
+        "lodPolicy": {
+            "lod0MaxDistM": 380, "loadRadiusM": 700,
+            "unloadRadiusM": 850, "budgetBytes": 26 * 1024 * 1024,
+            "note": "runtime picks LOD1 beyond lod0MaxDistM (hysteresis 40 m); "
+                    "resident bytes charged at the selected LOD",
+        },
+    }
+    with open(os.path.join(HERE, "city-twin-report.json"), "w") as f:
+        json.dump(report, f, indent=1, sort_keys=True)
+        f.write("\n")
+    print("city-twin-report.json trees %d piers %d towers %d windows %d" % (
+        report["trees"], report["bridgePiers"],
+        report["bridgeTowers"], report["windows"]))
 
     # Trimmed runtime data for the app bundle.
     def inside(x, z):
@@ -1242,9 +1723,10 @@ def main():
             continue
         xs = [p[0] for p in b["p"]]
         zs = [p[1] for p in b["p"]]
+        h = LANDMARK_HEIGHTS.get(b.get("n") or "", b["h"])
         boxes.append([round(min(xs), 1), round(min(zs), 1),
                       round(max(xs), 1), round(max(zs), 1),
-                      round(b["h"], 1)])
+                      round(h, 1)])
     runtime = {
         "attribution": data["meta"]["attribution"],
         "counts": data["meta"]["counts"],
@@ -1259,7 +1741,11 @@ def main():
         "roads": roads,
         "buildingBoxes": boxes,
         "cells": [{"cx": c["cx"], "cz": c["cz"], "file": c["file"],
-                   "bytes": c["bytes"]} for c in cells],
+                   "bytes": c["bytes"],
+                   "lod1File": c.get("lod1File", c["file"]),
+                   "lod1Bytes": c.get("lod1Bytes", c["bytes"])}
+                  for c in cells],
+        "landmarkHeightsM": report["landmarkHeightsM"],
     }
     ts = (
         "// GENERATED by v2/apps/assets/underground/generate-hartford.py\n"
@@ -1274,7 +1760,6 @@ def main():
         f.write(ts)
     print("hartford-data.ts %.0f KiB roads %d boxes %d landmarks %d" % (
         len(ts) / 1024, len(roads), len(boxes), len(runtime["landmarks"])))
-
 
 def texture_report():
     total = 0
@@ -1375,6 +1860,41 @@ def self_test():
             assert "hartford-asphalt" in names
             assert "hartford-gold" not in names  # present-only
     assert hashes[0] == hashes[1], "generator must be deterministic"
+    # Facade recipes are per-type and deterministic.
+    f_office = facade_for({"t": "office"}, 80.0, 0.1)
+    f_house = facade_for({"t": "house"}, 7.0, 0.1)
+    f_church = facade_for({"t": "church"}, 20.0, 0.1)
+    assert f_office[7] == "office" and f_house[7] == "house"
+    assert f_church[4] != f_house[4]  # tall church windows
+    assert facade_for({"t": "office"}, 80.0, 0.1) == f_office
+    assert facade_for({"t": "parking"}, 12.0, 0.5)[3] == 0.0
+    # LOD1 is a strict massing subset; no gold markers anywhere.
+    synth = {
+        "roads": [{"n": "Main", "c": "primary", "w": 12,
+                   "p": [[-100, 0], [100, 0]]}],
+        "buildings": [{"t": "office", "h": 60, "n": "Tower",
+                       "p": [[-20, -60], [20, -60], [20, -30], [-20, -30],
+                             [-20, -60]]}],
+        "landmarks": [{"n": "Nowhere", "k": "park", "x": 0, "z": 80}],
+        "water": [], "parks": [{"n": "Bushnell Park", "k": "park",
+                                "p": [[-90, 40], [90, 40], [90, 160],
+                                      [-90, 160], [-90, 40]]}],
+    }
+    flat = Elev({"nx": 2, "ny": 2, "x_min": -500, "x_max": 500,
+                 "z_min": -500, "z_max": 500,
+                 "values_m": [[10, 10], [10, 10]]})
+    st0, st1 = {}, {}
+    c0 = build_chunks(synth, flat, lod=0, stats=st0)
+    c1 = build_chunks(synth, flat, lod=1, stats=st1)
+    t0 = sum(c.tris() for c in c0.values())
+    t1 = sum(c.tris() for c in c1.values())
+    assert 0 < t1 < t0, (t0, t1)
+    assert st0["trees"] > 0 and st1["trees"] == 0
+    assert st0["windows"] > 0 and st1["windows"] == 0
+    for chunks in (c0, c1):
+        for c in chunks.values():
+            assert "gold" not in c.groups or not c.groups["gold"][3], \
+                "gold landmark markers must not be cooked"
     print("self-test ok: deterministic GLB sha256 %s" % hashes[0][:16])
     texture_report()
 
