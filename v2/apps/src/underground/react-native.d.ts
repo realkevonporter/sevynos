@@ -27,11 +27,15 @@ declare module "react-native" {
     alignItems?: FlexAlign;
     alignSelf?: FlexAlign | "auto";
     backgroundColor?: string;
+    borderBottomColor?: string;
     borderBottomWidth?: number;
     borderColor?: string;
+    borderLeftColor?: string;
     borderLeftWidth?: number;
     borderRadius?: number;
+    borderRightColor?: string;
     borderRightWidth?: number;
+    borderTopColor?: string;
     borderTopWidth?: number;
     borderWidth?: number;
     bottom?: number | string;
@@ -61,6 +65,10 @@ declare module "react-native" {
     position?: Position;
     right?: number | string;
     top?: number | string;
+    // Race-guidance minimap (route segments, diamond marker,
+    // heading wedge) rotates Views; Solitaire already relies
+    // on the same painter support.
+    transform?: { rotate: string }[];
     width?: number | string;
   }
 

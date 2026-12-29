@@ -438,7 +438,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.11.4");
+  assert.equal(game.GAME_VERSION, "1.11.7");
   assert.equal(game.ENGINE_VERSION, "0.14.0");
 });
 
