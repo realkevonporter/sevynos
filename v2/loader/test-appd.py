@@ -343,7 +343,11 @@ def main():
     }
     # Pre-existing 0700 app dir (pre-fix loader installs): appd must
     # normalize it to 0755 at boot so webd can traverse it.
-    (apps / "browser").mkdir(parents=True, exist_ok=True)
+    (apps / "browser" / "assets").mkdir(parents=True, exist_ok=True)
+    for rel in ("manifest.json", "app.hbc", "assets/icon.txt"):
+        (apps / "browser" / rel).write_bytes(b"bundle")
+        os.chmod(apps / "browser" / rel, 0o600)
+    os.chmod(apps / "browser" / "assets", 0o700)
     os.chmod(apps / "browser", 0o700)
     appd_log = open(tmp / "appd.log", "w")
     appd = subprocess.Popen([str(appd_bin)], env=env, stdout=appd_log,
@@ -368,6 +372,18 @@ def main():
         check("appd normalized 0700 app dir to 0755",
               (apps / "browser").stat().st_mode & 0o777 == 0o755,
               oct((apps / "browser").stat().st_mode))
+        # Pre-existing 0600 bundle files (zipfile-default modes) must
+        # heal readable: webd reads browser/app.hbc for PWA dock.
+        for rel in ("manifest.json", "app.hbc", "assets/icon.txt"):
+            mode = (apps / "browser" / rel).stat().st_mode & 0o777
+            check(f"appd healed browser/{rel} to 0644",
+                  mode == 0o644, oct(mode))
+        check("appd healed browser/assets dir to 0755",
+              (apps / "browser" / "assets").stat().st_mode & 0o777 == 0o755,
+              oct((apps / "browser" / "assets").stat().st_mode))
+        check("seeded files app.hbc readable 0644",
+              (apps / "files" / "app.hbc").stat().st_mode & 0o777 == 0o644,
+              oct((apps / "files" / "app.hbc").stat().st_mode))
         check("registry seeded with 3 apps",
               {a["id"] for a in reg["apps"]} == {"files", "notes", "terminal"})
         reg_by_id = {a["id"]: a for a in reg["apps"]}

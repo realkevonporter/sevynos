@@ -107,12 +107,20 @@ def main():
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "tokrah.sevyn"
+    def writestr(z, arcname, data):
+        # 0644 explicitly: zipfile defaults 0600, unzip preserves it,
+        # and unprivileged daemons must read installed bundles.
+        info = zipfile.ZipInfo(arcname)
+        info.external_attr = 0o100644 << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(info, data)
+
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
-        z.writestr("app.hbc", hbc)
-        z.writestr("assets/icon.txt", "Tokrah\n")
+        writestr(z, "manifest.json", json.dumps(manifest, indent=2) + "\n")
+        writestr(z, "app.hbc", hbc)
+        writestr(z, "assets/icon.txt", "Tokrah\n")
         for name, data in fonts:
-            z.writestr(f"assets/fonts/{name}", data)
+            writestr(z, f"assets/fonts/{name}", data)
     if args.staged_hbc:
         staged = Path(args.staged_hbc)
         staged.parent.mkdir(parents=True, exist_ok=True)

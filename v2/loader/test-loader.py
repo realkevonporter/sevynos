@@ -272,6 +272,15 @@ def main():
     check("app dir mode 0755 (webd can traverse)",
           (apps / "files").stat().st_mode & 0o777 == 0o755,
           oct((apps / "files").stat().st_mode))
+    # Bundle zips from Python zipfile carry 0600 entries; the loader
+    # must normalize installed files readable or webd (sevyn-web)
+    # cannot read browser/app.hbc for PWA Add to Dock.
+    for rel in ("manifest.json", "app.hbc", "assets/icon.txt"):
+        mode = (apps / "files" / rel).stat().st_mode & 0o777
+        check(f"installed {rel} mode 0644", mode == 0o644, oct(mode))
+    check("installed assets dir mode 0755",
+          (apps / "files" / "assets").stat().st_mode & 0o777 == 0o755,
+          oct((apps / "files" / "assets").stat().st_mode))
     reg = json.loads((apps / "registry.json").read_text())
     check("registry has files", len(reg["apps"]) == 1 and reg["apps"][0]["id"] == "files")
     check("registry protected=false for normal app",

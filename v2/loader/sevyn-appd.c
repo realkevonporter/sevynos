@@ -2281,10 +2281,43 @@ static void seed_from_pristine(void)
     log_line("APPD seed complete (%zu bundles)", n);
 }
 
-/* Heal app dirs installed before the loader chmod fix: mkdtemp
- * left them 0700 root, so unprivileged daemons (webd/sevyn-web
- * reading browser/app.hbc for PWA install) could not traverse
- * them. Top-level app dirs only; never recurse into app data. */
+/* Heal installed bundle modes from before the loader normalized
+ * them: mkdtemp left app dirs 0700 root and bundle zips written by
+ * Python zipfile carry 0600 entries unzip preserves, so
+ * manifest.json/app.hbc/assets landed 0600 root and unprivileged
+ * daemons (webd/sevyn-web reading browser/app.hbc for PWA Add to
+ * Dock) got Permission denied. Bundle content is signed public
+ * code; heal only the bundle surface of each installed app — the
+ * app dir, manifest.json, app.hbc, and assets/** — never anything
+ * else an app may have written. Dirs 0755, files gain read (0644,
+ * or 0755 when already executable). Symlinks untouched. */
+static void normalize_bundle_path(const char *path, const char *app)
+{
+    struct stat st;
+    if (!path || lstat(path, &st) != 0)
+        return;
+    if (S_ISDIR(st.st_mode)) {
+        if ((st.st_mode & 0777) != 0755 && chmod(path, 0755) == 0)
+            log_line("APPD normalized bundle dir mode %s", app);
+        DIR *d = opendir(path);
+        if (!d)
+            return;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.')
+                continue;
+            char *child = path_join(path, de->d_name);
+            normalize_bundle_path(child, app);
+            free(child);
+        }
+        closedir(d);
+    } else if (S_ISREG(st.st_mode)) {
+        mode_t want = (st.st_mode & 0111) ? 0755 : 0644;
+        if ((st.st_mode & 0777) != want && chmod(path, want) == 0)
+            log_line("APPD normalized bundle file mode %s", app);
+    }
+}
+
 static void normalize_app_dir_modes(void)
 {
     DIR *d = opendir(g_apps_dir);
@@ -2296,13 +2329,22 @@ static void normalize_app_dir_modes(void)
             continue;
         char *dir = path_join(g_apps_dir, de->d_name);
         struct stat st;
-        if (dir && stat(dir, &st) == 0 && S_ISDIR(st.st_mode) &&
-            (st.st_mode & 0777) != 0755) {
-            if (chmod(dir, 0755) == 0)
-                log_line("APPD normalized app dir mode %s", de->d_name);
-            else
-                log_line("APPD chmod %s failed: %s", dir,
-                         strerror(errno));
+        if (dir && stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            if ((st.st_mode & 0777) != 0755) {
+                if (chmod(dir, 0755) == 0)
+                    log_line("APPD normalized app dir mode %s",
+                             de->d_name);
+                else
+                    log_line("APPD chmod %s failed: %s", dir,
+                             strerror(errno));
+            }
+            const char *bundle_files[] = { "manifest.json", "app.hbc",
+                                           "assets" };
+            for (size_t i = 0; i < 3; i++) {
+                char *child = path_join(dir, bundle_files[i]);
+                normalize_bundle_path(child, de->d_name);
+                free(child);
+            }
         }
         free(dir);
     }
