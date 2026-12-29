@@ -164,6 +164,37 @@ check("circuit: player throttle moves the car", () => {
   assert.ok(eng.vehicleSpeed(player.vehicle) > 15);
 });
 
+check("steering: right input yaws right, left yaws left", () => {
+  // Forward = (sin, cos) in xz; facing +z, screen-right from
+  // the chase camera is -x, so a right turn decreases heading
+  // and moves the car toward -x. Regression: GF65 2026-12-29
+  // right key turned the car left.
+  for (const [steer, sign] of [[1, -1], [-1, 1]]) {
+    const v = eng.newVehicle(0, 0, 0);
+    v.vz = 22;
+    v.gear = 3;
+    for (let i = 0; i < 72; i++) {
+      eng.stepVehicle(
+        v,
+        eng.STOCK_VEHICLE_SPEC,
+        { ...idle, throttle: 0.6, steer },
+        () => 0,
+        1 / 60,
+      );
+      v.x += v.vx / 60;
+      v.z += v.vz / 60;
+    }
+    assert.ok(
+      Math.sign(v.heading) === sign && Math.abs(v.heading) > 0.5,
+      `steer ${steer} heading ${v.heading}`,
+    );
+    assert.ok(
+      Math.sign(v.x) === sign && Math.abs(v.x) > 3,
+      `steer ${steer} x ${v.x}`,
+    );
+  }
+});
+
 check("drift: handbrake slide banks score", () => {
   const career = game.newCareer();
   const event = game.EVENTS.find((e) => e.mode === "drift");
@@ -281,16 +312,17 @@ check("scene: car instances carry paint/neon slots + wheels", () => {
     car: game.carById("hatch"),
     setup,
   });
-  // body + 4 wheels + 4 glow cones (head/tail) + spoiler
-  assert.equal(instances.length, 10);
+  // body + 4 wheels + 2 headlight glow cones + spoiler
+  // (taillight cones removed 1.11.5: orange blob at camera)
+  assert.equal(instances.length, 8);
   assert.ok(
-    instances.filter((i) => i.model.includes("glow-cone.glb")).length === 4,
-    "headlight/taillight glow cones",
+    instances.filter((i) => i.model.includes("glow-cone.glb")).length === 2,
+    "headlight glow cones only",
   );
   assert.deepEqual(instances[0].paint, game.PAINTS[3].rgb);
   assert.deepEqual(instances[0].neon, game.NEONS[1].rgb);
   assert.ok(instances[0].model.includes("car-hatch.glb"));
-  assert.ok(instances[9].model.includes("spoiler-1.glb"));
+  assert.ok(instances[7].model.includes("spoiler-1.glb"));
 });
 
 check("scene: night lights + sky quads", () => {
@@ -319,7 +351,7 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   assert.equal(wet.quality.tier, 1);
   assert.equal(wet.quality.spotShadowCount, 4);
   assert.equal(wet.adaptive.enabled, true);
-  assert.equal(wet.adaptive.drs, true);
+  assert.equal(wet.adaptive.drs, false); // app owns resolution (1.11.5)
   assert.equal(wet.adaptive.targetMs, 33.3);
   assert.equal(wet.groundY, 0);
   assert.equal(wet.clearcoat.amount, 0.85);
@@ -549,7 +581,7 @@ check("display-status: driver/refresh/HDR/VRR parse + DRS target", () => {
   const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
   const fast = game.nightLights(city, vehicle, 0, 1, 7, 16.7);
   assert.equal(fast.adaptive.targetMs, 16.7);
-  assert.equal(fast.adaptive.drs, true);
+  assert.equal(fast.adaptive.drs, false);
   assert.equal(fast.planar.budgetMs, 16.7);
 });
 
@@ -944,17 +976,18 @@ check("1.6.0 interior use through Hartford state", () => {
   assert.ok(hartford.countyHudLabel(state).includes("inside"));
 });
 
-check("1.11.4 adaptive perf: scale floor, tier drop/recover, tick pacing", () => {
+check("1.11.5 adaptive perf: quantized scale, tier drop/recover, tick pacing", () => {
   let perf = game.initialUndergroundPerf(1);
   assert.equal(perf.scale, 0.75);
   assert.equal(perf.tierCap, 1);
-  // Sustained 80 ms: scale falls to the 0.55 floor, then the
-  // tier cap drops and scale partially restores.
+  // Sustained 80 ms: scale steps down the quantized grid to
+  // the 0.67 floor (dwell between steps, so TAA history
+  // survives), then the tier cap drops and scale restores.
   for (let i = 0; i < 30; i++) perf = game.stepUndergroundPerf(perf, 80, 1);
   assert.equal(perf.scale, game.UNDERGROUND_SCALE_FLOOR);
   assert.equal(perf.tierCap, 1);
   while (perf.tierCap > 0) perf = game.stepUndergroundPerf(perf, 80, 1);
-  assert.equal(perf.scale, 0.7); // tier drop restores scale
+  assert.equal(perf.scale, 0.8); // tier drop restores scale
   // Headroom: scale recovers to 1, then tier restores.
   for (let i = 0; i < 400; i++) perf = game.stepUndergroundPerf(perf, 15, 1);
   assert.equal(perf.tierCap, 1);

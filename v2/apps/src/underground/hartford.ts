@@ -978,7 +978,7 @@ export function hartfordLights(
       intensity: 0.55,
       shadow: true,
     },
-    ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.95 },
+    ambient: { sky: [0.16, 0.2, 0.34], ground: [0.07, 0.07, 0.11], intensity: 0.95 },
     points: [
       ...pools,
       {
@@ -991,8 +991,8 @@ export function hartfordLights(
     spots: [headlight(-0.62), headlight(0.62)],
     shadowCenter: [vehicle.x, vehicle.y - 0.42, vehicle.z],
     shadowRadius: 60,
-    exposure: 1.15,
-    fog: { color: [0.03, 0.045, 0.095], density: 0.0042 },
+    exposure: 1.25,
+    fog: { color: [0.03, 0.045, 0.095], density: 0.0032 },
     wetness: quality > 0 ? 0.92 : 0,
     bloom: quality > 0 ? 0.55 : 0,
     time,

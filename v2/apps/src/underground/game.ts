@@ -590,27 +590,46 @@ export function drsTargetMs(refreshMhz: number | null): number {
   return Math.round(Math.max(16.7, Math.min(33.3, halfRefreshMs)) * 10) / 10;
 }
 
-/** App-level adaptive perf (1.11.4, GF65 "bad performance"):
- * the old loop only nudged render scale every 15 ticks
- * (floor 0.5) and never lowered the quality tier for frame
- * time, so a slow GPU stayed at full tier-1 effects. This
- * controller targets a 30 fps floor (33.3 ms roundtrip):
- * scale moves every rendered frame toward the target with a
- * 0.55 quality floor; only when scale is pinned at the floor
- * and roundtrip stays >50 ms for ~45 frames does the tier
- * cap drop (crowd/traffic, shadow spots, planar/SSR all
- * follow the tier), restoring some scale in trade. Tier and
- * scale recover on sustained headroom, tier last. Pure. */
+/** App-level adaptive perf (1.11.5, GF65 UHD 630 + SHM):
+ * single DRS owner. Before, app scale (floor 0.55, moving
+ * every frame) multiplied with daemon DRS (floor 0.67) for
+ * a 0.37x effective resolution, and constant size changes
+ * invalidated TAA history — blocky, aliased, choppy. Now
+ * the app owns resolution on a quantized grid with dwell
+ * (daemon adaptive feature-shed stays on, daemon DRS off),
+ * floor 0.67. Tier cap drops only when scale is pinned at
+ * the floor and roundtrip stays >50 ms. Pure. */
 export const UNDERGROUND_PERF_TARGET_MS = 33.3;
-export const UNDERGROUND_SCALE_FLOOR = 0.55;
+export const UNDERGROUND_SCALE_FLOOR = 0.67;
+export const UNDERGROUND_SCALE_GRID = [1, 0.9, 0.8, 0.75, 0.67] as const;
+const PERF_DWELL_FRAMES = 20;
 export interface UndergroundPerfState {
   scale: number;
   tierCap: number;
   slowFrames: number;
   fastFrames: number;
+  dwellFrames: number;
 }
 export function initialUndergroundPerf(userTier: number): UndergroundPerfState {
-  return { scale: 0.75, tierCap: qualityTier(userTier), slowFrames: 0, fastFrames: 0 };
+  return {
+    scale: 0.75,
+    tierCap: qualityTier(userTier),
+    slowFrames: 0,
+    fastFrames: 0,
+    dwellFrames: 0,
+  };
+}
+function gridStep(scale: number, dir: 1 | -1): number {
+  const grid = UNDERGROUND_SCALE_GRID;
+  let idx = grid.findIndex((g) => Math.abs(g - scale) < 0.001);
+  if (idx < 0) {
+    idx = grid.reduce(
+      (best, g, i) => (Math.abs(g - scale) < Math.abs(grid[best] - scale) ? i : best),
+      0,
+    );
+  }
+  const next = Math.max(0, Math.min(grid.length - 1, idx + (dir < 0 ? 1 : -1)));
+  return grid[next];
 }
 export function stepUndergroundPerf(
   state: UndergroundPerfState,
@@ -619,34 +638,44 @@ export function stepUndergroundPerf(
 ): UndergroundPerfState {
   const user = qualityTier(userTier);
   let { scale, tierCap, slowFrames, fastFrames } = state;
+  let dwellFrames = (state.dwellFrames ?? 0) + 1;
   scale = Math.max(UNDERGROUND_SCALE_FLOOR, Math.min(1, scale));
   tierCap = Math.max(0, Math.min(user, tierCap));
-  if (!Number.isFinite(emaMs) || emaMs <= 0) return { scale, tierCap, slowFrames, fastFrames };
+  if (!Number.isFinite(emaMs) || emaMs <= 0) {
+    return { scale, tierCap, slowFrames, fastFrames, dwellFrames };
+  }
   if (emaMs > UNDERGROUND_PERF_TARGET_MS * 1.2) {
     fastFrames = 0;
     if (scale > UNDERGROUND_SCALE_FLOOR + 0.001) {
-      const factor = Math.max(0.96, Math.min(0.99, Math.sqrt(UNDERGROUND_PERF_TARGET_MS / emaMs)));
-      scale = Math.max(UNDERGROUND_SCALE_FLOOR, Math.round(scale * factor * 1000) / 1000);
+      if (dwellFrames >= PERF_DWELL_FRAMES) {
+        scale = gridStep(scale, -1);
+        dwellFrames = 0;
+      }
       slowFrames = 0;
     } else if (emaMs > 50) {
       slowFrames += 1;
       if (slowFrames >= 45 && tierCap > 0) {
         tierCap -= 1;
         slowFrames = 0;
-        scale = 0.7;
+        scale = 0.8;
+        dwellFrames = 0;
       }
     } else {
       slowFrames = 0;
     }
   } else if (emaMs < 22) {
     slowFrames = 0;
-    if (scale < 1) scale = Math.min(1, Math.round((scale + 0.004) * 1000) / 1000);
+    if (scale < 1 && dwellFrames >= PERF_DWELL_FRAMES) {
+      scale = gridStep(scale, 1);
+      dwellFrames = 0;
+    }
     if (tierCap < user && emaMs < 20 && scale >= 0.9) {
       fastFrames += 1;
       if (fastFrames >= 240) {
         tierCap += 1;
         fastFrames = 0;
         scale = 0.75;
+        dwellFrames = 0;
       }
     } else {
       fastFrames = 0;
@@ -655,7 +684,7 @@ export function stepUndergroundPerf(
     slowFrames = 0;
     fastFrames = 0;
   }
-  return { scale, tierCap, slowFrames, fastFrames };
+  return { scale, tierCap, slowFrames, fastFrames, dwellFrames };
 }
 
 /** Next-tick delay so tick period is max(frameMs, workMs):
@@ -961,13 +990,15 @@ export function applyRealismLights(
       enabled: true,
       targetMs: resolved ? Math.min(opts.adaptiveTargetMs ?? 33.3, resolved.targetMs)
         : opts.adaptiveTargetMs ?? 33.3,
-      drs: true,
+      // App owns resolution (quantized grid + dwell);
+      // daemon DRS off so the two never multiply.
+      drs: false,
     },
     groundY: opts.groundY ?? 0,
     clearcoat: wet
       ? { amount: 0.85, roughness: 0.08 }
       : { amount: 0.5, roughness: 0.12 },
-    exposure: 1.15,
+    exposure: lights.exposure ?? 1.15,
     wetness: wet ? 0.92 : 0,
     bloom: wet ? 0.55 : 0,
     fog: {
@@ -1380,7 +1411,9 @@ export function aiInput(
   }
   const desired = Math.atan2(tx - v.x, tz - v.z);
   const diff = angleDiff(desired, v.heading);
-  const steer = Math.max(-1, Math.min(1, diff * 1.7));
+  // Engine steer +1 = right = heading decreases, so a
+  // desired heading increase (left) needs negative steer.
+  const steer = Math.max(-1, Math.min(1, -diff * 1.7));
   const speed = vehicleSpeed(v);
   // Target speed by how sharp the turn at the gate is.
   const nextGate = state.route[(racer.gate + 1) % state.route.length];
@@ -1445,7 +1478,7 @@ export function trafficInput(
       ? v.z + fz * 30
       : roadLine(nearestLine(v.z)) + rz * LANE_OFFSET;
   const desired = Math.atan2(laneX - v.x, laneZ - v.z);
-  const steer = Math.max(-1, Math.min(1, angleDiff(desired, v.heading) * 2.2));
+  const steer = Math.max(-1, Math.min(1, -angleDiff(desired, v.heading) * 2.2));
   let target = car.speedTarget;
   for (const other of obstacles) {
     const dx = other.x - v.x;
@@ -2233,7 +2266,11 @@ export function carInstances(
         : {}),
     });
   }
-  // Headlight beams + taillight glow (additive-look cones,
+  // Headlight beams only (faint cones; taillight cone removed
+  // 2026-12-29 — it sat between chase camera and rear bumper
+  // as an opaque orange blob; emissive taillights + bloom
+  // carry the rear. Cone model is 9.5 m long, so scale z is
+  // the real length fraction.)
   // neon slot colours them; wet road does the reflections).
   for (const side of [-0.58, 0.58]) {
     out.push({
@@ -2245,25 +2282,10 @@ export function carInstances(
       ],
       rotY: vehicle.heading,
       rotX: 0.045,
-      scale3: [0.85, 0.62, 1.0],
-      neon: [1.0, 0.92, 0.76],
+      scale3: [0.45, 0.32, 0.55],
+      neon: [0.5, 0.46, 0.38],
       castShadow: false,
       ...(prev ? prevPart(2.25, side, 0.68, prev.heading, 0.045, 0) : {}),
-    });
-    out.push({
-      model: modelPath("glow-cone.glb"),
-      pos: [
-        vehicle.x - fx * 2.25 + rx * side,
-        groundY + 0.74,
-        vehicle.z - fz * 2.25 + rz * side,
-      ],
-      rotY: vehicle.heading + Math.PI,
-      scale3: [0.55, 0.34, 0.30],
-      neon: [1.0, 0.14, 0.18],
-      castShadow: false,
-      ...(prev
-        ? prevPart(-2.25, side, 0.74, prev.heading + Math.PI, 0, 0)
-        : {}),
     });
   }
   if (visual.setup.spoiler > 0) {

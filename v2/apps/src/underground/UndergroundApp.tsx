@@ -240,6 +240,13 @@ export function UndergroundApp(): React.ReactElement {
   const presentRef = React.useRef("shm");
   const [worldText, setWorldText] = React.useState("world: probing daemon…");
   const [perfText, setPerfText] = React.useState("perf: probing…");
+  // Debug HUD (adapter/present/world/perf/streaming lines):
+  // off by default while driving, Tab toggles. Touch buttons
+  // hide once keyboard/gamepad input is seen.
+  const [hudDebug, setHudDebug] = React.useState(false);
+  const hudDebugRef = React.useRef(false);
+  const [touchUi, setTouchUi] = React.useState(true);
+  const touchUiRef = React.useRef(true);
   const perfFramesRef = React.useRef(0);
   const perfSinceRef = React.useRef(0);
   // Display truth for the adaptive profile + DRS target,
@@ -468,6 +475,10 @@ export function UndergroundApp(): React.ReactElement {
       Sevyn.onKey((ev: { key: number; pressed: boolean }) => {
         if (ev.pressed) keysRef.current.add(ev.key);
         else keysRef.current.delete(ev.key);
+        if (touchUiRef.current) {
+          touchUiRef.current = false;
+          setTouchUi(false);
+        }
         if (!ev.pressed) return;
         const map: Record<number, string> = {
           103: "up",
@@ -484,6 +495,7 @@ export function UndergroundApp(): React.ReactElement {
           50: "mute",
           34: "repair",
           33: "interior",
+          15: "hud",
         };
         const action = map[ev.key];
         if (action) menuActionRef.current(action);
@@ -1560,6 +1572,11 @@ export function UndergroundApp(): React.ReactElement {
   };
 
   menuActionRef.current = (key: string) => {
+    if (key === "hud") {
+      hudDebugRef.current = !hudDebugRef.current;
+      setHudDebug(hudDebugRef.current);
+      return;
+    }
     const current = screenRef.current;
     if (key === "mute") {
       careerRef.current.muted = !careerRef.current.muted;
@@ -1764,16 +1781,25 @@ export function UndergroundApp(): React.ReactElement {
     <>
       {/* Top-left: title / status */}
       <View style={{ position: "absolute", left: 16, top: 12 }}>
-        <Text style={{ fontSize: 22, fontWeight: "bold", color: TEXT }}>
-          SEVYN <Text style={{ color: ACCENT }}>UNDERGROUND</Text>
-        </Text>
-        <Text style={{ fontSize: 12, color: MUTED }}>
-          {`Level ${level} · ${career.cash} credits · ${carById(career.currentCar).name}`}
-        </Text>
-        <Text style={{ fontSize: 11, color: MUTED }}>{surface.label}</Text>
-        <Text style={{ fontSize: 11, color: MUTED }}>{presentText}</Text>
-        <Text style={{ fontSize: 11, color: MUTED }}>{worldText}</Text>
-        <Text style={{ fontSize: 11, color: MUTED }}>{perfText}</Text>
+        {hudDebug ||
+        (screen !== "race" && screen !== "roam" && screen !== "hartford") ? (
+          <>
+            <Text style={{ fontSize: 22, fontWeight: "bold", color: TEXT }}>
+              SEVYN <Text style={{ color: ACCENT }}>UNDERGROUND</Text>
+            </Text>
+            <Text style={{ fontSize: 12, color: MUTED }}>
+              {`Level ${level} · ${career.cash} credits · ${carById(career.currentCar).name}`}
+            </Text>
+          </>
+        ) : null}
+        {hudDebug ? (
+          <>
+            <Text style={{ fontSize: 11, color: MUTED }}>{surface.label}</Text>
+            <Text style={{ fontSize: 11, color: MUTED }}>{presentText}</Text>
+            <Text style={{ fontSize: 11, color: MUTED }}>{worldText}</Text>
+            <Text style={{ fontSize: 11, color: MUTED }}>{perfText}</Text>
+          </>
+        ) : null}
         {audioRef.current.unavailable ? (
           <Text style={{ fontSize: 11, color: "#fbbf24" }}>
             Sound unavailable ({audioRef.current.unavailable})
@@ -1856,7 +1882,9 @@ export function UndergroundApp(): React.ReactElement {
               NITRO {playerVehicle.nitroActive ? "BOOST" : ""}
             </Text>
           </View>
-          {/* Touch controls */}
+          {/* Touch controls (hidden once keyboard/pad seen) */}
+          {touchUi ? (
+            <>
           <View style={{ position: "absolute", left: 16, bottom: 16, flexDirection: "row" }}>
             {touchButton("◀", { steer: -1 })}
             {touchButton("▶", { steer: 1 })}
@@ -1867,6 +1895,8 @@ export function UndergroundApp(): React.ReactElement {
             {touchButton("GAS", { throttle: 1 })}
             {touchButton("NITRO", { nitro: true })}
           </View>
+            </>
+          ) : null}
         </>
       ) : null}
 
@@ -1875,7 +1905,7 @@ export function UndergroundApp(): React.ReactElement {
           style={{
             position: "absolute",
             left: 16,
-            top: 96,
+            top: hudDebug ? 150 : 16,
             backgroundColor: PANEL,
             borderRadius: 12,
             padding: 12,
@@ -1966,7 +1996,7 @@ export function UndergroundApp(): React.ReactElement {
           style={{
             position: "absolute",
             left: 16,
-            top: 96,
+            top: hudDebug ? 150 : 16,
             backgroundColor: PANEL,
             borderRadius: 12,
             padding: 12,
@@ -1994,44 +2024,56 @@ export function UndergroundApp(): React.ReactElement {
           style={{
             position: "absolute",
             left: 16,
-            top: 96,
+            top: hudDebug ? 150 : 16,
             backgroundColor: PANEL,
             borderRadius: 12,
             padding: 12,
             maxWidth: 430,
           }}
         >
-          <Text style={{ fontSize: 15, fontWeight: "bold", color: TEXT }}>
-            Hartford — real downtown free-roam
-          </Text>
+          {hudDebug ? (
+            <Text style={{ fontSize: 15, fontWeight: "bold", color: TEXT }}>
+              Hartford — real downtown free-roam
+            </Text>
+          ) : null}
           <Text style={{ fontSize: 12, color: MUTED }}>
             {(() => {
               const road = nearestHartfordRoad(hartford.vehicle.x, hartford.vehicle.z);
               const near = nearestHartfordLandmark(hartford.vehicle.x, hartford.vehicle.z);
               return (
                 (road.name ? `${road.name} · ` : "") +
-                `elev ${(hartford.vehicle.y - 0.42).toFixed(0)} m` +
+                (hudDebug
+                  ? `elev ${(hartford.vehicle.y - 0.42).toFixed(0)} m`
+                  : "") +
                 (near ? ` · ${near.landmark.n} ${Math.round(near.dist)} m` : "")
               );
             })()}
           </Text>
-          <Text style={{ fontSize: 11, color: MUTED }}>
-            {hartfordStatsLabel(hartford)}
-          </Text>
-          <Text style={{ fontSize: 11, color: MUTED }}>
-            {`Landmarks visited ${hartford.visited.length}/${HARTFORD_LANDMARKS.length} · gold markers · R resets to road`}
-          </Text>
+          {hudDebug ? (
+            <>
+              <Text style={{ fontSize: 11, color: MUTED }}>
+                {hartfordStatsLabel(hartford)}
+              </Text>
+              <Text style={{ fontSize: 11, color: MUTED }}>
+                {`Landmarks visited ${hartford.visited.length}/${HARTFORD_LANDMARKS.length} · gold markers · R resets to road`}
+              </Text>
+            </>
+          ) : null}
           <Text style={{ fontSize: 11, color: ACCENT }}>
             {countyHudLabel(hartford)}
           </Text>
-          <Text style={{ fontSize: 10, color: MUTED }}>
-            County roads/towns are real OSM; buildings/terrain outside downtown are not modelled. E = contract · F = interior · G = repair · H = horn (traffic yields)
-          </Text>
+          {hudDebug ? (
+            <Text style={{ fontSize: 10, color: MUTED }}>
+              County roads/towns are real OSM; buildings/terrain outside downtown are not modelled. E = contract · F = interior · G = repair · H = horn (traffic yields)
+            </Text>
+          ) : null}
           {notice ? (
             <Text style={{ fontSize: 13, color: "#4ade80", marginTop: 4 }}>{notice}</Text>
           ) : null}
-          <Text style={{ fontSize: 10, color: MUTED, marginTop: 4 }}>
-            {HARTFORD_ATTRIBUTION + " County: " + COUNTY_ATTRIBUTION}
+          <Text style={{ fontSize: 9, color: MUTED, marginTop: 4 }}>
+            {hudDebug
+              ? HARTFORD_ATTRIBUTION + " County: " + COUNTY_ATTRIBUTION
+              : "© OpenStreetMap contributors (ODbL) · SRTM"}
           </Text>
         </View>
       ) : null}
@@ -2138,7 +2180,8 @@ export function UndergroundApp(): React.ReactElement {
                 "Cross handbrake, Circle nitro, Triangle camera, Options pause, " +
                 "Create reset car, Square interact, LB/RB manual shift.\n\n" +
                 "Keyboard: WASD/arrows drive, Space handbrake, Shift nitro, " +
-                "E interact/shift up, Q shift down, R reset, C camera, P/Esc pause, M mute.\n\n" +
+                "E interact/shift up, Q shift down, R reset, C camera, P/Esc pause, M mute, " +
+                "Tab debug HUD (adapter/present/perf/streaming lines).\n\n" +
                 "Drift: handbrake + steer at speed, counter-steer to hold it. " +
                 "Drifting and near misses refill nitro. Ramps in the east plaza launch you.\n\n" +
                 "Honest limits: AI uses mild rubber-banding (±8% pace by gap). " +
@@ -2202,6 +2245,8 @@ export function UndergroundApp(): React.ReactElement {
     return (
       <Pressable
         onPressIn={() => {
+          touchUiRef.current = true;
+          setTouchUi(true);
           touchRef.current = { ...touchRef.current, ...patch };
         }}
         onPressOut={() => {
