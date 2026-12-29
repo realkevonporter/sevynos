@@ -946,6 +946,29 @@ def main():
           (apps / "brokendir" / "app.hbc").exists() and
           "brokendir" in registry_ids(), out)
 
+    # Damaged entry (installed contents corrupt, manifest intact,
+    # stamps equal) is healed too: refresh-pristine verifies the
+    # installed app.hbc against manifest bundleHash, not just
+    # dir/manifest presence (GF65 black stock apps Dec 28-29 — a
+    # corrupt installed bundle survived every refresh because the
+    # stamp compare saw nothing newer).
+    make_bundle(pristine / "corruptapp.sevyn", app_id="corruptapp",
+                name="Corrupt", version="1.0.0")
+    rc, out = run_loader(env, "install",
+                         str(pristine / "corruptapp.sevyn"))
+    check("corruptapp installs", rc == 0, out)
+    good_hbc = (apps / "corruptapp" / "app.hbc").read_bytes()
+    (apps / "corruptapp" / "app.hbc").write_bytes(b"TRUNCATED")
+    rc, out = run_loader(env, "refresh-pristine")
+    check("damaged entry (corrupt app.hbc, same stamp) healed",
+          rc == 0 and "healed damaged stock app corruptapp" in out and
+          (apps / "corruptapp" / "app.hbc").read_bytes() == good_hbc,
+          out)
+    # A healthy same-stamp entry is NOT reinstalled (no loop).
+    rc, out = run_loader(env, "refresh-pristine")
+    check("healthy stock not re-healed",
+          rc == 0 and "corruptapp" not in out, out)
+
     # Uninstalling a non-stock app writes no tombstone (refresh
     # only ever installs pristine bundles, so none is needed).
     b31 = tmp / "plainapp.sevyn"

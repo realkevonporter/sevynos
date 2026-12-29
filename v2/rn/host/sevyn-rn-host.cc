@@ -1666,13 +1666,18 @@ class RnHost {
   // pending check's deadline (0 = none armed — a re-arm while
   // one is pending just pushes the deadline to settle after
   // the latest map, so coalesced maps cost one check).
-  bool firstPresentSeen_ = false;
-  // Black-window watchdog: main-loop start + one loud log if no
-  // first present lands within 5 s, so a GF65 app log settles
-  // "host alive, never presented" vs "presented, compositor
-  // dropped it" without a relay session.
+  std::atomic<bool> firstPresentSeen_{false};
+  // Black-window watchdog: a detached thread (NOT the main loop —
+  // a JS tick blocked in synchronous cli.exec starves the loop,
+  // which is exactly the black-stock case, so a loop-top check
+  // never fired) logs once if no first present lands within 5 s
+  // of main-loop start and asks the loop to paint a native
+  // error surface instead of silent black. The real first
+  // present, whenever it lands, overwrites it and still arms
+  // self-heal/replay (firstPresentSeen_ stays false until then).
   long long mainLoopStartMs_ = 0;
-  bool noPresentLogged_ = false;
+  std::atomic<bool> noPresentErrorDue_{false};
+  bool noPresentErrorShown_ = false;
   long long selfHealDueMs_ = 0;
   std::string selfHealReason_;
   // First-present settle replay: deadline (0 = none armed) for
@@ -7876,13 +7881,62 @@ int RnHost::run() {
   // drain each tick. A close request (window X or Sevyn.closeApp())
   // exits cleanly with code 0.
   mainLoopStartMs_ = (long long)nowMs();
+  if (isApp && !lockMode_ && !overlayMode_ && slot_.empty()) {
+    // Detached: logs even while the main loop is blocked inside
+    // a JS tick (sync cli.exec startup reads), and flags the
+    // loop to paint the native error surface below. Captures
+    // only atomics by reference — the host outlives the thread
+    // (process exit ends both; the sleep is bounded).
+    std::thread([this, fabric = fabric_ != nullptr] {
+      std::this_thread::sleep_for(std::chrono::seconds(5));
+      if (!firstPresentSeen_.load() && !exitRequested_.load()) {
+        logLine("HOST no first present after 5s (black window?) "
+                "fabric=%d app=1",
+                fabric ? 1 : 0);
+        noPresentErrorDue_.store(true);
+      }
+    }).detach();
+  }
   while (true) {
-    if (!firstPresentSeen_ && !noPresentLogged_ &&
-        (long long)nowMs() - mainLoopStartMs_ > 5000) {
-      noPresentLogged_ = true;
-      logLine("HOST no first present after 5s (black window?) "
-              "fabric=%d app=%d",
-              fabric_ ? 1 : 0, isApp ? 1 : 0);
+    if (noPresentErrorDue_.load() && !noPresentErrorShown_ &&
+        !firstPresentSeen_.load()) {
+      // Native error surface instead of silent black: proves the
+      // present path, names the failure, and is overwritten by
+      // the app's real first present whenever it lands.
+      noPresentErrorShown_ = true;
+      std::vector<DrawOp> ops;
+      DrawOp bg;
+      bg.kind = DrawOp::Kind::Rect;
+      bg.x = 0;
+      bg.y = 0;
+      bg.w = (float)width_;
+      bg.h = (float)height_;
+      bg.color = 0x111827ff;
+      ops.push_back(bg);
+      DrawOp title;
+      title.kind = DrawOp::Kind::Text;
+      title.x = 32;
+      title.y = 48;
+      title.text = appName_.empty() ? "This app is not responding"
+                                    : appName_ + " is not responding";
+      title.fontSize = 20;
+      title.fontBold = true;
+      title.color = 0xfafafaff;
+      ops.push_back(title);
+      DrawOp body;
+      body.kind = DrawOp::Kind::Text;
+      body.x = 32;
+      body.y = 84;
+      body.text = "It has not drawn its first frame. Close and "
+                  "reopen it; if it stays like this, reinstall "
+                  "it from the Store.";
+      body.fontSize = 14;
+      body.color = 0xd1d5dbff;
+      ops.push_back(body);
+      wayland_->present(ops, 0x111827ff);
+      wayland_->flushPresent();
+      logLine("HOST no-first-present error surface presented app=%s",
+              appId_.c_str());
     }
     if (exitRequested_.load()) {
       logLine("HOST %s exiting (close requested)",

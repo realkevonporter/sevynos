@@ -38,7 +38,7 @@
 import * as React from "react";
 import { tokens } from "../../rn/renderer/tokens";
 import type { ModeColors, Tokens, TypeStyle } from "../../rn/renderer/tokens";
-import { runCli, parseField } from "./cli";
+import { runCli, runCliAsync, parseField } from "./cli";
 import { normalizeAccent, type FileIconAccent } from "./icons";
 
 export { tokens };
@@ -262,23 +262,66 @@ export interface AppTheme {
  * instantly OS-wide (S2). App bodies pick their pair
  * from `colors` (colors.appBody, colors.surface, colors.
  * textPrimary, …) and never hardcode a light fill.
+ *
+ * First frame first (black stock apps round 2): the reads are
+ * ASYNC (runCliAsync, off the JS thread) and the first render
+ * uses the cached/default theme, so a slow or hung
+ * `sevyn settings get` can never block the first present behind
+ * a black window — the sync read in the useState initializer
+ * did exactly that (up to the host's 10 s exec deadline, twice,
+ * before any commit). The stored theme applies a tick later;
+ * later mounts in the same process start from the cache.
  */
+let cachedMode: ThemeMode | null = null;
+let cachedAccent: FileIconAccent | null = null;
+
+async function readThemeAsync(): Promise<{
+  mode: ThemeMode;
+  accent: FileIconAccent;
+}> {
+  try {
+    const modeRes = await runCliAsync("sevyn settings get mode");
+    const accentRes = await runCliAsync("sevyn settings get accent");
+    return {
+      mode:
+        modeRes.code === 0
+          ? normalizeThemeMode(parseField(modeRes.out, "mode"))
+          : DEFAULT_THEME_MODE,
+      accent: normalizeAccent(parseField(accentRes.out, "accent")),
+    };
+  } catch (e) {
+    Sevyn.log("THEME async read failed: " + (e instanceof Error ? e.message : String(e)));
+    return { mode: DEFAULT_THEME_MODE, accent: normalizeAccent(null) };
+  }
+}
+
 export function useTheme(): AppTheme {
-  const [mode, setMode] = React.useState<ThemeMode>(() => readThemeMode());
-  const [accent, setAccent] = React.useState<FileIconAccent>(() =>
-    normalizeAccent(readAccentSetting()),
+  const [mode, setMode] = React.useState<ThemeMode>(
+    () => cachedMode ?? DEFAULT_THEME_MODE,
   );
-  // Instant live-apply (Settings RN rebuild S2): Settings publishes
-  // `settings.changed` after every settings write; re-read mode +
-  // accent on any status push so a theme/accent change repaints
-  // this app immediately, Settings still open — no relaunch.
+  const [accent, setAccent] = React.useState<FileIconAccent>(
+    () => cachedAccent ?? normalizeAccent(null),
+  );
   React.useEffect(() => {
-    if (typeof Sevyn.onStatus !== "function") return undefined;
-    Sevyn.onStatus(() => {
-      setMode(readThemeMode());
-      setAccent(normalizeAccent(readAccentSetting()));
-    });
-    return undefined;
+    let live = true;
+    const refresh = (): void => {
+      void readThemeAsync().then((t) => {
+        cachedMode = t.mode;
+        cachedAccent = t.accent;
+        if (!live) return;
+        setMode(t.mode);
+        setAccent(t.accent);
+      });
+    };
+    refresh();
+    // Instant live-apply (Settings RN rebuild S2): Settings publishes
+    // `settings.changed` after every settings write; re-read mode +
+    // accent on any status push so a theme/accent change repaints
+    // this app immediately, Settings still open — no relaunch.
+    if (typeof Sevyn.onStatus === "function") Sevyn.onStatus(refresh);
+    return () => {
+      live = false;
+    };
   }, []);
   return {
     mode,
