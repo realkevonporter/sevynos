@@ -8,7 +8,7 @@ import * as React from "react";
 import { AppRegistry, Pressable, Text, View } from "react-native";
 import { Browser } from "./Browser";
 
-declare const Sevyn: { log(msg: string): void };
+declare const Sevyn: { log(msg: string): void; appId?: string };
 
 interface ErrorBoundaryProps {
   children?: React.ReactNode;
@@ -88,3 +88,10 @@ function BrowserRoot(): React.ReactElement {
 }
 
 AppRegistry.registerComponent("browser", () => BrowserRoot);
+// PWA bundles clone this app.hbc under a pwa-<host>-<hash> id.
+// The host maps pwa-* to "browser" when starting the surface;
+// registering under the runtime appId too keeps the root mountable
+// even if a future host starts the surface under the raw id.
+if (Sevyn.appId && Sevyn.appId !== "browser") {
+  AppRegistry.registerComponent(Sevyn.appId, () => BrowserRoot);
+}

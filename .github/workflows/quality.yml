@@ -805,6 +805,11 @@ jobs:
         run: sh v2/rn/host/test-fabric-settings.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Headless stock Calculator probe (stock present gate)
         run: sh v2/rn/host/test-stock-calculator.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # PWA paint gate: Browser bundle under a pwa-* clone id (Add
+      # to Dock / Store Web apps) must mount + present, plus plain
+      # Browser regression. GF65 03bef5ec PWA installs, never paints.
+      - name: Headless PWA paint probe (PWA clone present gate)
+        run: sh v2/rn/host/test-pwa-paint.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # Maps S6 gate: the Fabric Maps app (src/maps/) mounts
       # headless over the native MapLibre surface — real frame,
       # chrome + attribution, tap-to-pin, zoom, search typing.

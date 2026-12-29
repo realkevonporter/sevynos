@@ -629,8 +629,9 @@ def main():
             # Browser fixes on the GF65 until this stamp passed it.
             # Build 12: file upload chooser picker; refresh-pristine
             # needs the bump to land it.
+            # Build 13: PWA root registration under runtime appId.
             "version": "2.1.0",
-            "build": 12,
+            "build": 13,
             "singleInstance": True,
         }
 
