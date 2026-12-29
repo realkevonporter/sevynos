@@ -307,6 +307,45 @@ static int rm_rf(const char *path)
     return rc;
 }
 
+/* Bundle zips carry whatever modes the builder wrote — Python's
+ * zipfile writestr defaults entries to 0600, and unzip preserves
+ * them, so installed app.hbc/manifest/assets landed 0600 root and
+ * unprivileged daemons (webd/sevyn-web reading browser/app.hbc for
+ * PWA Add to Dock) got Permission denied even though the app dir
+ * itself was 0755. Bundle content is signed public code: normalize
+ * the extracted tree before it becomes the installed app — dirs
+ * 0755, files 0644 (0755 when the bundle marked them executable).
+ * Symlinks are left alone (lstat; never chmod through a link). */
+static int normalize_bundle_modes(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) < 0)
+        return -1;
+    if (S_ISDIR(st.st_mode)) {
+        if (chmod(path, 0755) != 0)
+            return -1;
+        DIR *d = opendir(path);
+        if (!d)
+            return -1;
+        struct dirent *de;
+        int rc = 0;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 ||
+                strcmp(de->d_name, "..") == 0)
+                continue;
+            char *child = path_join(path, de->d_name);
+            if (!child || normalize_bundle_modes(child) != 0)
+                rc = -1;
+            free(child);
+        }
+        closedir(d);
+        return rc;
+    }
+    if (S_ISREG(st.st_mode))
+        return chmod(path, (st.st_mode & 0111) ? 0755 : 0644);
+    return 0;
+}
+
 /* read_file with the failure errno preserved. Callers that must
  * distinguish "missing" (ENOENT, a legitimate empty state) from
  * "unreadable" (anything else — treating it as empty and saving
@@ -2180,6 +2219,9 @@ static int cmd_install(const char *bundle_path)
         log_line("LOADER install failed: cannot unzip %s", bundle_path);
         goto out;
     }
+    if (normalize_bundle_modes(tmp_dir) != 0)
+        log_line("LOADER install warning: could not normalize bundle "
+                 "modes in %s: %s", tmp_dir, strerror(errno));
     {
         size_t mlen = 0;
         char *mdata = read_file(manifest_path, &mlen);

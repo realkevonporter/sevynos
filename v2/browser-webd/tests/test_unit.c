@@ -217,6 +217,46 @@ static void test_pwa(void)
               "pwa rejects bad manifest");
         json_free(b);
     }
+    /* Add to Dock bundle write: reads the installed browser hbc
+     * and emits a dock app bundle (the GF65 failure was reading a
+     * 0600 browser/app.hbc as sevyn-web; loader/appd mode gates
+     * cover readability, this covers the write itself). */
+    Json *yt = json_parse("{\"name\":\"YouTube\","
+        "\"startUrl\":\"https://www.youtube.com/?feature=ytca\","
+        "\"scope\":\"https://www.youtube.com/\","
+        "\"display\":\"standalone\"}");
+    CHECK(pwa_validate_manifest(yt, &app, err, sizeof(err)) == 0,
+          "pwa youtube validate");
+    char hbc_path[] = "/tmp/sevyn-pwa-test-hbc-XXXXXX";
+    int hfd = mkstemp(hbc_path);
+    CHECK(hfd >= 0, "pwa test hbc created");
+    if (hfd >= 0) {
+        const char *fake = "fake-browser-hbc";
+        CHECK(write(hfd, fake, strlen(fake)) == (ssize_t)strlen(fake),
+              "pwa test hbc written");
+        close(hfd);
+        char out_path[128];
+        snprintf(out_path, sizeof(out_path), "%s.sevyn", hbc_path);
+        CHECK(pwa_write_bundle(&app, hbc_path, out_path, 1,
+                               err, sizeof(err)) == 0,
+              "pwa dock bundle written");
+        FILE *bf = fopen(out_path, "rb");
+        CHECK(bf != NULL, "pwa dock bundle exists");
+        if (bf) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, bf);
+            buf[n] = '\0';
+            fclose(bf);
+            CHECK(memmem(buf, n, "manifest.json", 13) != NULL &&
+                  memmem(buf, n, "app.hbc", 7) != NULL &&
+                  memmem(buf, n, "YouTube", 7) != NULL,
+                  "pwa dock bundle carries manifest + hbc");
+        }
+        unlink(out_path);
+        unlink(hbc_path);
+    }
+    pwa_app_free(&app);
+    json_free(yt);
     printf("pwa: done\n");
 }
 

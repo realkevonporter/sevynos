@@ -464,17 +464,28 @@ def sign_bundle(sign_bin: Path, priv: Path, pub: bytes, manifest: dict,
             "publicKey": b64(pub), "value": b64(sig), "files": files}
 
 
+def _writestr(z, arcname, data):
+    # zipfile.writestr defaults entries to 0600 and unzip preserves
+    # it: installed bundles landed unreadable to unprivileged
+    # daemons (webd reading browser/app.hbc for PWA Add to Dock).
+    # Bundle content is signed public code — write 0644 explicitly.
+    info = zipfile.ZipInfo(arcname)
+    info.external_attr = 0o100644 << 16
+    info.compress_type = zipfile.ZIP_DEFLATED
+    z.writestr(info, data)
+
+
 def write_bundle(out_path: Path, manifest: dict, hbc: bytes, assets=None):
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
-        z.writestr("app.hbc", hbc)
-        z.writestr("assets/icon.txt", manifest["name"] + "\n")
+        _writestr(z, "manifest.json", json.dumps(manifest, indent=2) + "\n")
+        _writestr(z, "app.hbc", hbc)
+        _writestr(z, "assets/icon.txt", manifest["name"] + "\n")
         # Extra bundled assets (arcname -> bytes), e.g. Solitaire's
         # sound effects under assets/sounds/. The loader extracts
         # the whole bundle to /var/lib/sevyn/apps/<id>/, so the app
         # plays them from that path via Sevyn.audioPlay.
         for arcname, data in sorted((assets or {}).items()):
-            z.writestr(arcname, data)
+            _writestr(z, arcname, data)
 
 
 # Real @expo/vector-icons fonts (Kevon, 2026-12-22): a bundle whose

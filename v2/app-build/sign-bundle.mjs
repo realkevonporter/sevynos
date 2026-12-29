@@ -453,7 +453,12 @@ function writeZip(path, entries) {
     if (entry.data.length > 0xffffffff || offset > 0xffffffff)
       fail("bundle too large (zip64 not supported)");
     const flags = /[^\x00-\x7f]/.test(entry.name) ? 0x800 : 0;
-    const extAttrs = entry.extAttrs || ((entry.isDir ? 0o040755 : 0o100644) << 16) >>> 0;
+    // Bundle content is signed public code: never carry a 0600
+    // entry mode through signing (unzip preserves it and
+    // unprivileged daemons could not read the installed bundle).
+    const rawMode = entry.extAttrs ? (entry.extAttrs >>> 16) & 0o7777 : 0;
+    const mode = entry.isDir ? 0o040755 : 0o100000 | (rawMode & 0o111 ? 0o755 : 0o644);
+    const extAttrs = (mode << 16) >>> 0;
     const modTime = entry.modTime ?? 0;
     const modDate = entry.modDate ?? 0x21; // 1980-01-01
     const local = Buffer.alloc(30);
