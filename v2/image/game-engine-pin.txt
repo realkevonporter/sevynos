@@ -70,8 +70,11 @@
 # integration v0.22.0 + G0 benchmark mode/BENCH verb).
 # Digest over codeload extracted tree, method validated
 # reproducing v0.21.2 exactly.
+# Bumped 2026-12-29 to v0.24.0 (124e2759, graphics-quality
+# pass, engine PR #30 CI green). Digest over codeload extracted
+# tree, method validated reproducing v0.23.0 exactly.
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-b639cd0d7b3b00867a121dd613aaef8de445eb96 1a0a1bdc75f05bef77b5e076d226a072f35dcb0522c944396aae7739d6187a58
+124e275983d81c9fdfd06e4f5bf64e576b356683 d0cc2b13052f474bce869b48c2ef4dd5b6b9131df4eb984299e544ce17e14027
