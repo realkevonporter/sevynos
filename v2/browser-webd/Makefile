@@ -37,7 +37,8 @@ WPE_PKG_CONFIG = PKG_CONFIG_PATH="$(WPE_PC_PATH):$$PKG_CONFIG_PATH" $(PKG_CONFIG
 GLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags glib-2.0 gio-2.0 gobject-2.0 2>/dev/null)
 GLIB_LIBS := $(shell $(PKG_CONFIG) --libs glib-2.0 gio-2.0 gobject-2.0 2>/dev/null)
 
-COMMON_SRC = src/json.c src/util.c src/store.c src/proto.c src/pwa.c
+COMMON_SRC = src/json.c src/util.c src/store.c src/proto.c src/pwa.c \
+             src/pwa_catalog.c
 SUPERVISOR_SRC = src/supervisor.c $(COMMON_SRC)
 # Gamepad: WPE-free daemon client (unit-tested) + WPE manager glue.
 GAMEPAD_SRC = src/gamepad_client.c src/gamepad_wpe.c

@@ -12,6 +12,7 @@
 // above tab strip (2026-12-07 revision, kept), unified address/search
 // pill, Start Page (Favorites / Reading List / Privacy Report),
 // Reader (A−/A+), Privacy Report, private tabs, PWA Add to Dock,
+// file-upload picker (webd file-chooser, also in PWA windows),
 // extensions panel (per-site grants), downloads, find-in-page, zoom,
 // history. Privacy copy is plain and daemon-backed: tracker blocking
 // on, no third-party cookies, private tabs leave nothing behind, no
@@ -20,6 +21,7 @@
 import * as React from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
+  acceptMatches,
   downloadLabel,
   faviconColor,
   hostOf,
@@ -31,11 +33,12 @@ import {
   zoomStep,
 } from "./browser-lib";
 import type { PrivacyReport, TabState } from "./browser-lib";
-import { chooseEngine, CliWebdClient } from "./webd";
+import { chooseEngine, CliWebdClient, quoteArg } from "./webd";
 import type {
   Bookmark,
   Download,
   Extension,
+  FileChooserRequest,
   HistoryEntry,
   PageContent,
   PwaManifest,
@@ -52,6 +55,7 @@ import { VectorIcon, VectorIconMCI } from "./vector-icon";
 
 declare const Sevyn: {
   exec(cmdline: string): string;
+  execAsync(cmdline: string): Promise<string>;
   log(msg: string): void;
   appId?: string;
   openFile?: string;
@@ -209,6 +213,345 @@ function ChromeButton(props: {
   );
 }
 
+// --- File-upload picker --------------------------------------------
+//
+// A page's <input type=file> parks in webd as a FileChooserRequest;
+// this sheet is how the user answers it (Office upload, attaching a
+// photo to Facebook, …). Browsing is rooted at /data — the user's
+// files — with the usual shortcuts; listings come from
+// `sevyn files list` parsed exactly like Files.tsx (type char +
+// name, dotfiles hidden). Files the page's accept list rejects are
+// hidden with an honest count, never silently. Single-select: a
+// tap chooses. Multiple: checkboxes + Choose (n), selections kept
+// across folders. Cancel resolves [] — the page is told "no file",
+// which is what a cancelled picker means on every platform. A
+// failed resolve keeps the sheet up with the real error.
+
+const CHOOSER_PLACES: { label: string; path: string }[] = [
+  { label: "Home", path: "/data" },
+  { label: "Downloads", path: "/data/Downloads" },
+  { label: "Documents", path: "/data/Documents" },
+  { label: "Pictures", path: "/data/Pictures" },
+];
+
+function joinChooserPath(dir: string, name: string): string {
+  return dir === "/" ? "/" + name : dir + "/" + name;
+}
+
+function FileChooserSheet(props: {
+  request: FileChooserRequest;
+  p: Palette;
+  onResolve: (paths: string[]) => Promise<void>;
+}): React.ReactElement {
+  const { request, p } = props;
+  const [path, setPath] = React.useState("/data");
+  const [entries, setEntries] = React.useState<{ type: string; name: string }[]>(
+    [],
+  );
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState<string | null>(null);
+  const [selected, setSelected] = React.useState<string[]>([]);
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        const raw = await Sevyn.execAsync(
+          "sevyn files list " + quoteArg(path),
+        );
+        if (cancelled) return;
+        const nl = raw.indexOf("\n");
+        const code = nl < 0 ? -1 : parseInt(raw.slice(0, nl), 10);
+        const out = nl < 0 ? raw : raw.slice(nl + 1);
+        if (code !== 0) {
+          setEntries([]);
+          setError(out.trim() || "Could not list " + path);
+          return;
+        }
+        const list: { type: string; name: string }[] = [];
+        for (const line of out.split("\n")) {
+          if (!line) continue;
+          const type = line[0];
+          const name = line.slice(2);
+          if (name.startsWith(".")) continue; // dotfiles stay hidden
+          if (type === "d" || type === "f" || type === "l")
+            list.push({ type, name });
+        }
+        list.sort((a, b) =>
+          a.type === "d" && b.type !== "d"
+            ? -1
+            : a.type !== "d" && b.type === "d"
+              ? 1
+              : a.name.localeCompare(b.name),
+        );
+        setEntries(list);
+        setError(null);
+      } catch (e) {
+        if (!cancelled)
+          setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  async function resolve(paths: string[]): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await props.onResolve(paths);
+      // Success unmounts the sheet (parent drops the request);
+      // nothing to reset here.
+    } catch (e) {
+      Sevyn.log("BROWSER file-chooser resolve failed err=" + String(e));
+      setError(
+        "Couldn't send that to " +
+          request.host +
+          " — " +
+          (e instanceof Error ? e.message : String(e)),
+      );
+      setBusy(false);
+    }
+  }
+
+  const dirs = entries.filter((e) => e.type === "d");
+  const files = entries.filter((e) => e.type !== "d");
+  const shownFiles = files.filter((e) => acceptMatches(e.name, request.accept));
+  const hiddenCount = files.length - shownFiles.length;
+  const acceptLabel =
+    request.accept.length > 0 ? request.accept.join(", ") : null;
+
+  const chip = (label: string, target: string) => (
+    <Pressable
+      key={target}
+      disabled={busy}
+      onPress={() => setPath(target)}
+      style={{
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 14,
+        marginRight: 8,
+        backgroundColor: path === target ? p.accent : p.hover,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 13,
+          fontWeight: "600",
+          color: path === target ? p.onAccent : p.textSecondary,
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+
+  const row = (
+    key: string,
+    icon: string,
+    label: string,
+    onPress: () => void,
+    trailing?: React.ReactNode,
+  ) => (
+    <Pressable
+      key={key}
+      disabled={busy}
+      onPress={onPress}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        paddingVertical: 8,
+        paddingHorizontal: 8,
+        borderRadius: 8,
+      }}
+    >
+      <VectorIcon
+        name={icon}
+        size={19}
+        color={p.textSecondary}
+        style={{ marginRight: 10 }}
+      />
+      <Text
+        style={{ flex: 1, fontSize: 14, color: p.textPrimary }}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+      {trailing}
+    </Pressable>
+  );
+
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        backgroundColor: "rgba(0,0,0,0.45)",
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <View
+        style={{
+          width: 520,
+          backgroundColor: p.card,
+          borderColor: p.border,
+          borderWidth: 1,
+          borderRadius: 16,
+          padding: 22,
+        }}
+      >
+        <Text style={{ fontSize: 19, fontWeight: "700", color: p.textPrimary }}>
+          {request.host} wants to upload
+        </Text>
+        <Text
+          style={{
+            fontSize: 14,
+            color: p.textSecondary,
+            marginTop: 8,
+            lineHeight: 20,
+          }}
+        >
+          {request.multiple
+            ? "Choose the files to upload to " + request.host + "."
+            : "Choose a file to upload to " + request.host + "."}{" "}
+          Nothing is sent until you choose.
+          {acceptLabel ? " This site accepts: " + acceptLabel + "." : ""}
+        </Text>
+        <View style={{ flexDirection: "row", marginTop: 14 }}>
+          {CHOOSER_PLACES.map((place) => chip(place.label, place.path))}
+        </View>
+        <Text
+          style={{ fontSize: 12, color: p.textMuted, marginTop: 10 }}
+          numberOfLines={1}
+        >
+          {path}
+        </Text>
+        <ScrollView style={{ height: 300, marginTop: 6 }}>
+          {path !== "/data"
+            ? row("up", "arrow-up-outline", "..", () =>
+                setPath(path.slice(0, path.lastIndexOf("/")) || "/data"),
+              )
+            : null}
+          {dirs.map((e) =>
+            row("d:" + e.name, "folder-outline", e.name, () =>
+              setPath(joinChooserPath(path, e.name)),
+            ),
+          )}
+          {shownFiles.map((e) => {
+            const full = joinChooserPath(path, e.name);
+            const isSelected = selected.includes(full);
+            return row(
+              "f:" + e.name,
+              "document-outline",
+              e.name,
+              () => {
+                if (!request.multiple) void resolve([full]);
+                else
+                  setSelected(
+                    isSelected
+                      ? selected.filter((s) => s !== full)
+                      : [...selected, full],
+                  );
+              },
+              request.multiple ? (
+                <VectorIcon
+                  name={isSelected ? "checkmark-circle" : "ellipse-outline"}
+                  size={20}
+                  color={isSelected ? p.accentText : p.textMuted}
+                />
+              ) : undefined,
+            );
+          })}
+          {loading ? (
+            <Text style={{ fontSize: 13, color: p.textMuted, padding: 8 }}>
+              Loading…
+            </Text>
+          ) : dirs.length === 0 && shownFiles.length === 0 ? (
+            <Text style={{ fontSize: 13, color: p.textMuted, padding: 8 }}>
+              {files.length === 0
+                ? "No files here."
+                : "No files here match what this site accepts."}
+            </Text>
+          ) : null}
+        </ScrollView>
+        {hiddenCount > 0 ? (
+          <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 8 }}>
+            {hiddenCount} {hiddenCount === 1 ? "file" : "files"} hidden —{" "}
+            {request.host} doesn&apos;t accept{" "}
+            {hiddenCount === 1 ? "that type" : "those types"}.
+          </Text>
+        ) : null}
+        {error ? (
+          <Text
+            style={{
+              fontSize: 13,
+              color: "#e5484d",
+              marginTop: 12,
+              lineHeight: 18,
+            }}
+          >
+            {error}
+          </Text>
+        ) : null}
+        <View
+          style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 18 }}
+        >
+          <Pressable
+            disabled={busy}
+            onPress={() => void resolve([])}
+            style={{
+              paddingHorizontal: 16,
+              paddingVertical: 9,
+              borderRadius: 9,
+              marginRight: 8,
+            }}
+          >
+            <Text style={{ fontSize: 14, color: p.textSecondary }}>Cancel</Text>
+          </Pressable>
+          {request.multiple ? (
+            <Pressable
+              disabled={busy || selected.length === 0}
+              onPress={() => void resolve(selected)}
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 9,
+                borderRadius: 9,
+                backgroundColor: p.accent,
+                opacity: busy || selected.length === 0 ? 0.6 : 1,
+              }}
+            >
+              <Text style={{ fontSize: 14, fontWeight: "600", color: p.onAccent }}>
+                {busy ? "Uploading…" : "Choose (" + selected.length + ")"}
+              </Text>
+            </Pressable>
+          ) : busy ? (
+            <Text
+              style={{
+                fontSize: 14,
+                color: p.textMuted,
+                paddingHorizontal: 16,
+                paddingVertical: 9,
+              }}
+            >
+              Uploading…
+            </Text>
+          ) : null}
+        </View>
+      </View>
+    </View>
+  );
+}
+
 export function Browser(): React.ReactElement {
   const [mode] = React.useState<"light" | "dark">(readMode);
   const p: Palette = paletteFor(mode);
@@ -229,6 +572,7 @@ export function Browser(): React.ReactElement {
   const [downloads, setDownloads] = React.useState<Download[]>([]);
   const [extensions, setExtensions] = React.useState<Extension[]>([]);
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
+  const [choosers, setChoosers] = React.useState<FileChooserRequest[]>([]);
   const [pwa, setPwa] = React.useState<PwaManifest | null>(null);
   const [pwaBusy, setPwaBusy] = React.useState(false);
   const [pwaError, setPwaError] = React.useState<string | null>(null);
@@ -346,10 +690,12 @@ export function Browser(): React.ReactElement {
   const pollStateRef = React.useRef<{
     inFlight: boolean;
     lastJson: string;
+    chooserJson: string;
     hadTabs: boolean;
   }>({
     inFlight: false,
     lastJson: "",
+    chooserJson: "",
     hadTabs: false,
   });
   React.useEffect(() => {
@@ -364,9 +710,12 @@ export function Browser(): React.ReactElement {
         if (list.length === 0 && st.hadTabs) {
           // The last tab was closed outside this window (auth
           // capture/cancel): land on a fresh Start Page, the
-          // same as closing the last tab in the chrome.
+          // same as closing the last tab in the chrome. Any
+          // parked file-chooser died with its tab.
           st.hadTabs = false;
           st.lastJson = "";
+          st.chooserJson = "[]";
+          setChoosers([]);
           const fresh = await client().openTab("sevyn://start");
           await syncTabs(client(), fresh.id);
           return;
@@ -377,6 +726,20 @@ export function Browser(): React.ReactElement {
           setTabs(list);
           if (aid) setActiveId(aid);
           else if (list.length > 0) setActiveId(list[0].id);
+        }
+        // File-upload requests piggyback on this tick (no second
+        // timer, no overlapping execs — inFlight covers both).
+        // Only a loaded page can ask for files, so a Start
+        // Page-only window skips the extra exec entirely. This
+        // runs in PWA windows too: Office's upload button parks
+        // the same request as any page's file input.
+        if (list.some((t) => !isBlankUrl(t.url))) {
+          const pending = await client().fileChoosers();
+          const chooserJson = JSON.stringify(pending);
+          if (chooserJson !== st.chooserJson) {
+            st.chooserJson = chooserJson;
+            setChoosers(pending);
+          }
         }
       } catch {
       } finally {
@@ -615,6 +978,24 @@ export function Browser(): React.ReactElement {
     } finally {
       setPwaBusy(false);
     }
+  }
+
+  // Answer the head file-chooser request. Throws on failure so
+  // the sheet stays up with the error; on success the daemon's
+  // remaining list replaces state (the next queued request, if
+  // any, opens its own sheet).
+  async function resolveChooser(paths: string[]): Promise<void> {
+    const request = choosers[0];
+    if (!request) return;
+    const remaining = await client().resolveFileChooser(request.id, paths);
+    pollStateRef.current.chooserJson = JSON.stringify(remaining);
+    setChoosers(remaining);
+    Sevyn.log(
+      "BROWSER file-chooser " +
+        request.host +
+        " " +
+        (paths.length === 0 ? "cancelled" : paths.length + " file(s)"),
+    );
   }
 
   function share() {
@@ -1334,10 +1715,22 @@ export function Browser(): React.ReactElement {
       </View>
     );
 
+  // Keyed by request id: each queued upload gets a fresh sheet
+  // (path/selection reset) once the one ahead of it resolves.
+  const chooserSheet = choosers[0] ? (
+    <FileChooserSheet
+      key={choosers[0].id}
+      request={choosers[0]}
+      p={p}
+      onResolve={resolveChooser}
+    />
+  ) : null;
+
   if (pageFullscreen) {
     return (
       <View style={{ flex: 1, backgroundColor: "#000000" }}>
         {pageSurface}
+        {chooserSheet}
       </View>
     );
   }
@@ -1870,6 +2263,7 @@ export function Browser(): React.ReactElement {
           </View>
         </View>
       ) : null}
+      {chooserSheet}
     </View>
   );
 }

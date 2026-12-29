@@ -24,6 +24,12 @@
 // "couldn't reach the store" state below — never a faked catalog,
 // never silently stale data.
 //
+// The Web apps tab is the curated PWA catalog (Office / YouTube /
+// Facebook / Instagram / WhatsApp / X) from sevyn-webd — honest
+// web-app labelling, Add to Dock via the Browser's two-step
+// install, uninstall through the same dialog as catalog apps.
+// See parsePwaCatalogReply below.
+//
 // Bundle source (installSource in store-download.ts): whenever
 // the catalog entry carries a bundle, Update and Get download it
 // — the catalog is the newest published build. The pristine
@@ -45,6 +51,10 @@ import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, selectionTint, typeStyle, useTheme } from "./theme";
 import { runCli, runCliAsync } from "./cli";
+import { quoteCliArg } from "./files-meta";
+import type { PwaCatalogApp } from "./browser/webd";
+
+export type { PwaCatalogApp };
 import { appIconHeroPath, appIconSmallPath, isStockAppIcon } from "./icons";
 import { VectorIcon } from "./vector-icon";
 import {
@@ -232,6 +242,114 @@ export function parseFetchReply(code: number, out: string): CatalogResult {
   return parseCatalog(out.slice(secondNl + 1));
 }
 
+// --- Curated web apps (PWA catalog) --------------------------------
+//
+// The major-app strategy: Office / YouTube / Facebook / Instagram /
+// WhatsApp / X as honest web apps, served by sevyn-webd
+// (`sevyn web pwa-catalog`) rather than the hosted catalog — the
+// list is on-device, so the section works even when the store
+// catalog can't be reached. Entries are labelled web apps
+// everywhere (badge + copy): each runs in its own window from its
+// site, updates straight from the site, signs in on the site
+// itself (SevynOS never handles the password), and removes like
+// other apps. Install is the Browser's Add to Dock two-step:
+// webd packages the bundle (`pwa-catalog-install`), appd installs
+// it (`sevyn app install`). A silent daemon is an honest
+// "unavailable" note — never a faked list.
+
+export type PwaCatalogResult =
+  | { ok: true; apps: PwaCatalogApp[] }
+  | { ok: false; error: string };
+
+function daemonError(out: string, fallback: string): string {
+  try {
+    const parsed: unknown = JSON.parse(out);
+    if (isRecord(parsed) && typeof parsed.error === "string" && parsed.error !== "")
+      return parsed.error;
+  } catch {}
+  const detail = out.trim();
+  return detail === "" ? fallback : detail;
+}
+
+/**
+ * Parse a `sevyn web pwa-catalog` reply. Only entries the daemon
+ * marks `webApp: true` render — the section never presents
+ * anything as a web app (or as native) on its own say-so. A bad
+ * entry fails the section honestly, like parseCatalog.
+ */
+export function parsePwaCatalogReply(code: number, out: string): PwaCatalogResult {
+  if (code !== 0)
+    return { ok: false, error: daemonError(out, "web apps are unavailable") };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(out);
+  } catch {
+    return { ok: false, error: "the web app catalog is not valid JSON" };
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.apps))
+    return { ok: false, error: "the web app catalog has no app list" };
+  const apps: PwaCatalogApp[] = [];
+  for (const entry of parsed.apps) {
+    if (!isRecord(entry))
+      return { ok: false, error: "the web app catalog has a bad app entry" };
+    if (entry.webApp !== true) continue;
+    const key = asString(entry.key);
+    const id = asString(entry.id);
+    const name = asString(entry.name);
+    const host = asString(entry.host);
+    if (!key || !id || !name || !host)
+      return { ok: false, error: "the web app catalog has a bad app entry" };
+    apps.push({
+      key,
+      id,
+      name,
+      description: asString(entry.description) ?? "",
+      category: asString(entry.category) ?? "Web",
+      startUrl: asString(entry.startUrl) ?? "",
+      host,
+      color: asString(entry.color) ?? "#6b7280",
+      glyph: asString(entry.glyph) ?? name.slice(0, 1),
+      display: asString(entry.display) ?? "standalone",
+      webApp: true,
+    });
+  }
+  return { ok: true, apps };
+}
+
+/** Step 1 of a catalog install: webd packages the site's bundle. */
+export function pwaCatalogInstallCommand(key: string): string {
+  return "sevyn web pwa-catalog-install " + quoteCliArg(key);
+}
+
+export type PwaBundleResult =
+  | { ok: true; bundle: { id: string; name: string; path: string } }
+  | { ok: false; error: string };
+
+/** Parse a `sevyn web pwa-catalog-install` reply. */
+export function parsePwaBundleReply(code: number, out: string): PwaBundleResult {
+  if (code !== 0)
+    return { ok: false, error: daemonError(out, "could not prepare the web app") };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(out);
+  } catch {
+    return { ok: false, error: "the browser daemon sent a bad reply" };
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.bundle))
+    return { ok: false, error: daemonError(out, "could not prepare the web app") };
+  const id = asString(parsed.bundle.id);
+  const name = asString(parsed.bundle.name);
+  const path = asString(parsed.bundle.path);
+  if (!id || !name || !path)
+    return { ok: false, error: "the browser daemon sent a bad reply" };
+  return { ok: true, bundle: { id, name, path } };
+}
+
+/** Step 2: appd installs the packaged bundle (dock updates live). */
+export function pwaAppInstallCommand(path: string): string {
+  return "sevyn app install " + quoteCliArg(path);
+}
+
 export { compareVersions } from "./store-download";
 
 /** The pristine bundle path for a stock app id. */
@@ -294,7 +412,7 @@ function readInstalled(): Map<string, SevynAppInfo> {
   }
 }
 
-type Tab = "featured" | "browse";
+type Tab = "featured" | "browse" | "web";
 
 const CATEGORY_ALL = "All";
 const CATEGORY_INSTALLED = "Installed";
@@ -326,7 +444,20 @@ export function Store(): React.ReactElement {
     path: string;
     info: VerifyInfo;
   } | null>(null);
-  const [uninstallDialog, setUninstallDialog] = React.useState<CatalogApp | null>(null);
+  // Catalog apps and web apps share the uninstall confirm: both
+  // are just an id + name to `sevyn app uninstall`.
+  const [uninstallDialog, setUninstallDialog] = React.useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  // Curated web apps from sevyn-webd (see parsePwaCatalogReply):
+  // null until the first fetch lands; an error keeps the honest
+  // unavailable note in the Web apps tab.
+  const [webApps, setWebApps] = React.useState<PwaCatalogApp[] | null>(null);
+  const [webAppsError, setWebAppsError] = React.useState<string | null>(null);
+  const [loadingWebApps, setLoadingWebApps] = React.useState<boolean>(true);
+  // The catalog key whose web app is installing, or null.
+  const [webBusy, setWebBusy] = React.useState<string | null>(null);
   const [status, setStatus] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   // The app id whose bundle is downloading, or null. One download
@@ -380,9 +511,35 @@ export function Store(): React.ReactElement {
     }
   }, []);
 
+  // The web-app catalog is a local daemon verb, independent of
+  // the hosted catalog fetch: the Web apps tab works offline, and
+  // a silent daemon lands in the honest unavailable state.
+  const fetchWebApps = React.useCallback(async (): Promise<void> => {
+    setLoadingWebApps(true);
+    try {
+      const reply = await runCliAsync("sevyn web pwa-catalog");
+      if (!mountedRef.current) return;
+      const result = parsePwaCatalogReply(reply.code, reply.out);
+      if (result.ok) {
+        setWebApps(result.apps);
+        setWebAppsError(null);
+      } else {
+        setWebApps(null);
+        setWebAppsError(result.error);
+      }
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setWebApps(null);
+      setWebAppsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (mountedRef.current) setLoadingWebApps(false);
+    }
+  }, []);
+
   React.useEffect(() => {
     mountedRef.current = true;
     void fetchCatalog();
+    void fetchWebApps();
     return () => {
       mountedRef.current = false;
     };
@@ -400,6 +557,8 @@ export function Store(): React.ReactElement {
     setError(null);
     setStatus(null);
     void fetchCatalog();
+    void fetchWebApps();
+    refreshInstalled();
   }
 
   function installedFor(app: CatalogApp): SevynAppInfo | undefined {
@@ -538,7 +697,52 @@ export function Store(): React.ReactElement {
     refreshInstalled();
   }
 
-  function openApp(app: CatalogApp): void {
+  // Add a curated web app to the Dock: webd packages the site's
+  // bundle, appd installs it — the Browser's Add to Dock two-step,
+  // driven from the Store. Failures say so and install nothing.
+  async function installWebApp(app: PwaCatalogApp): Promise<void> {
+    if (webBusy !== null) return;
+    setError(null);
+    setStatus(null);
+    setWebBusy(app.key);
+    try {
+      const packaged = await runCliAsync(pwaCatalogInstallCommand(app.key));
+      if (!mountedRef.current) return;
+      const bundle = parsePwaBundleReply(packaged.code, packaged.out);
+      if (!bundle.ok) {
+        setError("Could not add " + app.name + " — " + bundle.error);
+        return;
+      }
+      const installedReply = await runCliAsync(
+        pwaAppInstallCommand(bundle.bundle.path),
+      );
+      if (!mountedRef.current) return;
+      if (installedReply.code !== 0 || installedReply.out.startsWith("ERR")) {
+        const detail = installedReply.out.trim().replace(/^ERR\s*/, "");
+        setError(
+          "Could not add " +
+            app.name +
+            (detail === "" ? "." : " — " + detail),
+        );
+        return;
+      }
+      setStatus(bundle.bundle.name + " added to the Dock");
+      Sevyn.log("STORE web-app installed " + bundle.bundle.id);
+      refreshInstalled();
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setError(
+        "Could not add " +
+          app.name +
+          " — " +
+          (e instanceof Error ? e.message : String(e)),
+      );
+    } finally {
+      if (mountedRef.current) setWebBusy(null);
+    }
+  }
+
+  function openApp(app: { id: string; name: string }): void {
     setError(null);
     try {
       if (!Sevyn.launchApp(app.id)) setError("Could not open " + app.name + ".");
@@ -831,6 +1035,195 @@ export function Store(): React.ReactElement {
     );
   }
 
+  function webAppBadge(): React.ReactElement {
+    return (
+      <View
+        style={{
+          backgroundColor: colors.hover,
+          borderRadius: 8,
+          paddingLeft: 8,
+          paddingRight: 8,
+          paddingTop: 4,
+          paddingBottom: 4,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <VectorIcon
+            name="globe-outline"
+            size={12}
+            color={colors.textSecondary}
+            style={{ marginRight: 4 }}
+          />
+          <Text style={{ ...typeStyle("caption2"), color: colors.textSecondary }}>
+            Web app
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  function webAppRow(app: PwaCatalogApp): React.ReactElement {
+    const found = installed.get(app.id);
+    const glyph = app.glyph.length <= 2 ? app.glyph : app.name.slice(0, 1);
+    return (
+      <View
+        key={app.key}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          backgroundColor: colors.elevated,
+          borderRadius: 8,
+          paddingLeft: 12,
+          paddingRight: 12,
+          paddingTop: 10,
+          paddingBottom: 10,
+          marginTop: 8,
+        }}
+      >
+        <View
+          style={{
+            width: 40,
+            height: 40,
+            backgroundColor: app.color,
+            borderRadius: 8,
+            justifyContent: "center",
+            alignItems: "center",
+            marginRight: 12,
+          }}
+        >
+          <Text
+            style={{
+              ...typeStyle("title3"),
+              fontWeight: "bold",
+              color: "#ffffff",
+              textAlign: "center",
+            }}
+          >
+            {glyph}
+          </Text>
+        </View>
+        <View style={{ flex: 1 }}>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: colors.textPrimary,
+                marginRight: 8,
+              }}
+            >
+              {app.name}
+            </Text>
+            {webAppBadge()}
+          </View>
+          {app.description !== "" ? (
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 2 }}
+            >
+              {app.description}
+            </Text>
+          ) : null}
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 2 }}
+          >
+            {app.host}
+            {" • "}
+            {app.category}
+            {found !== undefined ? " • Installed" : ""}
+          </Text>
+        </View>
+        {found !== undefined ? (
+          <View style={{ flexDirection: "row", marginLeft: 12 }}>
+            {secondaryButton("Open", () => openApp(app))}
+            {!found.protected ? (
+              <View style={{ marginLeft: 8 }}>
+                {secondaryButton("Uninstall", () => {
+                  setError(null);
+                  setUninstallDialog({ id: app.id, name: app.name });
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : webBusy === app.key ? (
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: colors.textSecondary,
+              marginLeft: 12,
+            }}
+          >
+            Adding…
+          </Text>
+        ) : (
+          <View style={{ marginLeft: 12 }}>
+            {primaryButton("Add to Dock", () => void installWebApp(app))}
+          </View>
+        )}
+      </View>
+    );
+  }
+
+  function webAppsSection(): React.ReactElement {
+    const q = query.trim().toLowerCase();
+    const visible = (webApps ?? []).filter(
+      (app) =>
+        q === "" ||
+        app.name.toLowerCase().includes(q) ||
+        app.description.toLowerCase().includes(q) ||
+        app.host.toLowerCase().includes(q) ||
+        app.category.toLowerCase().includes(q),
+    );
+    return (
+      <ScrollView style={{ flex: 1 }}>
+        <Text
+          style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 }}
+        >
+          Major apps as web apps: each one runs in its own window from its site,
+          updates straight from the site, and removes like other apps. You sign in
+          on the site itself — SevynOS doesn&apos;t handle your password.
+        </Text>
+        {loadingWebApps && webApps === null ? (
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 16 }}
+          >
+            Loading web apps…
+          </Text>
+        ) : webAppsError !== null ? (
+          <View style={{ marginTop: 16 }}>
+            <Text
+              style={{
+                ...typeStyle("title3"),
+                fontWeight: "bold",
+                color: colors.textPrimary,
+              }}
+            >
+              Web apps aren&apos;t available right now
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
+              The browser service didn&apos;t answer ({webAppsError}), so there&apos;s
+              no list to show — the Store won&apos;t fake one.
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {primaryButton("Try again", () => void fetchWebApps())}
+            </View>
+          </View>
+        ) : visible.length === 0 ? (
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 16 }}
+          >
+            {q === ""
+              ? "No web apps in the catalog yet."
+              : "No web apps match “" + query.trim() + "”."}
+          </Text>
+        ) : (
+          visible.map((app) => webAppRow(app))
+        )}
+      </ScrollView>
+    );
+  }
+
   function appPage(app: CatalogApp): React.ReactElement {
     const found = installedFor(app);
     const isSelf = app.id === Sevyn.appId;
@@ -1100,51 +1493,38 @@ export function Store(): React.ReactElement {
       </View>
       {selected === null ? (
         <View style={{ flexDirection: "row", marginTop: 12 }}>
-          <Pressable
-            onPress={() => setTab("featured")}
-            style={{
-              backgroundColor: tab === "featured" ? accentFill : colors.hover,
-              borderRadius: tokens.dialog.buttonRadius,
-              height: tokens.dialog.buttonHeight,
-              paddingLeft: 12,
-              paddingRight: 12,
-              justifyContent: "center",
-              alignItems: "center",
-            }}
-          >
-            <Text
+          {(
+            [
+              ["featured", "Featured"],
+              ["browse", "Browse"],
+              ["web", "Web apps"],
+            ] as [Tab, string][]
+          ).map(([value, label], i) => (
+            <Pressable
+              key={value}
+              onPress={() => setTab(value)}
               style={{
-                ...typeStyle("body"),
-                fontWeight: "bold",
-                color: tab === "featured" ? accentOnFill : colors.textPrimary,
+                backgroundColor: tab === value ? accentFill : colors.hover,
+                borderRadius: tokens.dialog.buttonRadius,
+                height: tokens.dialog.buttonHeight,
+                paddingLeft: 12,
+                paddingRight: 12,
+                justifyContent: "center",
+                alignItems: "center",
+                marginLeft: i === 0 ? 0 : 8,
               }}
             >
-              Featured
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setTab("browse")}
-            style={{
-              backgroundColor: tab === "browse" ? accentFill : colors.hover,
-              borderRadius: tokens.dialog.buttonRadius,
-              height: tokens.dialog.buttonHeight,
-              paddingLeft: 12,
-              paddingRight: 12,
-              justifyContent: "center",
-              alignItems: "center",
-              marginLeft: 8,
-            }}
-          >
-            <Text
-              style={{
-                ...typeStyle("body"),
-                fontWeight: "bold",
-                color: tab === "browse" ? accentOnFill : colors.textPrimary,
-              }}
-            >
-              Browse
-            </Text>
-          </Pressable>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  fontWeight: "bold",
+                  color: tab === value ? accentOnFill : colors.textPrimary,
+                }}
+              >
+                {label}
+              </Text>
+            </Pressable>
+          ))}
         </View>
       ) : null}
       {selected === null && tab === "browse" && catalog !== null ? (
@@ -1224,7 +1604,9 @@ export function Store(): React.ReactElement {
           ))}
         </View>
       ) : null}
-      {selected !== null && catalog !== null ? (
+      {selected === null && tab === "web" ? (
+        webAppsSection()
+      ) : selected !== null && catalog !== null ? (
         appPage(selected)
       ) : loadingCatalog ? (
         <Text

@@ -165,6 +165,78 @@ export function readerFontSize(step: number): number {
   return Math.min(26, Math.max(15, 19 + step * 2));
 }
 
+// --- File-upload accept matching -----------------------------------
+//
+// A page's <input type=file accept="…"> reaches the shell as a list
+// of mime-or-extension entries (webd file-chooser). The picker
+// filters with this: empty accept matches everything, ".ext" (or a
+// bare "ext") matches the filename extension, "image/*" matches
+// the mime family, and an exact mime matches via the extension ->
+// mime map below. All case-insensitive. A filename with no (or an
+// unknown) extension only matches empty/"*/*" accept — the picker
+// never guesses a type it cannot name.
+
+const EXT_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  bmp: "image/bmp",
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  txt: "text/plain",
+  csv: "text/csv",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  mp3: "audio/mpeg",
+  zip: "application/zip",
+};
+
+/** Lowercase extension without the dot, "" when the name has none. */
+export function fileExtension(filename: string): string {
+  const base = filename.split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+}
+
+/** Mime type for a filename's extension, null when unknown. */
+export function mimeForFilename(filename: string): string | null {
+  return EXT_MIME[fileExtension(filename)] ?? null;
+}
+
+export function acceptMatches(filename: string, accept: string[]): boolean {
+  // Entries may arrive comma-joined (the raw HTML attribute);
+  // split defensively so both shapes mean the same thing.
+  const entries = accept
+    .flatMap((a) => a.split(","))
+    .map((a) => a.trim().toLowerCase())
+    .filter((a) => a !== "");
+  if (entries.length === 0) return true;
+  const ext = fileExtension(filename);
+  const mime = mimeForFilename(filename);
+  for (const entry of entries) {
+    if (entry === "*/*" || entry === "*") return true;
+    if (entry.startsWith(".")) {
+      // Suffix match, so multi-dot entries (".tar.gz") work too.
+      if (filename.toLowerCase().endsWith(entry)) return true;
+    } else if (entry.endsWith("/*")) {
+      if (mime !== null && mime.startsWith(entry.slice(0, -1))) return true;
+    } else if (entry.includes("/")) {
+      if (mime === entry) return true;
+    } else if (ext !== "" && entry === ext) {
+      return true; // bare extension, no dot
+    }
+  }
+  return false;
+}
+
 export function countMatches(text: string, query: string): number {
   if (query === "") return 0;
   const hay = text.toLowerCase();

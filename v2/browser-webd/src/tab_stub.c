@@ -137,6 +137,23 @@ static void commit_navigation(void)
             send_msg(pop);
         }
     }
+    /* File-chooser proof (test build only): a page whose upload
+     * control was tapped — one ask per navigation to a URL
+     * containing "file-chooser", same shape tab_wpe sends. */
+    if (strstr(url, "file-chooser")) {
+        char *host = webd_host_of(url);
+        Json *accept = json_new_arr();
+        json_arr_push(accept, json_new_str("image/*"));
+        json_arr_push(accept, json_new_str(".pdf"));
+        Json *ask = json_new_obj();
+        json_obj_set(ask, "type", json_new_str("file-chooser-request"));
+        json_obj_set(ask, "id", json_new_str("fc-stub-1"));
+        json_obj_set(ask, "host", json_new_str(host));
+        json_obj_set(ask, "multiple", json_new_bool(true));
+        json_obj_set(ask, "accept", accept);
+        send_msg(ask);
+        free(host);
+    }
 }
 
 static void navigate(const char *url)
@@ -289,6 +306,21 @@ int tab_process_main(int argc, char **argv)
                 json_obj_set(r, "manifest", m);
                 respond(req, r, NULL);
             }
+        } else if (strcmp(name, "file-chooser-resolve") == 0) {
+            /* Record + report the resolution the way tab_wpe does
+             * after select_files/cancel. */
+            Json *files = json_obj_get(cmd, "files");
+            Json *ev = json_new_obj();
+            json_obj_set(ev, "type", json_new_str("event"));
+            json_obj_set(ev, "event",
+                         json_new_str("file-chooser-resolved"));
+            json_obj_set(ev, "id",
+                         json_new_str(json_obj_get_str(cmd, "id", "")));
+            json_obj_set(ev, "files",
+                         files && files->type == JSON_ARR
+                             ? json_clone(files)
+                             : json_new_arr());
+            send_msg(ev);
         }
         /* input/focus/release/permission/download-cancel: accepted,
          * no visible effect in the stub. */

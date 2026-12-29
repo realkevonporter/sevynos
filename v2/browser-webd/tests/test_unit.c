@@ -5,6 +5,7 @@
 #include "gamepad_client.h"
 #include "json.h"
 #include "pwa.h"
+#include "pwa_catalog.h"
 #include "store.h"
 #include "util.h"
 
@@ -260,6 +261,63 @@ static void test_pwa(void)
     printf("pwa: done\n");
 }
 
+static void test_pwa_catalog(void)
+{
+    static const unsigned char png_magic[8] =
+        { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    static const char *const keys[] = {
+        "office", "youtube", "facebook", "instagram", "whatsapp", "x"
+    };
+    CHECK(pwa_catalog_count() == 6, "catalog has 6 entries");
+    char err[256];
+    for (int i = 0; i < pwa_catalog_count(); i++) {
+        const PwaCatalogEntry *entry = pwa_catalog_entry(i);
+        CHECK(entry && strcmp(entry->key, keys[i]) == 0,
+              "catalog key order");
+        CHECK(pwa_catalog_find(keys[i]) == entry, "catalog find by key");
+        PwaApp app;
+        CHECK(pwa_catalog_validate(entry, &app, err, sizeof(err)) == 0,
+              "catalog entry validates");
+        CHECK(app.icon && app.icon_len > 8 &&
+              memcmp(app.icon, png_magic, 8) == 0,
+              "catalog icon is a real PNG");
+        CHECK(strncmp(app.id, "pwa-", 4) == 0, "catalog id shape");
+        CHECK(strcmp(app.start_url, entry->start_url) == 0 &&
+              strcmp(app.scope, entry->scope) == 0 &&
+              strcmp(app.color, entry->theme_color) == 0 &&
+              strcmp(app.display, entry->display) == 0,
+              "catalog fields survive validation");
+        pwa_app_free(&app);
+    }
+    CHECK(pwa_catalog_entry(-1) == NULL &&
+          pwa_catalog_entry(6) == NULL, "catalog index bounds");
+    CHECK(pwa_catalog_find("nope") == NULL &&
+          pwa_catalog_find(NULL) == NULL, "catalog unknown key");
+
+    Json *apps = pwa_catalog_list_json();
+    CHECK(apps && apps->len == 6, "catalog list has 6 apps");
+    for (size_t i = 0; apps && i < apps->len; i++) {
+        Json *item = apps->items[i];
+        CHECK(json_obj_get_bool(item, "webApp", false),
+              "catalog list webApp true");
+        CHECK(*json_obj_get_str(item, "id", "") &&
+              *json_obj_get_str(item, "host", "") &&
+              *json_obj_get_str(item, "glyph", "") &&
+              *json_obj_get_str(item, "category", "") &&
+              *json_obj_get_str(item, "description", ""),
+              "catalog list fields present");
+    }
+    Json *yt = apps && apps->len > 1 ? apps->items[1] : NULL;
+    CHECK(yt && strcmp(json_obj_get_str(yt, "key", ""), "youtube") == 0 &&
+          strcmp(json_obj_get_str(yt, "host", ""),
+                 "www.youtube.com") == 0 &&
+          strcmp(json_obj_get_str(yt, "display", ""),
+                 "minimal-ui") == 0,
+          "catalog youtube entry");
+    json_free(apps);
+    printf("pwa catalog: done\n");
+}
+
 /* --- gamepad client: parse, diff, socket ------------------------- */
 
 static int gp_added, gp_removed, gp_buttons, gp_axes;
@@ -458,6 +516,7 @@ int main(void)
     test_util();
     test_store();
     test_pwa();
+    test_pwa_catalog();
     test_gamepad_parse_and_diff();
     test_gamepad_socket();
     if (failures) {

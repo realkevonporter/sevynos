@@ -23,8 +23,10 @@ import type {
   Bookmark,
   Download,
   Extension,
+  FileChooserRequest,
   HistoryEntry,
   PageContent,
+  PwaCatalogApp,
   PwaManifest,
   ReaderArticle,
   ReadingItem,
@@ -545,4 +547,108 @@ export class MockWebd implements WebdClient {
     if (!m) throw new Error("not-installable");
     return { id: "pwa-" + hostOf(m.startUrl), name: m.name };
   }
+
+  // No fixture page asks for files, so the picker never opens in
+  // preview — and a resolve here would be a fake success, so it
+  // throws instead of pretending a page received anything.
+  async fileChoosers(): Promise<FileChooserRequest[]> {
+    return [];
+  }
+  async resolveFileChooser(): Promise<FileChooserRequest[]> {
+    throw new Error("Engine preview — file uploads need sevyn-webd; nothing was sent.");
+  }
+
+  // Static mirror of the curated catalog so the dev preview can
+  // render the Web apps cards. The daemon's list is authoritative
+  // in production; installing from preview is refused, never faked.
+  async pwaCatalog(): Promise<PwaCatalogApp[]> {
+    return MOCK_PWA_CATALOG.map((a) => ({ ...a }));
+  }
+  async pwaCatalogInstall(): Promise<{ id: string; name: string }> {
+    throw new Error(
+      "Engine preview — catalog installs need sevyn-webd; nothing was installed.",
+    );
+  }
 }
+
+const MOCK_PWA_CATALOG: PwaCatalogApp[] = [
+  {
+    key: "office",
+    id: "pwa-office",
+    name: "Microsoft 365 Office",
+    description:
+      "Word, Excel and PowerPoint on the web — documents open in your Microsoft account.",
+    category: "Productivity",
+    startUrl: "https://www.office.com/",
+    host: "www.office.com",
+    color: "#d83b01",
+    glyph: "O",
+    display: "standalone",
+    webApp: true,
+  },
+  {
+    key: "youtube",
+    id: "pwa-youtube",
+    name: "YouTube",
+    description: "Videos, subscriptions and live streams from youtube.com.",
+    category: "Entertainment",
+    startUrl: "https://www.youtube.com/",
+    host: "www.youtube.com",
+    color: "#ff0000",
+    glyph: "▶",
+    display: "standalone",
+    webApp: true,
+  },
+  {
+    key: "facebook",
+    id: "pwa-facebook",
+    name: "Facebook",
+    description: "Feed, groups, events and Marketplace from facebook.com.",
+    category: "Social",
+    startUrl: "https://www.facebook.com/",
+    host: "www.facebook.com",
+    color: "#1877f2",
+    glyph: "f",
+    display: "standalone",
+    webApp: true,
+  },
+  {
+    key: "instagram",
+    id: "pwa-instagram",
+    name: "Instagram",
+    description: "Feed, reels and messages from instagram.com.",
+    category: "Social",
+    startUrl: "https://www.instagram.com/",
+    host: "www.instagram.com",
+    color: "#e1306c",
+    glyph: "◎",
+    display: "standalone",
+    webApp: true,
+  },
+  {
+    key: "whatsapp",
+    id: "pwa-whatsapp",
+    name: "WhatsApp",
+    description: "WhatsApp Web — chats linked to the WhatsApp account on your phone.",
+    category: "Social",
+    startUrl: "https://web.whatsapp.com/",
+    host: "web.whatsapp.com",
+    color: "#25d366",
+    glyph: "✆",
+    display: "standalone",
+    webApp: true,
+  },
+  {
+    key: "x",
+    id: "pwa-x",
+    name: "X",
+    description: "Posts, messages and live audio from x.com.",
+    category: "Social",
+    startUrl: "https://x.com/",
+    host: "x.com",
+    color: "#000000",
+    glyph: "𝕏",
+    display: "standalone",
+    webApp: true,
+  },
+];

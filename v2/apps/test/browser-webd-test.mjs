@@ -12,6 +12,10 @@
 
 import assert from "node:assert/strict";
 import { CliWebdClient, chooseEngine, quoteArg } from "../src/browser/webd.ts";
+import { acceptMatches, mimeForFilename } from "../src/browser/browser-lib.ts";
+// mock-webd.ts is not imported here: its extensionless imports
+// don't resolve under node type-stripping. Its WebdClient shape
+// (incl. the preview catalog + refused install) is typechecked.
 
 let passed = 0;
 function check(name, fn) {
@@ -110,6 +114,124 @@ await checkAsync("pwaManifest not-installable is null, other errors throw", asyn
   await assert.rejects(
     () => new CliWebdClient().pwaManifest("tab-1"),
     /daemon-not-running/,
+  );
+});
+
+// File-upload accept matching (browser-lib acceptMatches): the
+// picker filters by the page's accept list — empty = everything,
+// ".ext" / "image/*" / exact mime, all case-insensitive, and an
+// unknown type never matches a typed accept.
+check("acceptMatches empty accept matches everything", () => {
+  assert.equal(acceptMatches("anything.bin", []), true);
+  assert.equal(acceptMatches("noext", [""]), true);
+  assert.equal(acceptMatches("photo.png", ["*/*"]), true);
+});
+check("acceptMatches extension entries, case-insensitive", () => {
+  assert.equal(acceptMatches("Report.DOCX", [".docx"]), true);
+  assert.equal(acceptMatches("report.docx", [".DOCX"]), true);
+  assert.equal(acceptMatches("report.pdf", [".docx"]), false);
+  assert.equal(acceptMatches("photo.jpg", ["jpg"]), true); // bare ext
+  assert.equal(acceptMatches("/data/Pictures/cat.PNG", [".png"]), true);
+});
+check("acceptMatches mime families and exact mimes", () => {
+  assert.equal(acceptMatches("cat.webp", ["image/*"]), true);
+  assert.equal(acceptMatches("clip.mp4", ["image/*"]), false);
+  assert.equal(acceptMatches("clip.mov", ["video/*"]), true);
+  assert.equal(acceptMatches("song.mp3", ["audio/*"]), true);
+  assert.equal(acceptMatches("doc.pdf", ["application/pdf"]), true);
+  assert.equal(
+    acceptMatches("sheet.xlsx", [
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ]),
+    true,
+  );
+  assert.equal(acceptMatches("notes.txt", ["text/plain"]), true);
+  assert.equal(acceptMatches("data.csv", ["text/csv"]), true);
+  assert.equal(acceptMatches("backup.zip", ["application/zip"]), true);
+});
+check("acceptMatches unknown/no extension never matches typed accept", () => {
+  assert.equal(acceptMatches("mystery.xyz", ["image/*"]), false);
+  assert.equal(acceptMatches("README", [".txt"]), false);
+  assert.equal(acceptMatches("backup.tar.gz", [".tar.gz"]), true);
+  assert.equal(acceptMatches("backup.gz", [".tar.gz"]), false);
+  assert.equal(mimeForFilename("mystery.xyz"), null);
+  assert.equal(mimeForFilename("a.JPG"), "image/jpeg");
+});
+check("acceptMatches any entry wins, comma-joined entries split", () => {
+  assert.equal(acceptMatches("deck.pptx", [".doc", ".pptx"]), true);
+  assert.equal(acceptMatches("deck.pptx", [".doc,.pptx"]), true);
+  assert.equal(acceptMatches("deck.pptx", [" .doc , image/* "]), false);
+});
+
+// File chooser + curated catalog verbs: command shape and reply
+// parsing against the webd protocol (file-chooser /
+// file-chooser-resolve / pwa-catalog / pwa-catalog-install).
+await checkAsync("fileChoosers parses pending requests", async () => {
+  const calls = stubExec([
+    '0\n{"requests":[{"id":"fc-1","tabId":"tab-1","host":"www.office.com","multiple":false,"accept":[".docx"]}]}',
+  ]);
+  const pending = await new CliWebdClient().fileChoosers();
+  assert.equal(calls[0], 'sevyn web "file-chooser"');
+  assert.deepEqual(pending, [
+    {
+      id: "fc-1",
+      tabId: "tab-1",
+      host: "www.office.com",
+      multiple: false,
+      accept: [".docx"],
+    },
+  ]);
+});
+await checkAsync("resolveFileChooser sends JSON paths, returns remaining", async () => {
+  const calls = stubExec(['0\n{"requests":[]}']);
+  const remaining = await new CliWebdClient().resolveFileChooser("fc-1", [
+    "/data/Documents/My Report.docx",
+  ]);
+  assert.deepEqual(remaining, []);
+  assert.equal(
+    calls[0],
+    'sevyn web "file-chooser-resolve" "fc-1" "[\\"/data/Documents/My Report.docx\\"]"',
+  );
+});
+await checkAsync("resolveFileChooser cancel is an empty array; errors throw", async () => {
+  const calls = stubExec(['0\n{"requests":[]}']);
+  await new CliWebdClient().resolveFileChooser("fc-2", []);
+  assert.match(calls[0], /"\[\]"$/);
+  stubExec(['1\n{"error":"no such request"}']);
+  await assert.rejects(
+    () => new CliWebdClient().resolveFileChooser("fc-2", []),
+    /no such request/,
+  );
+});
+await checkAsync("pwaCatalog parses apps, daemon failure throws", async () => {
+  const calls = stubExec([
+    '0\n{"apps":[{"key":"office","id":"pwa-office","name":"Microsoft 365 Office","description":"d","category":"Productivity","startUrl":"https://www.office.com/","host":"www.office.com","color":"#d83b01","glyph":"O","display":"standalone","webApp":true}]}',
+  ]);
+  const apps = await new CliWebdClient().pwaCatalog();
+  assert.equal(calls[0], 'sevyn web "pwa-catalog"');
+  assert.equal(apps[0].key, "office");
+  assert.equal(apps[0].webApp, true);
+  stubExec(['3\n{"error":"daemon-not-running"}']);
+  await assert.rejects(
+    () => new CliWebdClient().pwaCatalog(),
+    /daemon-not-running/,
+  );
+});
+await checkAsync("pwaCatalogInstall packages then installs through appd", async () => {
+  const calls = stubExec([
+    '0\n{"bundle":{"id":"pwa-office","name":"Microsoft 365 Office","path":"/data/browser/pwa/pwa-office.sevyn","startUrl":"https://www.office.com/"}}',
+    "0\ninstalled /data/browser/pwa/pwa-office.sevyn",
+  ]);
+  const installed = await new CliWebdClient().pwaCatalogInstall("office");
+  assert.deepEqual(installed, { id: "pwa-office", name: "Microsoft 365 Office" });
+  assert.equal(calls[0], 'sevyn web "pwa-catalog-install" "office"');
+  assert.match(calls[1], /^sevyn app install "/);
+});
+await checkAsync("pwaCatalogInstall daemon error throws", async () => {
+  stubExec(['1\n{"error":"unknown catalog key"}']);
+  await assert.rejects(
+    () => new CliWebdClient().pwaCatalogInstall("nope"),
+    /unknown catalog key/,
   );
 });
 
