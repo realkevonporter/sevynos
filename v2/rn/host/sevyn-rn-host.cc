@@ -7664,8 +7664,21 @@ int RnHost::run() {
               "without libfabric.a (fabric runtime not linked)");
       return failOpenLock(1, "fabric runtime not linked");
     }
+    // PWA bundles clone Browser's app.hbc under a pwa-<host>-<hash>
+    // id, but the bundle registers its root as "browser" — starting
+    // the surface under the pwa id asks RN for an unregistered
+    // component, so nothing mounts and the watchdog fires (GF65
+    // 03bef5ec: YouTube PWA installs, never paints). Map pwa-* to
+    // the registered name so already-installed PWAs heal with no
+    // reinstall; identity (Sevyn.appId, stores, permissions) stays
+    // the pwa id everywhere else.
+    const std::string moduleName =
+        appId_.rfind("pwa-", 0) == 0 ? "browser" : appId_;
+    if (moduleName != appId_)
+      logLine("HOST pwa moduleName %s -> browser", appId_.c_str());
     try {
-      fabric_ = sevyn::fabric::createFabricRuntime(rt, width_, height_, appId_);
+      fabric_ =
+          sevyn::fabric::createFabricRuntime(rt, width_, height_, moduleName);
     } catch (const std::exception& e) {
       logLine("HOST Fabric bootstrap failed: %s", e.what());
       return failOpenLock(1, "fabric bootstrap failed");
