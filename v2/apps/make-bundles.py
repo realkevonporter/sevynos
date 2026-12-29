@@ -1145,8 +1145,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.11.7",
-                "build": 23,
+                "version": "1.11.8",
+                "build": 24,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1202,12 +1202,12 @@ def main():
                         f"mismatch (re-cook with sevyn-cook)")
                 model_assets[entry["path"]] = data
             # 70 procedural city models (58 hero + 12 car/wheel
-            # LOD) + 131 Hartford streaming cells
+            # LOD) + 264 Hartford twin streaming cells (LOD0+LOD1)
             # (generate-hartford.py) + ped.glb (county
             # pedestrians) + asset manifest.
-            if len(model_assets) != 203:
+            if len(model_assets) != 336:
                 raise SystemExit(
-                    f"underground models: expected 202 + manifest, "
+                    funderground models: expected 335 + manifest, "
                     f"found {len(model_assets) - 1} models")
             hartford_json = (assets_dir / "hartford.json").read_bytes()
             hartford_doc = json.loads(hartford_json)
