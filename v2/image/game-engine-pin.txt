@@ -66,8 +66,12 @@
 # thrash fix + opt-in model stats + tier-0 emergency gate)
 # for Underground 1.11.6. Digest over codeload extracted
 # tree, method validated reproducing v0.21.1 exactly.
+# Bumped 2026-12-29 to v0.23.0 (b639cd0d, Wave A next-gap
+# integration v0.22.0 + G0 benchmark mode/BENCH verb).
+# Digest over codeload extracted tree, method validated
+# reproducing v0.21.2 exactly.
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-6ff8b698c179c7dbb414738bd1161dd113ebd4cd 065eb4db75e7012f6dbef486c48368045b22cd235adf835318da1e83d90dd40a
+b639cd0d7b3b00867a121dd613aaef8de445eb96 1a0a1bdc75f05bef77b5e076d226a072f35dcb0522c944396aae7739d6187a58
