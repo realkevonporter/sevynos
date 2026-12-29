@@ -1207,7 +1207,7 @@ def main():
             # pedestrians) + asset manifest.
             if len(model_assets) != 336:
                 raise SystemExit(
-                    funderground models: expected 335 + manifest, "
+                    f"underground models: expected 335 + manifest, "
                     f"found {len(model_assets) - 1} models")
             hartford_json = (assets_dir / "hartford.json").read_bytes()
             hartford_doc = json.loads(hartford_json)
