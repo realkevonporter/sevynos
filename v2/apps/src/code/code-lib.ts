@@ -1061,6 +1061,7 @@ export function viewerFrameJson(
   return JSON.stringify({
     w: Math.round(width),
     h: Math.round(height),
+    modelStats: true,
     quads: [[0, 0, Math.round(width), Math.round(height), "#87ceeb", 0, -100, 4, 0]],
     camera3d: { eye: eye.map(r3), target: viewer.center.map(r3), fov: 50 },
     meshes: [
@@ -1146,6 +1147,7 @@ export function sceneFrameJson(
   return JSON.stringify({
     w: Math.round(width),
     h: Math.round(height),
+    modelStats: true,
     quads: [
       [0, 0, Math.round(width), Math.round(height * 0.62), "#87ceeb", 0, -100, 4, 0],
       [
