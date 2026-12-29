@@ -268,6 +268,7 @@ jobs:
       - name: Build the Genesis image
         env:
           TOKRAH_SRC: ${{ env.TOKRAH_SRC }}
+          SEVYN_REQUIRE_TOKRAH: "1"
         run: |
           # The harness boots the built image as version genesis-test-1,
           # so the image and the check agree on the version string.

@@ -508,6 +508,8 @@ export function Music(): React.ReactElement {
     }
     if (Sevyn.launchApp("music-mini-player")) {
       Sevyn.log("MUSIC mini player open");
+    } else {
+      setError("Mini Player is not installed — get it from the Store.");
     }
   }
 

@@ -731,6 +731,9 @@ export function Shell(): React.ReactElement {
     if (!onboardingDone || !installIntentRef.current) return;
     if (installerLaunchedRef.current) return;
     installerLaunchedRef.current = true;
+    // Installer is not preinstalled (preinstalled-15): seed it from
+    // the staged bundle outside pristine, install mode only.
+    Sevyn.exec("sevyn app install /usr/share/sevyn/installer/installer.sevyn");
     let attempts = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const tryLaunch = (): void => {

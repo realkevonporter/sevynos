@@ -45,6 +45,7 @@ def sha256_hex(data: bytes) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hbc", required=True, help="compiled tokrah.hbc")
+    ap.add_argument("--build", type=int, default=47, help="build stamp (catalog parity; 47 = Store 1.1.4 build47)")
     ap.add_argument("--version", required=True,
                     help="Tokrah version (from its package.json)")
     ap.add_argument("--out", required=True,
@@ -90,6 +91,7 @@ def main():
         "id": "tokrah",
         "name": "Tokrah",
         "version": args.version,
+        "build": args.build,
         "entry": "app.hbc",
         "color": "#E52B42",
         "glyph": "T",

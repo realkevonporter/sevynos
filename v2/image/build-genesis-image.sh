@@ -889,6 +889,15 @@ mkdir -p "$BUILD_TMP/settings-fabric"
 python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/settings-fabric.sevyn" "$BUILD_TMP/settings-fabric"
 grep -q '"renderer": *"fabric"' "$BUILD_TMP/settings-fabric/manifest.json" || { echo "error: settings manifest does not name renderer fabric" >&2; exit 1; }
 cp "$BUILD_TMP/settings-fabric/app.hbc" "$BUILD_TMP/app-dist/settings.hbc"
+# Messages is preinstalled (preinstalled-15, 2026-12-29): Fabric
+# Metro bundle like Music/Settings, extracted hbc feeds
+# --messages-hbc; Calls rides comms.hbc via --comms-hbc. Both land
+# in pristine image-key signed by make-bundles.py stock loop.
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/src/messages" --out "$BUILD_TMP/messages-fabric.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro --renderer fabric
+[ -f "$BUILD_TMP/messages-fabric.sevyn" ] || { echo "error: messages-fabric.sevyn not built" >&2; exit 1; }
+mkdir -p "$BUILD_TMP/messages-fabric"
+python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/messages-fabric.sevyn" "$BUILD_TMP/messages-fabric"
+cp "$BUILD_TMP/messages-fabric/app.hbc" "$BUILD_TMP/app-dist/messages.hbc"
 # Browser Fabric shell (Sevyn Browser, src/browser/ Safari shell over
 # sevyn-webd/WPE): SEVYN_BROWSER_FABRIC default ON (Kevon flip
 # 2026-12-12); =0 keeps --browser-native Chromium fallback.
@@ -917,12 +926,11 @@ fi
 [ -f "$BUILD_TMP/app-dist/store.hbc" ] || { echo "error: store.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/photos.hbc" ] || { echo "error: photos.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/video.hbc" ] || { echo "error: video.hbc not built" >&2; exit 1; }
-# Calls is Store-only (Calls finish): --comms-hbc is deliberately NOT
-# passed, so make-bundles.py builds no calls.sevyn into pristine
-# (its stock loop skips calls; the standalone bundle is built only
-# for the Store). comms.hbc is still built + checked above so a
-# broken Comms.tsx fails this build. Messages is unaffected — it is
-# already a standalone Store app and never rides this invocation.
+[ -f "$BUILD_TMP/app-dist/messages.hbc" ] || { echo "error: messages.hbc not built" >&2; exit 1; }
+# Preinstalled-15 (Kevon, 2026-12-29): pristine is exactly Tokrah,
+# Terminal, Browser, Files, Music, Photos, Video, Camera, Messages,
+# Calls, Notes, Calendar, Calculator, Store, Settings. Installer +
+# Mini Player go to --standalone-out, never pristine.
 python3 "$APPS_DIR/make-bundles.py" \
   --hbc "$BUILD_TMP/app-dist/app.hbc" \
   --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
@@ -939,6 +947,9 @@ python3 "$APPS_DIR/make-bundles.py" \
   --store-hbc "$BUILD_TMP/app-dist/store.hbc" \
   --photos-hbc "$BUILD_TMP/app-dist/photos.hbc" \
   --video-hbc "$BUILD_TMP/app-dist/video.hbc" \
+  --comms-hbc "$BUILD_TMP/app-dist/comms.hbc" \
+  --messages-hbc "$BUILD_TMP/app-dist/messages.hbc" \
+  --standalone-out "$BUILD_TMP/standalone" \
   --out "$BUILD_TMP/pristine" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
@@ -968,6 +979,7 @@ fi
 # EXPO_PUBLIC_API_URL at bundle time).
 TOKRAH_SRC="${TOKRAH_SRC:-}"
 if [ -z "$TOKRAH_SRC" ]; then
+  if [ "${SEVYN_REQUIRE_TOKRAH:-0}" = "1" ]; then echo "error: TOKRAH_SRC unset but Tokrah is preinstalled (SEVYN_REQUIRE_TOKRAH=1)" >&2; exit 1; fi
   echo "warning: TOKRAH_SRC is not set — skipping the Tokrah bundle (tokrah.sevyn will not be in pristine; install Tokrah from the Store instead)" >&2
 else
   [ -d "$TOKRAH_SRC/tokrah" ] || { echo "error: TOKRAH_SRC does not look like the Tokrah repo root (no tokrah/ under it): $TOKRAH_SRC" >&2; exit 1; }
@@ -985,7 +997,7 @@ else
   [ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
   "$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
   [ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
-  python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc" --fonts-dir "$TOKRAH_APP/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts"
+  python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --build 47 --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc" --fonts-dir "$TOKRAH_APP/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts"
   [ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 fi
 
@@ -2002,6 +2014,19 @@ cp "$ROOT/cast/castd.mjs" "$ROOT/cast/cast-targets.mjs" \
    "$ROOT/cast/alac.mjs" "$ROOT/cast/ptp.mjs" \
    "$STAGE/usr/share/sevyn/cast/"
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
+# Installer staged outside pristine, seeded install-mode only.
+mkdir -p "$STAGE/usr/share/sevyn/installer"
+cp "$BUILD_TMP/standalone/installer.sevyn" "$STAGE/usr/share/sevyn/installer/installer.sevyn"
+# Pristine gate: exactly the preinstalled 15 (Tokrah only when built;
+# SEVYN_REQUIRE_TOKRAH=1 nightly makes its absence fatal above).
+python3 - "$STAGE/usr/share/sevyn/pristine" <<'PYEOF'
+import os,sys
+want={"tokrah","terminal","browser","files","music","photos","video","camera","messages","calls","notes","calendar","calculator","store","settings"}
+got={f[:-6] for f in os.listdir(sys.argv[1]) if f.endswith(".sevyn")}
+extra=got-want; missing=want-got-{"tokrah"}
+if extra or missing: sys.exit(f"error: pristine set wrong extra={sorted(extra)} missing={sorted(missing)} got={sorted(got)}")
+print(f"pristine gate ok: {len(got)} bundles {sorted(got)}")
+PYEOF
 # The staged Tokrah hbc exists only when the Tokrah bundle ran
 # (TOKRAH_SRC set); without it the dir stays empty and Tokrah
 # comes from the Store instead.

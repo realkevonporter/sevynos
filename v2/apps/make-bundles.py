@@ -126,6 +126,8 @@ OVERRIDES = {
         "sign": True,
         "permissions": ["cli.exec"],
         "singleInstance": False,
+        "version": "1.0.0",
+        "build": 1,
     },
     # Gap unit 20: the Launcher deep-links to a Settings pane
     # through the `settings.section` status key, so Settings reads
@@ -137,7 +139,7 @@ OVERRIDES = {
     # pristine default 1.0.0 build 0 — stamp it so refresh-pristine
     # and the Store can tell this build from every older one.
     "files": {"permissions": ["status.read", "cli.exec"],
-              "singleInstance": False, "version": "1.1.0", "build": 1},
+              "singleInstance": False, "version": "1.1.0", "build": 2},
     "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},
     # Camera is a real app with its own hbc (native camd via
     # `sevyn camera`): cli.exec for the CLI, plus the camera
@@ -155,13 +157,15 @@ OVERRIDES = {
     # media cleanup: closing it while Music is open keeps playing).
     "music-mini-player": {
         "permissions": ["status.read"],
+        "version": "1.0.0",
+        "build": 1,
     },
     "music": {
         "permissions": ["cli.exec", "status.read"],
         "renderer": "fabric",
         # Vector-icons republish: catalog 2.2.0 build 11 -> 12 (2026-12-22).
         "version": "2.2.0",
-        "build": 12,
+        "build": 13,
     },
     # Photos is a real app with its own hbc (redesign, REPORT.md §7):
     # Library / Albums / Memories + viewer over `sevyn files`, so it
@@ -187,8 +191,9 @@ OVERRIDES = {
     # while open and not on a call, so it declares "camera" too —
     # the same capability Camera declares, gated by the same
     # first-use consent file.
-    "calls": {"permissions": ["camera", "cli.exec", "browser"]},
-    "installer": {"permissions": ["cli.exec"]},
+    "calls": {"permissions": ["camera", "cli.exec", "browser"], "version": "2.1.2", "build": 9},
+    "messages": {"permissions": ["cli.exec", "browser"], "renderer": "fabric", "version": "1.3.3", "build": 11},
+    "installer": {"permissions": ["cli.exec"], "version": "1.0.0", "build": 1},
     # P7 App Store: a real app with its own hbc. It runs `sevyn app
     # ...` / `sevyn net fetch` / `sevyn files list` through the CLI,
     # so it holds cli.exec. It is a stock app, NOT a protected system
@@ -199,7 +204,7 @@ OVERRIDES = {
     # catalog, or refresh-pristine cannot replace a stale Store
     # bundle. Republishing stamps catalog == these values.
     "store": {"permissions": ["cli.exec"], "sign": True,
-              "version": "1.2.0", "build": 9},
+              "version": "1.2.0", "build": 10},
 }
 
 
@@ -567,6 +572,10 @@ def main():
     ap.add_argument("--out", required=True, help="stock bundles dir")
     ap.add_argument("--trusted-keys-dir", required=True)
     ap.add_argument("--test-bundles-dir", default=None)
+    ap.add_argument("--standalone-apps", action="store_true",
+                    help="Store build: also write standalone Calls/Messages bundles to --out")
+    ap.add_argument("--standalone-out", default=None,
+                    help="dir for Store-only installer/mini-player bundles (never pristine)")
     args = ap.parse_args()
     icon_fonts_dir = (Path(args.icon_fonts_dir)
                       if args.icon_fonts_dir else DEFAULT_ICON_FONTS_DIR)
@@ -579,7 +588,7 @@ def main():
             "renderer": "fabric",
             # Controllers pane: catalog 2.2.0 build 10 -> 2.3.0/11.
             "version": "2.3.0",
-            "build": 11,
+            "build": 12,
             "singleInstance": True,
         }
 
@@ -608,7 +617,7 @@ def main():
             # Build 10: PWA Add to Dock (real install + honest
             # errors); refresh-pristine needs the bump to land it.
             "version": "2.1.0",
-            "build": 10,
+            "build": 11,
             "singleInstance": True,
         }
 
@@ -682,10 +691,10 @@ def main():
         print(f"trusted key: {key_id}")
 
         for app in apps:
-            if app["id"] == "calls":
-                # Store-only (see docstring): never baked into
-                # pristine; built standalone below when --comms-hbc
-                # is passed for the Store.
+            if app["id"] == "tokrah":
+                # Packaged by make-tokrah-bundle.py (proprietary
+                # source, build stamp + signing there); never a
+                # template bundle here.
                 continue
             ov = OVERRIDES.get(app["id"], {})
             app_hbc = hbc_for.get(app["id"], hbc)
@@ -693,7 +702,7 @@ def main():
                 "id": app["id"],
                 "name": app["name"],
                 "version": ov.get("version", "1.0.0"),
-                "build": ov.get("build", 0),
+                "build": ov.get("build", 1),
                 "entry": "native" if ov.get("native") else "app.hbc",
                 "color": app["color"],
                 "glyph": app["glyph"],
@@ -738,7 +747,37 @@ def main():
                   f"system={manifest['system']}, "
                   f"perms={manifest['permissions']}{native}{renderer})")
 
-        if args.comms_hbc:
+        if args.standalone_out and (args.installer_hbc or args.mini_player_hbc):
+            # Store-only (preinstalled-15, 2026-12-29): Installer and
+            # Mini Player are NOT pristine. Installer is staged
+            # outside pristine by the image and seeded only in
+            # install mode; Mini Player installs from the Store.
+            sdir = Path(args.standalone_out); sdir.mkdir(parents=True, exist_ok=True)
+            for app_id, name, color, glyph in [
+                    ("installer", "Installer", "#2563eb", "\u2193"),
+                    ("music-mini-player", "Mini Player", "#ec4899", "M")]:
+                if (app_id == "installer") != bool(args.installer_hbc):
+                    if app_id == "music-mini-player" and not args.mini_player_hbc:
+                        continue
+                    if app_id == "installer" and not args.installer_hbc:
+                        continue
+                ov = OVERRIDES[app_id]
+                manifest = {"id": app_id, "name": name,
+                    "version": ov["version"], "build": ov["build"],
+                    "entry": "app.hbc", "color": color, "glyph": glyph,
+                    "system": False, "protected": False,
+                    "singleInstance": True,
+                    "permissions": ov["permissions"],
+                    "bundleHash": sha256_hex(hbc_for[app_id])}
+                # Installer staged in-image is image-key signed so
+                # install-mode seeding is trusted; Store republishes
+                # are official-signed at publish time.
+                if app_id == "installer":
+                    manifest["signature"] = sign_bundle(sign_bin, priv, pub, manifest, hbc_for[app_id])
+                write_bundle(sdir / f"{app_id}.sevyn", manifest, hbc_for[app_id])
+                print(f"  {app_id}.sevyn (standalone, not pristine)")
+
+        if args.comms_hbc and args.standalone_apps:
             # Standalone Store app (Calls finish): Calls is skipped
             # by the stock loop above, so its bundle is built here
             # only when --comms-hbc is passed — the Store build
@@ -753,7 +792,7 @@ def main():
                 "id": "calls",
                 "name": "Calls",
                 "version": "2.1.2",
-                "build": 8,
+                "build": 9,
                 "entry": "app.hbc",
                 "color": "#7c3aed",
                 "glyph": "V",
@@ -786,7 +825,7 @@ def main():
                 # overlays. 1.2.0: double-click fly-to-foundation,
                 # deal/draw/move animation, win cascade + lose.
                 "version": "1.2.1",
-                "build": 7,
+                "build": 8,
                 "entry": "app.hbc",
                 "color": "#16a34a",
                 "glyph": "S",
@@ -837,7 +876,7 @@ def main():
                 "id": "maps",
                 "name": "Maps",
                 "version": "2.0.2",
-                "build": 9,
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#15803d",
                 "glyph": "M",
@@ -855,7 +894,7 @@ def main():
             print("  maps.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'], renderer=fabric)")
 
-        if args.messages_hbc:
+        if args.messages_hbc and args.standalone_apps:
             # Standalone Store app (Kevon, 2026-12-08): Messages is
             # not in apps.ts, so the stock loop above skips it. Build
             # its bundle here when --messages-hbc is passed — the
@@ -871,7 +910,7 @@ def main():
                 # 1.3.3 build 10 (2026-12-27): republish current
                 # source so WPE Sevyn ID sign-in replaces the stale
                 # Chromium-popup Store bundle; bump together.
-                "build": 10,
+                "build": 11,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
@@ -903,7 +942,7 @@ def main():
                 # build 10 (2026-12-25): simulator default
                 # pack 1.0.0 constants (one-tap Install).
                 # build 9: Phone Simulator mode toggle.
-                "build": 10,
+                "build": 11,
                 "entry": "app.hbc",
                 "color": "#0ea5e9",
                 "glyph": "E",
@@ -946,7 +985,7 @@ def main():
                 "id": "runner",
                 "name": "Sevyn Runner",
                 "version": "1.6.1",
-                "build": 9,
+                "build": 10,
                 "entry": "app.hbc",
                 "color": "#f97316",
                 "glyph": "R",
@@ -1038,7 +1077,7 @@ def main():
                 "id": "code",
                 "name": "Sevyn Code",
                 "version": "0.9.0",
-                "build": 12,
+                "build": 13,
                 "entry": "app.hbc",
                 "color": "#5B5BD6",
                 "glyph": "</>",
@@ -1099,7 +1138,7 @@ def main():
                 "id": "underground",
                 "name": "Sevyn Underground",
                 "version": "1.11.4",
-                "build": 19,
+                "build": 20,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1199,7 +1238,7 @@ def main():
                 "id": "hero",
                 "name": "Sevyn Hero",
                 "version": "0.9.2",
-                "build": 12,
+                "build": 13,
                 "entry": "app.hbc",
                 "color": "#38bdf8",
                 "glyph": "H",
@@ -1247,7 +1286,7 @@ def main():
                 # Premium radio-DJ booth: catalog 1.3.1 build 12
                 # -> 1.4.0 build 13 (2026-12-22); bump together.
                 "version": "1.4.0",
-                "build": 13,
+                "build": 14,
                 "entry": "app.hbc",
                 "color": "#7c3aed",
                 "glyph": "R",

@@ -2,11 +2,9 @@
 //
 // The dock renders from appd (Sevyn.listApps(), via the renderer's
 // app store): the installed stock apps, each a .sevyn bundle in
-// pristine. These 15 are the FALLBACK when appd's list is empty
+// pristine. These 15 (preinstalled set, Kevon 2026-12-29: Tokrah, Terminal, Browser, Files, Music, Photos, Video, Camera, Messages, Calls, Notes, Calendar, Calculator, Store, Settings) are the FALLBACK when appd's list is empty
 // (appd down at first mount) — they match the pristine manifests, so
-// the dock looks identical either way. (15, not 14: the P6 mini
-// player is a registry entry too, but Shell filters it out of the
-// dock — see MINI_PLAYER_APP_ID below.) Real app icons are staged
+// the dock looks identical either way. (Installer and the P6 mini player are Store-only now, not preinstalled; Shell filters the mini player out of the dock when installed — see MINI_PLAYER_APP_ID below.) Real app icons are staged
 // (P2 facelift foundation): each dock id below has a direction-C
 // PNG in v2/shell/icons/ (see icons.ts APP_ICON_IDS), rendered over
 // the tile by the Dock. The tile colour + glyph survive as the
@@ -57,20 +55,6 @@ export const APPS: ShellApp[] = [
     singleInstance: true,
   },
   { id: "music", name: "Music", color: "#ec4899", glyph: "M", singleInstance: true },
-  // P6 mini player: the Music app's floating companion window.
-  // Same colour + glyph as Music (it IS Music, compact) — but it
-  // never appears in the dock: Shell filters this id out of the
-  // surfaced app list, and it has no staged icon of its own. The
-  // id is a literal here, not MINI_PLAYER_APP_ID: make-bundles.py
-  // parses this list with a regex that only matches string
-  // literals, and a missed entry means no staged bundle.
-  {
-    id: "music-mini-player",
-    name: "Mini Player",
-    color: "#ec4899",
-    glyph: "M",
-    singleInstance: true,
-  },
   { id: "photos", name: "Photos", color: "#f59e0b", glyph: "P", singleInstance: true },
   {
     id: "calendar",
@@ -107,10 +91,11 @@ export const APPS: ShellApp[] = [
   // Uninstall on the existing `sevyn app` path.
   { id: "store", name: "Store", color: "#f97316", glyph: "S", singleInstance: true },
   {
-    id: "installer",
-    name: "Installer",
-    color: "#2563eb",
-    glyph: "↓",
+    id: "messages",
+    name: "Messages",
+    color: "#22c55e",
+    glyph: "M",
     singleInstance: true,
   },
+  { id: "tokrah", name: "Tokrah", color: "#E52B42", glyph: "T", singleInstance: true },
 ];
