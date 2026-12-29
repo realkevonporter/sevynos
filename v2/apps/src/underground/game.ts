@@ -56,7 +56,7 @@ export const GAME_VERSION = "1.11.4";
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.14.0";
+export const ENGINE_VERSION = "0.21.2";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)

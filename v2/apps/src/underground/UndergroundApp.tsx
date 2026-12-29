@@ -1037,8 +1037,16 @@ export function UndergroundApp(): React.ReactElement {
               tier,
               time: timeRef.current,
               center: [focusVehicle.x, focusVehicle.z],
-              pedestrians: crowdTrafficPlan(tier).pedestrians,
-              vehicles: crowdTrafficPlan(tier).vehicles,
+              // Hartford county sim owns traffic/peds in JS;
+              // daemon crowd there was duplicated ambient life.
+              pedestrians:
+                currentScreen === "hartford"
+                  ? 0
+                  : crowdTrafficPlan(tier).pedestrians,
+              vehicles:
+                currentScreen === "hartford"
+                  ? 0
+                  : crowdTrafficPlan(tier).vehicles,
             }),
             currentScreen === "hartford"
               ? // Hartford rig + the same explicit wet-night
@@ -1220,7 +1228,13 @@ export function UndergroundApp(): React.ReactElement {
       // HUD re-render at ~1/3 tick rate: full RN tree every
       // frame competed with the render roundtrip.
       if (tickCount % 3 === 0) setFrame((f) => f + 1);
-      timer = setTimeout(tick, tickDelayMs(Date.now() - tickStart));
+      // Pacing lock: when roundtrip EMA says we cannot hold
+      // 60, lock to a clean 30 fps period instead of chasing
+      // 16 ms against a 60 Hz vsync (phase-drift judder).
+      timer = setTimeout(
+        tick,
+        tickDelayMs(Date.now() - tickStart, renderEmaRef.current > 22 ? 33 : 16),
+      );
     };
     timer = setTimeout(tick, 16);
     return () => clearTimeout(timer);
