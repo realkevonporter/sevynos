@@ -1675,6 +1675,13 @@ class RnHost {
   bool noPresentLogged_ = false;
   long long selfHealDueMs_ = 0;
   std::string selfHealReason_;
+  // First-present settle replay: deadline (0 = none armed) for
+  // re-committing the last frame full-damage after the open
+  // animation / self-heal move settles, so a first frame lost
+  // during window placement cannot strand a static app black
+  // (Wayland::replayLastPresent). Armed on the first present and
+  // after a self-heal window-move; runs once per arm.
+  long long presentReplayDueMs_ = 0;
   // The audiod client for the RN audio module (Sevyn.audio*): one
   // client per host process, stateless (one short-lived socket
   // connection per call). Copied — never shared — into the worker
@@ -2519,6 +2526,16 @@ void RnHost::doPresent(const std::vector<DrawOp>& ops, uint32_t bg) {
     if (!firstPresentSeen_) {
       firstPresentSeen_ = true;
       armWindowSelfHeal("first-present");
+      // Settle replay (black stock apps, GF65 e4067a75): a static
+      // app presents exactly once, during Genesis's open
+      // animation / placement. If that buffer never reaches the
+      // screen, the identical-frame damage skip blocks every
+      // recovery present. Re-commit the same frame full-damage
+      // once the window has settled (~800 ms: past the 350 ms
+      // self-heal check and the open animation).
+      if (!appId_.empty() && !lockMode_ && !overlayMode_ &&
+          slot_.empty())
+        presentReplayDueMs_ = (long long)nowMs() + 800;
     }
   }
   // B1e: tick the frame clock from the present path — one tick per
@@ -6257,6 +6274,11 @@ bool RnHost::healWindowOffScreen(bool force, const char* reason) {
           "substantially on primary %d,%d %dx%d -> centered %d,%d",
           reason, win.x, win.y, win.w, win.h, primary.x, primary.y,
           primary.w, primary.h, decision.x, decision.y);
+  // The move animates the window; a static app's only frame was
+  // committed before it. Replay full-damage once the move
+  // settles so the moved window cannot sit black on a lost
+  // first frame (same settle replay as the first present).
+  presentReplayDueMs_ = (long long)nowMs() + 800;
   return true;
 }
 
@@ -7963,6 +7985,16 @@ int RnHost::run() {
     // / FOCUS remap) once its settle deadline passes — after
     // the tick's present, so the commit it judges has landed.
     maybeWindowSelfHeal();
+    // First-present settle replay: re-commit the last frame
+    // full-damage once, after the open animation / self-heal
+    // move settles (see doPresent). A static app whose only
+    // frame was lost during placement recovers here instead of
+    // staying black behind the identical-frame damage skip.
+    if (presentReplayDueMs_ != 0 &&
+        (long long)nowMs() >= presentReplayDueMs_) {
+      presentReplayDueMs_ = 0;
+      wayland_->replayLastPresent("first-present-settle");
+    }
   }
   return 0;
 }

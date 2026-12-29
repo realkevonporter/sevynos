@@ -511,9 +511,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: v2/rn/host/deps
-          key: sevyn-deps-${{ hashFiles('v2/rn/host/build-deps.sh') }}
+          # Arch-scoped like the Fabric cache below: the unscoped
+          # `sevyn-deps-` restore prefix also matches the emulator
+          # workflow's sevyn-deps-arm64- cache, and when that is the
+          # newest entry this x86_64 job restores ARM64 Hermes/Yoga
+          # archives and the host link dies with "Relocations in
+          # generic ELF (EM: 183) / file in wrong format"
+          # (2026-12-29, PR #866 CI).
+          key: sevyn-deps-x86_64-${{ hashFiles('v2/rn/host/build-deps.sh') }}
           restore-keys: |
-            sevyn-deps-
+            sevyn-deps-x86_64-
       - name: Build native deps (Hermes + Yoga; cached after first run)
         run: sh v2/rn/host/build-deps.sh
       - name: Cache Fabric build (vendor + third-party + archives)
@@ -788,6 +795,16 @@ jobs:
       # and auto-advance through the queue asserted in the log.
       - name: Headless Fabric Music probe (Music RN rebuild gate)
         run: sh v2/rn/host/test-fabric-music.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Stock present gates: the real pristine Settings (Fabric) and
+      # Calculator (reconciler template) bundles, built the image's
+      # way, must mount AND present headless (presents > 0). Before
+      # these, no real stock bundle had present coverage — the
+      # GF65 black-stock-apps regression (nightly e4067a75) shipped
+      # unseen while every probe bundle stayed green.
+      - name: Headless Fabric Settings probe (stock present gate)
+        run: sh v2/rn/host/test-fabric-settings.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      - name: Headless stock Calculator probe (stock present gate)
+        run: sh v2/rn/host/test-stock-calculator.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # Maps S6 gate: the Fabric Maps app (src/maps/) mounts
       # headless over the native MapLibre surface — real frame,
       # chrome + attribution, tap-to-pin, zoom, search typing.

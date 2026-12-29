@@ -271,6 +271,20 @@ class Wayland {
   // compositor is ready for it is not held for a whole tick.
   void flushPresent();
 
+  // Re-commit the last presented frame as a full-damage present,
+  // bypassing the identical-frame damage skip. The first frame of
+  // a static stock app is its ONLY frame (Calculator/Settings
+  // present exactly once at mount): if that commit lands while
+  // Genesis is still running the open animation / placing the
+  // window and the buffer never reaches the screen, every later
+  // identical present is damage-skipped and the window stays
+  // black forever (GF65 nightly e4067a75 — stock apps black,
+  // Store apps that re-present with changed ops fine). The host
+  // replays once after the first present settles (and after a
+  // self-heal window-move), so a lost first frame self-recovers
+  // instead of stranding a black window. No-op before any frame.
+  void replayLastPresent(const char* reason);
+
   // Resize-lag fix (Option A): apply the latest recorded configure
   // size, once. Called once per host main-loop tick, right before
   // flushPresent() — the tick's one resize at the freshest size,

@@ -3195,6 +3195,22 @@ void Wayland::flushPresent() {
   flushPending();
 }
 
+void Wayland::replayLastPresent(const char* reason) {
+  if (!surface_ || pendingOps_.empty())
+    return;
+  // Full damage at both layers: the Wayland damage diff and the
+  // Genesis presenter's own identical-frame skip must both let
+  // this commit through even though the ops are unchanged — the
+  // whole point is that the identical frame may never have
+  // reached the screen (see replayLastPresent in wayland.h).
+  forceFullPresent_ = true;
+  if (genesis_)
+    genesis_->invalidateDamage();
+  havePending_ = true;
+  logLine("WAYLAND replay last present (%s)", reason ? reason : "?");
+  flushPending();
+}
+
 void Wayland::maybeRepaintLiveImage() {
   if (!liveImagePresent_ || !configured_ || !surface_)
     return;
