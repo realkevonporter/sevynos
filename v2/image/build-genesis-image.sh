@@ -927,10 +927,10 @@ fi
 [ -f "$BUILD_TMP/app-dist/photos.hbc" ] || { echo "error: photos.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/video.hbc" ] || { echo "error: video.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/messages.hbc" ] || { echo "error: messages.hbc not built" >&2; exit 1; }
-# Preinstalled-15 (Kevon, 2026-12-29): pristine is exactly Tokrah,
+# Preinstalled-16 (Kevon, 2026-12-29): pristine is exactly Tokrah,
 # Terminal, Browser, Files, Music, Photos, Video, Camera, Messages,
-# Calls, Notes, Calendar, Calculator, Store, Settings. Installer +
-# Mini Player go to --standalone-out, never pristine.
+# Calls, Notes, Calendar, Calculator, Store, Settings, Mini Player.
+# Installer alone goes to --standalone-out, never pristine.
 python3 "$APPS_DIR/make-bundles.py" \
   --hbc "$BUILD_TMP/app-dist/app.hbc" \
   --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
@@ -2017,11 +2017,11 @@ cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
 # Installer staged outside pristine, seeded install-mode only.
 mkdir -p "$STAGE/usr/share/sevyn/installer"
 cp "$BUILD_TMP/standalone/installer.sevyn" "$STAGE/usr/share/sevyn/installer/installer.sevyn"
-# Pristine gate: exactly the preinstalled 15 (Tokrah only when built;
+# Pristine gate: exactly the preinstalled 16 (Tokrah only when built;
 # SEVYN_REQUIRE_TOKRAH=1 nightly makes its absence fatal above).
 python3 - "$STAGE/usr/share/sevyn/pristine" <<'PYEOF'
 import os,sys
-want={"tokrah","terminal","browser","files","music","photos","video","camera","messages","calls","notes","calendar","calculator","store","settings"}
+want={"tokrah","terminal","browser","files","music","photos","video","camera","messages","calls","notes","calendar","calculator","store","settings","music-mini-player"}
 got={f[:-6] for f in os.listdir(sys.argv[1]) if f.endswith(".sevyn")}
 extra=got-want; missing=want-got-{"tokrah"}
 if extra or missing: sys.exit(f"error: pristine set wrong extra={sorted(extra)} missing={sorted(missing)} got={sorted(got)}")

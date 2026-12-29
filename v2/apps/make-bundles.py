@@ -158,7 +158,9 @@ OVERRIDES = {
     "music-mini-player": {
         "permissions": ["status.read"],
         "version": "1.0.0",
-        "build": 1,
+        # Preinstalled (Kevon 2026-12-29): pristine via the stock
+        # loop (apps.ts entry), Store bundle at the same stamp.
+        "build": 2,
     },
     "music": {
         "permissions": ["cli.exec", "status.read"],
@@ -747,20 +749,13 @@ def main():
                   f"system={manifest['system']}, "
                   f"perms={manifest['permissions']}{native}{renderer})")
 
-        if args.standalone_out and (args.installer_hbc or args.mini_player_hbc):
-            # Store-only (preinstalled-15, 2026-12-29): Installer and
-            # Mini Player are NOT pristine. Installer is staged
-            # outside pristine by the image and seeded only in
-            # install mode; Mini Player installs from the Store.
+        if args.standalone_out and args.installer_hbc:
+            # Installer is NOT pristine: staged outside pristine by
+            # the image, seeded only in install mode. (Mini Player
+            # is preinstalled since 2026-12-29 — stock loop above.)
             sdir = Path(args.standalone_out); sdir.mkdir(parents=True, exist_ok=True)
             for app_id, name, color, glyph in [
-                    ("installer", "Installer", "#2563eb", "\u2193"),
-                    ("music-mini-player", "Mini Player", "#ec4899", "M")]:
-                if (app_id == "installer") != bool(args.installer_hbc):
-                    if app_id == "music-mini-player" and not args.mini_player_hbc:
-                        continue
-                    if app_id == "installer" and not args.installer_hbc:
-                        continue
+                    ("installer", "Installer", "#2563eb", "\u2193")]:
                 ov = OVERRIDES[app_id]
                 manifest = {"id": app_id, "name": name,
                     "version": ov["version"], "build": ov["build"],
