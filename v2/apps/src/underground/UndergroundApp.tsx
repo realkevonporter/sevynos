@@ -126,6 +126,16 @@ import {
   type HartfordState,
 } from "./hartford";
 import * as countyRepair from "./county";
+import {
+  GUIDANCE_COLORS,
+  guidanceHud,
+  guidanceInstances,
+  headingWedgeDeg,
+  initialWrongWay,
+  minimapRoute,
+  stepWrongWay,
+  type WrongWayState,
+} from "./race-guidance";
 
 const ACCENT = "#22d3ee";
 const PINK = "#e879f9";
@@ -245,6 +255,11 @@ export function UndergroundApp(): React.ReactElement {
   // hide once keyboard/gamepad input is seen.
   const [hudDebug, setHudDebug] = React.useState(false);
   const hudDebugRef = React.useRef(false);
+  // Race guidance (chevrons/beacon/minimap route/HUD): on by
+  // default, N key / gamepad D-pad Down toggles it.
+  const [guidanceOn, setGuidanceOn] = React.useState(true);
+  const guidanceRef = React.useRef(true);
+  const wrongWayRef = React.useRef<WrongWayState>(initialWrongWay());
   const [touchUi, setTouchUi] = React.useState(true);
   const touchUiRef = React.useRef(true);
   const perfFramesRef = React.useRef(0);
@@ -496,6 +511,7 @@ export function UndergroundApp(): React.ReactElement {
           34: "repair",
           33: "interior",
           15: "hud",
+          49: "guidance",
         };
         const action = map[ev.key];
         if (action) menuActionRef.current(action);
@@ -597,6 +613,14 @@ export function UndergroundApp(): React.ReactElement {
         if (padEdges.has(GamepadButton.B)) menuActionRef.current("back");
       } else if (padEdges.has(GamepadButton.X)) {
         menuActionRef.current("interact");
+      }
+      if (
+        (currentScreen === "race" ||
+          currentScreen === "roam" ||
+          currentScreen === "hartford") &&
+        padEdges.has(GamepadButton.DpadDown)
+      ) {
+        menuActionRef.current("guidance");
       }
 
       let focusVehicle = ensureRoam().vehicle;
@@ -800,13 +824,36 @@ export function UndergroundApp(): React.ReactElement {
           ),
         ];
         const gate = race.route[player.gate];
-        dynamic.push({
-          model: modelPath("arch.glb"),
-          pos: [gate.x, 0, gate.z],
-          rotY: gate.heading,
-          neon: [0.2, 1, 0.55],
-          castShadow: false,
-        });
+        wrongWayRef.current = stepWrongWay(
+          wrongWayRef.current,
+          race.route,
+          player.gate,
+          player.vehicle,
+          dt,
+          race.phase === "racing" && !player.finished,
+        );
+        if (guidanceRef.current && race.event.mode !== "drift") {
+          dynamic.push(
+            ...guidanceInstances({
+              route: race.route,
+              gate: player.gate,
+              lap: player.lap,
+              laps: race.event.laps,
+              vehicle: player.vehicle,
+              loop: race.event.mode === "circuit",
+              pulse: timeRef.current,
+              model: modelPath,
+            }),
+          );
+        } else {
+          dynamic.push({
+            model: modelPath("arch.glb"),
+            pos: [gate.x, 0, gate.z],
+            rotY: gate.heading,
+            neon: [0.2, 1, 0.55],
+            castShadow: false,
+          });
+        }
         // Drag barriers along the strip.
         if (race.event.mode === "drag") {
           const start = race.route[0];
@@ -1591,6 +1638,12 @@ export function UndergroundApp(): React.ReactElement {
       setHudDebug(hudDebugRef.current);
       return;
     }
+    if (key === "guidance") {
+      guidanceRef.current = !guidanceRef.current;
+      setGuidanceOn(guidanceRef.current);
+      if (!guidanceRef.current) wrongWayRef.current = initialWrongWay();
+      return;
+    }
     const current = screenRef.current;
     if (key === "mute") {
       careerRef.current.muted = !careerRef.current.muted;
@@ -1699,15 +1752,176 @@ export function UndergroundApp(): React.ReactElement {
 
   const minimap = (size: number): React.ReactElement => {
     const dots: { x: number; z: number; color: string; big?: boolean }[] = [];
+    // Race guidance overlay: route polyline + numbered
+    // checkpoint markers + player heading wedge. Shape and
+    // numbers carry the meaning, not colour alone.
+    let routeOverlay: React.ReactElement | null = null;
     if (screen === "race" && race) {
-      const gate = race.route[playerRacer(race).gate];
-      dots.push({ x: gate.x, z: gate.z, color: "#4ade80", big: true });
+      const player = playerRacer(race);
       for (const r of race.racers) {
+        if (r.isPlayer) continue;
+        dots.push({ x: r.vehicle.x, z: r.vehicle.z, color: "#f472b6" });
+      }
+      if (guidanceOn && race.event.mode !== "drift") {
+        const { segments, markers } = minimapRoute(
+          race.route,
+          player.gate,
+          player.lap,
+          race.event.laps,
+          size,
+          minimapPoint,
+          race.event.mode === "circuit",
+        );
+        const pp = minimapPoint(player.vehicle.x, player.vehicle.z, size);
+        routeOverlay = (
+          <>
+            {segments.map((seg, i) => {
+              const w = seg.state === "next" ? 5 : 2;
+              return (
+                <React.Fragment key={"seg" + i}>
+                  {seg.state === "next" ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
+                        top: (seg.y1 + seg.y2) / 2 - 4,
+                        width: seg.length,
+                        height: 8,
+                        borderRadius: 4,
+                        backgroundColor: GUIDANCE_COLORS.player,
+                        transform: [{ rotate: seg.angleDeg + "deg" }],
+                      }}
+                    />
+                  ) : null}
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
+                      top: (seg.y1 + seg.y2) / 2 - w / 2,
+                      width: seg.length,
+                      height: w,
+                      borderRadius: w / 2,
+                      opacity: seg.state === "done" ? 0.35 : 1,
+                      backgroundColor:
+                        seg.state === "next"
+                          ? GUIDANCE_COLORS.next
+                          : seg.state === "done"
+                            ? GUIDANCE_COLORS.done
+                            : GUIDANCE_COLORS.upcoming,
+                      transform: [{ rotate: seg.angleDeg + "deg" }],
+                    }}
+                  />
+                </React.Fragment>
+              );
+            })}
+            {markers.map((m) =>
+              m.state === "next" || m.state === "final" ? (
+                <React.Fragment key={"mk" + m.number}>
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: m.left - 7,
+                      top: m.top - 7,
+                      width: 14,
+                      height: 14,
+                      backgroundColor: GUIDANCE_COLORS.next,
+                      borderWidth: 2,
+                      borderColor: GUIDANCE_COLORS.player,
+                      transform: [{ rotate: "45deg" }],
+                    }}
+                  />
+                  <Text
+                    style={{
+                      position: "absolute",
+                      left: m.left + 9,
+                      top: m.top - 7,
+                      fontSize: 9,
+                      fontWeight: "bold",
+                      color: GUIDANCE_COLORS.player,
+                    }}
+                  >
+                    {m.state === "final" ? "FIN" : "NEXT"}
+                  </Text>
+                </React.Fragment>
+              ) : (
+                <View
+                  key={"mk" + m.number}
+                  style={{
+                    position: "absolute",
+                    left: m.left - 6,
+                    top: m.top - 6,
+                    width: 12,
+                    height: 12,
+                    borderRadius: 6,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor:
+                      m.state === "done" ? "transparent" : GUIDANCE_COLORS.upcoming,
+                    borderWidth: 1,
+                    borderColor: GUIDANCE_COLORS.done,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 8,
+                      fontWeight: "bold",
+                      color: GUIDANCE_COLORS.player,
+                    }}
+                  >
+                    {m.state === "done" ? "✓" : m.number}
+                  </Text>
+                </View>
+              ),
+            )}
+            {/* Player heading wedge (white, black outline). */}
+            <View
+              style={{
+                position: "absolute",
+                left: pp.left - 9,
+                top: pp.top - 9,
+                width: 18,
+                height: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                transform: [{ rotate: headingWedgeDeg(player.vehicle.heading) + "deg" }],
+              }}
+            >
+              <View
+                style={{
+                  width: 0,
+                  height: 0,
+                  borderLeftWidth: 8,
+                  borderRightWidth: 8,
+                  borderBottomWidth: 16,
+                  borderLeftColor: "transparent",
+                  borderRightColor: "transparent",
+                  borderBottomColor: GUIDANCE_COLORS.outline,
+                  position: "absolute",
+                }}
+              />
+              <View
+                style={{
+                  width: 0,
+                  height: 0,
+                  borderLeftWidth: 6,
+                  borderRightWidth: 6,
+                  borderBottomWidth: 13,
+                  borderLeftColor: "transparent",
+                  borderRightColor: "transparent",
+                  borderBottomColor: GUIDANCE_COLORS.player,
+                }}
+              />
+            </View>
+          </>
+        );
+      } else {
+        const gate = race.route[player.gate];
+        dots.push({ x: gate.x, z: gate.z, color: "#4ade80", big: true });
         dots.push({
-          x: r.vehicle.x,
-          z: r.vehicle.z,
-          color: r.isPlayer ? ACCENT : "#f472b6",
-          big: r.isPlayer,
+          x: player.vehicle.x,
+          z: player.vehicle.z,
+          color: ACCENT,
+          big: true,
         });
       }
     } else if (screen === "hartford" && hartford) {
@@ -1766,6 +1980,7 @@ export function UndergroundApp(): React.ReactElement {
             </React.Fragment>
           );
         })}
+        {routeOverlay}
         {dots.map((d, i) => {
           const p =
             screen === "hartford"
@@ -1913,6 +2128,100 @@ export function UndergroundApp(): React.ReactElement {
           ) : null}
         </>
       ) : null}
+
+      {screen === "race" && race && guidanceOn && race.event.mode !== "drift"
+        ? (() => {
+            const player = playerRacer(race);
+            const g = guidanceHud({
+              route: race.route,
+              gate: player.gate,
+              lap: player.lap,
+              laps: race.event.laps,
+              mode: race.event.mode,
+              position: racePositions(race).indexOf(player) + 1,
+              fieldSize: race.racers.length,
+              vehicle: player.vehicle,
+            });
+            const wrongWay = wrongWayRef.current.flagged;
+            return (
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  top: 12,
+                  alignItems: "center",
+                }}
+              >
+                <View
+                  style={{
+                    backgroundColor: GUIDANCE_COLORS.panel,
+                    borderRadius: 14,
+                    borderWidth: 2,
+                    borderColor: wrongWay
+                      ? GUIDANCE_COLORS.wrongWay
+                      : GUIDANCE_COLORS.next,
+                    paddingHorizontal: 18,
+                    paddingVertical: 8,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 36,
+                      fontWeight: "bold",
+                      color: GUIDANCE_COLORS.player,
+                    }}
+                  >
+                    {g.glyph} {g.distanceLabel}
+                    <Text style={{ fontSize: 16, color: GUIDANCE_COLORS.next }}>
+                      {"  "}
+                      {g.checkpointLabel}
+                    </Text>
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 19,
+                      fontWeight: "bold",
+                      color: GUIDANCE_COLORS.player,
+                    }}
+                  >
+                    {g.positionLabel}
+                    {g.lapLabel ? `  ·  ${g.lapLabel}` : ""}
+                    <Text style={{ fontSize: 14, color: MUTED }}>
+                      {"  ·  "}
+                      {g.remainingLabel}
+                    </Text>
+                  </Text>
+                </View>
+                {wrongWay ? (
+                  <View
+                    style={{
+                      marginTop: 10,
+                      backgroundColor: GUIDANCE_COLORS.wrongWay,
+                      borderRadius: 12,
+                      borderWidth: 3,
+                      borderColor: GUIDANCE_COLORS.outline,
+                      paddingHorizontal: 20,
+                      paddingVertical: 10,
+                      opacity: Math.floor(timeRef.current * 2) % 2 === 0 ? 1 : 0.75,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 30,
+                        fontWeight: "bold",
+                        color: GUIDANCE_COLORS.outline,
+                      }}
+                    >
+                      {"/// ⚠ WRONG WAY — TURN AROUND ///"}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })()
+        : null}
 
       {screen === "race" && race ? (
         <View
@@ -2195,7 +2504,8 @@ export function UndergroundApp(): React.ReactElement {
                 "Create reset car, Square interact, LB/RB manual shift.\n\n" +
                 "Keyboard: WASD/arrows drive, Space handbrake, Shift nitro, " +
                 "E interact/shift up, Q shift down, R reset, C camera, P/Esc pause, M mute, " +
-                "Tab debug HUD (adapter/present/perf/streaming lines).\n\n" +
+                "Tab debug HUD (adapter/present/perf/streaming lines). " +
+                "N / D-pad Down toggles race guidance (road chevrons, checkpoint beacon, minimap route, wrong-way warning).\n\n" +
                 "Drift: handbrake + steer at speed, counter-steer to hold it. " +
                 "Drifting and near misses refill nitro. Ramps in the east plaza launch you.\n\n" +
                 "Honest limits: AI uses mild rubber-banding (±8% pace by gap). " +
