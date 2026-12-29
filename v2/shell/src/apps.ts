@@ -2,9 +2,9 @@
 //
 // The dock renders from appd (Sevyn.listApps(), via the renderer's
 // app store): the installed stock apps, each a .sevyn bundle in
-// pristine. These 15 (preinstalled set, Kevon 2026-12-29: Tokrah, Terminal, Browser, Files, Music, Photos, Video, Camera, Messages, Calls, Notes, Calendar, Calculator, Store, Settings) are the FALLBACK when appd's list is empty
+// pristine. These 16 (preinstalled set, Kevon 2026-12-29: Tokrah, Terminal, Browser, Files, Music, Photos, Video, Camera, Messages, Calls, Notes, Calendar, Calculator, Store, Settings, Mini Player) are the FALLBACK when appd's list is empty
 // (appd down at first mount) — they match the pristine manifests, so
-// the dock looks identical either way. (Installer and the P6 mini player are Store-only now, not preinstalled; Shell filters the mini player out of the dock when installed — see MINI_PLAYER_APP_ID below.) Real app icons are staged
+// the dock looks identical either way. (Installer is not preinstalled — install-mode only. The P6 mini player IS preinstalled (Kevon 2026-12-29) but Shell filters it out of the dock — see MINI_PLAYER_APP_ID below.) Real app icons are staged
 // (P2 facelift foundation): each dock id below has a direction-C
 // PNG in v2/shell/icons/ (see icons.ts APP_ICON_IDS), rendered over
 // the tile by the Dock. The tile colour + glyph survive as the
@@ -98,4 +98,7 @@ export const APPS: ShellApp[] = [
     singleInstance: true,
   },
   { id: "tokrah", name: "Tokrah", color: "#E52B42", glyph: "T", singleInstance: true },
+  // Preinstalled (Kevon 2026-12-29) but never a dock/launcher app:
+  // Shell filters MINI_PLAYER_APP_ID out; Music launches it.
+  { id: "music-mini-player", name: "Mini Player", color: "#ec4899", glyph: "M", singleInstance: true },
 ];
