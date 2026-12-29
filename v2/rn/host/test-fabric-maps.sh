@@ -85,8 +85,8 @@ python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv
 [ -f "$WORK/bundle/app.hbc" ] || { echo "error: app.hbc not in bundle" >&2; exit 1; }
 grep -q '"renderer": *"fabric"' "$WORK/bundle/manifest.json" || {
   echo "error: output manifest does not name renderer fabric" >&2; exit 1; }
-grep -q '"version": *"2.0.0"' "$WORK/bundle/manifest.json" || {
-  echo "error: output manifest is not version 2.0.0" >&2; exit 1; }
+grep -q '"version": *"2.0.2"' "$WORK/bundle/manifest.json" || {
+  echo "error: output manifest is not version 2.0.2" >&2; exit 1; }
 grep -q '"cli.exec"' "$WORK/bundle/manifest.json" || {
   echo "error: output manifest lacks cli.exec" >&2; exit 1; }
 if grep -q '"browser"' "$WORK/bundle/manifest.json"; then
