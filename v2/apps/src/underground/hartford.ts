@@ -1,7 +1,7 @@
 // Sevyn Underground — "Hartford" free-roam (2026-12-26).
 // Real downtown Hartford from OpenStreetMap (roads, building
-// footprints, landmarks, parks, Connecticut River) + SRTM
-// elevation, generated into streaming GLB cells by
+// footprints, landmarks, parks, Connecticut River) + USGS
+// NED bare-earth elevation, generated into streaming GLB cells by
 // v2/apps/assets/underground/generate-hartford.py from the
 // committed hartford.json. Attribution is shown in-game:
 // HARTFORD_ATTRIBUTION (ODbL 1.0).
@@ -19,26 +19,41 @@
 //   rest are estimates from the source data.
 // - Landmark silhouettes are original procedural massing at the
 //   real OSM positions, not surveyed models.
-// - Bridge decks sit a flat +7 m over local terrain; piers /
-//   towers / cables are generic procedural structure.
-// - Elevation is coarse SRTM 30 m (river ~0 m game y, Capitol
-//   terrace ~+20 m), bilinear-interpolated; it drives the car
-//   ground height, so hills are real but smooth.
+// - Deck heights are solved in the generator from OSM
+//   layer/bridge/tunnel tags: I-84/I-91/CT-2 run on a ~7 m
+//   viaduct (layer 2/3 interchange stacks higher), ramps
+//   grade between deck and street, bridges taper into their
+//   approaches. The car drives terrain+deck offset
+//   (hartfordSurfaceY) with guardrail clamp on elevated
+//   decks, so the viaduct is drivable and streets pass
+//   underneath. Piers/parapets/towers are generic
+//   procedural structure, not per-bridge engineering.
+// - Elevation is USGS NED 10 m bare-earth DEM (public
+//   domain), 65x65 grid over the clip (~40 m spacing;
+//   river ~-2 m game y, Main St ~+13 m, Capitol terrace
+//   ~+21 m), bilinear-interpolated; it drives terrain mesh,
+//   road ribbons and car ground height. SRTM was replaced
+//   2026-12-30: its surface model sampled downtown towers.
 // - Physics props (cones/barriers) are RigidBody-shaped TS
 //   bodies stepped here: the engine Rust rigid solver exists
 //   (v0.9.0) but sevyn-gamed has no physics frame verb yet, so
 //   props are NOT daemon-simulated. Labelled in-game.
 
 import {
+  buildingAuthoredHeight,
+  buildingModelName,
+  buildingTierForHeight,
   PHYSICS_GRAVITY,
+  STOCK_VEHICLE_SPEC,
   StreamingWorld,
   VEHICLE_FIXED_DT,
-  collideVehicleAabbs,
+  collideVehicles,
   newVehicle,
+  polygonDistance,
   raycastBox,
-  stepVehicle,
   vehicleForward,
   vehicleSpeed,
+  type CollisionPolygon,
   type MeshInstance,
   type RigidBody,
   type SceneLights,
@@ -47,8 +62,11 @@ import {
   type VehicleSpec,
 } from "@sevynos/game-engine";
 import {
-  BoxIndex,
   PAINTS,
+  PolygonIndex,
+  archCollisionPolygons,
+  rectPolygon,
+  stepAndCollide,
   SIGN_NEON_COLORS,
   applyUpgrades,
   carById,
@@ -67,15 +85,19 @@ import {
 } from "./game";
 import { HARTFORD_DATA } from "./hartford-data";
 import {
+  COUNTY_INTERIORS,
   addOffence,
   applyImpact,
   completeContract,
+  countyBuildingsNear,
   countyRibbons,
+  countyTownAt,
   courierContracts,
   damageDerate,
   damageTotal,
   laneGraph,
   nearestCountyPlace,
+  nearestCountyRoad,
   newCountySim,
   newDamage,
   newWanted,
@@ -106,7 +128,14 @@ import {
 export {
   COUNTY_ATTRIBUTION,
   COUNTY_COUNTS,
+  COUNTY_HIGHWAYS,
   COUNTY_PLACES,
+  COUNTY_TOWNS,
+  countyRaceRoute,
+  countyResidentEstimate,
+  countySpawn,
+  countyTownAt,
+  inHartfordCounty,
 } from "./county";
 
 export const HARTFORD_ATTRIBUTION: string = HARTFORD_DATA.attribution;
@@ -119,6 +148,12 @@ interface HartfordRoad {
   w: number;
   p: readonly (readonly [number, number])[];
   bridge?: boolean;
+  tunnel?: boolean;
+  ref?: string;
+  layer?: number;
+  /** Per-vertex deck offset m above terrain (generator
+   * deck_offsets solve from OSM layer/bridge tags). */
+  deck?: readonly number[];
 }
 export interface HartfordLandmark {
   n: string;
@@ -129,6 +164,47 @@ export interface HartfordLandmark {
 const ROADS = HARTFORD_DATA.roads as unknown as HartfordRoad[];
 export const HARTFORD_LANDMARKS =
   HARTFORD_DATA.landmarks as unknown as HartfordLandmark[];
+
+/** Downtown OSM road network in radar-minimap shape (Wave 7):
+ * real classes + names + polylines, metres from downtown centre.
+ * The downtown extract carries no route refs, so I-84 / I-91
+ * shields come from the county layer at county/region zoom;
+ * downtown motorways still draw as highways by class. */
+export const HARTFORD_RADAR_ROADS: {
+  cls: string;
+  name: string | null;
+  ref: null;
+  points: readonly (readonly [number, number])[];
+}[] = ROADS.map((r) => ({ cls: r.c, name: r.n, ref: null, points: r.p }));
+
+/** Real OSM business/institution POI (Wave 4): the name is
+ * baked as a fascia/blade text sign into the streaming cell at
+ * this location by generate-hartford.py. Plain text in original
+ * Sevyn styling; no logos or trade dress. */
+export interface HartfordBusiness {
+  n: string;
+  /** OSM kind, e.g. "amenity:restaurant", "shop:books". */
+  k: string;
+  x: number;
+  z: number;
+  street?: string;
+}
+export const HARTFORD_BUSINESSES = (
+  HARTFORD_DATA as unknown as { pois?: HartfordBusiness[] }
+).pois ?? [];
+
+/** Highway guide sign from OSM destination tags (I-84/I-91
+ * exits): green panel baked into the cell beside the ramp. */
+export interface HartfordGuideSign {
+  exit: string | null;
+  ref: string | null;
+  dest: string[];
+  x: number;
+  z: number;
+}
+export const HARTFORD_GUIDE_SIGNS = (
+  HARTFORD_DATA as unknown as { guides?: HartfordGuideSign[] }
+).guides ?? [];
 const CELLS = HARTFORD_DATA.cells as unknown as {
   cx: number;
   cz: number;
@@ -164,7 +240,7 @@ export function hartfordCellLod(
 }
 const CLIP = HARTFORD_DATA.clip as unknown as [number, number, number, number];
 
-/** Bilinear SRTM elevation as game y (river level = 0). */
+/** Bilinear NED elevation as game y (river ~-2 m). */
 export function hartfordGroundY(x: number, z: number): number {
   const g = HARTFORD_DATA.elevation;
   const fx = Math.min(
@@ -189,21 +265,219 @@ export function hartfordInBounds(x: number, z: number): boolean {
   return x >= CLIP[0] && z >= CLIP[1] && x <= CLIP[2] && z <= CLIP[3];
 }
 
-// Building collision AABBs [minX, minZ, maxX, maxZ] from real
-// footprints (axis-aligned approximation of the footprint).
-// Inset 12% (min 0.6 m): an axis-aligned box around a rotated
-// footprint otherwise swallows the street beside it.
-const buildingBoxes = (
-  HARTFORD_DATA.buildingBoxes as unknown as number[][]
-).map((b) => {
-  const ix = Math.max(0.6, (b[2] - b[0]) * 0.12);
-  const iz = Math.max(0.6, (b[3] - b[1]) * 0.12);
-  return [b[0] + ix, b[1] + iz, b[2] - ix, b[3] - iz] as [
-    number,
-    number,
-    number,
-    number,
-  ];
+// ------------------------------------------------------------------
+// Elevated decks (Wave 1 terrain/I-84): drivable viaduct,
+// ramps and bridges. Deck segments (offset > 0.8 m somewhere,
+// subdivided <=20 m to match the cooked ribbon) are indexed
+// on a 64 m grid. hartfordSurfaceY picks the highest surface
+// at or just above the car's current height, so the same
+// (x,z) is street underneath and deck on top, ramps climb
+// continuously, and driving off a deck edge falls.
+// ------------------------------------------------------------------
+
+export interface HartfordDeckHit {
+  /** Deck surface y (terrain + offset + ribbon lift). */
+  y: number;
+  offset: number;
+  ref: string | null;
+  cls: string;
+  /** Signed lateral distance from centreline (m). */
+  lateral: number;
+  half: number;
+  heading: number;
+  /** Closest centreline point. */
+  px: number;
+  pz: number;
+}
+
+interface DeckSeg {
+  x0: number; z0: number; x1: number; z1: number;
+  o0: number; o1: number; half: number;
+  ref: string | null; cls: string;
+}
+
+const deckGrid = new Map<string, DeckSeg[]>();
+let deckElevatedKm = 0;
+let deckMaxOffset = 0;
+for (const road of ROADS) {
+  if (!road.deck || road.tunnel) continue;
+  const half = Math.max(road.w, 2) / 2;
+  for (let i = 0; i < road.p.length - 1; i++) {
+    const [x0, z0] = road.p[i];
+    const [x1, z1] = road.p[i + 1];
+    const o0 = road.deck[i] ?? 0;
+    const o1 = road.deck[i + 1] ?? 0;
+    deckMaxOffset = Math.max(deckMaxOffset, o0, o1);
+    const ln = Math.hypot(x1 - x0, z1 - z0);
+    if (ln < 0.5 || Math.max(o0, o1) <= 0.8) continue;
+    if (Math.max(o0, o1) > 2.2) deckElevatedKm += ln / 1000;
+    const nsub = Math.max(1, Math.ceil(ln / 20));
+    for (let sub = 0; sub < nsub; sub++) {
+      const ta = sub / nsub;
+      const tb = (sub + 1) / nsub;
+      const seg: DeckSeg = {
+        x0: x0 + (x1 - x0) * ta, z0: z0 + (z1 - z0) * ta,
+        x1: x0 + (x1 - x0) * tb, z1: z0 + (z1 - z0) * tb,
+        o0: o0 + (o1 - o0) * ta, o1: o0 + (o1 - o0) * tb,
+        half, ref: road.ref ?? null, cls: road.c,
+      };
+      const gx0 = Math.floor((Math.min(seg.x0, seg.x1) - half) / 64);
+      const gx1 = Math.floor((Math.max(seg.x0, seg.x1) + half) / 64);
+      const gz0 = Math.floor((Math.min(seg.z0, seg.z1) - half) / 64);
+      const gz1 = Math.floor((Math.max(seg.z0, seg.z1) + half) / 64);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const key = gx + "," + gz;
+          const list = deckGrid.get(key) ?? [];
+          list.push(seg);
+          deckGrid.set(key, list);
+        }
+      }
+    }
+  }
+}
+
+export const HARTFORD_DECK_STATS = {
+  elevatedKm: Math.round(deckElevatedKm * 100) / 100,
+  maxOffsetM: Math.round(deckMaxOffset * 10) / 10,
+};
+
+/** All deck surfaces at (x,z) not above refY + step-up
+ * tolerance (1.1 m: ramps/curbs climb and the suspension
+ * dip at a parapet edge does not lose the deck; a 6.6 m
+ * viaduct overhead still does not teleport the car up),
+ * highest first. */
+export function hartfordDeckHits(
+  x: number,
+  z: number,
+  refY: number = Infinity,
+  margin = 0.4,
+): HartfordDeckHit[] {
+  const list = deckGrid.get(
+    Math.floor(x / 64) + "," + Math.floor(z / 64),
+  );
+  if (!list) return [];
+  const hits: HartfordDeckHit[] = [];
+  for (const seg of list) {
+    const dx = seg.x1 - seg.x0;
+    const dz = seg.z1 - seg.z0;
+    const lenSq = dx * dx + dz * dz;
+    if (lenSq < 0.25) continue;
+    const tRaw = ((x - seg.x0) * dx + (z - seg.z0) * dz) / lenSq;
+    if (tRaw < -0.05 || tRaw > 1.05) continue;
+    const t = Math.min(1, Math.max(0, tRaw));
+    const px = seg.x0 + dx * t;
+    const pz = seg.z0 + dz * t;
+    const ln = Math.sqrt(lenSq);
+    // Lateral from the unclamped projection: true distance
+    // to the centreline even past a segment endpoint.
+    const lateral =
+      ((x - (seg.x0 + dx * tRaw)) * -dz +
+        (z - (seg.z0 + dz * tRaw)) * dx) / ln;
+    if (Math.abs(lateral) > seg.half + margin) continue;
+    const offset = seg.o0 + (seg.o1 - seg.o0) * t;
+    const y = hartfordGroundY(px, pz) + offset + 0.06;
+    if (y > refY + 1.1) continue;
+    hits.push({
+      y, offset, ref: seg.ref, cls: seg.cls, lateral,
+      half: seg.half, heading: Math.atan2(dx, dz), px, pz,
+    });
+  }
+  hits.sort((a, b) => b.y - a.y);
+  return hits;
+}
+
+export function hartfordDeckY(
+  x: number,
+  z: number,
+  refY: number = Infinity,
+): HartfordDeckHit | null {
+  return hartfordDeckHits(x, z, refY)[0] ?? null;
+}
+
+/** Drivable surface y at (x,z) for a car whose base is at
+ * refY: terrain, or deck when on/above it. */
+export function hartfordSurfaceY(
+  x: number,
+  z: number,
+  refY: number = Infinity,
+): number {
+  const ground = hartfordGroundY(x, z);
+  const deck = hartfordDeckY(x, z, refY);
+  return deck ? Math.max(ground, deck.y) : ground;
+}
+
+/** Guardrail: on an elevated deck (offset > 2.2) with no
+ * adjoining deck surface under the car (merge gore), clamp
+ * lateral position to the parapet line and kill outward
+ * velocity. Returns impact strength. */
+export function applyHartfordGuardrail(state: HartfordState): number {
+  const v = state.vehicle;
+  const baseY = v.y - 0.42;
+  const hits = hartfordDeckHits(v.x, v.z, baseY + 0.55, 3).filter(
+    (h) => h.offset > 2.2 && Math.abs(baseY - h.y) <= 1.2,
+  );
+  if (hits.length === 0) return 0;
+  // Covered by some deck within its parapets: free to drive
+  // (includes crossing between merging decks).
+  if (hits.some((h) => Math.abs(h.lateral) <= h.half - 0.85)) {
+    return 0;
+  }
+  const hit = hits.reduce((a, b) =>
+    Math.abs(a.lateral) - a.half < Math.abs(b.lateral) - b.half ? a : b,
+  );
+  const limit = hit.half - 0.85;
+  const ox = v.x - hit.px;
+  const oz = v.z - hit.pz;
+  const dist = Math.hypot(ox, oz) || 1;
+  const nx = ox / dist;
+  const nz = oz / dist;
+  const outward = v.vx * nx + v.vz * nz;
+  v.x = hit.px + nx * limit;
+  v.z = hit.pz + nz * limit;
+  if (outward > 0) {
+    v.vx -= nx * outward;
+    v.vz -= nz * outward;
+  }
+  return Math.min(Math.abs(outward) * 0.6, 6);
+}
+
+// Building footprints. Collision uses the exact OSM polygon
+// outline (buildingPolys, exported by the cook): the old
+// axis-aligned box around a rotated footprint swallowed the
+// street beside it (invisible walls — ~460 m of primary/
+// secondary/tertiary/residential centreline sat inside a
+// collider), and the 12% inset meant to compensate let the
+// car drive up to 27 m into the largest facades before
+// contact. The polygon is the wall the player sees, at both
+// LODs (LOD1 massing keeps the same footprint).
+const buildingBoxes = HARTFORD_DATA.buildingBoxes as unknown as number[][];
+const buildingPolys = (
+  HARTFORD_DATA.buildingPolys as unknown as number[][][]
+).map((poly) => poly.map(([x, z]) => [x, z] as [number, number]));
+const buildingIndex = new PolygonIndex(buildingPolys, 64);
+
+/** Distance to the nearest building footprint (negative
+ * inside). Placement clearance for parked cars/lamps. */
+function buildingClearance(x: number, z: number): number {
+  let best = Infinity;
+  for (const poly of buildingIndex.near(x, z)) {
+    best = Math.min(best, polygonDistance(x, z, poly));
+  }
+  return best;
+}
+
+/** Building roofline (absolute game y) per footprint polygon,
+ * aligned with buildingBoxes b[4] heights: on the viaduct the
+ * car passes over low blocks (no collision above the roof)
+ * but still hits towers beside the deck (Wave 1 + Wave 2). */
+const buildingRoofY = new Map<CollisionPolygon, number>();
+buildingPolys.forEach((poly, i) => {
+  const b = buildingBoxes[i];
+  if (!b) return;
+  const cx = (b[0] + b[2]) / 2;
+  const cz = (b[1] + b[3]) / 2;
+  buildingRoofY.set(poly, hartfordGroundY(cx, cz) + (b[4] ?? 30));
 });
 
 // Parked cars (scene leap, 2026-12-29): deterministic curb
@@ -227,13 +501,28 @@ function computeParkedCars(): HartfordParkedCar[] {
   const out: HartfordParkedCar[] = [];
   const hash = (a: number, b: number): number =>
     Math.abs(Math.sin(a * 127.1 + b * 311.7) * 43758.5453) % 1;
+  // Exact footprint clearance: the parked body (2.3 m along,
+  // 1.05 m across) must clear the facade, not just its AABB.
   const inBuilding = (x: number, z: number): boolean =>
-    buildingBoxes.some(
-      (b) => x > b[0] - 1.5 && x < b[2] + 1.5 && z > b[1] - 1.5 && z < b[3] + 1.5,
-    );
+    buildingClearance(x, z) < 1.35;
+  // Overlapping OSM ways (divided streets, junction stubs)
+  // used to stack parked cars on each other; keep one car
+  // per ~4.6 m of curb.
+  const occupied = new Set<string>();
+  const tooClose = (x: number, z: number): boolean => {
+    const gx = Math.floor(x / 4.6);
+    const gz = Math.floor(z / 4.6);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (occupied.has(gx + dx + "," + (gz + dz))) return true;
+      }
+    }
+    return false;
+  };
   for (const road of ROADS) {
     if (
       road.bridge ||
+      (road.deck && Math.max(...road.deck) > 1) ||
       !["primary", "secondary", "tertiary", "residential"].includes(road.c)
     ) {
       continue;
@@ -259,7 +548,12 @@ function computeParkedCars(): HartfordParkedCar[] {
           const side = h < 0.17 ? 1 : -1;
           const px = mx + ux * (half - 1.15) * side;
           const pz = mz + uz * (half - 1.15) * side;
-          if (hartfordInBounds(px, pz) && !inBuilding(px, pz)) {
+          if (
+            hartfordInBounds(px, pz) &&
+            !inBuilding(px, pz) &&
+            !tooClose(px, pz)
+          ) {
+            occupied.add(Math.floor(px / 4.6) + "," + Math.floor(pz / 4.6));
             const heading =
               Math.atan2(dx, dz) + (side > 0 ? 0 : Math.PI);
             out.push({
@@ -297,19 +591,22 @@ export interface HartfordLamp {
   x: number;
   z: number;
   heading: number;
+  /** Base y: terrain on streets, deck surface on viaduct. */
+  y: number;
 }
 
 function computeStreetlamps(): HartfordLamp[] {
   const out: HartfordLamp[] = [];
   const seen = new Set<string>();
   const inBuilding = (x: number, z: number): boolean =>
-    buildingBoxes.some(
-      (b) => x > b[0] - 0.5 && x < b[2] + 0.5 && z > b[1] - 0.5 && z < b[3] + 0.5,
-    );
+    buildingClearance(x, z) < 0.5;
   for (const road of ROADS) {
+    const deckMax = road.deck ? Math.max(...road.deck) : 0;
+    const elevatedRoad = deckMax > 2.2 && !road.tunnel;
     if (
-      road.bridge ||
-      !["primary", "secondary", "trunk"].includes(road.c)
+      !elevatedRoad &&
+      (road.bridge ||
+        !["primary", "secondary", "trunk"].includes(road.c))
     ) {
       continue;
     }
@@ -334,16 +631,21 @@ function computeStreetlamps(): HartfordLamp[] {
         const px = cx + ux * (half + 1.1) * side;
         const pz = cz + uz * (half + 1.1) * side;
         const key = Math.round(px / 14) + "," + Math.round(pz / 14);
+        const offset = road.deck
+          ? (road.deck[i] ?? 0) +
+            ((road.deck[i + 1] ?? 0) - (road.deck[i] ?? 0)) * t
+          : 0;
         if (
           !seen.has(key) &&
           hartfordInBounds(px, pz) &&
-          !inBuilding(px, pz)
+          (offset > 2.2 || !inBuilding(px, pz))
         ) {
           seen.add(key);
           out.push({
             x: px,
             z: pz,
             heading: Math.atan2(cx - px, cz - pz),
+            y: hartfordGroundY(cx, cz) + offset,
           });
         }
         d += 38;
@@ -366,26 +668,77 @@ export const HARTFORD_COMMERCIAL_FRONTAGE: { x: number; z: number }[] =
     .map((b) => ({ x: (b[0] + b[2]) / 2, z: (b[1] + b[3]) / 2 }))
     .filter((c) => poolHash(c.x, c.z) < 0.4);
 
-const boxIndex = new BoxIndex([
-  ...buildingBoxes,
-  ...HARTFORD_PARKED_CARS.map((p) => {
-    const hx = Math.abs(Math.sin(p.heading)) * 2.3 + Math.abs(Math.cos(p.heading)) * 1.05;
-    const hz = Math.abs(Math.cos(p.heading)) * 2.3 + Math.abs(Math.sin(p.heading)) * 1.05;
-    return [p.x - hx, p.z - hz, p.x + hx, p.z + hz] as [
-      number,
-      number,
-      number,
-      number,
-    ];
-  }),
-]);
+// Every solid in Hartford as footprint polygons:
+// - building outlines (exact OSM polygons, both LODs),
+// - parked cars as rotated rects (the old AABB corners stuck
+//   out past the body on diagonal streets = invisible hits),
+// - cook-baked ground solids (trees, lamps, hydrants, bins,
+//   sign posts, bridge piers/towers, canopy posts, Memorial
+//   Arch legs) exported by generate-hartford.py as
+//   [x, z, radius, topY] circles — LOD0-only meshes, but the
+//   cell upgrades to LOD0 at 380 m, long before contact
+//   range. topY gates collision by height: deck driving
+//   does not hit piers/street props below the viaduct.
+// - interior arch legs (mesh streams in within 700 m).
+const cookColliderTopY = new Map<CollisionPolygon, number>();
+const cookColliders = (
+  HARTFORD_DATA.colliders as unknown as number[][]
+).map(([x, z, r, topY]) => {
+  const poly: [number, number][] = [];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    poly.push([x + Math.cos(a) * r, z + Math.sin(a) * r]);
+  }
+  if (topY !== undefined) cookColliderTopY.set(poly, topY);
+  return poly;
+});
+const polyIndex = new PolygonIndex(
+  [
+    ...buildingPolys,
+    ...HARTFORD_PARKED_CARS.map((p) =>
+      rectPolygon(p.x, p.z, p.heading, 1.05, 2.3),
+    ),
+    ...cookColliders,
+    ...COUNTY_INTERIORS.flatMap((it) =>
+      archCollisionPolygons(it.x, it.z, 0),
+    ),
+  ],
+  48,
+);
 
-/** Nearest drivable road point + heading (spawn / reset / HUD). */
+/** Collision polygons near a point (tests + drive harness). */
+export function hartfordPolygonsNear(
+  x: number,
+  z: number,
+): CollisionPolygon[] {
+  return polyIndex.near(x, z);
+}
+export const HARTFORD_BUILDING_POLYS: CollisionPolygon[] = buildingPolys;
+export const HARTFORD_COOK_COLLIDERS: number =
+  (HARTFORD_DATA.colliders as unknown as number[][]).length;
+/** Cook collider centres [x, z, radius, topY] (tests/harness cause
+ * classification: every hit must have a visible solid). */
+export const HARTFORD_COOK_COLLIDER_POINTS: number[][] =
+  HARTFORD_DATA.colliders as unknown as number[][];
+
+/** Nearest drivable road point + heading (spawn / reset /
+ * HUD). With refY (car base height), vertical separation
+ * penalises the score so reset/HUD pick the street under
+ * the viaduct or the deck on top, whichever the car is on. */
 export function nearestHartfordRoad(
   x: number,
   z: number,
-): { x: number; z: number; heading: number; name: string | null; dist: number } {
-  let best = { x, z, heading: 0, name: null as string | null, dist: Infinity };
+  refY?: number,
+): {
+  x: number; z: number; heading: number; name: string | null;
+  dist: number; ref: string | null; deckY: number; elevated: boolean;
+} {
+  let best = {
+    x, z, heading: 0, name: null as string | null, dist: Infinity,
+    ref: null as string | null, deckY: hartfordGroundY(x, z),
+    elevated: false,
+  };
+  let bestScore = Infinity;
   for (const road of ROADS) {
     const pts = road.p;
     for (let i = 0; i < pts.length - 1; i++) {
@@ -402,18 +755,45 @@ export function nearestHartfordRoad(
       const px = x0 + dx * t;
       const pz = z0 + dz * t;
       const dist = Math.hypot(x - px, z - pz);
-      if (dist < best.dist) {
+      const offset = road.deck
+        ? (road.deck[i] ?? 0) +
+          ((road.deck[i + 1] ?? 0) - (road.deck[i] ?? 0)) * t
+        : 0;
+      const deckY = hartfordGroundY(px, pz) + offset + 0.06;
+      const score =
+        dist + (refY !== undefined ? Math.abs(deckY - refY) * 1.5 : 0);
+      if (score < bestScore) {
+        bestScore = score;
         best = {
           x: px,
           z: pz,
           heading: Math.atan2(dx, dz),
           name: road.n,
           dist,
+          ref: road.ref ?? null,
+          deckY,
+          elevated: offset > 2.2,
         };
       }
     }
   }
   return best;
+}
+
+export function nearestHartfordBusiness(
+  x: number,
+  z: number,
+): { business: HartfordBusiness; dist: number } | null {
+  let best: HartfordBusiness | null = null;
+  let bestDist = Infinity;
+  for (const b of HARTFORD_BUSINESSES) {
+    const d = Math.hypot(b.x - x, b.z - z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = b;
+    }
+  }
+  return best ? { business: best, dist: bestDist } : null;
 }
 
 export function nearestHartfordLandmark(
@@ -532,11 +912,24 @@ function stepProps(props: HartfordProp[], vehicle: Vehicle, dt: number): void {
     const b = prop.body;
     const radius =
       b.collider.shape.kind === "sphere" ? b.collider.shape.radius : 0.5;
-    // Car contact: sphere vs car centre, impulse along normal.
-    const dx = b.position.x - vehicle.x;
-    const dz = b.position.z - vehicle.z;
-    const dist = Math.hypot(dx, dz);
-    const reach = radius + 1.55;
+    // Car contact: sphere vs the two footprint circles (the
+    // old centre-distance reach fired ~0.5 m before the body
+    // arrived, so cones jumped away from a passing flank).
+    const [pfx, pfz] = vehicleForward(vehicle);
+    let dx = b.position.x - vehicle.x;
+    let dz = b.position.z - vehicle.z;
+    let dist = Math.hypot(dx, dz);
+    for (const side of [-1, 1]) {
+      const cx = vehicle.x + pfx * 1.25 * side;
+      const cz = vehicle.z + pfz * 1.25 * side;
+      const d = Math.hypot(b.position.x - cx, b.position.z - cz);
+      if (d < dist) {
+        dist = d;
+        dx = b.position.x - cx;
+        dz = b.position.z - cz;
+      }
+    }
+    const reach = radius + 0.98;
     if (dist < reach && dist > 1e-6) {
       const nx = dx / dist;
       const nz = dz / dist;
@@ -548,8 +941,8 @@ function stepProps(props: HartfordProp[], vehicle: Vehicle, dt: number): void {
       b.angularVelocity.x = nz * push * 1.4;
       b.angularVelocity.z = -nx * push * 1.4;
       b.sleeping = false;
-      b.position.x = vehicle.x + nx * reach;
-      b.position.z = vehicle.z + nz * reach;
+      b.position.x += nx * (reach - dist);
+      b.position.z += nz * (reach - dist);
     }
     if (b.sleeping) continue;
     b.velocity.y += PHYSICS_GRAVITY.y * dt;
@@ -583,20 +976,21 @@ function stepProps(props: HartfordProp[], vehicle: Vehicle, dt: number): void {
         b.sleeping = true;
       }
     }
-    // Building AABB push-out (props do not enter buildings).
-    for (const [minX, minZ, maxX, maxZ] of boxIndex.near(
-      b.position.x,
-      b.position.z,
-    )) {
-      const nearX = Math.min(Math.max(b.position.x, minX), maxX);
-      const nearZ = Math.min(Math.max(b.position.z, minZ), maxZ);
-      const ox = b.position.x - nearX;
-      const oz = b.position.z - nearZ;
-      const od = Math.hypot(ox, oz);
-      if (od > 1e-6 && od < radius) {
-        b.position.x = nearX + (ox / od) * radius;
-        b.position.z = nearZ + (oz / od) * radius;
-      }
+    // Footprint push-out (props do not enter buildings or
+    // parked cars): eject along the nearest outline point.
+    for (const poly of polyIndex.near(b.position.x, b.position.z)) {
+      const d = polygonDistance(b.position.x, b.position.z, poly);
+      if (d >= radius) continue;
+      // Gradient of the distance field points outward.
+      const e = 0.05;
+      const gx =
+        polygonDistance(b.position.x + e, b.position.z, poly) - d;
+      const gz =
+        polygonDistance(b.position.x, b.position.z + e, poly) - d;
+      const gl = Math.hypot(gx, gz);
+      if (gl < 1e-6) continue;
+      b.position.x += (gx / gl) * (radius - d);
+      b.position.z += (gz / gl) * (radius - d);
     }
   }
 }
@@ -708,6 +1102,33 @@ export function createHartford(career: Career): HartfordState {
   return state;
 }
 
+/** Collision AABBs for inner-town buildings near the player,
+ * cached per 32 m cell (footprint bbox inset like downtown). */
+const countyBoxCache: { key: string; boxes: [number, number, number, number][] } = {
+  key: "",
+  boxes: [],
+};
+function countyBuildingBoxes(
+  x: number,
+  z: number,
+): [number, number, number, number][] {
+  const key = Math.floor(x / 32) + "," + Math.floor(z / 32);
+  if (key === countyBoxCache.key) return countyBoxCache.boxes;
+  const boxes = countyBuildingsNear(x, z, 90, 96).map((b) => {
+    const ix = Math.max(0.6, b.w * 0.12);
+    const iz = Math.max(0.6, b.d * 0.12);
+    return [
+      b.x - b.w / 2 + ix,
+      b.z - b.d / 2 + iz,
+      b.x + b.w / 2 - ix,
+      b.z + b.d / 2 - iz,
+    ] as [number, number, number, number];
+  });
+  countyBoxCache.key = key;
+  countyBoxCache.boxes = boxes;
+  return boxes;
+}
+
 function updateStreaming(state: HartfordState): boolean {
   const v = state.vehicle;
   const update = state.streaming.update(
@@ -765,18 +1186,32 @@ export function stepHartford(
   state.time += dt;
   while (state.accumulator >= VEHICLE_FIXED_DT) {
     state.accumulator -= VEHICLE_FIXED_DT;
-    stepVehicle(
+    const baseY = state.vehicle.y - 0.42;
+    // Wave 1+2+3 integration: subdivided polygon collision
+    // (stepAndCollide) on the deck-aware surface; building
+    // polygons only collide below their roofline so the
+    // viaduct passes over low blocks; county suburb building
+    // boxes stay live outside downtown; guardrail clamps the
+    // car at the parapet on elevated decks.
+    const hit = stepAndCollide(
       state.vehicle,
       state.spec,
       input,
-      hartfordGroundY,
+      (gx, gz) => hartfordSurfaceY(gx, gz, baseY),
       VEHICLE_FIXED_DT,
+      (x, z) => countyBuildingBoxes(x, z),
+      (x, z) => {
+        const carBase = state.vehicle.y - 0.42;
+        return polyIndex.near(x, z).filter((poly) => {
+          const roof = buildingRoofY.get(poly);
+          if (roof !== undefined) return carBase < roof - 0.3;
+          const top = cookColliderTopY.get(poly);
+          if (top !== undefined) return carBase < top - 0.3;
+          return true;
+        });
+      },
     );
-    const hit = collideVehicleAabbs(
-      state.vehicle,
-      state.spec,
-      boxIndex.near(state.vehicle.x, state.vehicle.z),
-    );
+    out.impact = Math.max(out.impact, applyHartfordGuardrail(state));
     out.impact = Math.max(out.impact, hit.strength);
     stepProps(state.props, state.vehicle, VEHICLE_FIXED_DT);
   }
@@ -794,13 +1229,70 @@ export function stepHartford(
   }
   state.interior = inside;
   stepCountyLayer(state, dt, out, horn);
+  out.impact = Math.max(out.impact, collideCountyCars(state));
+  // 256 m subcell: suburb building/ribbon instance sets are
+  // radius-capped, so rebuild as the player crosses subcells
+  // (instance list only; shared model geometry stays resident).
   const cell =
-    Math.floor(state.vehicle.x / 1024) + "," + Math.floor(state.vehicle.z / 1024);
+    Math.floor(state.vehicle.x / 256) + "," + Math.floor(state.vehicle.z / 256);
   if (cell !== state.lastCountyCell) {
     state.lastCountyCell = cell;
     out.streamingChanged = true;
   }
   return out;
+}
+
+/** Player contact with county traffic, pursuers and roadblock
+ * cars. These rendered as solid cars but had no collision at
+ * all (drive-through roadblocks). Scratch vehicles carry the
+ * agent pose/velocity through the two-circle resolver; the
+ * push/speed change writes back to the agent. Pedestrians
+ * stay non-solid by design (they flee; near-miss offence
+ * already covers the scare). */
+function collideCountyCars(state: HartfordState): number {
+  const v = state.vehicle;
+  let strongest = 0;
+  const contact = (
+    x: number,
+    z: number,
+    heading: number,
+    speed: number,
+    writeBack: (nx: number, nz: number, nspeed: number) => void,
+  ): void => {
+    if (Math.hypot(x - v.x, z - v.z) > 9) return;
+    const other = newVehicle(x, z, heading, STOCK_VEHICLE_SPEC);
+    other.vx = Math.sin(heading) * speed;
+    other.vz = Math.cos(heading) * speed;
+    const hit = collideVehicles(v, state.spec, other, STOCK_VEHICLE_SPEC);
+    if (hit.strength > strongest) strongest = hit.strength;
+    const nspeed = Math.max(
+      0,
+      other.vx * Math.sin(heading) + other.vz * Math.cos(heading),
+    );
+    writeBack(other.x, other.z, nspeed);
+  };
+  for (const agent of state.county.traffic) {
+    contact(agent.x, agent.z, agent.heading, agent.speed, (nx, nz, ns) => {
+      const ds =
+        (nx - agent.x) * Math.sin(agent.heading) +
+        (nz - agent.z) * Math.cos(agent.heading);
+      agent.s = Math.max(0, agent.s + ds);
+      agent.x = nx;
+      agent.z = nz;
+      agent.speed = ns;
+    });
+  }
+  for (const p of state.pursuers) {
+    contact(p.x, p.z, p.heading, p.speed, (nx, nz, ns) => {
+      p.x = nx;
+      p.z = nz;
+      p.speed = ns;
+    });
+  }
+  for (const car of state.roadblock.cars) {
+    contact(car.x, car.z, car.heading, 0, () => {});
+  }
+  return strongest;
 }
 
 /** County sim step: traffic/peds/signals, wanted offences from
@@ -878,7 +1370,19 @@ function stepCountyLayer(
     });
   }
   state.pursuers.length = Math.min(state.pursuers.length, want);
-  state.roadblock = roadblockPlan(state.wanted.level, v);
+  // Plant the roadblock once: replanning every frame kept it
+  // forever 95 m ahead (unreachable, and its cars teleported
+  // with the player). Replant only when the wanted level
+  // drops it or the player has passed well beyond it.
+  const rb = state.roadblock;
+  const rbCentre = rb.cars[1];
+  if (
+    state.wanted.level < 3 ||
+    !rbCentre ||
+    Math.hypot(rbCentre.x - v.x, rbCentre.z - v.z) > 160
+  ) {
+    state.roadblock = roadblockPlan(state.wanted.level, v);
+  }
   state.spikeCooldown = Math.max(0, state.spikeCooldown - dt);
   const spike = spikeHit(state.roadblock, v.x, v.z, speed);
   if (spike > 0 && state.spikeCooldown <= 0) {
@@ -964,6 +1468,7 @@ export function acceptCountyContract(state: HartfordState): string {
 }
 
 export function countyHudLabel(state: HartfordState): string {
+  const town = countyTownAt(state.vehicle.x, state.vehicle.z);
   const place = nearestCountyPlace(state.vehicle.x, state.vehicle.z);
   const stars = "★".repeat(state.wanted.level) + "☆".repeat(5 - state.wanted.level);
   const dmg = Math.round(damageTotal(state.damage) * 100);
@@ -971,7 +1476,7 @@ export function countyHudLabel(state: HartfordState): string {
     ? ` · → ${state.contract.to} ${(Math.hypot(state.vehicle.x - state.contract.toX, state.vehicle.z - state.contract.toZ) / 1000).toFixed(1)}km`
     : " · C = courier contract";
   return (
-    `County: ${place ? place.place.n + " " + (place.dist / 1000).toFixed(1) + "km" : "—"}` +
+    `County: ${town ? town.n + (town.tier === "outer" ? " (outer tier)" : "") : place ? place.place.n + " " + (place.dist / 1000).toFixed(1) + "km" : "outside county"}` +
     ` · wanted ${stars}` +
     (state.wanted.bust > 0.02 ? ` bust ${Math.round(state.wanted.bust * 100)}%` : "") +
     ` · damage ${dmg}%` +
@@ -1037,7 +1542,7 @@ export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
     });
   }
   for (const p of state.pursuers) {
-    const gy = groundY(p.x, p.z);
+    const gy = hartfordSurfaceY(p.x, p.z, state.vehicle.y - 0.42);
     out.push({
       model: modelPath("car-sedan.glb"),
       pos: [p.x, gy, p.z],
@@ -1049,7 +1554,7 @@ export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
     pushWheels(out, p.x, gy, p.z, p.heading, 0, 1);
   }
   for (const car of state.roadblock.cars) {
-    const gy = groundY(car.x, car.z);
+    const gy = hartfordSurfaceY(car.x, car.z, state.vehicle.y - 0.42);
     out.push({
       model: modelPath("car-sedan.glb"),
       pos: [car.x, gy, car.z],
@@ -1074,10 +1579,21 @@ export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
   return out;
 }
 
-/** Reset to the nearest real road, aligned with it (R key). */
+/** Reset to the nearest real road, aligned with it (R key).
+ * Downtown uses the detailed road set; anywhere else in the
+ * county it snaps to the nearest county surface street (it
+ * used to teleport suburb drivers back downtown). */
 export function resetHartfordToRoad(state: HartfordState): void {
   const v = state.vehicle;
-  const road = nearestHartfordRoad(v.x, v.z);
+  // Downtown: vertical-aware (street under vs deck on top).
+  // County: nearest suburb surface street (never teleports
+  // a suburb driver back downtown).
+  const road = hartfordInBounds(v.x, v.z)
+    ? nearestHartfordRoad(v.x, v.z, v.y - 0.42)
+    : (nearestCountyRoad(laneGraph(), v.x, v.z) ??
+      nearestHartfordRoad(v.x, v.z, v.y - 0.42));
+  const surfaceY =
+    "deckY" in road ? road.deckY : hartfordGroundY(road.x, road.z);
   v.x = road.x;
   v.z = road.z;
   // Keep the closer of the two road directions.
@@ -1087,8 +1603,8 @@ export function resetHartfordToRoad(state: HartfordState): void {
   v.vx = 0;
   v.vz = 0;
   v.vy = 0;
-  v.y = hartfordGroundY(v.x, v.z) + 0.42;
-  v.prevGroundY = hartfordGroundY(v.x, v.z);
+  v.y = surfaceY + 0.42;
+  v.prevGroundY = surfaceY;
   v.grounded = true;
   updateStreaming(state);
 }
@@ -1120,6 +1636,41 @@ export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
       castShadow: false,
     });
   }
+  // Inner-town building massing (wave 3): real OSM footprints
+  // outside the downtown clip, instanced shared archetypes,
+  // nearest-capped by countyBuildingsNear (LOD radius 750 m).
+  // Axis-aligned to the footprint bbox; facade variant is a
+  // seeded hash offset by building class.
+  for (const b of countyBuildingsNear(
+    state.vehicle.x,
+    state.vehicle.z,
+  )) {
+    const tier = buildingTierForHeight(b.h);
+    const clsOffset =
+      b.cls === "commercial" ? 2 : b.cls === "industrial" ? 4
+      : b.cls === "civic" ? 3 : b.cls === "apartments" ? 1 : 0;
+    const variant =
+      (clsOffset +
+        Math.floor(
+          (Math.abs(Math.sin(b.x * 12.9898 + b.z * 78.233) * 43758.5453) % 1) *
+            3,
+        )) %
+      6;
+    out.push({
+      model: modelPath(buildingModelName(variant, tier)),
+      pos: [b.x, hartfordGroundY(b.x, b.z), b.z],
+      rotY:
+        Math.abs(Math.sin(b.x * 3.7 + b.z * 9.1) * 43758.5453) % 1 > 0.5
+          ? Math.PI
+          : 0,
+      scale3: [
+        Math.max(b.w, 4) / 24,
+        b.h / buildingAuthoredHeight(tier),
+        Math.max(b.d, 4) / 24,
+      ],
+      castShadow: b.dist <= 110,
+    });
+  }
   for (const cell of CELLS) {
     const cellKey = cell.cx + "," + cell.cz;
     if (!resident.has(cellKey)) continue;
@@ -1131,7 +1682,7 @@ export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
     });
   }
   // Parked cars near the player (body + wheels, LOD by
-  // distance; collision merged into boxIndex at module load).
+  // distance; collision merged into polyIndex at module load).
   for (const p of HARTFORD_PARKED_CARS) {
     const dist = Math.hypot(p.x - state.vehicle.x, p.z - state.vehicle.z);
     if (dist > 150) continue;
@@ -1321,7 +1872,7 @@ export function hartfordLights(
     shadow,
   });
   const lampSpots = cache.lamps.map((lamp, i) => ({
-    pos: [lamp.x, hartfordGroundY(lamp.x, lamp.z) + 6.3, lamp.z] as [
+    pos: [lamp.x, lamp.y + 6.3, lamp.z] as [
       number,
       number,
       number,

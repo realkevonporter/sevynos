@@ -465,6 +465,11 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   vehicle.vz = 24;
   assert.ok(game.sprayQuads(vehicle, 1280, 720, 1.0, 1).length > 10);
   assert.equal(game.sprayQuads(vehicle, 1280, 720, 1.0, 0).length, 0);
+  // Wave 6 splash rings: tier-capped, ground-biased, fading.
+  assert.equal(game.splashQuads(1280, 720, 1.0, 1).length, 55);
+  assert.equal(game.splashQuads(1280, 720, 1.0, 2).length, 90);
+  assert.equal(game.splashQuads(1280, 720, 1.0, 0).length, 0);
+  assert.ok(game.splashQuads(1280, 720, 1.0, 2).every((q) => q.y > 720 * 0.55 && q.w > q.h));
   // Career default is wet quality on; old saves backfill it.
   assert.equal(game.newCareer().wetQuality, 1);
 });
@@ -558,8 +563,8 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.12.0");
-  assert.equal(game.ENGINE_VERSION, "0.27.0");
+  assert.equal(game.GAME_VERSION, "1.13.0");
+  assert.equal(game.ENGINE_VERSION, "0.28.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -854,7 +859,7 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
 });
 
 check("engine v0.12 knobs: every tier real, monotone cost", () => {
-  assert.equal(game.ENGINE_VERSION, "0.27.0");
+  assert.equal(game.ENGINE_VERSION, "0.28.0");
   const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
   for (const k of tiers) {
     assert.equal(k.clustered, true);
@@ -971,11 +976,141 @@ check("hartford: real OSM data, attribution, landmarks", () => {
   assert.ok(hartford.HARTFORD_LANDMARKS.length >= 160);
 });
 
-check("hartford: elevation is real SRTM shape (river low, Capitol high)", () => {
+check("hartford: real OSM businesses + highway guide signs", () => {
+  const biz = hartford.HARTFORD_BUSINESSES;
+  assert.ok(biz.length >= 180, `businesses ${biz.length}`);
+  const names = biz.map((b) => b.n);
+  // Real downtown Hartford POIs from OSM name tags.
+  for (const name of ["Dunkin'", "Barnes & Noble", "The Capital Grille",
+                      "Hartford Stage", "CVS Pharmacy"]) {
+    assert.ok(names.includes(name), name);
+  }
+  for (const b of biz) {
+    assert.ok(b.k.includes(":"), b.k);
+    assert.ok(Number.isFinite(b.x) && Number.isFinite(b.z));
+  }
+  const near = hartford.nearestHartfordBusiness(0, 0);
+  assert.ok(near && near.dist < 400, `nearest business ${near && near.dist}`);
+  const guides = hartford.HARTFORD_GUIDE_SIGNS;
+  assert.ok(guides.length >= 40, `guide signs ${guides.length}`);
+  const dests = guides.flatMap((g) => g.dest);
+  for (const dest of ["Boston", "Waterbury", "Springfield",
+                      "New Haven", "Downtown Hartford"]) {
+    assert.ok(dests.includes(dest), dest);
+  }
+  assert.ok(guides.some((g) => g.exit === "30" &&
+    (g.ref || "").includes("I 84")), "exit 30 I-84 guide");
+  assert.ok(guides.some((g) => (g.ref || "").includes("I 91")),
+    "I-91 guide");
+  assert.ok(hartford.HARTFORD_COUNTS.pois >= 200);
+  assert.ok(hartford.HARTFORD_COUNTS.guides >= 50);
+});
+
+check("hartford: elevation is real NED shape (river low, Capitol high)", () => {
   const river = hartford.hartfordGroundY(650, 60); // Connecticut River
   const capitol = hartford.hartfordGroundY(-739, 185);
   assert.ok(river < 8, `river y ${river}`);
   assert.ok(capitol > river + 6, `capitol ${capitol} vs river ${river}`);
+});
+
+check("hartford: I-84/I-91 viaduct deck separation + drivable", () => {
+  assert.ok(hartford.HARTFORD_DECK_STATS.elevatedKm > 10,
+    `elevated ${hartford.HARTFORD_DECK_STATS.elevatedKm} km`);
+  assert.ok(hartford.HARTFORD_DECK_STATS.maxOffsetM > 10);
+  // Find an I-84 deck point by scanning the deck index.
+  let hit = null;
+  for (let x = -900; x < 900 && !hit; x += 15) {
+    for (let z = -700; z < 700; z += 15) {
+      const h = hartford.hartfordDeckY(x, z);
+      if (h && h.ref && h.ref.startsWith("I 84") && h.offset > 5.5 &&
+          Math.abs(h.lateral) < 2 && Math.abs(h.px) < 600 &&
+          Math.abs(h.pz) < 500) { hit = h; break; }
+    }
+  }
+  assert.ok(hit, "I-84 deck point found");
+  const terrain = hartford.hartfordGroundY(hit.px, hit.pz);
+  // Street underneath: surface is terrain, deck overhead.
+  assert.ok(Math.abs(
+    hartford.hartfordSurfaceY(hit.px, hit.pz, terrain) - terrain) < 0.6,
+    "under-deck surface is terrain");
+  // On the deck: surface is the deck, >5.5 m of separation.
+  assert.ok(Math.abs(
+    hartford.hartfordSurfaceY(hit.px, hit.pz, hit.y) - hit.y) < 0.6,
+    "on-deck surface is deck");
+  assert.ok(hit.y - terrain > 5.5, `separation ${hit.y - terrain}`);
+  // Drive the viaduct: car stays on deck, travels.
+  const state = hartford.createHartford(game.newCareer());
+  const v = state.vehicle;
+  v.x = hit.px; v.z = hit.pz; v.heading = hit.heading;
+  v.y = hit.y + 0.42; v.prevGroundY = hit.y;
+  v.vx = Math.sin(hit.heading) * 18;
+  v.vz = Math.cos(hit.heading) * 18;
+  const x0 = v.x, z0 = v.z;
+  let minClear = Infinity;
+  for (let i = 0; i < 360; i++) {
+    hartford.stepHartford(state, full, 1 / 60);
+    // First 2.5 s on the viaduct (later the road may grade
+    // into the tunnel/ramp legitimately).
+    if (i < 150) {
+      minClear = Math.min(minClear,
+        v.y - 0.42 - hartford.hartfordGroundY(v.x, v.z));
+    }
+  }
+  assert.ok(Math.hypot(v.x - x0, v.z - z0) > 60, "travelled on I-84");
+  assert.ok(minClear > 3.5, `stayed on deck, min clearance ${minClear}`);
+  // Guardrail: aim across the deck, parapet keeps car on it.
+  v.x = hit.px; v.z = hit.pz;
+  v.heading = hit.heading + Math.PI / 2;
+  v.y = hit.y + 0.42; v.prevGroundY = hit.y; v.grounded = true;
+  v.vx = Math.sin(v.heading) * 10;
+  v.vz = Math.cos(v.heading) * 10;
+  for (let i = 0; i < 180; i++) hartford.stepHartford(state, full, 1 / 60);
+  const after = hartford.hartfordDeckY(v.x, v.z, v.y - 0.42, 4);
+  assert.ok(after && Math.abs(after.lateral) <= after.half + 0.6,
+    `guardrail held, lateral ${after && after.lateral}`);
+  assert.ok(v.y - 0.42 - hartford.hartfordGroundY(v.x, v.z) > 3.5,
+    "still on deck after guardrail hit");
+  // Reset on deck stays on deck; reset under deck stays street.
+  hartford.resetHartfordToRoad(state);
+  assert.ok(state.vehicle.y - 0.42 -
+    hartford.hartfordGroundY(state.vehicle.x, state.vehicle.z) > 3.5,
+    "reset kept deck level");
+});
+
+check("vehicle: slope gravity, crest + deck-edge airborne", () => {
+  const spec = eng.STOCK_VEHICLE_SPEC;
+  // Coast uphill (10% grade): speed bleeds faster than flat.
+  const coast = (grade) => {
+    const v = eng.newVehicle(0, 0, 0, spec);
+    v.vz = 20; v.prevGroundY = 0;
+    for (let i = 0; i < 180; i++) {
+      eng.stepVehicle(v, spec, idle, (x, z) => z * grade, 1 / 60);
+    }
+    return Math.hypot(v.vx, v.vz);
+  };
+  assert.ok(coast(0.10) < coast(0) - 2,
+    `uphill ${coast(0.10)} vs flat ${coast(0)}`);
+  assert.ok(coast(-0.10) > coast(0) + 1, "downhill gains");
+  // Crest: parabolic hill at speed -> airborne.
+  const v = eng.newVehicle(0, -60, 0, spec);
+  v.vz = 26; v.prevGroundY = -0.02 * 3600 / 10;
+  let airborne = false;
+  for (let i = 0; i < 360; i++) {
+    eng.stepVehicle(v, spec, full,
+      (x, z) => Math.max(0, 12 - 0.012 * z * z), 1 / 60);
+    if (!v.grounded) airborne = true;
+  }
+  assert.ok(airborne, "crest launched the car");
+  // Flat deck edge: ground drops 7 m, car falls, not snaps.
+  const d = eng.newVehicle(0, -20, 0, spec);
+  d.vz = 16; d.y = 7.42; d.prevGroundY = 7;
+  let fell = false;
+  for (let i = 0; i < 240; i++) {
+    eng.stepVehicle(d, spec, full, (x, z) => (z < 0 ? 7 : 0), 1 / 60);
+    if (!d.grounded && d.y > 2) fell = true;
+  }
+  assert.ok(fell, "deck edge: airborne fall");
+  assert.ok(Math.abs(d.y - 0.42) < 0.3, `landed on street y=${d.y}`);
 });
 
 check("hartford: spawn on Main St, drives, streaming resident set sane", () => {
@@ -997,7 +1132,8 @@ check("hartford: spawn on Main St, drives, streaming resident set sane", () => {
       i.model.includes("hartford-cell-") ||
         i.model.includes("road.glb") ||
         /car-(sedan|hatch|coupe)-lod[12]\.glb$/.test(i.model) ||
-        /wheel-[0-2]-lod[12]\.glb$/.test(i.model),
+        /wheel-[0-2]-lod[12]\.glb$/.test(i.model) ||
+        /building-[0-5]-[0-3]\.glb$/.test(i.model),
       i.model,
     );
   }
@@ -1030,6 +1166,32 @@ check("hartford: reset to nearest real road", () => {
   const road = hartford.nearestHartfordRoad(state.vehicle.x, state.vehicle.z);
   assert.ok(road.dist < 0.5, `reset dist ${road.dist}`);
   assert.equal(state.vehicle.vx, 0);
+});
+
+check("hartford wave3: suburb static scene + reset stays in West Hartford", () => {
+  const career = game.newCareer();
+  const state = hartford.createHartford(career);
+  // Teleport to West Hartford centre (real town boundary centroid).
+  const wh = hartford.COUNTY_TOWNS.find((t) => t.n === "West Hartford");
+  state.vehicle.x = wh.x;
+  state.vehicle.z = wh.z;
+  hartford.resetHartfordToRoad(state);
+  assert.equal(hartford.countyTownAt(state.vehicle.x, state.vehicle.z).n,
+    "West Hartford");
+  assert.ok(Math.hypot(state.vehicle.x - wh.x, state.vehicle.z - wh.z) < 400,
+    "reset snapped to a nearby suburb street, not downtown");
+  const instances = hartford.hartfordStaticInstances(state);
+  const buildings = instances.filter((i) => /building-[0-5]-[0-3]\.glb$/.test(i.model));
+  const ribbons = instances.filter((i) => i.model.includes("road.glb"));
+  assert.ok(buildings.length > 50, `suburb buildings ${buildings.length}`);
+  assert.ok(buildings.length <= 800, "building cap");
+  assert.ok(ribbons.length > 20, `suburb ribbons ${ribbons.length}`);
+  assert.ok(hartford.countyHudLabel(state).includes("West Hartford"));
+  // Step the sim in the suburb: traffic/peds populate, finite state.
+  const input = { throttle: 0.6, brake: 0, steer: 0, handbrake: false, nitro: false };
+  for (let i = 0; i < 180; i++) hartford.stepHartford(state, input, 1 / 60);
+  assert.ok(Number.isFinite(state.vehicle.x) && Number.isFinite(state.vehicle.z));
+  assert.ok(state.county.traffic.length >= 4, "suburb traffic");
 });
 
 check("hartford: rigid props knock, fly, settle (TS bodies)", () => {
@@ -1179,6 +1341,243 @@ check("visual overhaul: underglow neon, taillight, shutter, FOV", () => {
   const rigDry = { x: 0, y: 4, z: -9, heading: 0 };
   const dryCam = game.chaseCamera(rigDry, vehicle, 1 / 60, 0, 0);
   assert.equal(dryCam.eye[0], rigDry.x);
+});
+
+check("collision: polygon footprint, no AABB-corner invisible wall", () => {
+  const ell = [[0, 20], [20, 20], [20, 30], [10, 30], [10, 40], [0, 40]];
+  assert.ok(eng.polygonDistance(15, 35, ell) > 0, "notch is street");
+  assert.ok(eng.polygonDistance(5, 30, ell) < 0, "centre is inside");
+  const v = eng.newVehicle(15, 52, Math.PI, eng.STOCK_VEHICLE_SPEC);
+  v.vz = -25;
+  let hitInNotch = 0;
+  for (let i = 0; i < 45; i++) {
+    eng.stepVehicle(v, eng.STOCK_VEHICLE_SPEC, { ...idle, throttle: 0.6 }, () => 0, 1 / 60);
+    const hit = eng.collideVehiclePolygons(v, eng.STOCK_VEHICLE_SPEC, [ell]);
+    if (v.z > 34) hitInNotch = Math.max(hitInNotch, hit.strength);
+  }
+  assert.equal(hitInNotch, 0);
+  assert.ok(v.z < 40, `drove into notch ${v.z}`);
+});
+
+check("collision: car-vs-car contacts at the body, not before", () => {
+  const spec = eng.STOCK_VEHICLE_SPEC;
+  const a = eng.newVehicle(0, 0, 0, spec);
+  const b = eng.newVehicle(2.65, 0, 0, spec);
+  a.vz = 20; b.vz = 20;
+  assert.equal(eng.collideVehicles(a, spec, b, spec).strength, 0, "side gap is clear");
+  const c = eng.newVehicle(0, 0, 0, spec);
+  const d = eng.newVehicle(0, 4.4, 0, spec);
+  c.vz = 25; d.vz = 5;
+  const hit = eng.collideVehicles(c, spec, d, spec);
+  assert.ok(hit.strength > 5, `rear-end contact ${hit.strength}`);
+  assert.ok(d.vz > 5, "struck car pushed");
+});
+
+check("collision: every city prop placement has a collider + mesh", () => {
+  const props = game.cityPropPlacements(city);
+  const polys = game.cityCollisionPolygons(city);
+  assert.ok(props.length > 700, `placements ${props.length}`);
+  assert.ok(polys.length >= props.length, `polys ${polys.length}`);
+  // Storefronts and poles are solid: drive at one of each.
+  const polyIndex = new game.PolygonIndex(polys);
+  const polysNear = (x, z) => polyIndex.near(x, z);
+  for (const model of ["storefront.glb", "streetlight.glb", "bus-stop.glb"]) {
+    const prop = props.find((p) => p.model === model);
+    assert.ok(prop, model);
+    const heading = prop.rotY + Math.PI;
+    const v = eng.newVehicle(
+      prop.x - Math.sin(prop.rotY) * 14,
+      prop.z - Math.cos(prop.rotY) * 14,
+      heading,
+      eng.STOCK_VEHICLE_SPEC,
+    );
+    // Approach along the prop facing axis from the street side
+    // for storefronts; head-on for poles/props.
+    v.x = prop.x + Math.sin(prop.rotY) * 14;
+    v.z = prop.z + Math.cos(prop.rotY) * 14;
+    v.heading = prop.rotY + Math.PI;
+    v.vx = Math.sin(v.heading) * 18;
+    v.vz = Math.cos(v.heading) * 18;
+    let worst = 0;
+    for (let i = 0; i < 180; i++) {
+      const hit = game.stepAndCollide(
+        v, eng.STOCK_VEHICLE_SPEC, { ...idle, throttle: 0.8 },
+        () => 0, 1 / 60, () => [], polysNear,
+      );
+      worst = Math.max(worst, hit.strength);
+    }
+    assert.ok(worst > 3, `${model} solid, impact ${worst}`);
+  }
+  // Arch legs stand at the curbs, never in a driving lane.
+  const [gx, gz] = game.garageArchPos(city);
+  for (const leg of game.archCollisionPolygons(gx, gz, Math.PI)) {
+    for (const lane of [-4, 4]) {
+      assert.ok(
+        eng.polygonDistance(gx + lane, gz, leg) > 1.2,
+        `garage arch leg clear of lane ${lane}`,
+      );
+    }
+  }
+});
+
+check("collision: Hartford footprints, cook colliders, parked spacing", () => {
+  assert.equal(hartford.HARTFORD_BUILDING_POLYS.length, 1142);
+  assert.ok(hartford.HARTFORD_COOK_COLLIDERS > 4000,
+    `cook colliders ${hartford.HARTFORD_COOK_COLLIDERS}`);
+  const parked = hartford.HARTFORD_PARKED_CARS;
+  for (let i = 0; i < parked.length; i++) {
+    for (let j = i + 1; j < parked.length; j++) {
+      const dx = parked[i].x - parked[j].x;
+      const dz = parked[i].z - parked[j].z;
+      assert.ok(dx * dx + dz * dz >= 16, "parked cars do not overlap");
+    }
+  }
+  // No parked car inside a building footprint.
+  const idx = new game.PolygonIndex(hartford.HARTFORD_BUILDING_POLYS, 64);
+  for (const p of parked) {
+    for (const poly of idx.near(p.x, p.z)) {
+      assert.ok(eng.polygonDistance(p.x, p.z, poly) > 1.0,
+        "parked clear of facade");
+    }
+  }
+});
+
+check("collision: Hartford roadblock cars are solid", () => {
+  const state = hartford.createHartford(game.newCareer());
+  const v = state.vehicle;
+  state.wanted.level = 3;
+  v.vx = Math.sin(v.heading) * 22;
+  v.vz = Math.cos(v.heading) * 22;
+  let worst = 0;
+  let planted = null;
+  for (let i = 0; i < 60 * 9; i++) {
+    const out = hartford.stepHartford(state, { ...idle, throttle: 0.85 }, 1 / 60);
+    worst = Math.max(worst, out.impact);
+    if (!planted && state.roadblock.cars.length > 0) {
+      planted = { ...state.roadblock.cars[1] };
+    }
+    if (planted && state.roadblock.cars.length > 0) {
+      // Planted, not teleporting ahead of the player.
+      assert.ok(
+        Math.hypot(
+          state.roadblock.cars[1].x - planted.x,
+          state.roadblock.cars[1].z - planted.z,
+        ) < 1,
+        "roadblock stays planted",
+      );
+    }
+    if (worst > 3) break;
+  }
+  assert.ok(planted, "roadblock planted at wanted 3");
+  assert.ok(worst > 3, `roadblock/pursuer impact ${worst}`);
+});
+
+// --- wave 5 audio ---------------------------------------------------
+check("audio: engine bed picks RPM bands with hysteresis + dwell", () => {
+  // Cold start at idle, throttle closed: coast idle band.
+  let pick = game.pickEngineBed(900, 0, null, 0);
+  assert.equal(pick.sound, "engine-900-coast");
+  // Full throttle pulls away: load variant, then bands climb.
+  pick = game.pickEngineBed(1400, 1, pick.state, 1);
+  assert.equal(pick.sound, "engine-1500");
+  pick = game.pickEngineBed(4300, 1, pick.state, 2);
+  assert.equal(pick.sound, "engine-3900");
+  // Hovering just over the 3900/4800 midpoint (4327) by <5%
+  // must not chatter into the next band.
+  const hover = game.pickEngineBed(4400, 1, pick.state, 3);
+  assert.equal(hover.sound, "engine-3900");
+  assert.equal(hover.switched, false);
+  // Clearly over: switches. Dwell blocks an instant switch back.
+  const up = game.pickEngineBed(4700, 1, hover.state, 4);
+  assert.equal(up.sound, "engine-4800");
+  const dwell = game.pickEngineBed(3000, 1, up.state, 4.1);
+  assert.equal(dwell.sound, "engine-4800");
+  // Throttle lift -> coast variant of the same band; feathering
+  // in the hysteresis zone (0.16..0.38) keeps coast.
+  const lift = game.pickEngineBed(4600, 0, up.state, 5);
+  assert.equal(lift.sound, "engine-4800-coast");
+  const feather = game.pickEngineBed(4600, 0.25, lift.state, 6);
+  assert.equal(feather.sound, "engine-4800-coast");
+  const backOn = game.pickEngineBed(4600, 0.9, feather.state, 7);
+  assert.equal(backOn.sound, "engine-4800");
+  // Gear-shift rpm drop across 2+ bands switches immediately
+  // (after dwell), landing on the lower band.
+  const shifted = game.pickEngineBed(2400, 1, backOn.state, 8);
+  assert.equal(shifted.sound, "engine-2200");
+});
+
+check("audio: volume default, sanitize, cycle, old-save migration", () => {
+  assert.equal(game.newCareer().volume, 0.7);
+  assert.equal(game.sanitizeVolume(undefined), 0.7);
+  assert.equal(game.sanitizeVolume("loud"), 0.7);
+  assert.equal(game.sanitizeVolume(2), 1);
+  assert.equal(game.sanitizeVolume(-1), 0);
+  assert.equal(game.cycleVolume(0.7), 0.85);
+  assert.equal(game.cycleVolume(1), 0);
+  assert.equal(game.cycleVolume(0), 0.25);
+  // Old save without volume/muted fields loads with defaults.
+  const old = game.newCareer();
+  delete old.volume;
+  delete old.muted;
+  const loaded = game.deserializeCareer(game.serializeCareer(old));
+  assert.equal(loaded.volume, 0.7);
+  assert.equal(loaded.muted, false);
+  const quiet = game.newCareer();
+  quiet.volume = 0.25;
+  quiet.muted = true;
+  const reloaded = game.deserializeCareer(game.serializeCareer(quiet));
+  assert.equal(reloaded.volume, 0.25);
+  assert.equal(reloaded.muted, true);
+});
+
+check("audio: synth engine is audible-band, ambience is a quiet bed", () => {
+  const stats = (pcm) => {
+    let peak = 0, sum = 0, lp = 0, hf = 0;
+    for (const v of pcm) {
+      peak = Math.max(peak, Math.abs(v));
+      sum += v * v;
+      lp += 0.069 * (v - lp);
+      hf += (v - lp) * (v - lp);
+    }
+    return { peak, rms: Math.sqrt(sum / pcm.length), hfShare: hf / sum };
+  };
+  // Old idle band: 1.6% of energy above 250 Hz (inaudible on
+  // laptop speakers). New voice must carry real harmonic energy.
+  for (const rpm of eng.ENGINE_BAND_RPMS) {
+    const load = stats(eng.synthPcm(eng.engineSoundName(rpm, false), 1));
+    const coast = stats(eng.synthPcm(eng.engineSoundName(rpm, true), 1));
+    assert.ok(load.hfShare > 0.16, `engine-${rpm} hf share ${load.hfShare}`);
+    assert.ok(coast.rms < load.rms * 0.71, `engine-${rpm} coast not quieter`);
+    assert.ok(load.peak <= 0.82, `engine-${rpm} peak ${load.peak}`);
+  }
+  const ambience = stats(eng.synthPcm("city-ambience", 1));
+  assert.ok(ambience.rms < 0.035 && ambience.peak < 0.25, "ambience not a bed");
+  const night = stats(eng.synthPcm("night-loop", 1));
+  assert.ok(night.peak < 0.36 && night.rms < 0.06, "night-loop still loud");
+  const skid = stats(eng.synthPcm("skid", 1));
+  assert.ok(skid.peak <= 0.4, "skid still piercing-hot");
+  const crash = stats(eng.synthPcm("crash", 1));
+  assert.ok(crash.peak > 0.4 && crash.hfShare < 0.25, "crash needs thud body");
+  // Durations the scheduler retriggers on.
+  assert.ok(Math.abs(eng.SOUND_DURATIONS["engine-3900"] - 4) < 0.05);
+  assert.equal(eng.SOUND_DURATIONS["city-ambience"], 16);
+  assert.equal(eng.SOUND_FILES["passby"], "passby.wav");
+});
+
+check("integration: cook colliders carry topY (deck vs pier)", () => {
+  const pts = hartford.HARTFORD_COOK_COLLIDER_POINTS;
+  assert.ok(pts.length > 4000);
+  assert.ok(pts.every((c) => c.length === 4 && Number.isFinite(c[3])),
+    "every cook collider has a topY");
+  // Piers top out at deck underside: some colliders sit under
+  // an elevated deck surface (car on deck must not hit them),
+  // while towers/arch legs stay tall.
+  let underDeck = 0;
+  for (const [x, z, , topY] of pts) {
+    const deck = hartford.hartfordDeckY(x, z);
+    if (deck && deck.offset > 5 && topY < deck.y - 0.3) underDeck++;
+  }
+  assert.ok(underDeck > 100, `piers/props under deck ${underDeck}`);
 });
 
 console.log(`underground-test: ${passed} passed`);

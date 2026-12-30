@@ -516,7 +516,9 @@ check("slice3: procedural audio synth + honest states", () => {
     const pcm = eng.synthPcm(name, 1);
     let peak = 0;
     for (const v of pcm) peak = Math.max(peak, Math.abs(v));
-    assert.ok(peak > 0.25 && peak <= 1, name + " peak " + peak);
+    // Wave 5 sane defaults: quiet beds/coast bands are
+    // allowed to be quiet; nothing peaks near full scale.
+    assert.ok(peak > 0.1 && peak <= 0.82, name + " peak " + peak);
     const wav = eng.synthWavBytes(name, 0.9);
     assert.equal(String.fromCharCode(...wav.slice(0, 4)), "RIFF");
     assert.equal(wav.length, 44 + pcm.length * 2);
@@ -537,7 +539,11 @@ check("slice3: procedural audio synth + honest states", () => {
 });
 check("slice3: bundled sound WAVs match synth durations", () => {
   const dir = path.join(__dirname, "..", "assets", "runner");
-  for (const [name, file] of Object.entries(eng.SOUND_FILES)) {
+  // Runner bundles its own 8 sounds (make-bundles.py runner
+  // expected set); the rest of the catalog is Underground's.
+  const runnerSounds = ["coin", "jump", "slide", "land", "crash", "ui", "start", "loop"];
+  for (const name of runnerSounds) {
+    const file = eng.SOUND_FILES[name];
     const data = fs.readFileSync(path.join(dir, file));
     assert.equal(data.subarray(0, 4).toString(), "RIFF", file);
     const expected = 44 + Math.round(eng.SOUND_DURATIONS[name] * eng.SAMPLE_RATE) * 2;
