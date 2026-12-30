@@ -4,8 +4,10 @@
 Pipeline:
   cities/<city>.json   config: centre, bbox, clip, sources,
                        landmark height overrides + citations
-  fetch-city.py        Overpass (OSM, ODbL) + SRTM elevation
-                       (NASA/USGS public domain via OpenTopoData)
+  fetch-city.py        Overpass (OSM, ODbL) + USGS NED
+                       bare-earth elevation (public domain
+                       via OpenTopoData; SRTM surface model
+                       rejected downtown — tower samples)
                        -> cache/<city>/raw-overpass.json (raw,
                        cached verbatim) + provenance.json
                        (query, URLs, hashes, licences, fetch time)
@@ -44,12 +46,15 @@ import sys
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import signs as sign_data  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CITIES = os.path.join(HERE, "cities")
 CACHE = os.path.join(HERE, "cache")
 OUT_DIR = os.path.dirname(HERE)  # assets/underground/
 OVERPASS = "https://overpass-api.de/api/interpreter"
-ELEVATION = "https://api.opentopodata.org/v1/srtm30m"
+ELEVATION = "https://api.opentopodata.org/v1/ned10m"
 USER_AGENT = "SevynOS-city-twin/1.0 (open-source game map cook; ODbL attribution in-game)"
 
 
@@ -73,9 +78,12 @@ def overpass_query(cfg):
   node["name"]["tourism"](%s);
   node["name"]["historic"](%s);
   way["name"]["man_made"="bridge"](%s);
+%s
 );
 out geom;
-""" % ((bbox,) * 10)
+""" % ((bbox,) * 10 + ("\n".join(
+        '  nwr["name"]["%s"](%s);' % (k, bbox)
+        for k in sign_data.POI_KEYS),))
 
 
 def project(cfg, lat, lon):
@@ -147,6 +155,13 @@ def transform(cfg, raw):
                     "w": ROAD_WIDTHS.get(cls, 7), "p": pts}
             if tags.get("bridge") and tags["bridge"] != "no":
                 road["bridge"] = True
+            if tags.get("tunnel") and tags["tunnel"] != "no":
+                road["tunnel"] = True
+            if tags.get("layer") not in (None, "0"):
+                try:
+                    road["layer"] = int(tags["layer"])
+                except ValueError:
+                    pass
             if tags.get("oneway") == "yes":
                 road["oneway"] = True
             if tags.get("ref"):
@@ -179,14 +194,15 @@ def transform(cfg, raw):
 
 
 def fetch_elevation(cfg):
-    """16x16 SRTM grid over the clip rect (public domain)."""
+    """65x65 USGS NED bare-earth grid over the clip rect
+    (~40 m spacing, public domain)."""
     clip = cfg["clipM"]
     lat0, lon0 = cfg["center"]["lat"], cfg["center"]["lon"]
     pts = []
-    for iz in range(16):
-        for ix in range(16):
-            x = clip[0] + (clip[2] - clip[0]) * ix / 15
-            z = clip[1] + (clip[3] - clip[1]) * iz / 15
+    for iz in range(65):
+        for ix in range(65):
+            x = clip[0] + (clip[2] - clip[0]) * ix / 64
+            z = clip[1] + (clip[3] - clip[1]) * iz / 64
             lat = lat0 - math.degrees(z / 6371000.0)
             lon = lon0 + math.degrees(
                 x / (6371000.0 * math.cos(math.radians(lat0))))
@@ -201,17 +217,28 @@ def fetch_elevation(cfg):
         with urllib.request.urlopen(req, timeout=60) as r:
             doc = json.load(r)
         values.extend(float(d["elevation"] or 0) for d in doc["results"])
-    grid = {"nx": 16, "ny": 16, "x_min": clip[0], "x_max": clip[2],
+        import time
+        time.sleep(1.1)  # OpenTopoData free tier: 1 req/s
+    grid = {"nx": 65, "ny": 65, "x_min": clip[0], "x_max": clip[2],
             "z_min": clip[1], "z_max": clip[3],
-            "row_order": "values[0] is the NORTH edge; rows run north->south",
-            "values_m": [values[i * 16:(i + 1) * 16] for i in range(16)]}
+            "row_order": "values[0] is the NORTH edge; each row runs "
+                         "west->east; rows run north->south",
+            "values_m": [values[i * 65:(i + 1) * 65] for i in range(65)]}
     return {"is_real": True,
-            "source": "SRTM 30m (NASA/USGS) via api.opentopodata.org/v1/srtm30m",
-            "units": "metres above sea level", "grid": grid}
+            "source": "USGS NED 10m bare-earth DEM (3DEP, public "
+                      "domain) via api.opentopodata.org/v1/ned10m, "
+                      "65x65 grid over the clip rect (~40 m spacing)",
+            "units": "metres above sea level", "grid": grid,
+            "min_m": min(values), "max_m": max(values)}
 
 
 def cooked_document(cfg, raw, elevation, fetched_utc):
     roads, buildings, parks, water, landmarks = transform(cfg, raw)
+    # Business POIs + highway guide destinations (signs.py):
+    # destination tags ride along on the highway ways already
+    # fetched; POI elements come from the added query lines.
+    pois, guides = sign_data.transform_signs(
+        raw, lambda lat, lon: project(cfg, lat, lon))
     attribution = " ".join(s["attribution"] for s in cfg["sources"])
     return {
         "meta": {
@@ -224,7 +251,8 @@ def cooked_document(cfg, raw, elevation, fetched_utc):
             "projection": "local equirectangular tangent plane at centre",
             "counts": {"roads": len(roads), "buildings": len(buildings),
                        "landmarks": len(landmarks), "water": len(water),
-                       "parks": len(parks)},
+                       "parks": len(parks), "pois": len(pois),
+                       "guides": len(guides)},
             "attribution": attribution,
             "license": "https://opendatacommons.org/licenses/odbl/1-0/",
             "sources": [s["url"] for s in cfg["sources"]],
@@ -232,6 +260,7 @@ def cooked_document(cfg, raw, elevation, fetched_utc):
         },
         "roads": roads, "buildings": buildings,
         "landmarks": landmarks, "water": water, "parks": parks,
+        "pois": pois, "guides": guides,
         "elevation": elevation,
     }
 
@@ -246,7 +275,7 @@ def main(argv):
     if "--self-test" in argv:
         raw = {"elements": [
             {"type": "way", "id": 2, "tags": {"highway": "primary",
-             "name": "Main Street", "bridge": "yes"},
+             "name": "Main Street", "bridge": "yes", "layer": "1"},
              "geometry": [{"lat": 41.7658, "lon": -72.6734},
                           {"lat": 41.7668, "lon": -72.6634}]},
             {"type": "way", "id": 1, "tags": {"building": "office",
@@ -258,14 +287,27 @@ def main(argv):
                           {"lat": 41.7658, "lon": -72.6734}]},
             {"type": "node", "id": 3, "lat": 41.7658, "lon": -72.6734,
              "tags": {"name": "Old Thing", "historic": "memorial"}},
+            {"type": "node", "id": 4, "lat": 41.7668, "lon": -72.6734,
+             "tags": {"name": "Test Cafe", "amenity": "cafe"}},
+            {"type": "way", "id": 5,
+             "tags": {"highway": "motorway_link",
+                      "destination": "Boston",
+                      "destination:ref": "I 84 East",
+                      "junction:ref": "30"},
+             "geometry": [{"lat": 41.7658, "lon": -72.6734},
+                          {"lat": 41.7658, "lon": -72.6634}]},
         ]}
         doc = cooked_document(cfg, raw, {"is_real": False, "grid": {}},
                               "self-test")
-        assert doc["meta"]["counts"] == {"roads": 1, "buildings": 1,
-                                         "landmarks": 2, "water": 0,
-                                         "parks": 0}, doc["meta"]["counts"]
+        assert doc["meta"]["counts"] == {"roads": 2, "buildings": 1,
+                                         "landmarks": 3, "water": 0,
+                                         "parks": 0, "pois": 1,
+                                         "guides": 1}, doc["meta"]["counts"]
+        assert doc["pois"][0]["n"] == "Test Cafe"
+        assert doc["guides"][0]["dest"] == ["Boston"]
         assert doc["buildings"][0]["hs"] == "tag:height"
         assert doc["roads"][0]["bridge"] is True
+        assert doc["roads"][0]["layer"] == 1
         assert "ODbL" in doc["meta"]["attribution"]
         assert "google" not in json.dumps(doc["meta"]["sources"]).lower()
         # Deterministic: same input, byte-identical output.

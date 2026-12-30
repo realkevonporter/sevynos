@@ -11,8 +11,14 @@ not new code.
    cell size, sources with licences, landmark height overrides
    with citations, honesty notes.
 2. **Fetch** — `fetch-city.py <city>`: Overpass API query for
-   roads / buildings / parks / water / landmarks plus a 16×16
-   SRTM elevation grid. The raw Overpass response is cached
+   roads / buildings / parks / water / landmarks / business
+   POIs / highway destinations plus a 65×65
+   USGS NED bare-earth elevation grid. `fetch-vertical.py`
+   enriches an existing snapshot with OSM layer/bridge/tunnel
+   tags (geometry-matched) + the NED grid without churning
+   the road snapshot; provenance in `provenance-vertical.json`.
+   `fetch-signs.py` merges named POIs + guide destinations
+   (cache in `cache/<city>-signs/`). The raw Overpass response is cached
    verbatim in `cache/<city>/raw-overpass.json` and
    `cache/<city>/provenance.json` records the query, URLs,
    SHA-256 hashes, counts, licences and fetch time. Output is
@@ -40,12 +46,35 @@ not new code.
   ("© OpenStreetMap contributors") is mandatory, shown in-game,
   in the cooked data, the report and the runtime bundle.
   Derived databases are share-alike under ODbL.
-- **SRTM elevation (NASA/USGS) via OpenTopoData — public
-  domain.**
+- **USGS NED 10 m bare-earth DEM (3DEP) via OpenTopoData —
+  public domain.** SRTM was replaced 2026-12-30: its surface
+  model sampled downtown towers (Main St 32–37 m, above the
+  Capitol terrace); NED gives Main St ~17 m, Capitol ~25 m.
 - **No Google data** (Maps, Street View, Earth) at any stage.
 - Connecticut state open data (data.ct.gov / CT GIS) is not
   used yet: a dataset enters only after its specific licence
   terms are verified and recorded in the city config.
+
+## Real-name signs (Wave 4, 2026-12-30)
+
+Kevon: "use the info from the map data to populate the signs
+with actual businesses." `signs.py` + `fetch-signs.py` fetch
+named OSM POIs (amenity/shop/leisure/tourism/office/craft/
+healthcare) and motorway/trunk `destination` tags, cache the
+raw Overpass response in `cache/<city>-signs/` with provenance
+(query, SHA-256, ODbL licence, fetch time), and merge
+`pois`/`guides` into `<city>.json` without churning the rest
+of the snapshot. A full `fetch-city.py` refresh cooks the same
+keys in one pass. The cook bakes a per-cell sign-texture atlas
+(1024×1024; 512×48 business tiles, 512×96 guide tiles) into
+the LOD0 streaming cells: fascia + blade text signs at the
+real POI locations facing the nearest street, and green
+I-84/I-91 guide panels beside the ramps facing traffic with
+the real exit destinations. Names are plain text in original
+Sevyn styling (hashed neon for food/shops, warm fascia for
+institutions, cool white for banks/offices) — no logos, brand
+colours or trade dress. Runtime data carries the POI/guide
+lists for HUD/minimap; attribution stays in-game.
 
 ## What the cook builds
 
@@ -89,7 +118,46 @@ not new code.
   reproducible from the committed file; a fetch refresh is a
   deliberate, reviewed data update with new counts.
 - Facades/trees/bridge structure are procedural, not
-  photogrammetry. Elevation is coarse SRTM 30 m, smoothed.
+  photogrammetry. Elevation is NED bare-earth, 65×65 grid
+  (~40 m), lightly smoothed. Deck heights are solved from
+  OSM layer/bridge/tunnel tags in the generator (I-84/I-91
+  viaduct ~7 m, stacks higher, ramps grade); tunnels stay
+  at terrain, labelled in-game.
 - Nothing here is GF65-proven until it runs on the GF65:
   cell streaming, LOD swaps, landmark scale and night
   floodlights all need device proof.
+
+## County tier (wave 3, 2026-12-30)
+
+`fetch-county.py` + `cities/hartford-county.json` extend the
+twin from downtown Hartford to Hartford County, clipped to
+the OSM county boundary polygon (relation 1839541, historic
+geographic county), not a bbox:
+
+- **Downtown clip** — unchanged full GLB cells.
+- **Inner towns** (Hartford, West/East Hartford, Wethersfield,
+  Windsor, Bloomfield, Newington) — every residential street
+  in the lane graph + 108,580 building footprints as instanced
+  massing (real centroid/bbox; heights OSM-tagged where
+  available, else documented estimates; shared procedural
+  archetype facades, axis-aligned to the footprint bbox).
+- **Outer county** (22 towns) — motorway..tertiary roads,
+  places, town boundaries. No residential streets or
+  buildings; labelled "outer tier" in the HUD. Full-county
+  residential+buildings was rejected for this cook: it would
+  multiply encoded data and instance load for towns reached
+  rarely, while the inner ring is where suburb driving happens.
+
+Runtime (`county.ts`): 1 km streaming cells, class-based
+ribbon LOD radii (motorway 1500 m … residential 650 m),
+capped instance sets (≤1400 ribbons, ≤800 buildings within
+750 m), typed-array building store, town-at-point from real
+boundaries, per-town spawns snapped to surface streets,
+highway race checkpoints (I-84/I-91/I-291/CT 2/US 5/US 44),
+reset-to-road that stays in the suburb. Gates:
+`verify-county.py` + county/underground tests;
+`preview-county.py` renders the county + a suburb zoom from
+the cooked data. Raw Overpass cache lives in `cache/`
+(git-ignored); hashes/queries/counts are committed in
+`provenance-county.json`, coverage per town in
+`../county-report.json`.
