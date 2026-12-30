@@ -523,6 +523,7 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
   // Content is mounted/laid out now: MVCP anchoring first (it
   // preserves/pins against the new content), then any changed
   // contentOffset prop wins as the explicit JS position.
+  contentSizeCache_.clear();
   applyScrollAnchors(scrollAnchors);
   if (!pendingContentOffset_.empty()) {
     auto pending = pendingContentOffset_;
@@ -919,9 +920,14 @@ void SevynMount::accumulateContentSize(
 }
 
 facebook::react::Size SevynMount::contentSizeFor(facebook::react::Tag tag) const {
+  auto cached = contentSizeCache_.find(tag);
+  if (cached != contentSizeCache_.end())
+    return cached->second;
   float maxX = 0, maxY = 0;
   accumulateContentSize(tag, 0, 0, maxX, maxY);
-  return facebook::react::Size{maxX, maxY};
+  facebook::react::Size size{maxX, maxY};
+  contentSizeCache_[tag] = size;
+  return size;
 }
 
 bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
@@ -1055,7 +1061,18 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
     }
     physIt->second.totalDelta += axisDelta;
     scrollBursts_[tag] = now;
-    emitter->onScroll(metrics);
+    // Honor scrollEventThrottle: coalesce JS onScroll events
+    // (the offset + present above already landed). A throttle
+    // of 0 keeps RN's fire-per-delta behaviour; the final
+    // position is always delivered by endDrag/momentumEnd.
+    float throttleMs = props != nullptr ? (float)props->scrollEventThrottle : 0;
+    auto lastEvent = lastScrollEvent_.find(tag);
+    if (throttleMs <= 0 || lastEvent == lastScrollEvent_.end() ||
+        now - lastEvent->second >=
+            std::chrono::milliseconds((long long)throttleMs)) {
+      lastScrollEvent_[tag] = now;
+      emitter->onScroll(metrics);
+    }
   }
   logLine("FABRIC scroll tag=%d offset=%.0f,%.0f content=%.0fx%.0f", (int)tag,
           (double)newX, (double)newY, (double)content.width, (double)content.height);
@@ -2931,7 +2948,8 @@ void SevynMount::emitNode(
     float offsetY,
     float inheritedOpacity,
     sevyn::Affine inheritedTransform,
-    bool skipModals) const {
+    bool skipModals,
+    ClipRect cull) const {
   auto it = views_.find(tag);
   if (it == views_.end())
     return;
@@ -2956,6 +2974,26 @@ void SevynMount::emitNode(
   sevyn::Affine nodeTransform = inheritedTransform;
   nodeOpacityTransform(view, absX, absY, inheritedOpacity,
                        inheritedTransform, nodeOpacity, nodeTransform);
+  // Viewport culling: a subtree whose frame sits more than one
+  // clip-size beyond the clip a ScrollView/overflow ancestor
+  // imposes cannot paint anything visible (overflow children
+  // that far out are not a real pattern), so skip emitting its
+  // ops entirely. This is what makes a scroll delta cheap when
+  // a list mounts several viewports of overscan, and what makes
+  // ScrollView+map stock lists (Photos/Files) paint in viewport
+  // time instead of content time. Transformed subtrees and
+  // modals are never culled.
+  if (cull.w > 0 && cull.h > 0 && nodeTransform.isIdentity() &&
+      !isModalComponentName(view.componentName) &&
+      componentName != "Root") {
+    float margin = std::max(cull.w, cull.h);
+    float fw = (float)frame.size.width;
+    float fh = (float)frame.size.height;
+    if (fw > 0 && fh > 0 &&
+        (absX + fw < cull.x - margin || absX > cull.x + cull.w + margin ||
+         absY + fh < cull.y - margin || absY > cull.y + cull.h + margin))
+      return;
+  }
   const size_t ownOpsStart = ops.size();
   auto stampOwn = [&]() {
     for (size_t i = ownOpsStart; i < ops.size(); i++) {
@@ -4026,7 +4064,7 @@ void SevynMount::emitNode(
     if (!children.empty())
       emitNode(
           children[0], ops, absX, absY, nodeOpacity, nodeTransform,
-          skipModals);
+          skipModals, cull);
     if (fraction > 0 && children.size() > 1) {
       sevyn::DrawOp scrim;
       scrim.kind = sevyn::DrawOp::Kind::Rect;
@@ -4059,7 +4097,7 @@ void SevynMount::emitNode(
           : 0.0f;
       emitNode(
           children[1], ops, absX + baseShift + shift, absY, nodeOpacity,
-          nodeTransform, skipModals);
+          nodeTransform, skipModals, cull);
     }
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
@@ -4077,7 +4115,7 @@ void SevynMount::emitNode(
     for (auto child : it->second.children)
       emitNode(
           child, ops, absX + left, absY + top, nodeOpacity,
-          nodeTransform, skipModals);
+          nodeTransform, skipModals, cull);
     (void)right;
     (void)bottom;
     return;
@@ -4130,10 +4168,20 @@ void SevynMount::emitNode(
         }
       }
     }
+    ClipRect childClip{absX, absY, (float)frame.size.width,
+                       (float)frame.size.height};
+    if (cull.w > 0 && cull.h > 0) {
+      float x0 = std::max(childClip.x, cull.x);
+      float y0 = std::max(childClip.y, cull.y);
+      float x1 = std::min(childClip.x + childClip.w, cull.x + cull.w);
+      float y1 = std::min(childClip.y + childClip.h, cull.y + cull.h);
+      childClip = ClipRect{x0, y0, std::max(0.0f, x1 - x0),
+                           std::max(0.0f, y1 - y0)};
+    }
     for (auto child : it->second.children)
       emitNode(
           child, ops, absX - offset.x, absY - offset.y + refreshShift,
-          nodeOpacity, nodeTransform, skipModals);
+          nodeOpacity, nodeTransform, skipModals, childClip);
     // RefreshControl header over the top edge (unscrolled, inside
     // the clip): spinner + title while refreshing or pulling.
     {
@@ -4169,7 +4217,7 @@ void SevynMount::emitNode(
     ops.push_back(clip);
     stampOwn();
     for (auto child : it->second.children)
-      emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform, skipModals);
+      emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform, skipModals, cull);
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);
@@ -4178,7 +4226,7 @@ void SevynMount::emitNode(
 
   stampOwn();
   for (auto child : it->second.children)
-    emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform, skipModals);
+    emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform, skipModals, cull);
 }
 
 } // namespace sevyn::fabric

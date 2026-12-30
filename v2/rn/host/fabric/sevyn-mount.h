@@ -349,6 +349,14 @@ class SevynMount {
   // of this node's mounted parent: a ShadowView's frame origin is
   // relative to its mounted parent (see the header), so the walk
   // accumulates ancestors' origins to absolute coordinates.
+  // Paint clip rect in absolute coordinates (scroll smoothness
+  // 2026-12-30): emitNode culls subtrees far outside the clip a
+  // ScrollView / overflow-hidden ancestor imposes, instead of
+  // emitting draw ops for every mounted overscan cell on every
+  // scroll delta. w/h <= 0 means unclipped.
+  struct ClipRect {
+    float x, y, w, h;
+  };
   void emitNode(
       facebook::react::Tag tag,
       std::vector<sevyn::DrawOp>& ops,
@@ -356,7 +364,8 @@ class SevynMount {
       float offsetY,
       float inheritedOpacity = 1,
       sevyn::Affine inheritedTransform = sevyn::Affine{},
-      bool skipModals = false) const;
+      bool skipModals = false,
+      ClipRect cull = ClipRect{0, 0, -1, -1}) const;
   // Paint one ModalHostView as an overlay root: presentation
   // frame, dim/opaque backdrop, native fade/slide progress.
   void emitModal(facebook::react::Tag tag, std::vector<sevyn::DrawOp>& ops) const;
@@ -500,6 +509,17 @@ class SevynMount {
   // overflow is clipped by its own frame, so it must not inflate
   // the outer content size.
   facebook::react::Size contentSizeFor(facebook::react::Tag tag) const;
+  // Content-size cache: the descendant walk ran on every scroll
+  // delta, momentum tick, and anchor snapshot. Cleared whenever
+  // a mutation transaction lands (apply()).
+  mutable std::unordered_map<facebook::react::Tag, facebook::react::Size>
+      contentSizeCache_;
+  // Last onScroll emission per ScrollView, for honoring
+  // scrollEventThrottle (present still happens per delta; only
+  // the JS event is coalesced, as on RN platforms).
+  std::unordered_map<facebook::react::Tag,
+                     std::chrono::steady_clock::time_point>
+      lastScrollEvent_;
   void accumulateContentSize(
       facebook::react::Tag tag,
       float originX,
