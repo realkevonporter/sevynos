@@ -348,4 +348,28 @@ check("real Hartford OSM network renders at street + city zoom, capped", () => {
   );
 });
 
+
+check("phone-maps style: orange motorway, white arterial, blue route/puck", () => {
+  assert.equal(m.roadStyle("interstate", 280).color, "#ff9f0a");
+  assert.equal(m.roadStyle("arterial", 280).color, "#e8eaed");
+  assert.equal(m.RADAR_COLORS.route, "#1a73e8");
+  assert.equal(m.RADAR_COLORS.player, "#0a84ff");
+  assert.equal(m.RADAR_COLORS.destination, "#ea4335");
+});
+
+check("street labels: named roads labelled along direction, deduped, capped", () => {
+  const roads = [
+    { cls: "primary", name: "Main Street", ref: null, points: [[-200, -60], [200, -60]] },
+    { cls: "primary", name: "Main Street", ref: null, points: [[-200, 80], [200, 80]] },
+    { cls: "residential", name: "Asylum Avenue", ref: null, points: [[-170, -200], [-170, 200]] },
+    { cls: "service", name: "Alley", ref: null, points: [[-200, 0], [200, 0]] },
+  ];
+  const labels = m.buildRoadLabels(roads, view(Math.PI, "heading", 280));
+  const names = labels.map((l) => l.text);
+  assert.ok(names.includes("Main Street") && names.includes("Asylum Avenue"), names.join(","));
+  assert.equal(names.filter((n) => n === "Main Street").length, 1);
+  assert.ok(!names.includes("Alley"));
+  for (const l of labels) assert.ok(Math.abs(l.angleDeg) <= 90);
+});
+
 console.log(`\nminimap-test: ${passed} checks passed`);
