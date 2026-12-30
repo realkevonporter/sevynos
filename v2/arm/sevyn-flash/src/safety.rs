@@ -63,14 +63,16 @@ pub fn check_flash(model: &str, partition: &str, image_len: u64, pit: &Pit,
 /// Verify a stock restore directory: contains BL/AP/CP/CSC tar.md5 (or
 /// .tar) files and a sha256sums file whose entries all verify.
 pub fn verify_stock_restore(dir: &std::path::Path) -> bool {
-    let Ok(sums) = std::fs::read_to_string(dir.join("sha256sums")) else { return false };
+    let sums = std::fs::read_to_string(dir.join("sha256sums"))
+        .or_else(|_| std::fs::read_to_string(dir.join("SHA256SUMS.txt")));
+    let Ok(sums) = sums else { return false };
     let mut seen = std::collections::HashSet::new();
     for line in sums.lines() {
         let mut it = line.split_whitespace();
         let (Some(want), Some(name)) = (it.next(), it.next()) else { return false };
         let name = name.trim_start_matches('*');
-        let Ok(data) = std::fs::read(dir.join(name)) else { return false };
-        if crate::sha256::sha256_hex(&data) != want.to_ascii_lowercase() { return false; }
+        let Some(got) = crate::sha256::sha256_file_hex(&dir.join(name)) else { return false };
+        if got != want.to_ascii_lowercase() { return false; }
         seen.insert(name.to_ascii_uppercase());
     }
     ["BL", "AP", "CP", "CSC"].iter().all(|p| seen.iter().any(|n| n.starts_with(p)))

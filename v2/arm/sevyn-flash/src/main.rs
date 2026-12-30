@@ -95,18 +95,58 @@ fn main() -> ExitCode {
             }
         }
         Some("flash") => {
-            let (Some(model), Some(part), Some(image)) =
-                (arg(&args, "--model"), arg(&args, "--partition"), arg(&args, "--image"))
-            else { return usage() };
-            let data = match std::fs::read(&image) {
-                Ok(d) => d, Err(e) => { eprintln!("read {image}: {e}"); return ExitCode::FAILURE; }
-            };
-            println!("image {image}: {} bytes sha256 {}", data.len(), sha256::sha256_hex(&data));
+            let Some(model) = arg(&args, "--model") else { return usage() };
+            // --image PART=path (repeatable); legacy --partition/--image too.
+            let mut images: Vec<(String, String)> = args.windows(2)
+                .filter(|w| w[0] == "--image")
+                .filter_map(|w| w[1].split_once('=')
+                    .map(|(p, f)| (p.to_ascii_uppercase(), f.to_string())))
+                .collect();
+            if images.is_empty() {
+                if let (Some(part), Some(image)) =
+                    (arg(&args, "--partition"), arg(&args, "--image")) {
+                    images.push((part.to_ascii_uppercase(), image));
+                }
+            }
+            if images.is_empty() { return usage(); }
+            let mut loaded: Vec<(String, Vec<u8>)> = Vec::new();
+            for (part, path) in &images {
+                match std::fs::read(path) {
+                    Ok(d) => {
+                        println!("{part} <- {path}: {} bytes sha256 {}",
+                                 d.len(), sha256::sha256_hex(&d));
+                        loaded.push((part.clone(), d));
+                    }
+                    Err(e) => { eprintln!("read {path}: {e}"); return ExitCode::FAILURE; }
+                }
+            }
             let stock_ok = arg(&args, "--stock-restore")
                 .map(|d| safety::verify_stock_restore(std::path::Path::new(&d)))
                 .unwrap_or(false);
-            let confirmed = args.iter().any(|a| a == "--yes");
-            // Need device PIT before gates can pass.
+            println!("model {model}; stock restore verified: {stock_ok}");
+            if !args.iter().any(|a| a == "--yes") {
+                // Offline dry-run: validate allowlist/blocklist only.
+                // PIT size check happens in the real session.
+                for (part, _) in &loaded {
+                    if safety::NEVER_FLASH.contains(&part.as_str())
+                        || !safety::ALLOWED.contains(&part.as_str()) {
+                        eprintln!("refused: partition {part} is blocked");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if !safety::SUPPORTED_MODELS.contains(&model.as_str()) {
+                    eprintln!("refused: model {model} not supported");
+                    return ExitCode::FAILURE;
+                }
+                println!("DRY-RUN plan ok: {} partition(s) in one session, \
+                          reboot once. Re-run with --yes in Download Mode to flash.",
+                         loaded.len());
+                return ExitCode::SUCCESS;
+            }
+            if !stock_ok {
+                eprintln!("refused: stock restore not verified");
+                return ExitCode::FAILURE;
+            }
             let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; } };
             let mut loke = loke::Loke { t: dev };
             let run = (|| -> Result<(), String> {
@@ -114,17 +154,24 @@ fn main() -> ExitCode {
                 loke.begin_session().map_err(|e| e.to_string())?;
                 let raw = loke.download_pit().map_err(|e| e.to_string())?;
                 let p = pit::parse_pit(&raw).map_err(|e| e.to_string())?;
-                safety::check_flash(&model, &part, data.len() as u64, &p, stock_ok, confirmed)
-                    .map_err(|e| e.to_string())?;
-                let entry = p.find(&part).unwrap().clone();
-                println!("flashing {} (id {}) {} bytes...", entry.partition_name,
-                         entry.identifier, data.len());
-                loke.set_total_bytes(data.len() as u64).map_err(|e| e.to_string())?;
-                loke.flash_partition(&data, entry.binary_type, entry.device_type,
-                    entry.identifier, &mut |done, total| {
-                        eprint!("\r{done}/{total}");
-                    }).map_err(|e| e.to_string())?;
-                eprintln!("\nflash complete, ending session");
+                print_pit(&p);
+                // Gate EVERY partition before writing ANY.
+                for (part, data) in &loaded {
+                    safety::check_flash(&model, part, data.len() as u64, &p, true, true)
+                        .map_err(|e| e.to_string())?;
+                }
+                let total: u64 = loaded.iter().map(|(_, d)| d.len() as u64).sum();
+                loke.set_total_bytes(total).map_err(|e| e.to_string())?;
+                for (part, data) in &loaded {
+                    let entry = p.find(part).unwrap().clone();
+                    println!("flashing {} (id {}) {} bytes...",
+                             entry.partition_name, entry.identifier, data.len());
+                    loke.flash_partition(data, entry.binary_type, entry.device_type,
+                        entry.identifier, &mut |done, t| eprint!("\r{done}/{t}"))
+                        .map_err(|e| e.to_string())?;
+                    eprintln!("\n{part} done");
+                }
+                println!("all partitions flashed, ending session + reboot");
                 loke.end_session_reboot().map_err(|e| e.to_string())?;
                 Ok(())
             })();
