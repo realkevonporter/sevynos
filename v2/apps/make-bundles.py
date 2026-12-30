@@ -563,6 +563,8 @@ def main():
                     help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--emulator-hbc", default=None,
                     help="emulator app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--flash-hbc", default=None,
+                    help="flash app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--runner-hbc", default=None,
                     help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
@@ -679,6 +681,8 @@ def main():
                       if args.solitaire_hbc else hbc),
         "emulator": (Path(args.emulator_hbc).read_bytes()
                      if args.emulator_hbc else hbc),
+        "flash": (Path(args.flash_hbc).read_bytes()
+                  if args.flash_hbc else hbc),
         "runner": (Path(args.runner_hbc).read_bytes()
                    if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
@@ -970,6 +974,31 @@ def main():
                          assets=icon_font_assets(hbc_for["emulator"],
                                                  icon_fonts_dir))
             print("  emulator.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec'])")
+
+        if args.flash_hbc:
+            # Standalone Store app: Flash — one-click Samsung phone
+            # flashing (plug in Download Mode, auto-find image,
+            # one button). Backend sevyn-flash ships in the image.
+            manifest = {
+                "id": "flash",
+                "name": "Flash",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#2563eb",
+                "glyph": "F",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec"],
+                "bundleHash": sha256_hex(hbc_for["flash"]),
+            }
+            write_bundle(out_dir / "flash.sevyn", manifest,
+                         hbc_for["flash"],
+                         assets=icon_font_assets(hbc_for["flash"],
+                                                 icon_fonts_dir))
+            print("  flash.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
 
         if args.runner_hbc:

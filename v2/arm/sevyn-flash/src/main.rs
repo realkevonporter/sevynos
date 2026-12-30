@@ -1,6 +1,7 @@
 //! sevyn flash — native SevynOS Samsung Download Mode tool.
 //! Clean Rust implementation; no Heimdall/Odin dependency.
 //! Verbs: detect | pit | flash (dry-run default) | verify-stock
+mod auto;
 mod loke;
 mod pit;
 mod safety;
@@ -167,7 +168,7 @@ fn main() -> ExitCode {
                     println!("flashing {} (id {}) {} bytes...",
                              entry.partition_name, entry.identifier, data.len());
                     loke.flash_partition(data, entry.binary_type, entry.device_type,
-                        entry.identifier, &mut |done, t| eprint!("\r{done}/{t}"))
+                        entry.identifier, &mut |done, t| println!("progress: {done}/{t}"))
                         .map_err(|e| e.to_string())?;
                     eprintln!("\n{part} done");
                 }
@@ -178,6 +179,79 @@ fn main() -> ExitCode {
             match run {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => { eprintln!("refused/failed: {e}"); ExitCode::FAILURE }
+            }
+        }
+
+        Some("auto-status") => {
+            // Machine-readable, GUI polls this. No USB session opened.
+            let devs = usbfs::find_download_devices();
+            println!("device: {}", if devs.is_empty() { "none" } else { "download-mode" });
+            for e in auto::CATALOG {
+                let local = auto::prepared_local(e);
+                println!("model: {}", e.model);
+                println!("name: {}", e.name);
+                println!("image: {}", e.image_label);
+                println!("stock-firmware: {}", e.stock_firmware);
+                println!("prepared: {}", if local.is_some() { "yes" } else { "no" });
+                println!("ready: {}", if !devs.is_empty() { "yes" } else { "no" });
+            }
+            ExitCode::SUCCESS
+        }
+        Some("auto-flash") | Some("auto-restore") => {
+            let restore = args[0] == "auto-restore";
+            let entry = &auto::CATALOG[0];
+            if !args.iter().any(|a| a == "--yes") {
+                println!("plan: {} {} -> BOOT+VBMETA on {} ({})",
+                    if restore { "restore stock" } else { "flash" },
+                    entry.image_label, entry.name, entry.model);
+                println!("stock restore pair verified before any write; dry-run, pass --yes");
+                return ExitCode::SUCCESS;
+            }
+            let prep = match auto::prepare(entry) {
+                Ok(p) => p,
+                Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
+            };
+            println!("progress: stock restore verified ({})", entry.stock_firmware);
+            let (boot_path, vbmeta_path) = if restore {
+                (prep.stock_boot.clone(), prep.stock_vbmeta.clone())
+            } else { (prep.boot.clone(), prep.vbmeta.clone()) };
+            let loaded: Vec<(String, Vec<u8>)> = ["BOOT", "VBMETA"].iter()
+                .zip([&boot_path, &vbmeta_path])
+                .map(|(part, path)| (part.to_string(),
+                    std::fs::read(path).expect("verified image readable")))
+                .collect();
+            let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; } };
+            let mut loke = loke::Loke { t: dev };
+            let run = (|| -> Result<(), String> {
+                loke.handshake().map_err(|e| e.to_string())?;
+                loke.begin_session().map_err(|e| e.to_string())?;
+                let raw = loke.download_pit().map_err(|e| e.to_string())?;
+                let pit = pit::parse_pit(&raw).map_err(|e| e.to_string())?;
+                auto::pit_compatible(entry, &pit, loaded[0].1.len() as u64)?;
+                for (part, data) in &loaded {
+                    safety::check_flash(entry.model, part, data.len() as u64, &pit, true, true)
+                        .map_err(|e| e.to_string())?;
+                }
+                let total: u64 = loaded.iter().map(|(_, d)| d.len() as u64).sum();
+                loke.set_total_bytes(total).map_err(|e| e.to_string())?;
+                let mut sent = 0u64;
+                for (part, data) in &loaded {
+                    let e = pit.find(part).unwrap().clone();
+                    println!("progress: flashing {part}");
+                    let base = sent;
+                    loke.flash_partition(data, e.binary_type, e.device_type,
+                        e.identifier, &mut |done, _t| {
+                            println!("progress: {}/{}", base + done as u64, total);
+                        }).map_err(|e| e.to_string())?;
+                    sent += data.len() as u64;
+                }
+                loke.end_session_reboot().map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            match run {
+                Ok(()) => { println!("done: {}", if restore { "stock restored, phone rebooting" }
+                    else { "SevynOS flashed, phone rebooting" }); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
             }
         }
         _ => usage(),
