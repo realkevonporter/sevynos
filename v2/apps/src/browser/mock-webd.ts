@@ -282,8 +282,14 @@ export class MockWebd implements WebdClient {
   ];
 
   async status() {
-    return { running: false, version: "mock", drm: "unavailable" };
+    return {
+      running: false,
+      version: "mock",
+      drm: "unavailable",
+      capabilities: ["owner-tabs"],
+    };
   }
+  async restartDaemon() {}
 
   private applyFixture(tab: MockTab): void {
     const f = fixtureFor(tab.state.url);

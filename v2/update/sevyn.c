@@ -33540,8 +33540,49 @@ static int repl(void)
  * sevyn-web CLI shim (v2/browser-webd), which owns the SEQPACKET
  * protocol to sevyn-webd. Absent shim/daemon => exit 3 + JSON, so the
  * shell falls back to its mock ("Engine preview"). */
+/* sevyn web restart-daemon — handled natively, never forwarded:
+ * the running daemon may predate the on-disk binary (started at
+ * boot, update applied live) and silently ignore newer verbs
+ * like --owner, mirroring every Browser/PWA window (GF65
+ * 2026-12-29). SIGTERM it; init's supervisor loop respawns the
+ * current binary. This CLI execs fresh from disk each call, so
+ * the verb exists as soon as the update lands. */
+static int cmd_web_restart_daemon(void)
+{
+    DIR *proc = opendir("/proc");
+    if (!proc) {
+        printf("{\"error\":\"no-proc\"}\n");
+        return 1;
+    }
+    int signalled = 0;
+    struct dirent *ent;
+    while ((ent = readdir(proc)) != NULL) {
+        char *end = NULL;
+        long pid = strtol(ent->d_name, &end, 10);
+        if (!end || *end || pid <= 1 || pid == getpid())
+            continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+        char *comm = read_file_cap(path, 64);
+        if (!comm)
+            continue;
+        size_t len = strlen(comm);
+        while (len && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
+            comm[--len] = '\0';
+        if (strcmp(comm, "sevyn-webd") == 0 &&
+            kill((pid_t)pid, SIGTERM) == 0)
+            signalled++;
+        free(comm);
+    }
+    closedir(proc);
+    printf("{\"restarting\":true,\"signalled\":%d}\n", signalled);
+    return signalled > 0 ? 0 : 3;
+}
+
 static int cmd_web(int argc, char **argv)
 {
+    if (argc >= 1 && strcmp(argv[0], "restart-daemon") == 0)
+        return cmd_web_restart_daemon();
     if (argc < 1) {
         fprintf(stderr, "usage: sevyn web <verb> [args...] (see sevyn help)\n");
         return 2;

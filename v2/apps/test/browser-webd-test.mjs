@@ -200,6 +200,34 @@ await checkAsync("tabs/openTab are owner-scoped per app window", async () => {
   );
   assert.equal(tab.owner, "pwa-youtube-test");
 });
+await checkAsync("stale daemon global list never mirrors windows", async () => {
+  // Pre-#878 daemon: ignores --owner, tabs carry no owner field,
+  // activeId is the one global tab (GF65 2026-12-29 round 2).
+  const staleTab = (id, url) =>
+    `{"id":"${id}","url":"${url}","title":"t","private":false,"loading":false,"progress":0,"canGoBack":false,"canGoForward":false,"zoom":1,"readerAvailable":false,"pwaInstallable":false,"trackersBlocked":0}`;
+  stubExec([
+    `0\n{"tab":${staleTab("tab-1", "https://www.youtube.com/")}}`,
+    `0\n{"tabs":[${staleTab("tab-1", "https://www.youtube.com/")},${staleTab("tab-2", "https://www.facebook.com/")}],"activeId":"tab-2"}`,
+    `0\n{"tab":${staleTab("tab-3", "https://example.com/")}}`,
+    `0\n{"tabs":[${staleTab("tab-1", "https://www.youtube.com/")},${staleTab("tab-3", "https://example.com/")}],"activeId":"tab-1"}`,
+  ]);
+  const yt = new CliWebdClient("pwa-youtube-test");
+  await yt.openTab("https://www.youtube.com/");
+  const ytTabs = await yt.tabs();
+  assert.deepEqual(
+    ytTabs.tabs.map((t) => t.id),
+    ["tab-1"],
+  );
+  assert.equal(ytTabs.activeId, "tab-1");
+  const browser = new CliWebdClient("browser");
+  await browser.openTab("https://example.com/");
+  const bTabs = await browser.tabs();
+  assert.deepEqual(
+    bTabs.tabs.map((t) => t.id),
+    ["tab-3"],
+  );
+  assert.equal(bTabs.activeId, "tab-3");
+});
 await checkAsync("resolveFileChooser sends JSON paths, returns remaining", async () => {
   const calls = stubExec(['0\n{"requests":[]}']);
   const remaining = await new CliWebdClient().resolveFileChooser("fc-1", [

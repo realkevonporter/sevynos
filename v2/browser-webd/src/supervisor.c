@@ -39,7 +39,7 @@
 #define SEVYN_WEBD_ENGINE "wpe-webkit"
 #endif
 #ifndef SEVYN_WEBD_VERSION
-#define SEVYN_WEBD_VERSION "2.54.4"
+#define SEVYN_WEBD_VERSION "2.55.0"
 #endif
 
 #define MAX_TABS 64
@@ -1130,6 +1130,14 @@ static Reply dispatch(const char *verb, Json *args)
         json_obj_set(r, "engine", json_new_str(SEVYN_WEBD_ENGINE));
         json_obj_set(r, "version", json_new_str(SEVYN_WEBD_VERSION));
         json_obj_set(r, "drm", json_new_str("unavailable"));
+        /* Capability handshake: a daemon started before an update
+         * keeps running the old binary and silently ignores
+         * --owner, mirroring every PWA/Browser window (GF65
+         * 2026-12-29 round 2). Clients check this and restart us
+         * via `sevyn web restart-daemon` when it is absent. */
+        Json *caps = json_new_arr();
+        json_arr_push(caps, json_new_str("owner-tabs"));
+        json_obj_set(r, "capabilities", caps);
         return reply_ok(r);
     }
     if (strcmp(verb, "tabs") == 0) {

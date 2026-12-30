@@ -116,7 +116,13 @@ export interface PageContent {
 
 export interface WebdClient {
   readonly engine: "mock" | "wpe";
-  status(): Promise<{ running: boolean; version: string; drm: string }>;
+  status(): Promise<{
+    running: boolean;
+    version: string;
+    drm: string;
+    capabilities: string[];
+  }>;
+  restartDaemon(): Promise<void>;
   tabs(): Promise<{ tabs: TabState[]; activeId: string | null }>;
   openTab(url: string, opts?: { private?: boolean }): Promise<TabState>;
   closeTab(id: string): Promise<void>;
@@ -208,16 +214,33 @@ export class CliWebdClient implements WebdClient {
   // opening Facebook repointed YouTube and Office at facebook.com
   // (GF65 2026-12-29).
   private readonly owner: string;
+  // Defense in depth (GF65 2026-12-29 round 2): a daemon started
+  // before an update keeps running the old binary and silently
+  // ignores --owner, returning the global tab list + active tab.
+  // Chrome hid (new JS) but windows still mirrored. So the
+  // client also guards: a tab is ours only if its owner matches
+  // or this window created it; a foreign activeId is never
+  // adopted. Mirroring is then impossible even against a stale
+  // daemon, and the capability handshake below restarts it.
+  private readonly ownIds = new Set<string>();
   constructor(owner: string = "browser") {
     this.owner = owner;
   }
   async status() {
-    const { code, data } = await verb<{ version: string; drm: string }>(["status"]);
+    const { code, data } = await verb<{
+      version: string;
+      drm: string;
+      capabilities?: string[];
+    }>(["status"]);
     return {
       running: code === 0,
       version: data?.version ?? "",
       drm: data?.drm ?? "unavailable",
+      capabilities: data?.capabilities ?? [],
     };
+  }
+  async restartDaemon() {
+    await verb(["restart-daemon"]);
   }
   async tabs() {
     const { data } = await verb<{ tabs: TabState[]; activeId: string | null }>([
@@ -225,7 +248,15 @@ export class CliWebdClient implements WebdClient {
       "--owner",
       this.owner,
     ]);
-    return data ?? { tabs: [], activeId: null };
+    if (!data) return { tabs: [], activeId: null };
+    const mine = data.tabs.filter(
+      (t) => t.owner === this.owner || this.ownIds.has(t.id),
+    );
+    const activeId =
+      data.activeId && mine.some((t) => t.id === data.activeId)
+        ? data.activeId
+        : (mine[mine.length - 1]?.id ?? null);
+    return { tabs: mine, activeId };
   }
   async openTab(url: string, opts?: { private?: boolean }) {
     const args = [
@@ -237,9 +268,11 @@ export class CliWebdClient implements WebdClient {
     ];
     const { data } = await verb<{ tab: TabState }>(args);
     if (!data) throw new Error("could not open tab");
+    this.ownIds.add(data.tab.id);
     return data.tab;
   }
   async closeTab(id: string) {
+    this.ownIds.delete(id);
     await verb(["close-tab", id]);
   }
   async activate(id: string) {

@@ -649,12 +649,33 @@ export function Browser(): React.ReactElement {
     setEngine("starting");
     const cli = new CliWebdClient(ownerId);
     let running = false;
+    let caps: string[] = [];
     for (let attempt = 0; attempt < 20 && !running; attempt++) {
       const st = await cli
         .status()
-        .catch(() => ({ running: false, version: "", drm: "" }));
+        .catch(() => ({
+          running: false,
+          version: "",
+          drm: "",
+          capabilities: [] as string[],
+        }));
       running = st.running;
+      caps = st.capabilities;
       if (!running) await new Promise((r) => setTimeout(r, 500));
+    }
+    // Stale-daemon handshake (GF65 2026-12-29 round 2): a webd
+    // started before the update ignores --owner and mirrors
+    // every window. Restart it once; init respawns the on-disk
+    // binary. The client's own-tab guard covers the gap either
+    // way, so a failed restart degrades, never mirrors.
+    if (running && !caps.includes("owner-tabs")) {
+      Sevyn.log("BROWSER stale webd, restarting for owner-tabs");
+      await cli.restartDaemon().catch(() => {});
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise((r) => setTimeout(r, 500));
+        const st = await cli.status().catch(() => null);
+        if (st?.running && st.capabilities.includes("owner-tabs")) break;
+      }
     }
     let devPreview = false;
     try {
