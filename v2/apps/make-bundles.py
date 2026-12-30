@@ -631,8 +631,9 @@ def main():
             # needs the bump to land it.
             # Build 13: PWA root registration under runtime appId.
             # Build 14: PWA standalone chrome + per-app tab ownership.
+            # Build 15: stale-webd handshake + own-tab guard.
             "version": "2.1.0",
-            "build": 14,
+            "build": 15,
             "singleInstance": True,
         }
 
