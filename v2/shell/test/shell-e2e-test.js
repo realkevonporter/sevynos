@@ -15,7 +15,8 @@
 //
 // The mock's app list is extended to 13 apps (the 12 stock apps plus
 // the M10 calls app under its working title). At the 1024px mock
-// surface 13 tiles fit at the 56px max, so no shrink-to-fit happens.
+// surface the 88px side margins (AI-launcher clearance,
+// 2026-12-30) shrink 13 tiles to 50px.
 //
 // Run: node test/shell-e2e-test.js   (from v2/shell, after npm run build)
 //
@@ -1335,20 +1336,26 @@ check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
   // pressable rects instead (the two Ms and two Ss collide).
   const hits = tiles(last.ops);
   assert.equal(hits.length, 13, "13 pressable rects, got " + hits.length);
-  // 13 tiles at the 1024px mock surface fit at the 56px max.
+  // 13 tiles at the 1024px mock surface shrink to 50px: the 88px
+  // side margins reserve room for the AI launcher (2026-12-30).
   assert.ok(
-    hits.every((t) => t.w === 56 && t.h === 56),
-    "all tiles 56x56, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
+    hits.every((t) => t.w === 50 && t.h === 50),
+    "all tiles 50x50, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
   );
-  // Centered pill, not a full-width bar: 920px pill (922px ring)
-  // at x51 — 13 tiles at 56px, 14px gaps, 12px pads (2026-12-18
-  // spacing pass) — so the first tile starts at x64, the last
-  // tile ends at x960, and neighbouring slots sit 14px apart.
-  assert.equal(hits[0].x, 64, "first tile x=64, got " + hits[0].x);
+  // Centered pill, not a full-width bar: 842px pill at x91 — 13
+  // tiles at 50px, 14px gaps, 12px pads — so the first tile
+  // starts at x103, the last tile ends at x921, and neighbouring
+  // slots sit 14px apart. The pill's right edge (933 with pad)
+  // stays clear of the AI button's left edge (1024-16-56=952).
+  assert.equal(hits[0].x, 103, "first tile x=103, got " + hits[0].x);
   assert.equal(
     hits[12].x + hits[12].w,
-    960,
-    "last tile right=960, got " + (hits[12].x + hits[12].w),
+    921,
+    "last tile right=921, got " + (hits[12].x + hits[12].w),
+  );
+  assert.ok(
+    hits[12].x + hits[12].w + 12 <= 1024 - 16 - 56 - 16,
+    "pill clears the AI launcher by 16px",
   );
   assert.equal(hits[1].x - (hits[0].x + hits[0].w), 14, "14px gap between tile slots");
   // Glass: the pill fill is present.
@@ -2153,9 +2160,9 @@ check("status push re-renders the tray", () => {
   // Icon drag / dock reorder (gap unit 17, audit #20): dragging a
   // dock tile past its neighbours slides the others aside and drops
   // it into the new slot; the order persists through the order file.
-  // Geometry at the mock surface (13 apps, 56px tiles, 920px pill
-  // at x52 — tile centres 92 + i*70): Files starts at centre 92,
-  // Browser's centre is 232, so a release at x272 lands at index 2
+  // Geometry at the mock surface (13 apps, 50px tiles, 842px pill
+  // at x91 — tile centres 128 + i*64): Files starts at centre 128,
+  // Browser's centre is 256, so a release at x272 lands at index 2
   // (past Browser's centre). The pointer path uses the hover test's
   // assumed-geometry tile centre y (715.5): the mock stacks the dock
   // below the surface vertically, so the rect y is not the tile's
@@ -2576,8 +2583,8 @@ check("status push re-renders the tray", () => {
     "pointer hover is static: highlight + tooltip, icons never move",
     async () => {
       // Hover point from the dock's assumed geometry (1024x768, 13
-      // apps, 56px tiles, 14px gaps: 920px pill at x52, tile 3
-      // centre (302, 715.5)). Kevon removed magnification
+      // apps, 50px tiles, 14px gaps: 842px pill at x91, tile 3
+      // centre (320, 715.5); x302 is inside its half-pitch. Kevon removed magnification
       // 2026-12-20 because surrounding icons appeared to move:
       // every slot and every icon face must stay exactly resting
       // size/position, with only a highlight + tooltip added.
