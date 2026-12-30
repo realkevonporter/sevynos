@@ -39,7 +39,7 @@
 #define SEVYN_WEBD_ENGINE "wpe-webkit"
 #endif
 #ifndef SEVYN_WEBD_VERSION
-#define SEVYN_WEBD_VERSION "2.55.0"
+#define SEVYN_WEBD_VERSION "2.56.0"
 #endif
 
 #define MAX_TABS 64
@@ -1137,6 +1137,7 @@ static Reply dispatch(const char *verb, Json *args)
          * via `sevyn web restart-daemon` when it is absent. */
         Json *caps = json_new_arr();
         json_arr_push(caps, json_new_str("owner-tabs"));
+        json_arr_push(caps, json_new_str("sevyn-ua"));
         json_obj_set(r, "capabilities", caps);
         return reply_ok(r);
     }

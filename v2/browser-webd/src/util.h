@@ -20,6 +20,21 @@ double webd_clamp_zoom(double z);
  * Those navigations get a coherent macOS Safari UA per-navigation;
  * every other site keeps the default SevynBrowser UA. */
 bool webd_is_microsoft_mail_host(const char *host);
+/* Honest default identity (Kevon 2026-12-29: Facebook login alert
+ * read "Safari on Linux"). We are Sevyn Browser on SevynOS, not
+ * Safari and not a Linux desktop: platform + product tokens say
+ * so up front, AppleWebKit/(KHTML, like Gecko) stay only as the
+ * engine-compat tokens every WebKit browser carries. No per-user
+ * tokens (Sevyn ID contract). Sites that gate on Safari get a
+ * documented per-host quirk below, never a global Safari claim. */
+const char *webd_default_user_agent(void);
+/* Per-host UA quirks — the ONLY places we claim another browser,
+ * each because the site rejects the honest UA (documented):
+ * - Microsoft mail/auth: Outlook supports Safari only on macOS;
+ *   honest UA gets OwaBasicUnsupportedException (GF65 2026-12-21).
+ * WhatsApp/Google gating is unproven on device; no quirk until a
+ * GF65 failure names it. */
+const char *webd_microsoft_mail_user_agent(void);
 /* True when `host` equals a tracker domain or is a subdomain of one. */
 bool webd_is_tracker_host(const char *host);
 /* NULL-terminated seed tracker domain table (content filter rules). */

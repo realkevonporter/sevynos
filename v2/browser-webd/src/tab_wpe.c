@@ -652,10 +652,7 @@ static gboolean on_decide_policy(WebKitWebView *view,
         return FALSE;
     WebKitWebsitePolicies *policies =
         webkit_website_policies_new_with_policies(
-            "custom-user-agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-            "Version/18.3 Safari/605.1.15",
+            "custom-user-agent", webd_microsoft_mail_user_agent(),
             NULL);
     webkit_policy_decision_use_with_policies(decision, policies);
     g_object_unref(policies);
@@ -1698,12 +1695,12 @@ int tab_process_main(int argc, char **argv)
     webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
     webkit_settings_set_enable_site_specific_quirks(settings, TRUE);
     webkit_settings_set_enable_fullscreen(settings, TRUE);
-    /* No identity headers tied to the Sevyn ID (contract): a plain
-     * engine UA, no per-user tokens. */
-    webkit_settings_set_user_agent(
-        settings,
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 "
-        "(KHTML, like Gecko) Version/17.0 Safari/605.1.15 SevynBrowser/1.0");
+    /* Honest identity: Sevyn Browser on SevynOS (util.c), no
+     * Safari/Linux claim, no per-user tokens (Sevyn ID contract).
+     * navigator.userAgent/platform derive from this string in
+     * WebKit; UA-CH is not sent by WPE WebKit, so nothing else
+     * contradicts it. */
+    webkit_settings_set_user_agent(settings, webd_default_user_agent());
 
     g_signal_connect(t->wpe_view, "buffer-rendered",
                      G_CALLBACK(on_buffer_rendered), NULL);

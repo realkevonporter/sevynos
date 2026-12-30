@@ -632,8 +632,9 @@ def main():
             # Build 13: PWA root registration under runtime appId.
             # Build 14: PWA standalone chrome + per-app tab ownership.
             # Build 15: stale-webd handshake + own-tab guard.
+            # Build 16: sevyn-ua capability handshake (honest UA).
             "version": "2.1.0",
-            "build": 15,
+            "build": 16,
             "singleInstance": True,
         }
 

@@ -668,13 +668,13 @@ export function Browser(): React.ReactElement {
     // every window. Restart it once; init respawns the on-disk
     // binary. The client's own-tab guard covers the gap either
     // way, so a failed restart degrades, never mirrors.
-    if (running && !caps.includes("owner-tabs")) {
-      Sevyn.log("BROWSER stale webd, restarting for owner-tabs");
+    if (running && !(caps.includes("owner-tabs") && caps.includes("sevyn-ua"))) {
+      Sevyn.log("BROWSER stale webd, restarting for owner-tabs/sevyn-ua");
       await cli.restartDaemon().catch(() => {});
       for (let attempt = 0; attempt < 20; attempt++) {
         await new Promise((r) => setTimeout(r, 500));
         const st = await cli.status().catch(() => null);
-        if (st?.running && st.capabilities.includes("owner-tabs")) break;
+        if (st?.running && st.capabilities.includes("owner-tabs") && st.capabilities.includes("sevyn-ua")) break;
       }
     }
     let devPreview = false;

@@ -286,7 +286,7 @@ export class MockWebd implements WebdClient {
       running: false,
       version: "mock",
       drm: "unavailable",
-      capabilities: ["owner-tabs"],
+      capabilities: ["owner-tabs", "sevyn-ua"],
     };
   }
   async restartDaemon() {}
