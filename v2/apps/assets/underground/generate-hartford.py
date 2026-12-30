@@ -3147,11 +3147,20 @@ def main():
             report_lods["lod%d" % lod]["tris"]))
     cells.sort(key=lambda c: (c["cx"], c["cz"]))
 
-    # Re-cook asset-manifest.json: preserve non-hartford entries.
+    # Re-cook asset-manifest.json: preserve non-hartford
+    # entries, but refresh their bytes/sha256 from disk —
+    # engine models are re-synced from gen_underground between
+    # cooks, and a stale hash fails make-bundles loudly
+    # (build29 integration, 2026-12-30).
     manifest_path = os.path.join(HERE, "asset-manifest.json")
     manifest = json.load(open(manifest_path))
     kept = [a for a in manifest["assets"]
             if not os.path.basename(a["path"]).startswith("hartford-cell-")]
+    for a in kept:
+        raw = open(os.path.join(
+            MODELS, os.path.basename(a["path"])), "rb").read()
+        a["bytes"] = len(raw)
+        a["sha256"] = hashlib.sha256(raw).hexdigest()
     manifest_cells = []
     for c in cells:
         manifest_cells.append((c["file"], c))
