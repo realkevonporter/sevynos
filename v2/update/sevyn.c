@@ -464,7 +464,7 @@ static void print_usage(FILE *f)
             "  sevyn web open-tab [--private] <url>\n"
             "                              open a WPE tab (JSON)\n"
             "  sevyn web close-tab <id>    close a WPE tab\n"
-            "  sevyn web <verb> [args...]  Sevyn Browser control plane\n"
+            "  sevyn web <verb> [args...]  Falcon control plane\n"
             "                              (tabs/open-tab/navigate/reader/\n"
             "                              privacy-report/downloads/...;\n"
             "                              forwarded to sevyn-webd, JSON\n"
@@ -33536,7 +33536,7 @@ static int repl(void)
 }
 
 
-/* sevyn web ... — Sevyn Browser control plane. Thin forwarder to the
+/* sevyn web ... — Falcon control plane. Thin forwarder to the
  * sevyn-web CLI shim (v2/browser-webd), which owns the SEQPACKET
  * protocol to sevyn-webd. Absent shim/daemon => exit 3 + JSON, so the
  * shell falls back to its mock ("Engine preview"). */

@@ -84,13 +84,13 @@ let browserAgentBridge: BrowserAgentBridge | null = null;
 
 function browserBridge(): BrowserAgentBridge {
   if (browserAgentBridge === null) {
-    throw new ActionError("not_ready", "Browser is still starting up.");
+    throw new ActionError("not_ready", "Falcon is still starting up.");
   }
   return browserAgentBridge;
 }
 
 declareActions({
-  description: "Browser — open pages, search the web, manage tabs.",
+  description: "Falcon — open pages, search the web, manage tabs.",
   state: () =>
     browserAgentBridge !== null ? browserAgentBridge.state() : { tabs: [], activeTabId: null },
   actions: [
@@ -668,13 +668,13 @@ export function Browser(): React.ReactElement {
     // every window. Restart it once; init respawns the on-disk
     // binary. The client's own-tab guard covers the gap either
     // way, so a failed restart degrades, never mirrors.
-    if (running && !(caps.includes("owner-tabs") && caps.includes("sevyn-ua"))) {
-      Sevyn.log("BROWSER stale webd, restarting for owner-tabs/sevyn-ua");
+    if (running && !(caps.includes("owner-tabs") && caps.includes("falcon-ua"))) {
+      Sevyn.log("BROWSER stale webd, restarting for owner-tabs/falcon-ua");
       await cli.restartDaemon().catch(() => {});
       for (let attempt = 0; attempt < 20; attempt++) {
         await new Promise((r) => setTimeout(r, 500));
         const st = await cli.status().catch(() => null);
-        if (st?.running && st.capabilities.includes("owner-tabs") && st.capabilities.includes("sevyn-ua")) break;
+        if (st?.running && st.capabilities.includes("owner-tabs") && st.capabilities.includes("falcon-ua")) break;
       }
     }
     let devPreview = false;
@@ -1137,7 +1137,7 @@ export function Browser(): React.ReactElement {
               lineHeight: 20,
             }}
           >
-            Sevyn Browser prevented {report.sitesPrevented} websites from profiling you.{" "}
+            Falcon prevented {report.sitesPrevented} websites from profiling you.{" "}
             {report.thirdPartyCookiesBlocked} third-party cookies blocked. No cross-site
             tracking — by default, not by setting.
           </Text>
@@ -1375,7 +1375,7 @@ export function Browser(): React.ReactElement {
       <Text style={{ fontSize: 22, fontWeight: "700", color: p.textPrimary }}>
         {engine === "starting"
           ? "Starting browser engine…"
-          : "Browser engine isn't running"}
+          : "Falcon engine isn't running"}
       </Text>
       {engine === "down" ? (
         <>

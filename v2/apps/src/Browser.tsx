@@ -253,13 +253,13 @@ let browserAgentBridge: BrowserAgentBridge | null = null;
 
 function browserBridge(): BrowserAgentBridge {
   if (browserAgentBridge === null) {
-    throw new ActionError("not_ready", "Browser is still starting up.");
+    throw new ActionError("not_ready", "Falcon is still starting up.");
   }
   return browserAgentBridge;
 }
 
 declareActions({
-  description: "Browser — open pages, search the web, manage tabs.",
+  description: "Falcon — open pages, search the web, manage tabs.",
   state: () =>
     browserAgentBridge !== null ? browserAgentBridge.state() : { tabs: [], activeTabId: null },
   actions: [

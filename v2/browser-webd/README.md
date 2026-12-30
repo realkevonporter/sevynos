@@ -1,4 +1,4 @@
-# sevyn-webd — Sevyn Browser engine daemon
+# sevyn-webd — Falcon engine daemon
 
 WPE WebKit 2.54 (WPEPlatform headless API) behind the contract in
 `../CONTRACT.md`. Kevon picked "build WPE ourselves" 2026-12-12; the
@@ -129,7 +129,7 @@ still go through the permission table (no push service behind web
 notifications yet); and a site that gates its PWA UI on a mobile
 user agent may serve its desktop web app instead — the catalog
 startUrls are the sites' published PWA entry points, not a
-guarantee about what each site serves SevynBrowser's UA.
+guarantee about what each site serves Falcon's UA.
 
 ## Frame path (host integration)
 

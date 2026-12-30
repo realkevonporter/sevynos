@@ -1945,7 +1945,7 @@ export function Settings(): React.ReactElement {
   const [accountSigningIn, setAccountSigningIn] =
     React.useState<boolean>(false);
   // Guards: one renewal at a time; one sign-in flow at a time
-  // (its private Browser tab, poll timer, and cancel flag).
+  // (its private Falcon tab, poll timer, and cancel flag).
   const accountRefreshingRef = React.useRef<boolean>(false);
   const accountSignInRef = React.useRef<{
     tabId: string;
@@ -2091,8 +2091,8 @@ export function Settings(): React.ReactElement {
     setAccountSigningIn(true);
     setAccountMessage(
       create
-        ? "Opening the Sevyn ID create-account page in the Browser…"
-        : "Opening the Sevyn ID sign-in page in the Browser…",
+        ? "Opening the Sevyn ID create-account page in Falcon…"
+        : "Opening the Sevyn ID sign-in page in Falcon…",
     );
     const flow: {
       tabId: string;
@@ -2161,7 +2161,7 @@ export function Settings(): React.ReactElement {
     }
     if (!tabId) {
       fail(
-        "Couldn't open the sign-in page — the Browser's web " +
+        "Couldn't open the sign-in page — Falcon's web " +
           "engine may be down. Try again in a moment.",
       );
       return;
@@ -2177,10 +2177,10 @@ export function Settings(): React.ReactElement {
     }
     setAccountMessage(
       browserOpened
-        ? "Finish signing in in the Browser tab, then come back " +
+        ? "Finish signing in in the Falcon tab, then come back " +
             "here — this pane completes the sign-in for you."
-        : "The sign-in page is open in a private Browser tab — " +
-            "open the Browser to finish signing in.",
+        : "The sign-in page is open in a private Falcon tab — " +
+            "open Falcon to finish signing in.",
     );
     const deadline = Date.now() + 5 * 60 * 1000;
     let pollFailures = 0;
@@ -2213,7 +2213,7 @@ export function Settings(): React.ReactElement {
         pollFailures += 1;
         if (pollFailures >= 5) {
           fail(
-            "Lost contact with the Browser's web engine during " +
+            "Lost contact with Falcon's web engine during " +
               "sign-in. Try again in a moment.",
           );
           return;

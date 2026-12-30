@@ -46,7 +46,7 @@ interface Fixture {
 }
 
 const ARTICLE_PARAS = [
-  "Every browser you have used on a desktop is, underneath, a guest. It brings its own window, its own focus rules, its own idea of how scrolling should feel — and the operating system negotiates. Sevyn Browser ends the negotiation. One native process per tab renders into a texture; Genesis composites it inside the browser window exactly like a React Native view. Resize is a layout pass, not a treaty.",
+  "Every browser you have used on a desktop is, underneath, a guest. It brings its own window, its own focus rules, its own idea of how scrolling should feel — and the operating system negotiates. Falcon ends the negotiation. One native process per tab renders into a texture; Genesis composites it inside the browser window exactly like a React Native view. Resize is a layout pass, not a treaty.",
   "The engine is WPE WebKit, the embeddable branch of the same WebKit that powers Safari. That lineage matters: service workers, installable web apps, reader extraction, and the WebExtensions subset that ad-blockers and password managers actually use. What it does not bring is Chromium's weight — no second browser hiding inside your operating system image.",
   "Install a web app and it becomes a SevynOS app: its own Dock icon, its own window, offline storage, notifications through the system. Extensions run sandboxed with per-site permissions you grant, Safari-style. Private tabs leave nothing behind — no history, no cookies, no cache.",
   "The honest limits stay on the label. Widevine DRM is unavailable, so Netflix-class video will not play; that is stated plainly rather than discovered. Everything else — the open web, at 60 frames per second, in a window that behaves — is the point.",
@@ -286,7 +286,7 @@ export class MockWebd implements WebdClient {
       running: false,
       version: "mock",
       drm: "unavailable",
-      capabilities: ["owner-tabs", "sevyn-ua"],
+      capabilities: ["owner-tabs", "falcon-ua"],
     };
   }
   async restartDaemon() {}

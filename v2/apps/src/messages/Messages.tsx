@@ -1242,7 +1242,7 @@ function SevynIdLogin(props: {
         <Text style={S.section}>SIGN IN WITH SEVYN ID</Text>
         <View style={[S.card, S.authCard]}>
           <Text style={S.body}>
-            Signing in with your Sevyn ID — the sign-in page opened in the Browser as a private tab. Use
+            Signing in with your Sevyn ID — the sign-in page opened in Falcon as a private tab. Use
             your Sevyn ID email and password there; the app never sees them. When sign-in
             completes you will return here.
           </Text>

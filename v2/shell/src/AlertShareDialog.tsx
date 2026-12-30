@@ -286,7 +286,7 @@ export function AlertShareDialog(props: AlertShareDialogProps): React.ReactEleme
     }
     if (request.url && !browserExcluded) {
       buttons.push({
-        label: "Open in Browser",
+        label: "Open in Falcon",
         testID: "share-browser",
         kind: "default",
         onPress: () => {
@@ -295,10 +295,10 @@ export function AlertShareDialog(props: AlertShareDialogProps): React.ReactEleme
               if (execOutput(raw).code === 0) {
                 answer({ action: "sharedAction", activityType: "browser" });
               } else {
-                setError("Could not open the link in the Browser.");
+                setError("Could not open the link in Falcon.");
               }
             },
-            () => setError("Could not open the link in the Browser."),
+            () => setError("Could not open the link in Falcon."),
           );
         },
       });

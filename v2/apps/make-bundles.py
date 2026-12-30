@@ -306,7 +306,7 @@ AGENT_BLOCKS = {
     },
     "browser": {
         "sdk": 1,
-        "description": "Browser — open pages, search the web, manage tabs.",
+        "description": "Falcon — open pages, search the web, manage tabs.",
         "actions": [
             _act("open_url", "Open a web page in the active tab", "routine",
                  {"url": _param("string", True, "The address to open", maxLength=2048)},
@@ -633,8 +633,10 @@ def main():
             # Build 14: PWA standalone chrome + per-app tab ownership.
             # Build 15: stale-webd handshake + own-tab guard.
             # Build 16: sevyn-ua capability handshake (honest UA).
+            # Build 17: renamed Falcon (Kevon 2026-12-29); app id
+            # stays "browser" so installs/PWAs do not break.
             "version": "2.1.0",
-            "build": 16,
+            "build": 17,
             "singleInstance": True,
         }
 

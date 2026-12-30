@@ -1943,7 +1943,7 @@ export function Photos(): React.ReactElement {
             >
               {isVideo
                 ? "Videos play in the Video app."
-                : "This format has no decoder yet (GIF) — it opens in the Browser for now."}
+                : "This format has no decoder yet (GIF) — it opens in Falcon for now."}
             </Text>
             <Pressable
               onPress={() => {
@@ -1953,7 +1953,7 @@ export function Photos(): React.ReactElement {
                 const app = isVideo ? "video" : "browser";
                 if (!Sevyn.launchApp(app, photo.path)) {
                   setViewerNote(
-                    isVideo ? "Could not open Video." : "Could not open the Browser.",
+                    isVideo ? "Could not open Video." : "Could not open Falcon.",
                   );
                 }
               }}
@@ -1974,7 +1974,7 @@ export function Photos(): React.ReactElement {
                   color: resolveAccent(accent, mode).onFill,
                 }}
               >
-                {isVideo ? "Open in Video" : "Open in Browser"}
+                {isVideo ? "Open in Video" : "Open in Falcon"}
               </Text>
             </Pressable>
           </View>

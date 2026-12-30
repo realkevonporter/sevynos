@@ -54,8 +54,8 @@ const STRINGS = {
   skip: "Set up later",
   back: "Back",
   loadingBody:
-    "Signing in with your Sevyn ID — the sign-in page opened in the Browser as a private tab. Use your Sevyn ID email and password there; the OS never sees them. When sign-in completes you will return here.",
-  reopenBrowser: "Open the Browser again",
+    "Signing in with your Sevyn ID — the sign-in page opened in Falcon as a private tab. Use your Sevyn ID email and password there; the OS never sees them. When sign-in completes you will return here.",
+  reopenBrowser: "Open Falcon again",
   doneTitle: "You're signed in",
   doneBody: "Signed in as ",
   doneContinue: "Continue",

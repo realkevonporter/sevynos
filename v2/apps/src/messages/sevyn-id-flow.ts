@@ -325,7 +325,7 @@ export class SevynIdFlow {
     this.authorizeUrlValue = url;
     this.redirectUriValue = redirect;
     this.issuedStateValue = state;
-    // Open the authorize page as a private Browser (WPE) tab.
+    // Open the authorize page as a private Falcon (WPE) tab.
     // No Chromium fallback: if webd does not answer, say so
     // honestly instead of silently using the old popup.
     const opened = runCli(
@@ -335,7 +335,7 @@ export class SevynIdFlow {
     const tabId = opened.code === 0 ? parseOpenedTabId(opened.out) : null;
     if (!tabId) {
       this.fail(
-        "Could not open the sign-in page — the Browser engine is not answering. Try again, or set up later.",
+        "Could not open the sign-in page — the Falcon engine is not answering. Try again, or set up later.",
       );
       return;
     }
