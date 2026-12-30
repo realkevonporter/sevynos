@@ -143,6 +143,7 @@ import * as countyRepair from "./county";
 import {
   RADAR_COLORS,
   buildInterstateShields,
+  buildRoadLabels,
   buildRadarSegments,
   cycleRadarZoom,
   defaultRadarZoom,
@@ -1838,7 +1839,7 @@ export function UndergroundApp(): React.ReactElement {
       radarZoomRef.current = cycleRadarZoom(radarZoomRef.current);
       setRadarZoomIdx(radarZoomRef.current);
       setNotice(
-        `Radar ${radarZoom(radarZoomRef.current).label} · ${radarScaleLabel(radarZoom(radarZoomRef.current).radiusM)}`,
+        `Map ${radarZoom(radarZoomRef.current).label} · ${radarScaleLabel(radarZoom(radarZoomRef.current).radiusM)}`,
       );
       return;
     }
@@ -1848,7 +1849,7 @@ export function UndergroundApp(): React.ReactElement {
     ) {
       radarModeRef.current = radarModeRef.current === "heading" ? "north" : "heading";
       setRadarMode(radarModeRef.current);
-      setNotice(radarModeRef.current === "north" ? "Radar north-up" : "Radar heading-up");
+      setNotice(radarModeRef.current === "north" ? "Map north-up" : "Map heading-up");
       return;
     }
     if (key === "mute") {
@@ -1956,7 +1957,8 @@ export function UndergroundApp(): React.ReactElement {
   const speedKmh = playerVehicle ? Math.round(vehicleSpeed(playerVehicle) * 3.6) : 0;
   const marker = screen === "roam" ? nearestMarker() : null;
 
-  // GTA / NFS Underground style circular radar (Wave 7): player
+  // Phone-maps style race map (Kevon: "look similar to maps on a
+  // phone") on the Wave 7 radar: player
   // pinned to the centre, world rotates with heading (or
   // north-up), real road network, route/blips/shields on top.
   // Pure projection/styling lives in ./minimap (unit-tested);
@@ -2048,6 +2050,7 @@ export function UndergroundApp(): React.ReactElement {
       radarRoadCacheRef.current = { key: cacheKey, el: roadLayer };
     }
     const shields = buildInterstateShields(roads, view);
+    const roadLabels = buildRoadLabels(roads, view);
 
     // Blips (POI / businesses / towns / events / rivals).
     const blipInputs: RadarBlipInput[] = [];
@@ -2107,7 +2110,7 @@ export function UndergroundApp(): React.ReactElement {
       routeOverlay = (
         <>
           {segments.map((seg, i) => {
-            const w = seg.state === "next" ? 5 : 2;
+            const w = seg.state === "next" ? 6 : 3;
             return (
               <React.Fragment key={"seg" + i}>
                 {seg.state === "next" ? (
@@ -2119,7 +2122,7 @@ export function UndergroundApp(): React.ReactElement {
                       width: seg.length,
                       height: 8,
                       borderRadius: 4,
-                      backgroundColor: GUIDANCE_COLORS.player,
+                      backgroundColor: RADAR_COLORS.routeCasing,
                       transform: [{ rotate: seg.angleDeg + "deg" }],
                     }}
                   />
@@ -2135,10 +2138,10 @@ export function UndergroundApp(): React.ReactElement {
                     opacity: seg.state === "done" ? 0.35 : 1,
                     backgroundColor:
                       seg.state === "next"
-                        ? GUIDANCE_COLORS.next
+                        ? RADAR_COLORS.route
                         : seg.state === "done"
                           ? GUIDANCE_COLORS.done
-                          : GUIDANCE_COLORS.upcoming,
+                          : RADAR_COLORS.routeUpcoming,
                     transform: [{ rotate: seg.angleDeg + "deg" }],
                   }}
                 />
@@ -2155,10 +2158,10 @@ export function UndergroundApp(): React.ReactElement {
                     top: m.top - 7,
                     width: 14,
                     height: 14,
-                    backgroundColor: GUIDANCE_COLORS.next,
+                    borderRadius: 7,
+                    backgroundColor: RADAR_COLORS.destination,
                     borderWidth: 2,
-                    borderColor: GUIDANCE_COLORS.player,
-                    transform: [{ rotate: "45deg" }],
+                    borderColor: "#ffffff",
                   }}
                 />
                 <Text
@@ -2168,7 +2171,7 @@ export function UndergroundApp(): React.ReactElement {
                     top: Math.min(size - 14, Math.max(2, m.top - 20)),
                     fontSize: 9,
                     fontWeight: "bold",
-                    color: GUIDANCE_COLORS.player,
+                    color: "#ffffff",
                   }}
                 >
                   {m.state === "final" ? "FIN" : "NEXT"}
@@ -2233,18 +2236,27 @@ export function UndergroundApp(): React.ReactElement {
       }
     }
 
+    // Phone-nav turn chip: distance to next checkpoint.
+    let turnChip: string | null = null;
+    if (screen === "race" && race && guidanceOn) {
+      const gate = race.route[playerRacer(race).gate];
+      if (gate) {
+        const d = Math.hypot(gate.x - vehicle.x, gate.z - vehicle.z);
+        turnChip = d >= 1000 ? `NEXT ${(d / 1000).toFixed(1)} km` : `NEXT ${Math.round(d)} m`;
+      }
+    }
     const north = northIndicator(view);
     const centre = size / 2;
     return (
       <Pressable
-        accessibilityLabel="Radar minimap, tap to change zoom"
+        accessibilityLabel="Race map, tap to change zoom"
         onPress={() => menuActionRef.current("radar-zoom")}
         style={{
           width: size,
           height: size,
-          borderRadius: size / 2,
-          backgroundColor: RADAR_COLORS.ringOuter,
-          borderWidth: 2,
+          borderRadius: 24,
+          backgroundColor: RADAR_COLORS.land,
+          borderWidth: 1,
           borderColor: RADAR_COLORS.ring,
           position: "relative",
           overflow: "hidden",
@@ -2254,11 +2266,10 @@ export function UndergroundApp(): React.ReactElement {
         <View
           style={{
             position: "absolute",
-            left: 3,
-            top: 3,
-            width: size - 6,
-            height: size - 6,
-            borderRadius: (size - 6) / 2,
+            left: 0,
+            top: 0,
+            width: size,
+            height: size,
             backgroundColor: RADAR_COLORS.land,
           }}
         />
@@ -2273,11 +2284,30 @@ export function UndergroundApp(): React.ReactElement {
               height: size * f,
               borderRadius: (size * f) / 2,
               borderWidth: 1,
-              borderColor: "rgba(148,163,184,0.16)",
+              borderColor: "rgba(255,255,255,0.05)",
             }}
           />
         ))}
         {roadLayer}
+        {/* Street labels along roads, phone-maps style */}
+        {roadLabels.map((lb, i) => (
+          <Text
+            key={"rl" + i}
+            style={{
+              position: "absolute",
+              left: lb.left - 40,
+              top: lb.top - 7,
+              width: 80,
+              textAlign: "center",
+              fontSize: lb.tier === "street" ? 8 : 9,
+              fontWeight: lb.tier === "street" ? "normal" : "bold",
+              color: RADAR_COLORS.label,
+              transform: [{ rotate: lb.angleDeg + "deg" }],
+            }}
+          >
+            {lb.text}
+          </Text>
+        ))}
         {routeOverlay}
         {/* POI blips */}
         {blips.map((b, i) =>
@@ -2310,8 +2340,8 @@ export function UndergroundApp(): React.ReactElement {
                 alignItems: "center",
                 justifyContent: "center",
                 opacity: b.clamped ? 0.8 : 1,
-                backgroundColor: "rgba(5,8,16,0.85)",
-                borderWidth: 1.5,
+                backgroundColor: "rgba(32,36,42,0.92)",
+                borderWidth: 1,
                 borderColor: b.color,
               }}
             >
@@ -2330,6 +2360,7 @@ export function UndergroundApp(): React.ReactElement {
               width: 28,
               height: 16,
               borderRadius: 4,
+              overflow: "hidden",
               alignItems: "center",
               justifyContent: "center",
               backgroundColor: RADAR_COLORS.shieldBg,
@@ -2337,7 +2368,8 @@ export function UndergroundApp(): React.ReactElement {
               borderColor: RADAR_COLORS.shieldText,
             }}
           >
-            <Text style={{ fontSize: 9, fontWeight: "bold", color: RADAR_COLORS.shieldText }}>
+            <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: 4, backgroundColor: RADAR_COLORS.shieldTop }} />
+            <Text style={{ fontSize: 9, fontWeight: "bold", color: RADAR_COLORS.shieldText, marginTop: 3 }}>
               {sh.label}
             </Text>
           </View>
@@ -2361,14 +2393,16 @@ export function UndergroundApp(): React.ReactElement {
               {b.label}
             </Text>
           ))}
-        {/* Player arrow, pinned to the centre */}
+        {/* Navigation puck: accuracy halo + blue puck, centre */}
+        <View style={{ position: "absolute", left: centre - 22, top: centre - 22, width: 44, height: 44, borderRadius: 22, backgroundColor: "rgba(10,132,255,0.18)" }} />
+        <View style={{ position: "absolute", left: centre - 13, top: centre - 13, width: 26, height: 26, borderRadius: 13, backgroundColor: RADAR_COLORS.player, borderWidth: 2.5, borderColor: "#ffffff" }} />
         <View
           style={{
             position: "absolute",
-            left: centre - 10,
-            top: centre - 10,
-            width: 20,
-            height: 20,
+            left: centre - 8,
+            top: centre - 8,
+            width: 16,
+            height: 16,
             alignItems: "center",
             justifyContent: "center",
             transform: [{ rotate: playerArrowDeg(view) + "deg" }],
@@ -2378,12 +2412,12 @@ export function UndergroundApp(): React.ReactElement {
             style={{
               width: 0,
               height: 0,
-              borderLeftWidth: 9,
-              borderRightWidth: 9,
-              borderBottomWidth: 18,
+              borderLeftWidth: 7,
+              borderRightWidth: 7,
+              borderBottomWidth: 14,
               borderLeftColor: "transparent",
               borderRightColor: "transparent",
-              borderBottomColor: RADAR_COLORS.playerOutline,
+              borderBottomColor: "#ffffff",
               position: "absolute",
             }}
           />
@@ -2391,9 +2425,9 @@ export function UndergroundApp(): React.ReactElement {
             style={{
               width: 0,
               height: 0,
-              borderLeftWidth: 6.5,
-              borderRightWidth: 6.5,
-              borderBottomWidth: 14,
+              borderLeftWidth: 5,
+              borderRightWidth: 5,
+              borderBottomWidth: 11,
               borderLeftColor: "transparent",
               borderRightColor: "transparent",
               borderBottomColor: RADAR_COLORS.player,
@@ -2411,13 +2445,18 @@ export function UndergroundApp(): React.ReactElement {
             borderRadius: 8,
             alignItems: "center",
             justifyContent: "center",
-            backgroundColor: "rgba(5,8,16,0.85)",
+            backgroundColor: "#ffffff",
             borderWidth: 1,
-            borderColor: RADAR_COLORS.ring,
+            borderColor: "rgba(0,0,0,0.25)",
           }}
         >
-          <Text style={{ fontSize: 9, fontWeight: "bold", color: RADAR_COLORS.north }}>N</Text>
+          <Text style={{ fontSize: 9, fontWeight: "bold", color: "#ea4335" }}>N</Text>
         </View>
+        {turnChip ? (
+          <View style={{ position: "absolute", left: 8, top: 8, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 4, backgroundColor: RADAR_COLORS.route }}>
+            <Text style={{ fontSize: 10, fontWeight: "bold", color: "#ffffff" }}>{turnChip}</Text>
+          </View>
+        ) : null}
         {/* Zoom / scale readout */}
         <Text
           style={{
@@ -2428,10 +2467,10 @@ export function UndergroundApp(): React.ReactElement {
             textAlign: "center",
             fontSize: 9,
             fontWeight: "bold",
-            color: RADAR_COLORS.label,
+            color: RADAR_COLORS.labelMuted,
           }}
         >
-          {`${zoom.label} · ${radarScaleLabel(view.radiusM)}${view.mode === "north" ? " · N-UP" : ""}`}
+          {`${radarScaleLabel(view.radiusM)}${view.mode === "north" ? " · N-up" : ""}`}
         </Text>
       </Pressable>
     );
@@ -2978,7 +3017,7 @@ export function UndergroundApp(): React.ReactElement {
                 "E interact/shift up, Q shift down, R reset, C camera, P/Esc pause, M mute, " +
                 "Tab debug HUD (adapter/present/perf/streaming lines). " +
                 "N / D-pad Down toggles race guidance (road chevrons, checkpoint beacon, radar route, wrong-way warning). " +
-                "Radar minimap: circular, heading-up, real roads (I-84/I-91 highlighted at county zoom); " +
+                "Race map: phone-maps style, heading-up, labelled real roads, blue route (I-84/I-91 shields at county zoom); " +
                 "Z / D-pad Up / tap radar cycles street-city-county-region zoom, B / right-stick click toggles north-up.\n\n" +
                 "Drift: handbrake + steer at speed, counter-steer to hold it. " +
                 "Drifting and near misses refill nitro. Ramps in the east plaza launch you.\n\n" +

@@ -1,5 +1,6 @@
-// Sevyn Underground — GTA / NFS Underground style radar minimap
-// (2026-12-30, Wave 7). Replaces the old square "graph" minimap
+// Sevyn Underground — phone-maps style race map (Kevon 2026-12-30: "The race map
+// should look similar to maps on a phone"), on the Wave 7 radar.
+// Replaces the old square "graph" minimap
 // (8x8 grid lines over the whole city, player dot wandering) with
 // a circular, player-centred radar:
 //
@@ -291,38 +292,83 @@ export function roadStyle(tier: RoadTier, radiusM: number): RoadStyle | null {
   const region = radiusM > 4000;
   switch (tier) {
     case "interstate":
-      return {
-        color: "#ffb020",
-        casing: "#5b3405",
-        widthPx: region ? 4 : zoomedOut ? 5 : radiusM > 450 ? 5 : 6,
-        opacity: 1,
-      };
+      // Phone-maps motorway: saturated orange fill, darker orange casing.
+      return { color: "#ff9f0a", casing: "#8a5200", widthPx: region ? 4.5 : zoomedOut ? 5.5 : 7, opacity: 1 };
     case "highway":
-      return {
-        color: "#f59e0b",
-        casing: "#4a2c05",
-        widthPx: region ? 3 : zoomedOut ? 4 : radiusM > 450 ? 4 : 5,
-        opacity: 0.95,
-      };
+      return { color: "#f7b955", casing: "#7c5a1e", widthPx: region ? 3.5 : zoomedOut ? 4.5 : 6, opacity: 1 };
     case "arterial":
-      return {
-        color: "#dbe7f5",
-        casing: "#26344d",
-        widthPx: region ? 2 : zoomedOut ? 2.5 : 3.5,
-        opacity: 0.95,
-      };
+      // Major roads: near-white fill, mid-gray casing (Apple/Google dark).
+      return { color: "#e8eaed", casing: "#4a4f55", widthPx: region ? 2.2 : zoomedOut ? 3 : 4.5, opacity: 1 };
     case "street":
       if (region) return null;
-      return {
-        color: "#8494b3",
-        casing: null,
-        widthPx: zoomedOut ? 1.2 : 2,
-        opacity: zoomedOut ? 0.55 : 0.85,
-      };
+      return { color: "#b9bec6", casing: "#3a3f45", widthPx: zoomedOut ? 1.4 : 2.6, opacity: zoomedOut ? 0.75 : 0.95 };
     case "minor":
       if (zoomedOut) return null;
-      return { color: "#44536e", casing: null, widthPx: 1.2, opacity: 0.7 };
+      return { color: "#7d838c", casing: null, widthPx: 1.4, opacity: 0.8 };
   }
+}
+
+export interface RoadLabel {
+  text: string;
+  left: number;
+  top: number;
+  angleDeg: number;
+  tier: RoadTier;
+}
+
+/**
+ * Phone-maps street labels: named roads labelled along their
+ * direction, biggest roads first, deduped by name, capped so the
+ * small race map stays readable. Labels flip to stay upright.
+ */
+export function buildRoadLabels(
+  roads: readonly RadarRoad[],
+  view: RadarView,
+  maxLabels = view.radiusM > 4000 ? 3 : view.radiusM > 700 ? 5 : 6,
+): RoadLabel[] {
+  const seen = new Set<string>();
+  const cands: (RoadLabel & { rank: number; distM: number })[] = [];
+  for (const road of roads) {
+    const name = (road.name ?? "").trim();
+    if (!name || name.length > 26 || seen.has(name.toLowerCase())) continue;
+    const tier = roadTier(road);
+    if (tier === "minor") continue;
+    if (view.radiusM > 1200 && tier === "street") continue;
+    // Longest on-map stretch of this road carries the label.
+    let best: { ax: number; az: number; bx: number; bz: number; len: number } | null = null;
+    for (let i = 0; i + 1 < road.points.length; i++) {
+      const [ax, az] = road.points[i];
+      const [bx, bz] = road.points[i + 1];
+      const mx = (ax + bx) / 2, mz = (az + bz) / 2;
+      if (Math.hypot(mx - view.cx, mz - view.cz) > view.radiusM * 0.88) continue;
+      const len = Math.hypot(bx - ax, bz - az);
+      if (!best || len > best.len) best = { ax, az, bx, bz, len };
+    }
+    if (!best || best.len < view.radiusM * 0.12) continue;
+    seen.add(name.toLowerCase());
+    const pa = projectRadarPoint(best.ax, best.az, view);
+    const pb = projectRadarPoint(best.bx, best.bz, view);
+    let angleDeg = (Math.atan2(pb.top - pa.top, pb.left - pa.left) * 180) / Math.PI;
+    if (angleDeg > 90) angleDeg -= 180;
+    if (angleDeg < -90) angleDeg += 180;
+    cands.push({
+      text: name,
+      left: (pa.left + pb.left) / 2,
+      top: (pa.top + pb.top) / 2,
+      angleDeg,
+      tier,
+      rank: TIER_RANK[tier],
+      distM: Math.hypot((best.ax + best.bx) / 2 - view.cx, (best.az + best.bz) / 2 - view.cz),
+    });
+  }
+  cands.sort((a, b) => a.rank - b.rank || a.distM - b.distM);
+  const out: RoadLabel[] = [];
+  for (const c of cands) {
+    if (out.length >= maxLabels) break;
+    if (out.some((o) => Math.hypot(o.left - c.left, o.top - c.top) < 46)) continue;
+    out.push({ text: c.text, left: c.left, top: c.top, angleDeg: c.angleDeg, tier: c.tier });
+  }
+  return out;
 }
 
 export interface RadarSegment {
@@ -566,16 +612,16 @@ export interface RadarBlip extends RadarPoint {
 
 /** Shape + colour per blip kind (glyph carries meaning too). */
 export const BLIP_STYLE: Record<BlipKind, { glyph: string; color: string }> = {
-  garage: { glyph: "G", color: "#4ade80" },
+  garage: { glyph: "G", color: "#34c759" },
   diner: { glyph: "D", color: "#fbbf24" },
   parts: { glyph: "P", color: "#38bdf8" },
   safehouse: { glyph: "S", color: "#a78bfa" },
-  board: { glyph: "!", color: "#e879f9" },
+  board: { glyph: "!", color: "#ff9500" },
   landmark: { glyph: "★", color: "#fde68a" },
   place: { glyph: "●", color: "#e2e8f0" },
-  event: { glyph: "◆", color: "#e879f9" },
+  event: { glyph: "◆", color: "#ff9500" },
   rival: { glyph: "●", color: "#f472b6" },
-  shard: { glyph: "◆", color: "#22d3ee" },
+  shard: { glyph: "◆", color: "#64d2ff" },
 };
 
 /** Kinds that clamp to the rim when off-radar (GTA mission
@@ -644,16 +690,24 @@ export function projectBlips(
 // ------------------------------------------------------------------
 
 export const RADAR_COLORS = {
-  /** Deep night landmass inside the ring. */
-  land: "#0a1120",
-  /** Slightly lighter inner disc so blocks read under roads. */
-  landInner: "#0d1626",
-  ring: "rgba(34,211,238,0.65)",
-  ringOuter: "rgba(8,12,24,0.9)",
-  north: "#f8fafc",
-  player: "#ffffff",
-  playerOutline: "#000000",
-  label: "#cbd5e1",
-  shieldBg: "#1d4ed8",
+  /** Phone-maps dark landmass (Apple/Google Maps night). */
+  land: "#1f242b",
+  landInner: "#262c34",
+  park: "#22392b",
+  water: "#17384f",
+  ring: "rgba(255,255,255,0.28)",
+  ringOuter: "#14181d",
+  north: "#ffffff",
+  /** Navigation puck blue + route blue. */
+  player: "#0a84ff",
+  playerOutline: "#ffffff",
+  route: "#1a73e8",
+  routeCasing: "#ffffff",
+  routeUpcoming: "#8ab4f8",
+  destination: "#ea4335",
+  label: "#e8eaed",
+  labelMuted: "#9aa0a6",
+  shieldBg: "#1a56c4",
+  shieldTop: "#c5221f",
   shieldText: "#ffffff",
 } as const;
