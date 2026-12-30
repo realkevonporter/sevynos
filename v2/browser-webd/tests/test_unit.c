@@ -99,18 +99,18 @@ static void test_util(void)
     CHECK(!webd_is_microsoft_mail_host(""), "ms mail empty");
     CHECK(!webd_is_microsoft_mail_host(NULL), "ms mail null");
 
-    /* Honest UA identity: Sevyn Browser on SevynOS up front, no
+    /* Honest UA identity: Falcon on SevynOS up front, no
      * Safari/Linux/X11 claim for parsers (Facebook alert) to pick;
      * WebKit compat tokens stay. Quirk UA stays Safari/macOS and
      * is reachable only via the Microsoft-mail host check. */
     const char *ua = webd_default_user_agent();
     CHECK(strstr(ua, "(SevynOS;") != NULL, "ua platform SevynOS");
-    CHECK(strstr(ua, "SevynBrowser/") != NULL, "ua product SevynBrowser");
+    CHECK(strstr(ua, "Falcon/") != NULL, "ua product Falcon");
     CHECK(strstr(ua, "AppleWebKit/") != NULL, "ua webkit compat");
     CHECK(strstr(ua, "Safari") == NULL, "ua no Safari claim");
     CHECK(strstr(ua, "Linux") == NULL, "ua no Linux claim");
     CHECK(strstr(ua, "X11") == NULL, "ua no X11 claim");
-    CHECK(strstr(ua, "SevynOS") < strstr(ua, "SevynBrowser"),
+    CHECK(strstr(ua, "SevynOS") < strstr(ua, "Falcon"),
           "ua platform before product");
     const char *msua = webd_microsoft_mail_user_agent();
     CHECK(strstr(msua, "Safari/") != NULL, "ms quirk ua safari");

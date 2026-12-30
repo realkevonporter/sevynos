@@ -18,10 +18,10 @@ double webd_clamp_zoom(double z);
  * hybrid UA as unsupported (Outlook OwaBasicUnsupportedException,
  * GF65 2026-12-21): exact host or subdomain of the listed domains.
  * Those navigations get a coherent macOS Safari UA per-navigation;
- * every other site keeps the default SevynBrowser UA. */
+ * every other site keeps the default Falcon UA. */
 bool webd_is_microsoft_mail_host(const char *host);
 /* Honest default identity (Kevon 2026-12-29: Facebook login alert
- * read "Safari on Linux"). We are Sevyn Browser on SevynOS, not
+ * read "Safari on Linux"). We are Falcon on SevynOS, not
  * Safari and not a Linux desktop: platform + product tokens say
  * so up front, AppleWebKit/(KHTML, like Gecko) stay only as the
  * engine-compat tokens every WebKit browser carries. No per-user

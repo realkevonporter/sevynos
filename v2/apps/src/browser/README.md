@@ -1,4 +1,4 @@
-# Sevyn Browser — Fabric RN shell
+# Falcon — Fabric RN shell
 
 Safari-like shell for the WPE WebKit engine (`sevyn-webd`), Kevon
 approved 2026-12-12. Scope: `../../SCOPE.md` · contract:

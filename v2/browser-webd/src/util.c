@@ -80,7 +80,7 @@ static const char *const MICROSOFT_MAIL_DOMAINS[] = {
 const char *webd_default_user_agent(void)
 {
     return "Mozilla/5.0 (SevynOS; x86_64) AppleWebKit/605.1.15 "
-           "(KHTML, like Gecko) SevynBrowser/2.1.0";
+           "(KHTML, like Gecko) Falcon/2.1.0";
 }
 
 const char *webd_microsoft_mail_user_agent(void)

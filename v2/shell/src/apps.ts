@@ -46,7 +46,7 @@ export const APPS: ShellApp[] = [
     glyph: ">",
     singleInstance: false,
   },
-  { id: "browser", name: "Browser", color: "#0ea5e9", glyph: "B", singleInstance: false },
+  { id: "browser", name: "Falcon", color: "#0ea5e9", glyph: "F", singleInstance: false },
   {
     id: "settings",
     name: "Settings",
