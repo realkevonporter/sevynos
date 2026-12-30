@@ -1026,13 +1026,13 @@ check("hartford: ground probe + minimap + lights", () => {
 
 check("1.6.0 damage persistence + adaptive knobs in career save", () => {
   const career = game.newCareer();
-  game.storeDamage(career, "hatch", { front: 0.7, rear: 0.1, left: 0, right: 2 });
-  assert.equal(game.damageForCar(career, "hatch").front, 0.7);
-  assert.equal(game.damageForCar(career, "hatch").right, 1, "clamped");
+  game.storeDamage(career, "accord", { front: 0.7, rear: 0.1, left: 0, right: 2 });
+  assert.equal(game.damageForCar(career, "accord").front, 0.7);
+  assert.equal(game.damageForCar(career, "accord").right, 1, "clamped");
   career.contractStreak = 4;
   career.adaptiveKnobs = { mode: "quality", targetFps: 30, ssr: false, probeGi: true, clustered: true };
   const restored = game.deserializeCareer(game.serializeCareer(career));
-  assert.equal(restored.damageByCar.hatch.front, 0.7);
+  assert.equal(restored.damageByCar.accord.front, 0.7);
   assert.equal(restored.contractStreak, 4);
   assert.equal(restored.adaptiveKnobs.mode, "quality");
   assert.equal(restored.adaptiveKnobs.ssr, false);
