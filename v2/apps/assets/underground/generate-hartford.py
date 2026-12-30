@@ -65,7 +65,7 @@ MATERIALS = [
     ("ground", (0.055, 0.065, 0.075), (0, 0, 0), 0.0, 0.95),
     ("asphalt", (0.045, 0.048, 0.058), (0, 0, 0), 0.0, 0.85),
     ("pavement", (0.16, 0.17, 0.19), (0, 0, 0), 0.0, 0.90),
-    ("paint", (0.85, 0.78, 0.45), (0.25, 0.22, 0.10), 0.0, 0.65),
+    ("paint", (0.60, 0.53, 0.28), (0.04, 0.035, 0.015), 0.0, 0.65),
     ("park", (0.05, 0.16, 0.07), (0, 0, 0), 0.0, 0.96),
     ("water", (0.03, 0.10, 0.20), (0.01, 0.05, 0.12), 0.0, 0.08),
     ("roof", (0.07, 0.07, 0.09), (0, 0, 0), 0.0, 0.92),
@@ -77,12 +77,12 @@ MATERIALS = [
     ("wall-sand", (0.45, 0.36, 0.24), (0, 0, 0), 0.0, 0.92),
     ("wall-slate", (0.16, 0.20, 0.26), (0, 0, 0), 0.1, 0.78),
     ("wall-white", (0.55, 0.56, 0.58), (0, 0, 0), 0.0, 0.86),
-    ("win-warm", (0.45, 0.30, 0.12), (1.0, 0.62, 0.25), 0.0, 0.35),
-    ("win-cool", (0.20, 0.32, 0.45), (0.45, 0.70, 1.0), 0.0, 0.35),
+    ("win-warm", (0.45, 0.30, 0.12), (1.45, 0.90, 0.38), 0.0, 0.35),
+    ("win-cool", (0.20, 0.32, 0.45), (0.65, 1.0, 1.45), 0.0, 0.35),
     ("win-dark", (0.05, 0.08, 0.12), (0, 0, 0), 0.5, 0.18),
     ("gold", (0.55, 0.40, 0.10), (0.45, 0.30, 0.05), 0.9, 0.32),
     ("marble", (0.62, 0.60, 0.55), (0.04, 0.04, 0.03), 0.0, 0.55),
-    ("lamp", (0.5, 0.4, 0.2), (1.0, 0.72, 0.38), 0.0, 0.4),
+    ("lamp", (0.5, 0.4, 0.2), (1.9, 1.35, 0.70), 0.0, 0.4),
     ("pole", (0.10, 0.10, 0.12), (0, 0, 0), 0.7, 0.45),
     ("tree-canopy", (0.05, 0.17, 0.06), (0, 0, 0), 0.0, 0.96),
     ("tree-trunk", (0.16, 0.10, 0.06), (0, 0, 0), 0.0, 0.95),
@@ -95,11 +95,44 @@ MATERIALS = [
     # two painted-metal prop colours (hydrants / bins).
     ("trim", (0.58, 0.54, 0.47), (0, 0, 0), 0.0, 0.82),
     ("awning", (0.42, 0.16, 0.14), (0, 0, 0), 0.0, 0.88),
-    ("signage", (0.10, 0.12, 0.16), (0.85, 0.55, 0.22), 0.0, 0.45),
-    ("paint-white", (0.82, 0.84, 0.86), (0.16, 0.17, 0.18), 0.0, 0.62),
+    ("signage", (0.10, 0.12, 0.16), (2.6, 1.65, 0.65), 0.0, 0.45),
+    ("paint-white", (0.62, 0.64, 0.66), (0.03, 0.03, 0.035), 0.0, 0.62),
     ("prop-red", (0.48, 0.08, 0.07), (0, 0, 0), 0.25, 0.55),
     ("prop-green", (0.10, 0.26, 0.16), (0, 0, 0), 0.35, 0.60),
+    # Neon overhaul (2026-12-30): six emissive sign colours
+    # (factor > 1 so letter texels clear the 1.25 bloom
+    # threshold), three lit shop-interior glazing variants,
+    # two extra awning colours, and alpha-blended light-spill
+    # tints. Neon/spill families share one baked map set each
+    # (see material_maps) -- colour lives in the factors, so a
+    # cell embeds each family once however many tints it uses.
+    ("neon-pink", (0.10, 0.03, 0.07), (3.2, 0.35, 1.5), 0.0, 0.45),
+    ("neon-cyan", (0.02, 0.09, 0.11), (0.25, 2.4, 3.2), 0.0, 0.45),
+    ("neon-amber", (0.11, 0.06, 0.02), (3.2, 1.7, 0.30), 0.0, 0.45),
+    ("neon-green", (0.02, 0.11, 0.04), (0.35, 3.0, 0.9), 0.0, 0.45),
+    ("neon-violet", (0.07, 0.03, 0.13), (1.7, 0.5, 3.2), 0.0, 0.45),
+    ("neon-red", (0.13, 0.02, 0.02), (3.4, 0.25, 0.18), 0.0, 0.45),
+    ("shop-glass-0", (0.42, 0.28, 0.14), (1.55, 1.02, 0.58), 0.0, 0.30),
+    ("shop-glass-1", (0.40, 0.33, 0.22), (1.30, 1.12, 0.82), 0.0, 0.30),
+    ("shop-glass-2", (0.34, 0.36, 0.34), (1.05, 1.22, 1.05), 0.0, 0.30),
+    ("awning-teal", (0.05, 0.30, 0.32), (0, 0, 0), 0.0, 0.88),
+    ("awning-navy", (0.06, 0.10, 0.34), (0, 0, 0), 0.0, 0.88),
+    # Spill: base = tint (alpha in the radial map), emissive =
+    # tint x ~0.9. alphaMode BLEND in write_glb.
+    ("spill-warm", (1.0, 0.72, 0.42), (0.90, 0.60, 0.32), 0.0, 1.0),
+    ("spill-pink", (1.0, 0.30, 0.62), (0.95, 0.26, 0.55), 0.0, 1.0),
+    ("spill-cyan", (0.30, 0.85, 1.0), (0.24, 0.72, 0.90), 0.0, 1.0),
+    ("spill-amber", (1.0, 0.62, 0.22), (0.92, 0.52, 0.16), 0.0, 1.0),
+    ("spill-green", (0.35, 1.0, 0.55), (0.26, 0.88, 0.42), 0.0, 1.0),
+    ("spill-violet", (0.62, 0.38, 1.0), (0.52, 0.30, 0.92), 0.0, 1.0),
+    ("spill-red", (1.0, 0.28, 0.22), (0.94, 0.22, 0.16), 0.0, 1.0),
 ]
+NEON = ["neon-pink", "neon-cyan", "neon-amber", "neon-green",
+        "neon-violet", "neon-red"]
+SPILL_FOR_NEON = ["spill-pink", "spill-cyan", "spill-amber",
+                  "spill-green", "spill-violet", "spill-red"]
+SHOP_GLASS = ["shop-glass-0", "shop-glass-1", "shop-glass-2"]
+AWNINGS = ["awning", "awning-teal", "awning-navy"]
 MAT = {name: i for i, (name, *_rest) in enumerate(MATERIALS)}
 WALLS = ["wall-brick", "wall-stone", "wall-concrete", "wall-glass",
          "wall-dark", "wall-sand", "wall-slate", "wall-white"]
@@ -141,6 +174,13 @@ UV_SCALE = {
     "arena-panel": 6.0, "path": 3.0,
     "trim": 3.0, "awning": 1.6, "signage": 2.4,
     "paint-white": 2.0, "prop-red": 0.8, "prop-green": 0.8,
+    "neon-pink": 3.6, "neon-cyan": 3.6, "neon-amber": 3.6,
+    "neon-green": 3.6, "neon-violet": 3.6, "neon-red": 3.6,
+    "shop-glass-0": 3.2, "shop-glass-1": 3.2, "shop-glass-2": 3.2,
+    "awning-teal": 1.6, "awning-navy": 1.6,
+    "spill-warm": 8.0, "spill-pink": 8.0, "spill-cyan": 8.0,
+    "spill-amber": 8.0, "spill-green": 8.0, "spill-violet": 8.0,
+    "spill-red": 8.0,
 }
 # Albedo edge length (px, power of two). Normal/MR are half.
 TEX_SIZE = {
@@ -155,6 +195,13 @@ TEX_SIZE = {
     "arena-panel": 128, "path": 64,
     "trim": 64, "awning": 64, "signage": 64,
     "paint-white": 64, "prop-red": 64, "prop-green": 64,
+    "neon-pink": 128, "neon-cyan": 128, "neon-amber": 128,
+    "neon-green": 128, "neon-violet": 128, "neon-red": 128,
+    "shop-glass-0": 128, "shop-glass-1": 128, "shop-glass-2": 128,
+    "awning-teal": 64, "awning-navy": 64,
+    "spill-warm": 64, "spill-pink": 64, "spill-cyan": 64,
+    "spill-amber": 64, "spill-green": 64, "spill-violet": 64,
+    "spill-red": 64,
 }
 NORMAL_SCALE = {
     "asphalt": 0.7, "pavement": 0.8, "ground": 0.6, "park": 0.7,
@@ -316,6 +363,7 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
     rough = 230.0
     metal = 0.0
     emissive = None
+    alpha = 255.0
 
     if name == "asphalt":
         agg = grain
@@ -476,12 +524,20 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
             height = grain * 0.25 - (0.5 if mortar else 0.0)
             rough = 219.0
         col = _blend3(col, (36, 38, 42), streak * 0.28 + grime * 0.35)
-    elif name == "paint":
-        wear = _clamp01((grain - 0.45) / 0.3)
-        col = tuple(c * (0.92 + fine * 0.14) for c in col)
-        col = _blend3(col, (70, 68, 62), wear * 0.55)
-        height = fine * 0.2
-        rough = _lerp(166.0, 217.0, wear)
+    elif name in ("paint", "paint-white"):
+        # Worn road paint, not a fresh slab: broad fbm wear
+        # through to asphalt, per-pixel chips, tyre-polish
+        # streaks. Albedo/emissive factors are already dimmed
+        # in MATERIALS; this breaks the surface up.
+        wear = _clamp01((grain - 0.36) / 0.28)
+        chip = 1.0 if speckle > 0.90 else 0.0
+        streak = _clamp01((n2(u * 0.25, v) - 0.58) / 0.16)
+        col = tuple(c * (0.88 + fine * 0.18) for c in col)
+        col = _blend3(col, (52, 52, 56), wear * 0.72)
+        col = _blend3(col, (38, 39, 44), chip * 0.85)
+        col = _blend3(col, (64, 62, 58), streak * 0.35)
+        height = fine * 0.2 - chip * 0.3
+        rough = _lerp(166.0, 224.0, max(wear, chip))
     elif name in ("win-warm", "win-cool", "win-dark"):
         # Room-depth window (scene leap): deep frame + transom
         # bar, ceiling-light falloff, back-wall gradient,
@@ -588,11 +644,12 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
                       _clamp01((n2(u, v) - 0.62) / 0.15) * 0.4)
         height = grain * 0.25
         rough = 209.0
-    elif name == "awning":
+    elif name.startswith("awning"):
         # Striped canvas: alternating bands + seam + sag shading.
         band = int(u * 6) % 2
         seam = (u * 6) % 1.0 < 0.06
-        col = tuple(c * (0.55 + band * 0.75 + grain * 0.18)
+        col = tuple(c * (0.50 + band * 0.72 + grain * 0.34
+                         + fine * 0.14 + speckle * 0.06)
                     for c in col)
         if band:
             col = _blend3(col, (214, 200, 178), 0.72)
@@ -616,12 +673,104 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
         rough = 115.0
         emissive = (255, 255, 255) if letter else \
             (150, 150, 150) if border else (24, 24, 24)
-    elif name == "paint-white":
-        wear = _clamp01((grain - 0.42) / 0.3)
-        col = tuple(c * (0.92 + fine * 0.12) for c in col)
-        col = _blend3(col, (74, 74, 78), wear * 0.6)
-        height = fine * 0.2
-        rough = _lerp(158.0, 214.0, wear)
+    elif name.startswith("neon-"):
+        # Neon sign cabinet: near-black box, bright border tube
+        # and abstract tube-glyph letter blocks (segment bars
+        # hashed per cell -- no real business names). Maps are
+        # greyscale and shared by all six colours; the tint and
+        # >1 intensity live in emissiveFactor, so letter texels
+        # land at ~3x and clear the bloom threshold.
+        border = u < 0.025 or u > 0.975 or v < 0.07 or v > 0.93
+        cell = int(u * 12)
+        cu, cv = (u * 12) % 1.0, (v - 0.24) / 0.52
+        bits = int(_hash_lattice(cell, 11, 0x9E04) * 127)
+        letter = False
+        if 0.0 <= cv <= 1.0 and 0.18 < cu < 0.82:
+            bar_x = cu < 0.34 or cu > 0.66
+            bar_y = cv < 0.16 or cv > 0.84 or abs(cv - 0.5) < 0.09
+            seg = (0 if cv < 0.5 else 1) + (0 if cu < 0.5 else 2)
+            letter = (bar_x and (bits >> seg) & 1) or \
+                (bar_y and (bits >> (4 + (0 if cv < 0.33 else
+                                          1 if cv < 0.66 else 2))) & 1)
+        col = (20 + grain * 10, 22 + grain * 10, 30 + grain * 12)
+        glow = 26.0
+        if border:
+            col, glow = (210, 215, 225), 190.0
+        if letter:
+            col, glow = (245, 248, 255), 255.0
+        height = 0.35 if letter or border else 0.0
+        rough = 115.0
+        emissive = (glow, glow, glow)
+    elif name.startswith("shop-glass-"):
+        # Lit shop interior behind glazing (one bay per tile,
+        # v=0 is the top of the glass): warm back wall, hanging
+        # lamps, shelf rows with product blocks, counter and
+        # silhouettes, poster/menu boards. Three layout variants
+        # (diner / boutique / grocery) by suffix.
+        var = int(name[-1])
+        back = _blend3((196, 138, 82), (120, 76, 44), v)
+        col = tuple(c * (0.82 + grain * 0.30) for c in back)
+        glow = 150.0 - v * 55.0
+        # Shelf rows: uprights + product blocks.
+        rows = (0.34, 0.52, 0.70) if var != 1 else (0.40, 0.62)
+        for ri, ry in enumerate(rows):
+            if abs(v - ry) < 0.018:
+                col, glow = (58, 42, 32), 40.0  # shelf board
+            if ry - 0.13 < v < ry - 0.02:
+                blk = int(u * 18)
+                if (u * 18) % 1.0 > 0.16 and \
+                        _hash_lattice(blk, ri * 7 + var, 0x5409) > 0.30:
+                    vary = _hash_lattice(blk, ri + var * 3, 0xB10C)
+                    col = _blend3((150, 96, 58), (216, 176, 120), vary)
+                    glow = 95.0 + vary * 55.0
+        if var == 2:  # grocery fridge doors: bright verticals
+            if (u * 5) % 1.0 < 0.07 and 0.25 < v < 0.82:
+                col, glow = (196, 214, 208), 185.0
+        if var == 0 and 0.08 < u < 0.42 and 0.14 < v < 0.30:
+            col, glow = (52, 44, 40), 55.0  # menu board
+            if (v * 40) % 1.0 < 0.35 and (u * 30) % 1.0 > 0.3:
+                col, glow = (228, 214, 190), 170.0  # chalk lines
+        if var == 1 and 0.62 < u < 0.88 and 0.16 < v < 0.52:
+            col, glow = (172, 96, 84), 120.0  # poster
+            if (u - 0.75) ** 2 / 0.006 + (v - 0.30) ** 2 / 0.012 < 1.0:
+                col, glow = (238, 220, 196), 190.0
+        # Hanging lamps: bright discs + shade, top of bay.
+        for lx in (0.22, 0.55, 0.85):
+            d2 = (u - lx) ** 2 / 0.004 + (v - 0.16) ** 2 / 0.006
+            if d2 < 1.0:
+                col, glow = (255, 240, 210), 255.0
+            elif d2 < 2.6 and v < 0.16:
+                col, glow = (66, 50, 40), 45.0  # shade
+        # Counter + floor + silhouettes along the bottom.
+        if v > 0.80:
+            col, glow = (74, 54, 40), 52.0
+        if v > 0.93:
+            col, glow = (44, 36, 32), 30.0
+        person = (u - 0.36) ** 2 / 0.0022 + (v - 0.66) ** 2 / 0.030 < 1.0
+        plant = (u - 0.90) ** 2 / 0.003 + (v - 0.76) ** 2 / 0.014 < 1.0
+        if person or plant:
+            col, glow = (34, 28, 26), 22.0
+        # Glass frame / transom / reflection streak.
+        if u < 0.02 or u > 0.98 or v < 0.03 or v > 0.97 or \
+                abs(v - 0.24) < 0.012:
+            col, glow = (36, 38, 44), 8.0
+        shine = _clamp01(1.0 - abs((u + v * 0.55) % 0.7 - 0.35) * 7.0)
+        col = tuple(min(255, c + shine * 26) for c in col)
+        height = 0.05
+        rough, metal = 64.0, 40.0
+        emissive = (glow, glow, glow)
+    elif name.startswith("spill-"):
+        # Radial light pool: white falloff in RGB + alpha, tint
+        # in the factors. Slight speckle dither so the pool
+        # reads as wet-asphalt scatter, not a decal disc.
+        r = math.hypot(u - 0.5, v - 0.5) * 2.0
+        fall = _clamp01(1.0 - r) ** 1.7
+        level = 255.0 * fall * (0.94 + speckle * 0.06)
+        col = (level, level, level)
+        alpha = 255.0 * fall
+        height = 0.0
+        rough = 255.0
+        emissive = (level, level, level)
     elif name in ("prop-red", "prop-green"):
         # Painted cast metal: chips, rust bleed, worn highlights.
         chip = _clamp01((n2(u, v) - 0.66) / 0.12)
@@ -630,7 +779,7 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
         height = grain * 0.3 - chip * 0.4
         rough = _lerp(140.0, 215.0, chip)
         metal = _lerp(64.0, 20.0, chip)
-    return col, height, rough, metal, emissive
+    return col, height, rough, metal, emissive, alpha
 
 
 _MAPS_CACHE = {}
@@ -644,7 +793,15 @@ def material_maps(name, size=None):
         size = TEX_SIZE[name]
     if (name, size) in _MAPS_CACHE:
         return _MAPS_CACHE[(name, size)]
-    seed = 0x5EED + MAT[name] * 0x1F3D
+    # Neon/spill families bake ONE shared map set (greyscale /
+    # radial); colour is in the material factors, so write_glb
+    # dedups the PNG bytes across tints within a cell.
+    family = name
+    for prefix in ("neon-", "spill-"):
+        if name.startswith(prefix):
+            family = next(m for m, *_r in MATERIALS
+                          if m.startswith(prefix))
+    seed = 0x5EED + MAT[family] * 0x1F3D
     n1 = _Noise(seed, 4)
     n2 = _Noise(seed ^ 0x9E37, 8)
     n3 = _Noise(seed ^ 0x51F7, 3)
@@ -659,13 +816,13 @@ def material_maps(name, size=None):
         for x in range(size):
             u = x / size
             speckle = _hash_lattice(x, y, seed ^ 0x59EC)
-            col, hgt, rgh, met, emi = _surface_pixel(
+            col, hgt, rgh, met, emi, alp = _surface_pixel(
                 name, u, v, n1, n2, n3, speckle)
             i = (y * size + x) * 4
             albedo[i] = max(0, min(255, int(col[0])))
             albedo[i + 1] = max(0, min(255, int(col[1])))
             albedo[i + 2] = max(0, min(255, int(col[2])))
-            albedo[i + 3] = 255
+            albedo[i + 3] = max(0, min(255, int(alp)))
             height[y * size + x] = hgt
             rough[y * size + x] = rgh
             metal[y * size + x] = met
@@ -674,7 +831,10 @@ def material_maps(name, size=None):
                 emissive[i] = max(0, min(255, int(emi[0])))
                 emissive[i + 1] = max(0, min(255, int(emi[1])))
                 emissive[i + 2] = max(0, min(255, int(emi[2])))
-                emissive[i + 3] = 255
+                # Spill: emissive alpha = base alpha so the two
+                # PNGs are byte-identical and dedup to one image.
+                emissive[i + 3] = max(0, min(255, int(alp))) \
+                    if name.startswith("spill-") else 255
     half = max(32, size // 2)
     step = size // half
     h_half = [0.0] * (half * half)
@@ -697,7 +857,9 @@ def material_maps(name, size=None):
             mr[i + 3] = 255
     maps = {
         "base": ("hartford-%s.png" % name,
-                 _png_encode(size, size, bytes(albedo), 18), size),
+                 _png_encode(size, size, bytes(albedo),
+                             6 if name.startswith("spill-") else 18),
+                 size),
         "normal": ("hartford-%s-normal.png" % name,
                    _normal_png(h_half, half, half, 1.6,
                                "hartford-%s-normal.png" % name), half),
@@ -710,7 +872,9 @@ def material_maps(name, size=None):
     }
     if has_emissive:
         maps["emissive"] = ("hartford-%s-lit.png" % name,
-                            _png_encode(size, size, bytes(emissive), 10),
+                            _png_encode(size, size, bytes(emissive),
+                                        6 if name.startswith("spill-")
+                                        else 10),
                             size)
     _MAPS_CACHE[(name, size)] = maps
     return maps
@@ -952,16 +1116,16 @@ LANDMARK_HEIGHTS = {
 # listed fall back by height (see facade_for).
 #   wall palette, floor_m, col_m, lit, win_w, win_h, tone
 FACADE_BY_TYPE = {
-    "office":      (["wall-glass", "wall-dark", "wall-concrete"], 3.6, 3.0, 0.50, 1.9, 2.2, "cool"),
-    "commercial":  (["wall-stone", "wall-sand", "wall-concrete"], 3.4, 3.6, 0.45, 2.0, 2.0, "warm"),
-    "retail":      (["wall-brick", "wall-stone"], 3.4, 3.6, 0.55, 2.2, 2.2, "warm"),
-    "apartments":  (["wall-brick", "wall-stone", "wall-sand"], 3.1, 3.4, 0.55, 1.4, 1.7, "warm"),
-    "house":       (["wall-sand", "wall-white", "wall-brick"], 2.9, 3.8, 0.50, 1.2, 1.5, "warm"),
+    "office":      (["wall-glass", "wall-dark", "wall-concrete"], 3.6, 3.0, 0.58, 1.9, 2.2, "cool"),
+    "commercial":  (["wall-stone", "wall-sand", "wall-concrete"], 3.4, 3.6, 0.54, 2.0, 2.0, "warm"),
+    "retail":      (["wall-brick", "wall-stone"], 3.4, 3.6, 0.62, 2.2, 2.2, "warm"),
+    "apartments":  (["wall-brick", "wall-stone", "wall-sand"], 3.1, 3.4, 0.62, 1.4, 1.7, "warm"),
+    "house":       (["wall-sand", "wall-white", "wall-brick"], 2.9, 3.8, 0.56, 1.2, 1.5, "warm"),
     "semidetached_house": (["wall-sand", "wall-white"], 2.9, 3.8, 0.50, 1.2, 1.5, "warm"),
     "church":     (["wall-stone", "wall-sand"], 6.0, 5.0, 0.30, 1.6, 3.6, "warm"),
     "civic":      (["marble", "wall-stone"], 4.2, 2.6, 0.35, 1.2, 2.8, "warm"),
     "public":     (["wall-stone", "wall-concrete"], 4.0, 3.2, 0.40, 1.5, 2.4, "warm"),
-    "hotel":      (["wall-concrete", "wall-dark", "wall-stone"], 3.2, 3.2, 0.62, 1.6, 1.9, "warm"),
+    "hotel":      (["wall-concrete", "wall-dark", "wall-stone"], 3.2, 3.2, 0.68, 1.6, 1.9, "warm"),
     "hospital":   (["wall-white", "wall-concrete"], 3.6, 3.4, 0.50, 1.7, 2.0, "cool"),
     "school":     (["wall-brick", "wall-sand"], 3.6, 3.6, 0.35, 1.8, 2.2, "warm"),
     "university": (["wall-brick", "wall-stone"], 3.6, 3.6, 0.40, 1.7, 2.2, "warm"),
@@ -993,12 +1157,12 @@ def facade_for(b, height, seed):
     # building=yes / unknown: height-banded downtown recipe.
     if height > 45:
         palette, label = ["wall-glass", "wall-dark", "wall-slate"], "yes:tower"
-        return (palette[int(seed * 3) % 3], 3.6, 3.0, 0.50, 1.9, 2.2, "cool", label)
+        return (palette[int(seed * 3) % 3], 3.6, 3.0, 0.57, 1.9, 2.2, "cool", label)
     if height > 18:
         palette = ["wall-concrete", "wall-brick", "wall-stone", "wall-slate"]
-        return (palette[int(seed * 4) % 4], 3.3, 3.4, 0.50, 1.6, 1.9, "warm", "yes:midrise")
+        return (palette[int(seed * 4) % 4], 3.3, 3.4, 0.58, 1.6, 1.9, "warm", "yes:midrise")
     palette = ["wall-brick", "wall-sand", "wall-white", "wall-concrete"]
-    return (palette[int(seed * 4) % 4], 3.1, 3.6, 0.50, 1.4, 1.7, "warm", "yes:lowrise")
+    return (palette[int(seed * 4) % 4], 3.1, 3.6, 0.58, 1.4, 1.7, "warm", "yes:lowrise")
 
 
 def _point_in_poly(x, z, poly):
@@ -1029,7 +1193,8 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
               "bridge_cables", "windows", "facades", "landmarks",
               "street_trees", "street_props", "ac_units",
               "fire_escapes", "storefronts", "crosswalks",
-              "manholes", "rooftop_props"):
+              "manholes", "rooftop_props", "neon_signs",
+              "blade_signs", "rooftop_signs", "spill_quads"):
         stats.setdefault(k, {} if k in ("facades", "landmarks") else 0)
     chunks = {}
 
@@ -1192,7 +1357,9 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
         y = elev.at(x, z)
         ch = chunk_for(x, z)
         ch.box("pole", x, y + 1.5, z, 0.09, 3.0, 0.09)
-        ch.box("signage", x, y + 2.75, z, 0.95, 0.62, 0.06, rot=rot)
+        neon = NEON[int(hash01(x * 1.3, z * 0.7) * 6) % 6]
+        ch.box(neon, x, y + 2.75, z, 0.95, 0.62, 0.06, rot=rot)
+        stats["neon_signs"] += 1
         stats["street_props"] += 1
 
     def manhole(x, z):
@@ -1279,7 +1446,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                 # Edge lines just inside the curb.
                 for sgn in (-1, 1):
                     ex, ez = ux * (half - 0.35) * sgn, uz * (half - 0.35) * sgn
-                    wx, wz = ux * 0.09 * sgn, uz * 0.09 * sgn
+                    wx, wz = ux * 0.07 * sgn, uz * 0.07 * sgn
                     ch.quad("paint-white",
                             (x0 + ex - wx, y0 + 0.035, z0 + ez - wz),
                             (x0 + ex + wx, y0 + 0.035, z0 + ez + wz),
@@ -1351,7 +1518,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                     bx, bz = x0 + dx * t1, z0 + dz * t1
                     ay = y0 + (y1 - y0) * t0 + 0.03
                     by = y0 + (y1 - y0) * t1 + 0.03
-                    qx, qz = -dz / ln * 0.14, dx / ln * 0.14
+                    qx, qz = -dz / ln * 0.11, dx / ln * 0.11
                     ch.quad("paint",
                             (ax - qx, ay, az - qz), (ax + qx, ay, az + qz),
                             (bx + qx, by, bz + qz), (bx - qx, by, bz - qz))
@@ -1359,10 +1526,10 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         for sgn in (-1, 1):
                             ox, oz = px * 0.5 * sgn, pz * 0.5 * sgn
                             ch.quad("paint-white",
-                                    (ax + ox - qx * 0.8, ay, az + oz - qz * 0.8),
-                                    (ax + ox + qx * 0.8, ay, az + oz + qz * 0.8),
-                                    (bx + ox + qx * 0.8, by, bz + oz + qz * 0.8),
-                                    (bx + ox - qx * 0.8, by, bz + oz - qz * 0.8))
+                                    (ax + ox - qx, ay, az + oz - qz),
+                                    (ax + ox + qx, ay, az + oz + qz),
+                                    (bx + ox + qx, by, bz + oz + qz),
+                                    (bx + ox - qx, by, bz + oz - qz))
                 # Crosswalk zebra + stop bar where this segment
                 # ends at a junction (shared OSM endpoint).
                 for (ex, ez, fx, fz) in ((x0, z0, dx / ln, dz / ln),
@@ -1379,15 +1546,22 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         off = -half + 0.7 + si * 1.1
                         cxp = ex + fx * 2.6 + ux * off
                         czp = ez + fz * 2.6 + uz * off
-                        ch.quad("paint-white",
-                                (cxp - fx * 1.5 - ux * 0.28, cy,
-                                 czp - fz * 1.5 - uz * 0.28),
-                                (cxp - fx * 1.5 + ux * 0.28, cy,
-                                 czp - fz * 1.5 + uz * 0.28),
-                                (cxp + fx * 1.5 + ux * 0.28, cy,
-                                 czp + fz * 1.5 + uz * 0.28),
-                                (cxp + fx * 1.5 - ux * 0.28, cy,
-                                 czp + fz * 1.5 - uz * 0.28))
+                        # 0.45 m stripes in 3 segments with
+                        # seeded wear gaps (not white slabs).
+                        for seg in (-1, 0, 1):
+                            if hash01(cxp + seg * 3.7, czp - seg) < 0.16:
+                                continue
+                            sxp, szp = cxp + fx * seg * 1.0, \
+                                czp + fz * seg * 1.0
+                            ch.quad("paint-white",
+                                    (sxp - fx * 0.46 - ux * 0.225, cy,
+                                     szp - fz * 0.46 - uz * 0.225),
+                                    (sxp - fx * 0.46 + ux * 0.225, cy,
+                                     szp - fz * 0.46 + uz * 0.225),
+                                    (sxp + fx * 0.46 + ux * 0.225, cy,
+                                     szp + fz * 0.46 + uz * 0.225),
+                                    (sxp + fx * 0.46 - ux * 0.225, cy,
+                                     szp + fz * 0.46 - uz * 0.225))
                     stats["crosswalks"] += 1
             if detail and not bridge and cls in (
                     "primary", "secondary", "tertiary", "residential"):
@@ -1476,6 +1650,29 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                                         rot=arm_rot)
                                 lch.box("lamp", ax, ly + 6.02, az,
                                         0.72, 0.18, 0.34, rot=arm_rot)
+                                # Warm spill pool on the asphalt
+                                # under the head, ~0.12 m above
+                                # the paint layer (no z-fight),
+                                # radial alpha falloff.
+                                fx2, fz2 = dx / ln, dz / ln
+                                sy = elev.at(ax, az) + 0.22
+                                corners = [
+                                    (ax - fx2 * 4.4 - ux * 3.4, sy,
+                                     az - fz2 * 4.4 - uz * 3.4),
+                                    (ax + fx2 * 4.4 - ux * 3.4, sy,
+                                     az + fz2 * 4.4 - uz * 3.4),
+                                    (ax + fx2 * 4.4 + ux * 3.4, sy,
+                                     az + fz2 * 4.4 + uz * 3.4),
+                                    (ax - fx2 * 4.4 + ux * 3.4, sy,
+                                     az - fz2 * 4.4 + uz * 3.4)]
+                                corners = [(cx2, elev.at(cx2, cz2) + 0.22,
+                                            cz2)
+                                           for (cx2, _y, cz2) in corners]
+                                lch.quad("spill-warm", *corners,
+                                         normal=(0, 1, 0),
+                                         uvs=[(0, 0), (1, 0),
+                                              (1, 1), (0, 1)])
+                                stats["spill_quads"] += 1
                         d += step_m
         # Cable stays from tower tops to deck anchor points.
         if detail:
@@ -1614,7 +1811,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         continue  # dark floor: wall/curtain shows
                     if r <= lit:
                         mat = "win-warm" if tone == "warm" else "win-cool"
-                        if r > lit * 0.86:
+                        if r > lit * 0.78:
                             mat = "win-cool" if tone == "warm" else "win-warm"
                     else:
                         mat = "win-dark"
@@ -1791,14 +1988,19 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                             (x0 + ox, base + deck + 1.1, z0 + oz),
                             normal=(nx, 0, nz))
                 deck += 3.0
-        # Storefronts (scene leap): commercial/retail plus a
-        # seeded share of low-rise building=yes frontages get
-        # glazing with mullions, a striped awning, a lit sign
-        # band and a recessed door -- the ground floor is what
-        # the driver actually reads.
+        # Storefronts (scene leap + neon overhaul): commercial/
+        # retail plus a seeded 35% of low-rise building=yes
+        # frontages get lit-interior glazing with mullions, a
+        # coloured striped awning, a neon sign band (hashed
+        # colour per shop), blade signs, sign-tinted spill on
+        # the pavement and a recessed door -- the ground floor
+        # is what the driver actually reads.
         shop = b.get("t") in ("commercial", "retail") or (
             (b.get("t") or "yes") == "yes" and height <= 16
-            and hash01(cxm * 2.1, czm * 1.3) < 0.22)
+            and hash01(cxm * 2.1, czm * 1.3) < 0.35)
+        neon_i = int(hash01(cxm * 3.7, czm * 2.9) * 6) % 6
+        shop_glass = SHOP_GLASS[int(hash01(cxm * 1.9, czm * 4.3) * 3) % 3]
+        awning_mat = AWNINGS[int(hash01(cxm * 5.1, czm * 1.1) * 3) % 3]
         if detail and shop and height >= 5:
             for i in range(len(pts)):
                 x0, z0 = pts[i]
@@ -1809,13 +2011,17 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                 nx, nz = (z1 - z0) / ln, -(x1 - x0) / ln
                 ux, uz = (x1 - x0) / ln, (z1 - z0) / ln
                 ox, oz = nx * 0.10, nz * 0.10
-                # Glazing band + bulkhead + transom.
-                ch.quad("win-warm",
+                # Lit-interior glazing (one shop bay per 3.2 m
+                # tile, explicit UVs so the interior sits
+                # upright in the band) + bulkhead.
+                bays = max(1.0, ln / 3.2)
+                ch.quad(shop_glass,
                         (x0 + ox, base + 0.55, z0 + oz),
                         (x1 + ox, base + 0.55, z1 + oz),
                         (x1 + ox, base + 3.05, z1 + oz),
                         (x0 + ox, base + 3.05, z0 + oz),
-                        normal=(nx, 0, nz))
+                        normal=(nx, 0, nz),
+                        uvs=[(0, 1), (bays, 1), (bays, 0), (0, 0)])
                 ch.quad("wall-dark",
                         (x0 + ox, base + 0.05, z0 + oz),
                         (x1 + ox, base + 0.05, z1 + oz),
@@ -1837,20 +2043,70 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                             (mx - ux * 0.05 + nx * 0.14, base + 3.1,
                              mz - uz * 0.05 + nz * 0.14),
                             normal=(nx, 0, nz))
-                # Sign band above the glazing.
-                ch.quad("signage",
+                # Neon sign band above the glazing (hashed
+                # colour per shop; explicit UVs = full-height
+                # tube glyphs every ~3.6 m).
+                signs = max(1.0, ln / 3.6)
+                ch.quad(NEON[neon_i],
                         (x0 + nx * 0.16, base + 3.25, z0 + nz * 0.16),
                         (x1 + nx * 0.16, base + 3.25, z1 + nz * 0.16),
                         (x1 + nx * 0.16, base + 4.05, z1 + nz * 0.16),
                         (x0 + nx * 0.16, base + 4.05, z0 + nz * 0.16),
-                        normal=(nx, 0, nz))
-                # Sloped striped awning + valance.
-                ch.quad("awning",
+                        normal=(nx, 0, nz),
+                        uvs=[(0, 1), (signs, 1), (signs, 0), (0, 0)])
+                stats["neon_signs"] += 1
+                # Blade sign perpendicular to the facade on a
+                # hashed ~50% of commercial edges: pole cabinet
+                # + neon faces both ways + bracket, so the sign
+                # reads down the street, not just across it.
+                if ln >= 9 and hash01(cxm + i * 7.3, czm - i * 3.1) < 0.5:
+                    bt = 0.22 if hash01(cxm - i, czm + i) < 0.5 else 0.78
+                    bx, bz = x0 + (x1 - x0) * bt, z0 + (z1 - z0) * bt
+                    bmat = NEON[(neon_i + (1 if bt > 0.5 else 0)) % 6]
+                    for sgn in (-1, 1):
+                        fx3 = bx + ux * 0.045 * sgn
+                        fz3 = bz + uz * 0.045 * sgn
+                        ch.quad(bmat,
+                                (fx3 + nx * 0.38, base + 2.55,
+                                 fz3 + nz * 0.38),
+                                (fx3 + nx * 1.62, base + 2.55,
+                                 fz3 + nz * 1.62),
+                                (fx3 + nx * 1.62, base + 4.35,
+                                 fz3 + nz * 1.62),
+                                (fx3 + nx * 0.38, base + 4.35,
+                                 fz3 + nz * 0.38),
+                                normal=(ux * sgn, 0, uz * sgn),
+                                uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
+                    # box local x runs along the facade normal
+                    # at this rot: sx = outward depth, sz = thin.
+                    ch.box("pole", bx + nx * 1.0, base + 3.45,
+                           bz + nz * 1.0, 1.30, 1.86, 0.07,
+                           rot=math.atan2(-nz, nx))
+                    ch.box("pole", bx + nx * 0.75, base + 4.52,
+                           bz + nz * 0.75, 1.55, 0.06, 0.06,
+                           rot=math.atan2(-nz, nx))
+                    stats["blade_signs"] += 1
+                    stats["neon_signs"] += 1
+                # Sign-tinted spill pool on the pavement in
+                # front of the glazing (~0.12 m above paint).
+                sp = [(x0 + nx * 0.25, z0 + nz * 0.25),
+                      (x1 + nx * 0.25, z1 + nz * 0.25),
+                      (x1 + nx * 3.4, z1 + nz * 3.4),
+                      (x0 + nx * 3.4, z0 + nz * 3.4)]
+                ch.quad(SPILL_FOR_NEON[neon_i],
+                        *[(px2, elev.at(px2, pz2) + 0.22, pz2)
+                          for (px2, pz2) in sp],
+                        normal=(0, 1, 0),
+                        uvs=[(0, 0.18), (1, 0.18), (1, 0.82),
+                             (0, 0.82)])
+                stats["spill_quads"] += 1
+                # Sloped striped awning + valance (hashed colour).
+                ch.quad(awning_mat,
                         (x0 + nx * 0.12, base + 3.18, z0 + nz * 0.12),
                         (x1 + nx * 0.12, base + 3.18, z1 + nz * 0.12),
                         (x1 + nx * 1.55, base + 2.62, z1 + nz * 1.55),
                         (x0 + nx * 1.55, base + 2.62, z0 + nz * 1.55))
-                ch.quad("awning",
+                ch.quad(awning_mat,
                         (x0 + nx * 1.55, base + 2.30, z0 + nz * 1.55),
                         (x1 + nx * 1.55, base + 2.30, z1 + nz * 1.55),
                         (x1 + nx * 1.55, base + 2.62, z1 + nz * 1.55),
@@ -1870,6 +2126,44 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                          dzz - uz * 0.55 + nz * 0.15),
                         normal=(nx, 0, nz))
                 stats["storefronts"] += 1
+        # Rooftop neon band on some midrise commercial blocks:
+        # longest edge, just under the parapet, on posts.
+        if detail and 12 <= height <= 38 and (
+                b.get("t") in ("commercial", "retail", "hotel") or
+                ((b.get("t") or "yes") == "yes"
+                 and hash01(cxm * 0.7, czm * 1.9) < 0.30)) and \
+                hash01(cxm * 2.3, czm * 3.9) < 0.45:
+            best_i, best_ln = -1, 10.0
+            for i in range(len(pts)):
+                x0, z0 = pts[i]
+                x1, z1 = pts[(i + 1) % len(pts)]
+                ln = math.hypot(x1 - x0, z1 - z0)
+                if ln > best_ln:
+                    best_i, best_ln = i, ln
+            if best_i >= 0:
+                x0, z0 = pts[best_i]
+                x1, z1 = pts[(best_i + 1) % len(pts)]
+                nx, nz = (z1 - z0) / best_ln, -(x1 - x0) / best_ln
+                rmat = NEON[(neon_i + 3) % 6]
+                ch.quad(rmat,
+                        (x0 + nx * 0.22, base + height - 1.55,
+                         z0 + nz * 0.22),
+                        (x1 + nx * 0.22, base + height - 1.55,
+                         z1 + nz * 0.22),
+                        (x1 + nx * 0.22, base + height - 0.35,
+                         z1 + nz * 0.22),
+                        (x0 + nx * 0.22, base + height - 0.35,
+                         z0 + nz * 0.22),
+                        normal=(nx, 0, nz),
+                        uvs=[(0, 1), (max(1.0, best_ln / 4.5), 1),
+                             (max(1.0, best_ln / 4.5), 0), (0, 0)])
+                for t in (0.15, 0.5, 0.85):
+                    px2 = x0 + (x1 - x0) * t + nx * 0.14
+                    pz2 = z0 + (z1 - z0) * t + nz * 0.14
+                    ch.box("pole", px2, base + height - 1.75, pz2,
+                           0.09, 0.55, 0.09)
+                stats["rooftop_signs"] += 1
+                stats["neon_signs"] += 1
         if detail and b.get("t") in ("office", "hotel") and height >= 12:
             # Entrance canopy on the longest edge.
             best_i, best_ln = -1, 10.0
@@ -2053,8 +2347,9 @@ def write_glb(path, chunk, name, lod=0):
 
     materials = []
     for mname in present:
-        _n, _base, emissive, _metallic, _rough = \
+        _n, base_col, emissive, _metallic, _rough = \
             MATERIALS[MAT[mname]]
+        spill = mname.startswith("spill-")
         # LOD1 embeds half-resolution maps: at 380 m+ the texel
         # density loss is invisible and the twin stays smaller
         # than LOD0 even in texture-dominated ground cells.
@@ -2063,21 +2358,32 @@ def write_glb(path, chunk, name, lod=0):
         pbr = {
             # Texture carries colour/roughness/metallic; glTF
             # multiplies factor x texture, so factors are 1.
-            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+            # Spill is the exception: its map is a white radial
+            # falloff (RGB + alpha), tint lives in the factor.
+            "baseColorFactor": ([base_col[0], base_col[1],
+                                 base_col[2], 0.55] if spill
+                                else [1.0, 1.0, 1.0, 1.0]),
             "baseColorTexture": {"index": add_texture(*maps["base"][:2])},
-            "metallicFactor": 1.0,
+            "metallicFactor": 0.0 if spill else 1.0,
             "roughnessFactor": 1.0,
-            "metallicRoughnessTexture": {
-                "index": add_texture(*maps["mr"][:2])},
         }
+        if not spill:
+            pbr["metallicRoughnessTexture"] = {
+                "index": add_texture(*maps["mr"][:2])}
         material = {
             "name": "hartford-" + mname, "doubleSided": True,
             "emissiveFactor": list(emissive),
-            "normalTexture": {
-                "index": add_texture(*maps["normal"][:2]),
-                "scale": NORMAL_SCALE.get(mname, 0.55)},
             "pbrMetallicRoughness": pbr,
         }
+        if spill:
+            # Additive-ish light pool: alpha-blended radial
+            # falloff over the road/pavement, no normal/MR maps
+            # (a glow quad has no surface to shade).
+            material["alphaMode"] = "BLEND"
+        else:
+            material["normalTexture"] = {
+                "index": add_texture(*maps["normal"][:2]),
+                "scale": NORMAL_SCALE.get(mname, 0.55)}
         if "emissive" in maps:
             material["emissiveTexture"] = {
                 "index": add_texture(*maps["emissive"][:2])}
@@ -2257,6 +2563,10 @@ def main():
         "crosswalks": stats0["crosswalks"],
         "manholes": stats0["manholes"],
         "rooftopProps": stats0["rooftop_props"],
+        "neonSigns": stats0["neon_signs"],
+        "bladeSigns": stats0["blade_signs"],
+        "rooftopSigns": stats0["rooftop_signs"],
+        "spillQuads": stats0["spill_quads"],
         "parkPaths": stats0["park_paths"],
         "bridgePiers": stats0["bridge_piers"],
         "bridgeTowers": stats0["bridge_towers"],
@@ -2390,10 +2700,16 @@ def self_test():
         for kind in ("base", "normal", "mr"):
             size = maps[kind][2]
             assert size & (size - 1) == 0, (mname, kind, size)
-    # Albedo is never flat colour.
+    # Albedo is never flat colour (spill radial is exempt: a
+    # smooth falloff legitimately compresses small).
     for mname, *_rest in MATERIALS:
         png = material_maps(mname)["base"][1]
-        assert len(png) > 400, (mname, len(png))
+        floor = 120 if mname.startswith("spill-") else 400
+        assert len(png) > floor, (mname, len(png))
+    assert max(MATERIALS[MAT["paint-white"]][2]) <= 0.05
+    assert max(MATERIALS[MAT["paint"]][2]) <= 0.05
+    for mname in NEON:
+        assert max(MATERIALS[MAT[mname]][2]) > 1.25, mname
 
     def build():
         ch = Chunk()
@@ -2410,6 +2726,15 @@ def self_test():
         ch.quad("win-warm", (4, 4, 18.9), (5.5, 4, 18.9),
                 (5.5, 5.7, 18.9), (4, 5.7, 18.9),
                 normal=(0, 0, -1), uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
+        ch.quad("neon-pink", (6, 4, 18.9), (9.6, 4, 18.9),
+                (9.6, 4.8, 18.9), (6, 4.8, 18.9),
+                normal=(0, 0, -1), uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
+        ch.quad("shop-glass-0", (10, 0.5, 18.9), (13.2, 0.5, 18.9),
+                (13.2, 3.0, 18.9), (10, 3.0, 18.9),
+                normal=(0, 0, -1), uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
+        ch.quad("spill-warm", (2, 0.22, 2), (10, 0.22, 2),
+                (10, 0.22, 10), (2, 0.22, 10),
+                normal=(0, 1, 0), uvs=[(0, 0), (1, 0), (1, 1), (0, 1)])
         return ch
 
     hashes = []
@@ -2429,9 +2754,20 @@ def self_test():
             for mat in doc["materials"]:
                 pbr = mat["pbrMetallicRoughness"]
                 assert "baseColorTexture" in pbr
-                assert "metallicRoughnessTexture" in pbr
                 assert pbr["roughnessFactor"] == 1.0
-                assert "normalTexture" in mat
+                if mat["name"].startswith("hartford-spill-"):
+                    assert mat.get("alphaMode") == "BLEND", mat
+                    assert pbr["baseColorFactor"][3] < 1.0
+                else:
+                    assert "metallicRoughnessTexture" in pbr
+                    assert "normalTexture" in mat
+                    assert "alphaMode" not in mat
+            by_name = {m["name"]: m for m in doc["materials"]}
+            # Neon clears the 1.25 bloom threshold; road paint
+            # no longer glows like a slab.
+            assert max(by_name["hartford-neon-pink"]
+                       ["emissiveFactor"]) > 1.25
+            assert "hartford-shop-glass-0" in by_name
             names = [m["name"] for m in doc["materials"]]
             assert "hartford-asphalt" in names
             assert "hartford-gold" not in names  # present-only

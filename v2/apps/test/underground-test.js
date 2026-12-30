@@ -334,10 +334,25 @@ check("roam: drives, traffic moves, reset lands on road", () => {
 check("scene: static city instances bounded + under caps", () => {
   const instances = game.buildStaticInstances(city, 0, 0);
   assert.ok(instances.length > 150, "city should be dense");
+  // Cap raised 700 -> 800 for the visual-overhaul sign/lamp-
+  // pool density: daemon hard cap is 900, so 800 static still
+  // leaves >=100 instances for dynamic cars/props. Tier-1
+  // radii gate the additions; worst-centre scan below proves
+  // no camera position blows the cap.
   assert.ok(
-    instances.length <= 700,
+    instances.length <= 800,
     `static instances ${instances.length} must leave room under the 900 cap`,
   );
+  let worstStatic = 0;
+  for (let x = -266; x <= 266; x += 38) {
+    for (let z = -266; z <= 266; z += 38) {
+      worstStatic = Math.max(
+        worstStatic,
+        game.buildStaticInstances(city, x, z, 1).length,
+      );
+    }
+  }
+  assert.ok(worstStatic <= 800, `worst tier-1 static ${worstStatic}`);
   const models = new Set(instances.map((i) => i.model));
   assert.ok([...models].some((m) => m.includes("building-")));
   assert.ok([...models].some((m) => m.includes("road.glb")));
@@ -371,7 +386,10 @@ check("scene: car instances carry paint/neon slots + wheels", () => {
 check("scene: night lights + sky quads", () => {
   const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
   const lights = game.nightLights(city, vehicle);
-  assert.ok(lights.points.length > 0 && lights.points.length <= 8);
+  // Visual overhaul pools, tier 1: 8 sign neon + 6 storefront
+  // warm + underglow + taillight = 16 points (clustered cap
+  // 32/cluster at tier 1 absorbs them).
+  assert.equal(lights.points.length, 16);
   // 5 nearest streetlight spots + 2 headlight spots (cap 8).
   assert.equal(lights.spots.length, 7);
   assert.ok(lights.spots.length <= 8, "spot budget respected");
@@ -383,10 +401,20 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
   const wet = game.nightLights(city, vehicle, 12.3, 1);
   assert.equal(wet.wetness, 0.92);
-  assert.equal(wet.bloom, 0.55);
+  assert.equal(wet.bloom, 0.7);
   assert.ok(wet.fog.density > 0 && wet.fog.density < 0.02);
   assert.equal(wet.time, 12.3);
-  assert.ok(wet.points.length <= 8, "point budget respected");
+  assert.equal(wet.points.length, 16, "tier-1 pool budget");
+  // Sign pools carry explicit 16-22 m ranges, shops 13-17 m.
+  for (const pool of wet.points.slice(0, 8)) {
+    assert.ok(pool.range >= 16 && pool.range <= 22, `sign range ${pool.range}`);
+  }
+  for (const pool of wet.points.slice(8, 14)) {
+    assert.ok(pool.range >= 13 && pool.range <= 17, `shop range ${pool.range}`);
+  }
+  // Tier-gated pool counts: 4+4+2 / 8+6+2 / 12+8+2.
+  assert.equal(game.nightLights(city, vehicle, 0, 0).points.length, 10);
+  assert.equal(game.nightLights(city, vehicle, 0, 2).points.length, 22);
   const dry = game.nightLights(city, vehicle, 0, 0);
   assert.equal(dry.wetness, 0);
   assert.equal(dry.bloom, 0);
@@ -397,9 +425,12 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   assert.equal(wet.adaptive.drs, false); // app owns resolution (1.11.5)
   assert.equal(wet.adaptive.targetMs, 33.3);
   assert.equal(wet.groundY, 0);
-  assert.equal(wet.clearcoat.amount, 0.85);
-  assert.ok(wet.clearcoat.roughness > 0 && wet.clearcoat.roughness < 0.2);
-  assert.equal(wet.exposure, 1.15);
+  assert.equal(wet.clearcoat.amount, 1.0);
+  assert.equal(wet.clearcoat.roughness, 0.04);
+  assert.equal(wet.exposure, 1.3);
+  assert.equal(wet.volumetric.strength, 1.0);
+  // Ambient lifted off black-crush.
+  assert.ok(wet.ambient.sky[2] >= 0.34 && wet.ambient.intensity >= 1.0);
   assert.ok(wet.fog.heightFalloff > 0, "height fog on");
   assert.equal(wet.planar.enabled, true);
   assert.ok(wet.volumetric.strength > 0);
@@ -428,8 +459,8 @@ check("realism: wet atmosphere, props, rain + spray", () => {
   }
   assert.ok(instances.length < 900, `static draw count sane: ${instances.length}`);
   // Rain + spray honour the quality toggle.
-  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 1).length, 140);
-  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 2).length, 240);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 1).length, 175);
+  assert.equal(game.rainQuads(1280, 720, 1.0, 20, 2).length, 280);
   assert.equal(game.rainQuads(1280, 720, 1.0, 20, 0).length, 0);
   vehicle.vz = 24;
   assert.ok(game.sprayQuads(vehicle, 1280, 720, 1.0, 1).length > 10);
@@ -470,7 +501,7 @@ check("buildings: facade styles x height tiers, no window smear", () => {
     "quality 0 keeps every building",
   );
   // Engine model list covers every streamed model file.
-  assert.equal(eng.UNDERGROUND_MODELS.length, 58);
+  assert.equal(eng.UNDERGROUND_MODELS.length, 64);
 });
 
 check("scene leap: parked cars + props density, solid collision", () => {
@@ -501,7 +532,17 @@ check("scene leap: parked cars + props density, solid collision", () => {
   );
   assert.ok(props.length > 60, `street props ${props.length}`);
   const storefronts = instances.filter((i) => i.model.includes("storefront"));
-  assert.ok(storefronts.length > 25, `storefronts ${storefronts.length}`);
+  assert.ok(storefronts.length > 40, `storefronts ${storefronts.length}`);
+  // Dense signage: primary + second-wall + blade signs, and
+  // flattened glow-cone pools under the nearest lamps.
+  const signs = instances.filter((i) => /sign-\d+\.glb$/.test(i.model));
+  assert.ok(signs.length > 30, `signs ${signs.length}`);
+  const blades = signs.filter((i) => i.rotZ);
+  assert.ok(blades.length > 0, `blade signs ${blades.length}`);
+  const lampPools = instances.filter(
+    (i) => i.model.includes("glow-cone.glb") && i.neon,
+  );
+  assert.ok(lampPools.length > 10, `lamp glow pools ${lampPools.length}`);
   // Hartford parked cars: real-road curb parking, solid.
   assert.ok(
     hartford.HARTFORD_PARKED_CARS.length > 600,
@@ -517,8 +558,8 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.11.11");
-  assert.equal(game.ENGINE_VERSION, "0.26.1");
+  assert.equal(game.GAME_VERSION, "1.12.0");
+  assert.equal(game.ENGINE_VERSION, "0.27.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -797,7 +838,9 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
   assert.equal(out.fog.density, 0.0042, "rig fog density preserved");
   assert.ok(out.fog.heightFalloff > 0);
   assert.ok(out.spots.every((s) => s.shadow), "both headlights cast");
-  assert.equal(out.clearcoat.amount, 0.85);
+  assert.equal(out.clearcoat.amount, 1.0);
+  assert.equal(out.exposure, 1.3, "shared exposure default");
+  assert.equal(out.bloom, 0.7);
   // Engine v0.12.0 knobs: clustered + shadow atlas + probe
   // GI/SSR pinned per tier and mirrored on SceneLights.
   assert.equal(out.quality.clustered, true);
@@ -811,7 +854,7 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
 });
 
 check("engine v0.12 knobs: every tier real, monotone cost", () => {
-  assert.equal(game.ENGINE_VERSION, "0.26.1");
+  assert.equal(game.ENGINE_VERSION, "0.27.0");
   const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
   for (const k of tiers) {
     assert.equal(k.clustered, true);
@@ -1019,8 +1062,28 @@ check("hartford: ground probe + minimap + lights", () => {
   const p = hartford.hartfordMinimapPoint(state.vehicle.x, state.vehicle.z, 148);
   assert.ok(p.left >= 0 && p.left <= 148 && p.top >= 0 && p.top <= 148);
   const lights = hartford.hartfordLights(state, 1, 1);
-  assert.equal(lights.spots.length, 2);
+  // Visual overhaul: 2 headlights + 7 nearest derived
+  // streetlight spots (was headlights only), shadow flags
+  // sum to the tier-1 spot budget, commercial pools present.
+  assert.equal(lights.spots.length, 9);
+  assert.equal(lights.spots.filter((s) => s.shadow).length, 4);
+  assert.ok(lights.points.length >= 8, `hartford points ${lights.points.length}`);
   assert.ok(lights.fog.density > 0);
+  assert.ok(
+    hartford.HARTFORD_STREETLAMPS.length > 400,
+    `derived lamps ${hartford.HARTFORD_STREETLAMPS.length}`,
+  );
+  assert.ok(hartford.HARTFORD_COMMERCIAL_FRONTAGE.length > 300);
+  // A derived lamp stands near spawn (Main St / Central Row).
+  const nearLamp = Math.min(
+    ...hartford.HARTFORD_STREETLAMPS.map((l) =>
+      Math.hypot(l.x - state.vehicle.x, l.z - state.vehicle.z),
+    ),
+  );
+  assert.ok(nearLamp < 40, `nearest lamp ${nearLamp} m from spawn`);
+  // Tier-gated Hartford spot counts: 2+4 / 2+7 / 2+10.
+  assert.equal(hartford.hartfordLights(state, 1, 0).spots.length, 6);
+  assert.equal(hartford.hartfordLights(state, 1, 2).spots.length, 12);
 });
 
 
@@ -1085,6 +1148,37 @@ check("1.11.5 adaptive perf: quantized scale, tier drop/recover, tick pacing", (
   assert.equal(game.tickDelayMs(5), 11);
   assert.equal(game.tickDelayMs(33), 0);
   assert.equal(game.tickDelayMs(0), 16);
+});
+
+check("visual overhaul: underglow neon, taillight, shutter, FOV", () => {
+  const vehicle = eng.newVehicle(0, 0, 0, eng.STOCK_VEHICLE_SPEC);
+  // Underglow follows the garage neon colour (Magenta here).
+  const magenta = game.nightLights(city, vehicle, 0, 1, undefined, undefined, 1);
+  assert.deepEqual(magenta.points[14].color, game.NEONS[1].rgb);
+  // Neon Off omits the underglow point entirely.
+  const off = game.nightLights(
+    city, vehicle, 0, 1, undefined, undefined, game.NEONS.length - 1,
+  );
+  assert.equal(off.points.length, 15);
+  // Taillight pool sits behind the car (heading 0 = +z fwd).
+  const tail = magenta.points[15];
+  assert.ok(tail.pos[2] < vehicle.z && tail.color[0] === 1 && tail.range <= 7);
+  // Motion-blur shutter widens with speed.
+  assert.equal(magenta.motionBlurShutter, 0.5);
+  vehicle.vz = 50;
+  assert.equal(game.nightLights(city, vehicle, 0, 1).motionBlurShutter, 0.85);
+  // Chase FOV lerps toward 62+14+nitro8, never snaps.
+  vehicle.nitroActive = true;
+  const rig = { x: 0, y: 4, z: -9, heading: 0 };
+  const first = game.chaseCamera(rig, vehicle, 1 / 60, 0, 1);
+  assert.ok(first.fov > 62 && first.fov < 84, `fov lerp ${first.fov}`);
+  let cam = first;
+  for (let i = 0; i < 240; i++) cam = game.chaseCamera(rig, vehicle, 1 / 60, 0, 1);
+  assert.ok(Math.abs(cam.fov - 84) < 0.1, `fov settled ${cam.fov}`);
+  // Speed shake is tier-gated: tier 0 eye is shake-free.
+  const rigDry = { x: 0, y: 4, z: -9, heading: 0 };
+  const dryCam = game.chaseCamera(rigDry, vehicle, 1 / 60, 0, 0);
+  assert.equal(dryCam.eye[0], rigDry.x);
 });
 
 console.log(`underground-test: ${passed} passed`);

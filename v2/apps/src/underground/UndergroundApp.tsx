@@ -667,7 +667,13 @@ export function UndergroundApp(): React.ReactElement {
           }
         });
         focusVehicle = roam.vehicle;
-        camera = chaseCamera(cameraRigRef.current, roam.vehicle, dt, cameraModeRef.current);
+        camera = chaseCamera(
+          cameraRigRef.current,
+          roam.vehicle,
+          dt,
+          cameraModeRef.current,
+          qualityTier(career.wetQuality),
+        );
         dynamic = [
           ...carWithPrev("player", roam.vehicle, {
             car: roam.car,
@@ -767,7 +773,13 @@ export function UndergroundApp(): React.ReactElement {
         if (out.notice) setNotice(out.notice);
         if (out.streamingChanged) staticDirtyRef.current = true;
         focusVehicle = h.vehicle;
-        camera = chaseCamera(cameraRigRef.current, h.vehicle, dt, cameraModeRef.current);
+        camera = chaseCamera(
+          cameraRigRef.current,
+          h.vehicle,
+          dt,
+          cameraModeRef.current,
+          qualityTier(career.wetQuality),
+        );
         dynamic = [
           ...carWithPrev("player", h.vehicle, { car: h.car, setup: h.setup }),
           ...hartfordPropInstances(h),
@@ -802,7 +814,13 @@ export function UndergroundApp(): React.ReactElement {
           setTimeout(() => goto("results"), 1600);
         }
         focusVehicle = player.vehicle;
-        camera = chaseCamera(cameraRigRef.current, player.vehicle, dt, cameraModeRef.current);
+        camera = chaseCamera(
+          cameraRigRef.current,
+          player.vehicle,
+          dt,
+          cameraModeRef.current,
+          qualityTier(career.wetQuality),
+        );
         dynamic = [
           ...race.racers.flatMap((r, i) =>
             carWithPrev(
@@ -1105,11 +1123,11 @@ export function UndergroundApp(): React.ReactElement {
               ? // Hartford rig + the same explicit wet-night
                 // wiring: tier/adaptive, clearcoat, height fog,
                 // ground plane at the car's terrain height,
-                // headlight shadow spots by tier. (No
-                // streetlight data in the Hartford rig, so the
-                // streetlight share of the budget is unused
-                // there — landmark pools are points, and point
-                // cube shadows are not implemented.)
+                // headlight shadow spots by tier. (Hartford
+                // streetlight spots are derived from the road
+                // network in hartfordLights and carry their own
+                // shadow flags; the wrapper re-marks the leading
+                // headlights, which is the same set.)
                 applyRealismLights(
                   hartfordLights(ensureHartford(), timeRef.current, tier),
                   {
@@ -1121,6 +1139,7 @@ export function UndergroundApp(): React.ReactElement {
                       displayRef.current.refreshMhz,
                     ),
                     knobs: career.adaptiveKnobs,
+                    speedMps: vehicleSpeed(focusVehicle),
                   },
                 )
               : nightLights(
@@ -1130,6 +1149,7 @@ export function UndergroundApp(): React.ReactElement {
                   tier,
                   tickCount,
                   drsTargetMs(displayRef.current.refreshMhz),
+                  setupFor(career, career.currentCar).neon,
                 ),
             needStatic
               ? {
