@@ -100,4 +100,7 @@
 # RT-unproven until RTX; engine PR #35 CI green test +
 # license-scan). Digest validated reproducing v0.27.0 exactly
 # (codeload extracted tree).
-6cbc1311a278dcc58f3593e9829bd2d42365a935 0084d94282bf2e2d16ef7b4501cff489d5bae5c5630773e69498c74879d49451
+# Bumped 2026-12-30 to v0.28.1 (1f8a1f8b, realistic moon
+# size 0.045 -> 0.018 screen radius, CPU+WGSL; engine PR
+# #36 CI green).
+1f8a1f8b17fef5a1d50789739124f2b9a972ab52 8dacd3b53b2658073eaaf98296d4a0b6f53ead97789f2f796af67d511c239769
