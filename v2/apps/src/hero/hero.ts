@@ -1,16 +1,15 @@
-// Sevyn Hero — proof game seed (0.1.0, 2026-12-26).
+// Sevyn Hero — arena melee (0.1.0 seed, 2026-12-26).
 // Original arena melee vs AI on the current engine pin: wave
 // combat in a ring arena, light/heavy strikes, block, dodge,
 // stamina, combo scoring, and a cinematic intro timeline
 // (camera keyframes + letterbox + title) that hands control to
 // the player. Pure logic — no RN/engine imports — unit-tested
 // in v2/apps/test/hero-test.mjs. Models are original procedural
-// GLBs (assets/hero/). Honest limits: fighters are low-poly
-// box humanoids with procedural swing poses (no skeletal
-// animation clips yet); AI is a state machine, not behaviour
-// trees. Labelled in-app.
+// GLBs (assets/hero/). Honest limits: procedural fighters
+// with pose animation (no skeletal animation clips yet);
+// AI is a state machine, not behaviour trees. Labelled in-app.
 
-export const HERO_VERSION = "0.9.2";
+export const HERO_VERSION = "0.10.0";
 export const ARENA_RADIUS = 15.2;
 
 export interface Fighter {
@@ -46,11 +45,13 @@ export interface ArchetypeSpec {
   hpScale: number; speedScale: number; damageScale: number;
   poise: number; aggressionBonus: number; heavyChance: number;
   feintChance: number; label: string;
+  /** 0.10.0 presentation: model scale (brute hulks, skirmisher slight). */
+  scale: number;
 }
 export const ARCHETYPES: Record<FoeArchetype, ArchetypeSpec> = {
-  duelist: { hpScale: 1, speedScale: 1.05, damageScale: 1, poise: 34, aggressionBonus: 0.08, heavyChance: 0.22, feintChance: 0.3, label: "Duelist" },
-  brute: { hpScale: 1.85, speedScale: 0.72, damageScale: 1.55, poise: 95, aggressionBonus: -0.05, heavyChance: 0.55, feintChance: 0.05, label: "Brute" },
-  skirmisher: { hpScale: 0.72, speedScale: 1.38, damageScale: 0.78, poise: 20, aggressionBonus: 0.16, heavyChance: 0.1, feintChance: 0.45, label: "Skirmisher" },
+  duelist: { hpScale: 1, speedScale: 1.05, damageScale: 1, poise: 34, aggressionBonus: 0.08, heavyChance: 0.22, feintChance: 0.3, label: "Duelist", scale: 1 },
+  brute: { hpScale: 1.85, speedScale: 0.72, damageScale: 1.55, poise: 95, aggressionBonus: -0.05, heavyChance: 0.55, feintChance: 0.05, label: "Brute", scale: 1.25 },
+  skirmisher: { hpScale: 0.72, speedScale: 1.38, damageScale: 0.78, poise: 20, aggressionBonus: 0.16, heavyChance: 0.1, feintChance: 0.45, label: "Skirmisher", scale: 0.92 },
 };
 export function archetypeFor(wave: number, index: number): FoeArchetype {
   if (wave >= 2 && index % 4 === 3) return "brute";
@@ -604,31 +605,176 @@ export function cinematicFrame(introTime: number): CinematicFrame {
     fov: a.fov + (b.fov - a.fov) * k,
     letterbox: Math.max(0, Math.min(1, letterbox)),
     title: t > 1.1 && t < 5.4 ? "SEVYN HERO" : "",
-    subtitle: t > 1.7 && t < 5.4 ? "Arena of the First Light — proof build" : "",
+    subtitle: t > 1.7 && t < 5.4 ? "Arena of the First Light" : "",
   };
 }
 
-/** Procedural swing pose: rotX/rotZ + height for a fighter. */
-export function fighterPose(f: Fighter): {
-  rotX: number;
-  rotZ: number;
-  y: number;
-  scale: number;
-} {
-  if (f.action === "down")
-    return { rotX: -Math.PI / 2 + 0.12, rotZ: 0, y: 0.28, scale: 1 };
-  if (f.action === "windup") return { rotX: -0.34, rotZ: 0.16, y: 0, scale: 1 };
-  if (f.action === "strike") return { rotX: 0.52, rotZ: -0.3, y: 0.05, scale: 1.03 };
-  if (f.action === "hit") {
-    // Directional hit reaction: lean away from the blow,
-    // scaled by remaining hit strength.
-    const rel = angleDiff(f.hitFrom, f.heading);
-    const s = Math.max(0.25, f.hitStrength);
-    return { rotX: -0.42 * s * Math.cos(rel), rotZ: 0.34 * s * Math.sin(rel), y: 0, scale: 1 - 0.03 * s };
+/** 0.10.0 pose animation: pure procedural poses over the
+ * existing MeshInstance protocol (rotX/rotZ/y/scale only —
+ * the engine type has no emissive/alpha field, paint is the
+ * only colour channel). `time` (s, desync per fighter) and
+ * `speed` (m/s ground speed) drive idle breathing and walk
+ * bob/lean; `downAge` (s since downed) drives the fall +
+ * settle. All optional: omitted opts keep the old static
+ * read (actionTime 0 = pose peak). */
+export interface FighterPoseOpts {
+  time?: number;
+  speed?: number;
+  downAge?: number;
+}
+export interface FighterPose { rotX: number; rotZ: number; y: number; scale: number }
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+const easeOut = (t: number) => 1 - (1 - t) * (1 - t) * (1 - t);
+const easeInOut = (t: number) => t * t * (3 - 2 * t);
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+
+/** Action progress 0..1 from remaining actionTime. Durations
+ * mirror ATTACKS / stepHero timers; actionTime<=0 (or a
+ * hand-built fighter in tests) reads as the pose peak. */
+function actionProgress(f: Fighter): number {
+  const dur =
+    f.action === "windup" ? (f.attack === "heavy" ? 0.38 : 0.16)
+    : f.action === "strike" ? (f.attack === "heavy" ? 0.2 : 0.14)
+    : f.action === "recover" ? (f.attack === "heavy" ? 0.46 : 0.24)
+    : f.action === "dodge" ? 0.34
+    : f.action === "hit" ? 0.42
+    : 0;
+  if (dur <= 0) return 1;
+  if (f.actionTime <= 0) return 1;
+  return clamp01(1 - f.actionTime / dur);
+}
+
+export function fighterPose(f: Fighter, opts: FighterPoseOpts = {}): FighterPose {
+  const time = opts.time ?? 0;
+  const speed = Math.max(0, opts.speed ?? Math.hypot(f.vx, f.vz));
+  const p = actionProgress(f);
+  const heavy = f.attack === "heavy" ? 1 : 0;
+  if (f.action === "down") {
+    // Fall + settle: tip over fast, small bounce, then rest.
+    const age = opts.downAge ?? 1;
+    const fall = easeOut(clamp01(age / 0.45));
+    const bounce = age > 0.45 && age < 0.9
+      ? Math.sin(((age - 0.45) / 0.45) * Math.PI) * 0.05 : 0;
+    return {
+      rotX: lerp(-0.25, -Math.PI / 2 + 0.12, fall) + bounce,
+      rotZ: 0.18 * fall,
+      y: lerp(0, 0.28, fall) + bounce * 0.4,
+      scale: 1,
+    };
   }
-  if (f.action === "block") return { rotX: 0.14, rotZ: 0, y: -0.06, scale: 0.97 };
-  if (f.action === "dodge") return { rotX: 0.3, rotZ: 0.44, y: -0.18, scale: 0.94 };
-  return { rotX: 0, rotZ: 0, y: 0, scale: 1 };
+  if (f.action === "windup") {
+    // Anticipation: coil back + crouch, deeper for heavy.
+    const k = easeInOut(p);
+    return {
+      rotX: -(0.3 + 0.28 * heavy) * k,
+      rotZ: (0.16 + 0.16 * heavy) * k,
+      y: -(0.05 + 0.07 * heavy) * k,
+      scale: 1 - 0.025 * k,
+    };
+  }
+  if (f.action === "strike") {
+    // Snap from the coil through to follow-through.
+    const k = easeOut(p);
+    return {
+      rotX: lerp(-(0.3 + 0.28 * heavy), 0.52 + 0.14 * heavy, k),
+      rotZ: lerp(0.16 + 0.16 * heavy, -(0.3 + 0.14 * heavy), k),
+      y: Math.sin(p * Math.PI) * (0.05 + 0.05 * heavy),
+      scale: 1 + 0.03 * Math.sin(p * Math.PI) + 0.015 * heavy * k,
+    };
+  }
+  if (f.action === "recover") {
+    // Follow-through settles back toward guard.
+    const k = easeInOut(p);
+    return {
+      rotX: lerp(0.52 + 0.14 * heavy, 0.06, k),
+      rotZ: lerp(-(0.3 + 0.14 * heavy), 0, k),
+      y: -0.04 * Math.sin(p * Math.PI),
+      scale: lerp(1.02, 1, k),
+    };
+  }
+  if (f.action === "hit") {
+    // Directional recoil: sharp at impact, eases out.
+    const rel = angleDiff(f.hitFrom, f.heading);
+    const s = Math.max(0.25, Math.min(1, f.hitStrength));
+    const env = s * (1 - 0.55 * easeInOut(p));
+    return {
+      rotX: -0.5 * env * Math.cos(rel),
+      rotZ: 0.4 * env * Math.sin(rel),
+      y: 0.03 * env * Math.sin(p * Math.PI),
+      scale: 1 - 0.04 * env,
+    };
+  }
+  if (f.action === "block") {
+    // Brace: crouch behind guard, tremor while absorbing.
+    const tremor = f.hitStrength > 0.05 ? Math.sin(time * 55) * 0.02 * f.hitStrength : 0;
+    return { rotX: 0.18 + tremor, rotZ: tremor * 0.6, y: -0.09, scale: 0.96 };
+  }
+  if (f.action === "dodge") {
+    // Whole-body roll in the dodge direction (velocity vs
+    // heading signs it), lifted mid-roll to limit clipping.
+    const fwd = f.vx * Math.sin(f.heading) + f.vz * Math.cos(f.heading);
+    const dir = fwd < -0.5 ? -1 : 1;
+    return {
+      rotX: dir * easeInOut(p) * Math.PI * 2,
+      rotZ: 0.12 * Math.sin(p * Math.PI),
+      y: Math.sin(p * Math.PI) * 0.32 - 0.05,
+      scale: 0.94,
+    };
+  }
+  // Idle / moving: breathing at rest, bob + lean + sway walking.
+  const breathe = Math.sin(time * 1.9);
+  if (speed > 0.6) {
+    const stride = time * (5.5 + speed * 1.6);
+    const amp = Math.min(1, speed / 4.5);
+    return {
+      rotX: 0.05 + Math.min(0.16, speed * 0.028) + Math.sin(stride * 2) * 0.02 * amp,
+      rotZ: Math.sin(stride) * 0.07 * amp,
+      y: Math.abs(Math.sin(stride)) * 0.09 * amp,
+      scale: 1 + breathe * 0.004,
+    };
+  }
+  return {
+    rotX: 0.025 * breathe,
+    rotZ: 0.015 * Math.sin(time * 1.3),
+    y: 0.018 * breathe,
+    scale: 1 + 0.009 * breathe,
+  };
+}
+
+/** 0.10.0 paint channel: hit flash (lerp toward white by
+ * remaining hitStrength) and down fade (lerp toward dark
+ * grey over ~1.2 s after downing). Paint is the only colour
+ * channel in the MeshInstance protocol. Pure. */
+export function fighterPaint(
+  base: [number, number, number],
+  f: Fighter,
+  downAge?: number,
+): [number, number, number] {
+  let c: [number, number, number] = [base[0], base[1], base[2]];
+  if (f.action === "down" || f.health <= 0) {
+    const k = clamp01((downAge ?? 1.2) / 1.2) * 0.75;
+    const grey: [number, number, number] = [0.22, 0.22, 0.25];
+    c = [lerp(c[0], grey[0], k), lerp(c[1], grey[1], k), lerp(c[2], grey[2], k)];
+    return c;
+  }
+  if (f.action === "hit" && f.hitStrength > 0) {
+    const k = Math.min(0.85, f.hitStrength * 0.85);
+    c = [lerp(c[0], 1, k), lerp(c[1], 0.95, k), lerp(c[2], 0.9, k)];
+  } else if (f.action === "block" && f.hitStrength > 0.05) {
+    const k = Math.min(0.35, f.hitStrength * 0.35);
+    c = [lerp(c[0], 0.85, k), lerp(c[1], 0.9, k), lerp(c[2], 1, k)];
+  }
+  return c;
+}
+
+/** 0.10.0 camera: slight FOV kick while a heavy strike is
+ * in flight (peak mid-strike, +4.5 deg; light +1.5). Pure;
+ * HeroApp adds it to the gameplay FOV. */
+export function strikeFovKick(f: Fighter): number {
+  if (f.action !== "strike") return 0;
+  const p = actionProgress(f);
+  return Math.sin(p * Math.PI) * (f.attack === "heavy" ? 4.5 : 1.5);
 }
 
 /** Engine v0.13.0 character/ragdoll/cloth/cinematic knobs,
