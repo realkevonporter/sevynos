@@ -1149,8 +1149,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.12.0",
-                "build": 28,
+                "version": "1.13.0",
+                "build": 29,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1162,12 +1162,22 @@ def main():
                 "bundleHash": sha256_hex(hbc_for["underground"]),
             }
             assets_dir = Path(__file__).parent / "assets" / "underground"
+            # Wave 5 audio: 8 RPM engine bands x load/coast,
+            # city-ambience menu bed (night-loop music removed
+            # from the bundle), passby/shift cues.
             expected_sounds = {
-                "cash.wav", "checkpoint.wav", "countdown-go.wav",
-                "countdown.wav", "crash.wav", "engine-high.wav",
-                "engine-idle.wav", "engine-low.wav",
-                "engine-mid.wav", "finish.wav", "horn.wav",
-                "night-loop.wav", "nitro.wav", "skid.wav",
+                "cash.wav", "checkpoint.wav", "city-ambience.wav",
+                "countdown-go.wav", "countdown.wav", "crash.wav",
+                "engine-900.wav", "engine-900-coast.wav",
+                "engine-1500.wav", "engine-1500-coast.wav",
+                "engine-2200.wav", "engine-2200-coast.wav",
+                "engine-3000.wav", "engine-3000-coast.wav",
+                "engine-3900.wav", "engine-3900-coast.wav",
+                "engine-4800.wav", "engine-4800-coast.wav",
+                "engine-5800.wav", "engine-5800-coast.wav",
+                "engine-6900.wav", "engine-6900-coast.wav",
+                "finish.wav", "horn.wav", "nitro.wav",
+                "passby.wav", "shift.wav", "skid.wav",
                 "start.wav", "ui.wav",
             }
             sound_assets = {
