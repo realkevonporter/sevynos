@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate Sevyn Underground "Hartford" free-roam assets from
-hartford.json (real OpenStreetMap downtown Hartford + SRTM
-elevation; see hartford.json meta.attribution, ODbL 1.0).
+hartford.json (real OpenStreetMap downtown Hartford + USGS
+NED bare-earth elevation; see hartford.json meta.attribution,
+ODbL 1.0).
 
 Outputs (all committed; rerun after replacing hartford.json):
   models/hartford-cell-<cx>-<cz>.glb  one streaming chunk per
@@ -29,11 +30,20 @@ Outputs (all committed; rerun after replacing hartford.json):
       elevation grid, landmarks, drivable roads (nearest-road
       label / reset), building collision AABBs, cell index.
 
+Real-name signs (Wave 4): OSM POI names (amenity/shop/leisure/
+tourism/office/craft/healthcare) baked as fascia/blade text
+signs at their real locations, and OSM destination tags as
+green I-84/I-91 guide panels, via a per-cell sign atlas.
+Plain text in original styling; no logos/trade dress.
 Geometry is original procedural work from OSM shapes; no EA/NFS
 assets. Building heights are real only where hartford.json says
 hs starts with "tag:" (94/1142); the rest are labelled estimates
-in the source data. Bridge decks are raised a flat +7 m over
-local terrain (approximation, labelled in-game).
+in the source data. Deck heights are solved from OSM
+layer/bridge/tunnel tags (deck_offsets): I-84/I-91/CT-2 run on
+a ~7 m viaduct (layer 2/3 stacks higher), ramps grade between
+deck and street, bridges arch between their approaches, and
+the same per-vertex offsets are exported to the runtime so
+the car drives the exact surface that is drawn.
 """
 import hashlib
 import json
@@ -126,6 +136,10 @@ MATERIALS = [
     ("spill-green", (0.35, 1.0, 0.55), (0.26, 0.88, 0.42), 0.0, 1.0),
     ("spill-violet", (0.62, 0.38, 1.0), (0.52, 0.30, 0.92), 0.0, 1.0),
     ("spill-red", (1.0, 0.28, 0.22), (0.94, 0.22, 0.16), 0.0, 1.0),
+    # Real-name sign atlas (Wave 4): per-cell texture with the
+    # actual OSM business names / guide destinations; colour is
+    # in the atlas, emissive factor >1 clears the bloom gate.
+    ("biz-sign", (0.04, 0.04, 0.06), (2.2, 2.2, 2.2), 0.0, 0.45),
 ]
 NEON = ["neon-pink", "neon-cyan", "neon-amber", "neon-green",
         "neon-violet", "neon-red"]
@@ -180,7 +194,7 @@ UV_SCALE = {
     "awning-teal": 1.6, "awning-navy": 1.6,
     "spill-warm": 8.0, "spill-pink": 8.0, "spill-cyan": 8.0,
     "spill-amber": 8.0, "spill-green": 8.0, "spill-violet": 8.0,
-    "spill-red": 8.0,
+    "spill-red": 8.0, "biz-sign": 8.0,
 }
 # Albedo edge length (px, power of two). Normal/MR are half.
 TEX_SIZE = {
@@ -201,7 +215,7 @@ TEX_SIZE = {
     "awning-teal": 64, "awning-navy": 64,
     "spill-warm": 64, "spill-pink": 64, "spill-cyan": 64,
     "spill-amber": 64, "spill-green": 64, "spill-violet": 64,
-    "spill-red": 64,
+    "spill-red": 64, "biz-sign": 64,
 }
 NORMAL_SCALE = {
     "asphalt": 0.7, "pavement": 0.8, "ground": 0.6, "park": 0.7,
@@ -771,6 +785,13 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
         height = 0.0
         rough = 255.0
         emissive = (level, level, level)
+    elif name == "biz-sign":
+        # Real atlas is per-cell (build_sign_atlases); this
+        # procedural stand-in only serves texture_report().
+        col = (16, 16, 24)
+        height = 0.1
+        rough = 115.0
+        emissive = (40, 40, 48)
     elif name in ("prop-red", "prop-green"):
         # Painted cast metal: chips, rust bleed, worn highlights.
         chip = _clamp01((n2(u, v) - 0.66) / 0.12)
@@ -889,11 +910,13 @@ def hash01(*vals):
 
 
 def processed_grid(grid):
-    """SRTM downtown samples bounce off towers: the source grid
-    has a fake 32 m plateau over Main St (real ~12 m). A 5x5
-    median + 3x3 blur removes the spike cluster while keeping
-    the real river-low / Capitol-terrace-high shape. Labelled
-    in-game as smoothed SRTM."""
+    """USGS NED bare-earth grid (65x65, ~40 m): buildings and
+    bridges are already removed by USGS, so only a light
+    3x3 median (outliers) + 3x3 blur (bilinear facets) is
+    applied. The old SRTM surface model sampled downtown
+    towers (Main St 32-37 m, above the Capitol terrace) and
+    was replaced 2026-12-30; NED gives Main St ~17 m,
+    Capitol ~25 m, riverfront ~7 m. Labelled in-game."""
     v = [row[:] for row in grid["values_m"]]
     ny, nx = len(v), len(v[0])
     med = [[0.0] * nx for _ in range(ny)]
@@ -901,7 +924,7 @@ def processed_grid(grid):
         for x in range(nx):
             vals = sorted(
                 v[min(max(y + dy, 0), ny - 1)][min(max(x + dx, 0), nx - 1)]
-                for dy in range(-2, 3) for dx in range(-2, 3))
+                for dy in range(-1, 2) for dx in range(-1, 2))
             med[y][x] = vals[len(vals) // 2]
     out = [[0.0] * nx for _ in range(ny)]
     for y in range(ny):
@@ -910,7 +933,7 @@ def processed_grid(grid):
                     for dy in range(-1, 2) for dx in range(-1, 2)]
             out[y][x] = round(sum(vals) / len(vals), 2)
     return {**grid, "values_m": out,
-            "processed": "5x5 median + 3x3 blur over SRTM (tower spikes)"}
+            "processed": "3x3 median + 3x3 blur over USGS NED bare-earth"}
 
 
 class Elev:
@@ -931,11 +954,105 @@ class Elev:
         return a * (1 - tz) + b * tz - Y0
 
 
+def _deck_target(road):
+    """(target offset m above terrain, anchor weight) from OSM
+    vertical tags. Layer 1 = one deck over the street (~7 m
+    clearance), each further layer +6.5 m (stacked
+    interchange), capped. Motorway/trunk mainline through the
+    clip is the I-84/I-91/CT-2 viaduct even where OSM omits
+    layer/bridge. Links are free: the solver grades them
+    between the deck and street they connect (the ramps).
+    Tunnels stay at terrain (covered/depressed mainline,
+    labelled in-game)."""
+    if road.get("tunnel"):
+        return 0.0, 4.0
+    layer = road.get("layer", 0)
+    if layer >= 1:
+        return min(7.0 + (layer - 1) * 6.5, 22.0), 3.0
+    if road["c"] in ("motorway", "trunk"):
+        return 7.0, 3.0
+    if road.get("bridge"):
+        return 7.0, 1.2
+    if road["c"] in ("motorway_link", "trunk_link"):
+        return 0.0, 0.0
+    return 0.0, 4.0
+
+
+def deck_offsets(data):
+    """Solve per-vertex deck offset (m above terrain) for
+    every road: harmonic relaxation over the road graph
+    (vertices merged at 1 m, edge stiffness 30/length, SOR
+    1.7) between anchored targets. Mainline plateaus at its
+    layer height, ramps grade smoothly, bridge decks taper
+    into their approaches — no 7 m cliffs at way joins, and
+    streets under the viaduct stay at 0 (correct vertical
+    separation). Deterministic; ~100 sweeps on Hartford.
+    Returns (offsets per road, stats dict)."""
+    node_id = {}
+    nodes = []
+
+    def nid(p):
+        k = (round(p[0]), round(p[1]))
+        if k not in node_id:
+            node_id[k] = len(nodes)
+            nodes.append(k)
+        return node_id[k]
+
+    road_nodes = [[nid(p) for p in r["p"]] for r in data["roads"]]
+    anchor_w = [0.0] * len(nodes)
+    anchor_v = [0.0] * len(nodes)
+    edges = [[] for _ in nodes]
+    for road, ns in zip(data["roads"], road_nodes):
+        tv, tw = _deck_target(road)
+        for n in ns:
+            anchor_w[n] += tw
+            anchor_v[n] += tw * tv
+        for (a, b), (pa, pb) in zip(zip(ns, ns[1:]),
+                                    zip(road["p"], road["p"][1:])):
+            ln = max(math.hypot(pb[0] - pa[0], pb[1] - pa[1]), 1.0)
+            w = 30.0 / ln
+            edges[a].append((b, w))
+            edges[b].append((a, w))
+    val = [anchor_v[i] / anchor_w[i] if anchor_w[i] else 0.0
+           for i in range(len(nodes))]
+    for _ in range(400):
+        delta = 0.0
+        for i in range(len(nodes)):
+            num, den = anchor_v[i], anchor_w[i]
+            for j, w in edges[i]:
+                num += w * val[j]
+                den += w
+            if den:
+                nv = val[i] + 1.7 * (num / den - val[i])
+                delta = max(delta, abs(nv - val[i]))
+                val[i] = nv
+        if delta < 1e-4:
+            break
+    offsets = [[round(max(val[n], 0.0), 2) for n in ns]
+               for ns in road_nodes]
+    elevated_m = 0.0
+    max_grade = 0.0
+    for road, offs in zip(data["roads"], offsets):
+        for (pa, pb), (oa, ob) in zip(zip(road["p"], road["p"][1:]),
+                                      zip(offs, offs[1:])):
+            ln = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+            if max(oa, ob) > 2.2:
+                elevated_m += ln
+            if ln > 5 and road["c"] not in ("footway", "path",
+                                            "steps", "cycleway"):
+                max_grade = max(max_grade, abs(ob - oa) / ln)
+    stats = {"elevatedKm": round(elevated_m / 1000.0, 2),
+             "deckMaxM": round(max(val), 2) if val else 0.0,
+             "deckMaxGrade": round(max_grade, 3)}
+    return offsets, stats
+
+
 class Chunk:
     """Triangles grouped by material: mat -> (positions, normals, uvs, indices)."""
 
     def __init__(self):
         self.groups = {}
+        self.sign_atlas = None  # (png_name, png_bytes) Wave 4
 
     def _g(self, mat):
         return self.groups.setdefault(mat, ([], [], [], [], {}))
@@ -1181,20 +1298,301 @@ def _poly_area(poly):
     return abs(signed_area(poly))
 
 
-def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
+
+# ---------------------------------------------------------------------
+# Real-name business + highway guide signs (Wave 4, 2026-12-30).
+# Kevon: "use the info from the map data to populate the signs
+# with actual businesses." hartford.json now carries `pois`
+# (named OSM amenity/shop/leisure/tourism/office/craft/healthcare)
+# and `guides` (OSM destination/destination:ref/junction:ref on
+# motorway/trunk ramps) from city-twin/fetch-signs.py. The cook
+# bakes one sign-texture atlas per streaming cell (1024x1024,
+# 512x64 business tiles, 512x192 guide tiles) and places fascia +
+# blade text signs at the real POI locations facing the nearest
+# street, plus green guide panels beside the ramps facing
+# traffic. Names are plain text in original Sevyn styling --
+# no logos, brand colours or trade dress. Map data ODbL 1.0,
+# attribution in the runtime data and in-game.
+# ---------------------------------------------------------------------
+
+# 5x7 bitmap font, same glyphs as the engine sign generator
+# (sevyn-game-engine underground_models::glyph).
+SIGN_GLYPHS = {
+    "A": (0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "B": (0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E),
+    "C": (0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E),
+    "D": (0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C),
+    "E": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F),
+    "F": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10),
+    "G": (0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F),
+    "H": (0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "I": (0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "J": (0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C),
+    "K": (0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11),
+    "L": (0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F),
+    "M": (0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11),
+    "N": (0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11),
+    "O": (0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "P": (0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10),
+    "Q": (0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D),
+    "R": (0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11),
+    "S": (0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E),
+    "T": (0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    "U": (0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "V": (0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04),
+    "W": (0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11),
+    "X": (0x11, 0x0A, 0x04, 0x04, 0x04, 0x0A, 0x11),
+    "Y": (0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04),
+    "Z": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F),
+    "0": (0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E),
+    "1": (0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "2": (0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F),
+    "3": (0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E),
+    "4": (0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02),
+    "5": (0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E),
+    "6": (0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E),
+    "7": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08),
+    "8": (0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E),
+    "9": (0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C),
+    "'": (0x04, 0x04, 0x08, 0, 0, 0, 0),
+    "&": (0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D),
+    ".": (0, 0, 0, 0, 0, 0x0C, 0x0C),
+    ",": (0, 0, 0, 0, 0x0C, 0x04, 0x08),
+    "-": (0, 0, 0, 0x1F, 0, 0, 0),
+    "/": (0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10),
+    "(": (0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02),
+    ")": (0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08),
+    ":": (0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0),
+    "+": (0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0),
+    "!": (0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04),
+    "?": (0x0E, 0x11, 0x01, 0x06, 0x04, 0, 0x04),
+}
+SIGN_NEON_RGB = [(255, 92, 168), (92, 225, 255), (255, 176, 64),
+                 (52, 255, 170), (167, 139, 250), (255, 110, 64)]
+SIGN_WARM = (255, 214, 150)   # civic / worship / education
+SIGN_COOL = (190, 222, 255)   # banks / offices
+SIGN_GUIDE_BG = (8, 74, 44)   # highway green (generic MUTCD)
+SIGN_GUIDE_FG = (245, 248, 245)
+SIGN_CABINET = (10, 10, 16)
+ATLAS_W = ATLAS_H = 1024
+TILE_W, TILE_H, GUIDE_TILE_H = 512, 64, 192
+
+
+def _sign_clean(text):
+    return "".join(c if c.upper() in SIGN_GLYPHS or c == " " else " "
+                   for c in text.upper()).strip()
+
+
+def sign_name_lines(name):
+    """Wrap a business name to at most two sign lines."""
+    text = _sign_clean(name)
+    if len(text) <= 26:
+        return [text]
+    words, lines, cur = text.split(), [], ""
+    for word in words:
+        trial = (cur + " " + word).strip()
+        if len(trial) <= 34 or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    if len(lines) > 2:
+        lines = [lines[0], " ".join(lines[1:])[:32] + ".."]
+    return [line[:36] for line in lines]
+
+
+def sign_color(kind, x, z):
+    """Original styling by category -- never the business's own
+    brand colour. Food/shops/entertainment get hashed neon;
+    institutions get a warm fascia; banks/offices cool white."""
+    cat = kind.split(":", 1)[-1]
+    if cat in ("bank",) or kind.startswith("office:"):
+        return SIGN_COOL
+    if cat in ("place_of_worship", "school", "university", "college",
+               "library", "post_office", "police", "fire_station",
+               "hospital", "clinic", "courthouse", "townhall",
+               "social_facility", "social_centre", "museum"):
+        return SIGN_WARM
+    return SIGN_NEON_RGB[int(hash01(x * 1.7, z * 2.3) * 6) % 6]
+
+
+def _png_encode_fast(w, h, rgba):
+    """Filter-0 PNG for the flat-colour sign atlas: the scored
+    filter search in _png_encode is O(pixels x filters) in
+    Python and far too slow at 1024x1024; deflate alone crushes
+    flat tiles. Deterministic for a given zlib."""
+    stride = w * 4
+    raw = b"".join(b"\x00" + bytes(rgba[y * stride:(y + 1) * stride])
+                   for y in range(h))
+
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 9))
+            + chunk(b"IEND", b""))
+
+
+def _draw_sign_tile(rgba, tx, ty, tw, th, lines, fg, bg, align="center"):
+    def px(x, y, col):
+        if 0 <= x < ATLAS_W and 0 <= y < ATLAS_H:
+            i = (y * ATLAS_W + x) * 4
+            rgba[i:i + 4] = bytes((col[0], col[1], col[2], 255))
+
+    for y in range(ty, ty + th):
+        base = (y * ATLAS_W + tx) * 4
+        row = bytes((bg[0], bg[1], bg[2], 255)) * tw
+        rgba[base:base + tw * 4] = row
+    # Border tube, dimmed foreground.
+    border = tuple(int(c * 0.55) + 18 for c in fg)
+    for x in range(tx + 2, tx + tw - 2):
+        px(x, ty + 2, border)
+        px(x, ty + th - 3, border)
+    for y in range(ty + 2, ty + th - 2):
+        px(tx + 2, y, border)
+        px(tx + tw - 3, y, border)
+    cols = max(len(line) for line in lines)
+    # Largest integer scale that fits width and height.
+    scale = 3
+    while scale > 1 and (cols * 6 * scale > tw - 36
+                         or len(lines) * 9 * scale > th - 10):
+        scale -= 1
+    line_h = 9 * scale
+    y0 = ty + (th - len(lines) * line_h) // 2 + scale
+    dim = tuple(int(c * 0.30) + bg[i] // 2 for i, c in enumerate(fg))
+
+    def draw_text(col, ox, oy):
+        for li, line in enumerate(lines):
+            text_w = len(line) * 6 * scale - scale
+            x0 = tx + (18 if align == "left"
+                       else (tw - text_w) // 2) + ox
+            for ci, ch in enumerate(line):
+                glyph = SIGN_GLYPHS.get(ch)
+                if not glyph:
+                    continue
+                for gy in range(7):
+                    bits = glyph[gy]
+                    for gx in range(5):
+                        if bits & (0x10 >> gx):
+                            for dy in range(scale):
+                                for dx in range(scale):
+                                    px(x0 + ci * 6 * scale + gx * scale + dx,
+                                       y0 + li * line_h + gy * scale + dy + oy,
+                                       col)
+
+    # Glow halo under the bright core (bloom picks the core up).
+    for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+        draw_text(dim, ox, oy)
+    draw_text(fg, 0, 0)
+
+
+def guide_sign_lines(guide):
+    lines = []
+    if guide.get("exit"):
+        lines.append("EXIT " + _sign_clean(str(guide["exit"])))
+    if guide.get("ref"):
+        lines.append(_sign_clean(str(guide["ref"]).replace(";", " / ")))
+    lines.extend(_sign_clean(d) for d in guide.get("dest", [])[:3])
+    return [line for line in lines if line] or ["EXIT"]
+
+
+def build_sign_atlases(data):
+    """Per-cell sign atlas: {cell: {"png": (name, bytes),
+    "tiles": {sign_id: (u0, v0, u1, v1)}, "dropped": n}}.
+    Guides allocate first (taller tiles), then businesses in
+    name order; a cell that overflows drops the overflow and
+    counts it -- never silently."""
+    def inside(x, z):
+        return CLIP[0] <= x <= CLIP[2] and CLIP[1] <= z <= CLIP[3]
+
+    per_cell = {}
+    for g in data.get("guides", []):
+        if inside(g["x"], g["z"]):
+            per_cell.setdefault(cell_of(g["x"], g["z"]), []).append(
+                ("g:" + g["osm"], GUIDE_TILE_H, guide_sign_lines(g),
+                 SIGN_GUIDE_FG, SIGN_GUIDE_BG, "left"))
+    for p in data.get("pois", []):
+        if inside(p["x"], p["z"]):
+            per_cell.setdefault(cell_of(p["x"], p["z"]), []).append(
+                ("b:" + p["osm"], TILE_H, sign_name_lines(p["n"]),
+                 sign_color(p["k"], p["x"], p["z"]), SIGN_CABINET,
+                 "center"))
+    atlases = {}
+    for cell, tiles in sorted(per_cell.items()):
+        rgba = bytearray(ATLAS_W * ATLAS_H * 4)
+        placed, dropped = {}, 0
+        # Shelf pack: two 512-wide columns, rows of TILE_H units.
+        shelves = [0, 0]  # next free y per column
+        for sign_id, th, lines, fg, bg, align in tiles:
+            col = 0 if shelves[0] <= shelves[1] else 1
+            if shelves[col] + th > ATLAS_H:
+                col = 1 - col
+            if shelves[col] + th > ATLAS_H:
+                dropped += 1
+                continue
+            tx, ty = col * TILE_W, shelves[col]
+            shelves[col] += th
+            _draw_sign_tile(rgba, tx, ty, TILE_W, th, lines, fg, bg,
+                            align)
+            # Inset UVs by 2px so mip bleed never pulls the
+            # neighbouring tile's text into this sign.
+            placed[sign_id] = ((tx + 2) / ATLAS_W, (ty + 2) / ATLAS_H,
+                               (tx + TILE_W - 2) / ATLAS_W,
+                               (ty + th - 2) / ATLAS_H)
+        atlases[cell] = {
+            "png": ("hartford-sign-atlas-%d-%d.png" % cell,
+                    _png_encode_fast(ATLAS_W, ATLAS_H, rgba)),
+            "tiles": placed,
+            "dropped": dropped,
+        }
+    return atlases
+
+
+
+def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
+                 deck=None):
     """lod 0 = full detail; lod 1 = massing twin (extrusions,
     decks, silhouettes; no windows/paint/lights/trees/parapets,
     coarse ground). Same cells, same footprints, so LOD swap
     never moves a wall."""
     detail = lod == 0
+    if deck is None:
+        deck, _deck_stats = deck_offsets(data)
     if stats is None:
         stats = {}
+    # Ground-solid colliders [x, z, radius, topY] for everything
+    # the cook bakes at street level (trees, lamps, props,
+    # piers, arch legs, canopy posts): exported to the runtime
+    # so a visible solid always collides. topY is the solid's
+    # top in game y (integration, Wave 1+2): a car on the
+    # viaduct deck must not hit the piers/street props below
+    # it, and a car under the deck still hits the piers.
+    # Default top is terrain + 4 m (street props); piers top
+    # out at deck underside, towers/arch legs stay tall.
+    # LOD1 bakes none of these (massing only beyond 380 m; the
+    # cell upgrades to LOD0 long before contact range).
+    stats.setdefault("colliders", [])
+
+    def add_collider(x, z, radius, top=None):
+        if detail:
+            if top is None:
+                top = elev.at(x, z) + 4.0
+            stats["colliders"].append(
+                [round(x, 1), round(z, 1), radius, round(top, 1)])
     for k in ("trees", "park_paths", "bridge_piers", "bridge_towers",
               "bridge_cables", "windows", "facades", "landmarks",
               "street_trees", "street_props", "ac_units",
               "fire_escapes", "storefronts", "crosswalks",
               "manholes", "rooftop_props", "neon_signs",
-              "blade_signs", "rooftop_signs", "spill_quads"):
+              "blade_signs", "rooftop_signs", "spill_quads",
+              "business_signs", "blade_text_signs", "guide_signs",
+              "business_signs_skipped", "guide_signs_skipped",
+              "sign_atlas_cells", "sign_atlas_dropped",
+              "sign_atlas_bytes"):
         stats.setdefault(k, {} if k in ("facades", "landmarks") else 0)
     chunks = {}
 
@@ -1256,6 +1654,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             bx, bz = x + math.cos(a) * r * 0.58, z + math.sin(a) * r * 0.58
             canopy_blob(ch, bx, cy + (k % 2) * r * 0.35, bz, r * 0.74)
         canopy_blob(ch, x, cy + r * 0.55, z, r * 0.85)
+        add_collider(x, z, 0.28, top=y + h)
         stats["trees"] += 1
         if street:
             stats["street_trees"] += 1
@@ -1343,6 +1742,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
         ch.box("prop-red", x, y + 0.72, z, 0.26, 0.18, 0.26)
         ch.box("trim", x, y + 0.86, z, 0.16, 0.12, 0.16)
         ch.box("prop-red", x, y + 0.45, z, 0.58, 0.2, 0.2)
+        add_collider(x, z, 0.3, top=y + 0.9)
         stats["street_props"] += 1
 
     def litter_bin(x, z):
@@ -1351,6 +1751,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
         ch.box("prop-green", x, y + 0.42, z, 0.52, 0.84, 0.52)
         ch.box("pole", x, y + 0.88, z, 0.58, 0.09, 0.58)
         ch.box("pole", x, y + 0.62, z + 0.27, 0.34, 0.1, 0.03)
+        add_collider(x, z, 0.32, top=y + 0.9)
         stats["street_props"] += 1
 
     def sign_post(x, z, rot):
@@ -1359,6 +1760,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
         ch.box("pole", x, y + 1.5, z, 0.09, 3.0, 0.09)
         neon = NEON[int(hash01(x * 1.3, z * 0.7) * 6) % 6]
         ch.box(neon, x, y + 2.75, z, 0.95, 0.62, 0.06, rot=rot)
+        add_collider(x, z, 0.12, top=y + 3.0)
         stats["neon_signs"] += 1
         stats["street_props"] += 1
 
@@ -1384,11 +1786,14 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             key = (round(p[0]), round(p[1]))
             junction_deg[key] = junction_deg.get(key, 0) + 1
 
-    # Roads: ribbons. Drivable asphalt + centre paint; footways
-    # as pavement detail; steps/cycleway/path skipped (labelled).
-    # Bridges get structure: paired piers, parapets, and on long
-    # river spans towers + cable stays (procedural, labelled).
-    for road in data["roads"]:
+    # Roads: ribbons following terrain + solved deck offset,
+    # subdivided to <=20 m so long segments hug slopes instead
+    # of chording across them. Drivable asphalt + centre paint;
+    # footways as pavement detail; steps/cycleway/path skipped
+    # (labelled). Any elevated deck (viaduct, ramp, bridge)
+    # gets parapets + paired piers; long river spans also
+    # towers + cable stays (procedural, labelled).
+    for road, offs in zip(data["roads"], deck):
         cls = road["c"]
         if cls in ("steps", "cycleway", "path", "elevator"):
             continue
@@ -1414,17 +1819,52 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             if ln < 0.5:
                 continue
             px, pz = -dz / ln * half, dx / ln * half
-            y0 = elev.at(x0, z0) + 0.06 + (7.0 if bridge else 0.0)
-            y1 = elev.at(x1, z1) + 0.06 + (7.0 if bridge else 0.0)
+            o0, o1 = offs[i], offs[i + 1]
+            elevated = max(o0, o1) > 2.2
+            y0 = elev.at(x0, z0) + 0.06 + o0
+            y1 = elev.at(x1, z1) + 0.06 + o1
             ch = chunk_for((x0 + x1) / 2, (z0 + z1) / 2)
-            ch.quad(mat,
-                    (x0 - px, y0, z0 - pz), (x0 + px, y0, z0 + pz),
-                    (x1 + px, y1, z1 + pz), (x1 - px, y1, z1 - pz))
+            # Ribbon subdivided <=20 m: each sub-vertex sits on
+            # terrain + interpolated deck offset, the exact
+            # surface the runtime drives (hartfordSurfaceY).
+            nsub = max(1, int(math.ceil(ln / 20.0)))
+            for sub in range(nsub):
+                ta, tb = sub / nsub, (sub + 1) / nsub
+                ax, az = x0 + dx * ta, z0 + dz * ta
+                bx, bz = x0 + dx * tb, z0 + dz * tb
+                ay = elev.at(ax, az) + 0.06 + o0 + (o1 - o0) * ta
+                by = elev.at(bx, bz) + 0.06 + o0 + (o1 - o0) * tb
+                sch = chunk_for((ax + bx) / 2, (az + bz) / 2)
+                sch.quad(mat,
+                         (ax - px, ay, az - pz), (ax + px, ay, az + pz),
+                         (bx + px, by, bz + pz), (bx - px, by, bz - pz))
+                # Parapet + girder on elevated decks (LOD0):
+                # concrete wall to +1.05 m with a pale top rail
+                # line, so the viaduct edge reads at night and
+                # matches the runtime guardrail clamp.
+                if detail and max(o0 + (o1 - o0) * ta,
+                                  o0 + (o1 - o0) * tb) > 2.2:
+                    for sgn in (-1, 1):
+                        sch.quad("wall-concrete",
+                                 (ax + px * sgn, ay - 0.9, az + pz * sgn),
+                                 (bx + px * sgn, by - 0.9, bz + pz * sgn),
+                                 (bx + px * sgn, by + 1.05, bz + pz * sgn),
+                                 (ax + px * sgn, ay + 1.05, az + pz * sgn))
+                        ux2, uz2 = px / half, pz / half
+                        sch.quad("paint-white",
+                                 (ax + px * sgn - ux2 * 0.14 * sgn,
+                                  ay + 1.06, az + pz * sgn - uz2 * 0.14 * sgn),
+                                 (ax + px * sgn + ux2 * 0.14 * sgn,
+                                  ay + 1.06, az + pz * sgn + uz2 * 0.14 * sgn),
+                                 (bx + px * sgn + ux2 * 0.14 * sgn,
+                                  by + 1.06, bz + pz * sgn + uz2 * 0.14 * sgn),
+                                 (bx + px * sgn - ux2 * 0.14 * sgn,
+                                  by + 1.06, bz + pz * sgn - uz2 * 0.14 * sgn))
             # Sidewalks + curbs (scene leap): raised pavement
             # ribbon and curb face on both sides of surface
             # streets, so the road edge reads as built street,
             # not a decal on grass. LOD0 only.
-            if detail and not bridge and cls in (
+            if detail and not elevated and cls in (
                     "primary", "secondary", "tertiary",
                     "pedestrian") and half >= 3.0:
                 ux, uz = px / half, pz / half
@@ -1452,26 +1892,20 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                             (x0 + ex + wx, y0 + 0.035, z0 + ez + wz),
                             (x1 + ex + wx, y1 + 0.035, z1 + ez + wz),
                             (x1 + ex - wx, y1 + 0.035, z1 + ez - wz))
-            if bridge:
-                # Deck edge girder + parapet rail (LOD0).
-                if detail:
-                    for sgn in (-1, 1):
-                        ch.quad("bridge-steel",
-                                (x0 + px * sgn, y0 - 0.9, z0 + pz * sgn),
-                                (x1 + px * sgn, y1 - 0.9, z1 + pz * sgn),
-                                (x1 + px * sgn, y1 + 1.05, z1 + pz * sgn),
-                                (x0 + px * sgn, y0 + 1.05, z0 + pz * sgn))
-                # Paired piers every ~42 m down to water/ground.
+            if elevated or bridge:
+                # Paired piers every ~42 m down to terrain
+                # (viaduct + ramps + bridges alike).
                 while next_pier <= dist_along + ln:
                     t = (next_pier - dist_along) / ln
                     mx, mz = x0 + dx * t, z0 + dz * t
                     my = y0 + (y1 - y0) * t
-                    foot = min(elev.at(mx, mz), 0.0) - 1.0
+                    foot = elev.at(mx, mz) - 1.2
                     pch = chunk_for(mx, mz)
                     for sgn in (-1, 1):
                         ox, oz = px * 0.72 * sgn, pz * 0.72 * sgn
                         pch.box("wall-concrete", mx + ox, (my + foot) / 2,
                                 mz + oz, 1.7, max(my - foot, 1.0), 1.7)
+                        add_collider(mx + ox, mz + oz, 0.8, top=my)
                         stats["bridge_piers"] += 1
                     # Cross beam under the deck.
                     pch.box("wall-concrete", mx, my - 1.1, mz,
@@ -1496,6 +1930,8 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                             ox, oz = px * 0.95 * sgn, pz * 0.95 * sgn
                             tch.box("bridge-steel", mx + ox, my + 13.0,
                                     mz + oz, 1.5, 27.0, 1.5)
+                            add_collider(mx + ox, mz + oz, 0.72,
+                                         top=my + 26.5)
                         tch.box("bridge-steel", mx, my + 24.5, mz,
                                 max(half * 2.1, 3.0), 1.6, 1.6,
                                 rot=math.atan2(dx, dz))
@@ -1503,7 +1939,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         stats["bridge_towers"] += 1
                         tower_at.remove(td)
             dist_along += ln
-            if detail and cls in PAINTED and not bridge:
+            if detail and cls in PAINTED:
                 # Centre dashes (yellow) + lane dashes (white)
                 # on wide streets, worn by hash gaps.
                 steps = max(1, int(ln // 9))
@@ -1537,10 +1973,10 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                     if junction_deg.get((round(ex), round(ez)), 0) < 3:
                         continue
                     if cls not in ("primary", "secondary", "tertiary",
-                                   "residential"):
+                                   "residential") or elevated:
                         continue
                     ux, uz = -fz, fx
-                    cy = elev.at(ex, ez) + 0.10
+                    cy = (y0 if ex == x0 and ez == z0 else y1) + 0.04
                     stripes = max(3, int(half * 2 / 1.1))
                     for si in range(stripes):
                         off = -half + 0.7 + si * 1.1
@@ -1563,8 +1999,9 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                                     (sxp + fx * 0.46 - ux * 0.225, cy,
                                      szp + fz * 0.46 - uz * 0.225))
                     stats["crosswalks"] += 1
-            if detail and not bridge and cls in (
-                    "primary", "secondary", "tertiary", "residential"):
+            if detail and cls in (
+                    "primary", "secondary", "tertiary", "residential",
+                    "motorway", "trunk", "motorway_link", "trunk_link"):
                 # Along-road detail by distance-along hash grid:
                 # manholes, wear patches, drains, street trees,
                 # hydrants/bins/signs, lamps both sides with arms.
@@ -1579,7 +2016,11 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         mx, mz = x0 + dx * t, z0 + dz * t
                         seed = hash01(mx * 0.31 + step_m, mz * 0.47)
                         sgn = 1 if seed > 0.5 else -1
-                        if kind == "manhole" and seed > 0.35:
+                        if kind != "lamp" and (elevated or cls in (
+                                "motorway", "trunk", "motorway_link",
+                                "trunk_link")):
+                            pass  # no manholes/trees/props on deck
+                        elif kind == "manhole" and seed > 0.35:
                             manhole(mx + ux * (seed - 0.5) * half,
                                     mz + uz * (seed - 0.5) * half)
                         elif kind == "wear" and seed > 0.3:
@@ -1628,18 +2069,25 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                                     sign_post(tx, tz,
                                               math.atan2(dx, dz))
                         elif kind == "lamp" and cls in (
-                                "primary", "secondary", "tertiary"):
+                                "primary", "secondary", "tertiary",
+                                "motorway", "trunk", "motorway_link",
+                                "trunk_link"):
                             for lsgn in (-1, 1):
                                 if hash01(mx + lsgn * 9.0, mz) < 0.30:
                                     continue
                                 lx = mx + ux * (half + 0.55) * lsgn
                                 lz = mz + uz * (half + 0.55) * lsgn
-                                if in_building(lx, lz):
+                                if in_building(lx, lz) and not elevated:
                                     continue
-                                ly = elev.at(lx, lz)
+                                # Deck lamps stand on the parapet
+                                # line at deck height; street lamps
+                                # on terrain.
+                                ly = (y0 + (y1 - y0) * t - 0.06
+                                      if elevated else elev.at(lx, lz))
                                 lch = chunk_for(lx, lz)
                                 lch.box("pole", lx, ly + 3.1, lz,
                                         0.17, 6.2, 0.17)
+                                add_collider(lx, lz, 0.14, top=ly + 6.2)
                                 # Arm reaching over the road + head.
                                 ax = lx - ux * 1.15 * lsgn
                                 az = lz - uz * 1.15 * lsgn
@@ -1655,7 +2103,9 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                                 # the paint layer (no z-fight),
                                 # radial alpha falloff.
                                 fx2, fz2 = dx / ln, dz / ln
-                                sy = elev.at(ax, az) + 0.22
+                                sy = (y0 + (y1 - y0) * t + 0.16
+                                      if elevated
+                                      else elev.at(ax, az) + 0.22)
                                 corners = [
                                     (ax - fx2 * 4.4 - ux * 3.4, sy,
                                      az - fz2 * 4.4 - uz * 3.4),
@@ -1665,9 +2115,12 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                                      az + fz2 * 4.4 + uz * 3.4),
                                     (ax - fx2 * 4.4 + ux * 3.4, sy,
                                      az - fz2 * 4.4 + uz * 3.4)]
-                                corners = [(cx2, elev.at(cx2, cz2) + 0.22,
-                                            cz2)
-                                           for (cx2, _y, cz2) in corners]
+                                if not elevated:
+                                    corners = [(cx2,
+                                                elev.at(cx2, cz2) + 0.22,
+                                                cz2)
+                                               for (cx2, _y, cz2)
+                                               in corners]
                                 lch.quad("spill-warm", *corners,
                                          normal=(0, 1, 0),
                                          uvs=[(0, 0), (1, 0),
@@ -2187,6 +2640,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                     px2 = mx + nx * 2.8 + (x1 - x0) / best_ln * 3.2 * sgn
                     pz2 = mz + nz * 2.8 + (z1 - z0) / best_ln * 3.2 * sgn
                     ch.box("pole", px2, base + 1.8, pz2, 0.14, 3.6, 0.14)
+                    add_collider(px2, pz2, 0.12, top=base + 3.6)
 
     # Landmark silhouettes (original, simple). Positions from OSM
     # landmarks; heights documented in LANDMARK_HEIGHTS / config.
@@ -2226,6 +2680,11 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
         y = elev.at(x, z)
         ch.box("marble", x - 5.5, y + 11, z, 3.2, 22, 3.2)
         ch.box("marble", x + 5.5, y + 11, z, 3.2, 22, 3.2)
+        if detail:
+            stats["colliders"].append(
+                [round(x - 5.5, 1), round(z, 1), 1.55, round(y + 22, 1)])
+            stats["colliders"].append(
+                [round(x + 5.5, 1), round(z, 1), 1.55, round(y + 22, 1)])
         ch.box("marble", x, y + 24.5, z, 15.5, 5.0, 3.6)
         ch.box("gold", x, y + 28.2, z, 4.0, 2.4, 2.0)
         stats["landmarks"]["Soldiers and Sailors Memorial Arch"] = 29.4
@@ -2264,6 +2723,164 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         (x + r * 0.72 * math.cos(a1), cy + 2.6, z + r * 0.72 * math.sin(a1)),
                         (x + r * 0.72 * math.cos(a0), cy + 2.6, z + r * 0.72 * math.sin(a0)))
         stats["landmarks"]["Colt Armory dome"] = 30.4
+
+    # Real-name signs (Wave 4): fascia + blade text signs at
+    # OSM POI locations facing the nearest street, and green
+    # guide panels beside motorway ramps facing traffic. LOD0
+    # only -- LOD1 is massing, signs return with detail.
+    if detail and (data.get("pois") or data.get("guides")):
+        atlases = build_sign_atlases(data)
+        stats["sign_atlas_cells"] = len(atlases)
+        stats["sign_atlas_dropped"] = sum(
+            a["dropped"] for a in atlases.values())
+        stats["sign_atlas_bytes"] = sum(
+            len(a["png"][1]) for a in atlases.values())
+
+        def panel(ch, cx, cy, cz, nx, nz, width, height, uv):
+            """Textured panel centred at (cx,cy,cz) facing
+            (nx,nz); uv = atlas tile rect. Right vector for a
+            viewer in front of the panel is (nz,-nx) in
+            x-east/z-south space, so text reads correctly."""
+            rx, rz = nz, -nx
+            hw, hh = width / 2.0, height / 2.0
+            u0, v0, u1, v1 = uv
+            ch.quad("biz-sign",
+                    (cx - rx * hw, cy - hh, cz - rz * hw),
+                    (cx + rx * hw, cy - hh, cz + rz * hw),
+                    (cx + rx * hw, cy + hh, cz + rz * hw),
+                    (cx - rx * hw, cy + hh, cz - rz * hw),
+                    normal=(nx, 0, nz),
+                    uvs=[(u0, v1), (u1, v1), (u1, v0), (u0, v0)])
+
+        # Nearest-street segments for fascia orientation.
+        # Motorway/trunk ramps are excluded: a shop sign faces
+        # its street, not the interstate behind it.
+        street_segs = []
+        for road in data["roads"]:
+            if road["c"] not in ("primary", "secondary", "tertiary",
+                                 "residential", "unclassified",
+                                 "service", "pedestrian"):
+                continue
+            pts = road["p"]
+            for i in range(len(pts) - 1):
+                street_segs.append((pts[i][0], pts[i][1],
+                                    pts[i + 1][0], pts[i + 1][1]))
+
+        def nearest_street(x, z):
+            best = (1e18, x, z)
+            for (x0, z0, x1, z1) in street_segs:
+                dx, dz = x1 - x0, z1 - z0
+                ln2 = dx * dx + dz * dz
+                if ln2 < 0.25:
+                    continue
+                t = max(0.0, min(1.0, ((x - x0) * dx
+                                       + (z - z0) * dz) / ln2))
+                px, pz = x0 + dx * t, z0 + dz * t
+                d2 = (x - px) ** 2 + (z - pz) ** 2
+                if d2 < best[0]:
+                    best = (d2, px, pz)
+            return math.sqrt(best[0]), best[1], best[2]
+
+        blade_kinds = ("restaurant", "fast_food", "cafe", "bar",
+                       "pub", "hotel", "cinema", "theatre")
+        for poi in data.get("pois", []):
+            x, z = poi["x"], poi["z"]
+            if not (CLIP[0] <= x <= CLIP[2]
+                    and CLIP[1] <= z <= CLIP[3]):
+                continue
+            cell = cell_of(x, z)
+            atlas = atlases.get(cell)
+            uv = atlas["tiles"].get("b:" + poi["osm"]) if atlas else None
+            if uv is None:
+                stats["business_signs_skipped"] += 1
+                continue
+            dist, rxp, rzp = nearest_street(x, z)
+            if dist > 90.0 or dist < 0.5:
+                stats["business_signs_skipped"] += 1
+                continue
+            nx, nz = (rxp - x) / dist, (rzp - z) / dist
+            # Sit on the frontage: move toward the street,
+            # stopping short of the roadway, and step out of
+            # the building footprint AABB when the POI point
+            # is deep inside it.
+            step = max(0.0, min(dist - 7.0, 16.0))
+            sx, sz = x + nx * step, z + nz * step
+            while in_building(sx, sz) and step < dist - 3.0:
+                step += 1.0
+                sx, sz = x + nx * step, z + nz * step
+            lines = sign_name_lines(poi["n"])
+            cols = max(len(line) for line in lines)
+            width = max(3.4, min(10.5, cols * 0.42))
+            height = 1.35 if len(lines) > 1 else 1.1
+            cy = elev.at(sx, sz) + 4.5
+            # Geometry stays in the POI's cell chunk: that is
+            # the chunk carrying this sign's atlas texture.
+            ch = chunk_for(x, z)
+            # Cabinet back + mounts, then the text face.
+            ch.box("pole", sx - nx * 0.14, cy, sz - nz * 0.14,
+                   width + 0.25, height + 0.25, 0.22,
+                   rot=math.atan2(nx, nz))
+            panel(ch, sx, cy, sz, nx, nz, width, height, uv)
+            stats["business_signs"] += 1
+            stats["neon_signs"] += 1
+            # Blade sign perpendicular at the fascia edge for
+            # food/drink/shop/hotel frontages, readable along
+            # the street in both directions.
+            cat = poi["k"].split(":", 1)[-1]
+            if (cat in blade_kinds or poi["k"].startswith("shop:")
+                    ) and hash01(x * 3.1, z * 1.9) < 0.65:
+                tx, tz = nz, -nx  # panel right vector
+                ex = sx + tx * (width / 2.0 - 0.2)
+                ez = sz + tz * (width / 2.0 - 0.2)
+                bx, bz = ex + nx * 0.95, ez + nz * 0.95
+                bch = ch
+                bch.box("pole", bx, cy, bz, 1.35, 1.15, 0.10,
+                        rot=math.atan2(-nz, nx))
+                panel(bch, bx + tx * 0.07, cy, bz + tz * 0.07,
+                      tx, tz, 1.25, 1.05, uv)
+                panel(bch, bx - tx * 0.07, cy, bz - tz * 0.07,
+                      -tx, -tz, 1.25, 1.05, uv)
+                stats["blade_text_signs"] += 1
+                stats["blade_signs"] += 1
+                stats["neon_signs"] += 1
+
+        for guide in data.get("guides", []):
+            x, z = guide["x"], guide["z"]
+            if not (CLIP[0] <= x <= CLIP[2]
+                    and CLIP[1] <= z <= CLIP[3]):
+                continue
+            cell = cell_of(x, z)
+            atlas = atlases.get(cell)
+            uv = atlas["tiles"].get("g:" + guide["osm"]) if atlas else None
+            if uv is None:
+                stats["guide_signs_skipped"] += 1
+                continue
+            # Face oncoming traffic: normal against travel dir.
+            nx, nz = -guide["dx"], -guide["dz"]
+            lines = guide_sign_lines(guide)
+            cols = max(len(line) for line in lines)
+            width = max(4.6, min(9.5, cols * 0.50))
+            height = 1.0 + len(lines) * 0.75
+            ground = elev.at(x, z) + (7.0 if guide.get("bridge")
+                                      else 0.0)
+            cy = ground + 3.6 + height / 2.0
+            ch = chunk_for(x, z)
+            tx, tz = nz, -nx
+            for sgn in (-1, 1):
+                px2 = x + tx * sgn * (width / 2.0 - 0.8) - nx * 0.25
+                pz2 = z + tz * sgn * (width / 2.0 - 0.8) - nz * 0.25
+                ch.box("pole", px2, ground + (cy - ground) / 2.0, pz2,
+                       0.22, cy - ground, 0.22)
+            ch.box("pole", x - nx * 0.16, cy, z - nz * 0.16,
+                   width + 0.25, height + 0.25, 0.24,
+                   rot=math.atan2(nx, nz))
+            panel(ch, x, cy, z, nx, nz, width, height, uv)
+            stats["guide_signs"] += 1
+        # Attach atlases to their chunks for write_glb.
+        for cell, atlas in atlases.items():
+            if cell in chunks:
+                chunks[cell].sign_atlas = atlas["png"]
+
 
     # Ground: elevation grid, only cells with content or next
     # to content. LOD1 ground is coarse (2x2 per cell).
@@ -2349,6 +2966,22 @@ def write_glb(path, chunk, name, lod=0):
     for mname in present:
         _n, base_col, emissive, _metallic, _rough = \
             MATERIALS[MAT[mname]]
+        if mname == "biz-sign" and chunk.sign_atlas is not None:
+            # Per-cell real-name atlas: same PNG as base colour
+            # (readable by day) and emissive (blooms at night,
+            # factor 2.2). No normal/MR maps -- flat cabinet.
+            atlas_tex = add_texture(*chunk.sign_atlas)
+            materials.append({
+                "name": "hartford-biz-sign", "doubleSided": True,
+                "emissiveFactor": list(emissive),
+                "emissiveTexture": {"index": atlas_tex},
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "baseColorTexture": {"index": atlas_tex},
+                    "metallicFactor": 0.0, "roughnessFactor": 0.45,
+                },
+            })
+            continue
         spill = mname.startswith("spill-")
         # LOD1 embeds half-resolution maps: at 380 m+ the texel
         # density loss is invisible and the twin stays smaller
@@ -2447,6 +3080,10 @@ def main():
     data = json.loads(raw_source)
     grid = processed_grid(data["elevation"]["grid"])
     elev = Elev(grid)
+    deck, deck_stats = deck_offsets(data)
+    print("deck: elevated %.2f km, max %.1f m, max grade %.3f"
+          % (deck_stats["elevatedKm"], deck_stats["deckMaxM"],
+             deck_stats["deckMaxGrade"]))
 
     # Remove stale hartford chunks (both LODs) from a previous run.
     for f in os.listdir(MODELS):
@@ -2460,7 +3097,8 @@ def main():
     for lod in (0, 1):
         stats = stats0 if lod == 0 else {}
         chunks = build_chunks(data, elev, lod=lod, stats=stats,
-                              extra_cells=lod0_coords if lod == 1 else None)
+                              extra_cells=lod0_coords if lod == 1 else None,
+                              deck=deck)
         if lod == 0:
             lod0_coords = [(c["cx"], c["cz"]) for c in
                            [{"cx": k[0], "cz": k[1]} for k in chunks]]
@@ -2557,6 +3195,7 @@ def main():
         "trees": stats0["trees"],
         "streetTrees": stats0["street_trees"],
         "streetProps": stats0["street_props"],
+        "colliders": len(stats0["colliders"]),
         "acUnits": stats0["ac_units"],
         "fireEscapes": stats0["fire_escapes"],
         "storefronts": stats0["storefronts"],
@@ -2567,8 +3206,23 @@ def main():
         "bladeSigns": stats0["blade_signs"],
         "rooftopSigns": stats0["rooftop_signs"],
         "spillQuads": stats0["spill_quads"],
+        "businessSigns": stats0["business_signs"],
+        "bladeTextSigns": stats0["blade_text_signs"],
+        "guideSigns": stats0["guide_signs"],
+        "businessSignsSkipped": stats0["business_signs_skipped"],
+        "guideSignsSkipped": stats0["guide_signs_skipped"],
+        "signAtlasCells": stats0["sign_atlas_cells"],
+        "signAtlasDropped": stats0["sign_atlas_dropped"],
+        "signAtlasBytes": stats0["sign_atlas_bytes"],
+        "signData": data["meta"].get("signs"),
         "parkPaths": stats0["park_paths"],
         "bridgePiers": stats0["bridge_piers"],
+        "deck": deck_stats,
+        "elevation": {
+            "source": data["elevation"]["source"],
+            "grid": "%dx%d" % (grid["nx"], grid["ny"]),
+            "processed": grid.get("processed", ""),
+        },
         "bridgeTowers": stats0["bridge_towers"],
         "bridgeCables": stats0["bridge_cables"],
         "landmarkHeightsM": dict(sorted(stats0["landmarks"].items())),
@@ -2592,7 +3246,7 @@ def main():
         return CLIP[0] <= x <= CLIP[2] and CLIP[1] <= z <= CLIP[3]
 
     roads = []
-    for r in data["roads"]:
+    for r, offs in zip(data["roads"], deck):
         if r["c"] not in DRIVABLE:
             continue
         if not any(inside(x, z) for x, z in r["p"]):
@@ -2601,8 +3255,15 @@ def main():
             "n": r["n"], "c": r["c"], "w": r["w"],
             "p": [[round(x, 1), round(z, 1)] for x, z in r["p"]],
             **({"bridge": True} if r.get("bridge") else {}),
+            **({"tunnel": True} if r.get("tunnel") else {}),
+            **({"ref": r["ref"]} if r.get("ref") else {}),
+            **({"layer": r["layer"]} if r.get("layer") else {}),
+            # Per-vertex deck offset (m above terrain): the
+            # runtime drives terrain+offset, the drawn surface.
+            **({"deck": offs} if max(offs) > 0.05 else {}),
         })
     boxes = []
+    polys = []
     for b in data["buildings"]:
         if not inside(sum(p[0] for p in b["p"]) / len(b["p"]),
                       sum(p[1] for p in b["p"]) / len(b["p"])):
@@ -2613,6 +3274,12 @@ def main():
         boxes.append([round(min(xs), 1), round(min(zs), 1),
                       round(max(xs), 1), round(max(zs), 1),
                       round(h, 1)])
+        # Exact footprint outline for collision: the AABB of a
+        # rotated footprint swallows the street beside it
+        # (invisible wall), and insetting it lets the car drive
+        # metres into the facade. The polygon is the wall.
+        pts = b["p"][:-1] if len(b["p"]) > 1 and b["p"][0] == b["p"][-1] else b["p"]
+        polys.append([[round(x, 1), round(z, 1)] for x, z in pts])
     runtime = {
         "attribution": data["meta"]["attribution"],
         "counts": data["meta"]["counts"],
@@ -2626,17 +3293,34 @@ def main():
                       if inside(lm["x"], lm["z"])],
         "roads": roads,
         "buildingBoxes": boxes,
+        "buildingPolys": polys,
+        "colliders": stats0["colliders"],
         "cells": [{"cx": c["cx"], "cz": c["cz"], "file": c["file"],
                    "bytes": c["bytes"],
                    "lod1File": c.get("lod1File", c["file"]),
                    "lod1Bytes": c.get("lod1Bytes", c["bytes"])}
                   for c in cells],
         "landmarkHeightsM": report["landmarkHeightsM"],
+        # Real OSM businesses + guide destinations (Wave 4):
+        # names/kinds/positions for HUD/minimap/nearest-place;
+        # the 3D text signs are baked into the cells above.
+        "pois": [{"n": p["n"], "k": p["k"],
+                  "x": round(p["x"], 1), "z": round(p["z"], 1),
+                  **({"street": p["street"]} if p.get("street")
+                     else {})}
+                 for p in data.get("pois", [])
+                 if inside(p["x"], p["z"])],
+        "guides": [{"exit": g.get("exit"), "ref": g.get("ref"),
+                    "dest": g["dest"],
+                    "x": round(g["x"], 1), "z": round(g["z"], 1)}
+                   for g in data.get("guides", [])
+                   if inside(g["x"], g["z"])],
     }
     ts = (
         "// GENERATED by v2/apps/assets/underground/generate-hartford.py\n"
         "// from hartford.json (real OpenStreetMap downtown Hartford +\n"
-        "// SRTM elevation). Do not edit by hand; rerun the generator.\n"
+        "// USGS NED elevation + OSM layer decks). Do not edit by\n"
+        "// hand; rerun the generator.\n"
         "// " + data["meta"]["attribution"] + "\n"
         "export const HARTFORD_DATA = "
         + json.dumps(runtime, separators=(",", ":"))
@@ -2644,8 +3328,20 @@ def main():
     )
     with open(DATA_TS, "w") as f:
         f.write(ts)
-    print("hartford-data.ts %.0f KiB roads %d boxes %d landmarks %d" % (
-        len(ts) / 1024, len(roads), len(boxes), len(runtime["landmarks"])))
+    print("hartford-data.ts %.0f KiB roads %d boxes %d landmarks %d "
+          "pois %d guides %d" % (
+              len(ts) / 1024, len(roads), len(boxes),
+              len(runtime["landmarks"]), len(runtime["pois"]),
+              len(runtime["guides"])))
+    print("signs: %d business + %d blade + %d guide "
+          "(skipped %d/%d, atlas %d cells %.0f KiB, dropped %d)" % (
+              stats0["business_signs"], stats0["blade_text_signs"],
+              stats0["guide_signs"],
+              stats0["business_signs_skipped"],
+              stats0["guide_signs_skipped"],
+              stats0["sign_atlas_cells"],
+              stats0["sign_atlas_bytes"] / 1024,
+              stats0["sign_atlas_dropped"]))
 
 def texture_report():
     total = 0
@@ -2704,7 +3400,10 @@ def self_test():
     # smooth falloff legitimately compresses small).
     for mname, *_rest in MATERIALS:
         png = material_maps(mname)["base"][1]
-        floor = 120 if mname.startswith("spill-") else 400
+        # biz-sign's procedural stand-in is flat by design;
+        # the real per-cell atlas carries the text.
+        floor = 120 if mname.startswith("spill-") \
+            or mname == "biz-sign" else 400
         assert len(png) > floor, (mname, len(png))
     assert max(MATERIALS[MAT["paint-white"]][2]) <= 0.05
     assert max(MATERIALS[MAT["paint"]][2]) <= 0.05
@@ -2732,11 +3431,40 @@ def self_test():
         ch.quad("shop-glass-0", (10, 0.5, 18.9), (13.2, 0.5, 18.9),
                 (13.2, 3.0, 18.9), (10, 3.0, 18.9),
                 normal=(0, 0, -1), uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
+        # Real-name sign atlas (Wave 4): synthetic POI + guide.
+        atlases = build_sign_atlases({
+            "pois": [{"n": "Dunkin'", "k": "amenity:fast_food",
+                      "x": 10.0, "z": 10.0, "osm": "node/1"},
+                     {"n": "Barnes & Noble", "k": "shop:books",
+                      "x": 30.0, "z": 10.0, "osm": "node/2"}],
+            "guides": [{"exit": "30", "ref": "I 84 East",
+                        "dest": ["East Hartford", "Boston"],
+                        "x": 60.0, "z": 10.0, "dx": 1.0, "dz": 0.0,
+                        "osm": "way/3"}],
+        })
+        atlas = atlases[(0, 0)]
+        assert atlas["dropped"] == 0 and len(atlas["tiles"]) == 3
+        assert atlas["png"][1][:8] == b"\x89PNG\r\n\x1a\n"
+        ch.sign_atlas = atlas["png"]
+        uv = atlas["tiles"]["b:node/1"]
+        ch.quad("biz-sign", (14, 4, 18.9), (20, 4, 18.9),
+                (20, 5.1, 18.9), (14, 5.1, 18.9),
+                normal=(0, 0, -1),
+                uvs=[(uv[0], uv[3]), (uv[2], uv[3]),
+                     (uv[2], uv[1]), (uv[0], uv[1])])
         ch.quad("spill-warm", (2, 0.22, 2), (10, 0.22, 2),
                 (10, 0.22, 10), (2, 0.22, 10),
                 normal=(0, 1, 0), uvs=[(0, 0), (1, 0), (1, 1), (0, 1)])
         return ch
 
+    assert sign_name_lines("Dunkin'") == ["DUNKIN'"]
+    assert len(sign_name_lines(
+        "Abraham A. Ribicoff Federal Building and U.S. Courthouse")) == 2
+    assert sign_color("amenity:place_of_worship", 0, 0) == SIGN_WARM
+    assert sign_color("amenity:bank", 0, 0) == SIGN_COOL
+    assert guide_sign_lines({"exit": "30", "ref": "I 84 East",
+                             "dest": ["Boston"]}) == \
+        ["EXIT 30", "I 84 EAST", "BOSTON"]
     hashes = []
     with tempfile.TemporaryDirectory() as td:
         for i in range(2):
@@ -2754,6 +3482,12 @@ def self_test():
             for mat in doc["materials"]:
                 pbr = mat["pbrMetallicRoughness"]
                 assert "baseColorTexture" in pbr
+                if mat["name"] == "hartford-biz-sign":
+                    # Atlas cabinet: emissive = base atlas, no
+                    # normal/MR maps, factor clears bloom.
+                    assert "emissiveTexture" in mat
+                    assert max(mat["emissiveFactor"]) > 1.25
+                    continue
                 assert pbr["roughnessFactor"] == 1.0
                 if mat["name"].startswith("hartford-spill-"):
                     assert mat.get("alphaMode") == "BLEND", mat
@@ -2807,6 +3541,23 @@ def self_test():
         for c in chunks.values():
             assert "gold" not in c.groups or not c.groups["gold"][3], \
                 "gold landmark markers must not be cooked"
+    # Deck solver: mainline plateaus, ramp grades, street stays.
+    deck_data = {"roads": [
+        {"n": None, "c": "motorway", "w": 14, "ref": "I 84",
+         "p": [[-400, 0], [-200, 0], [0, 0], [200, 0]]},
+        {"n": None, "c": "motorway_link", "w": 7,
+         "p": [[0, 0], [60, 60], [120, 140], [160, 240]]},
+        {"n": "Main", "c": "primary", "w": 12,
+         "p": [[160, 240], [160, 400]]},
+        {"n": None, "c": "primary", "w": 12, "bridge": True,
+         "layer": 1, "p": [[-300, -200], [-300, 0], [-300, 200]]},
+    ]}
+    offs, dstats = deck_offsets(deck_data)
+    assert offs[0][1] > 5.5 and offs[0][2] > 5.5, offs[0]
+    assert 0.5 < offs[1][1] < 6.5, offs[1]  # ramp mid-grade
+    assert offs[1][-1] < 1.5 and offs[2][-1] < 0.5, (offs[1], offs[2])
+    assert offs[3][1] > 4.5, offs[3]  # bridge over mainline level
+    assert dstats["elevatedKm"] > 0.5, dstats
     print("self-test ok: deterministic GLB sha256 %s" % hashes[0][:16])
     texture_report()
 
