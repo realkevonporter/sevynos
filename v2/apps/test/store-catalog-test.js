@@ -171,3 +171,11 @@ b = store.parsePwaBundleReply(1, JSON.stringify({ error: "unknown catalog key" }
 assert.equal(b.ok, false);
 assert.equal(b.error, "unknown catalog key");
 console.log("store-catalog checks passed");
+// Shell components: kind/slot parse, canonical category, lock rejected.
+r = store.parseCatalog(cat([{...base,id:"dock1",kind:"shell-component",slot:"dock",category:"Whatever"}]));
+assert.equal(r.ok,true); assert.equal(r.catalog.apps[0].kind,"shell-component");
+assert.equal(r.catalog.apps[0].slot,"dock"); assert.equal(r.catalog.apps[0].category,"Shell Components");
+assert.equal(store.parseCatalog(cat([{...base,kind:"shell-component",slot:"lock"}])).ok,false);
+assert.equal(store.parseCatalog(cat([{...base,kind:"shell-component"}])).ok,false);
+assert.equal(store.parseCatalog(cat([{...base,slot:"dock"}])).ok,false);
+assert.equal(store.SHELL_SLOTS.length,6);
