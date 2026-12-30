@@ -1205,13 +1205,14 @@ def main():
                         f"underground asset-manifest {name} hash "
                         f"mismatch (re-cook with sevyn-cook)")
                 model_assets[entry["path"]] = data
-            # 70 procedural city models (58 hero + 12 car/wheel
-            # LOD) + 264 Hartford twin streaming cells (LOD0+LOD1)
+            # 76 engine models (50 city/hero + 12 car + 12 wheel
+            # + 2 spoiler, incl. SUV/wheel-3) + 264 Hartford twin
+            # streaming cells (LOD0+LOD1)
             # (generate-hartford.py) + ped.glb (county
             # pedestrians) + asset manifest.
-            if len(model_assets) != 336:
+            if len(model_assets) != 342:
                 raise SystemExit(
-                    f"underground models: expected 335 + manifest, "
+                    f"underground models: expected 341 + manifest, "
                     f"found {len(model_assets) - 1} models")
             hartford_json = (assets_dir / "hartford.json").read_bytes()
             hartford_doc = json.loads(hartford_json)

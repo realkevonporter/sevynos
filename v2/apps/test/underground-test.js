@@ -475,7 +475,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
   assert.equal(game.GAME_VERSION, "1.11.9");
-  assert.equal(game.ENGINE_VERSION, "0.24.0");
+  assert.equal(game.ENGINE_VERSION, "0.25.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -768,7 +768,7 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
 });
 
 check("engine v0.12 knobs: every tier real, monotone cost", () => {
-  assert.equal(game.ENGINE_VERSION, "0.24.0");
+  assert.equal(game.ENGINE_VERSION, "0.25.0");
   const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
   for (const k of tiers) {
     assert.equal(k.clustered, true);
