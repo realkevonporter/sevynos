@@ -51,12 +51,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.11.10";
+export const GAME_VERSION = "1.11.11";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.26.0";
+export const ENGINE_VERSION = "0.26.1";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
