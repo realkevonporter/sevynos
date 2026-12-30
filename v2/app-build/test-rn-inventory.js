@@ -21,7 +21,7 @@ const path = require("node:path");
 
 const root = path.join(__dirname, "..", "..");
 const vendor = path.join(root, "v2/rn/vendor/react-native-0.88");
-const { RN_EXPORTS, TURBO_SPECS } = require("./stubs/rn-inventory.js");
+const { RN_EXPORTS, TURBO_SPECS, RN_PARITY, TURBO_PARITY } = require("./stubs/rn-inventory.js");
 
 let passed = 0;
 function check(name, fn) {
@@ -253,6 +253,51 @@ async function main() {
           name + ": " + entry.status + " but limits claim no implementation",
         );
       }
+    }
+  });
+
+
+  // --- Wave C: exports-presence + boilerplate ban + parity partition ---
+  // The 98/0 failure mode: classified exports that did not exist on
+  // the default path, and boilerplate limits hiding partials.
+  check("every classified RN export exists in both exportsObj copies", () => {
+    for (const [label, keys] of [["app-build", appBuildKeys], ["tokrah", tokrahKeys]]) {
+      const missing = Object.keys(RN_EXPORTS).filter((n) => !keys.has(n));
+      assert.deepEqual(missing, [], label + " missing exports: " + missing.join(", "));
+    }
+  });
+  check("no boilerplate limits (specific limits or it is not classified)", () => {
+    for (const [name, entry] of Object.entries({ ...RN_EXPORTS, ...TURBO_SPECS })) {
+      assert.ok(!/semantic probes in conformance tests/.test(entry.limits || ""),
+        name + ": boilerplate limits banned (Wave C)");
+      assert.ok((entry.limits || "").length > 20, name + ": limits too thin");
+    }
+  });
+  check("behavior-parity partition covers every export/spec exactly once", () => {
+    const partition = (all, parity, label) => {
+      const seen = new Set();
+      for (const bucket of ["real", "loud"]) {
+        for (const n of parity[bucket]) {
+          assert.ok(n in all, label + " parity " + bucket + " unknown: " + n);
+          assert.ok(!seen.has(n), label + " parity duplicate: " + n);
+          seen.add(n);
+        }
+      }
+      return { real: parity.real.length, loud: parity.loud.length,
+        partial: Object.keys(all).length - seen.size };
+    };
+    const rn = partition(RN_EXPORTS, RN_PARITY, "RN");
+    const turbo = partition(TURBO_SPECS, TURBO_PARITY, "turbo");
+    console.log(`    behavior parity RN ${JSON.stringify(rn)}, turbo ${JSON.stringify(turbo)}`);
+    assert.ok(rn.real > 0 && turbo.loud > 0);
+  });
+  check("UTFSequence constants present in both copies (behavior)", () => {
+    for (const file of [path.join(__dirname, "react-native.js"),
+      path.join(root, "v2/tokrah/shim/react-native.js")]) {
+      const src = fs.readFileSync(file, "utf8");
+      assert.ok(src.includes('BOM: "\\ufeff"'), file + " UTFSequence BOM");
+      assert.ok(src.includes("Object.freeze"), file + " UTFSequence frozen");
+      assert.ok(/^  UTFSequence,$/m.test(src), file + " UTFSequence exported");
     }
   });
 
@@ -588,7 +633,7 @@ async function main() {
   for (const e of Object.values(RN_EXPORTS))
     counts[e.status] = (counts[e.status] || 0) + 1;
   console.log(
-    `\n${passed} passed — RN exports ${JSON.stringify(counts)}, turbo specs ${Object.keys(TURBO_SPECS).length} classified, unclassified 0`,
+    `\n${passed} passed — RN status counts (NOT parity) ${JSON.stringify(counts)}, turbo specs ${Object.keys(TURBO_SPECS).length} classified, unclassified 0`,
   );
 }
 

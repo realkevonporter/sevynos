@@ -901,6 +901,32 @@ if (bundler === "metro") {
       "@expo/ui/swift-ui": join(toolchain, "stubs", "stub-expo-ui.js"),
       "@expo/ui/swift-ui/modifiers": join(toolchain, "stubs", "stub-expo-ui.js"),
       "@expo/ui/community/datetime-picker": join(toolchain, "stubs", "stub-expo-ui.js"),
+      "expo-camera": join(toolchain, "stubs", "stub-expo-camera.js"), // loud-unmapped
+      "expo-av": join(toolchain, "stubs", "stub-expo-av.js"), // loud-unmapped
+      "expo-sensors": join(toolchain, "stubs", "stub-expo-sensors.js"), // loud-unmapped
+      "expo-battery": join(toolchain, "stubs", "stub-expo-battery.js"), // loud-unmapped
+      "expo-brightness": join(toolchain, "stubs", "stub-expo-brightness.js"), // loud-unmapped
+      "expo-calendar": join(toolchain, "stubs", "stub-expo-calendar.js"), // loud-unmapped
+      "expo-contacts": join(toolchain, "stubs", "stub-expo-contacts.js"), // loud-unmapped
+      "expo-mail-composer": join(toolchain, "stubs", "stub-expo-mail-composer.js"), // loud-unmapped
+      "expo-print": join(toolchain, "stubs", "stub-expo-print.js"), // loud-unmapped
+      "expo-speech": join(toolchain, "stubs", "stub-expo-speech.js"), // loud-unmapped
+      "expo-network": join(toolchain, "stubs", "stub-expo-network.js"), // loud-unmapped
+      "expo-cellular": join(toolchain, "stubs", "stub-expo-cellular.js"), // loud-unmapped
+      "expo-application": join(toolchain, "stubs", "stub-expo-application.js"), // loud-unmapped
+      "expo-asset": join(toolchain, "stubs", "stub-expo-asset.js"), // loud-unmapped
+      "expo-manifests": join(toolchain, "stubs", "stub-expo-manifests.js"), // loud-unmapped
+      "expo-router": join(toolchain, "stubs", "stub-expo-router.js"), // loud-unmapped
+      "expo-navigation-bar": join(toolchain, "stubs", "stub-expo-navigation-bar.js"), // loud-unmapped
+      "expo-system-ui": join(toolchain, "stubs", "stub-expo-system-ui.js"), // loud-unmapped
+      "expo-background-fetch": join(toolchain, "stubs", "stub-expo-background-fetch.js"), // loud-unmapped
+      "expo-store-review": join(toolchain, "stubs", "stub-expo-store-review.js"), // loud-unmapped
+      "expo-intent-launcher": join(toolchain, "stubs", "stub-expo-intent-launcher.js"), // loud-unmapped
+      "expo-random": join(toolchain, "stubs", "stub-expo-random.js"), // loud-unmapped
+      "expo-barcode-scanner": join(toolchain, "stubs", "stub-expo-barcode-scanner.js"), // loud-unmapped
+      "expo-face-detector": join(toolchain, "stubs", "stub-expo-face-detector.js"), // loud-unmapped
+      "expo-gl": join(toolchain, "stubs", "stub-expo-gl.js"), // loud-unmapped
+      "expo-maps": join(toolchain, "stubs", "stub-expo-maps.js"), // loud-unmapped
       "@ptomasroos/react-native-multi-slider": join(
         toolchain,
         "stubs",
