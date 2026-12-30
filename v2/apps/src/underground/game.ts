@@ -51,12 +51,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.11.9";
+export const GAME_VERSION = "1.11.10";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.25.0";
+export const ENGINE_VERSION = "0.26.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -69,9 +69,60 @@ export interface CarDef {
   price: number;
   blurb: string;
   spec: VehicleSpec;
+  /** Visual/physics geometry in metres. Wheelbase lives in
+   * spec; these place the separate wheel instances and the
+   * headlight/spoiler anchors on the authored body. */
+  halfTrack: number;
+  wheelRadius: number;
+  defaultWheelStyle: number;
+  headlightAlong: number;
+  headlightSide: number;
+  headlightHeight: number;
+  spoilerAlong: number;
+  spoilerHeight: number;
 }
 
+const STOCK_CAR_GEOMETRY = {
+  halfTrack: 0.82,
+  wheelRadius: 0.34,
+  defaultWheelStyle: 0,
+  headlightAlong: 2.25,
+  headlightSide: 0.58,
+  headlightHeight: 0.68,
+  spoilerAlong: -2.0,
+  spoilerHeight: 0.98,
+} as const;
+
 export const CARS: CarDef[] = [
+  {
+    // Kevon's hero car (2026-12-30): original model of a 2013
+    // Accord EX-L sedan at exact 4.862 x 1.849 x 1.466 m,
+    // 2.776 m wheelbase, P215/55R17 tires. Generic badges.
+    id: "accord",
+    name: "Accord EX-L",
+    model: "car-accord.glb",
+    price: 0,
+    blurb: "2013 EX-L sedan. Long, low, planted — your main car.",
+    spec: {
+      ...STOCK_VEHICLE_SPEC,
+      engineAccel: 17.8,
+      grip: 8.0,
+      topSpeedScale: 1.05,
+      brakeAccel: 25,
+      wheelbase: 2.776,
+      footprintOffset: 1.32,
+      footprintRadius: 0.95,
+      mass: 1.12,
+    },
+    halfTrack: 0.80,
+    wheelRadius: 0.334,
+    defaultWheelStyle: 3,
+    headlightAlong: 2.28,
+    headlightSide: 0.62,
+    headlightHeight: 0.72,
+    spoilerAlong: -2.28,
+    spoilerHeight: 1.02,
+  },
   {
     id: "hatch",
     name: "Kite Hatch",
@@ -79,6 +130,7 @@ export const CARS: CarDef[] = [
     price: 0,
     blurb: "Light, eager, forgiving. The car you start with.",
     spec: { ...STOCK_VEHICLE_SPEC, engineAccel: 15.5, grip: 7.8, mass: 0.92 },
+    ...STOCK_CAR_GEOMETRY,
   },
   {
     id: "coupe",
@@ -93,6 +145,7 @@ export const CARS: CarDef[] = [
       topSpeedScale: 1.04,
       mass: 1.0,
     },
+    ...STOCK_CAR_GEOMETRY,
   },
   {
     id: "sedan",
@@ -108,6 +161,7 @@ export const CARS: CarDef[] = [
       brakeAccel: 26,
       mass: 1.18,
     },
+    ...STOCK_CAR_GEOMETRY,
   },
 ];
 
@@ -153,7 +207,23 @@ export const NEONS: PaintDef[] = [
   paint("Off", "#000000"),
 ];
 
-export const WHEEL_STYLES = ["Five-Spoke", "Mesh", "Dish"] as const;
+export const WHEEL_STYLES = [
+  "Five-Spoke",
+  "Mesh",
+  "Dish",
+  "EX-L Split-Spoke",
+] as const;
+/** Garage style index -> engine wheel model index. wheel-3 is
+ * the SUV set (not a garage style); the Accord EX-L alloy is
+ * wheel-4. */
+export const WHEEL_MODEL_BY_STYLE = [0, 1, 2, 4] as const;
+export function wheelModelForStyle(style: number): number {
+  const i =
+    ((Math.floor(style) % WHEEL_MODEL_BY_STYLE.length) +
+      WHEEL_MODEL_BY_STYLE.length) %
+    WHEEL_MODEL_BY_STYLE.length;
+  return WHEEL_MODEL_BY_STYLE[i];
+}
 export const SPOILERS = ["None", "Lip", "GT Wing"] as const;
 
 export type UpgradeKind = "engine" | "tires" | "nitro" | "weight";
@@ -176,11 +246,11 @@ export interface CarSetup {
   upgrades: Record<UpgradeKind, number>;
 }
 
-export function defaultSetup(): CarSetup {
+export function defaultSetup(carId?: string): CarSetup {
   return {
     paint: 0,
     neon: 0,
-    wheel: 0,
+    wheel: carId ? carById(carId).defaultWheelStyle : 0,
     rim: 7,
     spoiler: 0,
     upgrades: { engine: 0, tires: 0, nitro: 0, weight: 0 },
@@ -307,9 +377,12 @@ export function newCareer(): Career {
     version: 1,
     cash: 1500,
     rep: 0,
-    ownedCars: ["hatch"],
-    currentCar: "hatch",
-    setups: { hatch: defaultSetup() },
+    ownedCars: ["accord", "hatch"],
+    currentCar: "accord",
+    setups: {
+      accord: defaultSetup("accord"),
+      hatch: defaultSetup("hatch"),
+    },
     eventBest: {},
     shards: [],
     wins: 0,
@@ -337,7 +410,7 @@ export function careerLevel(career: Career): number {
 }
 
 export function setupFor(career: Career, carId: string): CarSetup {
-  if (!career.setups[carId]) career.setups[carId] = defaultSetup();
+  if (!career.setups[carId]) career.setups[carId] = defaultSetup(carId);
   return career.setups[carId];
 }
 
@@ -403,7 +476,17 @@ export function deserializeCareer(encoded: string): Career | null {
     career.contractStreak = Math.max(0, Math.min(99, Math.floor(career.contractStreak || 0)));
     if (!Array.isArray(career.interiorsVisited)) career.interiorsVisited = [];
     if (!Array.isArray(career.landmarksVisited)) career.landmarksVisited = [];
-    if (!career.ownedCars.includes(career.currentCar)) career.currentCar = "hatch";
+    if (!Array.isArray(career.ownedCars)) career.ownedCars = [];
+    // 1.11.10 hero-car migration: the Accord EX-L is free and
+    // becomes the main car for starter saves. A player who has
+    // already bought/equipped another car keeps that choice.
+    if (!career.ownedCars.includes("accord")) career.ownedCars.unshift("accord");
+    if (
+      career.currentCar === "hatch" ||
+      !career.ownedCars.includes(career.currentCar)
+    ) {
+      career.currentCar = "accord";
+    }
     setupFor(career, career.currentCar);
     return career;
   } catch {
@@ -1294,7 +1377,7 @@ export function createRace(
       const setup = defaultSetup();
       setup.paint = AI_PAINTS[aiIndex % AI_PAINTS.length];
       setup.neon = aiIndex % (NEONS.length - 1);
-      setup.wheel = aiIndex % 3;
+      setup.wheel = car.id === "accord" ? 3 : aiIndex % 3;
       setup.spoiler = aiIndex % 3;
       const spec = applyUpgrades(car, {
         ...setup,
@@ -1363,7 +1446,8 @@ export function createTraffic(state: RaceState, count: number): TrafficCar[] {
     const x = vertical ? roadLine(line) + rx * LANE_OFFSET : along;
     const z = vertical ? along : roadLine(line) + rz * LANE_OFFSET;
     const car = CARS[i % CARS.length];
-    const setup = defaultSetup();
+    const setup = defaultSetup(car.id);
+    if (car.id !== "accord") setup.wheel = i % 3;
     setup.paint = [8, 7, 9, 2][i % 4];
     setup.neon = NEONS.length - 1; // off
     const spec = { ...car.spec, engineAccel: 8, topSpeedScale: 0.5 };
@@ -2408,19 +2492,20 @@ export function carInstances(
   ];
   const [fx, fz] = vehicleForward(vehicle);
   const [rx, rz] = vehicleRight(vehicle);
+  const halfWheelbase = visual.car.spec.wheelbase / 2;
   for (const [along, side, front] of [
-    [1.325, -0.82, true],
-    [1.325, 0.82, true],
-    [-1.325, -0.82, false],
-    [-1.325, 0.82, false],
+    [halfWheelbase, -visual.car.halfTrack, true],
+    [halfWheelbase, visual.car.halfTrack, true],
+    [-halfWheelbase, -visual.car.halfTrack, false],
+    [-halfWheelbase, visual.car.halfTrack, false],
   ] as [number, number, boolean][]) {
     out.push({
       model: modelPath(
-        lodModelFile(`wheel-${visual.setup.wheel % 3}.glb`, lod),
+        lodModelFile(`wheel-${wheelModelForStyle(visual.setup.wheel)}.glb`, lod),
       ),
       pos: [
         vehicle.x + fx * along + rx * side,
-        groundY + 0.34,
+        groundY + visual.car.wheelRadius,
         vehicle.z + fz * along + rz * side,
       ],
       rotY: vehicle.heading + (front ? vehicle.steerAngle : 0),
@@ -2430,7 +2515,7 @@ export function carInstances(
         ? prevPart(
             along,
             side,
-            0.34,
+            visual.car.wheelRadius,
             prev.heading + (front ? prev.steerAngle : 0),
             prev.wheelSpin,
             0,
@@ -2444,32 +2529,36 @@ export function carInstances(
   // carry the rear. Cone model is 9.5 m long, so scale z is
   // the real length fraction.)
   // neon slot colours them; wet road does the reflections).
-  for (const side of [-0.58, 0.58]) {
+  for (const side of [-visual.car.headlightSide, visual.car.headlightSide]) {
     out.push({
       model: modelPath("glow-cone.glb"),
       pos: [
-        vehicle.x + fx * 2.25 + rx * side,
-        groundY + 0.68,
-        vehicle.z + fz * 2.25 + rz * side,
+        vehicle.x + fx * visual.car.headlightAlong + rx * side,
+        groundY + visual.car.headlightHeight,
+        vehicle.z + fz * visual.car.headlightAlong + rz * side,
       ],
       rotY: vehicle.heading,
       rotX: 0.045,
       scale3: [0.45, 0.32, 0.55],
       neon: [0.5, 0.46, 0.38],
       castShadow: false,
-      ...(prev ? prevPart(2.25, side, 0.68, prev.heading, 0.045, 0) : {}),
+      ...(prev ? prevPart(visual.car.headlightAlong, side, visual.car.headlightHeight, prev.heading, 0.045, 0) : {}),
     });
   }
   if (visual.setup.spoiler > 0) {
     out.push({
       model: modelPath(`spoiler-${visual.setup.spoiler - 1}.glb`),
-      pos: [vehicle.x - fx * 2.0, groundY + 0.98, vehicle.z - fz * 2.0],
+      pos: [
+        vehicle.x + fx * visual.car.spoilerAlong,
+        groundY + visual.car.spoilerHeight,
+        vehicle.z + fz * visual.car.spoilerAlong,
+      ],
       rotY: vehicle.heading,
       rotX: -vehicle.pitch,
       rotZ: -vehicle.roll,
       paint: paintRgb,
       ...(prev
-        ? prevPart(-2.0, 0, 0.98, prev.heading, -prev.pitch, -prev.roll)
+        ? prevPart(visual.car.spoilerAlong, 0, visual.car.spoilerHeight, prev.heading, -prev.pitch, -prev.roll)
         : {}),
     });
   }
@@ -2813,7 +2902,7 @@ export function netCarInstances(
   opts: CarInstanceOptions = {},
 ): MeshInstance[] {
   const car = CARS[remote.carIndex % CARS.length];
-  const setup = defaultSetup();
+  const setup = defaultSetup(car.id);
   setup.paint = remote.paint % PAINTS.length;
   setup.neon = remote.neon % NEONS.length;
   const vehicle = newVehicle(remote.x, remote.z, remote.heading);

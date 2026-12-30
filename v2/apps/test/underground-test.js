@@ -75,11 +75,12 @@ function stepSeconds(state, seconds, input) {
 }
 
 // --- career / economy ------------------------------------------------
-check("career: starts with hatch + 1500 credits, level 1", () => {
+check("career: starts with Accord EX-L hero + 1500 credits, level 1", () => {
   const career = game.newCareer();
   assert.equal(career.cash, 1500);
-  assert.equal(career.currentCar, "hatch");
-  assert.deepEqual(career.ownedCars, ["hatch"]);
+  assert.equal(career.currentCar, "accord");
+  assert.deepEqual(career.ownedCars, ["accord", "hatch"]);
+  assert.equal(game.setupFor(career, "accord").wheel, 3);
   assert.equal(game.careerLevel(career), 1);
 });
 
@@ -127,6 +128,48 @@ check("career: save roundtrip + bad data rejected", () => {
   assert.equal(loaded.eventBest["neon-circuit"], 1);
   assert.equal(game.deserializeCareer("not-a-save"), null);
   assert.equal(game.deserializeCareer(""), null);
+});
+
+check("accord: default hero geometry, wheel-4, save migration", () => {
+  const accord = game.carById("accord");
+  assert.equal(game.CARS[0].id, "accord");
+  assert.equal(accord.model, "car-accord.glb");
+  assert.equal(accord.price, 0);
+  assert.equal(accord.spec.wheelbase, 2.776);
+  assert.equal(accord.halfTrack, 0.8);
+  assert.equal(accord.wheelRadius, 0.334);
+  assert.equal(game.wheelModelForStyle(3), 4);
+  const career = game.newCareer();
+  const vehicle = eng.newVehicle(0, 0, 0, accord.spec);
+  const instances = game.carInstances(vehicle, {
+    car: accord,
+    setup: game.setupFor(career, "accord"),
+  });
+  assert.ok(instances[0].model.includes("car-accord.glb"));
+  assert.ok(instances[1].model.includes("wheel-4.glb"));
+  assert.ok(Math.abs(instances[1].pos[0] + 0.8) < 1e-9);
+  assert.ok(Math.abs(instances[1].pos[2] - 1.388) < 1e-9);
+  assert.ok(Math.abs(instances[1].pos[1] - (vehicle.y - 0.42 + 0.334)) < 1e-9);
+  const far = game.carInstances(vehicle, {
+    car: accord,
+    setup: game.setupFor(career, "accord"),
+  }, { lodDistance: 300 });
+  assert.ok(far[0].model.includes("car-accord-lod2.glb"));
+  assert.ok(far[1].model.includes("wheel-4-lod2.glb"));
+  // Starter save migrates to the Accord; bought-car choice stays.
+  const starter = game.newCareer();
+  starter.ownedCars = ["hatch"];
+  starter.currentCar = "hatch";
+  delete starter.setups.accord;
+  const migrated = game.deserializeCareer(game.serializeCareer(starter));
+  assert.equal(migrated.currentCar, "accord");
+  assert.ok(migrated.ownedCars.includes("accord"));
+  const coupe = game.newCareer();
+  coupe.ownedCars = ["hatch", "coupe"];
+  coupe.currentCar = "coupe";
+  const kept = game.deserializeCareer(game.serializeCareer(coupe));
+  assert.equal(kept.currentCar, "coupe");
+  assert.ok(kept.ownedCars.includes("accord"));
 });
 
 check("events: 8 events, all four modes, level gates rise", () => {
@@ -474,8 +517,8 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.11.9");
-  assert.equal(game.ENGINE_VERSION, "0.25.0");
+  assert.equal(game.GAME_VERSION, "1.11.10");
+  assert.equal(game.ENGINE_VERSION, "0.26.0");
 });
 
 check("adaptive profile: key covers every component, change invalidates", () => {
@@ -768,7 +811,7 @@ check("realism wrapper: hartford-style rig gets tier/headlight shadows", () => {
 });
 
 check("engine v0.12 knobs: every tier real, monotone cost", () => {
-  assert.equal(game.ENGINE_VERSION, "0.25.0");
+  assert.equal(game.ENGINE_VERSION, "0.26.0");
   const tiers = [0, 1, 2].map((t) => game.engineQualityKnobs(t));
   for (const k of tiers) {
     assert.equal(k.clustered, true);
