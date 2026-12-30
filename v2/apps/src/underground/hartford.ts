@@ -48,8 +48,10 @@ import {
 } from "@sevynos/game-engine";
 import {
   BoxIndex,
+  PAINTS,
   applyUpgrades,
   carById,
+  lodModelFile,
   modelPath,
   setupFor,
   damageForCar,
@@ -185,18 +187,108 @@ export function hartfordInBounds(x: number, z: number): boolean {
 // footprints (axis-aligned approximation of the footprint).
 // Inset 12% (min 0.6 m): an axis-aligned box around a rotated
 // footprint otherwise swallows the street beside it.
-const boxIndex = new BoxIndex(
-  (HARTFORD_DATA.buildingBoxes as unknown as number[][]).map((b) => {
-    const ix = Math.max(0.6, (b[2] - b[0]) * 0.12);
-    const iz = Math.max(0.6, (b[3] - b[1]) * 0.12);
-    return [b[0] + ix, b[1] + iz, b[2] - ix, b[3] - iz] as [
+const buildingBoxes = (
+  HARTFORD_DATA.buildingBoxes as unknown as number[][]
+).map((b) => {
+  const ix = Math.max(0.6, (b[2] - b[0]) * 0.12);
+  const iz = Math.max(0.6, (b[3] - b[1]) * 0.12);
+  return [b[0] + ix, b[1] + iz, b[2] - ix, b[3] - iz] as [
+    number,
+    number,
+    number,
+    number,
+  ];
+});
+
+// Parked cars (scene leap, 2026-12-29): deterministic curb
+// parking along real OSM streets (primary..residential, no
+// bridges/motorways), seeded occupancy, skipped inside
+// building footprints. Rendered body+wheels by distance in
+// hartfordStaticInstances; collision boxes merged below so
+// they are solid.
+export interface HartfordParkedCar {
+  x: number;
+  z: number;
+  heading: number;
+  model: string;
+  paint: [number, number, number];
+  wheel: number;
+}
+
+const PARKED_MODELS = ["car-sedan.glb", "car-hatch.glb", "car-coupe.glb"];
+
+function computeParkedCars(): HartfordParkedCar[] {
+  const out: HartfordParkedCar[] = [];
+  const hash = (a: number, b: number): number =>
+    Math.abs(Math.sin(a * 127.1 + b * 311.7) * 43758.5453) % 1;
+  const inBuilding = (x: number, z: number): boolean =>
+    buildingBoxes.some(
+      (b) => x > b[0] - 1.5 && x < b[2] + 1.5 && z > b[1] - 1.5 && z < b[3] + 1.5,
+    );
+  for (const road of ROADS) {
+    if (
+      road.bridge ||
+      !["primary", "secondary", "tertiary", "residential"].includes(road.c)
+    ) {
+      continue;
+    }
+    const half = Math.max(road.w, 5) / 2;
+    let dist = 0;
+    for (let i = 0; i < road.p.length - 1; i++) {
+      const [x0, z0] = road.p[i];
+      const [x1, z1] = road.p[i + 1];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const ln = Math.hypot(dx, dz);
+      if (ln < 1) continue;
+      const ux = -dz / ln;
+      const uz = dx / ln;
+      let d = Math.ceil(dist / 13) * 13;
+      while (d < dist + ln) {
+        const t = (d - dist) / ln;
+        const mx = x0 + dx * t;
+        const mz = z0 + dz * t;
+        const h = hash(mx * 0.37, mz * 0.53);
+        if (h < 0.34) {
+          const side = h < 0.17 ? 1 : -1;
+          const px = mx + ux * (half - 1.15) * side;
+          const pz = mz + uz * (half - 1.15) * side;
+          if (hartfordInBounds(px, pz) && !inBuilding(px, pz)) {
+            const heading =
+              Math.atan2(dx, dz) + (side > 0 ? 0 : Math.PI);
+            out.push({
+              x: px,
+              z: pz,
+              heading,
+              model: PARKED_MODELS[Math.floor(h * 29.7) % 3],
+              paint: PAINTS[Math.floor(h * 41.3) % (PAINTS.length - 1)].rgb,
+              wheel: Math.floor(h * 17.9) % 3,
+            });
+          }
+        }
+        d += 13;
+      }
+      dist += ln;
+    }
+  }
+  return out;
+}
+
+export const HARTFORD_PARKED_CARS: HartfordParkedCar[] = computeParkedCars();
+
+const boxIndex = new BoxIndex([
+  ...buildingBoxes,
+  ...HARTFORD_PARKED_CARS.map((p) => {
+    const hx = Math.abs(Math.sin(p.heading)) * 2.3 + Math.abs(Math.cos(p.heading)) * 1.05;
+    const hz = Math.abs(Math.cos(p.heading)) * 2.3 + Math.abs(Math.sin(p.heading)) * 1.05;
+    return [p.x - hx, p.z - hz, p.x + hx, p.z + hz] as [
       number,
       number,
       number,
       number,
     ];
   }),
-);
+]);
 
 /** Nearest drivable road point + heading (spawn / reset / HUD). */
 export function nearestHartfordRoad(
@@ -834,13 +926,15 @@ export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
   void v;
   const groundY = (x: number, z: number): number => hartfordGroundY(x, z);
   for (const a of state.county.traffic) {
+    const gy = groundY(a.x, a.z);
     out.push({
       model: modelPath(a.model),
-      pos: [a.x, groundY(a.x, a.z) + 0.42, a.z],
+      pos: [a.x, gy, a.z],
       rotY: a.heading,
       paint: a.paint,
       castShadow: false,
     });
+    pushWheels(out, a.x, gy, a.z, a.heading, 1, 2);
   }
   for (const ped of state.county.pedestrians) {
     const bob = Math.abs(Math.sin(ped.phase)) * 0.06;
@@ -853,24 +947,28 @@ export function hartfordCountyInstances(state: HartfordState): MeshInstance[] {
     });
   }
   for (const p of state.pursuers) {
+    const gy = groundY(p.x, p.z);
     out.push({
       model: modelPath("car-sedan.glb"),
-      pos: [p.x, groundY(p.x, p.z) + 0.42, p.z],
+      pos: [p.x, gy, p.z],
       rotY: p.heading,
       paint: p.role === "pit" ? [0.16, 0.08, 0.2] : [0.08, 0.09, 0.14],
       neon: [0.25, 0.45, 1.0],
       castShadow: false,
     });
+    pushWheels(out, p.x, gy, p.z, p.heading, 0, 1);
   }
   for (const car of state.roadblock.cars) {
+    const gy = groundY(car.x, car.z);
     out.push({
       model: modelPath("car-sedan.glb"),
-      pos: [car.x, groundY(car.x, car.z) + 0.42, car.z],
+      pos: [car.x, gy, car.z],
       rotY: car.heading,
       paint: [0.1, 0.1, 0.16],
       neon: [1.0, 0.3, 0.25],
       castShadow: false,
     });
+    pushWheels(out, car.x, gy, car.z, car.heading, 2, 1);
   }
   const nearInterior = nearestInterior(state.vehicle.x, state.vehicle.z);
   if (nearInterior && nearInterior.dist < 700) {
@@ -942,7 +1040,56 @@ export function hartfordStaticInstances(state: HartfordState): MeshInstance[] {
       castShadow: false,
     });
   }
+  // Parked cars near the player (body + wheels, LOD by
+  // distance; collision merged into boxIndex at module load).
+  for (const p of HARTFORD_PARKED_CARS) {
+    const dist = Math.hypot(p.x - state.vehicle.x, p.z - state.vehicle.z);
+    if (dist > 150) continue;
+    const lod = dist <= 42 ? 1 : 2;
+    const gy = hartfordGroundY(p.x, p.z);
+    out.push({
+      model: modelPath(lodModelFile(p.model, lod as 1 | 2)),
+      pos: [p.x, gy, p.z],
+      rotY: p.heading,
+      paint: p.paint,
+      neon: [0, 0, 0],
+      castShadow: dist <= 60,
+    });
+    if (dist <= 80) pushWheels(out, p.x, gy, p.z, p.heading, p.wheel, lod as 1 | 2);
+  }
   return out;
+}
+
+/** Wheel instances for a body-only car (parked / county
+ * traffic / pursuers -- scene leap: these used to float
+ * wheel-less). Wheel centres match carInstances geometry. */
+function pushWheels(
+  out: MeshInstance[],
+  x: number,
+  groundY: number,
+  z: number,
+  heading: number,
+  wheel: number,
+  lod: 1 | 2,
+): void {
+  const fx = Math.sin(heading);
+  const fz = Math.cos(heading);
+  const rx = Math.cos(heading);
+  const rz = -Math.sin(heading);
+  for (const [along, side] of [
+    [1.325, -0.82],
+    [1.325, 0.82],
+    [-1.325, -0.82],
+    [-1.325, 0.82],
+  ] as const) {
+    out.push({
+      model: modelPath(lodModelFile(`wheel-${wheel % 3}.glb`, lod)),
+      pos: [x + fx * along + rx * side, groundY + 0.34, z + fz * along + rz * side],
+      rotY: heading,
+      paint: [0.75, 0.78, 0.82],
+      castShadow: false,
+    });
+  }
 }
 
 export function hartfordPropInstances(state: HartfordState): MeshInstance[] {

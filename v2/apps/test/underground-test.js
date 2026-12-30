@@ -430,6 +430,42 @@ check("buildings: facade styles x height tiers, no window smear", () => {
   assert.equal(eng.UNDERGROUND_MODELS.length, 58);
 });
 
+check("scene leap: parked cars + props density, solid collision", () => {
+  const parked = game.parkedCarPlacements();
+  assert.ok(parked.length > 150, `parked placements ${parked.length}`);
+  // Deterministic + clear of intersections/lanes.
+  assert.deepEqual(game.parkedCarPlacements(), parked);
+  for (const p of parked) {
+    const lineDist = Math.min(
+      ...Array.from({ length: 8 }, (_, j) =>
+        Math.min(
+          Math.abs(p.x - eng.roadLine(j)),
+          Math.abs(p.z - eng.roadLine(j)),
+        ),
+      ),
+    );
+    assert.ok(lineDist > 5.5, `parked clear of lanes ${lineDist}`);
+  }
+  const boxes = game.parkedCarCollisionBoxes();
+  assert.equal(boxes.length, parked.length);
+  const instances = game.buildStaticInstances(city, 0, 0);
+  const parkedBodies = instances.filter((i) =>
+    /car-(sedan|hatch|coupe)-lod[12]\.glb$/.test(i.model),
+  );
+  assert.ok(parkedBodies.length > 25, `parked streamed ${parkedBodies.length}`);
+  const props = instances.filter((i) =>
+    /(bench|planter|hydrant|bus-stop|dumpster|cone|barrier)\.glb$/.test(i.model),
+  );
+  assert.ok(props.length > 60, `street props ${props.length}`);
+  const storefronts = instances.filter((i) => i.model.includes("storefront"));
+  assert.ok(storefronts.length > 25, `storefronts ${storefronts.length}`);
+  // Hartford parked cars: real-road curb parking, solid.
+  assert.ok(
+    hartford.HARTFORD_PARKED_CARS.length > 600,
+    `hartford parked ${hartford.HARTFORD_PARKED_CARS.length}`,
+  );
+});
+
 // --- 1.4.0 quality tier / adaptive profile / prev / LOD / shadows --------
 check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(undefined), 1);
@@ -438,7 +474,7 @@ check("quality: wetQuality maps to tier, default tier 1", () => {
   assert.equal(game.qualityTier(2), 2);
   assert.equal(game.qualityTier(9), 2);
   assert.equal(game.newCareer().wetQuality, 1);
-  assert.equal(game.GAME_VERSION, "1.11.8");
+  assert.equal(game.GAME_VERSION, "1.11.9");
   assert.equal(game.ENGINE_VERSION, "0.24.0");
 });
 
@@ -869,10 +905,20 @@ check("hartford: spawn on Main St, drives, streaming resident set sane", () => {
   const instances = hartford.hartfordStaticInstances(state);
   const cells = instances.filter((i) => i.model.includes("hartford-cell-"));
   assert.equal(cells.length, stats.residentCells);
-  // County ribbons (road.glb) join the static scene outside downtown.
+  // County ribbons (road.glb) + parked cars join the static scene.
   for (const i of instances) {
-    assert.ok(i.model.includes("hartford-cell-") || i.model.includes("road.glb"));
+    assert.ok(
+      i.model.includes("hartford-cell-") ||
+        i.model.includes("road.glb") ||
+        /car-(sedan|hatch|coupe)-lod[12]\.glb$/.test(i.model) ||
+        /wheel-[0-2]-lod[12]\.glb$/.test(i.model),
+      i.model,
+    );
   }
+  assert.ok(
+    instances.some((i) => /car-(sedan|hatch|coupe)-lod/.test(i.model)),
+    "hartford parked cars streamed at spawn",
+  );
   // Drive 6 s full throttle: car moves and stays finite/in bounds-ish.
   const x0 = state.vehicle.x;
   const z0 = state.vehicle.z;
