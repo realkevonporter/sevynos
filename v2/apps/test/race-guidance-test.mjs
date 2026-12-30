@@ -216,7 +216,9 @@ check("instances: chevrons lead to gate, beacon over it, capped count", () => {
     assert.ok(b.pos[1] < 0.2);
   }
   const arch = out.find((i) => i.model.endsWith("arch.glb"));
-  assert.deepEqual([arch.pos[0], arch.pos[2]], [100, -100]);
+  // Arch centre snaps to the road centreline (z=-114) so its
+  // legs stand at the curbs, not in a driving lane.
+  assert.deepEqual([arch.pos[0], arch.pos[2]], [100, -114]);
   const beam = out.find((i) => i.model.endsWith("glow-cone.glb") && i.scale3[2] >= 4);
   assert.ok(beam, "vertical beacon beam present");
   assert.deepEqual([beam.pos[0], beam.pos[2]], [100, -100]);

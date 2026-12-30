@@ -1,0 +1,19 @@
+{
+ "city": "hartford",
+ "fetchedUtc": "2026-12-30T17:39:44.565350+00:00",
+ "overpassUrl": "https://overpass-api.de/api/interpreter",
+ "overpassQuery": "[out:json][timeout:180];\n(\n  nwr[\"name\"][\"amenity\"](41.755,-72.685,41.775,-72.655);\n  nwr[\"name\"][\"shop\"](41.755,-72.685,41.775,-72.655);\n  nwr[\"name\"][\"leisure\"](41.755,-72.685,41.775,-72.655);\n  nwr[\"name\"][\"tourism\"](41.755,-72.685,41.775,-72.655);\n  nwr[\"name\"][\"office\"](41.755,-72.685,41.775,-72.655);\n  nwr[\"name\"][\"craft\"](41.755,-72.685,41.775,-72.655);\n  nwr[\"name\"][\"healthcare\"](41.755,-72.685,41.775,-72.655);\n);\nout center tags;\nway[\"destination\"][\"highway\"~\"motorway|motorway_link|trunk|trunk_link\"](41.755,-72.685,41.775,-72.655);\nout geom tags;\n",
+ "overpassQuerySha256": "45407c5654b0c98400cd48a202c619f80e91b8659fb4bf312e0c28ba6151a79b",
+ "rawCache": "cache/hartford-signs/raw-overpass.json",
+ "rawSha256": "a4a0c7ef523e7bc67b0893c31f216972a4e06d068d165c877ae43cd07921602c",
+ "rawBytes": 235703,
+ "osmBaseTimestamp": "2026-12-30T17:37:51Z",
+ "cooked": "../hartford.json",
+ "counts": {
+  "pois": 206,
+  "guides": 59
+ },
+ "license": "ODbL-1.0",
+ "licenseUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+ "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0."
+}

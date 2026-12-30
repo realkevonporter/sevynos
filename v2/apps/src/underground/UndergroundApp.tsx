@@ -6,8 +6,11 @@
 // adopts it, SHM labeled fallback); HUD/minimap/menus are RN.
 // Input: DualSense/gamepad (analog triggers + stick, rumble),
 // keyboard (held keys), touch buttons. Audio: procedural WAVs
-// via audiod (single channel: SFX interrupt the engine/music
-// loop, which resumes — labeled in Help).
+// via audiod (single channel: SFX interrupt the engine/ambience
+// bed, which resumes — labeled in Help). Wave 5: 8 RPM engine
+// bands x load/coast with hysteresis, quiet city-ambience menu
+// bed (no menu music loop), doppler pass-by near misses, and a
+// real volume setting applied to audiod (restored on exit).
 
 import * as React from "react";
 import {
@@ -34,6 +37,9 @@ import { frameJsonWithWorld, undergroundWorld, worldLabel } from "../game-world"
 import {
   APP_ID,
   BoxIndex,
+  PolygonIndex,
+  cityCollisionPolygons,
+  damageForCar,
   parkedCarCollisionBoxes,
   ENGINE_VERSION,
   GAME_VERSION,
@@ -59,17 +65,20 @@ import {
   cityCollisionBoxes,
   createRace,
   createRoam,
-  crowdTrafficPlan,
   cycleAdaptiveMode,
+  cycleVolume,
+  pickEngineBed,
+  sanitizeVolume,
   resolveAdaptiveKnobs,
   storeDamage,
   deserializeCareer,
+  eventArchPos,
+  garageArchPos,
   displayProfileInfo,
   drsTargetMs,
   initialUndergroundPerf,
   stepUndergroundPerf,
   tickDelayMs,
-  minimapPoint,
   modelPath,
   netCarInstances,
   netCarPose,
@@ -77,6 +86,7 @@ import {
   nightLights,
   nightSkyQuads,
   rainQuads,
+  splashQuads,
   sprayQuads,
   orbitCameraFor,
   packNetCar,
@@ -99,6 +109,7 @@ import {
   type CameraRig,
   type CarVisual,
   type Career,
+  type EngineBedState,
   type NetCarState,
   type RaceEvent,
   type RaceState,
@@ -115,10 +126,12 @@ import {
   createHartford,
   hartfordCountyInstances,
   hartfordLights,
-  hartfordMinimapPoint,
+  hartfordInBounds,
+  HARTFORD_RADAR_ROADS,
   hartfordPropInstances,
   hartfordStaticInstances,
   hartfordStatsLabel,
+  nearestHartfordBusiness,
   nearestHartfordLandmark,
   nearestHartfordRoad,
   resetHartfordToRoad,
@@ -128,10 +141,28 @@ import {
 } from "./hartford";
 import * as countyRepair from "./county";
 import {
+  RADAR_COLORS,
+  buildInterstateShields,
+  buildRadarSegments,
+  cycleRadarZoom,
+  defaultRadarZoom,
+  effectiveRadiusM,
+  northIndicator,
+  playerArrowDeg,
+  proceduralCityRoads,
+  projectBlips,
+  radarProjectFn,
+  radarScaleLabel,
+  radarZoom,
+  type RadarBlipInput,
+  type RadarMode,
+  type RadarRoad,
+  type RadarView,
+} from "./minimap";
+import {
   GUIDANCE_COLORS,
   guidanceHud,
   guidanceInstances,
-  headingWedgeDeg,
   initialWrongWay,
   minimapRoute,
   stepWrongWay,
@@ -229,13 +260,19 @@ export function UndergroundApp(): React.ReactElement {
   sizeRef.current = { width, height };
   const cityRef = React.useRef(generateCity());
   const boxIndexRef = React.useRef(
-    // Buildings + parked cars (scene leap): parked cars are
-    // solid, never drive-through.
+    // Buildings (facade-trim boxes) + parked cars: solid,
+    // never drive-through.
     new BoxIndex([
       ...cityCollisionBoxes(cityRef.current),
       ...parkedCarCollisionBoxes(),
     ]),
   );
+  const polyIndexRef = React.useRef(
+    // Street props, storefronts, poles, arch legs — the same
+    // placement list the static scene renders from.
+    new PolygonIndex(cityCollisionPolygons(cityRef.current)),
+  );
+  const damageCooldownRef = React.useRef(0);
   const careerRef = React.useRef<Career>(newCareer());
   const [screen, setScreen] = React.useState<Screen>("menu");
   const screenRef = React.useRef<Screen>("menu");
@@ -265,6 +302,16 @@ export function UndergroundApp(): React.ReactElement {
   // default, N key / gamepad D-pad Down toggles it.
   const [guidanceOn, setGuidanceOn] = React.useState(true);
   const guidanceRef = React.useRef(true);
+  // Radar minimap (Wave 7): heading-up by default, Z / D-pad Up
+  // cycles street->city->county->region zoom, B / right-stick
+  // click toggles north-up. Road-layer element is cached on a
+  // quantized centre/heading so the ~hundreds of road Views are
+  // not rebuilt every HUD frame.
+  const [radarZoomIdx, setRadarZoomIdx] = React.useState(0);
+  const radarZoomRef = React.useRef(0);
+  const [radarMode, setRadarMode] = React.useState<RadarMode>("heading");
+  const radarModeRef = React.useRef<RadarMode>("heading");
+  const radarRoadCacheRef = React.useRef<{ key: string; el: React.ReactElement } | null>(null);
   const wrongWayRef = React.useRef<WrongWayState>(initialWrongWay());
   const [touchUi, setTouchUi] = React.useState(true);
   const touchUiRef = React.useRef(true);
@@ -331,8 +378,26 @@ export function UndergroundApp(): React.ReactElement {
     endsAt: number;
     unavailable: string | null;
     skidAt: number;
+    passbyAt: number;
     nitroWas: boolean;
-  }>({ current: null, endsAt: 0, unavailable: null, skidAt: 0, nitroWas: false });
+    bed: EngineBedState | null;
+    prevGear: number;
+    /** Daemon volume before the game set its own (restored on
+     * exit so the game does not stomp Music's level). */
+    prevDaemonVolume: number | null;
+    volumeApplied: boolean;
+  }>({
+    current: null,
+    endsAt: 0,
+    unavailable: null,
+    skidAt: 0,
+    passbyAt: 0,
+    nitroWas: false,
+    bed: null,
+    prevGear: 1,
+    prevDaemonVolume: null,
+    volumeApplied: false,
+  });
 
   const saveCareer = React.useCallback(() => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -386,6 +451,27 @@ export function UndergroundApp(): React.ReactElement {
     }
   }, []);
 
+  /** Push the career volume to audiod (0..100 daemon scale).
+   * Mute is separate: muted stops playback and the bed stays
+   * silent regardless of volume. */
+  const applyVolume = React.useCallback(() => {
+    const audio = audioRef.current;
+    try {
+      audio.volumeApplied = true;
+      void Sevyn.audioVolume(Math.round(sanitizeVolume(careerRef.current.volume) * 100))
+        .then((raw) => {
+          const reply = JSON.parse(raw) as { ok?: boolean; error?: string; code?: string };
+          if (reply.ok === false) {
+            audio.unavailable = reply.error ?? reply.code ?? "audiod refused volume";
+          }
+        })
+        .catch(() => "");
+    } catch {
+      // Older host without audioVolume: baked WAV levels and
+      // mute still work; the setting is honest best-effort.
+    }
+  }, []);
+
   const ensureRoam = React.useCallback((): RoamState => {
     if (!roamRef.current) {
       roamRef.current = createRoam(careerRef.current, cityRef.current);
@@ -407,6 +493,12 @@ export function UndergroundApp(): React.ReactElement {
   const goto = React.useCallback(
     (next: Screen) => {
       setScreen(next);
+      // Radar opens at the screen's natural scale (street for
+      // the grid city, city for Hartford); player zoom persists
+      // within the screen.
+      radarZoomRef.current = defaultRadarZoom(next);
+      setRadarZoomIdx(radarZoomRef.current);
+      radarRoadCacheRef.current = null;
       setFocus(0);
       setNotice("");
       pausedRef.current = false;
@@ -451,8 +543,23 @@ export function UndergroundApp(): React.ReactElement {
       careerRef.current = career;
       roamRef.current = null;
       ensureRoam();
+      applyVolume();
       setFrame((f) => f + 1);
     });
+    // Remember the daemon volume so exit can restore it (the
+    // game must not stomp Music's level — Runner pattern).
+    try {
+      void Sevyn.audioStatus()
+        .then((raw) => {
+          const reply = JSON.parse(raw) as { volume?: number };
+          if (typeof reply.volume === "number") {
+            audioRef.current.prevDaemonVolume = reply.volume;
+          }
+        })
+        .catch(() => "");
+    } catch {
+      // No audiod: nothing to remember or restore.
+    }
     // Probe now; the tick loop re-probes every ~5s while the
     // surface is down (daemon unreachable / still probing / no
     // adapter are labeled distinctly by surfaceLabel, and the
@@ -482,6 +589,10 @@ export function UndergroundApp(): React.ReactElement {
         Sevyn.gamePresent(JSON.stringify({ action: "stop" }));
         Sevyn.gameNet(JSON.stringify({ op: "leave" }));
         void Sevyn.audioStop();
+        const audio = audioRef.current;
+        if (audio.volumeApplied && audio.prevDaemonVolume !== null) {
+          void Sevyn.audioVolume(audio.prevDaemonVolume);
+        }
       } catch {
         // Older host: nothing to stop.
       }
@@ -518,6 +629,8 @@ export function UndergroundApp(): React.ReactElement {
           33: "interior",
           15: "hud",
           49: "guidance",
+          44: "radar-zoom",
+          48: "radar-north",
         };
         const action = map[ev.key];
         if (action) menuActionRef.current(action);
@@ -605,6 +718,22 @@ export function UndergroundApp(): React.ReactElement {
       const career = careerRef.current;
       const city = cityRef.current;
       const boxesNear = (x: number, z: number) => boxIndexRef.current.near(x, z);
+      const polysNear = (x: number, z: number) => polyIndexRef.current.near(x, z);
+      // Building/prop impacts damage the car in the city too
+      // (Hartford already did); one application per crash.
+      const applyCityImpact = (impact: number, vehicle: Vehicle): void => {
+        if (impact <= 5 || now < damageCooldownRef.current) return;
+        damageCooldownRef.current = now + 900;
+        const dmg = damageForCar(career, career.currentCar);
+        countyRepair.applyImpact(
+          dmg,
+          impact,
+          vehicle.heading,
+          Math.atan2(vehicle.vx, vehicle.vz),
+        );
+        storeDamage(career, career.currentCar, dmg);
+        saveCareer();
+      };
       const { input, padEdges } = readInput();
       const currentScreen = screenRef.current;
 
@@ -628,6 +757,22 @@ export function UndergroundApp(): React.ReactElement {
       ) {
         menuActionRef.current("guidance");
       }
+      if (
+        (currentScreen === "race" ||
+          currentScreen === "roam" ||
+          currentScreen === "hartford") &&
+        padEdges.has(GamepadButton.DpadUp)
+      ) {
+        menuActionRef.current("radar-zoom");
+      }
+      if (
+        (currentScreen === "race" ||
+          currentScreen === "roam" ||
+          currentScreen === "hartford") &&
+        padEdges.has(GamepadButton.RightStick)
+      ) {
+        menuActionRef.current("radar-north");
+      }
 
       let focusVehicle = ensureRoam().vehicle;
       let dynamic: MeshInstance[] = [];
@@ -647,12 +792,16 @@ export function UndergroundApp(): React.ReactElement {
         roam.setup = setupFor(career, career.currentCar);
         roam.spec = applyUpgrades(roam.car, roam.setup);
         roam.vehicle.manualShift = career.manualShift;
-        const out = stepRoam(roam, city, input, dt, boxesNear);
+        const out = stepRoam(roam, city, input, dt, boxesNear, polysNear);
+        applyCityImpact(out.impact, roam.vehicle);
         if (out.impact > 4) {
           playSound("crash");
           rumble(Math.min(1, out.impact / 18), 0.5, 260);
         }
-        if (out.nearMiss) playSound("checkpoint");
+        if (out.nearMiss && timeRef.current - audio.passbyAt > 2.5) {
+          audio.passbyAt = timeRef.current;
+          playSound("passby");
+        }
         if (out.horn) playSound("horn");
         // Shard pickup.
         city.shards.forEach(([sx, sz], i) => {
@@ -694,7 +843,7 @@ export function UndergroundApp(): React.ReactElement {
           if (Math.hypot(gate.x - roam.vehicle.x, gate.z - roam.vehicle.z) < 220) {
             dynamic.push({
               model: modelPath("arch.glb"),
-              pos: [gate.x, 0, gate.z],
+              pos: [eventArchPos(gate)[0], 0, eventArchPos(gate)[1]],
               rotY: gate.heading,
               neon: [0.95, 0.45, 0.95],
               castShadow: false,
@@ -703,7 +852,9 @@ export function UndergroundApp(): React.ReactElement {
         }
         dynamic.push({
           model: modelPath("arch.glb"),
-          pos: [city.garage[0], 0, city.garage[1]],
+          // Road centre so the legs stand at the curbs, not
+          // in the opposite lane (garageArchPos).
+          pos: [garageArchPos(city)[0], 0, garageArchPos(city)[1]],
           rotY: Math.PI,
           neon: [0.15, 0.9, 1],
           castShadow: false,
@@ -788,25 +939,23 @@ export function UndergroundApp(): React.ReactElement {
       } else if (currentScreen === "race" && raceRef.current && !pausedRef.current) {
         const race = raceRef.current;
         const prevCountdown = Math.ceil(race.countdown);
-        const events = stepRace(race, city, input, dt, boxesNear);
+        const events = stepRace(race, city, input, dt, boxesNear, polysNear);
+        applyCityImpact(events.impact, playerRacer(race).vehicle);
         if (race.phase === "countdown" && Math.ceil(race.countdown) !== prevCountdown && race.countdown > 0) {
           playSound("countdown");
         }
         if (race.phase === "racing" && race.time < dt * 2) playSound("countdown-go");
         if (events.checkpoint) playSound("checkpoint");
-        if (events.nearMiss) playSound("cash");
+        if (events.nearMiss && timeRef.current - audio.passbyAt > 2.5) {
+          audio.passbyAt = timeRef.current;
+          playSound("passby");
+        }
         if (events.horn) playSound("horn");
         if (events.impact > 4) {
           playSound("crash");
           rumble(Math.min(1, events.impact / 18), 0.5, 260);
         }
         const player = playerRacer(race);
-        if (player.vehicle.drifting && timeRef.current - audio.skidAt > 0.85) {
-          audio.skidAt = timeRef.current;
-          playSound("skid");
-        }
-        if (player.vehicle.nitroActive && !audio.nitroWas) playSound("nitro");
-        audio.nitroWas = player.vehicle.nitroActive;
         if (events.finished && !resultRef.current) {
           resultRef.current = applyRaceResult(race, career);
           playSound("finish");
@@ -872,26 +1021,11 @@ export function UndergroundApp(): React.ReactElement {
         } else {
           dynamic.push({
             model: modelPath("arch.glb"),
-            pos: [gate.x, 0, gate.z],
+            pos: [eventArchPos(gate)[0], 0, eventArchPos(gate)[1]],
             rotY: gate.heading,
             neon: [0.2, 1, 0.55],
             castShadow: false,
           });
-        }
-        // Drag barriers along the strip.
-        if (race.event.mode === "drag") {
-          const start = race.route[0];
-          for (let i = 0; i < 14; i++) {
-            for (const side of [-7, 7]) {
-              dynamic.push({
-                model: modelPath("barrier.glb"),
-                pos: [start.x - 12 + i * 32, 0, start.z + side],
-                rotY: Math.PI / 2,
-                scale3: [6, 1, 1],
-                castShadow: false,
-              });
-            }
-          }
         }
       } else {
         // Menu/garage/etc: turntable car at the garage front.
@@ -996,37 +1130,52 @@ export function UndergroundApp(): React.ReactElement {
         prevRemotePoseRef.current = null;
       }
 
-      // Audio bed: music in menus, engine bands while driving.
-      if (!career.muted && timeRef.current >= audio.endsAt - 0.06) {
-        if (currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford") {
-          const rpm = focusVehicle.rpm;
-          const band: SoundName =
-            rpm < 1800
-              ? "engine-idle"
-              : rpm < 3400
-                ? "engine-low"
-                : rpm < 5200
-                  ? "engine-mid"
-                  : "engine-high";
-          playSound(band);
-        } else {
-          playSound("night-loop");
+      // Audio bed (wave 5): engine RPM bands while driving,
+      // quiet city ambience in menus — no music loop. SFX
+      // interrupt the bed (single channel) and it resumes when
+      // they end; band/coast switches go through pickEngineBed
+      // hysteresis so the player does not chatter.
+      const driving =
+        currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford";
+      if (driving && !pausedRef.current) {
+        // Unified driving SFX (all modes, not just races):
+        // skid throttled so a long drift is not a noise loop,
+        // nitro on engagement, shift cue on upshift under load.
+        if (focusVehicle.drifting && timeRef.current - audio.skidAt > 1.4) {
+          audio.skidAt = timeRef.current;
+          playSound("skid");
         }
-      } else if (
-        !career.muted &&
-        (currentScreen === "race" || currentScreen === "roam" || currentScreen === "hartford") &&
-        audio.current?.startsWith("engine-")
-      ) {
-        const rpm = focusVehicle.rpm;
-        const band: SoundName =
-          rpm < 1800
-            ? "engine-idle"
-            : rpm < 3400
-              ? "engine-low"
-              : rpm < 5200
-                ? "engine-mid"
-                : "engine-high";
-        if (band !== audio.current) playSound(band);
+        if (focusVehicle.nitroActive && !audio.nitroWas) playSound("nitro");
+        audio.nitroWas = focusVehicle.nitroActive;
+        if (
+          focusVehicle.shifted &&
+          focusVehicle.gear > audio.prevGear &&
+          input.throttle > 0.4
+        ) {
+          playSound("shift");
+        }
+        audio.prevGear = focusVehicle.gear;
+      }
+      if (!career.muted && !pausedRef.current) {
+        if (driving) {
+          const pick = pickEngineBed(
+            focusVehicle.rpm,
+            input.throttle,
+            audio.bed,
+            timeRef.current,
+          );
+          audio.bed = pick.state;
+          const bedPlaying = audio.current?.startsWith("engine-") ?? false;
+          if (
+            (pick.switched && bedPlaying) ||
+            timeRef.current >= audio.endsAt - 0.03
+          ) {
+            playSound(pick.sound);
+          }
+        } else if (timeRef.current >= audio.endsAt - 0.03) {
+          audio.bed = null;
+          playSound("city-ambience");
+        }
       }
 
       // Render frame.
@@ -1045,8 +1194,8 @@ export function UndergroundApp(): React.ReactElement {
             staticDirtyRef.current ||
             staticIdRef.current !== staticId ||
             !center ||
-            (currentScreen !== "hartford" &&
-              Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) > 38);
+            Math.hypot(focusVehicle.x - center.x, focusVehicle.z - center.z) >
+              (currentScreen === "hartford" ? 60 : 38);
           const quality = career.wetQuality ?? 1;
           const userTier = qualityTier(quality);
           const tier = Math.max(
@@ -1092,6 +1241,7 @@ export function UndergroundApp(): React.ReactElement {
                 driving ? vehicleSpeed(focusVehicle) : 0,
                 tier,
               ),
+              ...splashQuads(w, h, timeRef.current, tier),
               ...(driving
                 ? sprayQuads(focusVehicle, w, h, timeRef.current, tier)
                 : []),
@@ -1108,16 +1258,15 @@ export function UndergroundApp(): React.ReactElement {
               tier,
               time: timeRef.current,
               center: [focusVehicle.x, focusVehicle.z],
-              // Hartford county sim owns traffic/peds in JS;
-              // daemon crowd there was duplicated ambient life.
-              pedestrians:
-                currentScreen === "hartford"
-                  ? 0
-                  : crowdTrafficPlan(tier).pedestrians,
-              vehicles:
-                currentScreen === "hartford"
-                  ? 0
-                  : crowdTrafficPlan(tier).vehicles,
+              // JS owns traffic/peds (city traffic, Hartford
+              // county sim) because only JS cars collide.
+              // Daemon crowd agents are procedural box cars/
+              // peds in fixed lanes with no collision channel
+              // — they drove through buildings and the player.
+              // Same for daemon vegetation trees.
+              pedestrians: 0,
+              vehicles: 0,
+              vegetation: false,
             }),
             currentScreen === "hartford"
               ? // Hartford rig + the same explicit wet-night
@@ -1344,7 +1493,7 @@ export function UndergroundApp(): React.ReactElement {
       case "menu":
         return [
           { label: "Free Roam", detail: "Drive the district, find shards + events", action: () => goto("roam") },
-          { label: "Hartford", detail: "Hartford County free-roam — downtown + county roads, traffic, wanted, courier contracts (OSM)", action: () => goto("hartford") },
+          { label: "Hartford", detail: "Hartford County free-roam — downtown + 7 inner towns full streets/buildings, outer county highways (OSM ODbL)", action: () => goto("hartford") },
           { label: "Events", detail: "Circuit · Sprint · Drift · Drag", action: () => goto("events") },
           { label: "Garage", detail: "Cars, paint, neon, wheels, upgrades", action: () => goto("garage") },
           { label: "Career", detail: `Level ${level} · ${career.cash} credits · ${career.wins} wins`, action: () => goto("career") },
@@ -1502,6 +1651,17 @@ export function UndergroundApp(): React.ReactElement {
             action: () => {
               career.muted = !career.muted;
               if (career.muted) void Sevyn.audioStop().catch(() => "");
+              saveCareer();
+              setFrame((f) => f + 1);
+            },
+          },
+          {
+            label: `Volume: ${Math.round(sanitizeVolume(career.volume) * 100)}%`,
+            detail: "Engine, effects and ambience level (M mutes)",
+            action: () => {
+              career.volume = cycleVolume(career.volume);
+              if (career.volume > 0) career.muted = false;
+              applyVolume();
               saveCareer();
               setFrame((f) => f + 1);
             },
@@ -1671,6 +1831,26 @@ export function UndergroundApp(): React.ReactElement {
       return;
     }
     const current = screenRef.current;
+    if (
+      key === "radar-zoom" &&
+      (current === "race" || current === "roam" || current === "hartford")
+    ) {
+      radarZoomRef.current = cycleRadarZoom(radarZoomRef.current);
+      setRadarZoomIdx(radarZoomRef.current);
+      setNotice(
+        `Radar ${radarZoom(radarZoomRef.current).label} · ${radarScaleLabel(radarZoom(radarZoomRef.current).radiusM)}`,
+      );
+      return;
+    }
+    if (
+      key === "radar-north" &&
+      (current === "race" || current === "roam" || current === "hartford")
+    ) {
+      radarModeRef.current = radarModeRef.current === "heading" ? "north" : "heading";
+      setRadarMode(radarModeRef.current);
+      setNotice(radarModeRef.current === "north" ? "Radar north-up" : "Radar heading-up");
+      return;
+    }
     if (key === "mute") {
       careerRef.current.muted = !careerRef.current.muted;
       if (careerRef.current.muted) void Sevyn.audioStop().catch(() => "");
@@ -1776,259 +1956,484 @@ export function UndergroundApp(): React.ReactElement {
   const speedKmh = playerVehicle ? Math.round(vehicleSpeed(playerVehicle) * 3.6) : 0;
   const marker = screen === "roam" ? nearestMarker() : null;
 
+  // GTA / NFS Underground style circular radar (Wave 7): player
+  // pinned to the centre, world rotates with heading (or
+  // north-up), real road network, route/blips/shields on top.
+  // Pure projection/styling lives in ./minimap (unit-tested);
+  // this renders its segments as rotated Views.
   const minimap = (size: number): React.ReactElement => {
-    const dots: { x: number; z: number; color: string; big?: boolean }[] = [];
-    // Race guidance overlay: route polyline + numbered
-    // checkpoint markers + player heading wedge. Shape and
-    // numbers carry the meaning, not colour alone.
-    let routeOverlay: React.ReactElement | null = null;
-    if (screen === "race" && race) {
-      const player = playerRacer(race);
-      for (const r of race.racers) {
-        if (r.isPlayer) continue;
-        dots.push({ x: r.vehicle.x, z: r.vehicle.z, color: "#f472b6" });
+    const vehicle = playerVehicle;
+    if (!vehicle) return <View style={{ width: size, height: size }} />;
+    const zoom = radarZoom(radarZoomIdx);
+    const view: RadarView = {
+      cx: vehicle.x,
+      cz: vehicle.z,
+      heading: vehicle.heading,
+      mode: radarMode,
+      radiusM: effectiveRadiusM(zoom.radiusM, vehicleSpeed(vehicle)),
+      size,
+    };
+    // Road source: downtown OSM ways at street/city scale inside
+    // the Hartford clip, county OSM ways (I-84/I-91 refs) at
+    // county/region scale or outside downtown, procedural grid
+    // in race/roam. Never both Hartford layers at once (the
+    // county arterials would double-draw downtown streets).
+    let roads: readonly RadarRoad[];
+    let sourceId: string;
+    if (screen === "hartford") {
+      if (view.radiusM <= 1200 && hartfordInBounds(vehicle.x, vehicle.z)) {
+        roads = HARTFORD_RADAR_ROADS;
+        sourceId = "hartford";
+      } else {
+        roads = countyRepair.countyRoads();
+        sourceId = "county";
       }
-      if (guidanceOn && race.event.mode !== "drift") {
-        const { segments, markers } = minimapRoute(
-          race.route,
-          player.gate,
-          player.lap,
-          race.event.laps,
-          size,
-          minimapPoint,
-          race.event.mode === "circuit",
-        );
-        const pp = minimapPoint(player.vehicle.x, player.vehicle.z, size);
-        routeOverlay = (
-          <>
-            {segments.map((seg, i) => {
-              const w = seg.state === "next" ? 5 : 2;
-              return (
-                <React.Fragment key={"seg" + i}>
-                  {seg.state === "next" ? (
-                    <View
-                      style={{
-                        position: "absolute",
-                        left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
-                        top: (seg.y1 + seg.y2) / 2 - 4,
-                        width: seg.length,
-                        height: 8,
-                        borderRadius: 4,
-                        backgroundColor: GUIDANCE_COLORS.player,
-                        transform: [{ rotate: seg.angleDeg + "deg" }],
-                      }}
-                    />
-                  ) : null}
+    } else {
+      roads = proceduralCityRoads();
+      sourceId = "grid";
+    }
+    // Cached road layer: rebuilt only when the quantized centre
+    // (12 m), heading (2 deg), radius or source changes, so the
+    // hundreds of road Views bail out of most HUD frames.
+    const cacheKey = [
+      sourceId,
+      view.mode,
+      Math.round(view.cx / 12),
+      Math.round(view.cz / 12),
+      view.mode === "heading" ? Math.round(view.heading / 0.035) : 0,
+      Math.round(view.radiusM / 25),
+      size,
+    ].join("|");
+    let roadLayer: React.ReactElement;
+    if (radarRoadCacheRef.current?.key === cacheKey) {
+      roadLayer = radarRoadCacheRef.current.el;
+    } else {
+      const segments = buildRadarSegments(roads, view);
+      roadLayer = (
+        <>
+          {segments.map((seg, i) => (
+            <React.Fragment key={"rd" + i}>
+              {seg.casing ? (
+                <View
+                  style={{
+                    position: "absolute",
+                    left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
+                    top: (seg.y1 + seg.y2) / 2 - (seg.widthPx + 2) / 2,
+                    width: seg.length,
+                    height: seg.widthPx + 2,
+                    borderRadius: (seg.widthPx + 2) / 2,
+                    opacity: seg.opacity,
+                    backgroundColor: seg.casing,
+                    transform: [{ rotate: seg.angleDeg + "deg" }],
+                  }}
+                />
+              ) : null}
+              <View
+                style={{
+                  position: "absolute",
+                  left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
+                  top: (seg.y1 + seg.y2) / 2 - seg.widthPx / 2,
+                  width: seg.length,
+                  height: seg.widthPx,
+                  borderRadius: seg.widthPx / 2,
+                  opacity: seg.opacity,
+                  backgroundColor: seg.color,
+                  transform: [{ rotate: seg.angleDeg + "deg" }],
+                }}
+              />
+            </React.Fragment>
+          ))}
+        </>
+      );
+      radarRoadCacheRef.current = { key: cacheKey, el: roadLayer };
+    }
+    const shields = buildInterstateShields(roads, view);
+
+    // Blips (POI / businesses / towns / events / rivals).
+    const blipInputs: RadarBlipInput[] = [];
+    if (screen === "race" && race) {
+      for (const r of race.racers) {
+        if (!r.isPlayer) blipInputs.push({ kind: "rival", x: r.vehicle.x, z: r.vehicle.z });
+      }
+    } else if (screen === "hartford" && hartford) {
+      for (const it of countyRepair.COUNTY_INTERIORS) {
+        blipInputs.push({ kind: it.kind, x: it.x, z: it.z, label: it.name });
+      }
+      for (const lm of HARTFORD_LANDMARKS) {
+        blipInputs.push({ kind: "landmark", x: lm.x, z: lm.z, label: lm.n });
+      }
+      for (const place of countyRepair.COUNTY_PLACES) {
+        blipInputs.push({ kind: "place", x: place.x, z: place.z, label: place.n });
+      }
+      if (hartford.contract) {
+        blipInputs.push({
+          kind: "board",
+          x: hartford.contract.toX,
+          z: hartford.contract.toZ,
+          label: hartford.contract.to,
+        });
+      }
+      for (const p of hartford.pursuers) {
+        blipInputs.push({ kind: "rival", x: p.x, z: p.z });
+      }
+    } else if (roam) {
+      const city = cityRef.current;
+      blipInputs.push({ kind: "garage", x: city.garage[0], z: city.garage[1], label: "Garage" });
+      for (const event of EVENTS) {
+        const gate = routeForMode(event.mode)[0];
+        blipInputs.push({ kind: "event", x: gate.x, z: gate.z, label: event.name });
+      }
+      city.shards.forEach(([sx, sz], i) => {
+        if (!career.shards.includes(i)) blipInputs.push({ kind: "shard", x: sx, z: sz });
+      });
+    }
+    const blips = projectBlips(blipInputs, view);
+
+    // Race guidance overlay: route polyline + numbered markers
+    // + NEXT/FIN, preserved from the old minimap but projected
+    // through the rotating radar (rim-clamped when off-radar).
+    let routeOverlay: React.ReactElement | null = null;
+    if (screen === "race" && race && guidanceOn && race.event.mode !== "drift") {
+      const player = playerRacer(race);
+      const { segments, markers } = minimapRoute(
+        race.route,
+        player.gate,
+        player.lap,
+        race.event.laps,
+        size,
+        radarProjectFn(view),
+        race.event.mode === "circuit",
+      );
+      routeOverlay = (
+        <>
+          {segments.map((seg, i) => {
+            const w = seg.state === "next" ? 5 : 2;
+            return (
+              <React.Fragment key={"seg" + i}>
+                {seg.state === "next" ? (
                   <View
                     style={{
                       position: "absolute",
                       left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
-                      top: (seg.y1 + seg.y2) / 2 - w / 2,
+                      top: (seg.y1 + seg.y2) / 2 - 4,
                       width: seg.length,
-                      height: w,
-                      borderRadius: w / 2,
-                      opacity: seg.state === "done" ? 0.35 : 1,
-                      backgroundColor:
-                        seg.state === "next"
-                          ? GUIDANCE_COLORS.next
-                          : seg.state === "done"
-                            ? GUIDANCE_COLORS.done
-                            : GUIDANCE_COLORS.upcoming,
+                      height: 8,
+                      borderRadius: 4,
+                      backgroundColor: GUIDANCE_COLORS.player,
                       transform: [{ rotate: seg.angleDeg + "deg" }],
                     }}
                   />
-                </React.Fragment>
-              );
-            })}
-            {markers.map((m) =>
-              m.state === "next" || m.state === "final" ? (
-                <React.Fragment key={"mk" + m.number}>
-                  <View
-                    style={{
-                      position: "absolute",
-                      left: m.left - 7,
-                      top: m.top - 7,
-                      width: 14,
-                      height: 14,
-                      backgroundColor: GUIDANCE_COLORS.next,
-                      borderWidth: 2,
-                      borderColor: GUIDANCE_COLORS.player,
-                      transform: [{ rotate: "45deg" }],
-                    }}
-                  />
-                  <Text
-                    style={{
-                      position: "absolute",
-                      left: m.left + 9,
-                      top: m.top - 7,
-                      fontSize: 9,
-                      fontWeight: "bold",
-                      color: GUIDANCE_COLORS.player,
-                    }}
-                  >
-                    {m.state === "final" ? "FIN" : "NEXT"}
-                  </Text>
-                </React.Fragment>
-              ) : (
+                ) : null}
                 <View
-                  key={"mk" + m.number}
                   style={{
                     position: "absolute",
-                    left: m.left - 6,
-                    top: m.top - 6,
-                    width: 12,
-                    height: 12,
-                    borderRadius: 6,
-                    alignItems: "center",
-                    justifyContent: "center",
+                    left: (seg.x1 + seg.x2) / 2 - seg.length / 2,
+                    top: (seg.y1 + seg.y2) / 2 - w / 2,
+                    width: seg.length,
+                    height: w,
+                    borderRadius: w / 2,
+                    opacity: seg.state === "done" ? 0.35 : 1,
                     backgroundColor:
-                      m.state === "done" ? "transparent" : GUIDANCE_COLORS.upcoming,
-                    borderWidth: 1,
-                    borderColor: GUIDANCE_COLORS.done,
+                      seg.state === "next"
+                        ? GUIDANCE_COLORS.next
+                        : seg.state === "done"
+                          ? GUIDANCE_COLORS.done
+                          : GUIDANCE_COLORS.upcoming,
+                    transform: [{ rotate: seg.angleDeg + "deg" }],
+                  }}
+                />
+              </React.Fragment>
+            );
+          })}
+          {markers.map((m) =>
+            m.state === "next" || m.state === "final" ? (
+              <React.Fragment key={"mk" + m.number}>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: m.left - 7,
+                    top: m.top - 7,
+                    width: 14,
+                    height: 14,
+                    backgroundColor: GUIDANCE_COLORS.next,
+                    borderWidth: 2,
+                    borderColor: GUIDANCE_COLORS.player,
+                    transform: [{ rotate: "45deg" }],
+                  }}
+                />
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: Math.min(size - 34, Math.max(2, m.left - 12)),
+                    top: Math.min(size - 14, Math.max(2, m.top - 20)),
+                    fontSize: 9,
+                    fontWeight: "bold",
+                    color: GUIDANCE_COLORS.player,
                   }}
                 >
-                  <Text
-                    style={{
-                      fontSize: 8,
-                      fontWeight: "bold",
-                      color: GUIDANCE_COLORS.player,
-                    }}
-                  >
-                    {m.state === "done" ? "✓" : m.number}
-                  </Text>
-                </View>
-              ),
-            )}
-            {/* Player heading wedge (white, black outline). */}
+                  {m.state === "final" ? "FIN" : "NEXT"}
+                </Text>
+              </React.Fragment>
+            ) : (
+              <View
+                key={"mk" + m.number}
+                style={{
+                  position: "absolute",
+                  left: m.left - 6,
+                  top: m.top - 6,
+                  width: 12,
+                  height: 12,
+                  borderRadius: 6,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor:
+                    m.state === "done" ? "transparent" : GUIDANCE_COLORS.upcoming,
+                  borderWidth: 1,
+                  borderColor: GUIDANCE_COLORS.done,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 8,
+                    fontWeight: "bold",
+                    color: GUIDANCE_COLORS.player,
+                  }}
+                >
+                  {m.state === "done" ? "✓" : m.number}
+                </Text>
+              </View>
+            ),
+          )}
+        </>
+      );
+    } else if (screen === "race" && race) {
+      // Guidance off / drift: still show the target gate as a
+      // rim-clamped event blip (old behaviour, radar-projected).
+      const player = playerRacer(race);
+      const gate = race.route[player.gate];
+      if (gate) {
+        const p = projectBlips([{ kind: "event", x: gate.x, z: gate.z }], view)[0];
+        if (p) {
+          routeOverlay = (
             <View
               style={{
                 position: "absolute",
-                left: pp.left - 9,
-                top: pp.top - 9,
-                width: 18,
-                height: 18,
-                alignItems: "center",
-                justifyContent: "center",
-                transform: [{ rotate: headingWedgeDeg(player.vehicle.heading) + "deg" }],
+                left: p.left - 5,
+                top: p.top - 5,
+                width: 10,
+                height: 10,
+                borderRadius: 5,
+                backgroundColor: "#4ade80",
+                borderWidth: 2,
+                borderColor: GUIDANCE_COLORS.player,
               }}
-            >
-              <View
-                style={{
-                  width: 0,
-                  height: 0,
-                  borderLeftWidth: 8,
-                  borderRightWidth: 8,
-                  borderBottomWidth: 16,
-                  borderLeftColor: "transparent",
-                  borderRightColor: "transparent",
-                  borderBottomColor: GUIDANCE_COLORS.outline,
-                  position: "absolute",
-                }}
-              />
-              <View
-                style={{
-                  width: 0,
-                  height: 0,
-                  borderLeftWidth: 6,
-                  borderRightWidth: 6,
-                  borderBottomWidth: 13,
-                  borderLeftColor: "transparent",
-                  borderRightColor: "transparent",
-                  borderBottomColor: GUIDANCE_COLORS.player,
-                }}
-              />
-            </View>
-          </>
-        );
-      } else {
-        const gate = race.route[player.gate];
-        dots.push({ x: gate.x, z: gate.z, color: "#4ade80", big: true });
-        dots.push({
-          x: player.vehicle.x,
-          z: player.vehicle.z,
-          color: ACCENT,
-          big: true,
-        });
-      }
-    } else if (screen === "hartford" && hartford) {
-      dots.push({ x: hartford.vehicle.x, z: hartford.vehicle.z, color: ACCENT, big: true });
-      for (const lm of HARTFORD_LANDMARKS) {
-        if (Math.hypot(lm.x - hartford.vehicle.x, lm.z - hartford.vehicle.z) < 700) {
-          dots.push({ x: lm.x, z: lm.z, color: "#fbbf24" });
+            />
+          );
         }
       }
-    } else if (roam) {
-      dots.push({ x: roam.vehicle.x, z: roam.vehicle.z, color: ACCENT, big: true });
-      const city = cityRef.current;
-      dots.push({ x: city.garage[0], z: city.garage[1], color: "#4ade80" });
-      for (const event of EVENTS) {
-        const gate = routeForMode(event.mode)[0];
-        dots.push({ x: gate.x, z: gate.z, color: PINK });
-      }
     }
+
+    const north = northIndicator(view);
+    const centre = size / 2;
     return (
-      <View
+      <Pressable
+        accessibilityLabel="Radar minimap, tap to change zoom"
+        onPress={() => menuActionRef.current("radar-zoom")}
         style={{
           width: size,
           height: size,
-          backgroundColor: "rgba(8,12,24,0.72)",
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: "rgba(34,211,238,0.4)",
+          borderRadius: size / 2,
+          backgroundColor: RADAR_COLORS.ringOuter,
+          borderWidth: 2,
+          borderColor: RADAR_COLORS.ring,
           position: "relative",
           overflow: "hidden",
         }}
       >
-        {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
-          const frac = (roadLineMinimap(i) + 274) / 548;
-          return (
-            <React.Fragment key={i}>
-              <View
-                style={{
-                  position: "absolute",
-                  left: frac * size - 1,
-                  top: 0,
-                  width: 2,
-                  height: size,
-                  backgroundColor: "rgba(148,163,184,0.35)",
-                }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  top: frac * size - 1,
-                  width: size,
-                  height: 2,
-                  backgroundColor: "rgba(148,163,184,0.35)",
-                }}
-              />
-            </React.Fragment>
-          );
-        })}
+        {/* Landmass disc + range rings */}
+        <View
+          style={{
+            position: "absolute",
+            left: 3,
+            top: 3,
+            width: size - 6,
+            height: size - 6,
+            borderRadius: (size - 6) / 2,
+            backgroundColor: RADAR_COLORS.land,
+          }}
+        />
+        {[0.66, 0.33].map((f) => (
+          <View
+            key={"ring" + f}
+            style={{
+              position: "absolute",
+              left: centre - centre * f,
+              top: centre - centre * f,
+              width: size * f,
+              height: size * f,
+              borderRadius: (size * f) / 2,
+              borderWidth: 1,
+              borderColor: "rgba(148,163,184,0.16)",
+            }}
+          />
+        ))}
+        {roadLayer}
         {routeOverlay}
-        {dots.map((d, i) => {
-          const p =
-            screen === "hartford"
-              ? hartfordMinimapPoint(d.x, d.z, size)
-              : minimapPoint(d.x, d.z, size);
-          const s = d.big ? 9 : 6;
-          return (
+        {/* POI blips */}
+        {blips.map((b, i) =>
+          b.kind === "rival" || b.kind === "place" ? (
             <View
-              key={i}
+              key={"blip" + i}
               style={{
                 position: "absolute",
-                left: p.left - s / 2,
-                top: p.top - s / 2,
-                width: s,
-                height: s,
-                borderRadius: s / 2,
-                backgroundColor: d.color,
+                left: b.left - 3,
+                top: b.top - 3,
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                opacity: b.clamped ? 0.75 : 1,
+                backgroundColor: b.color,
+                borderWidth: 1,
+                borderColor: "rgba(0,0,0,0.7)",
               }}
             />
-          );
-        })}
-      </View>
+          ) : (
+            <View
+              key={"blip" + i}
+              style={{
+                position: "absolute",
+                left: b.left - 7,
+                top: b.top - 7,
+                width: 14,
+                height: 14,
+                borderRadius: 7,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: b.clamped ? 0.8 : 1,
+                backgroundColor: "rgba(5,8,16,0.85)",
+                borderWidth: 1.5,
+                borderColor: b.color,
+              }}
+            >
+              <Text style={{ fontSize: 8, fontWeight: "bold", color: b.color }}>{b.glyph}</Text>
+            </View>
+          ),
+        )}
+        {/* Interstate shields */}
+        {shields.map((sh) => (
+          <View
+            key={"shield" + sh.label}
+            style={{
+              position: "absolute",
+              left: sh.left - 14,
+              top: sh.top - 8,
+              width: 28,
+              height: 16,
+              borderRadius: 4,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: RADAR_COLORS.shieldBg,
+              borderWidth: 1,
+              borderColor: RADAR_COLORS.shieldText,
+            }}
+          >
+            <Text style={{ fontSize: 9, fontWeight: "bold", color: RADAR_COLORS.shieldText }}>
+              {sh.label}
+            </Text>
+          </View>
+        ))}
+        {/* Town names at county/region scale */}
+        {blips
+          .filter((b) => b.kind === "place" && b.label)
+          .slice(0, 4)
+          .map((b, i) => (
+            <Text
+              key={"place" + i}
+              style={{
+                position: "absolute",
+                left: Math.min(size - 52, Math.max(2, b.left + 5)),
+                top: Math.min(size - 14, Math.max(2, b.top - 6)),
+                fontSize: 9,
+                fontWeight: "bold",
+                color: RADAR_COLORS.label,
+              }}
+            >
+              {b.label}
+            </Text>
+          ))}
+        {/* Player arrow, pinned to the centre */}
+        <View
+          style={{
+            position: "absolute",
+            left: centre - 10,
+            top: centre - 10,
+            width: 20,
+            height: 20,
+            alignItems: "center",
+            justifyContent: "center",
+            transform: [{ rotate: playerArrowDeg(view) + "deg" }],
+          }}
+        >
+          <View
+            style={{
+              width: 0,
+              height: 0,
+              borderLeftWidth: 9,
+              borderRightWidth: 9,
+              borderBottomWidth: 18,
+              borderLeftColor: "transparent",
+              borderRightColor: "transparent",
+              borderBottomColor: RADAR_COLORS.playerOutline,
+              position: "absolute",
+            }}
+          />
+          <View
+            style={{
+              width: 0,
+              height: 0,
+              borderLeftWidth: 6.5,
+              borderRightWidth: 6.5,
+              borderBottomWidth: 14,
+              borderLeftColor: "transparent",
+              borderRightColor: "transparent",
+              borderBottomColor: RADAR_COLORS.player,
+            }}
+          />
+        </View>
+        {/* North indicator riding the rim */}
+        <View
+          style={{
+            position: "absolute",
+            left: north.left - 8,
+            top: north.top - 8,
+            width: 16,
+            height: 16,
+            borderRadius: 8,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: "rgba(5,8,16,0.85)",
+            borderWidth: 1,
+            borderColor: RADAR_COLORS.ring,
+          }}
+        >
+          <Text style={{ fontSize: 9, fontWeight: "bold", color: RADAR_COLORS.north }}>N</Text>
+        </View>
+        {/* Zoom / scale readout */}
+        <Text
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 7,
+            textAlign: "center",
+            fontSize: 9,
+            fontWeight: "bold",
+            color: RADAR_COLORS.label,
+          }}
+        >
+          {`${zoom.label} · ${radarScaleLabel(view.radiusM)}${view.mode === "north" ? " · N-UP" : ""}`}
+        </Text>
+      </Pressable>
     );
   };
 
@@ -2070,7 +2475,7 @@ export function UndergroundApp(): React.ReactElement {
 
       {(screen === "race" || screen === "roam" || screen === "hartford") && playerVehicle ? (
         <>
-          <View style={{ position: "absolute", right: 16, top: 12 }}>{minimap(148)}</View>
+          <View style={{ position: "absolute", right: 16, top: 12 }}>{minimap(168)}</View>
           {/* Speedo */}
           <View
             style={{
@@ -2078,12 +2483,17 @@ export function UndergroundApp(): React.ReactElement {
               right: 18,
               bottom: 16,
               alignItems: "flex-end",
-              backgroundColor: PANEL,
-              borderRadius: 12,
-              padding: 12,
+              backgroundColor: "rgba(6,10,20,0.72)",
+              borderRadius: 18,
+              borderWidth: 1,
+              borderColor: "rgba(34,211,238,0.30)",
+              borderTopWidth: 3,
+              borderTopColor: ACCENT,
+              paddingHorizontal: 16,
+              paddingVertical: 12,
             }}
           >
-            <Text style={{ fontSize: 44, fontWeight: "bold", color: TEXT }}>
+            <Text style={{ fontSize: 48, fontWeight: "bold", color: TEXT, letterSpacing: -1 }}>
               {speedKmh}
               <Text style={{ fontSize: 15, color: MUTED }}> km/h</Text>
             </Text>
@@ -2133,8 +2543,28 @@ export function UndergroundApp(): React.ReactElement {
                 }}
               />
             </View>
-            <Text style={{ fontSize: 11, color: MUTED, marginTop: 3 }}>
-              NITRO {playerVehicle.nitroActive ? "BOOST" : ""}
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "bold",
+                letterSpacing: 1.5,
+                color: playerVehicle.nitroActive ? PINK : MUTED,
+                marginTop: 4,
+              }}
+            >
+              NITRO{" "}
+              {Math.round(
+                (playerVehicle.nitro /
+                  Math.max(
+                    0.1,
+                    applyUpgrades(
+                      carById(career.currentCar),
+                      setupFor(career, career.currentCar),
+                    ).nitroCapacity,
+                  )) *
+                  100,
+              )}
+              %{playerVehicle.nitroActive ? " · BOOST" : ""}
             </Text>
           </View>
           {/* Touch controls (hidden once keyboard/pad seen) */}
@@ -2387,14 +2817,30 @@ export function UndergroundApp(): React.ReactElement {
           ) : null}
           <Text style={{ fontSize: 12, color: MUTED }}>
             {(() => {
-              const road = nearestHartfordRoad(hartford.vehicle.x, hartford.vehicle.z);
+              const road = nearestHartfordRoad(
+                hartford.vehicle.x,
+                hartford.vehicle.z,
+                hartford.vehicle.y - 0.42,
+              );
               const near = nearestHartfordLandmark(hartford.vehicle.x, hartford.vehicle.z);
+              const roadLabel = road.name
+                ? road.name
+                : road.ref
+                  ? road.ref.replace(/^(I|US|CT) /, "$1-").split(";")[0]
+                  : "";
+              const biz = nearestHartfordBusiness(hartford.vehicle.x, hartford.vehicle.z);
               return (
-                (road.name ? `${road.name} · ` : "") +
+                (roadLabel
+                  ? `${roadLabel}${road.elevated ? " (elevated)" : ""} · `
+                  : "") +
                 (hudDebug
                   ? `elev ${(hartford.vehicle.y - 0.42).toFixed(0)} m`
                   : "") +
-                (near ? ` · ${near.landmark.n} ${Math.round(near.dist)} m` : "")
+                (biz && biz.dist < 70
+                  ? ` · ${biz.business.n} ${Math.round(biz.dist)} m`
+                  : near
+                    ? ` · ${near.landmark.n} ${Math.round(near.dist)} m`
+                    : "")
               );
             })()}
           </Text>
@@ -2422,7 +2868,7 @@ export function UndergroundApp(): React.ReactElement {
           <Text style={{ fontSize: 9, color: MUTED, marginTop: 4 }}>
             {hudDebug
               ? HARTFORD_ATTRIBUTION + " County: " + COUNTY_ATTRIBUTION
-              : "© OpenStreetMap contributors (ODbL) · SRTM"}
+              : "© OpenStreetMap contributors (ODbL) · USGS NED"}
           </Text>
         </View>
       ) : null}
@@ -2531,23 +2977,34 @@ export function UndergroundApp(): React.ReactElement {
                 "Keyboard: WASD/arrows drive, Space handbrake, Shift nitro, " +
                 "E interact/shift up, Q shift down, R reset, C camera, P/Esc pause, M mute, " +
                 "Tab debug HUD (adapter/present/perf/streaming lines). " +
-                "N / D-pad Down toggles race guidance (road chevrons, checkpoint beacon, minimap route, wrong-way warning).\n\n" +
+                "N / D-pad Down toggles race guidance (road chevrons, checkpoint beacon, radar route, wrong-way warning). " +
+                "Radar minimap: circular, heading-up, real roads (I-84/I-91 highlighted at county zoom); " +
+                "Z / D-pad Up / tap radar cycles street-city-county-region zoom, B / right-stick click toggles north-up.\n\n" +
                 "Drift: handbrake + steer at speed, counter-steer to hold it. " +
                 "Drifting and near misses refill nitro. Ramps in the east plaza launch you.\n\n" +
                 "Honest limits: AI uses mild rubber-banding (±8% pace by gap). " +
                 "LAN is same-network only (no NAT traversal/matchmaking) and versus " +
                 "contact is ghost (no collision with the rival). Engine sound is " +
-                "RPM bands, not continuous pitch, and audiod is single-channel so " +
-                "effects briefly interrupt the engine/music loop. Wet reflections are " +
+                "synthesized RPM bands (load + throttle-lift coast variants), not " +
+                "continuous pitch, and audiod is single-channel so effects briefly " +
+                "interrupt the engine/ambience bed. Volume and mute live in Career. " +
+                "Wet reflections are " +
                 "streak/env approximations (not planar mirrors); turn Wet night realism " +
                 "off in Career if the frame rate suffers.\n\n" +
                 "Hartford: real downtown roads/buildings/landmarks from " +
-                "OpenStreetMap + smoothed SRTM elevation (© OpenStreetMap contributors, " +
+                "OpenStreetMap + USGS NED bare-earth elevation (© OpenStreetMap contributors, " +
                 "ODbL). Most building heights are estimates (only 94/1142 are " +
                 "OSM-tagged); Capitol dome/Memorial Arch are simple silhouettes " +
-                "at the real spots; bridge decks are +7 m approximations. " +
+                "at the real spots; I-84/I-91 decks are layer-derived " +
+                "(~7 m/layer, drivable viaduct + ramps, guardrails). " +
+                "Business/guide signs use real OSM names/destinations as " +
+                "plain text (no logos). Hartford County: inner towns have " +
+                "residential streets + building massing; outer towns are " +
+                "roads/places only (outer tier), flat ground outside " +
+                "downtown. Ray tracing is built in the engine but off by " +
+                "default and unproven until RTX hardware. " +
                 "Cone/barrier physics props are TS rigid bodies — the daemon " +
-                "has no physics verb yet. Map edge is downtown + Colt; " +
+                "has no physics verb yet. " +
                 "streaming cells load/unload around you (stats in the HUD)."
               }
             </Text>
@@ -2645,10 +3102,6 @@ export function UndergroundApp(): React.ReactElement {
       )}
     </View>
   );
-}
-
-function roadLineMinimap(i: number): number {
-  return -266 + i * 76;
 }
 
 function GarageStats({ career }: { career: Career }): React.ReactElement {

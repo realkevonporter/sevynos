@@ -94,4 +94,10 @@
 # black-crush grade fix, paint clearcoat, 12-light arrays;
 # engine PR #34 CI green). Digest validated reproducing
 # v0.26.1 exactly (codeload extracted tree).
-f46307bd319395d5405a2039be17acf6f9949a7c cab375173e936e2b77aad1e10bf7d1278566a4582c8227c36d2d4342f5845133
+# Bumped 2026-12-30 to v0.28.0 (6cbc1311, Underground 8-wave
+# overhaul: deck physics, polygon collision, business signs,
+# engine voice, graphics realism, ray tracing default-off /
+# RT-unproven until RTX; engine PR #35 CI green test +
+# license-scan). Digest validated reproducing v0.27.0 exactly
+# (codeload extracted tree).
+6cbc1311a278dcc58f3593e9829bd2d42365a935 0084d94282bf2e2d16ef7b4501cff489d5bae5c5630773e69498c74879d49451

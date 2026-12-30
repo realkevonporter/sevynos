@@ -1,0 +1,284 @@
+{
+ "city": "hartford-county",
+ "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0.",
+ "license": "https://opendatacommons.org/licenses/odbl/1-0/",
+ "missingTownBoundaries": [],
+ "counts": {
+  "roads": 14348,
+  "roadPoints": 42131,
+  "buildings": 108580,
+  "places": 66,
+  "towns": 29,
+  "boundaryPoints": 106
+ },
+ "roadsByClass": {
+  "motorway": 2419,
+  "trunk": 908,
+  "primary": 1372,
+  "secondary": 3130,
+  "tertiary": 1884,
+  "residential": 4554,
+  "unclassified": 81
+ },
+ "buildingHeightSources": {
+  "tag": 232,
+  "levels": 202,
+  "estimated": 108146
+ },
+ "towns": [
+  {
+   "n": "Avon",
+   "tier": "outer",
+   "roads": 107,
+   "roadKm": 67.4,
+   "buildings": 0
+  },
+  {
+   "n": "Berlin",
+   "tier": "outer",
+   "roads": 301,
+   "roadKm": 105.0,
+   "buildings": 0
+  },
+  {
+   "n": "Bloomfield",
+   "tier": "inner",
+   "roads": 809,
+   "roadKm": 253.7,
+   "buildings": 8485
+  },
+  {
+   "n": "Bristol",
+   "tier": "outer",
+   "roads": 323,
+   "roadKm": 106.6,
+   "buildings": 0
+  },
+  {
+   "n": "Burlington",
+   "tier": "outer",
+   "roads": 52,
+   "roadKm": 39.0,
+   "buildings": 0
+  },
+  {
+   "n": "Canton",
+   "tier": "outer",
+   "roads": 101,
+   "roadKm": 42.3,
+   "buildings": 0
+  },
+  {
+   "n": "East Granby",
+   "tier": "outer",
+   "roads": 110,
+   "roadKm": 46.3,
+   "buildings": 0
+  },
+  {
+   "n": "East Hartford",
+   "tier": "inner",
+   "roads": 1480,
+   "roadKm": 364.4,
+   "buildings": 17002
+  },
+  {
+   "n": "East Windsor",
+   "tier": "outer",
+   "roads": 167,
+   "roadKm": 64.4,
+   "buildings": 0
+  },
+  {
+   "n": "Enfield",
+   "tier": "outer",
+   "roads": 390,
+   "roadKm": 138.3,
+   "buildings": 0
+  },
+  {
+   "n": "Farmington",
+   "tier": "outer",
+   "roads": 364,
+   "roadKm": 118.0,
+   "buildings": 0
+  },
+  {
+   "n": "Glastonbury",
+   "tier": "outer",
+   "roads": 365,
+   "roadKm": 132.6,
+   "buildings": 0
+  },
+  {
+   "n": "Granby",
+   "tier": "outer",
+   "roads": 126,
+   "roadKm": 58.7,
+   "buildings": 0
+  },
+  {
+   "n": "Hartford",
+   "tier": "inner",
+   "roads": 2198,
+   "roadKm": 443.5,
+   "buildings": 24234
+  },
+  {
+   "n": "Hartland",
+   "tier": "outer",
+   "roads": 24,
+   "roadKm": 36.7,
+   "buildings": 0
+  },
+  {
+   "n": "Manchester",
+   "tier": "outer",
+   "roads": 701,
+   "roadKm": 207.2,
+   "buildings": 0
+  },
+  {
+   "n": "Marlborough",
+   "tier": "outer",
+   "roads": 65,
+   "roadKm": 44.5,
+   "buildings": 0
+  },
+  {
+   "n": "New Britain",
+   "tier": "outer",
+   "roads": 598,
+   "roadKm": 138.0,
+   "buildings": 0
+  },
+  {
+   "n": "Newington",
+   "tier": "inner",
+   "roads": 769,
+   "roadKm": 225.7,
+   "buildings": 10684
+  },
+  {
+   "n": "Plainville",
+   "tier": "outer",
+   "roads": 221,
+   "roadKm": 58.8,
+   "buildings": 0
+  },
+  {
+   "n": "Rocky Hill",
+   "tier": "outer",
+   "roads": 168,
+   "roadKm": 69.0,
+   "buildings": 0
+  },
+  {
+   "n": "Simsbury",
+   "tier": "outer",
+   "roads": 170,
+   "roadKm": 82.4,
+   "buildings": 0
+  },
+  {
+   "n": "South Windsor",
+   "tier": "outer",
+   "roads": 301,
+   "roadKm": 114.2,
+   "buildings": 0
+  },
+  {
+   "n": "Southington",
+   "tier": "outer",
+   "roads": 318,
+   "roadKm": 154.5,
+   "buildings": 0
+  },
+  {
+   "n": "Suffield",
+   "tier": "outer",
+   "roads": 93,
+   "roadKm": 62.1,
+   "buildings": 0
+  },
+  {
+   "n": "West Hartford",
+   "tier": "inner",
+   "roads": 1482,
+   "roadKm": 415.3,
+   "buildings": 23727
+  },
+  {
+   "n": "Wethersfield",
+   "tier": "inner",
+   "roads": 832,
+   "roadKm": 231.1,
+   "buildings": 12095
+  },
+  {
+   "n": "Windsor",
+   "tier": "inner",
+   "roads": 1468,
+   "roadKm": 373.4,
+   "buildings": 12353
+  },
+  {
+   "n": "Windsor Locks",
+   "tier": "outer",
+   "roads": 190,
+   "roadKm": 48.0,
+   "buildings": 0
+  }
+ ],
+ "highways": [
+  {
+   "ref": "I 84",
+   "ways": 276,
+   "km": 104.1,
+   "checkpoints": 32
+  },
+  {
+   "ref": "I 91",
+   "ways": 321,
+   "km": 97.3,
+   "checkpoints": 31
+  },
+  {
+   "ref": "I 291",
+   "ways": 50,
+   "km": 17.7,
+   "checkpoints": 6
+  },
+  {
+   "ref": "CT 2",
+   "ways": 152,
+   "km": 65.6,
+   "checkpoints": 20
+  },
+  {
+   "ref": "US 5",
+   "ways": 406,
+   "km": 91.9,
+   "checkpoints": 35
+  },
+  {
+   "ref": "US 44",
+   "ways": 326,
+   "km": 51.5,
+   "checkpoints": 27
+  }
+ ],
+ "encodedBytes": {
+  "roads": 172118,
+  "buildings": 800907,
+  "boundary": 409
+ },
+ "tiers": {
+  "downtown": "Hartford clip [-1050,-1150,1600,1350]: full GLB cells (generate-hartford.py), unchanged",
+  "inner": "7 inner towns: every residential/unclassified street + building footprint massing (centroid/dims/height/class), instanced near the player",
+  "outer": "rest of county: motorway..tertiary roads + places + town/county boundaries; no residential streets, no buildings (honest tier, labelled in-game)"
+ },
+ "bundleBytes": {
+  "hartfordCountyJson": 1560695
+ }
+}

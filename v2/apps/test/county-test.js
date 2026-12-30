@@ -56,13 +56,30 @@ const {
   serializeDamage,
   deserializeDamage,
   landmarkRepReward,
+  COUNTY_TOWNS,
+  COUNTY_HIGHWAYS,
+  COUNTY_MAX_BUILDINGS,
+  COUNTY_MAX_RIBBONS,
+  countyBuildings,
+  countyBuildingsNear,
+  countyRaceRoute,
+  countyResidentEstimate,
+  countySpawn,
+  countyTownAt,
+  inHartfordCounty,
+  nearestCountyRoad,
 } = require(bundle);
 
 test("county data is real OSM county scale with ODbL attribution", () => {
   assert.match(COUNTY_ATTRIBUTION, /OpenStreetMap/);
   assert.match(COUNTY_ATTRIBUTION, /ODbL/);
   assert.ok(COUNTY_COUNTS.roads > 10000, "roads " + COUNTY_COUNTS.roads);
-  assert.ok(COUNTY_PLACES.length >= 100);
+  // Wave 3: clipped to the real county polygon (the old bbox
+  // layer counted out-of-county places/roads). 66 real
+  // city/town/village/suburb place nodes inside the county.
+  assert.ok(COUNTY_PLACES.length >= 60, "places " + COUNTY_PLACES.length);
+  assert.equal(COUNTY_COUNTS.towns, 29);
+  assert.ok(COUNTY_COUNTS.buildings > 100000);
   const roads = countyRoads();
   assert.equal(roads.length, COUNTY_COUNTS.roads);
   assert.ok(
@@ -79,7 +96,7 @@ test("lane graph, cells and signals build from county roads", () => {
   const graph = laneGraph();
   assert.ok(graph.nodes.length > 10000);
   assert.ok(graph.edges.length > 20000);
-  assert.ok(graph.cells.size > 1500);
+  assert.ok(graph.cells.size > 1400, "cells " + graph.cells.size);
   const signals = graph.nodes.filter((n) => n.signal);
   assert.ok(signals.length > 50, "signals " + signals.length);
   const near = edgesNear(graph, 0, 0, 900);
@@ -230,4 +247,81 @@ test("1.6.0 traffic/ped reactions + damage persistence + contract kinds", () => 
   const hot = { ...offers[0], kind: "hot" };
   assert.ok(completeContract(hot, 10, { wantedLevel: 2 }).reward >
             completeContract(hot, 10, { wantedLevel: 0 }).reward);
+});
+
+test("wave3: county boundary + 29 towns, inner tier honest", () => {
+  assert.equal(COUNTY_TOWNS.length, 29);
+  const inner = COUNTY_TOWNS.filter((t) => t.tier === "inner").map((t) => t.n);
+  assert.deepEqual(inner.sort(), [
+    "Bloomfield", "East Hartford", "Hartford", "Newington",
+    "West Hartford", "Wethersfield", "Windsor",
+  ]);
+  for (const t of COUNTY_TOWNS) {
+    assert.ok(t.roads > 0 && t.roadKm > 0, t.n + " roads");
+    if (t.tier === "inner") assert.ok(t.buildings > 5000, t.n);
+    else assert.ok(t.buildings < 100, t.n + " outer buildings " + t.buildings);
+  }
+  assert.equal(countyTownAt(0, 0).n, "Hartford");
+  assert.ok(inHartfordCounty(0, 0));
+  // New Haven direction is outside the county polygon.
+  assert.equal(inHartfordCounty(0, 45000), false);
+  assert.equal(countyTownAt(0, 45000), null);
+  // No out-of-county place names from the old bbox layer.
+  assert.ok(!COUNTY_PLACES.some((p) => p.n === "Meriden"));
+  assert.ok(!COUNTY_PLACES.some((p) => p.n === "Wallingford"));
+});
+
+test("wave3: highways I-84/I-91/I-291/Route 2/5/44 present with race checkpoints", () => {
+  for (const ref of ["I 84", "I 91", "I 291", "CT 2", "US 5", "US 44"]) {
+    const h = countyRaceRoute(ref);
+    assert.ok(h, ref);
+    assert.ok(h.km > 10, ref + " km " + h.km);
+    assert.ok(h.checkpoints.length >= 3, ref + " checkpoints");
+    for (const [x, z] of h.checkpoints) {
+      assert.ok(Number.isFinite(x) && Number.isFinite(z));
+    }
+  }
+  assert.equal(COUNTY_HIGHWAYS.length, 6);
+});
+
+test("wave3: suburb streets + buildings stream within caps", () => {
+  const graph = laneGraph();
+  const store = countyBuildings();
+  assert.equal(store.count, COUNTY_COUNTS.buildings);
+  for (const name of ["West Hartford", "East Hartford", "Wethersfield",
+                      "Windsor", "Bloomfield", "Newington"]) {
+    const spawn = countySpawn(graph, name);
+    assert.ok(spawn, name);
+    assert.equal(countyTownAt(spawn.x, spawn.z).n, name);
+    const buildings = countyBuildingsNear(spawn.x, spawn.z);
+    assert.ok(buildings.length > 50, name + " buildings " + buildings.length);
+    assert.ok(buildings.length <= COUNTY_MAX_BUILDINGS);
+    for (const b of buildings.slice(0, 20)) {
+      assert.ok(b.w >= 3 && b.d >= 3 && b.h >= 2 && b.h <= 120);
+    }
+    const resident = countyResidentEstimate(graph, spawn.x, spawn.z);
+    assert.ok(resident.ribbons <= COUNTY_MAX_RIBBONS, name);
+    assert.ok(resident.buildings <= COUNTY_MAX_BUILDINGS, name);
+    assert.ok(resident.instanceBytes < 1024 * 1024, name + " resident bytes");
+    // Residential streets exist in the lane graph here.
+    const near = edgesNear(graph, spawn.x, spawn.z, 900);
+    assert.ok(near.some((e) => e.cls === "residential"), name + " residential");
+  }
+  // Outer town: roads + spawn work, no building massing (tier).
+  const enfield = countySpawn(graph, "Enfield");
+  assert.ok(enfield);
+  assert.equal(countyBuildingsNear(enfield.x, enfield.z).length, 0);
+});
+
+test("wave3: suburb traffic/peds + reset snap stay in town", () => {
+  const graph = laneGraph();
+  const spawn = countySpawn(graph, "West Hartford");
+  const sim = newCountySim();
+  const player = { x: spawn.x, z: spawn.z, speed: 0, heading: 0 };
+  for (let i = 0; i < 240; i++) stepCountySim(sim, graph, player, 1 / 30);
+  assert.ok(sim.traffic.length >= 8, "traffic " + sim.traffic.length);
+  assert.ok(sim.pedestrians.length >= 8, "peds " + sim.pedestrians.length);
+  const road = nearestCountyRoad(graph, spawn.x + 40, spawn.z - 30);
+  assert.ok(road && road.dist < 120, "reset snap " + (road && road.dist));
+  assert.notEqual(road.cls, "motorway");
 });

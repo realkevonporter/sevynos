@@ -488,10 +488,21 @@ export function guidanceInstances(opts: {
   });
 
   // --- Checkpoint arch + beacon. ---
+  // Arch centre snapped to the road centreline (city grid:
+  // first line -266, pitch 76 — mirror of engine city.rs):
+  // gates sit in a lane, and an arch centred there stands
+  // one leg in the opposite driving lane. The arch is a
+  // guidance hologram (no collider); legs at the curbs.
+  const snapLine = (v: number): number =>
+    -266 + Math.max(0, Math.min(7, Math.round((v + 266) / 76))) * 76;
+  const archX =
+    Math.abs(Math.sin(target.heading)) < 0.5 ? snapLine(target.x) : target.x;
+  const archZ =
+    Math.abs(Math.sin(target.heading)) < 0.5 ? target.z : snapLine(target.z);
   const breathe = 0.85 + 0.15 * Math.sin(opts.pulse * 4);
   out.push({
     model: model("arch.glb"),
-    pos: [target.x, 0, target.z],
+    pos: [archX, 0, archZ],
     rotY: target.heading,
     neon: [blue[0] * breathe, blue[1] * breathe, blue[2] * breathe],
     castShadow: false,
@@ -522,7 +533,7 @@ export function guidanceInstances(opts: {
   for (const side of [-7.58, 7.58]) {
     out.push({
       model: model("glow-cone.glb"),
-      pos: [target.x + rx * side, 0, target.z + rz * side],
+      pos: [archX + rx * side, 0, archZ + rz * side],
       rotY: target.heading,
       rotX: -Math.PI / 2,
       scale3: [0.3, 0.3, 0.75],

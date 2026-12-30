@@ -47,6 +47,11 @@ export interface WorldVegetation {
 export interface WorldCrowd {
   pedestrians?: number;
   vehicles?: number;
+  /** Daemon vegetation on/off (default on). Underground
+   * passes false: daemon trees are procedural solids with
+   * no collision channel back to the JS sim, so the car
+   * drove through them; collidable trees come from the
+   * Hartford cook / city planters instead. */
   seed?: number;
   area?: number;
   center?: [number, number];
@@ -200,10 +205,16 @@ export function undergroundWorld(opts: {
   timeHours?: number;
   pedestrians?: number;
   vehicles?: number;
+  /** Daemon vegetation on/off (default on). Underground
+   * passes false: daemon trees are procedural solids with
+   * no collision channel back to the JS sim, so the car
+   * drove through them; collidable trees come from the
+   * Hartford cook / city planters instead. */
   /** Synced actors (v0.16). The protocol has no vehicle
    * actor kind yet, so Underground passes none — drawing a
    * character capsule at the car would be wrong. */
   actors?: WorldActor[];
+  vegetation?: boolean;
 }): WorldRequest {
   // Quantize the world center to a 25 m grid: the daemon's
   // v0.20 expansion cache keys on terrain/vegetation center,
@@ -251,17 +262,21 @@ export function undergroundWorld(opts: {
       dayOfYear: 200,
       driveLights: true,
     },
-    vegetation: {
-      density: 0.02,
-      seed: 3,
-      maxInstances: 800,
-      windSpeed: 3,
-      // Flat city ground: seat trees at y=0, not on the
-      // analytic terrain hills (floating trees, GF65).
-      groundY: 0,
-      center,
-      size: 400,
-    },
+    ...(opts.vegetation === false
+      ? {}
+      : {
+          vegetation: {
+            density: 0.02,
+            seed: 3,
+            maxInstances: 800,
+            windSpeed: 3,
+            // Flat city ground: seat trees at y=0, not on the
+            // analytic terrain hills (floating trees, GF65).
+            groundY: 0,
+            center,
+            size: 400,
+          },
+        }),
     crowd: {
       pedestrians: opts.pedestrians ?? 40,
       vehicles: opts.vehicles ?? 12,

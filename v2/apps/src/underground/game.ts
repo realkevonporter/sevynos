@@ -20,6 +20,7 @@ import {
   cityCollisionBoxes,
   cityGroundHeight,
   collideVehicleAabbs,
+  collideVehiclePolygons,
   collideVehicles,
   dragRoute,
   driftRoute,
@@ -36,13 +37,17 @@ import {
   vehicleLocalVelocity,
   vehicleRight,
   vehicleSpeed,
+  ENGINE_BAND_RPMS,
+  engineSoundName,
   type Camera3d,
+  type CollisionPolygon,
   type Checkpoint,
   type City,
   type MeshInstance,
   type Quad,
   type RenderQuality,
   type SceneLights,
+  type SoundName,
   type SpotLight,
   type Vehicle,
   type VehicleInput,
@@ -51,12 +56,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.12.0";
+export const GAME_VERSION = "1.13.0";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.27.0";
+export const ENGINE_VERSION = "0.28.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -292,6 +297,12 @@ export interface Career {
   bestDrift: number;
   manualShift: boolean;
   muted: boolean;
+  /** Master game volume 0..1 (wave 5). Applied to audiod on
+   * start/change and restored on exit; default 0.7 — the old
+   * build inherited whatever level Music left the daemon at,
+   * with no in-game control but mute. Optional in old saves;
+   * deserialize fills/sanitizes. */
+  volume: number;
   /** Realism quality: 0 dry/fast (render tier 0), 1 wet night
    * (tier 1, GF65-class default), 2 wet night high (tier 2). */
   wetQuality: number;
@@ -390,6 +401,7 @@ export function newCareer(): Career {
     bestDrift: 0,
     manualShift: false,
     muted: false,
+    volume: DEFAULT_VOLUME,
     wetQuality: 1,
     adaptiveProfile: null,
     contractsDone: 0,
@@ -402,6 +414,93 @@ export function newCareer(): Career {
     interiorsVisited: [],
     landmarksVisited: [],
     adaptiveKnobs: defaultAdaptiveKnobs(),
+  };
+}
+
+export const DEFAULT_VOLUME = 0.7;
+export const VOLUME_STEPS = [0, 0.25, 0.5, 0.7, 0.85, 1];
+
+/** Sanitize a saved volume: missing/invalid -> default. */
+export function sanitizeVolume(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_VOLUME;
+  return Math.max(0, Math.min(1, raw));
+}
+
+/** Next volume step up (wraps from max back to 0). */
+export function cycleVolume(volume: number): number {
+  const current = sanitizeVolume(volume);
+  for (const step of VOLUME_STEPS) {
+    if (step > current + 0.001) return step;
+  }
+  return VOLUME_STEPS[0];
+}
+
+// ------------------------------------------------------------------
+// Engine audio bed (wave 5): pick the RPM band + load/coast
+// variant to play on audiod's single channel. Pure so the
+// hysteresis/dwell rules are unit-tested; UndergroundApp owns
+// the actual playback. Bands are the engine's 8 centers
+// (ENGINE_BAND_RPMS); coast is throttle lift / engine braking.
+// ------------------------------------------------------------------
+
+export interface EngineBedState {
+  /** Index into ENGINE_BAND_RPMS. */
+  band: number;
+  coast: boolean;
+  /** Game time of the last band/coast switch. */
+  switchedAt: number;
+}
+
+/** Nearest band index for an rpm (geometric midpoints). */
+export function nearestEngineBand(rpm: number): number {
+  let best = 0;
+  for (let i = 1; i < ENGINE_BAND_RPMS.length; i++) {
+    const midpoint = Math.sqrt(ENGINE_BAND_RPMS[i - 1] * ENGINE_BAND_RPMS[i]);
+    if (rpm >= midpoint) best = i;
+  }
+  return best;
+}
+
+export function pickEngineBed(
+  rpm: number,
+  throttle: number,
+  prev: EngineBedState | null,
+  now: number,
+): { sound: SoundName; state: EngineBedState; switched: boolean } {
+  const targetBand = nearestEngineBand(rpm);
+  if (!prev) {
+    const coast = throttle < 0.16;
+    return {
+      sound: engineSoundName(ENGINE_BAND_RPMS[targetBand], coast),
+      state: { band: targetBand, coast, switchedAt: now },
+      switched: true,
+    };
+  }
+  let { band, coast } = prev;
+  // Band hysteresis: crossing a midpoint by <5% is not a switch
+  // (rpm hovering on a boundary must not chatter the player),
+  // and switches dwell at least 0.35 s. A jump of 2+ bands
+  // (gear shift / reset) switches immediately.
+  if (targetBand !== band && now - prev.switchedAt >= 0.35) {
+    const lo = Math.min(band, targetBand);
+    const midpoint = Math.sqrt(ENGINE_BAND_RPMS[lo] * ENGINE_BAND_RPMS[lo + 1]);
+    const clear =
+      Math.abs(targetBand - band) >= 2 ||
+      (targetBand > band ? rpm > midpoint * 1.05 : rpm < midpoint / 1.05);
+    if (clear) band = targetBand;
+  }
+  // Load/coast hysteresis on throttle: lift below 0.16, back
+  // on power above 0.38, dwell 0.3 s so a feathered throttle
+  // does not flap the intake layer.
+  if (now - prev.switchedAt >= 0.3) {
+    if (!coast && throttle < 0.16) coast = true;
+    else if (coast && throttle > 0.38) coast = false;
+  }
+  const switched = band !== prev.band || coast !== prev.coast;
+  return {
+    sound: engineSoundName(ENGINE_BAND_RPMS[band], coast),
+    state: { band, coast, switchedAt: switched ? now : prev.switchedAt },
+    switched,
   };
 }
 
@@ -465,6 +564,8 @@ export function deserializeCareer(encoded: string): Career | null {
     const parsed = JSON.parse(binary) as Career;
     if (parsed.version !== 1 || typeof parsed.cash !== "number") return null;
     const career = { ...newCareer(), ...parsed };
+    career.volume = sanitizeVolume(parsed.volume);
+    career.muted = parsed.muted === true;
     career.adaptiveKnobs = sanitizeAdaptiveKnobs(parsed.adaptiveKnobs);
     career.damageByCar = {};
     if (parsed.damageByCar && typeof parsed.damageByCar === "object") {
@@ -1626,6 +1727,43 @@ export interface StepEvents {
   finished: boolean;
 }
 
+/** One fixed step with collision, subdivided so a fast car
+ * never travels more than ~0.4 m between collision resolves:
+ * at top speed a single 1/60 step is ~1.25 m, enough to jump
+ * clean over a pole/cone collider (tunnelling read as
+ * drive-through) or bury the nose in a facade before the
+ * push-out. Boxes = buildings/perimeter/parked; polygons =
+ * props, storefronts, arch legs, real footprints. */
+export function stepAndCollide(
+  vehicle: Vehicle,
+  spec: VehicleSpec,
+  input: VehicleInput,
+  ground: (x: number, z: number) => number,
+  step: number,
+  boxesNear: (x: number, z: number) => [number, number, number, number][],
+  polysNear: (x: number, z: number) => CollisionPolygon[] = () => [],
+): { strength: number; normal: [number, number] } {
+  const speed = Math.hypot(vehicle.vx, vehicle.vz);
+  const sub = Math.max(1, Math.min(4, Math.ceil((speed * step) / 0.4)));
+  let strongest = { strength: 0, normal: [0, 0] as [number, number] };
+  for (let i = 0; i < sub; i++) {
+    stepVehicle(vehicle, spec, input, ground, step / sub);
+    const hitBox = collideVehicleAabbs(
+      vehicle,
+      spec,
+      boxesNear(vehicle.x, vehicle.z),
+    );
+    const hitPoly = collideVehiclePolygons(
+      vehicle,
+      spec,
+      polysNear(vehicle.x, vehicle.z),
+    );
+    if (hitBox.strength > strongest.strength) strongest = hitBox;
+    if (hitPoly.strength > strongest.strength) strongest = hitPoly;
+  }
+  return strongest;
+}
+
 /** Advance the race by real dt (fixed-step accumulator inside).
  * `boxesNear(x,z)` supplies collision boxes from the caller's
  * spatial index. */
@@ -1635,6 +1773,7 @@ export function stepRace(
   playerInput: VehicleInput,
   dt: number,
   boxesNear: (x: number, z: number) => [number, number, number, number][],
+  polysNear: (x: number, z: number) => CollisionPolygon[] = () => [],
 ): StepEvents {
   const events: StepEvents = {
     impact: 0,
@@ -1702,11 +1841,14 @@ export function stepRace(
       const input = racer.isPlayer
         ? playerInput
         : aiInput(state, racer, playerProgress, racerProgress(state, racer));
-      stepVehicle(racer.vehicle, racer.spec, input, ground, step);
-      const hit = collideVehicleAabbs(
+      const hit = stepAndCollide(
         racer.vehicle,
         racer.spec,
-        boxesNear(racer.vehicle.x, racer.vehicle.z),
+        input,
+        ground,
+        step,
+        boxesNear,
+        polysNear,
       );
       if (racer.isPlayer && hit.strength > events.impact) events.impact = hit.strength;
       // Checkpoint progress.
@@ -1755,8 +1897,7 @@ export function stepRace(
     const obstacles = state.racers.map((r) => r.vehicle);
     for (const car of state.traffic) {
       const input = trafficInput(state, car, obstacles);
-      stepVehicle(car.vehicle, car.spec, input, ground, step);
-      collideVehicleAabbs(car.vehicle, car.spec, boxesNear(car.vehicle.x, car.vehicle.z));
+      stepAndCollide(car.vehicle, car.spec, input, ground, step, boxesNear, polysNear);
       car.honkCooldown = Math.max(0, car.honkCooldown - step);
       const hit = collideVehicles(player.vehicle, player.spec, car.vehicle, car.spec);
       if (hit.strength > events.impact) events.impact = hit.strength;
@@ -1891,6 +2032,7 @@ export function stepRoam(
   input: VehicleInput,
   dt: number,
   boxesNear: (x: number, z: number) => [number, number, number, number][],
+  polysNear: (x: number, z: number) => CollisionPolygon[] = () => [],
 ): { impact: number; nearMiss: boolean; horn: boolean; shard: number } {
   const out = { impact: 0, nearMiss: false, horn: false, shard: -1 };
   state.accumulator = Math.min(state.accumulator + dt, 0.12);
@@ -1898,17 +2040,19 @@ export function stepRoam(
   const fakeRace = { rngState: state.rngState } as RaceState;
   while (state.accumulator >= VEHICLE_FIXED_DT) {
     state.accumulator -= VEHICLE_FIXED_DT;
-    stepVehicle(state.vehicle, state.spec, input, ground, VEHICLE_FIXED_DT);
-    const hit = collideVehicleAabbs(
+    const hit = stepAndCollide(
       state.vehicle,
       state.spec,
-      boxesNear(state.vehicle.x, state.vehicle.z),
+      input,
+      ground,
+      VEHICLE_FIXED_DT,
+      boxesNear,
+      polysNear,
     );
     out.impact = Math.max(out.impact, hit.strength);
     for (const car of state.traffic) {
       const tInput = trafficInput(fakeRace, car, [state.vehicle]);
-      stepVehicle(car.vehicle, car.spec, tInput, ground, VEHICLE_FIXED_DT);
-      collideVehicleAabbs(car.vehicle, car.spec, boxesNear(car.vehicle.x, car.vehicle.z));
+      stepAndCollide(car.vehicle, car.spec, tInput, ground, VEHICLE_FIXED_DT, boxesNear, polysNear);
       car.honkCooldown = Math.max(0, car.honkCooldown - VEHICLE_FIXED_DT);
       const contact = collideVehicles(state.vehicle, state.spec, car.vehicle, car.spec);
       out.impact = Math.max(out.impact, contact.strength);
@@ -1955,12 +2099,17 @@ export function resetToRoad(vehicle: Vehicle): void {
 
 export class BoxIndex {
   private cells = new Map<string, [number, number, number, number][]>();
-  constructor(boxes: [number, number, number, number][]) {
+  private cellSize: number;
+  constructor(
+    boxes: [number, number, number, number][],
+    cellSize: number = CITY_PITCH,
+  ) {
+    this.cellSize = cellSize;
     for (const box of boxes) {
-      const x0 = Math.floor(box[0] / CITY_PITCH);
-      const x1 = Math.floor(box[2] / CITY_PITCH);
-      const z0 = Math.floor(box[1] / CITY_PITCH);
-      const z1 = Math.floor(box[3] / CITY_PITCH);
+      const x0 = Math.floor(box[0] / cellSize);
+      const x1 = Math.floor(box[2] / cellSize);
+      const z0 = Math.floor(box[1] / cellSize);
+      const z1 = Math.floor(box[3] / cellSize);
       for (let cx = x0; cx <= x1; cx++) {
         for (let cz = z0; cz <= z1; cz++) {
           const key = cx + "," + cz;
@@ -1972,17 +2121,114 @@ export class BoxIndex {
     }
   }
   near(x: number, z: number): [number, number, number, number][] {
-    const cx = Math.floor(x / CITY_PITCH);
-    const cz = Math.floor(z / CITY_PITCH);
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    // A box spanning several cells is stored in each; dedupe
+    // so it resolves once per step, not once per cell.
+    const seen = new Set<[number, number, number, number]>();
     const out: [number, number, number, number][] = [];
     for (let dx = -1; dx <= 1; dx++) {
       for (let dz = -1; dz <= 1; dz++) {
         const list = this.cells.get(cx + dx + "," + (cz + dz));
-        if (list) out.push(...list);
+        if (!list) continue;
+        for (const box of list) {
+          if (seen.has(box)) continue;
+          seen.add(box);
+          out.push(box);
+        }
       }
     }
     return out;
   }
+}
+
+/** Spatial index for footprint polygons (props, storefronts,
+ * arch legs, Hartford buildings/parked/cook props). Same
+ * cell discipline as BoxIndex; cell size is the caller's
+ * density knob (city props are sparse, Hartford is not). */
+export class PolygonIndex {
+  private cells = new Map<string, CollisionPolygon[]>();
+  private cellSize: number;
+  constructor(polys: readonly CollisionPolygon[], cellSize: number = 48) {
+    this.cellSize = cellSize;
+    for (const poly of polys) {
+      if (poly.length < 3) continue;
+      let minX = Infinity;
+      let minZ = Infinity;
+      let maxX = -Infinity;
+      let maxZ = -Infinity;
+      for (const [px, pz] of poly) {
+        minX = Math.min(minX, px);
+        minZ = Math.min(minZ, pz);
+        maxX = Math.max(maxX, px);
+        maxZ = Math.max(maxZ, pz);
+      }
+      const x0 = Math.floor(minX / cellSize);
+      const x1 = Math.floor(maxX / cellSize);
+      const z0 = Math.floor(minZ / cellSize);
+      const z1 = Math.floor(maxZ / cellSize);
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const key = cx + "," + cz;
+          const list = this.cells.get(key) ?? [];
+          list.push(poly);
+          this.cells.set(key, list);
+        }
+      }
+    }
+  }
+  near(x: number, z: number): CollisionPolygon[] {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    const seen = new Set<CollisionPolygon>();
+    const out: CollisionPolygon[] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.cells.get(cx + dx + "," + (cz + dz));
+        if (!list) continue;
+        for (const poly of list) {
+          if (seen.has(poly)) continue;
+          seen.add(poly);
+          out.push(poly);
+        }
+      }
+    }
+    return out;
+  }
+}
+
+/** Rotated-rectangle footprint polygon. `heading` follows the
+ * vehicle convention (forward = (sin, cos)); halfX is across,
+ * halfZ along. Local offsets (dx across, dz along) place
+ * sub-rects like arch/billboard legs. */
+export function rectPolygon(
+  x: number,
+  z: number,
+  heading: number,
+  halfX: number,
+  halfZ: number,
+  dx = 0,
+  dz = 0,
+): CollisionPolygon {
+  const fx = Math.sin(heading);
+  const fz = Math.cos(heading);
+  const rx = Math.cos(heading);
+  const rz = -Math.sin(heading);
+  const cx = x + rx * dx + fx * dz;
+  const cz = z + rz * dx + fz * dz;
+  const corners: [number, number][] = [];
+  for (const [sx, sz] of [
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, 1],
+  ] as const) {
+    corners.push([
+      cx + rx * halfX * sx + fx * halfZ * sz,
+      cz + rz * halfX * sx + fz * halfZ * sz,
+    ]);
+  }
+  return corners;
 }
 
 // ------------------------------------------------------------------
@@ -2073,6 +2319,287 @@ export function parkedCarCollisionBoxes(): [number, number, number, number][] {
       number,
     ];
   });
+}
+
+// ------------------------------------------------------------------
+// City street props: ONE placement list drives both the static
+// scene meshes and their collision polygons, so a visible prop
+// always collides and a collider always has a mesh (the old
+// split — props rendered here, colliders nowhere — let the car
+// drive through benches, bus stops, lamps and storefronts).
+// Half extents are the authored GLB ground footprints shrunk
+// ~5% so contact reads at the visible surface, never before it.
+// ------------------------------------------------------------------
+
+export interface CityProp {
+  model: string;
+  x: number;
+  y: number;
+  z: number;
+  rotY: number;
+  scale3?: [number, number, number];
+  /** Stream gate centre + radius at quality 0 / quality > 0. */
+  gateX: number;
+  gateZ: number;
+  radius: [number, number];
+  /** Collider rects in local space: [dx, dz, halfX, halfZ]
+   * (dx across, dz along the facing). Legs/posts are separate
+   * rects so the open span between them stays drivable. */
+  rects: [number, number, number, number][];
+}
+
+const PROP_HALF_EXTENTS: Record<string, [number, number]> = {
+  "bench.glb": [1.05, 0.36],
+  "planter.glb": [1.19, 0.55],
+  "hydrant.glb": [0.24, 0.24],
+  "bus-stop.glb": [2.38, 0.81],
+  "dumpster.glb": [1.12, 0.64],
+  "cone.glb": [0.21, 0.21],
+  "barrier.glb": [1.14, 0.27],
+};
+
+export function cityPropPlacements(city: City): CityProp[] {
+  const out: CityProp[] = [];
+  // Traffic lights at intersections (one mast per corner pair,
+  // alternating orientation). Pole at the origin; the mast arm
+  // is overhead and carries no collider.
+  for (let i = 0; i <= 7; i++) {
+    for (let j = 0; j <= 7; j++) {
+      const ix = roadLine(i);
+      const iz = roadLine(j);
+      const flip = (i + j) % 2 === 0;
+      out.push({
+        model: "traffic-light.glb",
+        x: ix + (flip ? 9.4 : -9.4),
+        y: 0.15,
+        z: iz + (flip ? -9.4 : 9.4),
+        rotY: flip ? Math.PI : 0,
+        gateX: ix,
+        gateZ: iz,
+        radius: [195, 195],
+        rects: [[0, 0, 0.25, 0.25]],
+      });
+    }
+  }
+  // Storefront module on the sign wall face (ground floor);
+  // seeded share of unsigned buildings too. The module
+  // protrudes ~1.7 m from its origin toward the street
+  // (local +z is outward on every wall), well past the
+  // building collider — it needs its own.
+  for (const b of city.buildings) {
+    const shopHash =
+      Math.abs(Math.sin(b.x * 39.7 + b.z * 17.3) * 43758.5453) % 1;
+    if (b.sign < 0 && shopHash >= 0.65) continue;
+    const spots: [number, number, number][] = [
+      [b.x, b.z - b.d / 2 - 0.4, Math.PI],
+      [b.x, b.z + b.d / 2 + 0.4, 0],
+      [b.x - b.w / 2 - 0.4, b.z, -Math.PI / 2],
+      [b.x + b.w / 2 + 0.4, b.z, Math.PI / 2],
+    ];
+    const [sx, sz, rot] = spots[b.signWall];
+    out.push({
+      model: "storefront.glb",
+      x: sx,
+      y: 0,
+      z: sz,
+      rotY: rot,
+      gateX: b.x,
+      gateZ: b.z,
+      radius: [110, 175],
+      rects: [[0, 0.5, 6.9, 1.15]],
+    });
+  }
+  // Sidewalk props on all four block edges + topiary planters
+  // at two block corners. Deterministic by block hash.
+  const propModels = Object.keys(PROP_HALF_EXTENTS);
+  for (let bz = 0; bz < 7; bz++) {
+    for (let bx = 0; bx < 7; bx++) {
+      const cx = roadLine(bx) + CITY_PITCH / 2;
+      const cz = roadLine(bz) + CITY_PITCH / 2;
+      for (let edge = 0; edge < 4; edge++) {
+        for (let k = 0; k < 2; k++) {
+          const hash =
+            Math.abs(
+              Math.sin(bx * 127.1 + bz * 311.7 + edge * 57.3 + k * 74.7) *
+                43758.5453,
+            ) % 1;
+          if (hash < 0.18) continue; // gaps keep it uncluttered
+          const model =
+            propModels[
+              (bx * 3 + bz * 5 + edge * 2 + k + Math.floor(hash * 3)) %
+                propModels.length
+            ];
+          const along = -19 + k * 38 + (hash - 0.5) * 12;
+          const inset = CITY_PITCH / 2 - 9.6;
+          const [px, pz] =
+            edge === 0
+              ? [cx + along, cz - inset]
+              : edge === 1
+                ? [cx + along, cz + inset]
+                : edge === 2
+                  ? [cx - inset, cz + along]
+                  : [cx + inset, cz + along];
+          const [hx, hz] = PROP_HALF_EXTENTS[model];
+          out.push({
+            model,
+            x: px,
+            y: 0.15,
+            z: pz,
+            rotY:
+              model === "bus-stop.glb" || model === "bench.glb"
+                ? (edge * Math.PI) / 2
+                : hash * Math.PI,
+            gateX: cx,
+            gateZ: cz,
+            radius: [105, 165],
+            rects: [[0, 0, hx, hz]],
+          });
+        }
+      }
+      for (const [ox, oz] of [
+        [-1, -1],
+        [1, 1],
+      ] as const) {
+        const tx = cx + ox * (CITY_PITCH / 2 - 12.2);
+        const tz = cz + oz * (CITY_PITCH / 2 - 12.2);
+        out.push({
+          model: "planter.glb",
+          x: tx,
+          y: 0.15,
+          z: tz,
+          rotY: 0,
+          scale3: [1.1, 1.9, 1.1],
+          gateX: tx,
+          gateZ: tz,
+          radius: [95, 150],
+          rects: [[0, 0, 1.31, 0.61]],
+        });
+      }
+    }
+  }
+  // Streetlight poles (arm overhead, no collider). The glow
+  // pools stay in buildStaticInstances beside these meshes.
+  for (const lamp of city.streetlights) {
+    out.push({
+      model: "streetlight.glb",
+      x: lamp.x,
+      y: 0,
+      z: lamp.z,
+      rotY: lamp.heading,
+      gateX: lamp.x,
+      gateZ: lamp.z,
+      radius: [110, 175],
+      rects: [[0, 0, 0.23, 0.23]],
+    });
+  }
+  // Plaza cones.
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    out.push({
+      model: "cone.glb",
+      x: city.plaza[0] + Math.cos(a) * 20,
+      y: 0,
+      z: city.plaza[1] + Math.sin(a) * 20,
+      rotY: 0,
+      gateX: city.plaza[0],
+      gateZ: city.plaza[1],
+      radius: [Infinity, Infinity],
+      rects: [[0, 0, 0.21, 0.21]],
+    });
+  }
+  // Billboards at two fixed corners: posts at local x +-4.7,
+  // panel overhead — only the posts collide.
+  for (const [bx, bz, rot] of [
+    [roadLine(2) - 14, roadLine(2) - 14, Math.PI / 4],
+    [roadLine(5) + 14, roadLine(5) + 14, Math.PI + Math.PI / 4],
+  ] as const) {
+    out.push({
+      model: "billboard.glb",
+      x: bx,
+      y: 0,
+      z: bz,
+      rotY: rot,
+      gateX: bx,
+      gateZ: bz,
+      radius: [Infinity, Infinity],
+      rects: [
+        [-4.7, 0, 0.35, 0.25],
+        [4.7, 0, 0.35, 0.25],
+      ],
+    });
+  }
+  // Drag-strip barriers along the south boulevard (permanent
+  // street furniture; they used to render only in drag mode
+  // with no collider, rotated across the strip).
+  const dragStart = routeForMode("drag")[0];
+  for (let i = 0; i < 14; i++) {
+    for (const side of [-7.4, 7.4]) {
+      out.push({
+        model: "barrier.glb",
+        x: dragStart.x - 12 + i * 32,
+        y: 0,
+        z: roadLine(7) + side,
+        rotY: 0,
+        scale3: [6, 1, 1],
+        gateX: dragStart.x - 12 + i * 32,
+        gateZ: roadLine(7) + side,
+        radius: [195, 195],
+        rects: [[0, 0, 6.84, 0.27]],
+      });
+    }
+  }
+  return out;
+}
+
+/** Arch legs (event gates, garage, Hartford interiors): the
+ * span is overhead, the legs at local x +-7.2 are solid. */
+export function archCollisionPolygons(
+  x: number,
+  z: number,
+  heading: number,
+): CollisionPolygon[] {
+  return [
+    rectPolygon(x, z, heading, 0.45, 0.5, -7.2, 0),
+    rectPolygon(x, z, heading, 0.45, 0.5, 7.2, 0),
+  ];
+}
+
+/** Every solid city prop as collision polygons: sidewalk
+ * props, storefronts, traffic-light/streetlight poles, plaza
+ * cones, billboard posts and arch legs. Buildings, parked
+ * cars and the perimeter stay AABBs (cityCollisionBoxes +
+ * parkedCarCollisionBoxes). */
+export function cityCollisionPolygons(city: City): CollisionPolygon[] {
+  const out: CollisionPolygon[] = [];
+  for (const prop of cityPropPlacements(city)) {
+    for (const [dx, dz, hx, hz] of prop.rects) {
+      out.push(rectPolygon(prop.x, prop.z, prop.rotY, hx, hz, dx, dz));
+    }
+  }
+  for (const event of EVENTS) {
+    const gate = routeForMode(event.mode)[0];
+    const [ax, az] = eventArchPos(gate);
+    out.push(...archCollisionPolygons(ax, az, gate.heading));
+  }
+  const [gx, gz] = garageArchPos(city);
+  out.push(...archCollisionPolygons(gx, gz, Math.PI));
+  return out;
+}
+
+/** Garage arch centre: road centre, not the garage lane point
+ * — centred on the lane, one leg stood in the opposite
+ * driving lane (found by the lane-sweep harness). */
+export function garageArchPos(city: City): [number, number] {
+  return [roadLine(nearestLine(city.garage[0])), city.garage[1]];
+}
+
+/** Event arch centre snapped to the road centreline: gates
+ * sit in a lane (drag start is LANE_OFFSET off centre), and
+ * an arch centred there stands one leg in the opposite lane. */
+export function eventArchPos(gate: Checkpoint): [number, number] {
+  return Math.abs(Math.sin(gate.heading)) < 0.5
+    ? [roadLine(nearestLine(gate.x)), gate.z]
+    : [gate.x, roadLine(nearestLine(gate.z))];
 }
 
 export function buildStaticInstances(
@@ -2257,116 +2784,25 @@ export function buildStaticInstances(
       });
     }
   }
-  // Traffic lights at intersections (one mast per corner pair,
-  // alternating orientation), storefronts + street props along
-  // the sidewalks. Deterministic placement by block hash so
-  // the static stream is stable between rebuilds; LOD radii
-  // keep the draw count GF65-friendly.
-  for (let i = 0; i <= 7; i++) {
-    for (let j = 0; j <= 7; j++) {
-      const ix = roadLine(i);
-      const iz = roadLine(j);
-      if (!near(ix, iz, 195)) continue;
-      const flip = (i + j) % 2 === 0;
-      out.push({
-        model: modelPath("traffic-light.glb"),
-        pos: [ix + (flip ? 9.4 : -9.4), 0.15, iz + (flip ? -9.4 : 9.4)],
-        rotY: flip ? Math.PI : 0,
-        castShadow: false,
-      });
+  // Street props (traffic lights, storefronts, sidewalk
+  // props, planters, streetlights, plaza cones, billboards)
+  // from the shared placement list — the same list their
+  // collision polygons come from (cityCollisionPolygons).
+  // Stream radius per quality keeps the draw count
+  // GF65-friendly; every collider's mesh streams in well
+  // before the car can reach it (static rebuilds every 38 m,
+  // smallest prop radius is 95 m).
+  for (const prop of cityPropPlacements(city)) {
+    if (!near(prop.gateX, prop.gateZ, prop.radius[quality > 0 ? 1 : 0])) {
+      continue;
     }
-  }
-  for (const b of city.buildings) {
-    if (!near(b.x, b.z, propRadius)) continue;
-    // Storefront module on the sign wall face (ground floor);
-    // scene leap: seeded share of unsigned buildings too, so
-    // the ground floor is lit along the whole street.
-    const shopHash =
-      Math.abs(Math.sin(b.x * 39.7 + b.z * 17.3) * 43758.5453) % 1;
-    if (b.sign >= 0 || shopHash < 0.65) {
-      const spots: [number, number, number][] = [
-        [b.x, b.z - b.d / 2 - 0.4, Math.PI],
-        [b.x, b.z + b.d / 2 + 0.4, 0],
-        [b.x - b.w / 2 - 0.4, b.z, -Math.PI / 2],
-        [b.x + b.w / 2 + 0.4, b.z, Math.PI / 2],
-      ];
-      const [sx, sz, rot] = spots[b.signWall];
-      out.push({
-        model: modelPath("storefront.glb"),
-        pos: [sx, 0, sz],
-        rotY: rot,
-        castShadow: false,
-      });
-    }
-  }
-  const propModels = [
-    "bench.glb",
-    "planter.glb",
-    "hydrant.glb",
-    "bus-stop.glb",
-    "dumpster.glb",
-    "cone.glb",
-    "barrier.glb",
-  ];
-  for (let bz = 0; bz < 7; bz++) {
-    for (let bx = 0; bx < 7; bx++) {
-      const cx = roadLine(bx) + CITY_PITCH / 2;
-      const cz = roadLine(bz) + CITY_PITCH / 2;
-      if (!near(cx, cz, quality > 0 ? 165 : 105)) continue;
-      // Scene leap: props on all four sidewalk edges (was two
-      // on the south edge only), three per edge, plus a
-      // topiary tree (scaled planter) at each block corner.
-      for (let edge = 0; edge < 4; edge++) {
-        for (let k = 0; k < 2; k++) {
-          const hash =
-            Math.abs(
-              Math.sin(bx * 127.1 + bz * 311.7 + edge * 57.3 + k * 74.7) *
-                43758.5453,
-            ) % 1;
-          if (hash < 0.18) continue; // gaps keep it uncluttered
-          // Rotate through prop types so every kind appears
-          // along a street, hash only jitters the phase.
-          const model =
-            propModels[
-              (bx * 3 + bz * 5 + edge * 2 + k + Math.floor(hash * 3)) %
-                propModels.length
-            ];
-          const along = -19 + k * 38 + (hash - 0.5) * 12;
-          const inset = CITY_PITCH / 2 - 9.6;
-          const pos: [number, number, number] =
-            edge === 0
-              ? [cx + along, 0.15, cz - inset]
-              : edge === 1
-                ? [cx + along, 0.15, cz + inset]
-                : edge === 2
-                  ? [cx - inset, 0.15, cz + along]
-                  : [cx + inset, 0.15, cz + along];
-          out.push({
-            model: modelPath(model),
-            pos,
-            rotY:
-              model === "bus-stop.glb" || model === "bench.glb"
-                ? (edge * Math.PI) / 2
-                : hash * Math.PI,
-            castShadow: false,
-          });
-        }
-      }
-      for (const [ox, oz] of [
-        [-1, -1],
-        [1, 1],
-      ] as const) {
-        const tx = cx + ox * (CITY_PITCH / 2 - 12.2);
-        const tz = cz + oz * (CITY_PITCH / 2 - 12.2);
-        if (!near(tx, tz, quality > 0 ? 150 : 95)) continue;
-        out.push({
-          model: modelPath("planter.glb"),
-          pos: [tx, 0.15, tz],
-          scale3: [1.1, 1.9, 1.1],
-          castShadow: false,
-        });
-      }
-    }
+    out.push({
+      model: modelPath(prop.model),
+      pos: [prop.x, prop.y, prop.z],
+      rotY: prop.rotY,
+      ...(prop.scale3 ? { scale3: prop.scale3 } : {}),
+      castShadow: false,
+    });
   }
   // Parked cars at the curb (body + wheels, LOD by distance;
   // collision boxes come from parkedCarCollisionBoxes()).
@@ -2414,13 +2850,7 @@ export function buildStaticInstances(
   // is on local Y so it reads as spill under either transform
   // order. Radius-gated per tier (see lampPoolRadius).
   for (const lamp of city.streetlights) {
-    if (!near(lamp.x, lamp.z, propRadius)) continue;
-    out.push({
-      model: modelPath("streetlight.glb"),
-      pos: [lamp.x, 0, lamp.z],
-      rotY: lamp.heading,
-      castShadow: false,
-    });
+    // Pole mesh streams via cityPropPlacements above.
     if (lampPoolRadius > 0 && near(lamp.x, lamp.z, lampPoolRadius)) {
       const fx = Math.sin(lamp.heading);
       const fz = Math.cos(lamp.heading);
@@ -2434,7 +2864,8 @@ export function buildStaticInstances(
       });
     }
   }
-  // Plaza ramps + cones.
+  // Plaza ramps (ground height, cityGroundHeight; cones and
+  // billboards stream via cityPropPlacements above).
   for (const ramp of city.ramps) {
     out.push({
       model: modelPath("ramp.glb"),
@@ -2443,27 +2874,6 @@ export function buildStaticInstances(
       castShadow: false,
     });
   }
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2;
-    out.push({
-      model: modelPath("cone.glb"),
-      pos: [city.plaza[0] + Math.cos(a) * 20, 0, city.plaza[1] + Math.sin(a) * 20],
-      castShadow: false,
-    });
-  }
-  // Billboards at two fixed corners.
-  out.push({
-    model: modelPath("billboard.glb"),
-    pos: [roadLine(2) - 14, 0, roadLine(2) - 14],
-    rotY: Math.PI / 4,
-    castShadow: false,
-  });
-  out.push({
-    model: modelPath("billboard.glb"),
-    pos: [roadLine(5) + 14, 0, roadLine(5) + 14],
-    rotY: Math.PI + Math.PI / 4,
-    castShadow: false,
-  });
   // Perimeter wall segments (neon cap in cyan).
   for (let i = 0; i < 15; i++) {
     const t = -CITY_HALF + 19 + i * 38;
@@ -2984,18 +3394,64 @@ export function rainQuads(
   for (let i = 0; i < count; i++) {
     const seedA = Math.abs(Math.sin(i * 127.1) * 43758.5453) % 1;
     const seedB = Math.abs(Math.sin(i * 311.7) * 12543.123) % 1;
-    const fall = (seedB + time * (0.55 + seedA * 0.5)) % 1;
+    // Wave 6 depth layers: far rain is thin/dim/slow, near
+    // rain longer/brighter/faster. One uniform layer read as
+    // scratches on the lens, not weather in the street.
+    const near = seedA > 0.72;
+    const fall = (seedB + time * (near ? 0.95 : 0.5) * (0.8 + seedA * 0.4)) % 1;
     const drift = (seedA + time * 0.03 + speed * 0.0006) % 1;
     out.push({
       x: drift * width,
       y: fall * height,
-      w: 1.1,
-      h: 9 + seedA * 15 + speed * 0.12,
-      color: "#a8c8e87a",
+      w: near ? 1.6 : 0.9,
+      h: (near ? 18 : 8) + seedA * (near ? 20 : 9) + speed * 0.12,
+      color: near ? "#bcd8f09e" : "#8fb2d452",
       radius: 0.5,
       z: 900,
       material: Material.Particle,
       phase: 0.85,
+    });
+  }
+  return out;
+}
+
+/** Rain splash rings on wet ground (Wave 6): short-lived
+ * expanding flat ellipses low in frame, fading as they grow.
+ * Screen-space like rainQuads (the daemon interleaves by z);
+ * size/alpha scale with screen depth so near splashes read
+ * larger. Deterministic per index+cycle — no allocation
+ * beyond the quad list, count capped by quality tier so the
+ * adaptive ladder sheds them with the rest of the weather. */
+export function splashQuads(
+  width: number,
+  height: number,
+  time: number,
+  quality: number,
+): Quad[] {
+  if (quality <= 0 || width <= 0 || height <= 0) return [];
+  const count = quality >= 2 ? 90 : 55;
+  const out: Quad[] = [];
+  for (let i = 0; i < count; i++) {
+    const seedA = Math.abs(Math.sin(i * 269.5) * 28001.8384) % 1;
+    const seedB = Math.abs(Math.sin(i * 183.3) * 12345.6789) % 1;
+    // Each splash lives ~0.45 s, phase-offset per index.
+    const life = (time * 2.2 + seedA * 7.0) % 1;
+    // Bias toward the lower frame (road plane), never sky.
+    const depth = 0.58 + seedB * 0.40;
+    const grow = 0.35 + life * 0.65;
+    const w = (7 + seedA * 13) * grow * (0.6 + depth * 0.7);
+    const alpha = Math.round(150 * (1 - life) * (0.45 + depth * 0.55));
+    const aHex = alpha.toString(16).padStart(2, "0");
+    out.push({
+      x: seedA * width - w / 2,
+      y: depth * height,
+      w,
+      h: Math.max(1.6, w * 0.22),
+      color: `#c8dff2${aHex}`,
+      radius: Math.max(1.6, w * 0.22) / 2,
+      z: 895,
+      material: Material.Particle,
+      phase: 0.7,
     });
   }
   return out;

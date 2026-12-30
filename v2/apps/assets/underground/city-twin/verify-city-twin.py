@@ -9,6 +9,10 @@
   scene load   every runtime cell (LOD0 + LOD1) exists, parses as
                GLB, matches asset-manifest bytes/sha256, and the
                LOD1 twin is smaller than LOD0
+  signs        real OSM business POIs + guide destinations in
+               source/runtime/report, sign atlas material baked
+               into cells, raw Overpass cache hash matches
+               provenance (Wave 4)
   landmarks    documented heights in the cook report
                (Travelers 161 m, Capitol 87 m, arena massing),
                zero gold markers, trees/piers/towers present
@@ -107,15 +111,84 @@ def main():
         check("scene detail " + key, report.get(key, 0) > floor,
               str(report.get(key)))
     check("park paths", report["parkPaths"] > 20, str(report["parkPaths"]))
+    # Collision export: exact footprints + cook ground solids,
+    # so every visible solid collides and no collider is
+    # invisible (wave 2, 2026-12-30).
+    check("cook colliders exported", report.get("colliders", 0) > 4000,
+          str(report.get("colliders")))
+    check("building footprint polygons exported",
+          len(runtime.get("buildingPolys", [])) == len(runtime["buildingBoxes"])
+          and len(runtime.get("colliders", [])) == report.get("colliders"),
+          "%d polys, %d colliders" % (len(runtime.get("buildingPolys", [])),
+                                      len(runtime.get("colliders", []))))
     check("bridge piers", report["bridgePiers"] > 100,
           str(report["bridgePiers"]))
     check("bridge towers+cables",
           report["bridgeTowers"] >= 2 and report["bridgeCables"] > 0,
           "%d towers %d cables" % (report["bridgeTowers"],
                                    report["bridgeCables"]))
+    # Wave 1 terrain/I-84: NED elevation + solved decks.
+    deck = report.get("deck", {})
+    check("elevated deck kilometres", deck.get("elevatedKm", 0) > 10,
+          str(deck))
+    check("deck max offset sane", 10 < deck.get("deckMaxM", 0) < 25,
+          str(deck.get("deckMaxM")))
+    check("NED elevation grid 65x65",
+          report.get("elevation", {}).get("grid") == "65x65"
+          and "NED" in report.get("elevation", {}).get("source", ""),
+          str(report.get("elevation")))
+    check("provenance-vertical exists",
+          os.path.exists(os.path.join(HERE, "provenance-vertical.json")))
+    for ref in ("I 84", "I 91"):
+        offs = sorted(o for r in runtime["roads"]
+                      if r.get("ref", "").startswith(ref) and r.get("deck")
+                      for o in r["deck"])
+        check(ref + " deck median elevated",
+              bool(offs) and offs[len(offs) // 2] > 5.5,
+              "median %.1f m over %d verts"
+              % (offs[len(offs) // 2] if offs else -1, len(offs)))
     check("per-type facades",
           len([k for k in report["facades"] if ":" not in k]) >= 10,
           ", ".join(sorted(report["facades"])))
+
+    # Real-name signs (Wave 4).
+    pois = source.get("pois", [])
+    guides = source.get("guides", [])
+    check("business POIs in source", len(pois) >= 180, str(len(pois)))
+    check("guide destinations in source", len(guides) >= 40,
+          str(len(guides)))
+    check("runtime pois/guides agree with source (clip)",
+          len(runtime.get("pois", [])) >= 180
+          and len(runtime.get("guides", [])) >= 40,
+          "%d pois %d guides" % (len(runtime.get("pois", [])),
+                                 len(runtime.get("guides", []))))
+    check("business signs baked", report.get("businessSigns", 0) >= 150,
+          str(report.get("businessSigns")))
+    check("blade text signs baked",
+          report.get("bladeTextSigns", 0) >= 30,
+          str(report.get("bladeTextSigns")))
+    check("guide signs baked", report.get("guideSigns", 0) >= 40,
+          str(report.get("guideSigns")))
+    check("sign atlas dropped none",
+          report.get("signAtlasDropped") == 0,
+          str(report.get("signAtlasDropped")))
+    dests = [d for g in guides for d in g["dest"]]
+    check("I-84/I-91 destinations present",
+          all(d in dests for d in ("Boston", "Waterbury",
+                                   "Springfield", "New Haven")))
+    sign_prov = os.path.join(HERE, "cache", "hartford-signs",
+                             "provenance.json")
+    check("sign provenance exists", os.path.exists(sign_prov))
+    if os.path.exists(sign_prov):
+        sp = json.load(open(sign_prov))
+        raw_path = os.path.join(HERE, sp["rawCache"])
+        check("sign raw cache hash matches provenance",
+              os.path.exists(raw_path)
+              and hashlib.sha256(open(raw_path, "rb").read()).hexdigest()
+              == sp["rawSha256"])
+        check("sign provenance ODbL",
+              "ODbL" in sp.get("attribution", "")
+              and sp.get("license") == "ODbL-1.0")
 
     # Scene load: cells, GLB parse, manifest agreement, LOD size.
     by_path = {a["path"]: a for a in manifest["assets"]}
@@ -142,6 +215,14 @@ def main():
         if c["lod1Bytes"] >= c["bytes"]:
             lod1_bigger += 1
     check("all cell GLBs load + manifest agrees", not bad, "; ".join(bad[:4]))
+    atlas_cells = 0
+    for c in cells:
+        doc, _y = glb_max_y(os.path.join(MODELS, c["file"]))
+        if any(m["name"] == "hartford-biz-sign"
+               for m in doc["materials"]):
+            atlas_cells += 1
+    check("sign atlas material in LOD0 cells", atlas_cells >= 20,
+          "%d cells" % atlas_cells)
     check("LOD1 smaller than LOD0 (all but tiny ground cells)",
           lod1_bigger <= 4, "%d cells not smaller" % lod1_bigger)
     check("LOD1 tris << LOD0 tris",

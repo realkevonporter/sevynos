@@ -1,0 +1,21 @@
+{
+ "fetchedUtc": "2026-12-30T17:44:31.493460+00:00",
+ "overpassUrl": "https://overpass-api.de/api/interpreter",
+ "overpassQuery": "[out:json][timeout:180];way[\"highway\"](41.755,-72.685,41.775,-72.655);out geom;",
+ "overpassRawSha256": "860ac449bc07bdd608db866d92493c6643a937791369f552eb756b3176e778ad",
+ "overpassRawBytes": 3442680,
+ "roadsMatched": 4133,
+ "roadsTotal": 4135,
+ "layerHistogram": {
+  "-1": 58,
+  "1": 159,
+  "2": 26,
+  "3": 3,
+  "5": 5
+ },
+ "elevationUrl": "https://api.opentopodata.org/v1/ned10m",
+ "elevationDataset": "USGS NED 10m bare-earth DEM (3DEP, public domain)",
+ "elevationGrid": "65x65 over clip [-1050, -1150, 1600, 1350]",
+ "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0. Elevation: USGS NED 10m bare-earth DEM (public domain) via OpenTopoData.",
+ "license": "https://opendatacommons.org/licenses/odbl/1-0/"
+}
