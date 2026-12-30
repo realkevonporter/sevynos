@@ -5,7 +5,9 @@ import {
   INTRO_SECONDS,
   NO_HERO_INPUT,
   cinematicFrame,
+  fighterPaint,
   fighterPose,
+  strikeFovKick,
   newHero,
   restartHero,
   spawnWave,
@@ -105,7 +107,7 @@ test("clearing a wave advances and heals", () => {
 });
 
 test("0.2.0 archetypes: brute tanky/slow, skirmisher fast/frail", () => {
-  assert.equal(HERO_VERSION, "0.9.2");
+  assert.equal(HERO_VERSION, "0.10.0");
   assert.equal(archetypeFor(2, 3), "brute");
   assert.equal(archetypeFor(1, 2), "skirmisher");
   const wave = spawnWave(3);
@@ -223,5 +225,64 @@ test("perf: drs target, render scale, substeps, label", () => {
   for (let i = 0; i < 6; i++) stepHero(b, { ...NO_HERO_INPUT, moveX: 1 }, 0.1 / 6);
   assert.ok(Math.abs(a.time - b.time) < 1e-9);
   assert.match(heroPerfLabel({ emaMs: 50, scale: 0.5, w: 960, h: 540, software: true, present: "shm" }), /20 fps.*50\.0ms.*0\.50.*960x540.*software.*shm/);
-  assert.equal(HERO_VERSION, "0.9.2");
+  assert.equal(HERO_VERSION, "0.10.0");
+});
+
+test("0.10.0 pose animation: breathing, walk, anticipation, follow-through", () => {
+  const base = newHero().player;
+  // Idle breathing oscillates; no opts = neutral-ish.
+  const b1 = fighterPose(base, { time: 0.8, speed: 0 });
+  const b2 = fighterPose(base, { time: 2.4, speed: 0 });
+  assert.notEqual(b1.y.toFixed(4), b2.y.toFixed(4));
+  assert.ok(Math.abs(b1.y) < 0.03 && Math.abs(b1.scale - 1) < 0.02);
+  // Walk: bob rises above idle, lean forward, sway.
+  let maxBob = 0;
+  for (let t = 0; t < 2; t += 0.05)
+    maxBob = Math.max(maxBob, fighterPose(base, { time: t, speed: 4.6 }).y);
+  assert.ok(maxBob > 0.05, "walk bob " + maxBob);
+  assert.ok(fighterPose(base, { time: 1, speed: 4.6 }).rotX > 0.08, "walk lean");
+  // Windup anticipation builds with progress, heavy coils deeper.
+  const early = fighterPose({ ...base, action: "windup", attack: "heavy", actionTime: 0.36 });
+  const late = fighterPose({ ...base, action: "windup", attack: "heavy", actionTime: 0.02 });
+  const lateLight = fighterPose({ ...base, action: "windup", attack: "light", actionTime: 0.01 });
+  assert.ok(late.rotX < early.rotX && late.y < early.y, "coil deepens");
+  assert.ok(late.rotX < lateLight.rotX, "heavy coils deeper than light");
+  // Strike snaps forward past neutral; recover settles back.
+  const strikeMid = fighterPose({ ...base, action: "strike", attack: "heavy", actionTime: 0.1 });
+  assert.ok(strikeMid.rotX > 0.3);
+  const recEarly = fighterPose({ ...base, action: "recover", attack: "heavy", actionTime: 0.44 });
+  const recLate = fighterPose({ ...base, action: "recover", attack: "heavy", actionTime: 0.02 });
+  assert.ok(recEarly.rotX > recLate.rotX && recLate.rotX < 0.15, "follow-through settles");
+  // Dodge is a full roll, signed by direction; block braces low.
+  const roll = fighterPose({ ...base, action: "dodge", actionTime: 0.01, vx: 0, vz: 8 });
+  assert.ok(Math.abs(roll.rotX) > 5.5, "roll completes " + roll.rotX);
+  const backRoll = fighterPose({ ...base, action: "dodge", actionTime: 0.01, heading: 0, vx: 0, vz: -8 });
+  assert.ok(backRoll.rotX < -5.5, "backwards roll signs negative");
+  assert.ok(fighterPose({ ...base, action: "block" }).y < -0.05, "block brace crouch");
+  // Hit recoil decays as the hit timer runs out.
+  const hitEarly = fighterPose({ ...base, action: "hit", heading: 0, hitFrom: 0, hitStrength: 1, actionTime: 0.4 });
+  const hitLate = fighterPose({ ...base, action: "hit", heading: 0, hitFrom: 0, hitStrength: 1, actionTime: 0.02 });
+  assert.ok(Math.abs(hitEarly.rotX) > Math.abs(hitLate.rotX), "recoil eases out");
+  // Down: falls over ~0.45s then rests prone.
+  const falling = fighterPose({ ...base, action: "down" }, { downAge: 0.1 });
+  const rested = fighterPose({ ...base, action: "down" }, { downAge: 2 });
+  assert.ok(rested.rotX < falling.rotX && rested.rotX < -1.3, "down settle");
+  assert.ok(Math.abs(rested.y - 0.28) < 0.01);
+});
+
+test("0.10.0 paint: hit flash, down fade, archetype scale, fov kick", () => {
+  const base = newHero().player;
+  const red = [0.5, 0.18, 0.2];
+  const flash = fighterPaint(red, { ...base, action: "hit", hitStrength: 1 });
+  assert.ok(flash[0] > 0.85 && flash[1] > 0.7, "hit flashes toward white");
+  assert.deepEqual(fighterPaint(red, { ...base, action: "idle", hitStrength: 0 }), red);
+  const fresh = fighterPaint(red, { ...base, action: "down", health: 0 }, 0);
+  const faded = fighterPaint(red, { ...base, action: "down", health: 0 }, 2);
+  assert.ok(faded[0] < fresh[0] && faded[1] > red[1], "down fades to grey");
+  assert.equal(ARCHETYPES.brute.scale, 1.25);
+  assert.equal(ARCHETYPES.skirmisher.scale, 0.92);
+  assert.equal(ARCHETYPES.duelist.scale, 1);
+  assert.ok(strikeFovKick({ ...base, action: "strike", attack: "heavy", actionTime: 0.1 }) > 3.5);
+  assert.ok(strikeFovKick({ ...base, action: "strike", attack: "light", actionTime: 0.07 }) < 2);
+  assert.equal(strikeFovKick({ ...base, action: "idle" }), 0);
 });

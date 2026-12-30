@@ -1,11 +1,11 @@
-// Sevyn Hero — arena melee proof game (0.1.0).
+// Sevyn Hero — arena melee (0.10.0 presentation pass).
 // Cinematic intro (camera keyframes + letterbox) into wave
 // melee vs AI, rendered by sevyn-gamed on the current engine
 // pin; HUD is RN. Input: WASD/arrows move, J light, K heavy,
 // L/Shift block, Space dodge, Enter skip/restart; gamepad:
 // stick move, X light, Y heavy, LB block, A dodge.
-// Honest limits labelled in HUD: low-poly procedural fighters,
-// procedural swing poses (no skeletal clips yet).
+// Honest limits labelled in HUD: procedural fighters, pose
+// animation (no skeletal clips yet).
 
 import * as React from "react";
 import { Pressable, Text, useWindowDimensions, View } from "react-native";
@@ -29,7 +29,9 @@ import {
   ARCHETYPES,
   blendCinematic,
   cinematicFrame,
+  fighterPaint,
   fighterPose,
+  strikeFovKick,
   clothSway,
   heroDrsTargetMs,
   heroPerfLabel,
@@ -60,6 +62,11 @@ export function HeroApp(): React.ReactElement {
   const scaleRef = React.useRef(1);
   const tierRef = React.useRef(initialHeroTier());
   const emaRef = React.useRef(0);
+  // 0.10.0 pose animation: previous positions derive ground
+  // speed (movement writes pos directly, vx is knockback);
+  // downSince stamps drive fall/settle + down fade.
+  const prevPosRef = React.useRef<Map<string, { x: number; z: number }>>(new Map());
+  const downSinceRef = React.useRef<Map<string, number>>(new Map());
   const targetRef = React.useRef(33.3);
   const [perfText, setPerfText] = React.useState("Perf: measuring…");
   const [, setFrame] = React.useState(0);
@@ -182,35 +189,56 @@ export function HeroApp(): React.ReactElement {
                 number,
                 number,
               ],
-              fov: 58,
+              fov: 58 + strikeFovKick(state.player),
             };
         const dynamic: MeshInstance[] = [];
         const addFighter = (
+          key: string,
           model: string,
           f: HeroState["player"],
-          paint: [number, number, number],
+          basePaint: [number, number, number],
+          scaleMul: number,
+          phase: number,
         ) => {
-          const pose = fighterPose(f);
+          const prev = prevPosRef.current.get(key);
+          const speed = prev && dt > 0
+            ? Math.hypot(f.x - prev.x, f.z - prev.z) / dt : 0;
+          prevPosRef.current.set(key, { x: f.x, z: f.z });
+          let downAge: number | undefined;
+          if (f.action === "down" || f.health <= 0) {
+            if (!downSinceRef.current.has(key))
+              downSinceRef.current.set(key, state.time);
+            downAge = state.time - (downSinceRef.current.get(key) ?? state.time);
+          } else downSinceRef.current.delete(key);
+          const pose = fighterPose(f, {
+            time: state.time + phase,
+            // Knockback/dodge velocity is not walking.
+            speed: f.action === "idle" || f.action === "block"
+              ? Math.min(speed, 7) : 0,
+            downAge,
+          });
           dynamic.push({
             model: modelAssetPath("hero", model),
             pos: [f.x, pose.y, f.z],
             rotY: f.heading,
             rotX: pose.rotX,
             rotZ: pose.rotZ,
-            scale: pose.scale,
-            paint,
+            scale: pose.scale * scaleMul,
+            paint: fighterPaint(basePaint, f, downAge),
             castShadow: true,
           });
         };
-        addFighter("hero.glb", state.player, [0.16, 0.42, 0.72]);
+        addFighter("player", "hero.glb", state.player, [0.16, 0.42, 0.72], 1, 0);
         for (const foe of state.foes) {
           addFighter(
+            "foe" + foe.id,
             "foe.glb",
             foe,
-            foe.health <= 0 ? [0.25, 0.25, 0.28]
-              : foe.archetype === "brute" ? [0.62, 0.22, 0.12]
+            foe.archetype === "brute" ? [0.62, 0.22, 0.12]
               : foe.archetype === "skirmisher" ? [0.55, 0.3, 0.62]
               : [0.5, 0.18, 0.2],
+            ARCHETYPES[foe.archetype].scale,
+            foe.id * 1.7,
           );
         }
         const payload = frameJsonWithWorld(
@@ -482,8 +510,39 @@ export function HeroApp(): React.ReactElement {
             }}
           />
         </View>
+        {state.foes.filter((f) => f.health > 0).map((foe) => {
+          const frac = Math.max(0, foe.health / foe.maxHealth);
+          const pips = Math.ceil(frac * 10);
+          return (
+            <View
+              key={foe.id}
+              style={{ flexDirection: "row", alignItems: "center", marginTop: 5 }}
+            >
+              <Text style={{ fontSize: 11, color: "#fca5a5", width: 86 }}>
+                {ARCHETYPES[foe.archetype].label}
+              </Text>
+              {Array.from({ length: 10 }, (_, i) => (
+                <View
+                  key={i}
+                  style={{
+                    width: 14,
+                    height: 7,
+                    marginRight: 3,
+                    borderRadius: 2,
+                    backgroundColor: i < pips
+                      ? frac > 0.35 ? "#ef4444" : "#f97316"
+                      : "#1e293b",
+                  }}
+                />
+              ))}
+              <Text style={{ fontSize: 11, color: "#cbd5e1", marginLeft: 4 }}>
+                {`${Math.ceil(foe.health)}/${foe.maxHealth}`}
+              </Text>
+            </View>
+          );
+        })}
         <Text style={{ fontSize: 12, color: "#cbd5e1", marginTop: 7 }}>
-          {`Foes ${state.foes.filter((f) => f.health > 0).map((f) => ARCHETYPES[f.archetype].label).join(", ") || "none"} · combo x${state.player.combo} · parries ${state.parries} · WASD move · J light · K heavy · L block (tap = parry) · Space dodge`}
+          {`combo x${state.player.combo} · parries ${state.parries} · WASD move · J light · K heavy · L block (tap = parry) · Space dodge`}
         </Text>
         {state.notice ? (
           <Text style={{ fontSize: 13, color: "#fbbf24", marginTop: 4 }}>
@@ -491,7 +550,7 @@ export function HeroApp(): React.ReactElement {
           </Text>
         ) : null}
         <Text style={{ fontSize: 10, color: "#94a3b8", marginTop: 4 }}>
-          Proof build: procedural fighters/poses, archetype AI (feints/parries/poise), root-motion strikes. {surface} · {worldText} · {perfText}
+          Procedural fighters, pose animation · archetype AI (feints/parries/poise) · root-motion strikes. {surface} · {worldText} · {perfText}
         </Text>
         {state.phase === "defeat" ? (
           <Pressable
