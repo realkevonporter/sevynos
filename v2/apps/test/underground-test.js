@@ -100,16 +100,16 @@ check("career: upgrades cost, cap at tier 3, change spec", () => {
   const career = game.newCareer();
   career.cash = 100000;
   const before = game.applyUpgrades(
-    game.carById("hatch"),
-    game.setupFor(career, "hatch"),
+    game.carById("accord"),
+    game.setupFor(career, "accord"),
   );
   assert.equal(game.buyUpgrade(career, "engine"), null);
   assert.equal(game.buyUpgrade(career, "engine"), null);
   assert.equal(game.buyUpgrade(career, "engine"), null);
   assert.match(game.buyUpgrade(career, "engine"), /max/);
   const after = game.applyUpgrades(
-    game.carById("hatch"),
-    game.setupFor(career, "hatch"),
+    game.carById("accord"),
+    game.setupFor(career, "accord"),
   );
   assert.ok(after.engineAccel > before.engineAccel);
   assert.ok(after.topSpeedScale > before.topSpeedScale);
