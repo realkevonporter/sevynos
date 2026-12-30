@@ -1794,6 +1794,47 @@ function ActivityIndicator(props) {
     dots,
   );
 }
+// Pressable (Wave A): the host "Pressable" string carries the
+// interaction (disabled/pressed/hover/long-press in the
+// renderer, style-as-function resolved there). This wrapper
+// exists for children-as-function ({pressed, hovered, focused})
+// and style-as-function when children also need the state: it
+// tracks the state from the renderer's onPressIn/Out +
+// onHoverIn/Out + onFocus/onBlur and resolves both. Static
+// style/children render the host component directly, unchanged.
+function Pressable(props) {
+  const p = props || {};
+  const dynamic = typeof p.children === "function" || typeof p.style === "function";
+  const [state, setState] = React.useState({
+    pressed: false,
+    hovered: false,
+    focused: false,
+  });
+  if (!dynamic) {
+    return React.createElement("Pressable", p, p.children);
+  }
+  const patch = (key, value, handler) => (e) => {
+    setState((prev) =>
+      prev[key] === value ? prev : Object.assign({}, prev, { [key]: value }),
+    );
+    if (handler) handler(e);
+  };
+  const style = typeof p.style === "function" ? p.style(state) : p.style;
+  const children = typeof p.children === "function" ? p.children(state) : p.children;
+  return React.createElement(
+    "Pressable",
+    Object.assign({}, p, {
+      style,
+      onPressIn: patch("pressed", true, p.onPressIn),
+      onPressOut: patch("pressed", false, p.onPressOut),
+      onHoverIn: patch("hovered", true, p.onHoverIn),
+      onHoverOut: patch("hovered", false, p.onHoverOut),
+      onFocus: patch("focused", true, p.onFocus),
+      onBlur: patch("focused", false, p.onBlur),
+    }),
+    children,
+  );
+}
 function Modal(props) {
   // Full-window overlay (2026-12-18 GF65 identity sheet): inline
   // flex:1 collapsed inside the header parent and sheet children
@@ -1803,6 +1844,19 @@ function Modal(props) {
   // Animated opacity/translateY (host paint path PR #668);
   // closing stays mounted until the exit animation finishes.
   const visible = !!(props && props.visible);
+  // onRequestClose (Wave A): Escape / hardware back while visible
+  // asks the app to close (RN Android semantics; the renderer
+  // routes Escape through BackHandler). Registered only while
+  // visible so a hidden Modal never eats the back press.
+  const onRequestClose = props && props.onRequestClose;
+  React.useEffect(() => {
+    if (!visible || typeof onRequestClose !== "function") return undefined;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      onRequestClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible, onRequestClose]);
   const animationType = (props && props.animationType) || "none";
   const win = Dimensions.get("window");
   const [mounted, setMounted] = React.useState(visible);
@@ -1966,9 +2020,10 @@ function SafeAreaView(props) {
 }
 // Button — real in this copy (P1-B). A Pressable with a Text label:
 // violet accent background (#5B5BD6, the SevynOS accent), white
-// label, 8px radius. `color` overrides the background. Disabled
-// renders gray and never fires onPress — the renderer has no
-// `disabled` on Pressable yet, so the gate lives here.
+// label, 8px radius. `color` overrides the background (RN iOS
+// uses it as the text colour — named divergence, SevynOS buttons
+// are filled). Disabled renders gray and never fires onPress
+// (gated here and by the renderer's Pressable disabled).
 function Button(props) {
   const p = props || {};
   const disabled = !!p.disabled;
@@ -1976,8 +2031,21 @@ function Button(props) {
     "Pressable",
     {
       onPress: disabled ? undefined : p.onPress,
+      disabled,
+      testID: p.testID,
+      accessibilityRole: "button",
       accessibilityLabel: p.accessibilityLabel,
-      style: [
+      accessibilityHint: p.accessibilityHint,
+      accessibilityState: Object.assign({}, p.accessibilityState, {
+        disabled,
+      }),
+      accessibilityActions: p.accessibilityActions,
+      onAccessibilityAction: p.onAccessibilityAction,
+      hitSlop: p.hitSlop,
+      onLayout: p.onLayout,
+      // Pressed feedback via the renderer's Pressable
+      // style-function state (Wave A).
+      style: ({ pressed }) => [
         {
           backgroundColor: disabled ? "#d1d5db" : p.color || "#5B5BD6",
           paddingVertical: 10,
@@ -1985,6 +2053,7 @@ function Button(props) {
           borderRadius: 8,
           alignItems: "center",
           justifyContent: "center",
+          opacity: pressed && !disabled ? 0.7 : 1,
         },
       ],
     },
@@ -1999,9 +2068,11 @@ function TouchableOpacity(props) {
   const p = props || {};
   const [pressed, setPressed] = React.useState(false);
   const activeOpacity = p.activeOpacity != null ? p.activeOpacity : 0.2;
+  const rest = Object.assign({}, p);
+  delete rest.activeOpacity;
   return React.createElement(
     "Pressable",
-    Object.assign({}, p, {
+    Object.assign({}, rest, {
       style: [p.style, pressed && !p.disabled ? { opacity: activeOpacity } : null],
       onPressIn: (e) => {
         setPressed(true);
@@ -2018,9 +2089,14 @@ function TouchableOpacity(props) {
 function TouchableHighlight(props) {
   const p = props || {};
   const [pressed, setPressed] = React.useState(false);
+  const rest = Object.assign({}, p);
+  delete rest.underlayColor;
+  delete rest.onShowUnderlay;
+  delete rest.onHideUnderlay;
+  delete rest.activeOpacity;
   return React.createElement(
     "Pressable",
-    Object.assign({}, p, {
+    Object.assign({}, rest, {
       style: [
         p.style,
         pressed && !p.disabled ? { backgroundColor: p.underlayColor || "#000000" } : null,
@@ -2069,8 +2145,32 @@ function Switch(props) {
     fraction >= 0.5
       ? track.true || "#34c759"
       : track.false || p.ios_backgroundColor || "#d1d5db";
-  const fire = (next) => {
-    if (p.onChange) p.onChange({ nativeEvent: { value: next } });
+  // Double-fire guard (Wave A): one gesture can reach both the
+  // responder release and onPress. Only the onPress echo of a
+  // responder-release fire (same value, same tick, no new grant
+  // since) is swallowed — a fresh tap, drag, or keyboard press
+  // always toggles, even if the parent rejected the last change.
+  const lastResponderFireRef = React.useRef({ value: null, at: 0, grants: 0 });
+  const grantCountRef = React.useRef(0);
+  const fire = (next, target, source) => {
+    const now = Date.now();
+    if (
+      source === "press" &&
+      lastResponderFireRef.current.value === next &&
+      lastResponderFireRef.current.grants === grantCountRef.current &&
+      now - lastResponderFireRef.current.at < 50
+    )
+      return;
+    if (source === "responder")
+      lastResponderFireRef.current = {
+        value: next,
+        at: now,
+        grants: grantCountRef.current,
+      };
+    if (p.onChange)
+      p.onChange({
+        nativeEvent: { value: next, target: target != null ? target : 0 },
+      });
     if (p.onValueChange) p.onValueChange(next);
   };
   const fractionAt = (locationX) => Math.max(0, Math.min(1, (locationX - 15.5) / 20));
@@ -2079,6 +2179,7 @@ function Switch(props) {
     {
       accessibilityRole: "switch",
       accessibilityLabel: p.accessibilityLabel,
+      accessibilityHint: p.accessibilityHint,
       accessibilityState: { checked: on, disabled },
       disabled,
       onStartShouldSetResponder: disabled ? undefined : () => true,
@@ -2086,6 +2187,7 @@ function Switch(props) {
         ? undefined
         : (e) => {
             const ne = (e && e.nativeEvent) || {};
+            grantCountRef.current++;
             dragRef.current = {
               startX: ne.locationX || 0,
               lastX: ne.locationX || 0,
@@ -2117,14 +2219,14 @@ function Switch(props) {
             dragRef.current = null;
             setDragFraction(null);
             if (!drag || !drag.moved) {
-              fire(!on);
+              fire(!on, ne.target, "responder");
               return;
             }
             const settled =
               Math.abs(drag.vx) > 0.3
                 ? drag.vx > 0
                 : fractionAt(ne.locationX || drag.lastX) >= 0.5;
-            if (settled !== on) fire(settled);
+            if (settled !== on) fire(settled, ne.target, "responder");
           },
       onResponderTerminate: disabled
         ? undefined
@@ -2132,7 +2234,13 @@ function Switch(props) {
             dragRef.current = null;
             setDragFraction(null);
           },
-      onPress: disabled ? undefined : () => fire(!on),
+      onPress: disabled
+        ? undefined
+        : (e) =>
+            fire(!on, e && e.nativeEvent ? e.nativeEvent.target : undefined, "press"),
+      testID: p.testID,
+      onLayout: p.onLayout,
+      hitSlop: p.hitSlop,
       style: [
         {
           width: 51,
@@ -2824,7 +2932,7 @@ const exportsObj = {
   View: "View",
   Text: "Text",
   Image: SevynImage,
-  Pressable: "Pressable",
+  Pressable,
   ScrollView: "ScrollView",
   TextInput: "TextInput",
   // SevynOS extension: the real backdrop-blur host component, so

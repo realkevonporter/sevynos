@@ -31,6 +31,7 @@ reconciler; Fabric/Metro is opt-in):
 | Surface | Claimed | Audited real | Partial | Loud-unsupported |
 |---|---|---|---|---|
 | RN public exports (98) | 98 real / 0 / 0 | **14** | **78** | **6** |
+| RN after Wave A (§10) | — | **15** | **77** | **6** |
 | Turbo native specs (63) | 36 / 6 / 21 | **16** | **26** | **21** |
 | Expo modules mapped (39 incl. expo-font) | "real shared layer" | **4** | **30** | **5** |
 
@@ -529,3 +530,58 @@ expo-image-fabric is not counted (unwired for user apps; partial where wired).
    navigation-bar, system-ui) so builds fail with a named reason instead
    of a resolver error; camera is the big one (host camera exists for
    stock app — needs its own wave).
+
+## 10. Wave A update (2026-12-30, renderer props — §9.4 + §9.6 items)
+
+Implemented on the default reconciler path, behavior-tested
+(`v2/rn/renderer/test/renderer-props-test.js` 41 checks,
+`v2/app-build/test-rn-wave-a-props.js` 38 checks both shim copies;
+GF65 proof still owed — merged/CI is not device proof):
+
+- **onLayout** fires after layout presents when the parent-relative
+  box changes (RN event shape); TextInput `onContentSizeChange`
+  for multiline.
+- **pointerEvents** none/box-none/box-only (prop or style) gate
+  host hit ops and the JS hit walks; **hitSlop** expands the hit
+  rect without expanding paint; pressRetentionOffset honoured on
+  press move-out.
+- **ScrollView**: `scrollEnabled={false}` blocks the user gesture
+  (programmatic scroll still works), `keyboardShouldPersistTaps`
+  always/never/handled (explicit prop only), `keyboardDismissMode`
+  on-drag/interactive blur on gesture, ref
+  scrollTo/scrollToEnd/flashScrollIndicators.
+- **Text**: `numberOfLines` + `ellipsizeMode`
+  head/middle/tail/clip in measure and paint, `textTransform`.
+- **TextInput**: keyboardType/inputMode insert filtering,
+  maxLength, editable, autoCapitalize (explicit only — the mobile
+  "sentences" default is not applied to a physical keyboard),
+  autoCorrect={true} warn-once loud (no engine; false honoured),
+  returnKeyType/enterKeyHint on the submit event, defaultValue
+  uncontrolled, onEndEditing, onKeyPress, onChange,
+  blurOnSubmit/submitBehavior (explicit; desktop default keeps
+  focus), ref focus/blur/clear/isFocused, placeholderTextColor,
+  caretHidden.
+- **Pressable**: disabled, pressed/hovered/focused style and
+  children functions, onPressIn/onPressOut, onHoverIn/onHoverOut,
+  onLongPress + delayLongPress. onPress still fires on
+  button-down (RN: release) — named divergence the shell's
+  drag-from-press patterns depend on.
+- **Modal** onRequestClose (Escape/back while visible);
+  **TouchableOpacity/Highlight** pressed feedback now actually
+  fires (renderer onPressIn/Out); **Button** testID/a11y
+  forwarding + pressed feedback; **Switch** responder/onPress
+  double-fire guard + onChange target + testID/onLayout/hitSlop.
+- **Warn-once in dev** for documented-but-unimplemented host
+  props (adjustsFontSizeToFit, zoomScale, autoComplete,
+  delayPressIn, android_ripple, …) and unknown enum values —
+  future gaps are loud, not silent.
+
+Recount under the §0 behavior bar: RN **15 real / 77 partial /
+6 loud** (was 14/78/6). Only Switch moves to real — its full
+documented surface now behaves. Pressable/Text/TextInput/
+ScrollView/Modal/Button/Touchable* narrowed substantially but
+remain partial (named limits in rn-inventory.js: delayPressIn/Out,
+adjustsFontSizeToFit, autoComplete/textContentType, zoom/
+contentInset, presentationStyle, Button color semantics).
+Turbo 16/26/21 and Expo 4/30/5 unchanged. Fabric/Metro path
+prop parity was not audited here and remains host-dependent.
