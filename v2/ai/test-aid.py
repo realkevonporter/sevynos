@@ -644,9 +644,15 @@ def main():
         # Shell-component apply: the proof lines the real verb prints.
         "if [ \"$1\" = \"shell\" ] && [ \"$3\" = \"apply\" ]; then "
         "echo \"slot=dock id=my-dock installed=1 enabled=1\"; fi\n"
-        # App apply: the proof line the real verb prints.
+        # App apply: the proof line the real verb prints. It
+        # sleeps 4 s first — longer than the scaled-down normal
+        # EXEC bound (2 s, see the daemon env below) — so this
+        # only succeeds while `app apply` is classified as a
+        # build verb with the long bound. Regression 2026-12-30:
+        # it was not, the daemon killed the CLI mid-build, and
+        # the AI's app was built but never installed/opened.
         "if [ \"$1\" = \"app\" ] && [ \"$2\" = \"apply\" ]; then "
-        "echo \"id=tictactoe installed=1 launched=1\"; fi\n"
+        "sleep 4; echo \"id=tictactoe installed=1 launched=1\"; fi\n"
         # A build that fails with a real reason on stderr.
         "case \"$*\" in *broken*) "
         "echo \"error: manifest.json: kind must be app\" >&2; exit 1;; "
@@ -837,6 +843,10 @@ def main():
         "SEVYN_AI_READ_ROOT": str(read_root),
         "SEVYN_AI_WRITE_ROOT": str(read_root),
         "SEVYN_AI_CLI": str(fake_cli),
+        # Scaled EXEC bounds: normal 2 s, build 20 s. The fake
+        # `app apply` sleeps 4 s, proving it gets the build bound.
+        "SEVYN_AID_EXEC_TIMEOUT_S": "2",
+        "SEVYN_AID_EXEC_BUILD_TIMEOUT_S": "20",
         "SEVYN_AI_SETTINGS": str(read_root / "settings.json"),
         "SEVYN_AI_REGISTRY": str(read_root / "registry.json"),
         "SEVYN_AI_LOG": str(tmp / "aid.log"),
@@ -4288,6 +4298,10 @@ def main():
                "SEVYN_AI_READ_ROOT": str(read_root),
                "SEVYN_AI_WRITE_ROOT": str(read_root),
                "SEVYN_AI_CLI": str(fake_cli),
+        # Scaled EXEC bounds: normal 2 s, build 20 s. The fake
+        # `app apply` sleeps 4 s, proving it gets the build bound.
+        "SEVYN_AID_EXEC_TIMEOUT_S": "2",
+        "SEVYN_AID_EXEC_BUILD_TIMEOUT_S": "20",
                "SEVYN_AI_SETTINGS": str(read_root / "settings.json"),
                "SEVYN_AI_REGISTRY": str(read_root / "registry.json"),
                "SEVYN_AI_LOG": str(s19 / "aid.log"),

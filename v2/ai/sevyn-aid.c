@@ -321,12 +321,29 @@
  * device reboots when it lands, so the daemon only waits long
  * enough to catch an immediate failure. */
 #define UPDATE_CHECK_TIMEOUT_S 30
-/* EXEC timeouts: most verbs are instant; a build verb (app build,
- * shell component apply/build — bundler + hermesc + sign +
- * install) legitimately runs far past the 30 s bound on device,
- * and killing it mid-build read as a mysterious build failure. */
+/* EXEC timeouts: most verbs are instant; a build verb (app
+ * build/apply, shell component apply/build — bundler + hermesc +
+ * sign + install + launch) legitimately runs far past the 30 s
+ * bound on device, and killing it mid-build read as a mysterious
+ * build failure. `app apply` was missing from the build list
+ * (2026-12-30, GF65: "the AI can build an app, but the app won't
+ * open"): the daemon SIGKILLed the CLI at 30 s, the orphaned node
+ * bundler finished the .sevyn bundle, but install + launch never
+ * ran — built, never opened. Env overrides exist so the host test
+ * can prove the classification with scaled-down bounds. */
 #define EXEC_TIMEOUT_S 30
 #define EXEC_BUILD_TIMEOUT_S 180
+static int exec_timeout_s(int build)
+{
+    const char *v = getenv(build ? "SEVYN_AID_EXEC_BUILD_TIMEOUT_S"
+                                 : "SEVYN_AID_EXEC_TIMEOUT_S");
+    if (v && *v) {
+        int n = atoi(v);
+        if (n >= 1 && n <= 3600)
+            return n;
+    }
+    return build ? EXEC_BUILD_TIMEOUT_S : EXEC_TIMEOUT_S;
+}
 #define UPDATE_APPLY_WAIT_S 5
 /* Pristine stock bundles: the offline reinstall source, never
  * writable by the AI in any mode (design §3.5). */
@@ -2058,18 +2075,19 @@ static int exec_cli(const struct action *a, char *err, size_t errcap)
      * watch verbs (app dev, shell component dev) never return by
      * design and stay on the short bound — the prompt steers the
      * model to apply, not dev. */
-    int timeout_s = EXEC_TIMEOUT_S;
+    int timeout_s = exec_timeout_s(0);
     if (nargs >= 3 && strcmp(argv[1], "app") == 0 &&
         (strcmp(argv[2], "build") == 0 ||
+         strcmp(argv[2], "apply") == 0 ||
          strcmp(argv[2], "sign") == 0 ||
          strcmp(argv[2], "keygen") == 0))
-        timeout_s = EXEC_BUILD_TIMEOUT_S;
+        timeout_s = exec_timeout_s(1);
     if (nargs >= 4 && strcmp(argv[1], "shell") == 0 &&
         strcmp(argv[2], "component") == 0 &&
         (strcmp(argv[3], "apply") == 0 ||
          strcmp(argv[3], "build") == 0 ||
          strcmp(argv[3], "create") == 0))
-        timeout_s = EXEC_BUILD_TIMEOUT_S;
+        timeout_s = exec_timeout_s(1);
     /* Capture stdout+stderr (tail): the RESULT detail is what the
      * model re-plans from, so it must carry the verb's real
      * output — "installed=1 enabled=1" on success, the actual

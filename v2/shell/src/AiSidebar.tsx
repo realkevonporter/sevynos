@@ -846,7 +846,14 @@ export function AiSidebar(props: {
   const openBuiltApp = (): void => {
     const b = buildRef.current;
     if (!b || !b.appId) return;
-    if (typeof Sevyn.launchApp === "function" && Sevyn.launchApp(b.appId)) {
+    // `app apply` already launched it, so a plain launchApp hits
+    // appd's already-running refusal for a single-instance app and
+    // read as "couldn't open it" (2026-12-30). Focus the running
+    // window first; launch only when nothing is running.
+    if (
+      (typeof Sevyn.focusApp === "function" && Sevyn.focusApp(b.appId)) ||
+      (typeof Sevyn.launchApp === "function" && Sevyn.launchApp(b.appId))
+    ) {
       updateBuild((prev) => ({ ...prev, launched: true, openError: null }));
       Sevyn.log("AI-SIDEBAR build opened id=" + b.appId);
     } else {

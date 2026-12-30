@@ -319,6 +319,16 @@ with tempfile.TemporaryDirectory() as td:
           any(line.startswith("INSTALL ") for line in received)
           and any(line.startswith("LAUNCH ") for line in received),
           str(received))
+    # Rebuild-while-running: apply closes the old instance before
+    # launching, or a single-instance app refuses the relaunch as
+    # already-running and the new bundle never opens (2026-12-30).
+    check("app apply closes before launch",
+          any(line.startswith("CLOSE ") for line in received)
+          and received.index(next(l for l in received
+                                  if l.startswith("CLOSE ")))
+          < received.index(next(l for l in received
+                                if l.startswith("LAUNCH "))),
+          str(received))
     plain_bundle = plain / (plain.name + ".sevyn")
     if plain_bundle.exists():
         with zipfile.ZipFile(plain_bundle) as z:

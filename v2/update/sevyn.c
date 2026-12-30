@@ -26418,6 +26418,33 @@ static int appd_verb(const char *verb, const char *arg)
     return print_reply(line);
 }
 
+/* appd_verb without printing the reply: for best-effort verbs
+ * whose failure is expected (CLOSE of a not-running app before a
+ * relaunch) — the error line would pollute apply's proof output
+ * the AI re-plans from. Returns appd_verb's code. */
+static int appd_verb_quiet(const char *verb, const char *arg)
+{
+    int fd = connect_sock("SEVYN_APPS_SOCK", DEFAULT_APPS_SOCK);
+    if (fd < 0)
+        return 1;
+    char line[16384];
+    if (snprintf(line, sizeof(line), "%s %s", verb, arg) >=
+        (int)sizeof(line)) {
+        close(fd);
+        return 1;
+    }
+    if (send_line(fd, line) != 0) {
+        close(fd);
+        return 1;
+    }
+    int rc = read_line(fd, line, sizeof(line)) > 0 &&
+                     strncmp(line, "OK ", 3) == 0
+                 ? 0
+                 : 1;
+    close(fd);
+    return rc;
+}
+
 static int cmd_app_launch(int argc, char **argv)
 {
     if (argc < 4 || argc > 5)
@@ -27069,6 +27096,13 @@ static int cmd_app_apply(int argc, char **argv)
         }
     }
     printf("id=%s installed=1\n", id);
+    /* Close any running instance first (the dev-cycle and shell
+     * apply precedents): a single-instance app rebuilt while it is
+     * still running refuses the relaunch as already-running, so
+     * apply reported installed but the new bundle never opened
+     * (2026-12-30). Not-running is fine — CLOSE's reply is
+     * discarded either way. */
+    appd_verb_quiet("CLOSE", id);
     {
         char *launch_argv[] = { (char *)"sevyn", (char *)"app",
                                 (char *)"launch", id, NULL };
