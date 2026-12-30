@@ -1674,7 +1674,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
             mx = max(math.hypot(a[0]-b[0], a[1]-b[1]),
                      math.hypot(b[0]-c[0], b[1]-c[1]),
                      math.hypot(c[0]-a[0], c[1]-a[1]))
-            if mx > 24.0 and depth < 6:
+            if mx > (64.0 if detail else 128.0) and depth < 6:
                 ab = ((a[0]+b[0])/2, (a[1]+b[1])/2)
                 bc = ((b[0]+c[0])/2, (b[1]+c[1])/2)
                 ca = ((c[0]+a[0])/2, (c[1]+a[1])/2)
