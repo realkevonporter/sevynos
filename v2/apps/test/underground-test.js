@@ -887,7 +887,7 @@ check("net: pack/unpack roundtrip + ghost instances", () => {
     rotY: 1.2,
     custom: packed,
   });
-  assert.equal(remote.carIndex, 0);
+  assert.equal(remote.carIndex, 1); // Accord is index 0, hatch index 1
   assert.equal(remote.paint, 5);
   assert.equal(remote.neon, 2);
   assert.equal(remote.progress, 42);
