@@ -1,4 +1,5 @@
 {
+ "acUnits": 2056,
  "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0. Elevation: NASA/USGS SRTM via OpenTopoData.",
  "bridgeCables": 42,
  "bridgePiers": 620,
@@ -18,6 +19,7 @@
   "roads": 4135,
   "water": 14
  },
+ "crosswalks": 463,
  "facades": {
   "apartments": 58,
   "boathouse:no-windows": 1,
@@ -50,6 +52,7 @@
   "yes:midrise": 67,
   "yes:tower": 8
  },
+ "fireEscapes": 102,
  "goldMarkers": 0,
  "landmarkHeightsM": {
   "City Place I": 164.0,
@@ -70,10 +73,10 @@
  },
  "lods": {
   "lod0": {
-   "bytes": 29513284,
+   "bytes": 53520336,
    "cells": 132,
-   "tris": 297279,
-   "verts": 589825
+   "tris": 572944,
+   "verts": 1181678
   },
   "lod1": {
    "bytes": 7078572,
@@ -82,9 +85,14 @@
    "verts": 100015
   }
  },
+ "manholes": 1097,
  "parkPaths": 65,
+ "rooftopProps": 651,
  "source": "hartford.json",
  "sourceSha256": "434c1efb67836407385cff109084fb22e663fc676c853321cc4c37ade7e4ef66",
- "trees": 1596,
+ "storefronts": 846,
+ "streetProps": 897,
+ "streetTrees": 772,
+ "trees": 1986,
  "windows": 81370
 }

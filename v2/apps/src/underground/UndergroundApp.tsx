@@ -34,6 +34,7 @@ import { frameJsonWithWorld, undergroundWorld, worldLabel } from "../game-world"
 import {
   APP_ID,
   BoxIndex,
+  parkedCarCollisionBoxes,
   ENGINE_VERSION,
   GAME_VERSION,
   CARS,
@@ -228,7 +229,12 @@ export function UndergroundApp(): React.ReactElement {
   sizeRef.current = { width, height };
   const cityRef = React.useRef(generateCity());
   const boxIndexRef = React.useRef(
-    new BoxIndex(cityCollisionBoxes(cityRef.current)),
+    // Buildings + parked cars (scene leap): parked cars are
+    // solid, never drive-through.
+    new BoxIndex([
+      ...cityCollisionBoxes(cityRef.current),
+      ...parkedCarCollisionBoxes(),
+    ]),
   );
   const careerRef = React.useRef<Career>(newCareer());
   const [screen, setScreen] = React.useState<Screen>("menu");

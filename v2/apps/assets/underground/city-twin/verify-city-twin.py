@@ -99,6 +99,13 @@ def main():
     check("arena massing present", heights.get("PeoplesBank Arena", 0) > 20)
     check("zero gold markers", report["goldMarkers"] == 0)
     check("trees planted", report["trees"] > 800, str(report["trees"]))
+    # Scene-leap street/facade detail (2026-12-29).
+    for key, floor in (("streetTrees", 400), ("streetProps", 400),
+                       ("acUnits", 800), ("fireEscapes", 40),
+                       ("storefronts", 300), ("crosswalks", 150),
+                       ("manholes", 400), ("rooftopProps", 200)):
+        check("scene detail " + key, report.get(key, 0) > floor,
+              str(report.get(key)))
     check("park paths", report["parkPaths"] > 20, str(report["parkPaths"]))
     check("bridge piers", report["bridgePiers"] > 100,
           str(report["bridgePiers"]))

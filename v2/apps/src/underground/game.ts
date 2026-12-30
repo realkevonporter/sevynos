@@ -51,7 +51,7 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.11.8";
+export const GAME_VERSION = "1.11.9";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
@@ -1900,6 +1900,86 @@ export function modelPath(file: string): string {
 
 const STATIC_RADIUS = 235;
 
+// ------------------------------------------------------------------
+// Parked cars (scene leap, 2026-12-29): deterministic curb
+// parking along every road line so streets read inhabited, not
+// empty. Slots every 11 m at the curb (offset 6.9 m, clear of
+// the 4 m traffic lanes), seeded occupancy, none within 15 m
+// of an intersection. Placements feed both the static scene
+// (body + wheels, LOD by distance) and collision boxes, so a
+// parked car is solid, never drive-through.
+// ------------------------------------------------------------------
+
+export interface ParkedCar {
+  x: number;
+  z: number;
+  heading: number;
+  model: string;
+  paint: [number, number, number];
+  wheel: number;
+}
+
+const PARKED_MODELS = ["car-sedan.glb", "car-hatch.glb", "car-coupe.glb"];
+
+export function parkedCarPlacements(): ParkedCar[] {
+  const out: ParkedCar[] = [];
+  const hash = (a: number, b: number): number =>
+    Math.abs(Math.sin(a * 127.1 + b * 311.7) * 43758.5453) % 1;
+  for (let line = 0; line <= 7; line++) {
+    for (const vertical of [true, false]) {
+      for (const side of [-1, 1]) {
+        for (let slot = 0; slot < 48; slot++) {
+          const along = -CITY_HALF + 14 + slot * 11;
+          // Keep intersections + crosswalks clear.
+          let nearCross = false;
+          for (let j = 0; j <= 7; j++) {
+            if (Math.abs(along - roadLine(j)) < 15) nearCross = true;
+          }
+          if (nearCross) continue;
+          const h = hash(line * 3 + (vertical ? 0 : 40) + side, slot);
+          if (h > 0.38) continue;
+          const curb = roadLine(line) + side * 6.9;
+          const x = vertical ? curb : along;
+          const z = vertical ? along : curb;
+          // Face along the street, direction of the nearest lane.
+          const heading = vertical
+            ? side > 0
+              ? 0
+              : Math.PI
+            : side > 0
+              ? -Math.PI / 2
+              : Math.PI / 2;
+          out.push({
+            x,
+            z,
+            heading,
+            model: PARKED_MODELS[Math.floor(h * 7.9) % 3],
+            paint: PAINTS[Math.floor(h * 23.7) % (PAINTS.length - 1)].rgb,
+            wheel: Math.floor(h * 11.3) % 3,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** AABBs for parked cars, merged into the city collision index
+ * by the app (and tests) so parked cars are solid. */
+export function parkedCarCollisionBoxes(): [number, number, number, number][] {
+  return parkedCarPlacements().map((p) => {
+    const vertical = Math.abs(Math.sin(p.heading)) < 0.5;
+    const hx = vertical ? 1.05 : 2.3;
+    const hz = vertical ? 2.3 : 1.05;
+    return [p.x - hx, p.z - hz, p.x + hx, p.z + hz] as [
+      number,
+      number,
+      number,
+      number,
+    ];
+  });
+}
+
 export function buildStaticInstances(
   city: City,
   centerX: number,
@@ -2018,8 +2098,12 @@ export function buildStaticInstances(
   }
   for (const b of city.buildings) {
     if (!near(b.x, b.z, propRadius)) continue;
-    // Storefront module on the sign wall face (ground floor).
-    if (b.sign >= 0) {
+    // Storefront module on the sign wall face (ground floor);
+    // scene leap: seeded share of unsigned buildings too, so
+    // the ground floor is lit along the whole street.
+    const shopHash =
+      Math.abs(Math.sin(b.x * 39.7 + b.z * 17.3) * 43758.5453) % 1;
+    if (b.sign >= 0 || shopHash < 0.45) {
       const spots: [number, number, number][] = [
         [b.x, b.z - b.d / 2 - 0.4, Math.PI],
         [b.x, b.z + b.d / 2 + 0.4, 0],
@@ -2035,23 +2119,111 @@ export function buildStaticInstances(
       });
     }
   }
-  const propModels = ["bench.glb", "planter.glb", "hydrant.glb", "bus-stop.glb", "dumpster.glb"];
+  const propModels = [
+    "bench.glb",
+    "planter.glb",
+    "hydrant.glb",
+    "bus-stop.glb",
+    "dumpster.glb",
+    "cone.glb",
+    "barrier.glb",
+  ];
   for (let bz = 0; bz < 7; bz++) {
     for (let bx = 0; bx < 7; bx++) {
       const cx = roadLine(bx) + CITY_PITCH / 2;
       const cz = roadLine(bz) + CITY_PITCH / 2;
-      if (!near(cx, cz, quality > 0 ? 150 : 100)) continue;
-      // Two props per block on the south sidewalk edge.
-      for (let k = 0; k < 2; k++) {
-        const hash = Math.abs(Math.sin(bx * 127.1 + bz * 311.7 + k * 74.7) * 43758.5453) % 1;
-        const model = propModels[Math.floor(hash * propModels.length)];
+      if (!near(cx, cz, quality > 0 ? 165 : 105)) continue;
+      // Scene leap: props on all four sidewalk edges (was two
+      // on the south edge only), three per edge, plus a
+      // topiary tree (scaled planter) at each block corner.
+      for (let edge = 0; edge < 4; edge++) {
+        for (let k = 0; k < 2; k++) {
+          const hash =
+            Math.abs(
+              Math.sin(bx * 127.1 + bz * 311.7 + edge * 57.3 + k * 74.7) *
+                43758.5453,
+            ) % 1;
+          if (hash < 0.18) continue; // gaps keep it uncluttered
+          // Rotate through prop types so every kind appears
+          // along a street, hash only jitters the phase.
+          const model =
+            propModels[
+              (bx * 3 + bz * 5 + edge * 2 + k + Math.floor(hash * 3)) %
+                propModels.length
+            ];
+          const along = -19 + k * 38 + (hash - 0.5) * 12;
+          const inset = CITY_PITCH / 2 - 9.6;
+          const pos: [number, number, number] =
+            edge === 0
+              ? [cx + along, 0.15, cz - inset]
+              : edge === 1
+                ? [cx + along, 0.15, cz + inset]
+                : edge === 2
+                  ? [cx - inset, 0.15, cz + along]
+                  : [cx + inset, 0.15, cz + along];
+          out.push({
+            model: modelPath(model),
+            pos,
+            rotY:
+              model === "bus-stop.glb" || model === "bench.glb"
+                ? (edge * Math.PI) / 2
+                : hash * Math.PI,
+            castShadow: false,
+          });
+        }
+      }
+      for (const [ox, oz] of [
+        [-1, -1],
+        [1, 1],
+      ] as const) {
+        const tx = cx + ox * (CITY_PITCH / 2 - 12.2);
+        const tz = cz + oz * (CITY_PITCH / 2 - 12.2);
+        if (!near(tx, tz, quality > 0 ? 150 : 95)) continue;
         out.push({
-          model: modelPath(model),
-          pos: [cx - 22 + hash * 44, 0.15, cz - CITY_PITCH / 2 + 9.6],
-          rotY: model === "bus-stop.glb" || model === "bench.glb" ? 0 : hash * Math.PI,
+          model: modelPath("planter.glb"),
+          pos: [tx, 0.15, tz],
+          scale3: [1.1, 1.9, 1.1],
           castShadow: false,
         });
       }
+    }
+  }
+  // Parked cars at the curb (body + wheels, LOD by distance;
+  // collision boxes come from parkedCarCollisionBoxes()).
+  for (const p of parkedCarPlacements()) {
+    const dist = Math.hypot(p.x - centerX, p.z - centerZ);
+    if (dist > (quality > 0 ? 132 : 92)) continue;
+    const lod = dist <= 38 ? 1 : 2;
+    out.push({
+      model: modelPath(lodModelFile(p.model, lod as 1 | 2)),
+      pos: [p.x, 0, p.z],
+      rotY: p.heading,
+      paint: p.paint,
+      neon: [0, 0, 0],
+      castShadow: dist <= 60,
+    });
+    if (dist > 58) continue; // far parked cars: body only
+    const fx = Math.sin(p.heading);
+    const fz = Math.cos(p.heading);
+    const rx = Math.cos(p.heading);
+    const rz = -Math.sin(p.heading);
+    for (const [along, side] of [
+      [1.325, -0.82],
+      [1.325, 0.82],
+      [-1.325, -0.82],
+      [-1.325, 0.82],
+    ] as const) {
+      out.push({
+        model: modelPath(lodModelFile(`wheel-${p.wheel}.glb`, lod as 1 | 2)),
+        pos: [
+          p.x + fx * along + rx * side,
+          0.34,
+          p.z + fz * along + rz * side,
+        ],
+        rotY: p.heading,
+        paint: [0.75, 0.78, 0.82],
+        castShadow: false,
+      });
     }
   }
   // Streetlights.

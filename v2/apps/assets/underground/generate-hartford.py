@@ -89,6 +89,16 @@ MATERIALS = [
     ("bridge-steel", (0.20, 0.26, 0.30), (0, 0, 0), 0.65, 0.45),
     ("arena-panel", (0.34, 0.36, 0.40), (0, 0, 0), 0.25, 0.60),
     ("path", (0.42, 0.36, 0.27), (0, 0, 0), 0.0, 0.94),
+    # Scene-leap detail materials (2026-12-29): facade trim
+    # (sills/lintels/cornices/string courses), striped shop
+    # awnings, emissive sign bands, white road paint, and the
+    # two painted-metal prop colours (hydrants / bins).
+    ("trim", (0.58, 0.54, 0.47), (0, 0, 0), 0.0, 0.82),
+    ("awning", (0.42, 0.16, 0.14), (0, 0, 0), 0.0, 0.88),
+    ("signage", (0.10, 0.12, 0.16), (0.85, 0.55, 0.22), 0.0, 0.45),
+    ("paint-white", (0.82, 0.84, 0.86), (0.16, 0.17, 0.18), 0.0, 0.62),
+    ("prop-red", (0.48, 0.08, 0.07), (0, 0, 0), 0.25, 0.55),
+    ("prop-green", (0.10, 0.26, 0.16), (0, 0, 0), 0.35, 0.60),
 ]
 MAT = {name: i for i, (name, *_rest) in enumerate(MATERIALS)}
 WALLS = ["wall-brick", "wall-stone", "wall-concrete", "wall-glass",
@@ -129,6 +139,8 @@ UV_SCALE = {
     "gold": 4.0, "marble": 6.0, "lamp": 1.0, "pole": 2.0,
     "tree-canopy": 3.0, "tree-trunk": 1.5, "bridge-steel": 4.0,
     "arena-panel": 6.0, "path": 3.0,
+    "trim": 3.0, "awning": 1.6, "signage": 2.4,
+    "paint-white": 2.0, "prop-red": 0.8, "prop-green": 0.8,
 }
 # Albedo edge length (px, power of two). Normal/MR are half.
 TEX_SIZE = {
@@ -137,10 +149,12 @@ TEX_SIZE = {
     "wall-brick": 128, "wall-stone": 128, "wall-concrete": 128,
     "wall-glass": 128, "wall-dark": 128, "wall-sand": 128,
     "wall-slate": 128, "wall-white": 128,
-    "paint": 64, "win-warm": 64, "win-cool": 64, "win-dark": 64,
+    "paint": 64, "win-warm": 128, "win-cool": 128, "win-dark": 128,
     "gold": 64, "lamp": 64, "pole": 64,
     "tree-canopy": 64, "tree-trunk": 64, "bridge-steel": 64,
     "arena-panel": 128, "path": 64,
+    "trim": 64, "awning": 64, "signage": 64,
+    "paint-white": 64, "prop-red": 64, "prop-green": 64,
 }
 NORMAL_SCALE = {
     "asphalt": 0.7, "pavement": 0.8, "ground": 0.6, "park": 0.7,
@@ -469,24 +483,47 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
         height = fine * 0.2
         rough = _lerp(166.0, 217.0, wear)
     elif name in ("win-warm", "win-cool", "win-dark"):
-        frame = u < 0.07 or u > 0.93 or v < 0.06 or v > 0.94 or \
-            abs(u - 0.5) < 0.025
+        # Room-depth window (scene leap): deep frame + transom
+        # bar, ceiling-light falloff, back-wall gradient,
+        # furniture/plant silhouettes along the sill, curtain
+        # edge. Zero extra tris -- the depth is in the map.
+        frame = u < 0.08 or u > 0.92 or v < 0.05 or v > 0.95 or \
+            abs(u - 0.5) < 0.028 or abs(v - 0.78) < 0.022
+        reveal = u < 0.14 or u > 0.86 or v > 0.89  # jamb shadow
         blinds = 0.55 + 0.45 * math.sin(v * 14 * 2 * math.pi)
         curtain = _clamp01((n1(u, v) - 0.5) / 0.25)
-        col = tuple(c * (0.75 + blinds * 0.35) for c in col)
-        col = _blend3(col, (150, 140, 124), curtain * 0.35)
+        ceiling = _clamp01((v - 0.55) / 0.4)  # bright at top
+        sill_dark = _clamp01((0.22 - v) / 0.22)
+        # Silhouettes: lamp shade, plant, chair back (fixed
+        # shapes in window space, softened by the quantizer).
+        lamp = (u - 0.72) ** 2 / 0.006 + (v - 0.34) ** 2 / 0.02 < 1.0
+        plant = (u - 0.20) ** 2 / 0.004 + (v - 0.18) ** 2 / 0.012 < 1.0
+        chair = 0.34 < u < 0.56 and v < 0.30
+        col = tuple(c * (0.62 + blinds * 0.28 + ceiling * 0.45)
+                    for c in col)
+        col = _blend3(col, (150, 140, 124), curtain * 0.30)
+        col = _blend3(col, (52, 44, 38), sill_dark * 0.45)
+        if chair or plant:
+            col = _blend3(col, (30, 26, 24), 0.75)
+        if reveal and not frame:
+            col = _blend3(col, (40, 40, 46), 0.55)
         if frame:
-            col = (44, 46, 52)
-        height = 0.1 - (0.5 if frame else 0.0)
+            col = (40, 42, 48)
+        height = 0.1 - (0.6 if frame else 0.25 if reveal else 0.0)
         if name == "win-dark":
             rough, metal = 46.0, 128.0
             shine = _clamp01(1.0 - abs((u + v * 0.7) % 0.6 - 0.3) * 5.0)
             col = tuple(c + shine * 30 for c in col)
         else:
             rough, metal = 89.0, 0.0
-            glow = (0.35 + blinds * 0.55) * (1.0 - curtain * 0.4)
+            glow = (0.30 + blinds * 0.35 + ceiling * 0.45) * \
+                (1.0 - curtain * 0.35) * (1.0 - sill_dark * 0.5)
+            if lamp:
+                glow = 1.15
+            if chair or plant or reveal:
+                glow *= 0.25
             emissive = (0, 0, 0) if frame else \
-                tuple(255 * glow for _ in range(3))
+                tuple(min(255, 255 * glow) for _ in range(3))
     elif name == "gold":
         brush = 0.5 + 0.5 * math.sin(u * 48 * 2 * math.pi + grain * 4)
         col = tuple(c * (0.85 + brush * 0.3) for c in col)
@@ -542,6 +579,57 @@ def _surface_pixel(name, u, v, n1, n2, n3, speckle):
         col = tuple(c * (0.85 + grain * 0.3) + speckle * 10 for c in col)
         height = grain * 0.35 + speckle * 0.15
         rough = 240.0
+    elif name == "trim":
+        # Cut-stone trim: fine grain, tooling lines, drip stain.
+        tool = 0.5 + 0.5 * math.sin(u * 40 * 2 * math.pi)
+        col = tuple(c * (0.88 + grain * 0.22 + tool * 0.05)
+                    for c in col)
+        col = _blend3(col, (70, 66, 60),
+                      _clamp01((n2(u, v) - 0.62) / 0.15) * 0.4)
+        height = grain * 0.25
+        rough = 209.0
+    elif name == "awning":
+        # Striped canvas: alternating bands + seam + sag shading.
+        band = int(u * 6) % 2
+        seam = (u * 6) % 1.0 < 0.06
+        col = tuple(c * (0.55 + band * 0.75 + grain * 0.18)
+                    for c in col)
+        if band:
+            col = _blend3(col, (214, 200, 178), 0.72)
+        if seam:
+            col = _blend3(col, (40, 34, 32), 0.7)
+        height = band * 0.15 - (0.4 if seam else 0.0)
+        rough = 224.0
+    elif name == "signage":
+        # Sign band: dark cabinet, lit letter-block rows (abstract
+        # blocks, no real business names), border tube glow.
+        border = u < 0.04 or u > 0.96 or v < 0.08 or v > 0.92
+        cell = int(u * 14)
+        letter = 0.30 < v < 0.72 and (u * 14) % 1.0 > 0.22 and \
+            _hash_lattice(cell, 7, 0x516E) > 0.28
+        col = tuple(c * (0.8 + grain * 0.3) for c in col)
+        if letter:
+            col = (232, 196, 140)
+        if border:
+            col = (120, 84, 44)
+        height = 0.3 if letter or border else 0.0
+        rough = 115.0
+        emissive = (255, 255, 255) if letter else \
+            (150, 150, 150) if border else (24, 24, 24)
+    elif name == "paint-white":
+        wear = _clamp01((grain - 0.42) / 0.3)
+        col = tuple(c * (0.92 + fine * 0.12) for c in col)
+        col = _blend3(col, (74, 74, 78), wear * 0.6)
+        height = fine * 0.2
+        rough = _lerp(158.0, 214.0, wear)
+    elif name in ("prop-red", "prop-green"):
+        # Painted cast metal: chips, rust bleed, worn highlights.
+        chip = _clamp01((n2(u, v) - 0.66) / 0.12)
+        col = tuple(c * (0.82 + grain * 0.34) for c in col)
+        col = _blend3(col, (96, 62, 40), chip * 0.65)
+        height = grain * 0.3 - chip * 0.4
+        rough = _lerp(140.0, 215.0, chip)
+        metal = _lerp(64.0, 20.0, chip)
     return col, height, rough, metal, emissive
 
 
@@ -938,28 +1026,74 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
     if stats is None:
         stats = {}
     for k in ("trees", "park_paths", "bridge_piers", "bridge_towers",
-              "bridge_cables", "windows", "facades", "landmarks"):
+              "bridge_cables", "windows", "facades", "landmarks",
+              "street_trees", "street_props", "ac_units",
+              "fire_escapes", "storefronts", "crosswalks",
+              "manholes", "rooftop_props"):
         stats.setdefault(k, {} if k in ("facades", "landmarks") else 0)
     chunks = {}
 
     def chunk_for(x, z):
         return chunks.setdefault(cell_of(x, z), Chunk())
 
-    def tree(ch, x, z, seed):
-        y = elev.at(x, z)
-        h = 4.5 + seed * 3.5
-        r = 1.7 + seed * 1.3
-        ch.box("tree-trunk", x, y + h * 0.3, z, 0.32, h * 0.6, 0.32)
-        cy = y + h * 0.62
+    # Building AABBs (expanded) so street trees/props never
+    # plant inside a footprint that fronts the road.
+    bldg_grid = {}
+    for b in data["buildings"]:
+        xs = [p[0] for p in b["p"]]
+        zs = [p[1] for p in b["p"]]
+        box = (min(xs) - 1.2, min(zs) - 1.2, max(xs) + 1.2, max(zs) + 1.2)
+        for gx in range(int(box[0] // 64), int(box[2] // 64) + 1):
+            for gz in range(int(box[1] // 64), int(box[3] // 64) + 1):
+                bldg_grid.setdefault((gx, gz), []).append(box)
+
+    def in_building(x, z):
+        for box in bldg_grid.get((int(x // 64), int(z // 64)), ()):
+            if box[0] <= x <= box[2] and box[1] <= z <= box[3]:
+                return True
+        return False
+
+    def canopy_blob(ch, cx, cy, cz, r, squash=0.82):
         seg = 6
-        top = (x, cy + r * 1.5, z)
-        bot = (x, cy - r * 0.55, z)
-        ring = [(x + r * math.cos(s / seg * 2 * math.pi), cy,
-                 z + r * math.sin(s / seg * 2 * math.pi)) for s in range(seg)]
+        top = (cx, cy + r * squash, cz)
+        bot = (cx, cy - r * squash * 0.72, cz)
+        ring = []
+        for s in range(seg):
+            a = s / seg * 2 * math.pi
+            wob = 0.86 + 0.28 * hash01(cx + s * 3.1, cz - s * 1.7)
+            ring.append((cx + r * wob * math.cos(a),
+                         cy + (hash01(s * 7.3, cx) - 0.5) * r * 0.3,
+                         cz + r * wob * math.sin(a)))
         for s in range(seg):
             ch.tri("tree-canopy", top, ring[s], ring[(s + 1) % seg])
             ch.tri("tree-canopy", bot, ring[(s + 1) % seg], ring[s])
+
+    def tree(ch, x, z, seed, street=False):
+        y = elev.at(x, z)
+        h = 4.5 + seed * 3.5
+        r = 1.7 + seed * 1.3
+        # Tapered trunk (two stacked boxes) + 3 branch boxes
+        # reaching into the canopy blobs.
+        for (ax, az) in ((0.19, 0.0), (0.0, 0.19)):
+            ch.quad("tree-trunk",
+                    (x - ax, y, z - az), (x + ax, y, z + az),
+                    (x + ax * 0.55, y + h * 0.62, z + az * 0.55),
+                    (x - ax * 0.55, y + h * 0.62, z - az * 0.55))
+        if street:
+            # Tree grate: dark square at the pit.
+            ch.quad("pole", (x - 0.85, y + 0.16, z - 0.85),
+                    (x + 0.85, y + 0.16, z - 0.85),
+                    (x + 0.85, y + 0.16, z + 0.85),
+                    (x - 0.85, y + 0.16, z + 0.85))
+        cy = y + h * 0.66
+        for k in range(2):
+            a = seed * 6.28 + k * 3.14
+            bx, bz = x + math.cos(a) * r * 0.58, z + math.sin(a) * r * 0.58
+            canopy_blob(ch, bx, cy + (k % 2) * r * 0.35, bz, r * 0.74)
+        canopy_blob(ch, x, cy + r * 0.55, z, r * 0.85)
         stats["trees"] += 1
+        if street:
+            stats["street_trees"] += 1
 
     # Parks + water (skip underground tunnel conduits).
     for park in data["parks"]:
@@ -983,7 +1117,7 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                                        "Riverside", "Great River", "Colt Park"))
         if area < 2500 and not hero:
             continue
-        spacing = 15.0 if hero else 21.0
+        spacing = 18.0 if hero else 26.0
         xs = [p[0] for p in poly]
         zs = [p[1] for p in poly]
         gx = math.floor(min(xs) / spacing) * spacing
@@ -1033,6 +1167,56 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             tri = [(pts[k][0], 0.12, pts[k][1]) for k in (ia, ib, ic)]
             ch.tri("water", tri[0], tri[2], tri[1])
 
+    # Street-prop helpers (scene leap, LOD0 only): hydrants,
+    # litter bins, sign posts, manholes. All original low-poly
+    # procedural forms, placed by seeded hash along real OSM
+    # road centrelines, skipped inside building footprints.
+    def hydrant(x, z):
+        y = elev.at(x, z)
+        ch = chunk_for(x, z)
+        ch.box("prop-red", x, y + 0.32, z, 0.34, 0.64, 0.34)
+        ch.box("prop-red", x, y + 0.72, z, 0.26, 0.18, 0.26)
+        ch.box("trim", x, y + 0.86, z, 0.16, 0.12, 0.16)
+        ch.box("prop-red", x, y + 0.45, z, 0.58, 0.2, 0.2)
+        stats["street_props"] += 1
+
+    def litter_bin(x, z):
+        y = elev.at(x, z)
+        ch = chunk_for(x, z)
+        ch.box("prop-green", x, y + 0.42, z, 0.52, 0.84, 0.52)
+        ch.box("pole", x, y + 0.88, z, 0.58, 0.09, 0.58)
+        ch.box("pole", x, y + 0.62, z + 0.27, 0.34, 0.1, 0.03)
+        stats["street_props"] += 1
+
+    def sign_post(x, z, rot):
+        y = elev.at(x, z)
+        ch = chunk_for(x, z)
+        ch.box("pole", x, y + 1.5, z, 0.09, 3.0, 0.09)
+        ch.box("signage", x, y + 2.75, z, 0.95, 0.62, 0.06, rot=rot)
+        stats["street_props"] += 1
+
+    def manhole(x, z):
+        y = elev.at(x, z) + 0.10
+        ch = chunk_for(x, z)
+        seg = 8
+        c = (x, y, z)
+        ring = [(x + 0.42 * math.cos(s / seg * 2 * math.pi), y,
+                 z + 0.42 * math.sin(s / seg * 2 * math.pi))
+                for s in range(seg)]
+        for s in range(seg):
+            ch.tri("pole", c, ring[(s + 1) % seg], ring[s])
+        stats["manholes"] += 1
+
+    # Junction nodes (shared road endpoints) for crosswalks.
+    junction_deg = {}
+    for road in data["roads"]:
+        if road["c"] in ("footway", "path", "cycleway", "steps",
+                         "elevator"):
+            continue
+        for p in (road["p"][0], road["p"][-1]):
+            key = (round(p[0]), round(p[1]))
+            junction_deg[key] = junction_deg.get(key, 0) + 1
+
     # Roads: ribbons. Drivable asphalt + centre paint; footways
     # as pavement detail; steps/cycleway/path skipped (labelled).
     # Bridges get structure: paired piers, parapets, and on long
@@ -1069,6 +1253,38 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             ch.quad(mat,
                     (x0 - px, y0, z0 - pz), (x0 + px, y0, z0 + pz),
                     (x1 + px, y1, z1 + pz), (x1 - px, y1, z1 - pz))
+            # Sidewalks + curbs (scene leap): raised pavement
+            # ribbon and curb face on both sides of surface
+            # streets, so the road edge reads as built street,
+            # not a decal on grass. LOD0 only.
+            if detail and not bridge and cls in (
+                    "primary", "secondary", "tertiary",
+                    "pedestrian") and half >= 3.0:
+                ux, uz = px / half, pz / half
+                for sgn in (-1, 1):
+                    ix0, iz0 = x0 + ux * half * sgn, z0 + uz * half * sgn
+                    ix1, iz1 = x1 + ux * half * sgn, z1 + uz * half * sgn
+                    ox0 = ix0 + ux * 2.3 * sgn
+                    oz0 = iz0 + uz * 2.3 * sgn
+                    ox1 = ix1 + ux * 2.3 * sgn
+                    oz1 = iz1 + uz * 2.3 * sgn
+                    walk = [(ix0, y0 + 0.14, iz0), (ox0, y0 + 0.14, oz0),
+                            (ox1, y1 + 0.14, oz1), (ix1, y1 + 0.14, iz1)]
+                    if sgn < 0:
+                        walk = [walk[1], walk[0], walk[3], walk[2]]
+                    ch.quad("pavement", *walk)
+                    ch.quad("trim",
+                            (ix0, y0 - 0.02, iz0), (ix1, y1 - 0.02, iz1),
+                            (ix1, y1 + 0.14, iz1), (ix0, y0 + 0.14, iz0))
+                # Edge lines just inside the curb.
+                for sgn in (-1, 1):
+                    ex, ez = ux * (half - 0.35) * sgn, uz * (half - 0.35) * sgn
+                    wx, wz = ux * 0.09 * sgn, uz * 0.09 * sgn
+                    ch.quad("paint-white",
+                            (x0 + ex - wx, y0 + 0.035, z0 + ez - wz),
+                            (x0 + ex + wx, y0 + 0.035, z0 + ez + wz),
+                            (x1 + ex + wx, y1 + 0.035, z1 + ez + wz),
+                            (x1 + ex - wx, y1 + 0.035, z1 + ez - wz))
             if bridge:
                 # Deck edge girder + parapet rail (LOD0).
                 if detail:
@@ -1120,9 +1336,13 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                         stats["bridge_towers"] += 1
                         tower_at.remove(td)
             dist_along += ln
-            if detail and cls in PAINTED:
+            if detail and cls in PAINTED and not bridge:
+                # Centre dashes (yellow) + lane dashes (white)
+                # on wide streets, worn by hash gaps.
                 steps = max(1, int(ln // 9))
                 for s in range(steps):
+                    if hash01(x0 + s * 9.0, z0 - s * 3.0) < 0.12:
+                        continue  # worn away
                     t0 = (s * 9 + 1.0) / ln
                     t1 = min((s * 9 + 4.0) / ln, 1.0)
                     if t1 <= t0:
@@ -1135,15 +1355,128 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                     ch.quad("paint",
                             (ax - qx, ay, az - qz), (ax + qx, ay, az + qz),
                             (bx + qx, by, bz + qz), (bx - qx, by, bz - qz))
-            if detail and cls in ("primary", "secondary", "tertiary") and ln > 8:
-                count = int(ln // 48)
-                for s in range(count):
-                    t = (s * 48 + 24) / ln
-                    lx = x0 + dx * t + px * 1.05
-                    lz = z0 + dz * t + pz * 1.05
-                    ly = elev.at(lx, lz)
-                    ch.box("pole", lx, ly + 3.0, lz, 0.18, 6.0, 0.18)
-                    ch.box("lamp", lx, ly + 6.1, lz, 0.55, 0.22, 0.55)
+                    if half >= 5.5:
+                        for sgn in (-1, 1):
+                            ox, oz = px * 0.5 * sgn, pz * 0.5 * sgn
+                            ch.quad("paint-white",
+                                    (ax + ox - qx * 0.8, ay, az + oz - qz * 0.8),
+                                    (ax + ox + qx * 0.8, ay, az + oz + qz * 0.8),
+                                    (bx + ox + qx * 0.8, by, bz + oz + qz * 0.8),
+                                    (bx + ox - qx * 0.8, by, bz + oz - qz * 0.8))
+                # Crosswalk zebra + stop bar where this segment
+                # ends at a junction (shared OSM endpoint).
+                for (ex, ez, fx, fz) in ((x0, z0, dx / ln, dz / ln),
+                                         (x1, z1, -dx / ln, -dz / ln)):
+                    if junction_deg.get((round(ex), round(ez)), 0) < 3:
+                        continue
+                    if cls not in ("primary", "secondary", "tertiary",
+                                   "residential"):
+                        continue
+                    ux, uz = -fz, fx
+                    cy = elev.at(ex, ez) + 0.10
+                    stripes = max(3, int(half * 2 / 1.1))
+                    for si in range(stripes):
+                        off = -half + 0.7 + si * 1.1
+                        cxp = ex + fx * 2.6 + ux * off
+                        czp = ez + fz * 2.6 + uz * off
+                        ch.quad("paint-white",
+                                (cxp - fx * 1.5 - ux * 0.28, cy,
+                                 czp - fz * 1.5 - uz * 0.28),
+                                (cxp - fx * 1.5 + ux * 0.28, cy,
+                                 czp - fz * 1.5 + uz * 0.28),
+                                (cxp + fx * 1.5 + ux * 0.28, cy,
+                                 czp + fz * 1.5 + uz * 0.28),
+                                (cxp + fx * 1.5 - ux * 0.28, cy,
+                                 czp + fz * 1.5 - uz * 0.28))
+                    stats["crosswalks"] += 1
+            if detail and not bridge and cls in (
+                    "primary", "secondary", "tertiary", "residential"):
+                # Along-road detail by distance-along hash grid:
+                # manholes, wear patches, drains, street trees,
+                # hydrants/bins/signs, lamps both sides with arms.
+                ux, uz = px / half, pz / half
+                base = dist_along - ln
+                for step_m, kind in ((37.0, "manhole"), (53.0, "wear"),
+                                     (34.0, "tree"), (71.0, "prop"),
+                                     (72.0, "lamp")):
+                    d = math.ceil(base / step_m) * step_m
+                    while d < base + ln:
+                        t = (d - base) / ln
+                        mx, mz = x0 + dx * t, z0 + dz * t
+                        seed = hash01(mx * 0.31 + step_m, mz * 0.47)
+                        sgn = 1 if seed > 0.5 else -1
+                        if kind == "manhole" and seed > 0.35:
+                            manhole(mx + ux * (seed - 0.5) * half,
+                                    mz + uz * (seed - 0.5) * half)
+                        elif kind == "wear" and seed > 0.3:
+                            wy = elev.at(mx, mz) + 0.085
+                            wlen = 2.5 + seed * 4.0
+                            wwid = 1.2 + seed * 1.6
+                            fx, fz = dx / ln, dz / ln
+                            ox, oz = ux * (seed - 0.5) * half * 0.8, \
+                                uz * (seed - 0.5) * half * 0.8
+                            ch.quad("ground",
+                                    (mx + ox - fx * wlen - ux * wwid, wy,
+                                     mz + oz - fz * wlen - uz * wwid),
+                                    (mx + ox - fx * wlen + ux * wwid, wy,
+                                     mz + oz - fz * wlen + uz * wwid),
+                                    (mx + ox + fx * wlen + ux * wwid, wy,
+                                     mz + oz + fz * wlen + uz * wwid),
+                                    (mx + ox + fx * wlen - ux * wwid, wy,
+                                     mz + oz + fz * wlen - uz * wwid))
+                            # Drain grate at the curb.
+                            gx = mx + ux * (half - 0.45) * sgn
+                            gz = mz + uz * (half - 0.45) * sgn
+                            gy = elev.at(gx, gz) + 0.09
+                            ch.quad("pole",
+                                    (gx - ux * 0.3, gy, gz - uz * 0.3),
+                                    (gx + ux * 0.3, gy, gz + uz * 0.3),
+                                    (gx + ux * 0.3 + dx / ln * 0.9, gy,
+                                     gz + uz * 0.3 + dz / ln * 0.9),
+                                    (gx - ux * 0.3 + dx / ln * 0.9, gy,
+                                     gz - uz * 0.3 + dz / ln * 0.9))
+                        elif kind == "tree" and seed > 0.50 and half >= 3.5:
+                            tx = mx + ux * (half + 1.25) * sgn
+                            tz = mz + uz * (half + 1.25) * sgn
+                            if not in_building(tx, tz):
+                                tree(chunk_for(tx, tz), tx, tz, seed,
+                                     street=True)
+                        elif kind == "prop" and half >= 3.5:
+                            tx = mx + ux * (half + 1.0) * sgn
+                            tz = mz + uz * (half + 1.0) * sgn
+                            if not in_building(tx, tz):
+                                pick = seed * 3 % 1.0
+                                if pick < 0.34:
+                                    hydrant(tx, tz)
+                                elif pick < 0.72:
+                                    litter_bin(tx, tz)
+                                else:
+                                    sign_post(tx, tz,
+                                              math.atan2(dx, dz))
+                        elif kind == "lamp" and cls in (
+                                "primary", "secondary", "tertiary"):
+                            for lsgn in (-1, 1):
+                                if hash01(mx + lsgn * 9.0, mz) < 0.30:
+                                    continue
+                                lx = mx + ux * (half + 0.55) * lsgn
+                                lz = mz + uz * (half + 0.55) * lsgn
+                                if in_building(lx, lz):
+                                    continue
+                                ly = elev.at(lx, lz)
+                                lch = chunk_for(lx, lz)
+                                lch.box("pole", lx, ly + 3.1, lz,
+                                        0.17, 6.2, 0.17)
+                                # Arm reaching over the road + head.
+                                ax = lx - ux * 1.15 * lsgn
+                                az = lz - uz * 1.15 * lsgn
+                                arm_rot = math.atan2(-uz * lsgn,
+                                                     ux * lsgn)
+                                lch.box("pole", (lx + ax) / 2, ly + 6.15,
+                                        (lz + az) / 2, 2.3, 0.13, 0.13,
+                                        rot=arm_rot)
+                                lch.box("lamp", ax, ly + 6.02, az,
+                                        0.72, 0.18, 0.34, rot=arm_rot)
+                        d += step_m
         # Cable stays from tower tops to deck anchor points.
         if detail:
             for (td, tx, ty, tz) in tower_tops:
@@ -1161,10 +1494,25 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
 
     # Buildings: extruded footprints, per-type facades.
     def extrude(ch, pts, base, top, wall, facade, seed, cxm, czm,
-                roof=True, parapet=True):
+                roof=True, parapet=True, btype="yes"):
         _w, floor_m, col_m, lit, win_w, win_h, tone, _label = facade
         height = top - base
         windows = 0
+        masonry = wall in ("wall-brick", "wall-stone", "wall-sand",
+                           "wall-white", "marble")
+        # Longest edge carries the fire escape (brick/stone
+        # mid-rise) -- chosen once per building, seeded.
+        fe_edge = -1
+        if detail and masonry and 11 <= height <= 34 and \
+                btype in ("apartments", "yes", "commercial", "hotel") and \
+                hash01(cxm * 1.7, czm * 2.3) < 0.55:
+            best = 13.0
+            for i in range(len(pts)):
+                x0, z0 = pts[i]
+                x1, z1 = pts[(i + 1) % len(pts)]
+                ln0 = math.hypot(x1 - x0, z1 - z0)
+                if ln0 > best:
+                    best, fe_edge = ln0, i
         for i in range(len(pts)):
             x0, z0 = pts[i]
             x1, z1 = pts[(i + 1) % len(pts)]
@@ -1178,6 +1526,77 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             if parapet and detail and height > 12:
                 ch.quad("roof", (x0, top, z0), (x1, top, z1),
                         (x1, top + 0.7, z1), (x0, top + 0.7, z0))
+            if detail and ln >= 4 and height >= 8:
+                # Facade depth (scene leap): dark plinth band,
+                # projecting cornice under the parapet, string
+                # courses at each floor line on masonry.
+                ox, oz = nx * 0.06, nz * 0.06
+                ch.quad("wall-dark",
+                        (x0 + ox, base, z0 + oz), (x1 + ox, base, z1 + oz),
+                        (x1 + ox, base + 0.95, z1 + oz),
+                        (x0 + ox, base + 0.95, z0 + oz),
+                        normal=(nx, 0, nz))
+                if masonry:
+                    cx2, cz2 = nx * 0.22, nz * 0.22
+                    ch.quad("trim",
+                            (x0 + cx2, top - 0.55, z0 + cz2),
+                            (x1 + cx2, top - 0.55, z1 + cz2),
+                            (x1 + cx2, top - 0.08, z1 + cz2),
+                            (x0 + cx2, top - 0.08, z0 + cz2),
+                            normal=(nx, 0, nz))
+                if masonry and height <= 24:
+                    fy = base + floor_m
+                    while fy < top - 1.2:
+                        ch.quad("trim",
+                                (x0 + ox, fy, z0 + oz),
+                                (x1 + ox, fy, z1 + oz),
+                                (x1 + ox, fy + 0.20, z1 + oz),
+                                (x0 + ox, fy + 0.20, z0 + oz),
+                                normal=(nx, 0, nz))
+                        fy += floor_m * 2
+                if i == fe_edge:
+                    # Fire escape: grated platforms, railings,
+                    # diagonal stair flights, support brackets.
+                    ux, uz = dx / ln, dz / ln
+                    fx0 = x0 + dx * 0.30
+                    fz0 = z0 + dz * 0.30
+                    fw = min(ln * 0.42, 7.5)
+                    fy = base + floor_m + 0.4
+                    while fy < top - 1.0:
+                        px0, pz0 = fx0 + nx * 0.12, fz0 + nz * 0.12
+                        px1 = fx0 + ux * fw + nx * 1.15
+                        pz1 = fz0 + uz * fw + nz * 1.15
+                        # Platform deck.
+                        ch.quad("pole",
+                                (px0, fy, pz0),
+                                (fx0 + ux * fw + nx * 0.12, fy,
+                                 fz0 + uz * fw + nz * 0.12),
+                                (px1, fy, pz1),
+                                (fx0 + nx * 1.15, fy, fz0 + nz * 1.15))
+                        # Front railing (two rails + posts read
+                        # as one band at street distance).
+                        rx0, rz0 = fx0 + nx * 1.15, fz0 + nz * 1.15
+                        rx1 = fx0 + ux * fw + nx * 1.15
+                        rz1 = fz0 + uz * fw + nz * 1.15
+                        ch.quad("pole",
+                                (rx0, fy + 0.55, rz0), (rx1, fy + 0.55, rz1),
+                                (rx1, fy + 1.02, rz1), (rx0, fy + 1.02, rz0),
+                                normal=(nx, 0, nz))
+                        # Diagonal stair to the next platform.
+                        if fy + floor_m < top - 0.6:
+                            sx0 = fx0 + ux * fw * 0.15 + nx * 0.65
+                            sz0 = fz0 + uz * fw * 0.15 + nz * 0.65
+                            sx1 = fx0 + ux * fw * 0.85 + nx * 0.65
+                            sz1 = fz0 + uz * fw * 0.85 + nz * 0.65
+                            ch.quad("pole",
+                                    (sx0, fy + 0.1, sz0),
+                                    (sx1, fy + floor_m + 0.1, sz1),
+                                    (sx1 + nx * 0.45,
+                                     fy + floor_m + 0.1, sz1 + nz * 0.45),
+                                    (sx0 + nx * 0.45, fy + 0.1,
+                                     sz0 + nz * 0.45))
+                        fy += floor_m
+                    stats["fire_escapes"] += 1
             if not detail or lit <= 0 or height < 5 or ln < 5:
                 continue
             floors = int((height - 2.2) // floor_m)
@@ -1211,11 +1630,73 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                             normal=(nx, 0, nz),
                             uvs=[(0, 1), (1, 1), (1, 0), (0, 0)])
                     windows += 1
+                    # Sill + lintel geometry on street-visible
+                    # floors (the texture frame carries the rest);
+                    # window AC units on a seeded subset.
+                    if masonry and wy - base < 10.0:
+                        sx, sz = ux * 1.18, uz * 1.18
+                        ch.quad("trim",
+                                (wx - sx + nx * 0.16, wy - 0.09,
+                                 wz - sz + nz * 0.16),
+                                (wx + sx + nx * 0.16, wy - 0.09,
+                                 wz + sz + nz * 0.16),
+                                (wx + sx + nx * 0.16, wy + 0.03,
+                                 wz + sz + nz * 0.16),
+                                (wx - sx + nx * 0.16, wy + 0.03,
+                                 wz - sz + nz * 0.16),
+                                normal=(nx, 0, nz))
+                    if wy - base < 26.0 and \
+                            hash01(wx * 3.7 + f, wz * 2.9 - cix) < 0.03:
+                        # AC box proud of the wall under the sash.
+                        ax, az = wx + nx * 0.30, wz + nz * 0.30
+                        rot = math.atan2(-nz, nx)
+                        ch.box("trim", ax, wy + 0.32, az,
+                               0.62, 0.52, win_w * 0.72, rot=rot)
+                        stats["ac_units"] += 1
         if roof:
             tris, rpts = earcut(pts)
             for ia, ib, ic in tris:
                 tri = [(rpts[k][0], top, rpts[k][1]) for k in (ia, ib, ic)]
                 ch.tri("roof", tri[0], tri[2], tri[1])
+            if detail and height >= 9:
+                # Rooftop life (scene leap): HVAC boxes, vents,
+                # and water towers on seeded brick mid-rise --
+                # the skyline silhouette from the street.
+                rseed = hash01(cxm * 0.93, czm * 1.31)
+                if rseed < 0.62:
+                    ch.box("pole", cxm + (rseed - 0.3) * 6, top + 0.75,
+                           czm + (rseed - 0.5) * 6, 2.6, 1.5, 1.9,
+                           rot=rseed * 3.1)
+                    ch.box("pole", cxm - (rseed - 0.3) * 7, top + 0.55,
+                           czm - (rseed - 0.5) * 7, 1.7, 1.1, 1.4,
+                           rot=rseed * 5.3)
+                    stats["rooftop_props"] += 2
+                if masonry and 12 <= height <= 38 and rseed > 0.72:
+                    tx, tz = cxm, czm
+                    for lx, lz in ((-1.1, -1.1), (1.1, -1.1),
+                                   (-1.1, 1.1), (1.1, 1.1)):
+                        ch.box("pole", tx + lx, top + 1.6, tz + lz,
+                               0.16, 3.2, 0.16)
+                    seg = 9
+                    for s in range(seg):
+                        a0 = s / seg * 2 * math.pi
+                        a1 = (s + 1) / seg * 2 * math.pi
+                        ch.quad("wall-sand",
+                                (tx + 1.9 * math.cos(a0), top + 3.2,
+                                 tz + 1.9 * math.sin(a0)),
+                                (tx + 1.9 * math.cos(a1), top + 3.2,
+                                 tz + 1.9 * math.sin(a1)),
+                                (tx + 1.9 * math.cos(a1), top + 6.1,
+                                 tz + 1.9 * math.sin(a1)),
+                                (tx + 1.9 * math.cos(a0), top + 6.1,
+                                 tz + 1.9 * math.sin(a0)))
+                        ch.tri("roof",
+                               (tx, top + 7.6, tz),
+                               (tx + 2.15 * math.cos(a0), top + 6.1,
+                                tz + 2.15 * math.sin(a0)),
+                               (tx + 2.15 * math.cos(a1), top + 6.1,
+                                tz + 2.15 * math.sin(a1)))
+                    stats["rooftop_props"] += 1
         stats["windows"] += windows
         return windows
 
@@ -1289,7 +1770,8 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
             stats["landmarks"]["PeoplesBank Arena"] = height + 3.5
             continue
 
-        extrude(ch, pts, base, base + height, wall, facade, seed, cxm, czm)
+        extrude(ch, pts, base, base + height, wall, facade, seed, cxm, czm,
+                btype=b.get("t") or "yes")
         if detail and b.get("t") == "parking":
             # Open-deck bands instead of windows.
             deck = 3.0
@@ -1309,22 +1791,108 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None):
                             (x0 + ox, base + deck + 1.1, z0 + oz),
                             normal=(nx, 0, nz))
                 deck += 3.0
-        if detail and b.get("t") in ("commercial", "retail") and height >= 5:
-            # Ground-floor storefront glazing band.
+        # Storefronts (scene leap): commercial/retail plus a
+        # seeded share of low-rise building=yes frontages get
+        # glazing with mullions, a striped awning, a lit sign
+        # band and a recessed door -- the ground floor is what
+        # the driver actually reads.
+        shop = b.get("t") in ("commercial", "retail") or (
+            (b.get("t") or "yes") == "yes" and height <= 16
+            and hash01(cxm * 2.1, czm * 1.3) < 0.22)
+        if detail and shop and height >= 5:
             for i in range(len(pts)):
                 x0, z0 = pts[i]
                 x1, z1 = pts[(i + 1) % len(pts)]
                 ln = math.hypot(x1 - x0, z1 - z0)
-                if ln < 6:
+                if ln < 7:
                     continue
                 nx, nz = (z1 - z0) / ln, -(x1 - x0) / ln
-                ox, oz = nx * 0.09, nz * 0.09
+                ux, uz = (x1 - x0) / ln, (z1 - z0) / ln
+                ox, oz = nx * 0.10, nz * 0.10
+                # Glazing band + bulkhead + transom.
                 ch.quad("win-warm",
-                        (x0 + ox, base + 0.5, z0 + oz),
-                        (x1 + ox, base + 0.5, z1 + oz),
-                        (x1 + ox, base + 3.1, z1 + oz),
-                        (x0 + ox, base + 3.1, z0 + oz),
+                        (x0 + ox, base + 0.55, z0 + oz),
+                        (x1 + ox, base + 0.55, z1 + oz),
+                        (x1 + ox, base + 3.05, z1 + oz),
+                        (x0 + ox, base + 3.05, z0 + oz),
                         normal=(nx, 0, nz))
+                ch.quad("wall-dark",
+                        (x0 + ox, base + 0.05, z0 + oz),
+                        (x1 + ox, base + 0.05, z1 + oz),
+                        (x1 + ox, base + 0.55, z1 + oz),
+                        (x0 + ox, base + 0.55, z0 + oz),
+                        normal=(nx, 0, nz))
+                # Mullions every ~2.4 m.
+                mull = int(ln // 3.2)
+                for mi in range(1, mull):
+                    t = mi / mull
+                    mx, mz = x0 + (x1 - x0) * t, z0 + (z1 - z0) * t
+                    ch.quad("pole",
+                            (mx - ux * 0.05 + nx * 0.14, base + 0.5,
+                             mz - uz * 0.05 + nz * 0.14),
+                            (mx + ux * 0.05 + nx * 0.14, base + 0.5,
+                             mz + uz * 0.05 + nz * 0.14),
+                            (mx + ux * 0.05 + nx * 0.14, base + 3.1,
+                             mz + uz * 0.05 + nz * 0.14),
+                            (mx - ux * 0.05 + nx * 0.14, base + 3.1,
+                             mz - uz * 0.05 + nz * 0.14),
+                            normal=(nx, 0, nz))
+                # Sign band above the glazing.
+                ch.quad("signage",
+                        (x0 + nx * 0.16, base + 3.25, z0 + nz * 0.16),
+                        (x1 + nx * 0.16, base + 3.25, z1 + nz * 0.16),
+                        (x1 + nx * 0.16, base + 4.05, z1 + nz * 0.16),
+                        (x0 + nx * 0.16, base + 4.05, z0 + nz * 0.16),
+                        normal=(nx, 0, nz))
+                # Sloped striped awning + valance.
+                ch.quad("awning",
+                        (x0 + nx * 0.12, base + 3.18, z0 + nz * 0.12),
+                        (x1 + nx * 0.12, base + 3.18, z1 + nz * 0.12),
+                        (x1 + nx * 1.55, base + 2.62, z1 + nz * 1.55),
+                        (x0 + nx * 1.55, base + 2.62, z0 + nz * 1.55))
+                ch.quad("awning",
+                        (x0 + nx * 1.55, base + 2.30, z0 + nz * 1.55),
+                        (x1 + nx * 1.55, base + 2.30, z1 + nz * 1.55),
+                        (x1 + nx * 1.55, base + 2.62, z1 + nz * 1.55),
+                        (x0 + nx * 1.55, base + 2.62, z0 + nz * 1.55),
+                        normal=(nx, 0, nz))
+                # Recessed door at a seeded bay.
+                dt = 0.25 + 0.5 * hash01(cxm + i, czm - i)
+                dxx, dzz = x0 + (x1 - x0) * dt, z0 + (z1 - z0) * dt
+                ch.quad("win-dark",
+                        (dxx - ux * 0.55 + nx * 0.15, base + 0.05,
+                         dzz - uz * 0.55 + nz * 0.15),
+                        (dxx + ux * 0.55 + nx * 0.15, base + 0.05,
+                         dzz + uz * 0.55 + nz * 0.15),
+                        (dxx + ux * 0.55 + nx * 0.15, base + 2.45,
+                         dzz + uz * 0.55 + nz * 0.15),
+                        (dxx - ux * 0.55 + nx * 0.15, base + 2.45,
+                         dzz - uz * 0.55 + nz * 0.15),
+                        normal=(nx, 0, nz))
+                stats["storefronts"] += 1
+        if detail and b.get("t") in ("office", "hotel") and height >= 12:
+            # Entrance canopy on the longest edge.
+            best_i, best_ln = -1, 10.0
+            for i in range(len(pts)):
+                x0, z0 = pts[i]
+                x1, z1 = pts[(i + 1) % len(pts)]
+                ln = math.hypot(x1 - x0, z1 - z0)
+                if ln > best_ln:
+                    best_i, best_ln = i, ln
+            if best_i >= 0:
+                x0, z0 = pts[best_i]
+                x1, z1 = pts[(best_i + 1) % len(pts)]
+                nx, nz = (z1 - z0) / best_ln, -(x1 - x0) / best_ln
+                mx, mz = (x0 + x1) / 2, (z0 + z1) / 2
+                rot = math.atan2(-nz, nx)
+                ch.box("pole", mx + nx * 1.5, base + 3.6, mz + nz * 1.5,
+                       3.0, 0.22, 7.0, rot=rot)
+                ch.box("lamp", mx + nx * 1.5, base + 3.42, mz + nz * 1.5,
+                       2.6, 0.08, 6.4, rot=rot)
+                for sgn in (-1, 1):
+                    px2 = mx + nx * 2.8 + (x1 - x0) / best_ln * 3.2 * sgn
+                    pz2 = mz + nz * 2.8 + (z1 - z0) / best_ln * 3.2 * sgn
+                    ch.box("pole", px2, base + 1.8, pz2, 0.14, 3.6, 0.14)
 
     # Landmark silhouettes (original, simple). Positions from OSM
     # landmarks; heights documented in LANDMARK_HEIGHTS / config.
@@ -1681,6 +2249,14 @@ def main():
         "facades": dict(sorted(stats0["facades"].items())),
         "windows": stats0["windows"],
         "trees": stats0["trees"],
+        "streetTrees": stats0["street_trees"],
+        "streetProps": stats0["street_props"],
+        "acUnits": stats0["ac_units"],
+        "fireEscapes": stats0["fire_escapes"],
+        "storefronts": stats0["storefronts"],
+        "crosswalks": stats0["crosswalks"],
+        "manholes": stats0["manholes"],
+        "rooftopProps": stats0["rooftop_props"],
         "parkPaths": stats0["park_paths"],
         "bridgePiers": stats0["bridge_piers"],
         "bridgeTowers": stats0["bridge_towers"],
