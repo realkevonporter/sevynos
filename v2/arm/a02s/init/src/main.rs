@@ -1,10 +1,54 @@
-//! SevynOS A02s first-boot init (PID 1 in initramfs).
-//! Milestone 1: prove kernel boots, mount proc/sys/dev, log to console
-//! + kmsg, bring up USB gadget serial (ttyGS0) shell if configfs exists,
-//! heartbeat so a human can see it alive. No Android userspace.
+//! SevynOS A02s first-boot init (PID 1 in initramfs), milestone 2.
+//! Stock downstream 4.9 kernel + stock DTB, SevynOS userspace only.
+//! No external binaries exist in the initramfs, so mount/mmap/ioctl/
+//! reboot are raw syscalls (aarch64). Proves: kernel boots, proc/sys/
+//! dev, framebuffer display test (MDSS fb0, no VT/FB-console in stock
+//! config), USB gadget serial shell on /dev/ttyGS0, heartbeat.
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::process::Command;
+use std::os::unix::io::AsRawFd;
+
+#[cfg(target_arch = "aarch64")]
+mod sys {
+    use std::ffi::CString;
+    const SYS_MOUNT: i64 = 40;
+    const SYS_IOCTL: i64 = 29;
+    const SYS_MMAP: i64 = 222;
+    const SYS_REBOOT: i64 = 142;
+    unsafe fn syscall6(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+        let ret: i64;
+        std::arch::asm!("svc 0", inlateout("x8") n => ret,
+            in("x0") a, in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f,
+            options(nostack));
+        ret
+    }
+    pub fn mount(src: &str, dst: &str, fstype: &str) -> bool {
+        let (s, d, t) = (CString::new(src).unwrap(), CString::new(dst).unwrap(),
+                         CString::new(fstype).unwrap());
+        unsafe { syscall6(SYS_MOUNT, s.as_ptr() as i64, d.as_ptr() as i64,
+                          t.as_ptr() as i64, 0, 0, 0) == 0 }
+    }
+    pub fn ioctl(fd: i32, req: u64, arg: i64) -> i64 {
+        unsafe { syscall6(SYS_IOCTL, fd as i64, req as i64, arg, 0, 0, 0) }
+    }
+    pub fn mmap(len: usize, fd: i32) -> *mut u8 {
+        let r = unsafe { syscall6(SYS_MMAP, 0, len as i64, 3, 1, fd as i64, 0) };
+        if r < 0 && r > -4096 { std::ptr::null_mut() } else { r as *mut u8 }
+    }
+    pub fn reboot(poweroff: bool) -> ! {
+        let cmd: i64 = if poweroff { 0x4321_fedc } else { 0x0123_4567 };
+        unsafe { syscall6(SYS_REBOOT, 0xfee1_dead_u32 as i32 as i64,
+                          672274793, cmd, 0, 0, 0) };
+        loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+mod sys {
+    pub fn mount(_: &str, _: &str, _: &str) -> bool { false }
+    pub fn ioctl(_: i32, _: u64, _: i64) -> i64 { -1 }
+    pub fn mmap(_: usize, _: i32) -> *mut u8 { std::ptr::null_mut() }
+    pub fn reboot(_: bool) -> ! { loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
+}
 
 fn log(msg: &str) {
     println!("[sevyn-init] {msg}");
@@ -14,93 +58,131 @@ fn log(msg: &str) {
 }
 fn mount(src: &str, dst: &str, fstype: &str) {
     let _ = fs::create_dir_all(dst);
-    match Command::new("/bin/mount").args(["-t", fstype, src, dst]).status() {
-        Ok(s) if s.success() => log(&format!("mounted {fstype} on {dst}")),
-        _ => log(&format!("mount {fstype} on {dst} failed (continuing)")),
+    if sys::mount(src, dst, fstype) { log(&format!("mounted {fstype} on {dst}")); }
+    else { log(&format!("mount {fstype} on {dst} FAILED (continuing)")); }
+}
+
+/// Display test: MDSS framebuffer. Stock kernel has FB_MSM_MDSS but no
+/// VT/FB console, so paint pixels directly: gradient + color bars +
+/// white border. Visible = display pipeline alive.
+fn display_test() -> String {
+    for path in ["/dev/graphics/fb0", "/dev/fb0"] {
+        let Ok(fb) = OpenOptions::new().read(true).write(true).open(path) else { continue };
+        let mut vinfo = [0u32; 40];
+        if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
+            return format!("{path}: FBIOGET_VSCREENINFO failed");
+        }
+        let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
+        if w == 0 || h == 0 || bpp < 24 { return format!("{path}: bad vinfo {w}x{h}@{bpp}"); }
+        let stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
+        let len = stride * vinfo[3].max(vinfo[1]) as usize;
+        let ptr = sys::mmap(len, fb.as_raw_fd());
+        if ptr.is_null() { return format!("{path}: mmap {len} failed"); }
+        let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        for y in 0..h {
+            for x in 0..w {
+                let (mut r, mut g, mut b) = (10u8, (40 + 160 * y / h) as u8,
+                                             (90 + 120 * (h - y) / h) as u8);
+                if y < h / 8 {
+                    let bars = [(255,255,255),(255,255,0),(0,255,255),(0,255,0),
+                                (255,0,255),(255,0,0),(0,0,255)];
+                    let (br, bg, bb) = bars[(x * 7 / w).min(6)];
+                    r = br; g = bg; b = bb;
+                }
+                if x < 8 || y < 8 || x + 8 >= w || y + 8 >= h { r = 255; g = 255; b = 255; }
+                let o = y * stride + x * (bpp / 8);
+                if o + 3 < len { px[o] = b; px[o + 1] = g; px[o + 2] = r; px[o + 3] = 255; }
+            }
+        }
+        let _ = sys::ioctl(fb.as_raw_fd(), 0x4601, vinfo.as_mut_ptr() as i64);
+        return format!("{path}: painted {w}x{h}@{bpp}bpp stride {stride}");
+    }
+    "no framebuffer device (/dev/graphics/fb0, /dev/fb0)".into()
+}
+
+fn usb_gadget() {
+    let gadget = "/sys/kernel/config/usb_gadget/sevyn";
+    if fs::create_dir_all(format!("{gadget}/functions/acm.usb0")).is_err() {
+        log("configfs gadget unavailable - console/display only"); return;
+    }
+    let w = |p: &str, v: &str| { let _ = fs::write(p, v); };
+    w(&format!("{gadget}/idVendor"), "0x04e8");
+    w(&format!("{gadget}/idProduct"), "0x6860");
+    let _ = fs::create_dir_all(format!("{gadget}/strings/0x409"));
+    w(&format!("{gadget}/strings/0x409/manufacturer"), "SevynOS");
+    w(&format!("{gadget}/strings/0x409/product"), "SevynOS A02s");
+    let _ = fs::create_dir_all(format!("{gadget}/configs/c.1"));
+    let _ = std::os::unix::fs::symlink(format!("{gadget}/functions/acm.usb0"),
+                                       format!("{gadget}/configs/c.1/acm.usb0"));
+    match fs::read_dir("/sys/class/udc").ok().and_then(|mut d| d.next())
+        .and_then(|e| e.ok()) {
+        Some(e) => {
+            let udc = e.file_name().to_string_lossy().into_owned();
+            w(&format!("{gadget}/UDC"), &udc);
+            log(&format!("USB gadget serial bound to {udc} - shell on /dev/ttyGS0"));
+        }
+        None => log("no UDC found - USB shell unavailable"),
     }
 }
+
+fn shell(tty: &mut std::fs::File) {
+    let _ = writeln!(tty, "SevynOS A02s shell. Commands: help uname ls cat fb mem reboot poweroff");
+    let mut buf = [0u8; 256];
+    loop {
+        let _ = write!(tty, "sevyn# "); let _ = tty.flush();
+        match tty.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let line = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                let mut parts = line.split_whitespace();
+                match parts.next() {
+                    Some("help") => { let _ = writeln!(tty, "help uname ls cat fb mem reboot poweroff"); }
+                    Some("uname") => { let _ = writeln!(tty, "{}",
+                        fs::read_to_string("/proc/version").unwrap_or_default().trim()); }
+                    Some("mem") => { let _ = writeln!(tty, "{}",
+                        fs::read_to_string("/proc/meminfo").unwrap_or_default()
+                            .lines().take(3).collect::<Vec<_>>().join("\n")); }
+                    Some("fb") => { let _ = writeln!(tty, "{}", display_test()); }
+                    Some("ls") => {
+                        let dir = parts.next().unwrap_or("/");
+                        match fs::read_dir(dir) {
+                            Ok(rd) => for e in rd.flatten() {
+                                let _ = writeln!(tty, "{}", e.file_name().to_string_lossy());
+                            },
+                            Err(e) => { let _ = writeln!(tty, "ls: {e}"); }
+                        }
+                    }
+                    Some("cat") => if let Some(f) = parts.next() {
+                        match fs::read_to_string(f) {
+                            Ok(c) => { let _ = write!(tty, "{c}"); }
+                            Err(e) => { let _ = writeln!(tty, "cat: {e}"); }
+                        }
+                    },
+                    Some("reboot") => sys::reboot(false),
+                    Some("poweroff") => sys::reboot(true),
+                    Some("") | None => {}
+                    Some(other) => { let _ = writeln!(tty, "unknown: {other} (try help)"); }
+                }
+            }
+        }
+    }
+}
+
 fn main() {
-    log("SevynOS A02s init starting — milestone 1: kernel + initramfs");
+    log("SevynOS A02s init - milestone 2: stock kernel + SevynOS initramfs");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     mount("devtmpfs", "/dev", "devtmpfs");
     mount("configfs", "/sys/kernel/config", "configfs");
-    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
-        log(&format!("cmdline: {}", cmdline.trim()));
-    }
-    if let Ok(v) = fs::read_to_string("/proc/version") {
-        log(&format!("kernel: {}", v.trim()));
-    }
-    // USB gadget serial shell via configfs (downstream 4.9 + mainline both
-    // expose configfs gadget when CONFIG_USB_CONFIGFS_SERIAL is on).
-    let gadget = "/sys/kernel/config/usb_gadget/sevyn";
-    if fs::create_dir_all(format!("{gadget}/functions/acm.usb0")).is_ok() {
-        let w = |p: &str, v: &str| { let _ = fs::write(p, v); };
-        w(&format!("{gadget}/idVendor"), "0x04e8");
-        w(&format!("{gadget}/idProduct"), "0x6860");
-        let _ = fs::create_dir_all(format!("{gadget}/configs/c.1"));
-        #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(
-            format!("{gadget}/functions/acm.usb0"),
-            format!("{gadget}/configs/c.1/acm.usb0"));
-        if let Ok(udc) = fs::read_dir("/sys/class/udc").and_then(|mut d| {
-            d.next().ok_or(std::io::Error::new(std::io::ErrorKind::NotFound, "no udc"))
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        }) {
-            w(&format!("{gadget}/UDC"), &udc);
-            log(&format!("USB gadget serial bound to {udc} — shell on /dev/ttyGS0"));
-        }
-    } else {
-        log("configfs gadget unavailable — console only");
-    }
-    // Shell loop on ttyGS0 if present, else heartbeat on console.
+    if let Ok(c) = fs::read_to_string("/proc/cmdline") { log(&format!("cmdline: {}", c.trim())); }
+    if let Ok(v) = fs::read_to_string("/proc/version") { log(&format!("kernel: {}", v.trim())); }
+    log(&format!("display: {}", display_test()));
+    usb_gadget();
     loop {
         if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/ttyGS0") {
-            let _ = writeln!(tty, "SevynOS A02s shell. Commands: help, uname, ls <dir>, cat <file>, reboot");
-            let mut buf = [0u8; 256];
-            loop {
-                let _ = write!(tty, "sevyn# ");
-                let _ = tty.flush();
-                match tty.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let line = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                        let mut parts = line.split_whitespace();
-                        match parts.next() {
-                            Some("help") => { let _ = writeln!(tty, "help uname ls cat reboot"); }
-                            Some("uname") => {
-                                let v = fs::read_to_string("/proc/version").unwrap_or_default();
-                                let _ = writeln!(tty, "{}", v.trim());
-                            }
-                            Some("ls") => {
-                                let dir = parts.next().unwrap_or("/");
-                                match fs::read_dir(dir) {
-                                    Ok(rd) => for e in rd.flatten() {
-                                        let _ = writeln!(tty, "{}", e.file_name().to_string_lossy());
-                                    },
-                                    Err(e) => { let _ = writeln!(tty, "ls: {e}"); }
-                                }
-                            }
-                            Some("cat") => {
-                                if let Some(f) = parts.next() {
-                                    match fs::read_to_string(f) {
-                                        Ok(c) => { let _ = write!(tty, "{c}"); }
-                                        Err(e) => { let _ = writeln!(tty, "cat: {e}"); }
-                                    }
-                                }
-                            }
-                            Some("reboot") => {
-                                let _ = Command::new("/bin/reboot").arg("-f").status();
-                            }
-                            Some("") => {}
-                            Some(other) => { let _ = writeln!(tty, "unknown: {other} (try help)"); }
-                            None => {}
-                        }
-                    }
-                }
-            }
+            shell(&mut tty);
         }
-        log("alive (heartbeat)");
+        log("alive (heartbeat) - SevynOS A02s milestone 2");
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
 }

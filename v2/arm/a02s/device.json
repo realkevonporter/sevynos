@@ -1,1 +1,73 @@
-{"bootloader":"unlocked 2026-12-30, VaultKeeper full unlock (OEM toggle greyed), Knox tripped","codename":"a02q","device":"Samsung Galaxy A02s","display":"6.5in PLS LCD 720x1600","flash":{"allowed_partitions":["BOOT","RECOVERY","VBMETA","DTBO","SUPER","USERDATA","CACHE"],"gates":["model allowlist","PIT present + size check","stock restore verified (BL/AP/CP/CSC + sha256)","dry-run unless --yes"],"never_flash":["BOOTLOADER","EFS","SEC_EFS","RADIO","MODEM","PARAM","PIT","TZSW"],"tool":"sevyn-flash (native Rust, Download Mode Loke protocol over usbfs)"},"hardware_proven":false,"kernel_strategy":{"milestone1":"downstream 4.9 Samsung kernel + stock dtb/dtbo, SevynOS initramfs only","milestone2":"mainline msm8937 (postmarketOS msm89x7 base) + a02q DTS, panel/touch bring-up","note":"mainline display panel selection on msm89x7 needs lk2nd on generic devices; Samsung bootloader path differs — panel is the risk"},"model":"SM-A025U","ram_gb":2,"soc":"Qualcomm Snapdragon 450 (MSM8937 family; some sources say MSM8953)","stock_android":"12 (One UI 4.1), dynamic partitions, 32-bit apps","stock_kernel":"4.9.227 downstream Samsung","storage_gb":32}
+{
+  "bootloader": "unlocked 2026-12-30, VaultKeeper full unlock (OEM toggle greyed), Knox tripped",
+  "codename": "a02q",
+  "device": "Samsung Galaxy A02s",
+  "display": "6.5in PLS LCD 720x1600",
+  "flash": {
+    "allowed_partitions": [
+      "BOOT",
+      "RECOVERY",
+      "VBMETA",
+      "DTBO",
+      "SUPER",
+      "USERDATA",
+      "CACHE"
+    ],
+    "gates": [
+      "model allowlist",
+      "PIT present + size check",
+      "stock restore verified (BL/AP/CP/CSC + sha256)",
+      "dry-run unless --yes"
+    ],
+    "never_flash": [
+      "BOOTLOADER",
+      "EFS",
+      "SEC_EFS",
+      "RADIO",
+      "MODEM",
+      "PARAM",
+      "PIT",
+      "TZSW"
+    ],
+    "tool": "sevyn-flash (native Rust, Download Mode Loke protocol over usbfs)"
+  },
+  "hardware_proven": false,
+  "kernel_strategy": {
+    "milestone1": "downstream 4.9 Samsung kernel + stock dtb/dtbo, SevynOS initramfs only",
+    "milestone2": "mainline msm8937 (postmarketOS msm89x7 base) + a02q DTS, panel/touch bring-up",
+    "note": "mainline display panel selection on msm89x7 needs lk2nd on generic devices; Samsung bootloader path differs \u2014 panel is the risk"
+  },
+  "milestone2": {
+    "boot_image": "stock kernel.gz+dtb byte-identical to stock, SevynOS initramfs (Rust init, raw-syscall mount, MDSS fb display test, USB ACM shell), padded 64MiB",
+    "boot_sha256": "daeb051e9af8736d42b1ff6505db47c9f45a53352791be583495b0199a7c84d0",
+    "dry_run": "sevyn-flash BOOT+VBMETA one-session plan ok, stock restore verified; PIT read-only on device still owed before --yes",
+    "flashed": false,
+    "vbmeta_disabled_sha256": "3e679bb0b8b2e6fb5d94d8316846b7459eead2209cee8f038cbbdda8c6483750"
+  },
+  "model": "SM-A025U",
+  "ram_gb": 2,
+  "soc": "Qualcomm Snapdragon 450 (MSM8953, confirmed qcom,msm8953 in stock DTB)",
+  "stock_android": "12 (One UI 4.1), dynamic partitions, 32-bit apps",
+  "stock_firmware": {
+    "android": "12",
+    "ap_cp": "A025USQS6CXK1",
+    "boot_header": {
+      "dtb_addr": "0x81f00000",
+      "dtb_size": 865988,
+      "kernel_addr": "0x80008000",
+      "kernel_size": 12093477,
+      "name": "SRPTJ19A006",
+      "os_version": "0x1800018b",
+      "page_size": 2048,
+      "ramdisk_addr": "0x82000000",
+      "tags_addr": "0x81e00000",
+      "version": 2
+    },
+    "bootloader_bit": 6,
+    "csc": "A025UOYN6CXK1",
+    "region": "TMK",
+    "verified": "samloader verify-md5 exit 0 + SHA256SUMS.txt; sevyn-flash verify-stock streaming sha256 true 2026-12-30"
+  },
+  "stock_kernel": "4.9.227 downstream Samsung",
+  "storage_gb": 32
+}

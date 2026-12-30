@@ -1,7 +1,7 @@
 # SevynOS on Galaxy A02s (SM-A025U, a02q) — port plan
 
 Kevon unlocked 2026-12-30; OEM toggle greyed = VaultKeeper full unlock.
-2 GB RAM, Snapdragon 450 (MSM8937 family), 720×1600 PLS LCD, 32 GB,
+2 GB RAM, Snapdragon 450 (MSM8953, DTB-confirmed), 720×1600 PLS LCD, 32 GB,
 dynamic partitions, stock Android 12, downstream kernel 4.9.227.
 Knox is tripped permanently. Nothing flashed yet.
 
@@ -36,14 +36,22 @@ Yes — built `sevyn-flash`, clean Rust, zero dependencies:
    doesn't give us that path. Mainline is the long-term home
    (Genesis/KMS, Freedreno Adreno 506), not the first boot.
 
-## Boot image
-Android boot header (v2 assumed; **must confirm from stock boot.img**
-— page size, header version, kernel/ramdisk/dtb offsets, cmdline).
-Builder/parser written (`tools/mkbootimg.py`, round-trip verified).
-`vbmeta` must be flashed disabled (AVB off) before custom boot —
-standard a02q practice (vbmeta_disabled), then wipe.
-Artifacts built: initramfs.cpio.gz (real), boot-PLACEHOLDER.img
-(synthetic kernel, **NOT FLASHABLE**, proves format only).
+## Boot image (milestone 2, built 2026-12-30, NOT yet flashed)
+Stock header CONFIRMED from A025USQS6CXK1 boot.img: v2, page 2048,
+kernel 0x80008000, ramdisk 0x82000000, tags 0x81e00000, dtb 0x81f00000,
+name SRPTJ19A006, os_version 0x1800018b, 64MiB partition image.
+First flashable image: stock kernel.gz + stock DTB (byte-identical,
+sha256-verified) + SevynOS initramfs (Rust init: raw-syscall mount —
+no /bin/mount exists in initramfs — MDSS fb0 display test, USB ACM
+shell ttyGS0), stock cmdline + sevyn.a02s=m2. sha256 daeb051e...
+vbmeta-disabled.img: AVB flags=3 (hashtree+verification off), 4096B,
+sha256 3e679bb0... (`mkvbmeta.py`).
+sevyn-flash: multi-partition one-session flash (BOOT+VBMETA, reboot
+once, all gates before any write), offline dry-run, streaming sha256
+stock verify (whole-file read OOM-killed on 3.2GB AP — fixed).
+Dry-run verified with real stock firmware. Next: PIT read-only on
+device, then Kevon flashes BOOT+VBMETA only. Steps in package
+FLASH-STEPS.md (artifacts local, firmware never committed).
 
 ## Milestones
 - M0 (done): unlock verified; flash tool + init + boot builder built/tested.
