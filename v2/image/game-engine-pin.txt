@@ -81,8 +81,12 @@
 # EX-L hero car + wheel-4, engine PR #32 CI green). Digest
 # over codeload extracted tree, method validated reproducing
 # v0.25.0 digest exactly.
+# Bumped 2026-12-30 to v0.26.1 (eeb833f9, wheel annulus
+# fix: hollow tire/rim/brake rings, spokes visible, no black
+# discs; engine PR #33). Digest over codeload extracted tree,
+# method validated reproducing v0.26.0 digest exactly.
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-98d3c4e729c84a60fae6607c879aeef982a98a6b 4f0fdb4ada1c11e7d13685c921215b2d1e4133a41ea36368d624627da2499e32
+eeb833f95fe918f2f61a8e337a02f992fff6fae8 14974059da19388ba53357178140a582952e9589ad037a1fede324f25f48a5c5
