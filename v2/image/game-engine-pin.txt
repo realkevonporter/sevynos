@@ -73,8 +73,12 @@
 # Bumped 2026-12-29 to v0.24.0 (124e2759, graphics-quality
 # pass, engine PR #30 CI green). Digest over codeload extracted
 # tree, method validated reproducing v0.23.0 exactly.
+# Bumped 2026-12-29 to v0.25.0 (df5fba68, graphics leap:
+# PBR/sky/grade/car models, engine PR #31 CI green). Digest
+# over codeload extracted tree, method validated reproducing
+# v0.24.0 digest exactly.
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-124e275983d81c9fdfd06e4f5bf64e576b356683 d0cc2b13052f474bce869b48c2ef4dd5b6b9131df4eb984299e544ce17e14027
+df5fba6873ea31208490e5be68167d817f12a9b7 a4c2bbd014eaca456a883b0599f671c353a020957681f7ff2075309e48f34733
