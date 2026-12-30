@@ -1149,8 +1149,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.13.1",
-                "build": 30,
+                "version": "1.13.2",
+                "build": 31,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
