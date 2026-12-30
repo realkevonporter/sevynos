@@ -1971,8 +1971,58 @@ function Button(props) {
   );
 }
 function TouchableOpacity(props) {
-  return React.createElement("Pressable", props, props && props.children);
+  const p = props || {};
+  const [pressed, setPressed] = React.useState(false);
+  const activeOpacity = p.activeOpacity != null ? p.activeOpacity : 0.2;
+  return React.createElement(
+    "Pressable",
+    Object.assign({}, p, {
+      style: [p.style, pressed && !p.disabled ? { opacity: activeOpacity } : null],
+      onPressIn: (e) => {
+        setPressed(true);
+        if (p.onPressIn) p.onPressIn(e);
+      },
+      onPressOut: (e) => {
+        setPressed(false);
+        if (p.onPressOut) p.onPressOut(e);
+      },
+    }),
+    p.children,
+  );
 }
+function TouchableHighlight(props) {
+  const p = props || {};
+  const [pressed, setPressed] = React.useState(false);
+  return React.createElement(
+    "Pressable",
+    Object.assign({}, p, {
+      style: [
+        p.style,
+        pressed && !p.disabled ? { backgroundColor: p.underlayColor || "#000000" } : null,
+      ],
+      onPressIn: (e) => {
+        setPressed(true);
+        if (p.onShowUnderlay) p.onShowUnderlay();
+        if (p.onPressIn) p.onPressIn(e);
+      },
+      onPressOut: (e) => {
+        setPressed(false);
+        if (p.onHideUnderlay) p.onHideUnderlay();
+        if (p.onPressOut) p.onPressOut(e);
+      },
+    }),
+    p.children,
+  );
+}
+function TouchableWithoutFeedback(props) {
+  const p = props || {};
+  return React.createElement("Pressable", p, p.children);
+}
+const ReactNativeVersion = { major: 0, minor: 88, patch: 1, prerelease: null };
+const RootTagContext =
+  typeof React.createContext === "function"
+    ? React.createContext(0)
+    : { Provider: "RootTagProvider", Consumer: "RootTagConsumer", _currentValue: 0 };
 // Switch — real toggle (P1 + Track A drag): value/disabled/
 // trackColor {false,true}/thumbColor/ios_backgroundColor,
 // onValueChange and onChange({nativeEvent:{value}}) both fire,
@@ -2105,12 +2155,20 @@ const {
   renderWindowedCells,
   separatorElement,
   headerElement,
+  withStickyOverlay,
 } = require("./list-scroll.js");
 
 function renderFlatList(props, ref) {
   const data = (props && props.data) || [];
   const renderItem = props && props.renderItem;
-  const keyExtractor = (props && props.keyExtractor) || ((item, i) => String(i));
+  const keyExtractor =
+    (props && props.keyExtractor) ||
+    ((item, i) =>
+      item != null && item.key != null
+        ? String(item.key)
+        : item != null && item.id != null
+          ? String(item.id)
+          : String(i));
   const inverted = !!(props && props.inverted);
   const keys = data.map((item, index) => String(keyExtractor(item, index)));
   const { cells, numColumns } = buildDataCells(props, data, keys);
@@ -2135,20 +2193,23 @@ function renderFlatList(props, ref) {
           React.createElement(
             React.Fragment,
             { key: keys[index] },
-            renderItem({ item, index, separators: {} }),
+            renderItem({ item, index, separators: scroll.separatorsFor(cell) }),
           ),
         ),
       );
     }
     const { item, index } = cell.entries[0];
-    return React.createElement(
-      React.Fragment,
-      { key: cell.key },
-      withItemLayout(
-        renderItem({ item, index, separators: {} }),
-        scroll.itemLayoutHandler([index], cell.key),
-      ),
+    const cellElement = withItemLayout(
+      renderItem({ item, index, separators: scroll.separatorsFor(cell) }),
+      scroll.itemLayoutHandler([index], cell.key),
     );
+    if (props && props.CellRendererComponent)
+      return React.createElement(
+        props.CellRendererComponent,
+        { key: cell.key, item, index },
+        cellElement,
+      );
+    return React.createElement(React.Fragment, { key: cell.key }, cellElement);
   };
   const items = renderWindowedCells(
     scroll,
@@ -2160,13 +2221,21 @@ function renderFlatList(props, ref) {
   );
   const header = headerElement(props, scroll);
   const footer = renderListComponentProp(props && props.ListFooterComponent);
-  return React.createElement(
-    "ScrollView",
-    listScrollViewProps(props, scroll),
-    inverted ? footer : header,
-    items,
-    data.length === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
-    inverted ? header : footer,
+  return withStickyOverlay(
+    scroll,
+    React.createElement(
+      "ScrollView",
+      listScrollViewProps(props, scroll),
+      inverted ? footer : header,
+      items,
+      data.length === 0
+        ? renderListComponentProp(props && props.ListEmptyComponent)
+        : null,
+      inverted ? header : footer,
+    ),
+    renderCell,
+    "View",
+    !!(props && props.horizontal),
   );
 }
 const FlatList = forwardRefCompat(renderFlatList);
@@ -2189,7 +2258,14 @@ function renderSectionList(props, ref) {
   // header/footer order would need flipping too); strip it so
   // the scroll semantics match what is on screen.
   const scroll = useListScroll(
-    Object.assign({}, props, { inverted: false, data: sections }),
+    Object.assign({}, props, {
+      inverted: false,
+      data: sections,
+      stickySectionHeadersEnabled:
+        props && props.stickySectionHeadersEnabled != null
+          ? props.stickySectionHeadersEnabled
+          : true,
+    }),
     {
       ref: ref || (props && props.ref),
       dataLength: itemCount,
@@ -2243,7 +2319,7 @@ function renderSectionList(props, ref) {
           item: cell.item,
           index: cell.index,
           section: cell.section,
-          separators: {},
+          separators: scroll.separatorsFor(cell),
         }),
         scroll.itemLayoutHandler([cell.flatIndex], cell.key),
       ),
@@ -2257,16 +2333,45 @@ function renderSectionList(props, ref) {
     "View",
     !!(props && props.horizontal),
   );
-  return React.createElement(
-    "ScrollView",
-    listScrollViewProps(props, scroll),
-    headerElement(props, scroll),
-    items,
-    itemCount === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
-    renderListComponentProp(props && props.ListFooterComponent),
+  return withStickyOverlay(
+    scroll,
+    React.createElement(
+      "ScrollView",
+      listScrollViewProps(props, scroll),
+      headerElement(props, scroll),
+      items,
+      itemCount === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
+      renderListComponentProp(props && props.ListFooterComponent),
+    ),
+    renderCell,
+    "View",
+    !!(props && props.horizontal),
   );
 }
 const SectionList = forwardRefCompat(renderSectionList);
+Animated.SectionList = Animated.createAnimatedComponent(SectionList);
+// VirtualizedSectionList: sections materialized via
+// getItemCount/getItem when provided, else sections as-is.
+function renderVirtualizedSectionList(props, ref) {
+  let sections = (props && props.sections) || [];
+  if (
+    props &&
+    typeof props.getItem === "function" &&
+    typeof props.getItemCount === "function"
+  ) {
+    sections = sections.map((section) => {
+      const count = props.getItemCount(section.data);
+      const data = new Array(count);
+      for (let i = 0; i < count; i++) data[i] = props.getItem(section.data, i);
+      return Object.assign({}, section, { data });
+    });
+  }
+  return React.createElement(
+    SectionList,
+    Object.assign({}, props, { sections, ref: ref || (props && props.ref) }),
+  );
+}
+const VirtualizedSectionList = forwardRefCompat(renderVirtualizedSectionList);
 
 function renderVirtualizedList(props, ref) {
   // VirtualizedList's data is opaque: getItemCount/getItem
@@ -2362,7 +2467,8 @@ function assetUriOf(asset) {
   if (!asset || typeof asset !== "object") return null;
   if (typeof asset.uri === "string" && asset.uri) return asset.uri;
   if (asset.httpServerLocation && asset.name) {
-    const scales = Array.isArray(asset.scales) && asset.scales.length ? asset.scales : [1];
+    const scales =
+      Array.isArray(asset.scales) && asset.scales.length ? asset.scales : [1];
     const scale = scales.indexOf(2) !== -1 ? 2 : scales[0];
     const suffix = scale && scale !== 1 ? "@" + scale + "x" : "";
     const type = asset.type ? "." + String(asset.type).replace(/^\./, "") : "";
@@ -2380,9 +2486,7 @@ function imageSourceOf(source) {
   if (source == null) return null;
   if (typeof source === "number") {
     const asset =
-      rnCore && rnCore.AssetRegistry
-        ? rnCore.AssetRegistry.getAssetByID(source)
-        : null;
+      rnCore && rnCore.AssetRegistry ? rnCore.AssetRegistry.getAssetByID(source) : null;
     const uri = assetUriOf(asset);
     return {
       uri: uri || "asset:" + source,
@@ -2473,9 +2577,7 @@ function writeImageCache(path, bytes) {
   );
   for (let at = chunk; at < b64.length; at += chunk) {
     const part = b64.slice(at, at + chunk);
-    chain = chain.then(() =>
-      cliExec("sevyn files append-base64 " + path + " " + part),
-    );
+    chain = chain.then(() => cliExec("sevyn files append-base64 " + path + " " + part));
   }
   return chain.then(() => path);
 }
@@ -2664,15 +2766,12 @@ SevynImage.getSizeWithHeaders = (uri, headers, success, failure) => {
     },
   );
 };
-SevynImage.prefetch = (uri, headers) =>
-  resolveImage(uri, headers).then(() => true);
+SevynImage.prefetch = (uri, headers) => resolveImage(uri, headers).then(() => true);
 SevynImage.queryCache = (uris) => {
   const out = {};
   return Promise.all(
     (uris || []).map((uri) => {
-      const inMemory = [...imageCacheMemory.keys()].some((k) =>
-        k.startsWith(uri + "\n"),
-      );
+      const inMemory = [...imageCacheMemory.keys()].some((k) => k.startsWith(uri + "\n"));
       if (inMemory) {
         out[uri] = "memory";
         return null;
@@ -2690,7 +2789,11 @@ SevynImage.queryCache = (uris) => {
 const TextAncestorContext =
   typeof React.createContext === "function"
     ? React.createContext(false)
-    : { Provider: "TextAncestorProvider", Consumer: "TextAncestorConsumer", _currentValue: false };
+    : {
+        Provider: "TextAncestorProvider",
+        Consumer: "TextAncestorConsumer",
+        _currentValue: false,
+      };
 TextAncestorContext.displayName = "TextAncestorContext";
 const exportsObj = {
   View: "View",
@@ -2705,10 +2808,15 @@ const exportsObj = {
   SafeAreaView,
   Button,
   TouchableOpacity,
+  TouchableHighlight,
+  TouchableWithoutFeedback,
+  ReactNativeVersion,
+  RootTagContext,
   Switch,
   FlatList,
   SectionList,
   VirtualizedList,
+  VirtualizedSectionList,
   ImageBackground,
   RefreshControl,
   StyleSheet,
