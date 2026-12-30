@@ -10,6 +10,8 @@
 // openURL/canOpenURL go through the same registry, so canOpenURL is
 // truthful (registered scheme or http(s)) and openURL rejects for
 // schemes with no handler instead of silently no-oping.
+// openSettings likewise rejects when there is no host or the
+// Settings launch fails — it never resolves as if Settings opened.
 //
 // Off device (no host): http(s) openURL/canOpenURL keep the W7
 // behavior, initial URL is null, listeners never fire — honest, no
@@ -152,7 +154,24 @@ module.exports = {
         : h && typeof h.exec === "function"
           ? h.exec
           : null;
-    if (run) await run("sevyn app launch settings");
+    // Propagate failure: the old version resolved even when there
+    // was no host or the launch failed, so callers believed
+    // Settings had opened when nothing happened.
+    if (!run) throw new Error("SevynOS host unavailable");
+    const raw = await run("sevyn app launch settings");
+    const text = String(raw == null ? "" : raw);
+    const nl = text.indexOf("\n");
+    if (nl < 0)
+      throw new Error("sevyn app launch settings failed: " + (text.trim() || "no reply"));
+    const code = parseInt(text.slice(0, nl), 10);
+    if (code !== 0) {
+      let reason = text.slice(nl + 1).trim();
+      try {
+        const parsed = JSON.parse(reason);
+        if (parsed && parsed.error) reason = parsed.error;
+      } catch {}
+      throw new Error(reason || "sevyn app launch settings failed");
+    }
   },
   addEventListener: (type, fn) => {
     if (type === "url" && typeof fn === "function") {
