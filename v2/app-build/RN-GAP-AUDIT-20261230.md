@@ -15,7 +15,7 @@ host-dependent.
 
 `rn-inventory.js` classifies all 98 RN exports `real` and the gate prints
 `RN exports {"real":98}` (verified: `node test-rn-inventory.js` → 43 passed).
-That count measures *classified + implemented + probe-tested*, not behavior
+That count measures _classified + implemented + probe-tested_, not behavior
 parity. 23 of the 98 carry the identical boilerplate limit
 `"real implementation; semantic probes in conformance tests"` with no stated
 limits at all, including FlatList, Modal, Pressable, Text, TextInput,
@@ -28,14 +28,15 @@ path** — esbuild + reconciler shim, which is the default
 (`build-user-app.mjs:733` bundler default esbuild, `:746` renderer default
 reconciler; Fabric/Metro is opt-in):
 
-| Surface | Claimed | Audited real | Partial | Loud-unsupported |
-|---|---|---|---|---|
-| RN public exports (98) | 98 real / 0 / 0 | **14** | **78** | **6** |
-| RN after Wave A (§10) | — | **15** | **77** | **6** |
-| Turbo native specs (63) | 36 / 6 / 21 | **16** | **26** | **21** |
-| Expo modules mapped (39 incl. expo-font) | "real shared layer" | **4** | **30** | **5** |
+| Surface                                  | Claimed             | Audited real | Partial | Loud-unsupported |
+| ---------------------------------------- | ------------------- | ------------ | ------- | ---------------- |
+| RN public exports (98)                   | 98 real / 0 / 0     | **14**       | **78**  | **6**            |
+| RN after Wave A (§10)                    | —                   | **15**       | **77**  | **6**            |
+| Turbo native specs (63)                  | 36 / 6 / 21         | **16**       | **26**  | **21**           |
+| Expo modules mapped (39 incl. expo-font) | "real shared layer" | **4**        | **30**  | **5**            |
 
 Classification bar used here:
+
 - **real** — documented props/events/methods behave equivalently on the
   default path; no known silently-ignored documented input.
 - **partial** — works for a subset; some documented props/events/methods
@@ -344,6 +345,7 @@ expo-splash-screen (resolve false + warn), expo-updates (disabled,
 reload/check reject; `resetLatestContext` silent no-op).
 
 **Partial (30), worst first:**
+
 - **expo-image** (`stub-expo-image.js`, the one wired for user apps in
   both bundlers, `build-user-app.mjs:866`, `metro.config.js:114`): remote,
   data, and file URIs render a **grey placeholder rect**; only numeric
@@ -453,7 +455,7 @@ reload/check reject; `resetLatestContext` silent no-op).
   in the two bundler configs + byte-parity + a few functional probes
   (sqlite round-trip, haptics, tasks, push relay). No expo-image,
   file-system download, picker, or constants-shape tests. Its name
-  ("expo-real") overstates: it proves modules are *mapped*, not real.
+  ("expo-real") overstates: it proves modules are _mapped_, not real.
 - No test anywhere references `numberOfLines`, `keyboardType`,
   `downloadAsync`, or TouchableHighlight rendering.
 
@@ -585,3 +587,19 @@ adjustsFontSizeToFit, autoComplete/textContentType, zoom/
 contentInset, presentationStyle, Button color semantics).
 Turbo 16/26/21 and Expo 4/30/5 unchanged. Fabric/Metro path
 prop parity was not audited here and remains host-dependent.
+
+## Wave B (2026-12-30, Expo parity)
+
+Fixed: expo-image real rendering (remote/data/file/sevyn-app via SevynImage,
+real prefetch/loadAsync, clear-cache honest false+warn); expo-file-system
+real download/upload/resumable, byte-exact base64/position/length, real
+directories/disk (loud without CLI); auth-session PKCE CSPRNG-or-throw;
+constants/device/localization real-or-null (no fabricated values);
+secure-store requireAuthentication loud; linking openSettings propagates;
+sqlite constraints/transactions/named params/getEach/provider real
+(JOIN/FK still loud); notifications categories/hooks/triggers loud;
+sharing/web-browser/widgets/tasks/tracking/media-library honest-or-loud.
+Tests: test-expo-wave-b-{image-fs 72,identity 92,data 115} + expo-real 127.
+Parity count unchanged Expo 4 real / 30 partial / 5 loud: touched modules
+remain partial (named limits), but silent fakes in them are killed.
+GF65 proof owed. AuthRequest throws loud until host gains real CSPRNG.
