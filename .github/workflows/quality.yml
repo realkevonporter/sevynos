@@ -943,6 +943,8 @@ jobs:
         run: node v2/app-build/test-rn-final4.js
       - name: Run the Expo real layer test (shared mappings, byte-identical copies, sqlite/haptics/tasks/localization)
         run: node v2/app-build/test-expo-real.js
+      - name: Run the Expo inventory gate (every mapped module classified; loud-unmapped throw named; parity copies)
+        run: node v2/app-build/test-expo-inventory.js
       - name: Run the RN core Track 3 test (Animated/AssetRegistry/Dimensions/Networking/PanResponder/Platform/Touchable/UIManager/hooks/turbo specs + env progress/final-URL/stream, both copies)
         run: node v2/app-build/test-rn-core.js
       - name: Run the RN unstable virtual-collection test (VirtualArray/Column/Row/createVirtualCollectionView/getScrollParent, both copies)

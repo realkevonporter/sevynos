@@ -149,6 +149,32 @@ const DEDICATED = {
   "@expo/ui/swift-ui": "stub-expo-ui.js",
   "@expo/ui/swift-ui/modifiers": "stub-expo-ui.js",
   "@expo/ui/community/datetime-picker": "stub-expo-ui.js",
+  "expo-camera": "stub-expo-camera.js", // loud-unmapped (expo-inventory.js)
+  "expo-av": "stub-expo-av.js", // loud-unmapped (expo-inventory.js)
+  "expo-sensors": "stub-expo-sensors.js", // loud-unmapped (expo-inventory.js)
+  "expo-battery": "stub-expo-battery.js", // loud-unmapped (expo-inventory.js)
+  "expo-brightness": "stub-expo-brightness.js", // loud-unmapped (expo-inventory.js)
+  "expo-calendar": "stub-expo-calendar.js", // loud-unmapped (expo-inventory.js)
+  "expo-contacts": "stub-expo-contacts.js", // loud-unmapped (expo-inventory.js)
+  "expo-mail-composer": "stub-expo-mail-composer.js", // loud-unmapped (expo-inventory.js)
+  "expo-print": "stub-expo-print.js", // loud-unmapped (expo-inventory.js)
+  "expo-speech": "stub-expo-speech.js", // loud-unmapped (expo-inventory.js)
+  "expo-network": "stub-expo-network.js", // loud-unmapped (expo-inventory.js)
+  "expo-cellular": "stub-expo-cellular.js", // loud-unmapped (expo-inventory.js)
+  "expo-application": "stub-expo-application.js", // loud-unmapped (expo-inventory.js)
+  "expo-asset": "stub-expo-asset.js", // loud-unmapped (expo-inventory.js)
+  "expo-manifests": "stub-expo-manifests.js", // loud-unmapped (expo-inventory.js)
+  "expo-router": "stub-expo-router.js", // loud-unmapped (expo-inventory.js)
+  "expo-navigation-bar": "stub-expo-navigation-bar.js", // loud-unmapped (expo-inventory.js)
+  "expo-system-ui": "stub-expo-system-ui.js", // loud-unmapped (expo-inventory.js)
+  "expo-background-fetch": "stub-expo-background-fetch.js", // loud-unmapped (expo-inventory.js)
+  "expo-store-review": "stub-expo-store-review.js", // loud-unmapped (expo-inventory.js)
+  "expo-intent-launcher": "stub-expo-intent-launcher.js", // loud-unmapped (expo-inventory.js)
+  "expo-random": "stub-expo-random.js", // loud-unmapped (expo-inventory.js)
+  "expo-barcode-scanner": "stub-expo-barcode-scanner.js", // loud-unmapped (expo-inventory.js)
+  "expo-face-detector": "stub-expo-face-detector.js", // loud-unmapped (expo-inventory.js)
+  "expo-gl": "stub-expo-gl.js", // loud-unmapped (expo-inventory.js)
+  "expo-maps": "stub-expo-maps.js", // loud-unmapped (expo-inventory.js)
   // Real slider (2026-12-20): responder claim + termination
   // refusal so drags win inside ScrollView (Studio/Radio);
   // byte-identical to v2/tokrah/shim/stub-multi-slider.js.

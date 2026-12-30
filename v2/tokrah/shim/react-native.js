@@ -2094,6 +2094,13 @@ function TouchableWithoutFeedback(props) {
   const p = props || {};
   return React.createElement("Pressable", p, p.children);
 }
+const UTFSequence = Object.freeze({
+  BOM: "\ufeff", BULLET: "\u2022", BULLET_SP: "\u00a0\u2022\u00a0",
+  MIDDOT: "\u00b7", MIDDOT_SP: "\u00a0\u00b7\u00a0", MIDDOT_KATAKANA: "\u30fb",
+  MDASH: "\u2014", MDASH_SP: "\u00a0\u2014\u00a0", NDASH: "\u2013",
+  NDASH_SP: "\u00a0\u2013\u00a0", NEWLINE: "\n", NBSP: "\u00a0",
+  PIZZA: "\ud83c\udf55", TRIANGLE_LEFT: "\u25c0", TRIANGLE_RIGHT: "\u25b6",
+});
 const ReactNativeVersion = { major: 0, minor: 88, patch: 1, prerelease: null };
 const RootTagContext =
   typeof React.createContext === "function"
@@ -2920,6 +2927,7 @@ const exportsObj = {
   TouchableWithoutFeedback,
   ReactNativeVersion,
   RootTagContext,
+  UTFSequence,
   Switch,
   FlatList,
   SectionList,

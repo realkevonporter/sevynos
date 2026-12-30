@@ -45,7 +45,7 @@ const RN_EXPORTS = {
   },
   AppRegistry: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "registerComponent/runApplication subset; registerRunnable/Section/HeadlessTask missing, rootTag options ignored (audit 2026-12-30)",
   },
   AppState: {
     status: "real",
@@ -89,7 +89,7 @@ const RN_EXPORTS = {
   },
   DeviceEventEmitter: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "addListener/emit/removeAllListeners EventEmitter semantics; no native device-event source beyond host emitter bridge",
   },
   DeviceInfo: {
     status: "real",
@@ -113,11 +113,11 @@ const RN_EXPORTS = {
   },
   Easing: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "vendored easing formulas (linear/quad/cubic/bezier/elastic/bounce etc); pure JS, no native driver",
   },
   EventEmitter: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "addListener/once/removeListener/listenerCount JS semantics; no native emitter backing",
   },
   FlatList: {
     status: "real",
@@ -246,7 +246,7 @@ const RN_EXPORTS = {
   },
   ReactNativeVersion: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "{major:0,minor:88,patch:1,prerelease:null} constant matching vendored RN",
   },
   RefreshControl: {
     status: "real",
@@ -255,7 +255,7 @@ const RN_EXPORTS = {
   },
   RootTagContext: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "React context default 0; host does not provide per-root tag values",
   },
   SafeAreaView: {
     status: "real",
@@ -269,7 +269,7 @@ const RN_EXPORTS = {
   },
   SectionList: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "section windowed engine, sticky headers default; JS sticky overlay jitter possible, no native recycling",
   },
   Settings: {
     status: "real",
@@ -288,7 +288,7 @@ const RN_EXPORTS = {
   },
   StyleSheet: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "create/flatten/compose/absoluteFill; create is identity (no validation/freeze/registered ids), hairlineWidth 1",
   },
   Switch: {
     status: "real",
@@ -337,7 +337,7 @@ const RN_EXPORTS = {
   },
   TouchableWithoutFeedback: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "Pressable passthrough, no feedback; single-child/accessibility semantics partial",
   },
   TurboModuleRegistry: {
     status: "real",
@@ -351,7 +351,7 @@ const RN_EXPORTS = {
   },
   UTFSequence: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "frozen Unicode sequence constants matching vendored RN (deprecated upstream)",
   },
   Vibration: {
     status: "real",
@@ -370,11 +370,11 @@ const RN_EXPORTS = {
   },
   VirtualizedList: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "windowed engine separators/viewability pairs; materializes data via getItem, no native recycling",
   },
   VirtualizedSectionList: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "section cell engine; JS sticky overlay, no native recycling",
   },
   codegenNativeCommands: {
     status: "real",
@@ -473,7 +473,7 @@ const RN_EXPORTS = {
   },
   useColorScheme: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "Appearance scheme hook; system flips polled, off-host defaults light",
   },
   usePressability: {
     status: "real",
@@ -482,7 +482,7 @@ const RN_EXPORTS = {
   },
   useWindowDimensions: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "Dimensions hook; resize via 250ms host poll while subscribed",
   },
 };
 
@@ -505,7 +505,7 @@ const TURBO_SPECS = {
   },
   CPUTimeCxx: {
     status: "loud-unsupported",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "no host CPU-time module; optional get returns null, dev/profiling only",
   },
   Clipboard: { status: "real", limits: "host TextClipboard/Wayland selection" },
   DevMenu: {
@@ -561,8 +561,8 @@ const TURBO_SPECS = {
     limits:
       "host Meta NativeDOM passthrough, full Spec shape-validated (19 required + optional getElementById/linkRootNode); off-host optional get null per vendored contract, no JS DOM implementation",
   },
-  NativeFantomCxx: { status: "loud-unsupported", limits: "test-only" },
-  NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only" },
+  NativeFantomCxx: { status: "loud-unsupported", limits: "test-only Fantom harness spec; optional get returns null, never in production bundles" },
+  NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only Fantom harness spec; optional get returns null, never in production bundles" },
   NativeIdleCallbacksCxx: {
     status: "partial",
     limits:
@@ -604,7 +604,7 @@ const TURBO_SPECS = {
     limits:
       "Track 3: full PlatformConstants shape from host (osVersion/systemName/interfaceIdiom/reactNativeVersion)",
   },
-  SampleTurboModule: { status: "loud-unsupported", limits: "sample only" },
+  SampleTurboModule: { status: "loud-unsupported", limits: "sample turbo module from vendored RN; optional get returns null, not a real surface" },
   SegmentFetcher: {
     status: "partial",
     limits:
@@ -646,7 +646,7 @@ const TURBO_SPECS = {
   },
   WebSocketModule: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits: "env WebSocket transport over host networking; binary frames and close codes tested",
   },
   AccessibilityInfo: {
     optional: true,
@@ -800,4 +800,21 @@ const TURBO_SPECS = {
   },
 };
 
-module.exports = { RN_EXPORTS, TURBO_SPECS };
+
+// Behavior-parity reclassification (Wave C, 2026-12-30; audit
+// RN-GAP-AUDIT-20261230.md). status above = classified/probe-tested;
+// parity below = documented props/events/methods behave equivalently
+// on the default path. Gate: test-rn-inventory.js partitions every
+// export/spec exactly once and prints parity counts — quote those,
+// never the status counts, as support level. Post-#907/Wave-A/UTFSequence
+// RN parity is 15 real / 83 partial / 0 loud.
+const RN_PARITY = {
+  real: ["AssetRegistry","DeviceEventEmitter","Easing","EventEmitter","NativeAppEventEmitter","Switch","VirtualViewMode","findNodeHandle","processColor","registerCallableModule","unstable_DEFAULT_INITIAL_NUM_TO_RENDER","unstable_VirtualArray","useAnimatedColor","useAnimatedValue","useAnimatedValueXY"],
+  loud: [],
+};
+const TURBO_PARITY = {
+  real: ["Clipboard","DevSettings","DeviceInfo","FileReaderModule","ImageLoader","ImageStoreManager","NativeDeviceInfo","NativeMicrotasksCxx","NativePermissionsAndroid","PlatformConstants","SettingsManager","Vibration","WebSocketModule","DeviceEventManager","Networking","UIManager"],
+  loud: ["CPUTimeCxx","NativeFantomCxx","NativeFantomTestSpecificMethodsCxx","SampleTurboModule","DevLoadingView","DialogManagerAndroid","FrameRateLogger","HeadlessJsTaskSupport","IntentAndroid","JSCHeapCapture","LogBox","NativeAnimatedTurboModule","NativeIntersectionObserverCxx","NativeMutationObserverCxx","NativeResizeObserverCxx","NativeViewTransitionCxx","ReactDevToolsRuntimeSettingsModule","ReactDevToolsSettingsManager","RedBox","SoundManager","Timing"],
+};
+
+module.exports = { RN_EXPORTS, TURBO_SPECS, RN_PARITY, TURBO_PARITY };
