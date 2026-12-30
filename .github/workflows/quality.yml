@@ -499,6 +499,8 @@ jobs:
         run: node v2/app-build/test-rn-wave-a-props.js
       - name: Run the Wave A renderer prop-parity test (onLayout/pointerEvents/hitSlop/Text/TextInput/Pressable/ScrollView props, mock host)
         run: npm ci --prefix v2/rn/renderer && node v2/rn/renderer/test/renderer-props-test.js
+      - name: Run the Wave D RN module-parity test (Image scale/progress/prefetch, AppRegistry, StyleSheet, Platform/Dimensions/Appearance, Alert/ActionSheet/Share, Linking, AppState/Keyboard, Animated, NativeModules/Turbo semantics, UIManager, LogBox, both copies)
+        run: node v2/app-build/test-rn-wave-d-modules.js
       - name: Install host build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes

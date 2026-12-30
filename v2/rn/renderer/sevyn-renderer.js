@@ -6797,6 +6797,11 @@ function getWindowStateSnapshot() {
   if (!windowStateSnapshot) {
     windowStateSnapshot = {
       maximized: Sevyn.windowState === "maximized",
+      // Wave D: raw state + minimized ride the snapshot so
+      // AppState can distinguish background (minimized) from
+      // inactive (unfocused) on the event channel.
+      state: typeof Sevyn.windowState === "string" ? Sevyn.windowState : "normal",
+      minimized: Sevyn.windowState === "minimized",
       fullscreen: false,
       active: true,
       topEdge: false,
@@ -6818,14 +6823,18 @@ function handleWindowState(ev) {
   // controls are not revealed — same rule as active above.
   const topEdge = !!(ev && ev.topEdge);
   const prev = getWindowStateSnapshot();
+  const state = ev && typeof ev.state === "string" ? ev.state : prev.state || "normal";
+  const minimized = state === "minimized";
   if (
     prev.maximized === maximized &&
+    prev.state === state &&
+    prev.minimized === minimized &&
     prev.fullscreen === fullscreen &&
     prev.active === active &&
     prev.topEdge === topEdge
   )
     return;
-  windowStateSnapshot = { maximized, fullscreen, active, topEdge };
+  windowStateSnapshot = { maximized, state, minimized, fullscreen, active, topEdge };
   // Gap unit 18: regaining keyboard focus re-reports the
   // text-input flag — the host clears it on blur, and the renderer
   // is the only side that still knows a TextInput is focused.
@@ -8021,7 +8030,14 @@ module.exports = {
       const x = ox + l.x;
       const y = oy + l.y;
       if (px < x || py < y || px >= x + l.width || py >= y + l.height) return;
-      if (node !== target) found = { node, x, y, width: l.width, height: l.height };
+      // pointerEvents hit-test semantics (Wave D): "none"
+      // removes the subtree, "box-none" skips self, "box-only"
+      // hits self and stops descending.
+      const pe = node.props && node.props.pointerEvents;
+      if (pe === "none") return;
+      if (node !== target && pe !== "box-none")
+        found = { node, x, y, width: l.width, height: l.height };
+      if (pe === "box-only") return;
       for (const c of node.children) walk(c, x, y);
     }
     const targetLayout = Sevyn.yogaGetLayout(target.yogaId);

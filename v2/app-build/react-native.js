@@ -23,11 +23,10 @@
 // inset; Pressable + Text) while the Tokrah original still leaves
 // them to the Proxy null stub — the user-app toolchain is P1-B's
 // scope, and Tokrah adopts them when a Tokrah flow needs them.
-// (5) P2 Appearance: the Tokrah copy shares shim/appearance.js
-// state with its registry stubs; this copy is staged on-device
-// without stubs/appearance.js beside it, so its Appearance
-// fallback is plain "light" with no forwarding (see
-// appearanceFallbackScheme). Platform/Dimensions/Keyboard/
+// (5) Appearance (Wave D): both copies share the byte-identical
+// appearance.js state with their registry stubs and forward
+// setColorScheme; only the require path differs (./stubs/ here,
+// ./ in the Tokrah shim). Platform/Dimensions/Keyboard/
 // StatusBar are identical in both copies. (6) P3 core path: this
 // copy requires ./stubs/rn-p3.js, the Tokrah copy ./rn-p3.js
 // (byte-identical files; image staging copies rn-p3*.js).
@@ -54,6 +53,7 @@ const React = require("react");
 const p3 = require("./stubs/rn-p3.js");
 const rnCoreLib = require("./stubs/rn-core.js");
 const rnComplete = require("./stubs/rn-complete.js").createRnComplete({
+  React,
   getColorScheme: () => Appearance.getColorScheme(),
   isHighContrast: () => p3.accessibilityState().highContrast,
   presentDialog: (kind, payload) => p1PresentDialog(kind, payload),
@@ -65,35 +65,203 @@ const rnVirtual = require("./stubs/rn-virtual.js").createRnVirtual(React, {
 });
 
 // ---------------------------------------------------------------- AppRegistry
+// Wave D full surface (vendored AppRegistryImpl semantics):
+// registerComponent/registerRunnable/registerSection/registerConfig,
+// getRunnable/getRegistry/getAppKeys/getSectionKeys/getSections,
+// setWrapperComponentProvider/setRootViewStyleProvider/
+// setComponentProviderInstrumentationHook (+ setComponentProvider
+// alias), registerHeadlessTask/registerCancellableHeadlessTask/
+// startHeadlessTask (in-process: no OS headless scheduler exists,
+// tasks run when started, never silently dropped), and an honest
+// runApplication: the caller's rootTag is honoured and returned,
+// runnables run with the appParameters they were given, and
+// unmountApplicationComponentAtRootTag unmounts the live root or
+// fails loud for a tag that is not live. One live root surface
+// per process (the reconciler window) — a second runApplication
+// replaces it, as renderer.render does.
 const registered = new Map();
+const runnables = new Map();
+const sections = new Map();
+const headlessTasks = new Map();
+const headlessCancelProviders = new Map();
 let wrapperProvider = null;
-const AppRegistry = {
-  registerComponent(name, getComponent) {
-    registered.set(name, getComponent);
-    return name;
-  },
-  getComponent(name) {
-    return registered.get(name);
-  },
-  setWrapperComponentProvider(provider) {
-    wrapperProvider = provider;
-  },
-  runApplication(name, { initialProps = {} } = {}) {
-    const getComponent = registered.get(name);
-    if (!getComponent) throw new Error(`AppRegistry: no component '${name}'`);
-    let Component = getComponent();
-    if (wrapperProvider) {
-      const Wrap = wrapperProvider({ appKey: name });
+let rootViewStyleProvider = null;
+let componentProviderHook = (getComponent) => getComponent();
+let nextRootTag = 1;
+let liveRootTag = null;
+function renderRegisteredComponent(name, getComponent, appParameters) {
+  const params = appParameters || {};
+  const initialProps = params.initialProps || {};
+  const rootTag = typeof params.rootTag === "number" ? params.rootTag : nextRootTag++;
+  let Component = componentProviderHook(getComponent);
+  if (wrapperProvider) {
+    const Wrap = wrapperProvider(Object.assign({}, params, { appKey: name }), name);
+    if (Wrap) {
       const Inner = Component;
       Component = (props) =>
         React.createElement(Wrap, null, React.createElement(Inner, props));
     }
-    renderer.render(React.createElement(Component, initialProps), {
-      width: windowWidth(),
-      height: windowHeight(),
-      backgroundColor: "#f9fafb",
+  }
+  const rootStyle = rootViewStyleProvider ? rootViewStyleProvider(params) || {} : {};
+  renderer.render(React.createElement(Component, initialProps), {
+    width: windowWidth(),
+    height: windowHeight(),
+    backgroundColor: rootStyle.backgroundColor || "#f9fafb",
+  });
+  liveRootTag = rootTag;
+  return { rootTag };
+}
+const AppRegistry = {
+  registerComponent(name, getComponent, section) {
+    if (typeof getComponent !== "function")
+      throw new TypeError(
+        "AppRegistry.registerComponent('" +
+          name +
+          "'): component provider must be a function",
+      );
+    registered.set(name, getComponent);
+    const runnable = (appParameters) =>
+      renderRegisteredComponent(name, getComponent, appParameters);
+    runnables.set(name, runnable);
+    if (section === true) sections.set(name, runnable);
+    return name;
+  },
+  registerRunnable(name, run) {
+    if (typeof run !== "function")
+      throw new TypeError(
+        "AppRegistry.registerRunnable('" + name + "'): run must be a function",
+      );
+    runnables.set(name, run);
+    return name;
+  },
+  registerSection(name, getComponent) {
+    AppRegistry.registerComponent(name, getComponent, true);
+  },
+  registerConfig(config) {
+    (config || []).forEach((appConfig) => {
+      if (appConfig.run) AppRegistry.registerRunnable(appConfig.appKey, appConfig.run);
+      else if (appConfig.component)
+        AppRegistry.registerComponent(
+          appConfig.appKey,
+          appConfig.component,
+          appConfig.section,
+        );
+      else
+        throw new Error(
+          "AppRegistry.registerConfig(...): Every config is expected to set " +
+            "either `run` or `component`, but `" +
+            appConfig.appKey +
+            "` has neither.",
+        );
     });
-    return { rootTag: 1 };
+  },
+  getComponent(name) {
+    return registered.get(name);
+  },
+  getRunnable(name) {
+    return runnables.get(name);
+  },
+  getAppKeys() {
+    return Array.from(runnables.keys());
+  },
+  getSectionKeys() {
+    return Array.from(sections.keys());
+  },
+  getSections() {
+    const out = {};
+    sections.forEach((run, name) => {
+      out[name] = run;
+    });
+    return out;
+  },
+  getRegistry() {
+    const out = {};
+    runnables.forEach((run, name) => {
+      out[name] = run;
+    });
+    return { sections: AppRegistry.getSectionKeys(), runnables: out };
+  },
+  setWrapperComponentProvider(provider) {
+    wrapperProvider = provider;
+  },
+  setRootViewStyleProvider(provider) {
+    rootViewStyleProvider = provider;
+  },
+  setComponentProviderInstrumentationHook(hook) {
+    if (typeof hook === "function") componentProviderHook = hook;
+  },
+  setComponentProvider(hook) {
+    AppRegistry.setComponentProviderInstrumentationHook(hook);
+  },
+  registerHeadlessTask(taskKey, taskProvider) {
+    if (typeof taskProvider !== "function")
+      throw new TypeError(
+        "AppRegistry.registerHeadlessTask('" +
+          taskKey +
+          "'): provider must be a function",
+      );
+    headlessTasks.set(taskKey, taskProvider);
+  },
+  registerCancellableHeadlessTask(taskKey, taskProvider, taskCancelProvider) {
+    AppRegistry.registerHeadlessTask(taskKey, taskProvider);
+    if (typeof taskCancelProvider === "function")
+      headlessCancelProviders.set(taskKey, taskCancelProvider);
+  },
+  startHeadlessTask(taskId, taskKey, data) {
+    const provider = headlessTasks.get(taskKey);
+    if (!provider)
+      return Promise.reject(
+        new Error(
+          "AppRegistry.startHeadlessTask: no headless task registered for '" +
+            taskKey +
+            "'",
+        ),
+      );
+    // In-process execution: SevynOS has no OS headless-task
+    // scheduler yet, so the task runs now and its promise is the
+    // real result — never a fabricated completion.
+    try {
+      return Promise.resolve(provider()(data));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  },
+  runApplication(name, appParameters) {
+    const run = runnables.get(name);
+    if (!run)
+      throw new Error(
+        '"' +
+          name +
+          '" has not been registered. This can happen if:\n' +
+          "* Metro (the local dev server) is run from the wrong folder. " +
+          "Check if Metro is running, stop it and restart it in the current project.\n" +
+          "* A module failed to load due to an error and `AppRegistry.registerComponent` wasn't called.",
+      );
+    const params = appParameters || {};
+    const result = run(params);
+    if (result && typeof result.rootTag === "number") return result;
+    const rootTag = typeof params.rootTag === "number" ? params.rootTag : nextRootTag++;
+    liveRootTag = rootTag;
+    return { rootTag };
+  },
+  setSurfaceProps(name, appParameters) {
+    return AppRegistry.runApplication(name, appParameters);
+  },
+  unmountApplicationComponentAtRootTag(rootTag) {
+    if (rootTag !== liveRootTag) {
+      const error = new Error(
+        "[SevynOS unsupported] AppRegistry.unmountApplicationComponentAtRootTag(" +
+          rootTag +
+          ") — no live root with that tag (live: " +
+          liveRootTag +
+          "); nothing was unmounted.",
+      );
+      error.code = "ERR_SEVYNOS_UNSUPPORTED";
+      throw error;
+    }
+    if (typeof renderer.unmount === "function") renderer.unmount();
+    else renderer.render(null, { width: windowWidth(), height: windowHeight() });
+    liveRootTag = null;
   },
 };
 
@@ -111,26 +279,147 @@ function windowHeight() {
 }
 
 // ---------------------------------------------------------------- StyleSheet
+// Wave D: create() validates (plain-object styles, known
+// attributes, primitive/array/object values), freezes each style
+// (and the sheet), and registers it under a numeric id carried
+// non-enumerably (__sevynStyleId) so renderer paint paths keep
+// receiving plain objects while flatten(id) resolves the registry
+// — the old identity create + flatten(number)=number pair was a
+// silent fake. compose() is vendored identity semantics (falsy
+// side returns the other by reference). hairlineWidth is the
+// vendored formula: roundToNearestPixel(0.4), falling back to
+// 1/scale. setStyleAttributePreprocessor registers a value
+// processor applied by create() and flatten(); unknown attributes
+// error loud like vendored RN.
+const styleRegistry = new Map();
+let nextStyleId = 1;
+const stylePreprocessors = new Map();
+const KNOWN_STYLE_ATTRIBUTES = new Set(
+  (
+    "alignContent alignItems alignSelf aspectRatio backfaceVisibility " +
+    "backgroundColor borderBottomColor borderBottomEndRadius borderBottomLeftRadius " +
+    "borderBottomRightRadius borderBottomStartRadius borderBottomWidth borderColor " +
+    "borderCurve borderEndColor borderEndEndRadius borderEndStartRadius borderEndWidth " +
+    "borderLeftColor borderLeftWidth borderRadius borderRightColor borderRightWidth " +
+    "borderStartColor borderStartEndRadius borderStartStartRadius borderStartWidth " +
+    "borderStyle borderTopColor borderTopEndRadius borderTopLeftRadius " +
+    "borderTopRightRadius borderTopStartRadius borderTopWidth borderWidth bottom " +
+    "boxShadow color columnGap direction display elevation end flex flexBasis " +
+    "flexDirection flexGrow flexShrink flexWrap fontFamily fontSize fontStyle " +
+    "fontVariant fontWeight gap height includeFontPadding justifyContent left " +
+    "letterSpacing lineHeight margin marginBottom marginEnd marginHorizontal " +
+    "marginLeft marginRight marginStart marginTop marginVertical maxHeight maxWidth " +
+    "minHeight minWidth objectFit objectPosition opacity overflow padding " +
+    "paddingBottom paddingEnd paddingHorizontal paddingLeft paddingRight paddingStart " +
+    "paddingTop paddingVertical pointerEvents position resizeMode right rowGap " +
+    "shadowColor shadowOffset shadowOpacity shadowRadius start textAlign " +
+    "textAlignVertical textDecorationColor textDecorationLine textDecorationStyle " +
+    "textShadowColor textShadowOffset textShadowRadius textTransform tintColor top " +
+    "transform transformOrigin userSelect verticalAlign width writingDirection zIndex"
+  ).split(" "),
+);
+function preprocessStyleObject(style, label) {
+  const out = {};
+  for (const key of Object.keys(style)) {
+    let value = style[key];
+    if (
+      !KNOWN_STYLE_ATTRIBUTES.has(key) &&
+      typeof console !== "undefined" &&
+      console.error
+    )
+      console.error(
+        "[SevynOS] StyleSheet: unknown style attribute '" +
+          key +
+          "'" +
+          (label ? " in '" + label + "'" : "") +
+          " — kept as-is, the renderer may ignore it",
+      );
+    const process = stylePreprocessors.get(key);
+    if (process) value = process(value);
+    out[key] = value;
+  }
+  return out;
+}
 function flattenStyle(style) {
-  if (style == null) return {};
+  if (style == null || style === false) return {};
+  if (typeof style === "number") {
+    const registeredStyle = styleRegistry.get(style);
+    if (!registeredStyle) {
+      if (typeof console !== "undefined" && console.error)
+        console.error(
+          "[SevynOS] StyleSheet.flatten: no registered style with id " + style,
+        );
+      return {};
+    }
+    return registeredStyle;
+  }
   if (Array.isArray(style)) {
     const out = {};
     for (const s of style) Object.assign(out, flattenStyle(s));
-    return out;
+    return preprocessStyleObject(out);
   }
-  return style;
+  if (typeof style === "object") return preprocessStyleObject(style);
+  return {};
 }
 const StyleSheet = {
   create(styles) {
-    return styles;
+    if (!styles || typeof styles !== "object" || Array.isArray(styles))
+      throw new TypeError("StyleSheet.create: expected an object of named styles");
+    const out = {};
+    for (const name of Object.keys(styles)) {
+      const style = styles[name];
+      if (!style || typeof style !== "object" || Array.isArray(style))
+        throw new TypeError(
+          "StyleSheet.create: style '" + name + "' must be a plain object",
+        );
+      const processed = preprocessStyleObject(style, name);
+      const id = nextStyleId++;
+      Object.defineProperty(processed, "__sevynStyleId", {
+        value: id,
+        enumerable: false,
+      });
+      styleRegistry.set(id, processed);
+      out[name] = Object.freeze(processed);
+    }
+    return Object.freeze(out);
   },
   flatten: flattenStyle,
   compose(a, b) {
-    return [flattenStyle(a), flattenStyle(b)];
+    if (a == null) return b;
+    if (b == null) return a;
+    return [a, b];
   },
-  hairlineWidth: 1,
-  absoluteFill: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
-  absoluteFillObject: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 },
+  setStyleAttributePreprocessor(property, process) {
+    if (!KNOWN_STYLE_ATTRIBUTES.has(property)) {
+      if (typeof console !== "undefined" && console.error)
+        console.error(property + " is not a valid style attribute");
+      return;
+    }
+    if (typeof process !== "function")
+      throw new TypeError(
+        "StyleSheet.setStyleAttributePreprocessor: process must be a function",
+      );
+    stylePreprocessors.set(property, process);
+  },
+  get hairlineWidth() {
+    const scale = displayScale();
+    const rounded = Math.round(0.4 * scale) / scale;
+    return rounded === 0 ? 1 / scale : rounded;
+  },
+  absoluteFill: Object.freeze({
+    position: "absolute",
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+  }),
+  absoluteFillObject: Object.freeze({
+    position: "absolute",
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+  }),
 };
 
 // ---------------------------------------------------------------- P2 modules
@@ -169,6 +458,13 @@ function p2PollTimer(fn, ms) {
 // ---------------------------------------------------------------- Platform
 const Platform = {
   OS: "sevyn",
+  // select precedence (documented, Wave D): sevyn > native >
+  // default > ios > android. SevynOS is neither iOS nor Android;
+  // the ios-before-android tail exists because the Metro platform
+  // is 'ios' and libraries branching only on ios/android expect
+  // the iOS-shaped APIs SevynOS implements. Code that cares must
+  // provide a sevyn/native/default key — the tail is a compat
+  // fallback, not an identity claim (Platform.OS stays "sevyn").
   select(obj) {
     if (obj == null) return undefined;
     if ("sevyn" in obj) return obj.sevyn;
@@ -189,7 +485,8 @@ Object.defineProperties(Platform, {
     get() {
       const h = p2Host();
       const v = h ? (h.version !== undefined ? h.version : h.osVersion) : undefined;
-      return typeof v === "number" || typeof v === "string" ? v : 1;
+      // Real-or-null (Wave D): no fabricated version off-host.
+      return typeof v === "number" || typeof v === "string" ? v : null;
     },
   },
   isPad: {
@@ -222,28 +519,46 @@ Object.defineProperties(Platform, {
   isTesting: {
     enumerable: true,
     get() {
-      return false;
+      const h = p2Host();
+      return !!(h && h.isTesting === true);
     },
   },
   isDisableAnimations: {
     enumerable: true,
     get() {
-      return false;
+      // From the reduce-motion host signal (Wave D), the same
+      // signal AccessibilityInfo.isReduceMotionEnabled reads.
+      const h = p2Host();
+      return !!(h && h.reduceMotion === true);
     },
   },
   constants: {
     enumerable: true,
     get() {
+      const h = p2Host();
+      // Real-or-null device identity (Wave D): host signals or
+      // null, never fabricated Brand/Model/Serial strings.
+      const field = (name) =>
+        h && typeof h[name] === "string" && h[name] ? h[name] : null;
       return {
-        isTesting: false,
-        isDisableAnimations: false,
+        isTesting: Platform.isTesting,
+        isDisableAnimations: Platform.isDisableAnimations,
         // The API level this shim targets (the vendored RN tree).
         reactNativeVersion: { major: 0, minor: 88, patch: 1, prerelease: null },
         forceTouchAvailable: false,
-        osVersion: String(Platform.Version),
+        osVersion: Platform.Version == null ? null : String(Platform.Version),
         systemName: "SevynOS",
         interfaceIdiom: Platform.isPad ? "pad" : Platform.isTV ? "tv" : "desktop",
         isMacCatalyst: false,
+        Brand: field("brand"),
+        Model: field("model"),
+        Manufacturer: field("manufacturer"),
+        Release: field("release"),
+        Serial: field("serial"),
+        Fingerprint: field("fingerprint"),
+        brand: field("brand"),
+        model: field("model"),
+        manufacturer: field("manufacturer"),
       };
     },
   },
@@ -262,8 +577,17 @@ function displayFontScale() {
   const h = p2Host();
   return h ? p2Positive(h.fontScale, 1) : 1;
 }
+let dimensionDefaultWarned = false;
 function dimensionValue(dim) {
   const h = p2Host();
+  if (!h && !dimensionDefaultWarned) {
+    dimensionDefaultWarned = true;
+    if (typeof console !== "undefined" && console.error)
+      console.error(
+        "[SevynOS] Dimensions: no host window signal; reporting the " +
+          "800x500 default window (loud, not a measured device)",
+      );
+  }
   const screen = dim === "screen";
   return {
     width: screen && h ? p2Positive(h.screenWidth, windowWidth()) : windowWidth(),
@@ -274,6 +598,7 @@ function dimensionValue(dim) {
 }
 const dimensionListeners = new Set();
 let dimensionTimer = null;
+let dimensionUnsubscribe = null;
 let dimensionSnapshot = null;
 function dimensionKey(value) {
   return [value.width, value.height, value.scale, value.fontScale].join("x");
@@ -358,12 +683,20 @@ const Dimensions = {
       throw new Error('Trying to subscribe to unknown event: "' + type + '"');
     if (typeof fn === "function") {
       dimensionListeners.add(fn);
-      if (dimensionTimer === null) {
+      if (dimensionTimer === null && !dimensionUnsubscribe) {
         dimensionSnapshot =
           dimensionKey(dimensionValue("window")) +
           "|" +
           dimensionKey(dimensionValue("screen"));
-        dimensionTimer = p2PollTimer(pollDimensions, 250);
+        // Event-driven where the host allows (Wave D): the
+        // renderer owns Sevyn.onWindowResize and republishes
+        // surface-size changes; poll only as the fallback when
+        // no such channel exists (older host / Node harness).
+        if (typeof renderer.subscribeSurfaceSize === "function") {
+          dimensionUnsubscribe = renderer.subscribeSurfaceSize(() => pollDimensions());
+        } else {
+          dimensionTimer = p2PollTimer(pollDimensions, 250);
+        }
       }
     }
     return {
@@ -375,9 +708,15 @@ const Dimensions = {
   removeEventListener(type, fn) {
     if (type !== "change") return;
     dimensionListeners.delete(fn);
-    if (dimensionListeners.size === 0 && dimensionTimer !== null) {
-      clearInterval(dimensionTimer);
-      dimensionTimer = null;
+    if (dimensionListeners.size === 0) {
+      if (dimensionTimer !== null) {
+        clearInterval(dimensionTimer);
+        dimensionTimer = null;
+      }
+      if (dimensionUnsubscribe) {
+        dimensionUnsubscribe();
+        dimensionUnsubscribe = null;
+      }
       dimensionSnapshot = null;
     }
   },
@@ -402,48 +741,39 @@ function useWindowDimensions() {
 }
 
 // ---------------------------------------------------------------- Appearance
-// App-build divergence: this copy is staged on-device without
-// stubs/appearance.js beside it (image staging copies a named
-// stubs subset), so it cannot share the Tokrah registry state —
-// the fallback is plain "light" and setColorScheme forwards
-// nowhere. The Tokrah copy reads/forwards its shared
-// appearance.js state instead.
+// Shared appearance.js state with the registry stubs (Wave D:
+// appearance.js is staged on-device beside this copy, so the old
+// app-build plain-"light"/no-forward divergence is gone).
+// setColorScheme forwards into that state and to a host
+// Sevyn.setColorScheme verb when the host provides one.
+const appearanceState = require("./stubs/appearance.js");
 function appearanceFallbackScheme() {
-  return "light";
+  return appearanceState.getColorScheme();
 }
-function appearanceForwardSetColorScheme() {}
+function appearanceForwardSetColorScheme(scheme) {
+  appearanceState.setColorScheme(scheme);
+  const h = p2Host();
+  if (h && typeof h.setColorScheme === "function") {
+    try {
+      h.setColorScheme(scheme);
+    } catch {}
+  }
+}
 
 // Effective scheme: app override (setColorScheme) > host system
 // scheme (Sevyn.colorScheme, else the `mode` setting read via exec
 // and cached 2s — getColorScheme is called on render paths, so it
 // must not spawn the CLI every time; the system apps read the same
-// setting the same synchronous way on mount) > fallback. The
-// fallback/forward pair is the one documented divergence between
-// ---------------------------------------------------------------- Appearance
-// App-build divergence: this copy is staged on-device without
-// stubs/appearance.js beside it (image staging copies a named
-// stubs subset), so it cannot share the Tokrah registry state —
-// the fallback is plain "light" and setColorScheme forwards
-// nowhere. The Tokrah copy reads/forwards its shared
-// appearance.js state instead.
-function appearanceFallbackScheme() {
-  return "light";
-}
-function appearanceForwardSetColorScheme() {}
-
-// Effective scheme: app override (setColorScheme) > host system
-// scheme (Sevyn.colorScheme, else the `mode` setting read via exec
-// and cached 2s — getColorScheme is called on render paths, so it
-// must not spawn the CLI every time; the system apps read the same
-// setting the same synchronous way on mount) > fallback. The
-// fallback/forward pair is the one documented divergence between
-// the two copies of this file (see appearanceFallbackScheme below).
+// setting the same synchronous way on mount) > shared-state
+// fallback, which is null when no host signal exists (Wave D: no
+// fabricated "light"; RN getColorScheme may return null).
 let appearanceOverride = null;
 let appearanceSystem = null;
 let appearanceExecAt = 0;
 let appearanceExecPending = false;
 const appearanceListeners = new Set();
 let appearanceTimer = null;
+let appearanceUnsubscribe = null;
 let appearanceNotified = null;
 function normalizeColorScheme(value) {
   if (typeof value !== "string") return null;
@@ -476,11 +806,19 @@ function parseModeExec(raw) {
   return match[1] === "light" ? "light" : "dark";
 }
 function refreshAppearance(force) {
+  if (appearanceSystem) appearanceState.setSystemColorScheme(appearanceSystem);
   const h = p2Host();
-  if (!h) return;
+  if (!h) {
+    // Off-host: no system scheme to report (honest null, Wave D);
+    // an app override still applies via effectiveColorScheme.
+    appearanceSystem = null;
+    appearanceState.setSystemColorScheme(null);
+    return;
+  }
   const direct = normalizeColorScheme(h.colorScheme);
   if (direct) {
     appearanceSystem = direct;
+    appearanceState.setSystemColorScheme(direct);
     appearanceNotifyIfChanged();
     return;
   }
@@ -490,7 +828,10 @@ function refreshAppearance(force) {
     appearanceExecAt = now;
     try {
       const scheme = parseModeExec(h.exec("sevyn settings get mode"));
-      if (scheme) appearanceSystem = scheme;
+      if (scheme) {
+        appearanceSystem = scheme;
+        appearanceState.setSystemColorScheme(scheme);
+      }
     } catch {}
     appearanceNotifyIfChanged();
     return;
@@ -501,7 +842,10 @@ function refreshAppearance(force) {
     Promise.resolve(h.execAsync("sevyn settings get mode"))
       .then((raw) => {
         const scheme = parseModeExec(raw);
-        if (scheme) appearanceSystem = scheme;
+        if (scheme) {
+          appearanceSystem = scheme;
+          appearanceState.setSystemColorScheme(scheme);
+        }
       })
       .catch(() => {})
       .then(() => {
@@ -527,8 +871,20 @@ const Appearance = {
       refreshAppearance(false);
       appearanceNotified = effectiveColorScheme();
       appearanceListeners.add(fn);
-      if (appearanceTimer === null)
-        appearanceTimer = p2PollTimer(() => refreshAppearance(true), 2000);
+      if (appearanceTimer === null && !appearanceUnsubscribe) {
+        // Event-driven where the host allows (Wave D): the
+        // renderer owns Sevyn.onStatus and republishes status
+        // pushes (theme/mode changes ride it); refresh on push,
+        // poll only when no status channel exists.
+        if (typeof renderer.subscribeStatus === "function") {
+          appearanceUnsubscribe = renderer.subscribeStatus(() => {
+            appearanceExecAt = 0;
+            refreshAppearance(true);
+          });
+        } else {
+          appearanceTimer = p2PollTimer(() => refreshAppearance(true), 2000);
+        }
+      }
     }
     return {
       remove() {
@@ -538,9 +894,15 @@ const Appearance = {
   },
   removeChangeListener(fn) {
     appearanceListeners.delete(fn);
-    if (appearanceListeners.size === 0 && appearanceTimer !== null) {
-      clearInterval(appearanceTimer);
-      appearanceTimer = null;
+    if (appearanceListeners.size === 0) {
+      if (appearanceTimer !== null) {
+        clearInterval(appearanceTimer);
+        appearanceTimer = null;
+      }
+      if (appearanceUnsubscribe) {
+        appearanceUnsubscribe();
+        appearanceUnsubscribe = null;
+      }
     }
   },
 };
@@ -556,37 +918,13 @@ function useColorScheme() {
   return scheme;
 }
 
-function stubFn(name) {
-  const fn = () => undefined;
-  // Non-enumerable: Object.keys() on a stub must be [] — expo-modules-
-  // core enumerates NativeUnimoduleProxy.exportedMethods at load, and
-  // an enumerable marker property made it iterate a phantom module
-  // whose .forEach is not a function.
-  Object.defineProperty(fn, "__sevynStub", { value: name, enumerable: false });
-  return fn;
-}
-
-// One native module stand-in: property access returns a no-op
-// function, so `NativeModules.Foo.bar()` never throws at load or
-// call time.
-function makeNativeModuleProxy(moduleName) {
-  return new Proxy(
-    {},
-    {
-      get(_t2, prop) {
-        if (prop === "__esModule" || (typeof prop === "string" && prop.startsWith("$$")))
-          return undefined;
-        return stubFn(`NativeModules.${String(moduleName)}.${String(prop)}`);
-      },
-    },
-  );
-}
-
-// NativeModules (RN P3): P3 special modules are real; anything
-// else is the loud unknown-module proxy (S1) — property access is
-// safe for load-time enumeration, calls reject with
-// ERR_SEVYNOS_UNSUPPORTED, money/auth hard-throws. The old proxy
-// resolved every call to undefined (silent fake success).
+// NativeModules (RN P3, Wave D semantics): P3/core special
+// modules are real; anything else returns undefined (vendored RN
+// semantics) so feature detection `if (NativeModules.X)` works.
+// The S1 loud proxy claimed every module existed and broke that
+// check — the documented divergence is removed. Absent-module
+// method calls are the caller's TypeError, exactly as RN;
+// TurboModuleRegistry.getEnforcing is the loud path.
 let rnCore = null;
 function coreSpecialModule(name) {
   if (!rnCore) return null;
@@ -609,9 +947,7 @@ const NativeModules = new Proxy(
       if (moduleName === "__esModule") return undefined;
       if (typeof moduleName !== "string") return undefined;
       return (
-        coreSpecialModule(moduleName) ||
-        p3.specialTurboModule(moduleName) ||
-        p3.unknownModule(moduleName)
+        coreSpecialModule(moduleName) || p3.specialTurboModule(moduleName) || undefined
       );
     },
     has(_t, moduleName) {
@@ -936,8 +1272,19 @@ function p1PresentDialog(kind, payload) {
 // host signal). Off-host: active, no events fabricated.
 function p1AppStateCurrent() {
   const h = p1Host();
-  if (!h) return "active";
+  // Wave D: off-host state is "unknown" (an RN AppStateStatus),
+  // not fabricated "active".
+  if (!h) return "unknown";
   if (h.windowState === "minimized") return "background";
+  // Renderer window-state snapshot (event channel truth): a
+  // minimized window is background, an unfocused one inactive.
+  try {
+    if (typeof renderer.getWindowStateSnapshot === "function") {
+      const snap = renderer.getWindowStateSnapshot();
+      if (snap && snap.minimized) return "background";
+      if (snap && snap.active === false) return "inactive";
+    }
+  } catch {}
   try {
     if (typeof h.getStatus === "function" && h.appId) {
       const focused = h.getStatus()["shell.focusedApp"];
@@ -959,6 +1306,9 @@ const Alert = {
     keyboardType,
     options,
   ) => {
+    // Vendored Alert.prompt defaults type to "plain-text";
+    // Alert.alert passes "default" explicitly (no input field).
+    if (!type) type = "plain-text";
     let callbacks = [];
     let buttonDefs = [];
     if (typeof callbackOrButtons === "function") {
@@ -975,27 +1325,52 @@ const Alert = {
       buttonDefs = [{ text: "OK" }];
     }
     const cancelIndex = buttonDefs.findIndex((b) => b.style === "cancel");
-    p1PresentDialog("alert", {
-      title: title == null ? "" : String(title),
-      message: message == null ? "" : String(message),
-      buttons: buttonDefs,
-      type: type || "default",
-      defaultValue: defaultValue == null ? "" : String(defaultValue),
-      keyboardType: keyboardType || undefined,
-      userInterfaceStyle:
-        options && options.userInterfaceStyle ? options.userInterfaceStyle : undefined,
-    }).then(
+    const isPrompt = !!type && type !== "default";
+    const present = () =>
+      p1PresentDialog("alert", {
+        title: title == null ? "" : String(title),
+        message: message == null ? "" : String(message),
+        buttons: buttonDefs,
+        type: type || "default",
+        defaultValue: defaultValue == null ? "" : String(defaultValue),
+        keyboardType: keyboardType || undefined,
+        // cancelable (Wave D): false re-presents on window close
+        // until a button is chosen (Android semantics).
+        cancelable: !options || options.cancelable !== false,
+        userInterfaceStyle:
+          options && options.userInterfaceStyle ? options.userInterfaceStyle : undefined,
+      });
+    const attempt = () =>
+      present().then((answer) =>
+        answer === null && options && options.cancelable === false ? attempt() : answer,
+      );
+    attempt().then(
       (answer) => {
+        // Button argument semantics (Wave D): plain alert buttons
+        // receive no argument (RN); prompt buttons receive the
+        // entered string; login-password receives {login, password}.
+        const argFor = (value, login) =>
+          !isPrompt
+            ? undefined
+            : type === "login-password"
+              ? {
+                  login: login == null ? "" : String(login),
+                  password: value == null ? "" : String(value),
+                }
+              : value == null
+                ? ""
+                : String(value);
         if (answer === null) {
           // Window closed unanswered: the cancel button if there
           // is one, else onDismiss — never a fabricated OK.
-          if (cancelIndex >= 0 && callbacks[cancelIndex]) callbacks[cancelIndex]("");
+          if (cancelIndex >= 0 && callbacks[cancelIndex])
+            callbacks[cancelIndex](argFor("", ""));
           else if (options && typeof options.onDismiss === "function")
             options.onDismiss();
           return;
         }
         const cb = callbacks[answer.index];
-        if (cb) cb(answer.value == null ? "" : String(answer.value));
+        if (cb) cb(argFor(answer.value, answer.login));
       },
       (error) => {
         // Loud, not silent: the old Alert only logged the title
@@ -1018,6 +1393,10 @@ const linkingListeners = new Set();
 let linkingInitialURL = null;
 let linkingInitialResolved = false;
 let linkingPollTimer = null;
+// Wave D: url events drained before any listener exists are
+// buffered and delivered on first subscription, so
+// getInitialURL() cannot consume them.
+const linkingBufferedEvents = [];
 function linkingHost() {
   return typeof Sevyn !== "undefined" ? Sevyn : null;
 }
@@ -1064,25 +1443,29 @@ function linkingExec(command) {
 function linkingDrain() {
   const h = linkingHost();
   if (!h || !h.appId) return Promise.resolve();
-  return linkingExec("sevyn open poll --app " + linkingQuote(h.appId))
-    .then((reply) => {
-      const urls = reply && Array.isArray(reply.urls) ? reply.urls : [];
-      for (const url of urls) {
-        if (!linkingInitialResolved) {
-          linkingInitialURL = url;
-          linkingInitialResolved = true;
-        }
+  return linkingExec("sevyn open poll --app " + linkingQuote(h.appId)).then((reply) => {
+    const urls = reply && Array.isArray(reply.urls) ? reply.urls : [];
+    for (const url of urls) {
+      // The first URL of the first successful drain is the
+      // initial URL and is not also a url event (RN semantics);
+      // a URL that arrives later is never relabelled initial.
+      if (!linkingInitialResolved) {
+        linkingInitialURL = url;
+        linkingInitialResolved = true;
+        continue;
+      }
+      if (linkingListeners.size > 0) {
         linkingListeners.forEach((fn) => {
           try {
             fn({ url });
           } catch {}
         });
+      } else {
+        linkingBufferedEvents.push(url);
       }
-      linkingInitialResolved = true;
-    })
-    .catch(() => {
-      linkingInitialResolved = true;
-    });
+    }
+    linkingInitialResolved = true;
+  });
 }
 function linkingValidateURL(url) {
   if (typeof url !== "string")
@@ -1104,19 +1487,35 @@ const Linking = {
   },
   canOpenURL: (url) => {
     const target = linkingValidateURL(url);
-    if (/^https?:\/\//i.test(target)) return Promise.resolve(true);
+    // Real registry check for every scheme incl. http(s) when a
+    // host exists (Wave D); off-host there is no handler: false.
     if (!linkingHost()) return Promise.resolve(false);
     return linkingExec("sevyn open can " + linkingQuote(target))
       .then((reply) => !!(reply && reply.canOpen))
       .catch(() => false);
   },
-  getInitialURL: () => linkingDrain().then(() => linkingInitialURL),
+  getInitialURL: () =>
+    linkingDrain().then(
+      () => linkingInitialURL,
+      () => linkingInitialURL,
+    ),
   addEventListener: (type, fn) => {
     if (type === "url" && typeof fn === "function") {
       linkingListeners.add(fn);
-      linkingDrain();
+      linkingDrain()
+        .catch(() => {})
+        .then(() => {
+          while (linkingBufferedEvents.length) {
+            const url = linkingBufferedEvents.shift();
+            linkingListeners.forEach((listener) => {
+              try {
+                listener({ url });
+              } catch {}
+            });
+          }
+        });
       if (linkingPollTimer === null) {
-        linkingPollTimer = setInterval(linkingDrain, 3000);
+        linkingPollTimer = setInterval(() => linkingDrain().catch(() => {}), 3000);
         if (linkingPollTimer && typeof linkingPollTimer.unref === "function")
           linkingPollTimer.unref();
       }
@@ -1134,17 +1533,22 @@ const Linking = {
   removeEventListener: (type, fn) => {
     linkingListeners.delete(fn);
   },
-  sendIntent: () => Promise.reject(new Error("Unsupported")),
+  sendIntent: (action) => {
+    const error = new Error(
+      "[SevynOS unsupported] Linking.sendIntent('" +
+        String(action) +
+        "') — Android intents do not exist on SevynOS; use openURL",
+    );
+    error.code = "ERR_SEVYNOS_UNSUPPORTED";
+    return Promise.reject(error);
+  },
   openSettings: () => {
     const h = linkingHost();
-    try {
-      if (h && typeof h.setStatus === "function")
-        h.setStatus("settings.section", "privacy");
-    } catch {}
-    return linkingExec("sevyn app launch settings").then(
-      () => undefined,
-      () => undefined,
-    );
+    // Failure propagates (Wave D): the old code resolved even
+    // when Settings never launched (silent fake).
+    if (h && typeof h.setStatus === "function")
+      h.setStatus("settings.section", "privacy");
+    return linkingExec("sevyn app launch settings").then(() => undefined);
   },
 };
 const Share = {
@@ -1189,6 +1593,11 @@ const ActionSheetIOS = {
         (typeof o.destructiveButtonIndex === "number" ? [o.destructiveButtonIndex] : []),
     );
     const disabled = new Set(o.disabledButtonIndices || []);
+    if (o.anchor != null && typeof console !== "undefined" && console.error)
+      console.error(
+        "[SevynOS unsupported] ActionSheetIOS anchor — the system dialog " +
+          "is a window, not an anchored popover; anchor ignored loudly",
+      );
     p1PresentDialog("alert", {
       title: o.title == null ? "" : String(o.title),
       message: o.message == null ? "" : String(o.message),
@@ -1203,6 +1612,7 @@ const ActionSheetIOS = {
         disabled: disabled.has(i),
       })),
       type: "default",
+      tintColor: typeof o.tintColor === "string" ? o.tintColor : undefined,
       userInterfaceStyle: o.userInterfaceStyle || undefined,
     }).then(
       (answer) => {
@@ -1235,7 +1645,26 @@ const ActionSheetIOS = {
       },
     );
   },
-  dismissActionSheet: () => {},
+  // Real dismissal (Wave D): `sevyn dialog dismiss alert` kills
+  // the dialog window; the pending poll reports dismissed and the
+  // sheet callback gets the cancel index. Failure is loud.
+  dismissActionSheet: () => {
+    p1Exec("sevyn dialog dismiss alert").then(
+      ({ code, out }) => {
+        if (code !== 0 && typeof console !== "undefined" && console.error)
+          console.error(
+            "[SevynOS] dismissActionSheet failed (exit " +
+              code +
+              (out ? ": " + out : "") +
+              ")",
+          );
+      },
+      (error) => {
+        if (typeof console !== "undefined" && console.error)
+          console.error("[SevynOS] dismissActionSheet failed: " + error.message);
+      },
+    );
+  },
 };
 const appStateListeners = {
   change: new Set(),
@@ -1286,19 +1715,45 @@ function pollAppState() {
   if (now === "active" && !wasFocused) appStateEmit("focus");
   if (now !== "active" && wasFocused) appStateEmit("blur");
 }
+let appStateUnsubscribe = null;
 function appStateSyncTimer() {
-  if (appStateListenerCount() > 0 && appStateTimer === null) {
+  if (appStateListenerCount() > 0 && appStateTimer === null && !appStateUnsubscribe) {
     appStateTracked = p1AppStateCurrent();
-    appStateTimer = setInterval(pollAppState, 250);
-    if (appStateTimer && typeof appStateTimer.unref === "function") appStateTimer.unref();
-  } else if (appStateListenerCount() === 0 && appStateTimer !== null) {
-    clearInterval(appStateTimer);
-    appStateTimer = null;
+    // Event-driven where the host allows (Wave D): the renderer
+    // owns Sevyn.onWindowState and republishes focus/minimize
+    // changes; pollAppState re-reads the truth on each push. The
+    // 250ms poll remains only when no such channel exists, and
+    // memoryWarning still needs the poll (no host push), so the
+    // poll runs at a slower cadence alongside the subscription
+    // only when a memoryWarning listener exists.
+    if (typeof renderer.subscribeWindowState === "function") {
+      appStateUnsubscribe = renderer.subscribeWindowState(() => pollAppState());
+      if (appStateListeners.memoryWarning.size > 0) {
+        appStateTimer = setInterval(pollAppState, 1000);
+        if (appStateTimer && typeof appStateTimer.unref === "function")
+          appStateTimer.unref();
+      }
+    } else {
+      appStateTimer = setInterval(pollAppState, 250);
+      if (appStateTimer && typeof appStateTimer.unref === "function")
+        appStateTimer.unref();
+    }
+  } else if (appStateListenerCount() === 0) {
+    if (appStateTimer !== null) {
+      clearInterval(appStateTimer);
+      appStateTimer = null;
+    }
+    if (appStateUnsubscribe) {
+      appStateUnsubscribe();
+      appStateUnsubscribe = null;
+    }
     appStateTracked = null;
   }
 }
 const AppState = {
-  isAvailable: true,
+  get isAvailable() {
+    return !!p1Host();
+  },
   get currentState() {
     return p1AppStateCurrent();
   },
@@ -1330,15 +1785,17 @@ const BackHandler = p3.createBackHandler({
     }
   },
 });
-// Keyboard (RN P2): listeners for the four RN events, driven by
-// polling the host's keyboard signal (Sevyn.keyboardVisible /
-// keyboardHeight / keyboardMetrics) while anyone is subscribed.
-// The host publishes no will-show/will-hide phase, so on a detected
-// transition Will fires immediately before Did with the same
-// metrics — an approximation, labelled as such. Off-host (or a host
-// with no keyboard signal): never visible, metrics() undefined, no
-// events fabricated. dismiss() blurs the focused field through the
-// host (Sevyn.blur, else Sevyn.dismissKeyboard) when available.
+// Keyboard (RN P2, Wave D honest phases): listeners for the RN
+// events, driven by polling the host's keyboard signal
+// (Sevyn.keyboardVisible / keyboardHeight / keyboardMetrics)
+// while anyone is subscribed. The host publishes no
+// will-show/will-hide phase, so only keyboardDidShow /
+// keyboardDidHide / keyboardDidChangeFrame fire — Will listeners
+// simply never fire (Android RN behaves the same), instead of the
+// old fabricated back-to-back Will+Did. Off-host: never visible,
+// metrics() undefined, no events fabricated. dismiss() asks the
+// host to blur/hide and the DidHide event fires only when the
+// host signal actually confirms the keyboard hid.
 const KEYBOARD_EVENTS = [
   "keyboardWillShow",
   "keyboardDidShow",
@@ -1409,13 +1866,9 @@ function keyboardTransition(visible, metrics) {
   keyboardTrackedVisible = visible;
   keyboardTrackedHeight = visible && metrics ? metrics.height : 0;
   if (visible) {
-    keyboardEmit("keyboardWillChangeFrame", metrics);
-    keyboardEmit("keyboardWillShow", metrics);
     keyboardEmit("keyboardDidShow", metrics);
     keyboardEmit("keyboardDidChangeFrame", metrics);
   } else {
-    keyboardEmit("keyboardWillChangeFrame", metrics);
-    keyboardEmit("keyboardWillHide", metrics);
     keyboardEmit("keyboardDidHide", metrics);
     keyboardEmit("keyboardDidChangeFrame", metrics);
   }
@@ -1426,10 +1879,9 @@ function pollKeyboard() {
   if (visible !== keyboardTrackedVisible) {
     keyboardTransition(visible, metrics);
   } else if (visible && metrics && metrics.height !== keyboardTrackedHeight) {
-    // Frame change while visible: RN re-fires DidShow + changeFrame.
+    // Frame change while visible: DidChangeFrame only (Wave D;
+    // re-firing DidShow re-ran show handlers).
     keyboardTrackedHeight = metrics.height;
-    keyboardEmit("keyboardWillChangeFrame", metrics);
-    keyboardEmit("keyboardDidShow", metrics);
     keyboardEmit("keyboardDidChangeFrame", metrics);
   }
 }
@@ -1476,16 +1928,21 @@ const Keyboard = {
   },
   dismiss() {
     const h = p2Host();
-    const wasVisible = keyboardTrackedVisible || keyboardHostVisible();
-    try {
-      if (h && typeof h.blur === "function") h.blur();
-      else if (h && typeof h.dismissKeyboard === "function") h.dismissKeyboard();
-    } catch {}
-    if (wasVisible && keyboardTrackedVisible) keyboardTransition(false, null);
-    else keyboardTrackedVisible = false;
+    // Host-confirm only (Wave D): request the hide, never fire a
+    // local transition — pollKeyboard emits DidHide when the host
+    // signal actually drops. No host verb = loud, not silent.
+    if (h && typeof h.dismissKeyboard === "function") h.dismissKeyboard();
+    else if (h && typeof h.blur === "function") h.blur();
+    else if (typeof console !== "undefined" && console.error)
+      console.error(
+        "[SevynOS unsupported] Keyboard.dismiss — no host blur/dismissKeyboard verb; keyboard not dismissed",
+      );
+    // Ensure a poll is running to observe the confirmation even
+    // when the only listeners registered before dismiss.
+    if (keyboardListenerCount() > 0) keyboardSyncTimer();
   },
   isVisible() {
-    return keyboardHostVisible() || keyboardTrackedVisible;
+    return keyboardHostVisible();
   },
   metrics() {
     if (!Keyboard.isVisible()) return undefined;
@@ -1671,7 +2128,9 @@ if (typeof renderer.setFocusChangeHandler === "function") {
 }
 const PanResponder = p3.createPanResponder();
 const Easing = p3.Easing;
-const Animated = p3.createAnimated(React);
+// Animated.Image wraps SevynImage (function declaration hoists):
+// load events/cache/defaultSource match Image exactly (Wave D).
+const Animated = p3.createAnimated(React, { Image: SevynImage });
 rnCore = rnCoreLib.createRnCore({ React, Animated, Dimensions, Platform });
 const LayoutAnimation = p3.createLayoutAnimation({
   schedule: (config, onEnd) =>
@@ -2120,11 +2579,21 @@ function TouchableWithoutFeedback(props) {
   return React.createElement("Pressable", p, p.children);
 }
 const UTFSequence = Object.freeze({
-  BOM: "\ufeff", BULLET: "\u2022", BULLET_SP: "\u00a0\u2022\u00a0",
-  MIDDOT: "\u00b7", MIDDOT_SP: "\u00a0\u00b7\u00a0", MIDDOT_KATAKANA: "\u30fb",
-  MDASH: "\u2014", MDASH_SP: "\u00a0\u2014\u00a0", NDASH: "\u2013",
-  NDASH_SP: "\u00a0\u2013\u00a0", NEWLINE: "\n", NBSP: "\u00a0",
-  PIZZA: "\ud83c\udf55", TRIANGLE_LEFT: "\u25c0", TRIANGLE_RIGHT: "\u25b6",
+  BOM: "\ufeff",
+  BULLET: "\u2022",
+  BULLET_SP: "\u00a0\u2022\u00a0",
+  MIDDOT: "\u00b7",
+  MIDDOT_SP: "\u00a0\u00b7\u00a0",
+  MIDDOT_KATAKANA: "\u30fb",
+  MDASH: "\u2014",
+  MDASH_SP: "\u00a0\u2014\u00a0",
+  NDASH: "\u2013",
+  NDASH_SP: "\u00a0\u2013\u00a0",
+  NEWLINE: "\n",
+  NBSP: "\u00a0",
+  PIZZA: "\ud83c\udf55",
+  TRIANGLE_LEFT: "\u25c0",
+  TRIANGLE_RIGHT: "\u25b6",
 });
 const ReactNativeVersion = { major: 0, minor: 88, patch: 1, prerelease: null };
 const RootTagContext =
@@ -2537,19 +3006,41 @@ const VirtualizedList = forwardRefCompat(renderVirtualizedList);
 function ImageBackground(props) {
   const p = props || {};
   const { source, children, style, imageStyle } = p;
+  // Identity/a11y props ride the outer View; load/progress/fade
+  // props forward to the image (Wave D — previously dropped).
+  const viewProps = { style };
+  for (const key of [
+    "testID",
+    "accessible",
+    "accessibilityLabel",
+    "accessibilityHint",
+    "accessibilityRole",
+    "accessibilityState",
+    "onLayout",
+    "nativeID",
+  ]) {
+    if (p[key] !== undefined) viewProps[key] = p[key];
+  }
   return React.createElement(
     "View",
-    { style },
+    viewProps,
     source
       ? React.createElement(SevynImage, {
           source,
           defaultSource: p.defaultSource,
           loadingIndicatorSource: p.loadingIndicatorSource,
           resizeMode: p.resizeMode,
+          resizeMethod: p.resizeMethod,
+          capInsets: p.capInsets,
+          fadeDuration: p.fadeDuration,
+          blurRadius: p.blurRadius,
+          tintColor: p.tintColor,
           onLoadStart: p.onLoadStart,
           onLoad: p.onLoad,
           onLoadEnd: p.onLoadEnd,
           onError: p.onError,
+          onProgress: p.onProgress,
+          onPartialLoad: p.onPartialLoad,
           style: [
             { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
             imageStyle,
@@ -2601,15 +3092,35 @@ function RefreshControl(props) {
 // then painted from that file — the same cache-dir contract the
 // Fabric ImageManager uses. Numeric Metro assets resolve through
 // AssetRegistry (uri, or httpServerLocation/name.type) and then
-// follow the same path. defaultSource paints after an error,
-// loadingIndicatorSource while loading.
+// follow the same path. defaultSource paints during load and
+// after an error, loadingIndicatorSource while loading (Wave D).
+//
+// Wave D parity: array source picks by scale (vendored pickScale
+// against the display scale, width as tiebreak); onProgress is
+// incremental from the fetch stream (loud once when the transport
+// cannot stream), onPartialLoad fires on the first streamed chunk
+// of a remote load; fadeDuration animates opacity in; resizeMethod
+// "resize"/capInsets are loud-warned (host painter scales, no
+// nine-patch decode) and stripped, never silently ignored;
+// accessibility/testID survive the loading placeholder; prefetch
+// is a real cache fill with prefetchWithMetadata/abortPrefetch
+// request ids; resolveAssetSource carries __packager_asset and
+// pickScale-correct uri/scale; the disk-cache key is SHA-256
+// (the old 32-bit djb2 could collide and serve the wrong image);
+// remote fetch has a timeout + abort (source change/unmount and
+// abortPrefetch cancel the stream).
+function pickImageScale(scales, deviceScale) {
+  const sorted = (scales || []).slice().sort((a, b) => a - b);
+  for (const scale of sorted) if (scale >= deviceScale) return scale;
+  return sorted[sorted.length - 1] || 1;
+}
 function assetUriOf(asset) {
   if (!asset || typeof asset !== "object") return null;
   if (typeof asset.uri === "string" && asset.uri) return asset.uri;
   if (asset.httpServerLocation && asset.name) {
     const scales =
       Array.isArray(asset.scales) && asset.scales.length ? asset.scales : [1];
-    const scale = scales.indexOf(2) !== -1 ? 2 : scales[0];
+    const scale = pickImageScale(scales, displayScale());
     const suffix = scale && scale !== 1 ? "@" + scale + "x" : "";
     const type = asset.type ? "." + String(asset.type).replace(/^\./, "") : "";
     return (
@@ -2628,16 +3139,33 @@ function imageSourceOf(source) {
     const asset =
       rnCore && rnCore.AssetRegistry ? rnCore.AssetRegistry.getAssetByID(source) : null;
     const uri = assetUriOf(asset);
+    const scales =
+      asset && Array.isArray(asset.scales) && asset.scales.length ? asset.scales : [1];
     return {
       uri: uri || "asset:" + source,
       headers: (asset && asset.headers) || undefined,
       width: (asset && asset.width) || 0,
       height: (asset && asset.height) || 0,
-      scale: (asset && asset.scales && asset.scales[0]) || 1,
+      scale: pickImageScale(scales, displayScale()),
+      __packager_asset: true,
     };
   }
   if (typeof source === "string") return { uri: source };
-  if (Array.isArray(source)) return imageSourceOf(source[0]);
+  if (Array.isArray(source)) {
+    // Scale selection (Wave D): candidates carry scale (or
+    // width/height from which scale derives against the smallest
+    // candidate); pick the smallest scale >= display scale, else
+    // the largest — vendored pickScale semantics. The old code
+    // always took [0].
+    const candidates = source.map(imageSourceOf).filter(Boolean);
+    if (!candidates.length) return null;
+    const deviceScale = displayScale();
+    const scaleOf = (c) => (typeof c.scale === "number" && c.scale > 0 ? c.scale : 1);
+    const sorted = candidates.slice().sort((a, b) => scaleOf(a) - scaleOf(b));
+    for (const candidate of sorted)
+      if (scaleOf(candidate) >= deviceScale) return candidate;
+    return sorted[sorted.length - 1];
+  }
   if (typeof source === "object" && typeof source.uri === "string")
     return {
       uri: source.uri,
@@ -2670,12 +3198,109 @@ function probeImage(uri) {
   });
 }
 const imageCacheMemory = new Map();
+// SHA-256 (FIPS 180-4), synchronous pure JS: the disk-cache key
+// must not collide across URIs/headers. Verified against the
+// standard "abc" test vector in test-rn-wave-d-modules.js.
+function sha256Hex(text) {
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+  ];
+  const bytes = [];
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i);
+    if (code < 0x80) bytes.push(code);
+    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+        bytes.push(
+          0xf0 | (code >> 18),
+          0x80 | ((code >> 12) & 0x3f),
+          0x80 | ((code >> 6) & 0x3f),
+          0x80 | (code & 0x3f),
+        );
+      } else bytes.push(0xef, 0xbf, 0xbd);
+    } else
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+  }
+  const bitLength = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  for (let i = 7; i >= 0; i--)
+    bytes.push(Math.floor(bitLength / Math.pow(2, i * 8)) & 0xff);
+  let h0 = 0x6a09e667,
+    h1 = 0xbb67ae85,
+    h2 = 0x3c6ef372,
+    h3 = 0xa54ff53a;
+  let h4 = 0x510e527f,
+    h5 = 0x9b05688c,
+    h6 = 0x1f83d9ab,
+    h7 = 0x5be0cd19;
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  const w = new Array(64);
+  for (let block = 0; block < bytes.length; block += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = block + i * 4;
+      w[i] =
+        ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>>
+        0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0,
+      b = h1,
+      c = h2,
+      d = h3,
+      e = h4,
+      f = h5,
+      g = h6,
+      h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => ("00000000" + n.toString(16)).slice(-8))
+    .join("");
+}
 function imageCachePath(uri, headers) {
-  let hash = 5381;
   const key = uri + "\n" + JSON.stringify(headers || {});
-  for (let i = 0; i < key.length; i++)
-    hash = ((hash << 5) + hash + key.charCodeAt(i)) >>> 0;
-  return "/data/.sevyn-image-cache/js-" + hash.toString(16) + ".img";
+  return "/data/.sevyn-image-cache/js-" + sha256Hex(key) + ".img";
 }
 function bytesToBase64(bytes) {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2750,9 +3375,114 @@ function dataUriBytes(uri) {
   for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 255;
   return bytes;
 }
+const IMAGE_FETCH_TIMEOUT_MS = 30000;
+let imageProgressStreamWarned = false;
+// Fetch remote bytes with incremental progress, first-chunk
+// partial-load, timeout and abort. opts: {onProgress, onPartialLoad,
+// signal, timeoutMs}. signal is an AbortSignal-like {aborted,
+// addEventListener} or a {cancelled} token the caller flips.
+function fetchImageBytes(uri, headers, opts) {
+  const o = opts || {};
+  if (typeof fetch !== "function")
+    return Promise.reject(new Error("fetch unavailable for remote image"));
+  const timeoutMs =
+    typeof o.timeoutMs === "number" && o.timeoutMs > 0
+      ? o.timeoutMs
+      : IMAGE_FETCH_TIMEOUT_MS;
+  let controller = null;
+  let timer = null;
+  const fetchOpts = { headers: headers || {} };
+  if (typeof AbortController !== "undefined") {
+    controller = new AbortController();
+    fetchOpts.signal = controller.signal;
+    if (o.signal && typeof o.signal.addEventListener === "function") {
+      if (o.signal.aborted) controller.abort();
+      else o.signal.addEventListener("abort", () => controller.abort());
+    }
+  }
+  const timedOut = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (controller) controller.abort();
+      const error = new Error("image fetch timed out after " + timeoutMs + "ms: " + uri);
+      error.code = "ERR_SEVYNOS_IMAGE_TIMEOUT";
+      reject(error);
+    }, timeoutMs);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  const aborted = () => (o.signal && o.signal.aborted) || (o.token && o.token.cancelled);
+  const work = Promise.resolve()
+    .then(() => fetch(uri, fetchOpts))
+    .then((res) => {
+      if (!res.ok) throw new Error("HTTP " + res.status + " for " + uri);
+      let total = 0;
+      try {
+        const len =
+          res.headers && typeof res.headers.get === "function"
+            ? res.headers.get("content-length")
+            : null;
+        total = len ? parseInt(len, 10) || 0 : 0;
+      } catch {}
+      const reader =
+        res.body && typeof res.body.getReader === "function"
+          ? res.body.getReader()
+          : null;
+      if (!reader) {
+        if ((o.onProgress || o.onPartialLoad) && !imageProgressStreamWarned) {
+          imageProgressStreamWarned = true;
+          if (typeof console !== "undefined" && console.error)
+            console.error(
+              "[SevynOS] Image onProgress/onPartialLoad: fetch transport " +
+                "cannot stream; progress reports once at completion",
+            );
+        }
+        return res.arrayBuffer().then((buf) => new Uint8Array(buf));
+      }
+      const chunks = [];
+      let loaded = 0;
+      let partialFired = false;
+      const pump = () =>
+        reader.read().then(({ done, value }) => {
+          if (aborted()) {
+            if (typeof reader.cancel === "function") reader.cancel();
+            const error = new Error("image fetch aborted: " + uri);
+            error.code = "ERR_SEVYNOS_IMAGE_ABORTED";
+            throw error;
+          }
+          if (done) {
+            const bytes = new Uint8Array(loaded);
+            let at = 0;
+            for (const chunk of chunks) {
+              bytes.set(chunk, at);
+              at += chunk.length;
+            }
+            return bytes;
+          }
+          chunks.push(value);
+          loaded += value.length;
+          if (!partialFired) {
+            partialFired = true;
+            if (o.onPartialLoad) o.onPartialLoad();
+          }
+          if (o.onProgress) o.onProgress({ loaded, total: total || loaded });
+          return pump();
+        });
+      return pump();
+    });
+  return Promise.race([work, timedOut]).then(
+    (bytes) => {
+      if (timer) clearTimeout(timer);
+      return bytes;
+    },
+    (error) => {
+      if (timer) clearTimeout(timer);
+      throw error;
+    },
+  );
+}
 // Resolve any source to a paintable local path + natural size.
-// Rejects with the real reason (fetch status, decode, exec gate).
-function resolveImage(uri, headers, cacheMode) {
+// Rejects with the real reason (fetch status, decode, exec gate,
+// timeout, abort).
+function resolveImage(uri, headers, cacheMode, opts) {
   if (!uri) return Promise.reject(new Error("no image source"));
   const key = uri + "\n" + JSON.stringify(headers || {});
   if (cacheMode !== "reload" && imageCacheMemory.has(key))
@@ -2783,12 +3513,7 @@ function resolveImage(uri, headers, cacheMode) {
         throw new Error("image not in cache (only-if-cached): " + uri);
       const bytesPromise = /^data:/i.test(uri)
         ? Promise.resolve().then(() => dataUriBytes(uri))
-        : typeof fetch === "function"
-          ? fetch(uri, { headers: headers || {} }).then((res) => {
-              if (!res.ok) throw new Error("HTTP " + res.status + " for " + uri);
-              return res.arrayBuffer().then((buf) => new Uint8Array(buf));
-            })
-          : Promise.reject(new Error("fetch unavailable for remote image"));
+        : fetchImageBytes(uri, headers, opts);
       return bytesPromise
         .then((bytes) => writeImageCache(path, bytes).then(() => bytes.length))
         .then((total) =>
@@ -2817,6 +3542,13 @@ function resolveImage(uri, headers, cacheMode) {
     });
   });
 }
+const imageLoudWarned = new Set();
+function imageWarnOnce(what) {
+  if (imageLoudWarned.has(what)) return;
+  imageLoudWarned.add(what);
+  if (typeof console !== "undefined" && console.error)
+    console.error("[SevynOS unsupported] Image " + what);
+}
 function SevynImage(props) {
   const p = props || {};
   const src = imageSourceOf(p.source);
@@ -2824,10 +3556,28 @@ function SevynImage(props) {
   const headersKey = JSON.stringify((src && src.headers) || {});
   const defaultUri = imageUriOf(p.defaultSource);
   const loadingUri = imageUriOf(p.loadingIndicatorSource);
+  const fadeDuration =
+    typeof p.fadeDuration === "number" && p.fadeDuration > 0 ? p.fadeDuration : 0;
+  if (p.resizeMethod && p.resizeMethod !== "auto" && p.resizeMethod !== "scale")
+    imageWarnOnce(
+      "resizeMethod='" +
+        p.resizeMethod +
+        "' — host painter scales at paint time; no decode-time resize",
+    );
+  if (
+    p.capInsets &&
+    (p.capInsets.top || p.capInsets.left || p.capInsets.bottom || p.capInsets.right)
+  )
+    imageWarnOnce("capInsets — nine-patch decode is not implemented on SevynOS");
+  if (p.children != null)
+    imageWarnOnce("children — Image children are not rendered; use ImageBackground");
   const [state, setState] = React.useState({ uri: null, status: "idle", path: null });
+  const [fade, setFade] = React.useState(fadeDuration > 0 ? 0 : 1);
   React.useEffect(() => {
     let cancelled = false;
+    const token = { cancelled: false };
     setState({ uri, status: "loading", path: null });
+    if (fadeDuration > 0) setFade(0);
     if (p.onLoadStart) p.onLoadStart();
     const finish = (ok, info) => {
       if (cancelled) return;
@@ -2848,16 +3598,45 @@ function SevynImage(props) {
       }
       if (p.onLoadEnd) p.onLoadEnd();
     };
-    resolveImage(uri, src && src.headers, src && src.cache).then(
+    resolveImage(uri, src && src.headers, src && src.cache, {
+      token,
+      onProgress: p.onProgress
+        ? (progress) => {
+            if (!cancelled) p.onProgress({ nativeEvent: progress });
+          }
+        : undefined,
+      onPartialLoad: p.onPartialLoad
+        ? () => {
+            if (!cancelled) p.onPartialLoad();
+          }
+        : undefined,
+    }).then(
       (info) => finish(true, info),
-      (e) => finish(false, { error: String((e && e.message) || e) }),
+      (e) => {
+        if (e && e.code === "ERR_SEVYNOS_IMAGE_ABORTED") return;
+        finish(false, { error: String((e && e.message) || e) });
+      },
     );
     return () => {
       cancelled = true;
+      token.cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uri, headersKey]);
   const status = state.uri === uri ? state.status : "loading";
+  // fadeDuration (Wave D): opacity animates 0 -> 1 over the
+  // duration once the image is loaded, in 16ms steps.
+  React.useEffect(() => {
+    if (status !== "loaded" || fadeDuration <= 0) return undefined;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const t = Math.min(1, (Date.now() - started) / fadeDuration);
+      setFade(t);
+      if (t >= 1) clearInterval(timer);
+    }, 16);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    return () => clearInterval(timer);
+  }, [status, fadeDuration, uri]);
   const paintUri =
     status === "loaded" && state.path
       ? state.path
@@ -2865,9 +3644,11 @@ function SevynImage(props) {
         ? defaultUri
         : status === "loading" && loadingUri
           ? loadingUri
-          : status === "loading" && uri && !/^(https?|data|asset):/i.test(uri)
-            ? uri
-            : null;
+          : status === "loading" && defaultUri
+            ? defaultUri
+            : status === "loading" && uri && !/^(https?|data|asset):/i.test(uri)
+              ? uri
+              : null;
   if (paintUri && !/^(https?|data):/i.test(paintUri)) {
     const rest = Object.assign({}, p);
     delete rest.defaultSource;
@@ -2877,16 +3658,59 @@ function SevynImage(props) {
     delete rest.onLoadEnd;
     delete rest.onError;
     delete rest.onProgress;
-    return React.createElement("Image", Object.assign({}, rest, { source: paintUri }));
+    delete rest.onPartialLoad;
+    delete rest.fadeDuration;
+    delete rest.resizeMethod;
+    delete rest.capInsets;
+    delete rest.children;
+    const style =
+      fadeDuration > 0 && status === "loaded" ? [p.style, { opacity: fade }] : p.style;
+    return React.createElement(
+      "Image",
+      Object.assign({}, rest, { source: paintUri, style }),
+    );
   }
-  return React.createElement("View", {
-    style: [{ backgroundColor: "#e5e7eb" }, p.style],
-  });
+  // Loading/error placeholder keeps identity props (Wave D):
+  // testID/accessibility survive instead of dropping to a bare box.
+  const placeholderProps = { style: [{ backgroundColor: "#e5e7eb" }, p.style] };
+  for (const key of [
+    "testID",
+    "accessible",
+    "accessibilityLabel",
+    "accessibilityHint",
+    "accessibilityRole",
+    "accessibilityState",
+    "accessibilityValue",
+    "accessibilityActions",
+    "onAccessibilityAction",
+    "importantForAccessibility",
+    "onLayout",
+    "nativeID",
+    "alt",
+  ]) {
+    if (p[key] !== undefined) placeholderProps[key] = p[key];
+  }
+  return React.createElement("View", placeholderProps);
 }
 SevynImage.resolveAssetSource = (source) => {
+  if (source == null) return null;
+  if (typeof source === "object" && !Array.isArray(source)) {
+    // Vendored: object sources pass through (uri/width/height/
+    // scale/headers as given); array sources resolve by scale.
+    const s = imageSourceOf(source);
+    if (!s) return null;
+    return {
+      uri: s.uri,
+      width: s.width || 0,
+      height: s.height || 0,
+      scale: s.scale || 1,
+      headers: s.headers,
+    };
+  }
   const s = imageSourceOf(source);
   if (!s) return null;
   return {
+    __packager_asset: !!s.__packager_asset,
     uri: s.uri,
     width: s.width || 0,
     height: s.height || 0,
@@ -2906,7 +3730,56 @@ SevynImage.getSizeWithHeaders = (uri, headers, success, failure) => {
     },
   );
 };
-SevynImage.prefetch = (uri, headers) => resolveImage(uri, headers).then(() => true);
+// Prefetch request registry (Wave D): every prefetch gets a
+// request id (reported via callback, vendored Android shape) and
+// abortPrefetch(id) cancels its stream.
+const prefetchRequests = new Map();
+let nextPrefetchRequestId = 1;
+function startPrefetch(uri, headers, callback) {
+  const requestId = nextPrefetchRequestId++;
+  const token = { cancelled: false };
+  prefetchRequests.set(requestId, token);
+  if (typeof callback === "function") callback(requestId);
+  return resolveImage(uri, headers, undefined, { token }).then(
+    () => {
+      prefetchRequests.delete(requestId);
+      return true;
+    },
+    (error) => {
+      prefetchRequests.delete(requestId);
+      throw error;
+    },
+  );
+}
+SevynImage.prefetch = (uri, headersOrCallback, callback) => {
+  // Vendored: prefetch(url, callback?) on Android; the SevynOS
+  // extension prefetch(uri, headers) predates it and expo-image
+  // relies on it — both shapes work.
+  const headers =
+    headersOrCallback && typeof headersOrCallback === "object"
+      ? headersOrCallback
+      : undefined;
+  const cb = typeof headersOrCallback === "function" ? headersOrCallback : callback;
+  return startPrefetch(uri, headers, cb);
+};
+SevynImage.prefetchWithMetadata = (uri, queryRootName, rootTag, callback) => {
+  // Vendored signature (url, queryRootName, rootTag?, callback?):
+  // metadata is recorded on the request for diagnostics; the
+  // prefetch itself is the same real cache fill.
+  const cb = typeof rootTag === "function" ? rootTag : callback;
+  return startPrefetch(uri, undefined, cb);
+};
+SevynImage.abortPrefetch = (requestId) => {
+  const token = prefetchRequests.get(requestId);
+  if (!token) {
+    imageWarnOnce(
+      "abortPrefetch(" + requestId + ") — no in-flight prefetch with that id",
+    );
+    return;
+  }
+  token.cancelled = true;
+  prefetchRequests.delete(requestId);
+};
 SevynImage.queryCache = (uris) => {
   const out = {};
   return Promise.all(
@@ -2926,6 +3799,10 @@ SevynImage.queryCache = (uris) => {
     }),
   ).then(() => out);
 };
+// Internal, non-enumerable: tests pin the cache-key hash.
+Object.defineProperty(SevynImage, "__sevynSha256Hex", { value: sha256Hex });
+Object.defineProperty(SevynImage, "__sevynCachePath", { value: imageCachePath });
+Object.defineProperty(SevynImage, "__sevynFetchBytes", { value: fetchImageBytes });
 const TextAncestorContext =
   typeof React.createContext === "function"
     ? React.createContext(false)

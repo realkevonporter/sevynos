@@ -330,12 +330,17 @@ function blobModule() {
   blobModuleSingleton = {
     getConstants: () => ({ BLOB_URI_SCHEME: "sevyn-blob", BLOB_URI_HOST: null }),
     addNetworkingHandler: () => {},
-    addWebSocketHandler: (id) => { wsHandlers.add(id); },
-    removeWebSocketHandler: (id) => { wsHandlers.delete(id); },
+    addWebSocketHandler: (id) => {
+      wsHandlers.add(id);
+    },
+    removeWebSocketHandler: (id) => {
+      wsHandlers.delete(id);
+    },
     sendOverSocket: (blob, socketID) => {
       const bytes = blobBytes(blob && blob.data ? blob.data : blob);
       if (!bytes) throw unsupportedError("BlobModule.sendOverSocket — unknown blobId");
-      const send = typeof globalThis !== "undefined" && globalThis.__sevynSendBlobOverSocket;
+      const send =
+        typeof globalThis !== "undefined" && globalThis.__sevynSendBlobOverSocket;
       if (typeof send !== "function")
         throw unsupportedError("BlobModule.sendOverSocket — no host socket sender");
       send(bytes, socketID);
@@ -346,16 +351,26 @@ function blobModule() {
         if (part && part.type === "string") chunks.push(utf8Bytes(String(part.data)));
         else if (part && part.type === "blob") {
           const b = blobBytes(part.data);
-          if (!b) throw unsupportedError("BlobModule.createFromParts — unknown part blobId");
+          if (!b)
+            throw unsupportedError("BlobModule.createFromParts — unknown part blobId");
           chunks.push(b);
         } else throw unsupportedError("BlobModule.createFromParts — bad part type");
       }
-      let total = 0; chunks.forEach((c) => { total += c.length; });
-      const bytes = new Uint8Array(total); let off = 0;
-      chunks.forEach((c) => { bytes.set(c, off); off += c.length; });
+      let total = 0;
+      chunks.forEach((c) => {
+        total += c.length;
+      });
+      const bytes = new Uint8Array(total);
+      let off = 0;
+      chunks.forEach((c) => {
+        bytes.set(c, off);
+        off += c.length;
+      });
       registerBlob(bytes, "", withId);
     },
-    release: (blobId) => { blobStore.delete(blobId); },
+    release: (blobId) => {
+      blobStore.delete(blobId);
+    },
     _wsHandlers: wsHandlers,
   };
   return blobModuleSingleton;
@@ -429,8 +444,7 @@ function networkingBody(data, headers) {
   }
   if (data.blob) {
     const bytes = blobBytes(data.blob);
-    if (!bytes)
-      throw unsupportedError("Networking blob request body — unknown blobId");
+    if (!bytes) throw unsupportedError("Networking blob request body — unknown blobId");
     return { body: bytes, contentType: data.blob.type || null };
   }
   return { body: null, contentType: null };
@@ -863,7 +877,9 @@ function createPressability(initialConfig) {
       return null;
     const hitSlop = normalizeRect(config.hitSlop) || {};
     const offset = normalizeRect(config.pressRectOffset);
-    const left = -((hitSlop.left || 0) + (offset && offset.left != null ? offset.left : 20));
+    const left = -(
+      (hitSlop.left || 0) + (offset && offset.left != null ? offset.left : 20)
+    );
     const top = -((hitSlop.top || 0) + (offset && offset.top != null ? offset.top : 20));
     const right =
       width + (hitSlop.right || 0) + (offset && offset.right != null ? offset.right : 20);
@@ -903,8 +919,7 @@ function createPressability(initialConfig) {
           {
             const ne = (event && event.nativeEvent) || {};
             responderSize =
-              typeof ne.targetWidth === "number" &&
-              typeof ne.targetHeight === "number"
+              typeof ne.targetWidth === "number" && typeof ne.targetHeight === "number"
                 ? { width: ne.targetWidth, height: ne.targetHeight }
                 : null;
           }
@@ -990,18 +1005,13 @@ function createPressability(initialConfig) {
           const wasActive =
             state === "RESPONDER_ACTIVE_PRESS_IN" ||
             state === "RESPONDER_ACTIVE_LONG_PRESS_IN";
-          const wasPressIn =
-            wasActive || state === "RESPONDER_INACTIVE_PRESS_IN";
+          const wasPressIn = wasActive || state === "RESPONDER_INACTIVE_PRESS_IN";
           clearTimers();
           state = "NOT_RESPONDER";
           longPressFired = false;
           const finish = () => {
             if (wasActive) firePressOut(event);
-            if (
-              wasPressIn &&
-              !config.disabled &&
-              typeof config.onPress === "function"
-            ) {
+            if (wasPressIn && !config.disabled && typeof config.onPress === "function") {
               // Vendored: onPress still fires after long press
               // unless the long-press handler consumed it via
               // config; RN fires both (onLongPress then onPress
@@ -1286,8 +1296,7 @@ function createRnCore(deps) {
             : props.pressRetentionOffset,
         cancelable: props.cancelable,
         onPressIn(event) {
-          if (self.touchableHandleActivePressIn)
-            self.touchableHandleActivePressIn(event);
+          if (self.touchableHandleActivePressIn) self.touchableHandleActivePressIn(event);
         },
         onPressOut(event) {
           if (self.touchableHandleActivePressOut)
@@ -1932,7 +1941,13 @@ function createUIManager(deps) {
             w = Number(st.width) || 0,
             h = Number(st.height) || 0;
           if (px < x || py < y || px >= x + w || py >= y + h) return;
-          if (v !== view) found = { tag: v._nativeTag, x, y, w, h };
+          // pointerEvents hit-test semantics: "none" removes the
+          // subtree, "box-none" skips self but not children,
+          // "box-only" hits self and stops descending.
+          const pe = v.props && v.props.pointerEvents;
+          if (pe === "none") return;
+          if (v !== view && pe !== "box-none") found = { tag: v._nativeTag, x, y, w, h };
+          if (pe === "box-only") return;
           (v.children || []).forEach((c) => walk(c, x, y));
         };
         walk(view, 0, 0);
@@ -1967,14 +1982,38 @@ function createUIManager(deps) {
       );
     },
     configureNextLayoutAnimation(config, onEnd, onFail) {
+      // Vendored signature: (config, onAnimationDidEnd,
+      // onAnimationDidFail). Failure is reported through onFail
+      // when the caller provided one (RN semantics), else loud.
+      if (!config || typeof config !== "object") {
+        const err = new Error(
+          "UIManager.configureNextLayoutAnimation: config object required",
+        );
+        if (typeof onFail === "function") {
+          onFail(err);
+          return;
+        }
+        throw err;
+      }
       if (d.layoutAnimation) {
         d.layoutAnimation.configureNext(config, onEnd, onFail);
         return;
       }
-      throw unsupportedError("UIManager.configureNextLayoutAnimation");
+      const err = unsupportedError(
+        "UIManager.configureNextLayoutAnimation — no layout-animation surface here",
+      );
+      if (typeof onFail === "function") {
+        onFail(err);
+        return;
+      }
+      throw err;
     },
     setLayoutAnimationEnabledExperimental(enabled) {
       if (d.layoutAnimation) d.layoutAnimation.setEnabled(enabled);
+      else
+        warnUnsupported(
+          "UIManager.setLayoutAnimationEnabledExperimental — no layout-animation surface here",
+        );
     },
     focus(tag) {
       if (typeof d.dispatchCommand === "function" && d.dispatchCommand(tag, "focus", []))
@@ -2143,17 +2182,32 @@ function hostPlatformConstants() {
   const version = h ? (h.version !== undefined ? h.version : h.osVersion) : undefined;
   const isPad = !!(h && (h.isPad === true || h.formFactor === "tablet"));
   const isTV = !!(h && (h.isTV === true || h.formFactor === "tv"));
+  // Wave D real-or-null: device identity fields come from host
+  // signals (Sevyn.brand/model/manufacturer/release/serial/
+  // fingerprint) or are null — never fabricated strings. The
+  // Android-shaped fields (Brand/Model/Release/Serial/
+  // Fingerprint/Manufacturer) and iOS-shaped fields share the
+  // same host truth.
+  const field = (name) => (h && typeof h[name] === "string" && h[name] ? h[name] : null);
   return {
-    isTesting: false,
-    isDisableAnimations: false,
+    isTesting: !!(h && h.isTesting === true),
+    isDisableAnimations: !!(h && h.reduceMotion === true),
     reactNativeVersion: { major: 0, minor: 88, patch: 1, prerelease: null },
     forceTouchAvailable: false,
-    osVersion: String(
-      typeof version === "number" || typeof version === "string" ? version : 1,
-    ),
+    osVersion:
+      typeof version === "number" || typeof version === "string" ? String(version) : null,
     systemName: "SevynOS",
     interfaceIdiom: isPad ? "pad" : isTV ? "tv" : "desktop",
     isMacCatalyst: false,
+    Brand: field("brand"),
+    Model: field("model"),
+    Manufacturer: field("manufacturer"),
+    Release: field("release"),
+    Serial: field("serial"),
+    Fingerprint: field("fingerprint"),
+    brand: field("brand"),
+    model: field("model"),
+    manufacturer: field("manufacturer"),
   };
 }
 function hostTurboModule(name) {

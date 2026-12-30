@@ -603,3 +603,46 @@ Tests: test-expo-wave-b-{image-fs 72,identity 92,data 115} + expo-real 127.
 Parity count unchanged Expo 4 real / 30 partial / 5 loud: touched modules
 remain partial (named limits), but silent fakes in them are killed.
 GF65 proof owed. AuthRequest throws loud until host gains real CSPRNG.
+
+## Wave D (2026-12-30, RN modules: audit §2 Image + §4)
+
+Fixed: Image array-source scale selection, incremental
+onProgress/onPartialLoad from streamed fetch (loud once when the
+transport cannot stream), fadeDuration animation,
+resizeMethod/capInsets loud, placeholder testID/a11y preserved,
+defaultSource during load, real prefetch/prefetchWithMetadata/
+abortPrefetch, resolveAssetSource pickScale + __packager_asset,
+SHA-256 cache key, 30s fetch timeout/abort. AppRegistry full
+surface (Runnable/Section/Config/headless in-process, honest
+runApplication rootTag/unregistered/unmount). StyleSheet
+validation/freeze/registered ids/flatten/preprocessors,
+scale-derived hairlineWidth, compose identity. Platform
+constants real-or-null, documented select precedence,
+isDisableAnimations from reduce-motion. Dimensions/Appearance
+event-driven via renderer channels, null off-host (no fabricated
+light/800x500 silence), setColorScheme forwards. Alert
+cancelable re-presentation + button argument shapes;
+ActionSheet disabled/tint forwarded, anchor loud,
+dismissActionSheet real (`sevyn dialog dismiss`, SIGTERM in
+sevyn.c, tintColor in shell dialog); Share Copy/Open-in-Falcon
+only, honest dismissed. Linking canOpenURL host-checks all
+schemes, openSettings propagates, initial URL non-draining and
+not emitted, later url events buffered. AppState unknown
+off-host, window-state event channel. Keyboard Did-only (no
+fabricated Will), dismiss only on host confirmation. Animated
+SectionList, Animated.Image via SevynImage, attachNativeEvent,
+useNativeDriver loud-warn. NativeModules unknown returns
+undefined (divergence removed); TurboModuleRegistry get null /
+getEnforcing throws naming classification; BlobModule real in
+shim registry. UIManager findSubviewIn pointerEvents hit-test
+(paper + renderer), configureNextLayoutAnimation onFail/loud.
+LogBox captures console into store + LogBox.Surface on-screen
+component (not auto-mounted).
+Tests: test-rn-wave-d-modules.js 202 checks, both shim copies +
+both registries; existing RN/Expo suites updated to honest
+semantics and green.
+Recount: RN **18 real / 80 partial / 0 loud** (was 15/83/0;
+StyleSheet, NativeModules, TurboModuleRegistry promoted with
+tests). Turbo 16/26/21, Expo 4/30/5 unchanged. GF65 proof owed
+for dialog dismiss/cancelable, Image streaming/fade, appearance
+null on host, keyboard Did-only consumers.

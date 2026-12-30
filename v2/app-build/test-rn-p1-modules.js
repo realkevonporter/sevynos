@@ -99,7 +99,13 @@ function makeHost() {
         return "0\n" + JSON.stringify({ urls }) + "\n";
       }
       if (command.startsWith("sevyn open can")) {
-        return "0\n" + JSON.stringify({ canOpen: command.includes("tokrah:") }) + "\n";
+        return (
+          "0\n" +
+          JSON.stringify({
+            canOpen: command.includes("tokrah:") || command.includes("https:"),
+          }) +
+          "\n"
+        );
       }
       if (command.startsWith("sevyn open ")) {
         host.opened.push(command);
@@ -212,7 +218,7 @@ async function runShimSuite(label, RN) {
   check(at("Linking validates URLs like RN"), true);
   await assert.rejects(
     () => RN.Linking.sendIntent("android.intent.action.VIEW"),
-    /Unsupported/,
+    /unsupported/i,
   );
   check(at("Linking.sendIntent rejects Unsupported (iOS semantics)"), true);
   const urlEvents = [];
@@ -220,9 +226,19 @@ async function runShimSuite(label, RN) {
   const sub = RN.Linking.addEventListener("url", (ev) => urlEvents.push(ev.url));
   await sleep(100);
   const initial = await RN.Linking.getInitialURL();
+  // Wave D: the initial URL is not also emitted as a url event
+  // (RN semantics); later URLs are events, and getInitialURL
+  // does not drain them.
   check(
-    at("Linking initial URL + url event drain the host queue"),
-    initial === "tokrah://room/9" && urlEvents.includes("tokrah://room/9"),
+    at("Linking initial URL not emitted as event"),
+    initial === "tokrah://room/9" && urlEvents.length === 0,
+  );
+  host.openUrls = ["tokrah://room/10"];
+  await RN.Linking.getInitialURL(); // triggers a drain; must not eat the event
+  check(
+    at("Linking later URL delivered as event, initial stable"),
+    urlEvents.includes("tokrah://room/10") &&
+      (await RN.Linking.getInitialURL()) === "tokrah://room/9",
   );
   sub.remove();
 
@@ -283,7 +299,10 @@ async function runShimSuite(label, RN) {
     at("Alert off-host logs loudly and never presses a button"),
     errors.some((l) => l.includes("Alert not shown")) && !errors.includes("pressed"),
   );
-  check(at("AppState off-host reports active"), RN.AppState.currentState === "active");
+  check(
+    at("AppState off-host reports unknown (no fabricated active)"),
+    RN.AppState.currentState === "unknown",
+  );
 }
 
 async function runRegistrySuite() {
@@ -401,10 +420,17 @@ async function runRegistrySuite() {
   linking.addListener("url");
   await sleep(100);
   const initial = await linking.getInitialURL();
+  // Wave D: initial URL is not also a url event; later URLs are.
   check(
-    "registry: LinkingManager initial URL + url event emitted",
+    "registry: LinkingManager initial URL not emitted as event",
     initial === "tokrah://room/3" &&
-      emitted.some(([t, e]) => t === "url" && e.url === "tokrah://room/3"),
+      !emitted.some(([t, e]) => t === "url" && e.url === "tokrah://room/3"),
+  );
+  host.openUrls = ["tokrah://room/4"];
+  await linking.getInitialURL(); // drain trigger, non-draining
+  check(
+    "registry: LinkingManager later URL emitted as event",
+    emitted.some(([t, e]) => t === "url" && e.url === "tokrah://room/4"),
   );
   linking.removeListeners(1);
   await linking.openSettings();

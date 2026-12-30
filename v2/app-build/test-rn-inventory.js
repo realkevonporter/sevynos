@@ -21,7 +21,12 @@ const path = require("node:path");
 
 const root = path.join(__dirname, "..", "..");
 const vendor = path.join(root, "v2/rn/vendor/react-native-0.88");
-const { RN_EXPORTS, TURBO_SPECS, RN_PARITY, TURBO_PARITY } = require("./stubs/rn-inventory.js");
+const {
+  RN_EXPORTS,
+  TURBO_SPECS,
+  RN_PARITY,
+  TURBO_PARITY,
+} = require("./stubs/rn-inventory.js");
 
 let passed = 0;
 function check(name, fn) {
@@ -256,20 +261,24 @@ async function main() {
     }
   });
 
-
   // --- Wave C: exports-presence + boilerplate ban + parity partition ---
   // The 98/0 failure mode: classified exports that did not exist on
   // the default path, and boilerplate limits hiding partials.
   check("every classified RN export exists in both exportsObj copies", () => {
-    for (const [label, keys] of [["app-build", appBuildKeys], ["tokrah", tokrahKeys]]) {
+    for (const [label, keys] of [
+      ["app-build", appBuildKeys],
+      ["tokrah", tokrahKeys],
+    ]) {
       const missing = Object.keys(RN_EXPORTS).filter((n) => !keys.has(n));
       assert.deepEqual(missing, [], label + " missing exports: " + missing.join(", "));
     }
   });
   check("no boilerplate limits (specific limits or it is not classified)", () => {
     for (const [name, entry] of Object.entries({ ...RN_EXPORTS, ...TURBO_SPECS })) {
-      assert.ok(!/semantic probes in conformance tests/.test(entry.limits || ""),
-        name + ": boilerplate limits banned (Wave C)");
+      assert.ok(
+        !/semantic probes in conformance tests/.test(entry.limits || ""),
+        name + ": boilerplate limits banned (Wave C)",
+      );
       assert.ok((entry.limits || "").length > 20, name + ": limits too thin");
     }
   });
@@ -283,17 +292,24 @@ async function main() {
           seen.add(n);
         }
       }
-      return { real: parity.real.length, loud: parity.loud.length,
-        partial: Object.keys(all).length - seen.size };
+      return {
+        real: parity.real.length,
+        loud: parity.loud.length,
+        partial: Object.keys(all).length - seen.size,
+      };
     };
     const rn = partition(RN_EXPORTS, RN_PARITY, "RN");
     const turbo = partition(TURBO_SPECS, TURBO_PARITY, "turbo");
-    console.log(`    behavior parity RN ${JSON.stringify(rn)}, turbo ${JSON.stringify(turbo)}`);
+    console.log(
+      `    behavior parity RN ${JSON.stringify(rn)}, turbo ${JSON.stringify(turbo)}`,
+    );
     assert.ok(rn.real > 0 && turbo.loud > 0);
   });
   check("UTFSequence constants present in both copies (behavior)", () => {
-    for (const file of [path.join(__dirname, "react-native.js"),
-      path.join(root, "v2/tokrah/shim/react-native.js")]) {
+    for (const file of [
+      path.join(__dirname, "react-native.js"),
+      path.join(root, "v2/tokrah/shim/react-native.js"),
+    ]) {
       const src = fs.readFileSync(file, "utf8");
       assert.ok(src.includes('BOM: "\\ufeff"'), file + " UTFSequence BOM");
       assert.ok(src.includes("Object.freeze"), file + " UTFSequence frozen");
@@ -321,17 +337,13 @@ async function main() {
       (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
     );
   });
-  await checkAsync("app-build NativeModules unknown call rejects (S1 port)", async () => {
-    await assert.rejects(
-      () => Native.default.SomeNativeModule.doThing(),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
-  });
-  check("money/auth native call hard-throws synchronously", () => {
-    assert.throws(
-      () => Native.default.StripeModule.confirmPayment(),
-      (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-    );
+  check("NativeModules unknown is undefined (RN feature detection)", () => {
+    // Wave D: documented divergence removed — unknown modules are
+    // undefined exactly like RN, so `if (NativeModules.X)` works.
+    // No fake success is possible: calling through undefined throws.
+    assert.equal(Native.default.SomeNativeModule, undefined);
+    assert.equal(Native.default.StripeModule, undefined);
+    assert.throws(() => Native.default.StripeModule.confirmPayment(), TypeError);
   });
   check("listener registration stays a subscription, not a crash", () => {
     assert.equal(typeof Turbo.getEnforcing("DevMenu").addListener().remove, "function");
@@ -394,26 +406,19 @@ async function main() {
         await new Promise((r) => setTimeout(r, 600));
         assert.deepEqual(
           events.map(([t]) => t),
-          [
-            "keyboardWillChangeFrame",
-            "keyboardWillShow",
-            "keyboardDidShow",
-            "keyboardDidChangeFrame",
-          ],
+          // Wave D: no fabricated Will phase — host has no
+          // pre-animation signal, only Did events fire.
+          ["keyboardDidShow", "keyboardDidChangeFrame"],
         );
-        assert.equal(events[2][1].endCoordinates.height, 300);
+        assert.equal(events[0][1].endCoordinates.height, 300);
         globalThis.Sevyn.keyboardVisible = false;
         globalThis.Sevyn.keyboardHeight = 0;
         await new Promise((r) => setTimeout(r, 600));
         assert.deepEqual(
           events.map(([t]) => t),
           [
-            "keyboardWillChangeFrame",
-            "keyboardWillShow",
             "keyboardDidShow",
             "keyboardDidChangeFrame",
-            "keyboardWillChangeFrame",
-            "keyboardWillHide",
             "keyboardDidHide",
             "keyboardDidChangeFrame",
           ],
@@ -520,9 +525,7 @@ async function main() {
       assert.equal(status["statusBar.hidden"], "true");
       assert.equal(mod.getConstants().HEIGHT, 0, "hidden height 0");
       assert.ok(
-        events.some(
-          ([t, e]) => t === "statusBarFrameDidChange" && e.frame.height === 0,
-        ),
+        events.some(([t, e]) => t === "statusBarFrameDidChange" && e.frame.height === 0),
         "frame change emitted on hide",
       );
       mod.setHidden(false, "none");
@@ -573,9 +576,7 @@ async function main() {
       mod.setValues({ track2Volume: 7 });
       assert.equal(mod.getConstants().settings.track2Volume, 7);
       assert.ok(
-        events.some(
-          ([t, e]) => t === "settingsUpdated" && e.track2Volume === 7,
-        ),
+        events.some(([t, e]) => t === "settingsUpdated" && e.track2Volume === 7),
         "settingsUpdated observation emitted",
       );
       // Shared store: a fresh rn-complete instance (the Settings
@@ -617,7 +618,7 @@ async function main() {
         await new Promise((r) => setTimeout(r, 600));
         assert.deepEqual(
           events.map(([t]) => t),
-          ["keyboardWillChangeFrame", "keyboardDidChangeFrame"],
+          ["keyboardDidChangeFrame"],
         );
         assert.equal(events[0][1].startCoordinates.height, 300);
         assert.equal(events[0][1].endCoordinates.height, 360);

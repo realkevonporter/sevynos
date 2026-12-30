@@ -343,8 +343,7 @@ async function runSuite(label, RN) {
   // ---- DynamicColorIOS / PlatformColor
   check(
     at("DynamicColorIOS marker"),
-    RN.DynamicColorIOS({ light: "#fff", dark: "#000" }).dynamic.light ===
-      "#fff",
+    RN.DynamicColorIOS({ light: "#fff", dark: "#000" }).dynamic.light === "#fff",
   );
   check(
     at("DynamicColorIOS one-sided marker"),
@@ -359,8 +358,7 @@ async function runSuite(label, RN) {
   );
   check(
     at("PlatformColor android name"),
-    RN.PlatformColor("@android:color/white").semantic[0] ===
-      "@android:color/white",
+    RN.PlatformColor("@android:color/white").semantic[0] === "@android:color/white",
   );
   assert.throws(() => RN.PlatformColor("nope"), /unknown SevynOS system color/);
   passed++;
@@ -460,11 +458,12 @@ async function runSuite(label, RN) {
     at("NativeModules ownKeys lists specials"),
     Object.keys(RN.NativeModules).includes("Networking"),
   );
-  await assert.rejects(
-    () => RN.NativeModules.NoSuchModuleXYZ.doThing(),
-    /ERR_SEVYNOS_UNSUPPORTED|not available/,
+  // Wave D: unknown NativeModules are undefined (RN feature
+  // detection); calling through them throws, never fake success.
+  check(
+    at("NativeModules unknown undefined"),
+    RN.NativeModules.NoSuchModuleXYZ === undefined,
   );
-  passed++;
   check(
     at("Turbo get DeviceInfo"),
     RN.TurboModuleRegistry.get("DeviceInfo").getConstants().Dimensions.screen.height ===
@@ -501,11 +500,14 @@ async function runSuite(label, RN) {
     at("Turbo optional absent null"),
     RN.TurboModuleRegistry.get("NativeDOMCxx") === null,
   );
-  // SevynMaps is not optional-classified: off-host get() is the
-  // loud unknown-module proxy, never a fake maps module.
-  const mapsOffHost = RN.TurboModuleRegistry.get("SevynMaps");
-  check(at("Turbo SevynMaps loud proxy off-host"), mapsOffHost !== null);
-  await assert.rejects(() => mapsOffHost.setCamera(), /not available/);
+  // Wave D throw semantics: get() returns null for an absent
+  // module (classified or not); getEnforcing() throws naming the
+  // inventory classification. Never a fake maps module.
+  check(
+    at("Turbo SevynMaps get null off-host"),
+    RN.TurboModuleRegistry.get("SevynMaps") === null,
+  );
+  assert.throws(() => RN.TurboModuleRegistry.getEnforcing("SevynMaps"), /host-only/);
   passed++;
   const idle = RN.TurboModuleRegistry.get("NativeIdleCallbacksCxx");
   const deadline = await new Promise((resolve) => idle.requestIdleCallback(resolve));
