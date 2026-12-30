@@ -77,6 +77,8 @@ jobs:
           node v2/shell/test/form-factor-shell-test.js
           python3 v2/arm/test-arm-a3.py
           python3 v2/arm/test-arm-a4.py
+          python3 v2/arm/test-a02s.py
+          cargo test --offline --manifest-path v2/arm/sevyn-flash/Cargo.toml
           python3 v2/arm/harmony-audit.py
           python3 v2/arm/oneplus6t/build-boot-image.py --out "$RUNNER_TEMP/boot.img"
           python3 v2/arm/oneplus6t/build-boot-image.py --verify "$RUNNER_TEMP/boot.img"
