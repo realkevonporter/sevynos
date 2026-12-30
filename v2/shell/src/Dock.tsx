@@ -124,7 +124,16 @@ export const DOCK_GAP = 14;
 export const DOCK_PAD_X = 12;
 export const DOCK_PAD_Y = 8;
 export const DOCK_BOTTOM_MARGIN = 8;
-export const DOCK_SIDE_MARGIN = 24;
+// Side margin (2026-12-30, Kevon: dock needs a wider horizontal
+// margin so the AI launcher doesn't overlap it): the AI button
+// sits bottom-right at tokens.chat.buttonOffset (16) with size
+// tokens.chat.buttonSize (56), so its left edge is 72px from the
+// right edge. Reserving 88px on each side keeps the centered
+// bottom pill's right edge 16px clear of the button at every
+// width (tiles shrink to fit the narrower cap), and the same
+// reserve on the vertical axis keeps a left/right pill's ends
+// clear of the button and the top bar.
+export const DOCK_SIDE_MARGIN = 88;
 export const DOCK_DOT = 4;
 export const DOCK_DOT_GAP = 4;
 // The minimized-section separator (gap unit 36): a 1px rule with a
