@@ -192,4 +192,50 @@ const data = Array.from({ length: 1000 }, (_, i) => i);
   check("app-build sectionlist initial mount bounded", mountedItems(tree).length <= 12);
 }
 
+// Scroll smoothness (2026-12-30): batched mounting, bounded
+// mounted window, no blank visible cells on a jump, cached
+// layout (getItemLayout not re-called per scroll event).
+{
+  const big = Array.from({ length: 5000 }, (_, i) => i);
+  let layoutCalls = 0;
+  const inst = makeInstance();
+  const renderBig = () =>
+    render(inst, () =>
+      RNShim.FlatList({
+        data: big,
+        keyExtractor: (item) => "k" + item,
+        estimatedItemSize: 100,
+        getItemLayout: (d, index) => {
+          layoutCalls++;
+          return { length: 100, offset: 100 * index, index };
+        },
+        renderItem: ({ item }) => ReactStub.createElement("View", { item }),
+      }),
+    );
+  let tree = renderBig();
+  tree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+  const scrollTo = (y) =>
+    tree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 500000 },
+      },
+    });
+  scrollTo(250000);
+  tree = renderBig();
+  const mounted = mountedItems(tree);
+  const set = new Set(mounted);
+  let blanks = 0;
+  for (let i = 2500; i <= 2507; i++) if (!set.has(i)) blanks++;
+  check("jump mounts visible cells, no blanks", blanks === 0);
+  check("mounted window bounded after jump", mounted.length <= 32);
+  const callsAfterJump = layoutCalls;
+  for (let f = 1; f <= 20; f++) scrollTo(250000 + f * 40);
+  tree = renderBig();
+  check("layout cached across scroll events", layoutCalls - callsAfterJump <= 5000);
+  const after = mountedItems(tree);
+  check("window stays bounded while scrolling", after.length <= 40);
+}
+
 console.log(`APP-BUILD LIST VIRTUALIZATION TEST PASSED (${passed} checks)`);

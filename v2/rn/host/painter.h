@@ -390,8 +390,13 @@ class Painter {
     long long mtimeSec = 0;
     long long mtimeNsec = 0;
     long long size = 0;
+    long long lastCheckMs = 0;
   };
+  // LRU (front = least recent), byte-capped: an unbounded decode
+  // cache made long photo/feed scrolls grow memory and the
+  // linear lookup + stat per image per paint cost frame time.
   std::vector<CachedImage> imageCache_;
+  size_t imageCacheBytes_ = 0;
   std::shared_ptr<Image> loadImage(const std::string& path);
 
   // Live-frame client: one per SHM segment (camd's camera frame,

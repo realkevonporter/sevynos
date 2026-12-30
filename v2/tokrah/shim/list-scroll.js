@@ -183,6 +183,19 @@ function useListScroll(props, options) {
       interacted: false,
       warned: new Set(),
       prevContentSize: 0,
+      // Scroll smoothness (2026-12-30): cached cell layout (the
+      // O(n) recompute per scroll event was the JS jank source on
+      // long lists), scroll velocity for directional overscan,
+      // mounted-window batching state, coalesced size updates.
+      layoutCache: null,
+      sizesVersion: 0,
+      velocity: 0, // px/ms along axis, EMA
+      lastScrollOffset: null,
+      lastScrollT: 0,
+      mountedStart: -1,
+      mountedEnd: -1,
+      batchTimer: null,
+      sizeUpdateQueued: false,
     };
   }
   const state = stateRef.current;
@@ -330,6 +343,17 @@ function useListScroll(props, options) {
   };
   const computeLayout = () => {
     const list = cells();
+    const cache = state.layoutCache;
+    if (
+      cache &&
+      cache.sizesVersion === state.sizesVersion &&
+      cache.separatorSize === state.separatorSize &&
+      cache.count === list.length &&
+      cache.estimatedItemSize === (props && props.estimatedItemSize) &&
+      cache.keys.length === keys.length &&
+      cache.keys.every((k, i) => k === keys[i])
+    )
+      return cache.layout;
     const sizes = new Array(list.length);
     const offsets = new Array(list.length);
     let total = 0;
@@ -339,7 +363,39 @@ function useListScroll(props, options) {
       sizes[i] = size;
       total += size;
     }
-    return { sizes, offsets, total };
+    const layout = { sizes, offsets, total };
+    state.layoutCache = {
+      sizesVersion: state.sizesVersion,
+      separatorSize: state.separatorSize,
+      count: list.length,
+      estimatedItemSize: props && props.estimatedItemSize,
+      keys: keys.slice(),
+      layout,
+    };
+    return layout;
+  };
+  // First cell whose end is past `pos` (binary search over the
+  // cached offsets — window math must not scan every cell on
+  // every scroll event).
+  const firstCellEndingAfter = (layout, pos) => {
+    let lo = 0;
+    let hi = layout.offsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (layout.offsets[mid] + layout.sizes[mid] > pos) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
+  };
+  const firstCellStartingAtOrAfter = (layout, pos) => {
+    let lo = 0;
+    let hi = layout.offsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (layout.offsets[mid] >= pos) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
   };
   const cellIndexForDataIndex = (index) => {
     const list = cells();
@@ -395,21 +451,98 @@ function useListScroll(props, options) {
           ? props.drawDistance
           : props && isFiniteNumber(props.windowSize) && props.windowSize > 0
             ? Math.max(0, (props.windowSize - 1) / 2) * viewport
-            : 2 * viewport;
-      const low = offset - overscan;
-      const high = offset + viewport + overscan;
-      start = count;
-      end = 0;
-      for (let i = 0; i < count; i++) {
-        if (layout.offsets[i] + layout.sizes[i] > low && start === count) start = i;
-        if (layout.offsets[i] < high) end = i + 1;
-      }
-      if (start === count) start = Math.max(0, count - initial);
+            : 1.25 * viewport;
+      // Directional overscan: a fling needs cells ahead of the
+      // motion, not behind it. Split the overscan budget by
+      // velocity (px/ms): fast scroll puts most ahead, rest is
+      // symmetric. Explicit drawDistance/windowSize keep their
+      // total budget, just distributed.
+      const speed = Math.min(1, Math.abs(state.velocity) / 2);
+      const aheadShare = 0.5 + 0.4 * speed;
+      const ahead = overscan * 2 * aheadShare;
+      const behind = overscan * 2 * (1 - aheadShare);
+      const movingDown = state.velocity >= 0;
+      const low = offset - (movingDown ? behind : ahead);
+      const high = offset + viewport + (movingDown ? ahead : behind);
+      start = firstCellEndingAfter(layout, low);
+      end = firstCellStartingAtOrAfter(layout, high);
+      if (start >= count) start = Math.max(0, count - initial);
       if (end <= start) end = Math.min(count, start + initial);
       // Tiny cells: never mount fewer than the initial batch.
       if (end - start < initial) {
         end = Math.min(count, start + initial);
         start = Math.max(0, end - initial);
+      }
+      // Batched mounting (maxToRenderPerBatch /
+      // updateCellsBatchingPeriod): visible cells always mount
+      // immediately (no blanks); overscan beyond them fills in
+      // batches so one commit never mounts a whole fling's worth
+      // of new cells at once — that single-commit mount storm
+      // was a frame-drop source on every list.
+      const visibleStart = firstCellEndingAfter(layout, offset);
+      const visibleEnd = Math.max(
+        visibleStart,
+        firstCellStartingAtOrAfter(layout, offset + viewport),
+      );
+      const batch =
+        props &&
+        isFiniteNumber(props.maxToRenderPerBatch) &&
+        props.maxToRenderPerBatch > 0
+          ? Math.floor(props.maxToRenderPerBatch)
+          : 10;
+      const period =
+        props &&
+        isFiniteNumber(props.updateCellsBatchingPeriod) &&
+        props.updateCellsBatchingPeriod >= 0
+          ? props.updateCellsBatchingPeriod
+          : 16;
+      const now = typeof Date !== "undefined" && Date.now ? Date.now() : 0;
+      const mountedValid =
+        state.mountedStart >= 0 &&
+        state.mountedEnd > state.mountedStart &&
+        state.mountedEnd <= count;
+      const visibleCovered =
+        mountedValid &&
+        state.mountedStart <= visibleStart &&
+        state.mountedEnd >= visibleEnd;
+      const batchDue = !state.lastBatchExpandT || now - state.lastBatchExpandT >= period;
+      if (!visibleCovered || batchDue) {
+        let mStart = visibleCovered ? state.mountedStart : visibleStart;
+        let mEnd = visibleCovered ? state.mountedEnd : visibleEnd;
+        // Shrink toward target immediately (unmount is cheap);
+        // expand toward target by at most `batch` cells.
+        mStart = Math.max(mStart, start);
+        mEnd = Math.min(mEnd, end);
+        if (mStart > visibleStart) mStart = visibleStart;
+        if (mEnd < visibleEnd) mEnd = visibleEnd;
+        let budget = batch;
+        const expandDown = Math.min(end - mEnd, budget);
+        mEnd += Math.max(0, expandDown);
+        budget -= Math.max(0, expandDown);
+        const expandUp = Math.min(mStart - start, budget);
+        mStart -= Math.max(0, expandUp);
+        state.mountedStart = mStart;
+        state.mountedEnd = mEnd;
+        state.lastBatchExpandT = now;
+      }
+      start = state.mountedStart;
+      end = state.mountedEnd;
+      if (start > visibleStart) start = visibleStart;
+      if (end < visibleEnd) end = visibleEnd;
+      // Overscan still filling: schedule the next batch.
+      if (
+        (start > firstCellEndingAfter(layout, low) ||
+          end < firstCellStartingAtOrAfter(layout, high)) &&
+        !state.batchTimer &&
+        typeof setTimeout === "function"
+      ) {
+        state.batchTimer = setTimeout(() => {
+          state.batchTimer = null;
+          state.lastBatchExpandT = 0;
+          requestRender();
+        }, period);
+        if (state.batchTimer && typeof state.batchTimer.unref === "function")
+          state.batchTimer.unref();
       }
     }
     const topSpacer = layout.offsets[start] || 0;
@@ -453,7 +586,12 @@ function useListScroll(props, options) {
     const layout = computeLayout();
     const list = cells();
     const nowViewable = new Map();
-    for (let i = 0; i < list.length; i++) {
+    const viewStart = firstCellEndingAfter(layout, offset - state.headerSize);
+    const viewEnd = firstCellStartingAtOrAfter(
+      layout,
+      offset + viewport - state.headerSize,
+    );
+    for (let i = viewStart; i < Math.min(viewEnd, list.length); i++) {
       const cellStart = layout.offsets[i] + state.headerSize;
       const cellEnd = cellStart + layout.sizes[i];
       const visible = Math.min(cellEnd, offset + viewport) - Math.max(cellStart, offset);
@@ -868,6 +1006,15 @@ function useListScroll(props, options) {
         if (native.contentSize && isFiniteNumber(native.contentSize[sizeAxis]))
           state.metrics.content = native.contentSize[sizeAxis];
         refreshPinned(true);
+        // Velocity EMA (px/ms) for directional overscan.
+        const nowMs = typeof Date !== "undefined" && Date.now ? Date.now() : 0;
+        if (state.lastScrollOffset != null && nowMs > state.lastScrollT) {
+          const dt = Math.max(1, nowMs - state.lastScrollT);
+          const sample = (state.metrics.offset - state.lastScrollOffset) / dt;
+          state.velocity = state.velocity * 0.7 + sample * 0.3;
+        }
+        state.lastScrollOffset = state.metrics.offset;
+        state.lastScrollT = nowMs;
       }
       state.interacted = true;
       maybeWindowUpdate();
@@ -962,13 +1109,25 @@ function useListScroll(props, options) {
           const prev = state.sizesByKey.get(cellKey);
           if (prev !== length) {
             state.sizesByKey.set(cellKey, length);
+            state.sizesVersion++;
             if (isFiniteNumber(prev)) {
               state.measuredSizeSum += length - prev;
             } else {
               state.measuredSizeSum += length;
               state.measuredSizeCount += 1;
             }
-            maybeWindowUpdate();
+            // Coalesce: a batch of cells measuring in one commit
+            // must not each trigger a window recompute + render.
+            if (!state.sizeUpdateQueued) {
+              state.sizeUpdateQueued = true;
+              const run = () => {
+                state.sizeUpdateQueued = false;
+                maybeWindowUpdate();
+              };
+              if (typeof queueMicrotask === "function") queueMicrotask(run);
+              else if (typeof setTimeout === "function") setTimeout(run, 0);
+              else run();
+            }
           }
         }
       };
@@ -990,6 +1149,7 @@ function useListScroll(props, options) {
       const length = horizontal ? layout.width : layout.height;
       if (isFiniteNumber(length) && length !== state.separatorSize) {
         state.separatorSize = length;
+        state.sizesVersion++;
         maybeWindowUpdate();
       }
     },

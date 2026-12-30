@@ -283,17 +283,15 @@ function paintDarkScheme() {
     if (h && (h.colorScheme === "dark" || h.colorScheme === "light"))
       paintScheme = h.colorScheme;
     else if (h && typeof h.exec === "function") {
-      const m = String(h.exec("sevyn settings get mode")).match(
-        /mode=(dark|light)/,
-      );
+      const m = String(h.exec("sevyn settings get mode")).match(/mode=(dark|light)/);
       if (m) paintScheme = m[1];
     }
     if (h && typeof h.accessibilityHighContrast === "boolean")
       paintHighContrast = h.accessibilityHighContrast;
     else if (h && typeof h.exec === "function") {
-      const m = String(
-        h.exec("sevyn settings get accessibilityHighContrast"),
-      ).match(/accessibilityHighContrast=([01])/);
+      const m = String(h.exec("sevyn settings get accessibilityHighContrast")).match(
+        /accessibilityHighContrast=([01])/,
+      );
       if (m) paintHighContrast = m[1] === "1";
     }
   } catch (e) {}
@@ -330,8 +328,7 @@ function resolvePaintColor(color) {
       : dark
         ? [d.dark, d.light]
         : [d.light, d.dark];
-    for (const pick of chain)
-      if (pick != null) return resolvePaintColor(pick);
+    for (const pick of chain) if (pick != null) return resolvePaintColor(pick);
     return undefined;
   }
   const names = color.semantic || color.resource_paths;
@@ -346,12 +343,24 @@ function resolvePaintColor(color) {
   return color;
 }
 const PAINT_COLOR_KEYS = [
-  "color", "backgroundColor", "borderColor", "borderTopColor",
-  "borderBottomColor", "borderLeftColor", "borderRightColor",
-  "borderStartColor", "borderEndColor", "shadowColor",
-  "textShadowColor", "textDecorationColor", "tintColor",
-  "overlayColor", "placeholderTextColor", "selectionColor",
-  "cursorColor", "underlineColorAndroid",
+  "color",
+  "backgroundColor",
+  "borderColor",
+  "borderTopColor",
+  "borderBottomColor",
+  "borderLeftColor",
+  "borderRightColor",
+  "borderStartColor",
+  "borderEndColor",
+  "shadowColor",
+  "textShadowColor",
+  "textDecorationColor",
+  "tintColor",
+  "overlayColor",
+  "placeholderTextColor",
+  "selectionColor",
+  "cursorColor",
+  "underlineColorAndroid",
 ];
 function flattenStyle(style) {
   if (style == null) return {};
@@ -593,7 +602,15 @@ function emitBorderSideOps(st, x, y, w, h, ops) {
     l = sides.left;
   const clipped = maxRadiusOf(st) > 0;
   if (clipped)
-    ops.push({ type: "pushClip", x, y, w, h, radius: maxRadiusOf(st), radii: radiiOf(st) });
+    ops.push({
+      type: "pushClip",
+      x,
+      y,
+      w,
+      h,
+      radius: maxRadiusOf(st),
+      radii: radiiOf(st),
+    });
   if (t.width > 0) seg(x, y, w, t.width, t.color, true);
   if (b.width > 0) seg(x, y + h - b.width, w, b.width, b.color, true);
   if (l.width > 0)
@@ -1103,6 +1120,7 @@ function measureFont(text, font, maxW) {
 }
 
 function applyStyleToNode(inst) {
+  layoutDirty = true;
   let st = flattenStyle(inst.props && inst.props.style);
   // RN `horizontal` arranges a ScrollView's children in a row; the
   // renderer has one node for the viewport and its content, so the
@@ -1773,6 +1791,23 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
   if (inst.hidden) return;
   const rangeStart = ops.length;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
+  // Viewport culling (scroll smoothness): a subtree more than
+  // one clip-size outside the ScrollView/overflow clip cannot
+  // paint visibly; skip its ops. Mirrors the Fabric mount.
+  if (clip && typeof clip === "object" && !(fx && fx.active)) {
+    const margin = Math.max(clip.w, clip.h);
+    const ax = ox + l.x;
+    const ay = oy + l.y;
+    if (
+      l.width > 0 &&
+      l.height > 0 &&
+      (ax + l.width < clip.x - margin ||
+        ax > clip.x + clip.w + margin ||
+        ay + l.height < clip.y - margin ||
+        ay > clip.y + clip.h + margin)
+    )
+      return;
+  }
   const cache = fx && fx.active ? null : inst._opsCache;
   if (
     cache &&
@@ -1782,7 +1817,14 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
     cache.ly === l.y &&
     cache.w === l.width &&
     cache.h === l.height &&
-    cache.clip === clip &&
+    (cache.clip === clip ||
+      (cache.clip &&
+        clip &&
+        typeof clip === "object" &&
+        cache.clip.x === clip.x &&
+        cache.clip.y === clip.y &&
+        cache.clip.w === clip.w &&
+        cache.clip.h === clip.h)) &&
     cache.fontKey === fontKeyOf(inst) &&
     snapshotValid(cache.snapshot)
   ) {
@@ -1826,7 +1868,10 @@ function paintOrderedChildren(inst) {
   let anyZ = false;
   for (const c of kids) {
     const z = flattenStyle(c.props && c.props.style).zIndex;
-    if (typeof z === "number" && z !== 0) { anyZ = true; break; }
+    if (typeof z === "number" && z !== 0) {
+      anyZ = true;
+      break;
+    }
   }
   if (!anyZ) return kids;
   return kids
@@ -2014,7 +2059,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       : 0;
     dy += refreshShift;
     emitInsetShadowOps(st, x, y, w, h, ops);
-    emitChildren(inst, x + dx, y + dy, ops, true, fx);
+    emitChildren(inst, x + dx, y + dy, ops, { x, y, w, h }, fx);
     if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
       emitRefreshHeader(inst, rc, x, y, w, ops);
     ops.push({ type: "popClip" });
@@ -2709,7 +2754,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       radius: maxRadiusOf(st),
       radii: radiiOf(st),
     });
-    emitChildren(inst, x, y, ops, true, fx);
+    emitChildren(inst, x, y, ops, { x, y, w, h }, fx);
     ops.push({ type: "popClip" });
     return;
   }
@@ -2864,8 +2909,7 @@ function startLayoutAnimationIfPending() {
     pending.before.forEach((_box, inst) => {
       if (after.has(inst)) return;
       const parent = pending.beforeParents.get(inst);
-      if (parent && !after.has(parent) && pending.before.has(parent))
-        return; // nested under another deleted view: its ghost covers it
+      if (parent && !after.has(parent) && pending.before.has(parent)) return; // nested under another deleted view: its ghost covers it
       const range = pending.beforeRanges.get(inst);
       if (!range || range[1] <= range[0]) return;
       ghosts.push({
@@ -2909,6 +2953,12 @@ function startLayoutAnimationIfPending() {
 let rootContainer = null;
 let currentRoot = null;
 let currentElement = null;
+// Scroll smoothness (2026-12-30): presentRoot used to re-sync
+// the whole Yoga tree and recalculate layout on EVERY present,
+// including pure scroll frames where nothing laid out changed.
+// Layout now recalculates only when a mutation/style/resize
+// marked it dirty; scroll presents reuse the last layout.
+let layoutDirty = true;
 let rootWidth = 1024;
 let rootHeight = 768;
 let backgroundColor = "#0b0b0f";
@@ -2945,15 +2995,17 @@ function presentRoot() {
     const auto = firstAutoFocusInput();
     if (auto) focusInstance(auto);
   }
-  syncYogaChildren(rootContainer);
-  const rtl =
-    getStatusSnapshot && getStatusSnapshot()["i18n.rtl"] === "1";
-  Sevyn.yogaCalculateLayout(
-    rootContainer.yogaId,
-    rootWidth,
-    rootHeight,
-    rtl ? "rtl" : "ltr",
-  );
+  if (layoutDirty) {
+    layoutDirty = false;
+    syncYogaChildren(rootContainer);
+    const rtl = getStatusSnapshot && getStatusSnapshot()["i18n.rtl"] === "1";
+    Sevyn.yogaCalculateLayout(
+      rootContainer.yogaId,
+      rootWidth,
+      rootHeight,
+      rtl ? "rtl" : "ltr",
+    );
+  }
   startLayoutAnimationIfPending();
   const ops = [];
   presentRanges = new Map();
@@ -2964,8 +3016,7 @@ function presentRoot() {
   if (activeLayoutAnimation && activeLayoutAnimation.ghosts) {
     const t = Math.min(
       1,
-      (Date.now() - activeLayoutAnimation.startAt) /
-        activeLayoutAnimation.duration,
+      (Date.now() - activeLayoutAnimation.startAt) / activeLayoutAnimation.duration,
     );
     const eased = layoutEasing(activeLayoutAnimation.type, t);
     for (const ghost of activeLayoutAnimation.ghosts) {
@@ -6051,16 +6102,19 @@ const hostConfig = {
   },
 
   appendChild(parentInstance, child) {
+    layoutDirty = true;
     detachFromParent(child);
     parentInstance.children.push(child);
     child.parent = parentInstance;
   },
   appendChildToContainer(container, child) {
+    layoutDirty = true;
     detachFromParent(child);
     container.children.push(child);
     child.parent = null;
   },
   insertBefore(parentInstance, child, beforeChild) {
+    layoutDirty = true;
     detachFromParent(child);
     const i = parentInstance.children.indexOf(beforeChild);
     if (i >= 0) parentInstance.children.splice(i, 0, child);
@@ -6068,6 +6122,7 @@ const hostConfig = {
     child.parent = parentInstance;
   },
   insertInContainerBefore(container, child, beforeChild) {
+    layoutDirty = true;
     detachFromParent(child);
     const i = container.children.indexOf(beforeChild);
     if (i >= 0) container.children.splice(i, 0, child);
@@ -6075,12 +6130,14 @@ const hostConfig = {
     child.parent = null;
   },
   removeChild(parentInstance, child) {
+    layoutDirty = true;
     const i = parentInstance.children.indexOf(child);
     if (i >= 0) parentInstance.children.splice(i, 1);
     child.parent = null;
     freeSubtree(child);
   },
   removeChildFromContainer(container, child) {
+    layoutDirty = true;
     const i = container.children.indexOf(child);
     if (i >= 0) container.children.splice(i, 1);
     child.parent = null;
@@ -6088,6 +6145,7 @@ const hostConfig = {
   },
 
   commitTextUpdate(textInstance, oldText, newText) {
+    layoutDirty = true;
     textInstance.text = newText;
   },
   commitMount(instance, type, props, internalInstanceHandle) {
@@ -6131,18 +6189,21 @@ const hostConfig = {
   },
 
   hideInstance(instance) {
+    layoutDirty = true;
     instance.hidden = true;
   },
   hideTextInstance(textInstance) {
     textInstance.hidden = true;
   },
   unhideInstance(instance, props) {
+    layoutDirty = true;
     instance.hidden = false;
   },
   unhideTextInstance(textInstance, text) {
     textInstance.hidden = false;
   },
   clearContainer(container) {
+    layoutDirty = true;
     for (const c of container.children) freeSubtree(c);
     container.children = [];
   },
@@ -6239,6 +6300,7 @@ function render(element, options) {
       if (w === rootWidth && h === rootHeight) return;
       rootWidth = w;
       rootHeight = h;
+      layoutDirty = true;
       surfaceSizeSnapshot = { width: w, height: h };
       for (const fn of Array.from(surfaceSizeListeners)) {
         try {

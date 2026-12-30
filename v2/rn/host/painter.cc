@@ -1,6 +1,8 @@
 // SevynOS v2 M2 — CPU raster painter (see painter.h).
 #include "painter.h"
 
+#include <chrono>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1930,26 +1932,38 @@ std::shared_ptr<Painter::Image> Painter::loadImage(const std::string& path) {
   // painter must serve the new bytes, not the stale decode. A
   // deleted file drops the entry (paints nothing). A miss is never
   // cached, so a file that lands after the mount (the fetch
-  // completing) is picked up on the next paint.
+  // completing) is picked up on the next paint. Revalidation is
+  // throttled to once a second per entry — stat() per image per
+  // scroll frame was measurable frame cost in photo/feed lists.
+  const long long nowMs = (long long)std::chrono::duration_cast<
+      std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+  for (size_t i = 0; i < imageCache_.size(); i++) {
+    if (imageCache_[i].path != path)
+      continue;
+    CachedImage entry = imageCache_[i];
+    if (nowMs - entry.lastCheckMs >= 1000) {
+      struct stat st {};
+      bool haveStat = ::stat(path.c_str(), &st) == 0;
+      if (!haveStat ||
+          entry.mtimeSec != static_cast<long long>(st.st_mtim.tv_sec) ||
+          entry.mtimeNsec != static_cast<long long>(st.st_mtim.tv_nsec) ||
+          entry.size != static_cast<long long>(st.st_size)) {
+        imageCacheBytes_ -= entry.image ? entry.image->rgba.size() : 0;
+        imageCache_.erase(imageCache_.begin() + (long)i);
+        break;
+      }
+      entry.lastCheckMs = nowMs;
+    }
+    // LRU: move hit to the back.
+    imageCache_.erase(imageCache_.begin() + (long)i);
+    imageCache_.push_back(entry);
+    return entry.image;
+  }
   struct stat st {};
   bool haveStat = ::stat(path.c_str(), &st) == 0;
-  for (auto it = imageCache_.begin(); it != imageCache_.end(); ++it) {
-    if (it->path != path)
-      continue;
-    if (!haveStat ||
-        it->mtimeSec != static_cast<long long>(st.st_mtim.tv_sec) ||
-        it->mtimeNsec != static_cast<long long>(st.st_mtim.tv_nsec) ||
-        it->size != static_cast<long long>(st.st_size)) {
-      imageCache_.erase(it);
-      break;
-    }
-    return it->image;
-  }
   auto img = std::make_shared<Image>();
-  // B1d: PNG + JPEG through the shared decoder (image-decode.h) — the
-  // format is sniffed from the magic bytes, so the extension never
-  // matters. A file that is neither decodes to nullptr and the image
-  // op draws nothing, as before.
   DecodedImage decoded;
   if (!decodeImageFile(path, decoded))
     return nullptr;
@@ -1959,12 +1973,22 @@ std::shared_ptr<Painter::Image> Painter::loadImage(const std::string& path) {
   CachedImage entry;
   entry.path = path;
   entry.image = img;
+  entry.lastCheckMs = nowMs;
   if (haveStat) {
     entry.mtimeSec = static_cast<long long>(st.st_mtim.tv_sec);
     entry.mtimeNsec = static_cast<long long>(st.st_mtim.tv_nsec);
     entry.size = static_cast<long long>(st.st_size);
   }
+  imageCacheBytes_ += img->rgba.size();
   imageCache_.push_back(std::move(entry));
+  // Byte cap 128 MiB + entry cap: evict least-recently-used.
+  while (imageCache_.size() > 1 &&
+         (imageCacheBytes_ > 128u * 1024 * 1024 ||
+          imageCache_.size() > 256)) {
+    imageCacheBytes_ -=
+        imageCache_.front().image ? imageCache_.front().image->rgba.size() : 0;
+    imageCache_.erase(imageCache_.begin());
+  }
   return img;
 }
 
