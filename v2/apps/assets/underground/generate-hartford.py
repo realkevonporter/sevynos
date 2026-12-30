@@ -90,8 +90,8 @@ MATERIALS = [
     ("win-warm", (0.45, 0.30, 0.12), (1.45, 0.90, 0.38), 0.0, 0.35),
     ("win-cool", (0.20, 0.32, 0.45), (0.65, 1.0, 1.45), 0.0, 0.35),
     ("win-dark", (0.05, 0.08, 0.12), (0, 0, 0), 0.5, 0.18),
-    ("gold", (0.55, 0.40, 0.10), (0.45, 0.30, 0.05), 0.9, 0.32),
-    ("marble", (0.62, 0.60, 0.55), (0.04, 0.04, 0.03), 0.0, 0.55),
+    ("gold", (0.62, 0.44, 0.12), (0.16, 0.11, 0.02), 0.9, 0.30),
+    ("marble", (0.66, 0.63, 0.57), (0.10, 0.09, 0.07), 0.0, 0.52),
     ("lamp", (0.5, 0.4, 0.2), (1.9, 1.35, 0.70), 0.0, 0.4),
     ("pole", (0.10, 0.10, 0.12), (0, 0, 0), 0.7, 0.45),
     ("tree-canopy", (0.05, 0.17, 0.06), (0, 0, 0), 0.0, 0.96),
@@ -1666,10 +1666,26 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
         czm = sum(p[1] for p in poly) / len(poly)
         ch = chunk_for(cxm, czm)
         tris, pts = earcut(poly)
+        # Subdivide: raw earcut slivers ran 300 m+ long and
+        # tilted/floating over terrain -- the dark-green
+        # diagonal beam in Kevon's Capitol photo. Split until
+        # edges < 24 m, sample elevation per vertex, up normal.
+        def park_tri(a, b, c, depth=0):
+            mx = max(math.hypot(a[0]-b[0], a[1]-b[1]),
+                     math.hypot(b[0]-c[0], b[1]-c[1]),
+                     math.hypot(c[0]-a[0], c[1]-a[1]))
+            if mx > 24.0 and depth < 6:
+                ab = ((a[0]+b[0])/2, (a[1]+b[1])/2)
+                bc = ((b[0]+c[0])/2, (b[1]+c[1])/2)
+                ca = ((c[0]+a[0])/2, (c[1]+a[1])/2)
+                park_tri(a, ab, ca, depth+1); park_tri(ab, b, bc, depth+1)
+                park_tri(ca, bc, c, depth+1); park_tri(ab, bc, ca, depth+1)
+                return
+            tri = [(q[0], elev.at(q[0], q[1]) + 0.03, q[1]) for q in (a, b, c)]
+            chunk_for((a[0]+b[0]+c[0])/3, (a[1]+b[1]+c[1])/3).tri(
+                "park", tri[0], tri[2], tri[1], normal=(0, 1, 0))
         for ia, ib, ic in tris:
-            tri = [(pts[k][0], elev.at(pts[k][0], pts[k][1]) + 0.03, pts[k][1])
-                   for k in (ia, ib, ic)]
-            ch.tri("park", tri[0], tri[2], tri[1])
+            park_tri(pts[ia], pts[ib], pts[ic])
         if not detail or park.get("k") in ("cemetery",):
             continue
         area = _poly_area(poly)
@@ -2374,7 +2390,24 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
         if signed_area(pts) < 0:
             pts = pts[::-1]
 
-        if name == "Travelers Tower":
+        if name == "Soldiers and Sailors Memorial Arch":
+            continue  # rebuilt as twin round towers below
+        if name == "City Place I":
+            # Pink granite stepped crown, 164 m, 38 storeys.
+            tiers = [(0.0, 118.0, 1.00), (118.0, 142.0, 0.88),
+                     (142.0, 156.0, 0.72), (156.0, 164.0, 0.55)]
+            for (h0, h1, scale) in tiers:
+                tpts = [(cxm + (x - cxm) * scale, czm + (z - czm) * scale)
+                        for (x, z) in pts]
+                extrude(ch, tpts, base + h0, base + h1, "wall-sand",
+                        facade, seed, cxm, czm,
+                        roof=(h1 >= 164.0), parapet=False)
+            stats["landmarks"]["City Place I"] = 164.0
+            continue
+        if name == "Travelers Tower" and len(pts) and \
+                max(p_[0] for p_ in pts) - min(p_[0] for p_ in pts) < 40:
+            height = 30.0  # small duplicate entry = base massing only
+        if name == "Travelers Tower" and height > 100:
             # Tapered stepped tiers to the documented 161 m:
             # stone podium/shaft, setbacks, crown + beacon.
             tiers = [(0.0, 41.0, 1.00), (41.0, 95.0, 0.86),
@@ -2415,8 +2448,8 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
             extrude(ch, rpts, base + height, base + height + 3.5,
                     "arena-panel", facade, seed, cxm, czm,
                     roof=True, parapet=False)
-            ch.box("lamp", cxm, base + height + 4.2, czm,
-                   10.0, 0.7, 3.0)
+            ch.box("signage", cxm, base + height * 0.88, czm,
+                   14.0, 1.6, 0.6)  # entrance sign band
             stats["landmarks"]["PeoplesBank Arena"] = height + 3.5
             continue
 
@@ -2657,43 +2690,182 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
         x, z = pos
         ch = chunk_for(x, z)
         y = elev.at(x, z) - 0.4
-        # Drum + gold dome + cupola + finial: 24 m walls (above)
-        # to 87 m total (287 ft documented architectural height).
-        tiers = [(11.0, 24.0, 38.0, "marble"), (9.5, 38.0, 50.0, "gold"),
-                 (7.6, 50.0, 61.0, "gold"), (5.2, 61.0, 70.0, "gold"),
-                 (3.0, 70.0, 78.0, "gold"), (1.5, 78.0, 84.0, "marble")]
-        seg = 16 if detail else 10
-        for (r, h0, h1, mat) in tiers:
-            for s in range(seg):
-                a0, a1 = s / seg * 2 * math.pi, (s + 1) / seg * 2 * math.pi
-                ch.quad(mat,
-                        (x + r * math.cos(a0), y + h0, z + r * math.sin(a0)),
-                        (x + r * math.cos(a1), y + h0, z + r * math.sin(a1)),
-                        (x + r * 0.80 * math.cos(a1), y + h1, z + r * 0.80 * math.sin(a1)),
-                        (x + r * 0.80 * math.cos(a0), y + h1, z + r * 0.80 * math.sin(a0)))
-        ch.box("gold", x, y + 85.5, z, 0.7, 3.0, 0.7)  # finial -> 87 m
+        # Faithful Capitol rebuild (2026-12-30, Kevon GF65
+        # photo vs real): NOT a cone. Local frame from the OSM
+        # footprint PCA: u = long axis, n = east front normal
+        # (Bushnell Park side). Real building: marble Gothic/
+        # Renaissance Revival, arched ground loggia, twin dark
+        # slate spires flanking a gold dome on a columned drum,
+        # gabled wings, 87 m to finial. Original geometry.
+        ux, uz = 0.884, 0.467
+        nx, nz = 0.467, -0.884
+        rot = -0.487  # box local +x -> u
+        def P(uu, nn, h):
+            return (x + ux * uu + nx * nn, y + h, z + uz * uu + nz * nn)
+        def lbox(mat, uu, nn, h, su, sh, sn):
+            c = P(uu, nn, h)
+            ch.box(mat, c[0], c[1], c[2], su, sh, sn, rot=rot)
+        def arch(mat, uu, nn, h0, w, hgt):
+            # Dark arched opening proud of facade plane nn:
+            # rectangle + semicircular head (tri fan).
+            hw = w / 2.0
+            spring = h0 + hgt - hw
+            ch.quad(mat, P(uu - hw, nn, h0), P(uu + hw, nn, h0),
+                    P(uu + hw, nn, spring), P(uu - hw, nn, spring),
+                    normal=(nx, 0, nz))
+            seg = 8
+            for i in range(seg):
+                a0 = math.pi * i / seg
+                a1 = math.pi * (i + 1) / seg
+                ch.tri(mat, P(uu, nn, spring),
+                       P(uu + hw * math.cos(a0), nn,
+                         spring + hw * math.sin(a0)),
+                       P(uu + hw * math.cos(a1), nn,
+                         spring + hw * math.sin(a1)),
+                       normal=(nx, 0, nz))
+        if detail:
+            # Terrace + broad front steps + floodlight uplights.
+            lbox("pavement", 0, 31.0, 0.5, 56.0, 1.0, 10.0)
+            for i in range(3):
+                lbox("trim", 0, 36.5 - i * 1.6, 0.25 + i * 0.3,
+                     30.0 - i * 4.0, 0.5, 1.8)
+            for uu in (-26, -13, 0, 13, 26):
+                lbox("lamp", uu, 33.0, 0.7, 1.6, 0.5, 0.8)
+            # Central pavilion proud of the wall plane, string
+            # courses / cornices, slate mansard roof band.
+            lbox("marble", 0, 25.2, 12.0, 44.0, 24.0, 3.2)
+            for h in (8.6, 16.4, 23.6):
+                lbox("trim", 0, 27.0, h, 45.0, 0.9, 1.2)
+            lbox("wall-slate", 0, 24.6, 25.6, 44.0, 3.2, 4.6)
+            # Arched ground loggia: 5 dark arches + columns.
+            for i, uu in enumerate((-16, -8, 0, 8, 16)):
+                arch("win-dark", uu, 26.95, 0.8, 5.2, 7.6)
+                arch("shop-glass-1", uu, 27.02, 1.1, 3.6, 6.4)
+            for uu in (-20, -12, -4, 4, 12, 20):
+                lbox("trim", uu, 27.1, 4.4, 1.1, 8.0, 0.9)
+            # Upper floors: tall arched windows + statue niches.
+            for uu in range(-18, 19, 6):
+                arch("win-warm", uu, 26.95, 10.2, 2.6, 5.4)
+                arch("win-cool", uu, 26.95, 17.6, 2.4, 4.8)
+            for uu in (-15, -9, -3, 3, 9, 15):
+                lbox("trim", uu, 27.05, 13.2, 1.0, 3.4, 0.7)
+            # Gabled wings: gable triangle + slate slopes +
+            # arched windows, recessed behind central pavilion.
+            for sgn in (-1, 1):
+                cu = sgn * 35.0
+                lbox("marble", cu, 15.4, 10.0, 20.0, 20.0, 3.0)
+                lbox("trim", cu, 17.1, 20.2, 21.0, 0.9, 1.1)
+                ch.tri("marble", P(cu - 10, 17.0, 20.6),
+                       P(cu + 10, 17.0, 20.6), P(cu, 17.0, 27.5),
+                       normal=(nx, 0, nz))
+                for s2 in (-1, 1):
+                    ch.quad("wall-slate",
+                            P(cu + s2 * 10.4, 17.4, 20.4),
+                            P(cu, 17.4, 27.9), P(cu, 6.0, 27.9),
+                            P(cu + s2 * 10.4, 6.0, 20.4))
+                arch("win-dark", cu, 17.05, 15.5, 3.0, 6.0)
+                for du in (-6, 0, 6):
+                    arch("win-warm", cu + du, 17.05, 3.0, 2.4, 5.0)
+                    arch("win-cool", cu + du, 17.05, 10.5, 2.2, 4.2)
+            # Twin slate spires flanking the dome (the real
+            # silhouette): marble tower, corner turrets, steep
+            # pyramidal slate cap, gold finial.
+            for sgn in (-1, 1):
+                tu = sgn * 24.5
+                lbox("marble", tu, 19.0, 17.0, 10.5, 34.0, 10.5)
+                lbox("trim", tu, 19.0, 34.4, 11.6, 1.2, 11.6)
+                for du in (-4.6, 4.6):
+                    for dn in (-4.6, 4.6):
+                        lbox("marble", tu + du, 19.0 + dn, 36.5,
+                             1.7, 5.0, 1.7)
+                        c = P(tu + du, 19.0 + dn, 39.0)
+                        ch.box("wall-slate", c[0], c[1] + 1.6, c[2],
+                               0.1, 0.1, 0.1)
+                apex = P(tu, 19.0, 50.0)
+                corners = [P(tu - 5.9, 13.1, 35.0), P(tu + 5.9, 13.1, 35.0),
+                           P(tu + 5.9, 24.9, 35.0), P(tu - 5.9, 24.9, 35.0)]
+                for i in range(4):
+                    ch.tri("wall-slate", corners[i],
+                           corners[(i + 1) % 4], apex)
+                lbox("gold", tu, 19.0, 51.2, 0.45, 2.6, 0.45)
+                for h in (8.0, 17.0, 26.0):
+                    arch("win-warm", tu, 24.35, h, 2.4, 5.2)
+        # Columned drum + true gold dome (lathe profile, not
+        # stacked cones) + lantern + finial to 87 m.
+        seg = 24 if detail else 14
+        def lathe(profile, mat):
+            for (r0, h0), (r1, h1) in zip(profile, profile[1:]):
+                for s_ in range(seg):
+                    a0 = s_ / seg * 2 * math.pi
+                    a1 = (s_ + 1) / seg * 2 * math.pi
+                    ch.quad(mat,
+                            (x + r0 * math.cos(a0), y + h0,
+                             z + r0 * math.sin(a0)),
+                            (x + r0 * math.cos(a1), y + h0,
+                             z + r0 * math.sin(a1)),
+                            (x + r1 * math.cos(a1), y + h1,
+                             z + r1 * math.sin(a1)),
+                            (x + r1 * math.cos(a0), y + h1,
+                             z + r1 * math.sin(a0)))
+        lathe([(12.6, 23.5), (12.6, 25.5)], "trim")
+        lathe([(11.4, 25.5), (11.4, 39.0)], "marble")
+        if detail:
+            for i in range(16):
+                a = i / 16 * 2 * math.pi
+                px, pz = x + 11.75 * math.cos(a), z + 11.75 * math.sin(a)
+                ch.box("trim", px, y + 32.2, pz, 0.85, 13.0, 0.85)
+                a2 = (i + 0.5) / 16 * 2 * math.pi
+                wx, wz = x + 11.55 * math.cos(a2), z + 11.55 * math.sin(a2)
+                ch.box("win-warm", wx, y + 32.0, wz, 1.7, 8.5, 0.35,
+                       rot=-a2)
+        lathe([(12.3, 39.0), (12.3, 41.0), (11.2, 42.0)], "trim")
+        lathe([(11.2, 42.0), (11.0, 45.0), (10.2, 49.0),
+               (8.8, 53.0), (6.8, 56.8), (4.4, 59.8),
+               (2.4, 61.8), (1.9, 63.0)], "gold")
+        lathe([(2.6, 63.0), (2.6, 64.2)], "trim")
+        lathe([(2.0, 64.2), (2.0, 71.0)], "marble")
+        if detail:
+            for i in range(8):
+                a = i / 8 * 2 * math.pi
+                ch.box("trim", x + 2.25 * math.cos(a), y + 67.6,
+                       z + 2.25 * math.sin(a), 0.4, 6.4, 0.4)
+        lathe([(2.7, 71.0), (2.7, 72.2), (1.9, 73.2),
+               (1.5, 76.0), (0.8, 79.0), (0.35, 81.5)], "gold")
+        ch.box("gold", x, y + 84.2, z, 0.55, 5.6, 0.55)  # finial -> 87 m
         stats["landmarks"]["Connecticut State Capitol"] = 87.0
     pos = landmark("Soldiers and Sailors Memorial Arch")
     if pos:
+        # Real: 35.4 m, twin ROUND brownstone towers (r 3.25),
+        # 9.1 m pointed-arch span, frieze, conical roofs.
         x, z = pos
         ch = chunk_for(x, z)
         y = elev.at(x, z)
-        ch.box("marble", x - 5.5, y + 11, z, 3.2, 22, 3.2)
-        ch.box("marble", x + 5.5, y + 11, z, 3.2, 22, 3.2)
-        if detail:
-            stats["colliders"].append(
-                [round(x - 5.5, 1), round(z, 1), 1.55, round(y + 22, 1)])
-            stats["colliders"].append(
-                [round(x + 5.5, 1), round(z, 1), 1.55, round(y + 22, 1)])
-        ch.box("marble", x, y + 24.5, z, 15.5, 5.0, 3.6)
-        ch.box("gold", x, y + 28.2, z, 4.0, 2.4, 2.0)
-        stats["landmarks"]["Soldiers and Sailors Memorial Arch"] = 29.4
+        seg = 14 if detail else 10
+        for sgn in (-1, 1):
+            tx = x + sgn * 6.2
+            for (r0, h0, r1, h1, mat) in [
+                    (3.6, 0, 3.4, 3, "wall-brick"), (3.25, 3, 3.25, 24, "wall-brick"),
+                    (3.6, 24, 3.6, 25.5, "trim"), (3.5, 25.5, 0.4, 34.0, "wall-slate")]:
+                for i in range(seg):
+                    a0, a1 = i/seg*2*math.pi, (i+1)/seg*2*math.pi
+                    ch.quad(mat, (tx+r0*math.cos(a0), y+h0, z+r0*math.sin(a0)),
+                            (tx+r0*math.cos(a1), y+h0, z+r0*math.sin(a1)),
+                            (tx+r1*math.cos(a1), y+h1, z+r1*math.sin(a1)),
+                            (tx+r1*math.cos(a0), y+h1, z+r1*math.sin(a0)))
+            ch.box("gold", tx, y + 34.7, z, 0.5, 1.6, 0.5)
+            if detail:
+                stats["colliders"].append([round(tx,1), round(z,1), 3.3, round(y+26,1)])
+        # Arch band between towers with real opening below 12 m.
+        ch.box("wall-brick", x, y + 15.5, z, 12.6, 7.0, 3.4)
+        ch.box("trim", x, y + 19.4, z, 13.2, 0.9, 3.9)
+        ch.box("trim", x, y + 11.8, z, 13.2, 0.9, 3.9)
+        stats["landmarks"]["Soldiers and Sailors Memorial Arch"] = 35.4
     pos = landmark("Old State House")
     if pos:
         x, z = pos
         ch = chunk_for(x, z)
         y = elev.at(x, z)
-        ch.box("marble", x, y + 17, z, 5.0, 6.0, 5.0)
+        ch.box("wall-white", x, y + 12.5, z, 5.0, 5.0, 5.0)  # seated on ~10 m roof
         for i, r in enumerate([3.4, 2.4, 1.3]):
             cy = y + 20 + i * 2.4
             seg = 10
@@ -2707,22 +2879,35 @@ def build_chunks(data, elev, lod=0, stats=None, extra_cells=None,
         stats["landmarks"]["Old State House cupola"] = 27.2
     pos = landmark("Colt Armory")
     if pos:
-        # Colt's blue onion dome with gold stars (silhouette only).
+        # Colt blue onion dome: white column ring on roof,
+        # bulged onion profile, gold ball. Deep blue via
+        # wall-glass; gold star speckle boxes.
         x, z = pos
         ch = chunk_for(x, z)
-        y = elev.at(x, z)
-        ch.box("wall-brick", x, y + 16, z, 7.0, 8.0, 7.0)
-        for i, r in enumerate([4.6, 3.6, 2.0, 0.8]):
-            cy = y + 20 + i * 2.6
-            seg = 12 if detail else 8
-            for s in range(seg):
-                a0, a1 = s / seg * 2 * math.pi, (s + 1) / seg * 2 * math.pi
-                ch.quad("wall-slate" if i < 3 else "gold",
-                        (x + r * math.cos(a0), cy, z + r * math.sin(a0)),
-                        (x + r * math.cos(a1), cy, z + r * math.sin(a1)),
-                        (x + r * 0.72 * math.cos(a1), cy + 2.6, z + r * 0.72 * math.sin(a1)),
-                        (x + r * 0.72 * math.cos(a0), cy + 2.6, z + r * 0.72 * math.sin(a0)))
-        stats["landmarks"]["Colt Armory dome"] = 30.4
+        y = elev.at(x, z) + 18.0
+        seg = 16 if detail else 10
+        ch.box("wall-brick", x, y - 2.0, z, 11.0, 4.0, 11.0)
+        if detail:
+            for i in range(10):
+                a = i / 10 * 2 * math.pi
+                ch.box("wall-white", x + 5.2*math.cos(a), y + 1.8,
+                       z + 5.2*math.sin(a), 0.55, 3.6, 0.55)
+        prof = [(5.6,3.6),(5.9,5.2),(5.4,7.4),(4.0,9.8),(2.2,11.8),(0.9,13.2)]
+        for (r0,h0),(r1,h1) in zip(prof, prof[1:]):
+            for i in range(seg):
+                a0,a1 = i/seg*2*math.pi,(i+1)/seg*2*math.pi
+                ch.quad("wall-glass",(x+r0*math.cos(a0),y+h0,z+r0*math.sin(a0)),
+                        (x+r0*math.cos(a1),y+h0,z+r0*math.sin(a1)),
+                        (x+r1*math.cos(a1),y+h1,z+r1*math.sin(a1)),
+                        (x+r1*math.cos(a0),y+h1,z+r1*math.sin(a0)))
+        if detail:
+            for i in range(14):
+                a = i * 2.39996; hh = 5.0 + (i % 5) * 1.5
+                rr = 5.9 - (hh - 5.0) * 0.42
+                ch.box("gold", x + rr*math.cos(a), y + hh, z + rr*math.sin(a),
+                       0.42, 0.42, 0.42)
+        ch.box("gold", x, y + 14.2, z, 1.1, 1.6, 1.1)
+        stats["landmarks"]["Colt Armory dome"] = 34.0
 
     # Real-name signs (Wave 4): fascia + blade text signs at
     # OSM POI locations facing the nearest street, and green
