@@ -206,7 +206,7 @@ OVERRIDES = {
     # catalog, or refresh-pristine cannot replace a stale Store
     # bundle. Republishing stamps catalog == these values.
     "store": {"permissions": ["cli.exec"], "sign": True,
-              "version": "1.2.0", "build": 11},
+              "version": "1.3.0", "build": 12},
 }
 
 

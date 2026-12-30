@@ -85,6 +85,9 @@ export const ICON_ORIGIN_URL = "https://store.sevynos.org/catalog.json";
 export const PRISTINE_DIR = "/usr/share/sevyn/pristine";
 
 export type CatalogSignature = "trusted" | "self-signed" | "none";
+export const SHELL_SLOTS = ["dock","top-bar","launcher","control-center","notification-center","desktop-widget"] as const;
+export type ShellSlot = (typeof SHELL_SLOTS)[number];
+export const SHELL_SLOT_LABELS: Record<ShellSlot,string> = {dock:"Dock","top-bar":"Top Bar",launcher:"Launcher","control-center":"Control Center","notification-center":"Notification Center","desktop-widget":"Desktop Widgets"};
 
 export interface CatalogApp {
   id: string;
@@ -104,6 +107,8 @@ export interface CatalogApp {
   publisherName: string;
   sizeBytes: number;
   publishedAt: string;
+  kind: "app" | "shell-component";
+  slot: ShellSlot | null;
 }
 
 export interface Catalog {
@@ -169,6 +174,9 @@ export function parseCatalog(text: string): CatalogResult {
     const bundle = asString(entry.bundle);
     const permissions = asStringArray(entry.permissions);
     const signature = asString(entry.signature);
+    const kind = entry.kind === undefined ? "app" : asString(entry.kind);
+    const slotRaw = entry.slot === undefined ? null : asString(entry.slot);
+    const slot = slotRaw !== null && (SHELL_SLOTS as readonly string[]).includes(slotRaw) ? (slotRaw as ShellSlot) : null;
     if (
       id === null ||
       id === "" ||
@@ -182,7 +190,10 @@ export function parseCatalog(text: string): CatalogResult {
       icon === null ||
       bundle === null ||
       permissions === null ||
-      (signature !== "trusted" && signature !== "self-signed" && signature !== "none")
+      (signature !== "trusted" && signature !== "self-signed" && signature !== "none") ||
+      (kind !== "app" && kind !== "shell-component") ||
+      (kind === "shell-component" && slot === null) ||
+      (kind === "app" && slotRaw !== null)
     ) {
       return { ok: false, error: "the store catalog has a bad app entry" };
     }
@@ -192,7 +203,7 @@ export function parseCatalog(text: string): CatalogResult {
       version,
       build,
       description,
-      category,
+      category: kind === "shell-component" ? "Shell Components" : category,
       icon,
       permissions,
       signature,
@@ -207,6 +218,8 @@ export function parseCatalog(text: string): CatalogResult {
       sizeBytes:
         typeof entry.sizeBytes === "number" && entry.sizeBytes >= 0 ? entry.sizeBytes : 0,
       publishedAt: asString(entry.publishedAt) ?? "",
+      kind: kind as "app" | "shell-component",
+      slot,
     });
   }
   return { ok: true, catalog: { version: parsed.version, updated, apps } };
@@ -412,7 +425,7 @@ function readInstalled(): Map<string, SevynAppInfo> {
   }
 }
 
-type Tab = "featured" | "browse" | "web";
+type Tab = "featured" | "browse" | "web" | "shell";
 
 const CATEGORY_ALL = "All";
 const CATEGORY_INSTALLED = "Installed";
@@ -437,18 +450,21 @@ export function Store(): React.ReactElement {
   const [tab, setTab] = React.useState<Tab>("featured");
   const [query, setQuery] = React.useState<string>("");
   const [category, setCategory] = React.useState<string>(CATEGORY_ALL);
+  const [slotFilter, setSlotFilter] = React.useState<string>("all");
   const [sort, setSort] = React.useState<string>("featured");
   const [catalogSource, setCatalogSource] = React.useState<string>(CATALOG_URL);
   const [selected, setSelected] = React.useState<CatalogApp | null>(null);
   const [installDialog, setInstallDialog] = React.useState<{
     path: string;
     info: VerifyInfo;
+    app: CatalogApp | null;
   } | null>(null);
   // Catalog apps and web apps share the uninstall confirm: both
   // are just an id + name to `sevyn app uninstall`.
   const [uninstallDialog, setUninstallDialog] = React.useState<{
     id: string;
     name: string;
+    slot?: ShellSlot | null;
   } | null>(null);
   // Curated web apps from sevyn-webd (see parsePwaCatalogReply):
   // null until the first fetch lands; an error keeps the honest
@@ -591,7 +607,7 @@ export function Store(): React.ReactElement {
       setError(result.error);
       return;
     }
-    setInstallDialog({ path, info: result });
+    setInstallDialog({ path, info: result, app });
   }
 
   // Download (the catalog-bundle path): resolve the catalog bundle
@@ -616,7 +632,7 @@ export function Store(): React.ReactElement {
         return;
       }
       setStatus(null);
-      setInstallDialog({ path: result.path, info: result.info });
+      setInstallDialog({ path: result.path, info: result.info, app });
     } catch (e) {
       if (!mountedRef.current) return;
       setStatus(null);
@@ -669,14 +685,21 @@ export function Store(): React.ReactElement {
 
   function confirmInstall(): void {
     if (!installDialog) return;
-    const { path, info } = installDialog;
+    const { path, info, app } = installDialog;
     const result = installBundle(runCli, path, info.id);
     setInstallDialog(null);
     if (!result.ok) {
       setError(result.error);
       return;
     }
-    setStatus("Installed " + info.name);
+    if (app !== null && app.kind === "shell-component" && app.slot !== null) {
+      const en = runCli("sevyn shell component enable " + app.slot + " " + quoteCliArg(info.id));
+      if (en.code !== 0) {
+        setError("Installed " + info.name + ", but enabling failed — stock " + SHELL_SLOT_LABELS[app.slot] + " kept. " + en.out.trim());
+      } else {
+        setStatus("Installed and enabled " + info.name + " (" + SHELL_SLOT_LABELS[app.slot] + "). Stock fallback stays if it fails to launch.");
+      }
+    } else setStatus("Installed " + info.name);
     Sevyn.log("STORE installed " + info.id);
     refreshInstalled();
   }
@@ -686,6 +709,7 @@ export function Store(): React.ReactElement {
     const app = uninstallDialog;
     setUninstallDialog(null);
     setError(null);
+    if (app.slot) runCli("sevyn shell component disable " + app.slot);
     const { code, out } = runCli("sevyn app uninstall " + app.id);
     if (code !== 0) {
       const detail = out.trim();
@@ -755,7 +779,7 @@ export function Store(): React.ReactElement {
   const categories = React.useMemo(() => {
     if (!catalog) return [CATEGORY_ALL];
     const seen = new Set<string>();
-    for (const app of catalog.apps) seen.add(app.category);
+    for (const app of catalog.apps) if (app.kind === "app") seen.add(app.category);
     return [CATEGORY_ALL, CATEGORY_INSTALLED, ...[...seen].sort()];
   }, [catalog]);
 
@@ -764,6 +788,10 @@ export function Store(): React.ReactElement {
     const q = query.trim().toLowerCase();
     return catalog.apps
       .filter((app) => {
+        if (tab === "shell") {
+          if (app.kind !== "shell-component") return false;
+          if (slotFilter !== "all" && app.slot !== slotFilter) return false;
+        } else if (app.kind === "shell-component") return false;
         if (tab === "featured" && !app.featured) return false;
         if (tab === "browse" && category === CATEGORY_INSTALLED && !installed.has(app.id))
           return false;
@@ -793,7 +821,7 @@ export function Store(): React.ReactElement {
         if (sort === "recent") return b.publishedAt.localeCompare(a.publishedAt);
         return Number(b.featured) - Number(a.featured) || a.name.localeCompare(b.name);
       });
-  }, [catalog, tab, category, query, installed, sort]);
+  }, [catalog, tab, category, query, installed, sort, slotFilter]);
 
   function signatureBadge(app: CatalogApp): React.ReactElement {
     if (isVerifiedDeveloper(app)) {
@@ -1367,7 +1395,7 @@ export function Store(): React.ReactElement {
               <Pressable
                 onPress={() => {
                   setError(null);
-                  setUninstallDialog(app);
+                  setUninstallDialog({ id: app.id, name: app.name, slot: app.slot });
                 }}
                 style={{
                   backgroundColor: colors.hover,
@@ -1498,6 +1526,7 @@ export function Store(): React.ReactElement {
               ["featured", "Featured"],
               ["browse", "Browse"],
               ["web", "Web apps"],
+              ["shell", "Shell Components"],
             ] as [Tab, string][]
           ).map(([value, label], i) => (
             <Pressable
@@ -1604,6 +1633,19 @@ export function Store(): React.ReactElement {
           ))}
         </View>
       ) : null}
+      {selected === null && tab === "shell" ? (
+        <View>
+          <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 }}>
+            Signed shell components replace the dock, top bar, launcher, control center, notification center, or desktop widgets. The lock screen is never replaceable. Stock fallback returns if a component fails.
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 12 }}>
+            {[["all","All"],...SHELL_SLOTS.map((sl)=>[sl,SHELL_SLOT_LABELS[sl]] as [string,string])].map(([value,label])=>(
+              <Pressable key={value} onPress={()=>setSlotFilter(value)} style={{backgroundColor:slotFilter===value?accentFill:colors.hover,borderRadius:16,height:32,paddingLeft:12,paddingRight:12,justifyContent:"center",alignItems:"center",marginRight:8,marginBottom:8}}>
+                <Text style={{...typeStyle("body"),fontWeight:"bold",color:slotFilter===value?accentOnFill:colors.textPrimary}}>{label}</Text>
+              </Pressable>))}
+          </View>
+        </View>
+      ) : null}
       {selected === null && tab === "web" ? (
         webAppsSection()
       ) : selected !== null && catalog !== null ? (
@@ -1671,7 +1713,9 @@ export function Store(): React.ReactElement {
               style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 16 }}
             >
               {query.trim() === ""
-                ? "Nothing here yet."
+                ? tab === "shell"
+                  ? "No shell components published yet — build your own with sevyn shell component create."
+                  : "Nothing here yet."
                 : "No apps match “" + query.trim() + "”."}
             </Text>
           ) : null}
