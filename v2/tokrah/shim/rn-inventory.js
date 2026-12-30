@@ -5,6 +5,11 @@
 //   partial           — works for named subset; limits stated, P1-P3 owns rest
 //   loud-unsupported  — no real implementation; calls must fail loudly
 //                       (ERR_SEVYNOS_UNSUPPORTED), never silent success
+// HONESTY CORRECTION (2026-12-30, Kevon): "real" here means
+// classified + probe-tested, NOT full behavior parity. Behavior-
+// parity audit (v2/app-build/RN-GAP-AUDIT-20261230.md): RN 14 real /
+// 78 partial / 6 loud, turbo 16/26/21, Expo 4/30/5. Do not quote
+// 98/0 as full RN support.
 // Unclassified = CI failure (test-rn-inventory.js) and, for turbo
 // modules, getEnforcing throws / get returns null at runtime.
 // Identical copies: v2/app-build/stubs/ + v2/tokrah/shim/ (parity-tested).
@@ -112,7 +117,8 @@ const RN_EXPORTS = {
   },
   FlatList: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "VirtualizedList model: windowed, stickyHeaderIndices overlay, viewability pairs, separators highlight/updateProps, CellRendererComponent, batching; no native cell recycling (that is LegendList), Fabric-mode vendored path sticky unproven GF65",
   },
   I18nManager: {
     status: "real",

@@ -196,6 +196,17 @@ function useListScroll(props, options) {
       mountedEnd: -1,
       batchTimer: null,
       sizeUpdateQueued: false,
+      // Separate-models completion (2026-12-30): LegendList
+      // recycling pool (slot keys reused per item type so host
+      // views are rebound, not remounted), separator highlight
+      // state, per-pair viewability, sticky header tracking.
+      recycleSlots: new Map(), // cellKey -> slotKey
+      recycleFree: new Map(), // type -> [slotKey]
+      recycleCounter: 0,
+      highlighted: new Set(),
+      separatorProps: new Map(),
+      viewablePairs: new Map(), // pairIndex -> {viewable,pending}
+      stickyCellKey: null,
     };
   }
   const state = stateRef.current;
@@ -217,29 +228,6 @@ function useListScroll(props, options) {
     state.warned.add(name);
     if (typeof console !== "undefined" && console.warn) console.warn(message);
   };
-  if (props && props.recycleItems)
-    warnOnce(
-      "recycleItems",
-      "[sevyn list] recycleItems: host has no recycling cells; " +
-        "windowed mount/unmount is used instead",
-    );
-  if (
-    props &&
-    ((Array.isArray(props.stickyHeaderIndices) && props.stickyHeaderIndices.length > 0) ||
-      props.stickySectionHeadersEnabled)
-  )
-    warnOnce("sticky", "[sevyn list] sticky headers are not implemented on SevynOS yet");
-  if (
-    mvcp &&
-    typeof mvcp === "object" &&
-    isFiniteNumber(mvcp.minIndexForVisible) &&
-    mvcp.minIndexForVisible > 0
-  )
-    warnOnce(
-      "minIndexForVisible",
-      "[sevyn list] maintainVisibleContentPosition.minIndexForVisible " +
-        "is ignored; pinning follows the autoscroll threshold",
-    );
 
   // ---- metrics -------------------------------------------------
   // Reconciler instances carry live content size + offset; Fabric
@@ -558,30 +546,30 @@ function useListScroll(props, options) {
   };
 
   // ---- viewability ---------------------------------------------
-  const viewability = () => {
+  const viewabilityPairs = () => {
     const pairs = props && props.viewabilityConfigCallbackPairs;
-    if (Array.isArray(pairs) && pairs.length > 0) {
-      if (pairs.length > 1)
-        warnOnce(
-          "viewabilityPairs",
-          "[sevyn list] only the first viewabilityConfigCallbackPair is honoured",
-        );
-      return {
-        config: pairs[0].viewabilityConfig || {},
-        callback: pairs[0].onViewableItemsChanged,
-      };
-    }
-    return {
-      config: (props && props.viewabilityConfig) || {},
-      callback: props && props.onViewableItemsChanged,
-    };
+    if (Array.isArray(pairs) && pairs.length > 0)
+      return pairs.map((pair) => ({
+        config: (pair && pair.viewabilityConfig) || {},
+        callback: pair && pair.onViewableItemsChanged,
+      }));
+    return [
+      {
+        config: (props && props.viewabilityConfig) || {},
+        callback: props && props.onViewableItemsChanged,
+      },
+    ];
   };
-  const checkViewability = () => {
-    const { config, callback } = viewability();
+  const checkViewabilityPair = (pairIndex, config, callback) => {
     if (typeof callback !== "function") return;
     if (config.waitForInteraction && !state.interacted) return;
     const viewport = state.metrics.layout;
     if (viewport <= 0) return;
+    let pairState = state.viewablePairs.get(pairIndex);
+    if (!pairState) {
+      pairState = { viewable: new Map(), pending: new Map() };
+      state.viewablePairs.set(pairIndex, pairState);
+    }
     const offset = state.metrics.offset;
     const layout = computeLayout();
     const list = cells();
@@ -618,42 +606,46 @@ function useListScroll(props, options) {
         ? config.minimumViewTime
         : 0;
     const changed = [];
-    // Leaving: report immediately, cancel any pending entry.
-    for (const [key, entry] of state.viewable) {
+    for (const [key, entry] of pairState.viewable) {
       if (!nowViewable.has(key)) {
         changed.push(Object.assign({}, entry, { isViewable: false }));
-        state.viewable.delete(key);
+        pairState.viewable.delete(key);
       }
     }
-    for (const [key, pending] of state.pendingViewable) {
+    for (const [key, pending] of pairState.pending) {
       if (!nowViewable.has(key)) {
         if (typeof clearTimeout === "function") clearTimeout(pending.timer);
-        state.pendingViewable.delete(key);
+        pairState.pending.delete(key);
       }
     }
-    // Entering: immediate, or after minimumViewTime on screen.
     for (const [key, entry] of nowViewable) {
-      if (state.viewable.has(key) || state.pendingViewable.has(key)) continue;
+      if (pairState.viewable.has(key) || pairState.pending.has(key)) continue;
       if (minimumViewTime > 0 && typeof setTimeout === "function") {
         const timer = setTimeout(() => {
-          state.pendingViewable.delete(key);
-          state.viewable.set(key, entry);
+          pairState.pending.delete(key);
+          pairState.viewable.set(key, entry);
           callback({
-            viewableItems: Array.from(state.viewable.values()),
+            viewableItems: Array.from(pairState.viewable.values()),
             changed: [entry],
           });
         }, minimumViewTime);
-        state.pendingViewable.set(key, { entry, timer });
+        if (timer && typeof timer.unref === "function") timer.unref();
+        pairState.pending.set(key, { entry, timer });
       } else {
-        state.viewable.set(key, entry);
+        pairState.viewable.set(key, entry);
         changed.push(entry);
       }
     }
     if (changed.length > 0)
       callback({
-        viewableItems: Array.from(state.viewable.values()),
+        viewableItems: Array.from(pairState.viewable.values()),
         changed,
       });
+  };
+  const checkViewability = () => {
+    viewabilityPairs().forEach((pair, i) =>
+      checkViewabilityPair(i, pair.config, pair.callback),
+    );
   };
 
   // Recompute the window after metrics/size changes; tick a
@@ -832,6 +824,18 @@ function useListScroll(props, options) {
     getNativeScrollRef: () => state.node,
     getScrollResponder: () => state.node,
     getScrollableNode: () => state.node,
+    getState: () => ({
+      start: state.windowStart,
+      end: state.windowEnd,
+      startBuffered: state.windowStart,
+      endBuffered: state.windowEnd,
+      totalLength: state.windowTotal,
+      scroll: state.metrics.offset,
+      scrollLength: state.metrics.layout,
+      contentLength: state.metrics.content,
+      isAtEnd: state.metrics.content > 0 && distanceFromBottom() <= nearBottomThreshold(),
+      isAtStart: state.metrics.offset <= 0,
+    }),
   };
   if (typeof opts.extraHandle === "function")
     Object.assign(handle, opts.extraHandle(handle));
@@ -1018,6 +1022,7 @@ function useListScroll(props, options) {
       }
       state.interacted = true;
       maybeWindowUpdate();
+      if (stickyCellIndices().length) requestRender();
       if (props && typeof props.onScroll === "function") props.onScroll(event);
       maybeEndReached();
       maybeStartReached();
@@ -1074,6 +1079,104 @@ function useListScroll(props, options) {
     },
   };
 
+  // ---- sticky headers ------------------------------------------
+  // FlatList stickyHeaderIndices (data indices) and SectionList
+  // stickySectionHeadersEnabled (header cells). The component
+  // renders the active sticky cell again as an absolute overlay
+  // sibling outside the ScrollView (host has no position:sticky;
+  // an absolute child inside a ScrollView scrolls away), pushed
+  // off by the next sticky cell approaching. In-flow copy keeps
+  // its height so content size never changes.
+  const stickyCellIndices = () => {
+    const list = cells();
+    const out = [];
+    if (props && Array.isArray(props.stickyHeaderIndices)) {
+      for (const dataIndex of props.stickyHeaderIndices) {
+        const ci = cellIndexForDataIndex(dataIndex);
+        if (ci >= 0) out.push(ci);
+      }
+    }
+    if (props && props.stickySectionHeadersEnabled) {
+      list.forEach((cell, i) => {
+        if (cell.kind === "header") out.push(i);
+      });
+    }
+    return out.sort((a, b) => a - b);
+  };
+  const computeSticky = () => {
+    const indices = stickyCellIndices();
+    if (!indices.length || state.metrics.layout <= 0) return null;
+    const layout = computeLayout();
+    const offset = state.metrics.offset - state.headerSize;
+    let active = -1;
+    for (const ci of indices) {
+      if (layout.offsets[ci] <= offset) active = ci;
+      else break;
+    }
+    if (active < 0) return null;
+    const size = layout.sizes[active];
+    let translate = 0;
+    const next = indices.find((ci) => ci > active);
+    if (next != null) {
+      const gap = layout.offsets[next] - offset;
+      if (gap < size) translate = gap - size; // push-off
+    }
+    return { cellIndex: active, cell: cells()[active], size, translate };
+  };
+
+  // ---- LegendList recycling pool -------------------------------
+  // recycleItems: cells leaving the window return their slot key
+  // to a per-type pool; entering cells reuse a slot, so React
+  // rebinds the same host view to the new item instead of
+  // unmount/mount (LegendList's model; FlatList does not do this).
+  const recycleEnabled = () =>
+    opts.model === "legend" && !(props && props.recycleItems === false);
+  const cellType = (cell) => {
+    if (props && typeof props.getItemType === "function" && cell.entries.length)
+      return String(props.getItemType(cell.entries[0].item, cell.entries[0].index));
+    return cell.kind || "item";
+  };
+  const beginRecyclePass = (windowCells) => {
+    if (!recycleEnabled()) return;
+    const live = new Set(windowCells.map((c) => c.key));
+    for (const [key, slot] of Array.from(state.recycleSlots)) {
+      if (!live.has(key)) {
+        state.recycleSlots.delete(key);
+        const type = slot.type;
+        if (!state.recycleFree.has(type)) state.recycleFree.set(type, []);
+        state.recycleFree.get(type).push(slot.key);
+      }
+    }
+  };
+  const recycleKeyFor = (cell) => {
+    if (!recycleEnabled()) return cell.key;
+    const existing = state.recycleSlots.get(cell.key);
+    if (existing) return existing.key;
+    const type = cellType(cell);
+    const free = state.recycleFree.get(type);
+    const key =
+      free && free.length ? free.pop() : "recycle-" + type + "-" + state.recycleCounter++;
+    state.recycleSlots.set(cell.key, { key, type });
+    return key;
+  };
+
+  // ---- separators (RN highlight/updateProps semantics) ---------
+  const separatorsFor = (cell) => ({
+    highlight: () => {
+      if (!state.highlighted.has(cell.key)) {
+        state.highlighted.add(cell.key);
+        requestRender();
+      }
+    },
+    unhighlight: () => {
+      if (state.highlighted.delete(cell.key)) requestRender();
+    },
+    updateProps: (select, newProps) => {
+      state.separatorProps.set(cell.key + ":" + select, newProps || {});
+      requestRender();
+    },
+  });
+
   const win = computeWindow();
   state.windowStart = win.start;
   state.windowEnd = win.end;
@@ -1083,6 +1186,14 @@ function useListScroll(props, options) {
     handle,
     handlers,
     window: win,
+    sticky: computeSticky(),
+    beginRecyclePass,
+    recycleKeyFor,
+    separatorsFor,
+    isHighlighted: (cell) => state.highlighted.has(cell.key),
+    separatorPropsFor: (cell, select) =>
+      state.separatorProps.get(cell.key + ":" + select) || {},
+    metrics: state.metrics,
     // Callback ref for the inner ScrollView.
     scrollRef(node) {
       state.node = node || null;
@@ -1215,6 +1326,31 @@ function listScrollViewProps(props, scroll) {
     refreshControl: props && props.refreshControl,
     showsHorizontalScrollIndicator: props && props.showsHorizontalScrollIndicator,
     showsVerticalScrollIndicator: props && props.showsVerticalScrollIndicator,
+    pagingEnabled: props && props.pagingEnabled,
+    snapToInterval: props && props.snapToInterval,
+    snapToOffsets: props && props.snapToOffsets,
+    snapToAlignment: props && props.snapToAlignment,
+    snapToStart: props && props.snapToStart,
+    snapToEnd: props && props.snapToEnd,
+    decelerationRate: props && props.decelerationRate,
+    disableIntervalMomentum: props && props.disableIntervalMomentum,
+    keyboardShouldPersistTaps: props && props.keyboardShouldPersistTaps,
+    keyboardDismissMode: props && props.keyboardDismissMode,
+    scrollEnabled: props && props.scrollEnabled,
+    bounces: props && props.bounces,
+    alwaysBounceVertical: props && props.alwaysBounceVertical,
+    alwaysBounceHorizontal: props && props.alwaysBounceHorizontal,
+    overScrollMode: props && props.overScrollMode,
+    nestedScrollEnabled: props && props.nestedScrollEnabled,
+    removeClippedSubviews: props && props.removeClippedSubviews,
+    directionalLockEnabled: props && props.directionalLockEnabled,
+    contentInset: props && props.contentInset,
+    contentInsetAdjustmentBehavior: props && props.contentInsetAdjustmentBehavior,
+    automaticallyAdjustContentInsets: props && props.automaticallyAdjustContentInsets,
+    indicatorStyle: props && props.indicatorStyle,
+    scrollIndicatorInsets: props && props.scrollIndicatorInsets,
+    testID: props && props.testID,
+    onScrollEndDrag: props && props.onScrollEndDrag,
   };
 }
 
@@ -1365,10 +1501,26 @@ function separatorElement(props, scroll, cell) {
     cell.entries && cell.entries.length
       ? cell.entries[cell.entries.length - 1].item
       : undefined;
+  const trailing = cell.entries && cell.entries.length ? undefined : undefined;
   const element =
     typeof comp === "object" && comp.$$typeof != null
       ? comp
-      : React.createElement(comp, { leadingItem: leading });
+      : React.createElement(
+          comp,
+          Object.assign(
+            {
+              leadingItem: leading,
+              trailingItem: trailing,
+              highlighted:
+                typeof scroll.isHighlighted === "function"
+                  ? scroll.isHighlighted(cell)
+                  : false,
+            },
+            typeof scroll.separatorPropsFor === "function"
+              ? scroll.separatorPropsFor(cell, "leading")
+              : {},
+          ),
+        );
   return React.createElement(
     React.Fragment,
     { key: "sep-" + cell.key },
@@ -1389,7 +1541,45 @@ function headerElement(props, scroll) {
   );
 }
 
+// Wrap a list ScrollView with its sticky overlay: wrapper View
+// (flex:1, relative) + ScrollView + absolute overlay copy of the
+// active sticky cell at the top, translated for push-off. No
+// sticky active -> bare ScrollView (unchanged tree for lists
+// that never asked).
+function withStickyOverlay(
+  scroll,
+  scrollViewElement,
+  renderStickyCell,
+  ViewType,
+  horizontal,
+) {
+  const sticky = scroll && scroll.sticky;
+  if (!sticky || horizontal) return scrollViewElement;
+  const overlay = React.createElement(
+    ViewType,
+    {
+      key: "__sevyn_sticky_overlay",
+      style: {
+        position: "absolute",
+        top: sticky.translate,
+        left: 0,
+        right: 0,
+        zIndex: 10,
+      },
+      pointerEvents: "box-none",
+    },
+    renderStickyCell(sticky.cell),
+  );
+  return React.createElement(
+    ViewType,
+    { style: { flex: 1, position: "relative" } },
+    scrollViewElement,
+    overlay,
+  );
+}
+
 module.exports = {
+  withStickyOverlay,
   useListScroll,
   listScrollViewProps,
   renderComponentProp,

@@ -50,17 +50,26 @@ const {
   renderWindowedCells,
   separatorElement,
   headerElement,
+  withStickyOverlay,
 } = require("./list-scroll.js");
 
 function renderLegendList(props, ref) {
   const data = (props && props.data) || [];
   const renderItem = props && props.renderItem;
-  const keyExtractor = (props && props.keyExtractor) || ((item, i) => String(i));
+  const keyExtractor =
+    (props && props.keyExtractor) ||
+    ((item, i) =>
+      item != null && item.key != null
+        ? String(item.key)
+        : item != null && item.id != null
+          ? String(item.id)
+          : String(i));
   const inverted = !!(props && props.inverted);
   const keys = data.map((item, index) => String(keyExtractor(item, index)));
   const { cells, numColumns } = buildDataCells(props, data, keys);
 
   const scroll = useListScroll(props, {
+    model: "legend",
     ref: ref || (props && props.ref),
     dataLength: data.length,
     keys,
@@ -89,7 +98,7 @@ function renderLegendList(props, ref) {
           React.createElement(
             React.Fragment,
             { key: keys[index] },
-            renderItem({ item, index, separators: {} }),
+            renderItem({ item, index, separators: scroll.separatorsFor(cell) }),
           ),
         ),
       );
@@ -97,14 +106,15 @@ function renderLegendList(props, ref) {
     const { item, index } = cell.entries[0];
     return React.createElement(
       React.Fragment,
-      { key: cell.key },
+      { key: scroll.recycleKeyFor(cell) },
       withItemLayout(
-        renderItem({ item, index, separators: {} }),
+        renderItem({ item, index, separators: scroll.separatorsFor(cell) }),
         scroll.itemLayoutHandler([index], cell.key),
       ),
     );
   };
 
+  scroll.beginRecyclePass(cells.slice(scroll.window.start, scroll.window.end));
   const items = renderWindowedCells(
     scroll,
     cells,
@@ -134,13 +144,19 @@ function renderLegendList(props, ref) {
 
   // Inverted lists flip header/footer visually (RN renders the
   // header at the bottom); reversed rendering swaps them to match.
-  return React.createElement(
-    ScrollView,
-    listScrollViewProps(props, scroll),
-    inverted ? footer : header,
-    items,
-    empty,
-    inverted ? header : footer,
+  return withStickyOverlay(
+    scroll,
+    React.createElement(
+      ScrollView,
+      listScrollViewProps(props, scroll),
+      inverted ? footer : header,
+      items,
+      empty,
+      inverted ? header : footer,
+    ),
+    renderCell,
+    View,
+    !!(props && props.horizontal),
   );
 }
 
