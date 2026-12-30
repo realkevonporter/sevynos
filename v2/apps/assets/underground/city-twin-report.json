@@ -1,5 +1,5 @@
 {
- "acUnits": 2277,
+ "acUnits": 2279,
  "attribution": "\u00a9 OpenStreetMap contributors \u2014 map data licensed under the Open Database Licence (ODbL) 1.0. Elevation: USGS NED 10m bare-earth DEM (public domain) via OpenTopoData.",
  "bladeSigns": 534,
  "bladeTextSigns": 44,
@@ -69,17 +69,17 @@
   "yes:midrise": 67,
   "yes:tower": 8
  },
- "fireEscapes": 102,
+ "fireEscapes": 104,
  "goldMarkers": 0,
  "guideSigns": 57,
  "guideSignsSkipped": 0,
  "landmarkHeightsM": {
   "City Place I": 164.0,
-  "Colt Armory dome": 30.4,
+  "Colt Armory dome": 34.0,
   "Connecticut State Capitol": 87.0,
   "Old State House cupola": 27.2,
   "PeoplesBank Arena": 29.5,
-  "Soldiers and Sailors Memorial Arch": 29.4,
+  "Soldiers and Sailors Memorial Arch": 35.4,
   "Travelers Tower": 161.0
  },
  "license": "https://opendatacommons.org/licenses/odbl/1-0/",
@@ -92,22 +92,22 @@
  },
  "lods": {
   "lod0": {
-   "bytes": 67873616,
+   "bytes": 70965116,
    "cells": 132,
-   "tris": 743614,
-   "verts": 1506119
+   "tris": 859651,
+   "verts": 1576724
   },
   "lod1": {
-   "bytes": 10250188,
+   "bytes": 13103820,
    "cells": 132,
-   "tris": 102585,
-   "verts": 186062
+   "tris": 215634,
+   "verts": 251033
   }
  },
  "manholes": 1067,
  "neonSigns": 2242,
  "parkPaths": 65,
- "rooftopProps": 649,
+ "rooftopProps": 647,
  "rooftopSigns": 33,
  "signAtlasBytes": 524909,
  "signAtlasCells": 66,
@@ -129,5 +129,5 @@
  "streetProps": 859,
  "streetTrees": 753,
  "trees": 1967,
- "windows": 89591
+ "windows": 89611
 }
