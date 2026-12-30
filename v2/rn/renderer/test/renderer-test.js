@@ -2435,9 +2435,15 @@ check("press: pointer modifiers reach onPress as nativeEvent flags", () => {
         metaKey: false,
         altKey: false,
         // A pointer press carries its position (gap unit 14): the
-        // press was driven at the rect's corner + 2.
+        // press was driven at the rect's corner + 2. Wave A adds
+        // the RN target/location/page fields.
         x: rowA.x + 2,
         y: rowA.y + 2,
+        target: rowA.nodeId,
+        locationX: 2,
+        locationY: 2,
+        pageX: rowA.x + 2,
+        pageY: rowA.y + 2,
       },
     ],
   ]);
@@ -2457,6 +2463,11 @@ check("press: pointer modifiers reach onPress as nativeEvent flags", () => {
       altKey: false,
       x: rowB.x + 2,
       y: rowB.y + 2,
+      target: rowB.nodeId,
+      locationX: 2,
+      locationY: 2,
+      pageX: rowB.x + 2,
+      pageY: rowB.y + 2,
     },
   ]);
   pressModsEvents.length = 0;
@@ -2472,9 +2483,11 @@ check("press: keyboard activation carries the activating key's modifiers", () =>
   pressModsEvents.length = 0;
   Sevyn._handlers.key({ key: 15, pressed: true }); // Tab -> row-a
   Sevyn._handlers.key({ key: 28, pressed: true, ctrl: true }); // Ctrl+Enter
-  assert.deepEqual(pressModsEvents, [
-    ["row-a", { shiftKey: false, ctrlKey: true, metaKey: false, altKey: false }],
-  ]);
+  assert.equal(pressModsEvents.length, 1);
+  assert.equal(pressModsEvents[0][0], "row-a");
+  assert.equal(pressModsEvents[0][1].ctrlKey, true);
+  assert.equal(pressModsEvents[0][1].shiftKey, false);
+  assert.equal(typeof pressModsEvents[0][1].target, "number");
   pressModsEvents.length = 0;
   Sevyn._handlers.key({ key: 28, pressed: true, shift: true }); // Shift+Enter
   assert.deepEqual(pressModsEvents[0][1].shiftKey, true);

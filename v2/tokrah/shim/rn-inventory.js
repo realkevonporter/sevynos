@@ -7,8 +7,11 @@
 //                       (ERR_SEVYNOS_UNSUPPORTED), never silent success
 // HONESTY CORRECTION (2026-12-30, Kevon): "real" here means
 // classified + probe-tested, NOT full behavior parity. Behavior-
-// parity audit (v2/app-build/RN-GAP-AUDIT-20261230.md): RN 14 real /
-// 78 partial / 6 loud, turbo 16/26/21, Expo 4/30/5. Do not quote
+// parity audit (v2/app-build/RN-GAP-AUDIT-20261230.md): RN 15 real /
+// 77 partial / 6 loud after Wave A renderer props (2026-12-30:
+// Switch moves partial->real; Pressable/Text/TextInput/ScrollView/
+// Modal/Button/Touchable* narrowed but still partial), turbo
+// 16/26/21, Expo 4/30/5. Do not quote
 // 98/0 as full RN support.
 // Unclassified = CI failure (test-rn-inventory.js) and, for turbo
 // modules, getEnforcing throws / get returns null at runtime.
@@ -66,7 +69,8 @@ const RN_EXPORTS = {
   },
   Button: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Wave A: testID/accessibilityRole/Label/Hint/State/Actions forwarded, disabled gates, pressed opacity feedback; color is background (RN iOS: text colour — named divergence), touchSoundDisabled/TV props unimplemented",
   },
   Clipboard: {
     status: "real",
@@ -172,7 +176,8 @@ const RN_EXPORTS = {
   },
   Modal: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Wave A: onRequestClose on Escape/hardware-back while visible, visible/animationType/transparent/onShow/onDismiss; presentationStyle/supportedOrientations/statusBarTranslucent/hardwareAccelerated/onOrientationChange ignored (warn-once dev for host props), no focus trap",
   },
   NativeAppEventEmitter: {
     status: "real",
@@ -226,7 +231,8 @@ const RN_EXPORTS = {
   },
   Pressable: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Wave A renderer: disabled, pressed/hovered/focused style+children functions, onPressIn/Out, onHoverIn/Out, onLongPress+delayLongPress, hitSlop/pressRetentionOffset, pointerEvents, onLayout; onPress fires on button-down (RN: release — named divergence), delayPressIn/Out/android_ripple warn-once unimplemented",
   },
   ProgressBarAndroid: {
     status: "real",
@@ -259,7 +265,7 @@ const RN_EXPORTS = {
   ScrollView: {
     status: "real",
     limits:
-      "paging/snapToInterval/snapToOffsets + momentum physics (burst velocity, decelerationRate projection, snap glide, edge bounce) in R and Fabric; semantic probes in conformance tests",
+      "paging/snapToInterval/snapToOffsets + momentum physics (burst velocity, decelerationRate projection, snap glide, edge bounce) in R and Fabric; Wave A: scrollEnabled, keyboardShouldPersistTaps (explicit prop), keyboardDismissMode on-drag/interactive, pointerEvents, onLayout, ref scrollTo/scrollToEnd/flashScrollIndicators; zoom/contentInset/nestedScrollEnabled etc warn-once unimplemented",
   },
   SectionList: {
     status: "real",
@@ -287,7 +293,7 @@ const RN_EXPORTS = {
   Switch: {
     status: "real",
     limits:
-      "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor, tap and drag-to-toggle (midpoint/flick settle, fires once on change) + onChange {value,target}, setValue correction",
+      "P1 S/R + Fabric descriptor (Switch/AndroidSwitch): value/disabled/trackColor/thumbColor/ios_backgroundColor, tap and drag-to-toggle (midpoint/flick settle, fires once on change — Wave A responder/onPress double-fire guard), onChange {value,target}, testID/onLayout/hitSlop/a11y forwarded, setValue correction",
   },
   Systrace: {
     status: "real",
@@ -297,11 +303,12 @@ const RN_EXPORTS = {
   Text: {
     status: "real",
     limits:
-      "nested runs per-run paint, textAlign center/right/justify R+Fabric Paragraph, synthetic-oblique italic R+F, inline View/Image attachments R+F",
+      "nested runs per-run paint, textAlign center/right/justify R+Fabric Paragraph, synthetic-oblique italic R+F, inline View/Image attachments R+F; Wave A: numberOfLines + ellipsizeMode head/middle/tail/clip, textTransform, onLayout, pointerEvents; adjustsFontSizeToFit/allowFontScaling/onTextLayout/dataDetectorType warn-once unimplemented, Fabric numberOfLines host-dependent",
   },
   TextInput: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Wave A: keyboardType/inputMode insert filtering, maxLength, editable, autoCapitalize (explicit only; mobile sentences default not applied to physical keyboard), autoCorrect=true warn-once (no engine), returnKeyType/enterKeyHint on submit event, defaultValue uncontrolled, onEndEditing, onKeyPress, onChange, blurOnSubmit/submitBehavior (explicit; desktop default keeps focus), ref focus/blur/clear/isFocused, placeholderTextColor, caretHidden, onContentSizeChange; autoComplete/textContentType/clearButtonMode etc warn-once unimplemented",
   },
   ToastAndroid: {
     status: "real",
@@ -315,7 +322,8 @@ const RN_EXPORTS = {
   },
   TouchableHighlight: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Wave A: underlayColor pressed feedback + onShow/HideUnderlay via renderer onPressIn/Out, disabled/delayLongPress/hitSlop forwarded; delayPressIn/Out warn-once unimplemented",
   },
   TouchableNativeFeedback: {
     status: "real",
@@ -324,7 +332,8 @@ const RN_EXPORTS = {
   },
   TouchableOpacity: {
     status: "real",
-    limits: "real implementation; semantic probes in conformance tests",
+    limits:
+      "Wave A: activeOpacity pressed feedback via renderer onPressIn/Out, disabled/delayLongPress/hitSlop/onLayout forwarded to Pressable host; delayPressIn/Out warn-once unimplemented",
   },
   TouchableWithoutFeedback: {
     status: "real",
@@ -352,7 +361,7 @@ const RN_EXPORTS = {
   View: {
     status: "real",
     limits:
-      "border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects clipped to corner radii R+F), shadow/elevation/boxShadow layered alpha + inset rings (Fabric: SevynViewProps parses elevation, shadow-only wrappers form views; reconciler: zIndex sibling paint order), per-corner radii R+F",
+      "border width/color/style (uniform host stroke SDF, per-side/dashed/dotted side rects clipped to corner radii R+F), shadow/elevation/boxShadow layered alpha + inset rings (Fabric: SevynViewProps parses elevation, shadow-only wrappers form views; reconciler: zIndex sibling paint order), per-corner radii R+F; Wave A: onLayout, pointerEvents, hitSlop (pressable views); delayPressIn/Out/android_ripple warn-once unimplemented",
   },
   VirtualViewMode: {
     status: "real",

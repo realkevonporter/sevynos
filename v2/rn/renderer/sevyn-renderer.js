@@ -383,6 +383,247 @@ function flattenStyle(style) {
   return resolved || style;
 }
 
+// ------------------------------------------------- Wave A prop parity
+// (2026-12-30, GAP-AUDIT §2/§9.4) Host-component props that used to
+// be silently ignored now behave, or warn once in dev when they are
+// documented RN props this renderer still does not implement —
+// loud, never a silent fake. Dev = __DEV__ not defined false
+// (esbuild defines it false for production user apps; the shell
+// bundle leaves it undefined, so shell dev builds warn).
+const propWarningsSeen = new Set();
+function isDevBuild() {
+  return typeof __DEV__ === "undefined" || !!__DEV__;
+}
+function warnOnceProp(type, prop, detail) {
+  const key = type + ":" + prop;
+  if (propWarningsSeen.has(key)) return;
+  propWarningsSeen.add(key);
+  if (!isDevBuild()) return;
+  const msg =
+    "[SevynOS RN] " +
+    type +
+    " prop '" +
+    prop +
+    "' is not implemented on SevynOS" +
+    (detail ? " (" + detail + ")" : "") +
+    " — it will be ignored. See RN-GAP-AUDIT-20261230.md.";
+  if (typeof console !== "undefined" && console.warn) console.warn(msg);
+  else if (typeof Sevyn !== "undefined" && Sevyn.log) Sevyn.log(msg);
+}
+// Documented RN props per host type with no renderer behaviour yet.
+// Value-gated entries warn only when the value would change
+// behaviour (e.g. adjustsFontSizeToFit={false} is already the
+// behaviour, so it stays quiet).
+const UNIMPLEMENTED_PROPS = {
+  View: [
+    "delayPressIn",
+    "delayPressOut",
+    "android_ripple",
+    "unstable_pressDelay",
+    "needsOffscreenAlphaCompositing",
+    "renderToHardwareTextureAndroid",
+    "shouldRasterizeIOS",
+    "hasTVPreferredFocus",
+    "tvParallaxProperties",
+  ],
+  Pressable: [
+    "delayPressIn",
+    "delayPressOut",
+    "android_ripple",
+    "unstable_pressDelay",
+    "needsOffscreenAlphaCompositing",
+    "renderToHardwareTextureAndroid",
+    "shouldRasterizeIOS",
+    "hasTVPreferredFocus",
+    "tvParallaxProperties",
+  ],
+  Text: [
+    "adjustsFontSizeToFit",
+    "minimumFontScale",
+    "maxFontSizeMultiplier",
+    "onTextLayout",
+    "dataDetectorType",
+    "textBreakStrategy",
+    "suppressHighlighting",
+    "android_hyphenationFrequency",
+    "lineBreakMode",
+  ],
+  TextInput: [
+    "autoComplete",
+    "autoCompleteType",
+    "textContentType",
+    "clearButtonMode",
+    "enablesReturnKeyAutomatically",
+    "contextMenuHidden",
+    "showSoftInputOnFocus",
+    "passwordRules",
+    "importantForAutofill",
+    "dataDetectorTypes",
+    "keyboardAppearance",
+    "selectionState",
+    "inlineImageLeft",
+    "inlineImagePadding",
+  ],
+  ScrollView: [
+    "nestedScrollEnabled",
+    "contentInset",
+    "contentInsetAdjustmentBehavior",
+    "indicatorStyle",
+    "pinchGestureEnabled",
+    "zoomScale",
+    "maximumZoomScale",
+    "minimumZoomScale",
+    "directionalLockEnabled",
+    "alwaysBounceVertical",
+    "alwaysBounceHorizontal",
+    "overScrollMode",
+    "fadingEdgeLength",
+    "persistentScrollbar",
+    "endFillColor",
+    "scrollToOverflowEnabled",
+    "automaticallyAdjustKeyboardInsets",
+    "automaticallyAdjustContentInsets",
+    "centerContent",
+  ],
+  Image: [
+    "fadeDuration",
+    "resizeMethod",
+    "capInsets",
+    "onPartialLoad",
+    "progressiveRenderingEnabled",
+  ],
+};
+function warnUnimplementedProps(inst) {
+  const list = UNIMPLEMENTED_PROPS[inst.type];
+  if (!list || !inst.props) return;
+  for (const prop of list) {
+    const value = inst.props[prop];
+    if (value === undefined || value === false || value === null) continue;
+    warnOnceProp(inst.type, prop);
+  }
+  // autoCorrect has no spellcheck engine on SevynOS yet: false is
+  // honoured (nothing corrects), true warns loud instead of faking.
+  if (inst.type === "TextInput" && inst.props.autoCorrect === true)
+    warnOnceProp(
+      "TextInput",
+      "autoCorrect",
+      "no autocorrect engine yet; text is never corrected",
+    );
+  if (inst.type === "TextInput" && inst.props.spellCheck === true)
+    warnOnceProp("TextInput", "spellCheck", "no spellcheck engine yet");
+  if (inst.type === "TextInput") {
+    const p = inst.props;
+    if (p.keyboardType !== undefined && !KEYBOARD_TYPES.has(p.keyboardType))
+      warnOnceProp("TextInput", "keyboardType=" + p.keyboardType, "unknown value");
+    if (p.inputMode !== undefined && !INPUT_MODES.has(p.inputMode))
+      warnOnceProp("TextInput", "inputMode=" + p.inputMode, "unknown value");
+    const rk = p.returnKeyType || p.enterKeyHint;
+    if (rk !== undefined && !RETURN_KEY_TYPES.has(rk))
+      warnOnceProp("TextInput", "returnKeyType=" + rk, "unknown value");
+    if (
+      p.autoCapitalize !== undefined &&
+      !["none", "sentences", "words", "characters"].includes(p.autoCapitalize)
+    )
+      warnOnceProp("TextInput", "autoCapitalize=" + p.autoCapitalize, "unknown value");
+  }
+  if (
+    inst.type === "Text" &&
+    inst.props.ellipsizeMode !== undefined &&
+    !["head", "middle", "tail", "clip"].includes(inst.props.ellipsizeMode)
+  )
+    warnOnceProp("Text", "ellipsizeMode=" + inst.props.ellipsizeMode, "unknown value");
+  if (inst.type === "Text" && inst.props.allowFontScaling === false)
+    warnOnceProp(
+      "Text",
+      "allowFontScaling",
+      "system font scaling is not applied on SevynOS yet",
+    );
+}
+// Pressable style may be a function of interaction state
+// ({pressed, hovered, focused}); every style read for an instance
+// goes through here so layout and paint agree.
+function styleOf(inst) {
+  const style = inst.props && inst.props.style;
+  if (typeof style === "function") {
+    let resolved = null;
+    try {
+      resolved = style({
+        pressed: !!inst._pressed,
+        hovered: !!inst._hovered,
+        focused: focusedInstance === inst,
+      });
+    } catch (e) {
+      Sevyn.log(
+        "Pressable style function failed: " + (e && e.message ? e.message : String(e)),
+      );
+    }
+    return flattenStyle(resolved);
+  }
+  return flattenStyle(style);
+}
+// pointerEvents (prop wins over style, RN's newer style form):
+// auto | none | box-none | box-only. Effective mode inherits:
+// a "none" ancestor silences the whole subtree, "box-only"
+// silences descendants, "box-none" silences only itself.
+function pointerEventsOf(inst) {
+  const props = inst.props || {};
+  const value = props.pointerEvents || styleOf(inst).pointerEvents;
+  return value === "none" || value === "box-none" || value === "box-only"
+    ? value
+    : "auto";
+}
+// Combine the inherited mode with this instance's own: returns
+// {self: bool hit-testable, children: inherited mode for children}.
+function pointerEventsGate(inherited, own) {
+  if (inherited === "none" || inherited === "box-only")
+    return { self: false, children: "none" };
+  if (own === "none") return { self: false, children: "none" };
+  if (own === "box-none") return { self: false, children: "auto" };
+  if (own === "box-only") return { self: true, children: "box-only" };
+  return { self: true, children: "auto" };
+}
+// True when no ancestor (including self per `includeSelf`) blocks
+// pointer input to this instance — for the JS hit walks
+// (TextInput/selectable/scroll/hover) that bypass host op hits.
+function pointerEventsAllow(inst, includeSelf) {
+  let mode = "auto";
+  const chain = [];
+  for (let n = inst; n && n.type !== "#root"; n = n.parent) chain.unshift(n);
+  for (let i = 0; i < chain.length; i++) {
+    const isSelf = i === chain.length - 1;
+    if (isSelf && !includeSelf) break;
+    const gate = pointerEventsGate(mode, pointerEventsOf(chain[i]));
+    if (isSelf) return gate.self;
+    mode = gate.children;
+    if (mode === "none") return false;
+  }
+  return true;
+}
+// hitSlop: number | {top,left,bottom,right} — expands the hit
+// rect beyond the layout box (paint does not expand).
+function hitSlopOf(inst) {
+  const hs = inst.props && inst.props.hitSlop;
+  if (hs == null) return null;
+  if (typeof hs === "number")
+    return hs > 0 ? { top: hs, left: hs, bottom: hs, right: hs } : null;
+  if (typeof hs === "object") {
+    const out = {
+      top: Math.max(0, Number(hs.top) || 0),
+      left: Math.max(0, Number(hs.left) || 0),
+      bottom: Math.max(0, Number(hs.bottom) || 0),
+      right: Math.max(0, Number(hs.right) || 0),
+    };
+    return out.top || out.left || out.bottom || out.right ? out : null;
+  }
+  return null;
+}
+function isDisabledProps(props) {
+  return !!(
+    props &&
+    (props.disabled || (props.accessibilityState && props.accessibilityState.disabled))
+  );
+}
+
 // ------------------------------------------------------------ box paint
 // Per-corner radii (RN borderTopLeftRadius etc., start/end are
 // LTR here), border and shadow resolution shared by every paint
@@ -641,7 +882,7 @@ function strokeFields(st) {
 function isHorizontalScrollView(inst) {
   if (!inst || inst.type !== "ScrollView") return false;
   if (inst.props && inst.props.horizontal) return true;
-  return flattenStyle(inst.props && inst.props.style).flexDirection === "row";
+  return styleOf(inst).flexDirection === "row";
 }
 
 // Pure snap math for one scroll axis. Given the raw (post-gesture)
@@ -854,6 +1095,57 @@ function makeInstance(type, props) {
     const l = Sevyn.yogaGetLayout(inst.yogaId);
     if (onSuccess) onSuccess(x, y, l.width, l.height);
   };
+  // Wave A: uncontrolled TextInput value (defaultValue seeds it
+  // once at mount; a controlled `value` prop always wins — see
+  // textInputValue). Ref methods are the RN TextInput handle:
+  // focus/blur/clear/isFocused on the host instance itself, so
+  // ref.current.focus() works without a JS wrapper component.
+  if (type === "TextInput") {
+    inst._uncontrolledValue =
+      props && typeof props.defaultValue === "string" ? props.defaultValue : "";
+    inst.focus = () => {
+      focusInstance(inst);
+      presentRoot();
+    };
+    inst.blur = () => {
+      if (focusedInstance === inst) {
+        focusInstance(null);
+        presentRoot();
+      }
+    };
+    inst.isFocused = () => focusedInstance === inst;
+    inst.clear = () => {
+      if (inst.props && inst.props.editable === false) return;
+      applyInputValue(inst, "", 0);
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+    };
+  }
+  // Wave A: ScrollView ref handle (scrollTo/scrollToEnd/
+  // flashScrollIndicators) on the host instance. Programmatic
+  // scrolling works even when scrollEnabled={false} (RN: that
+  // prop gates the user gesture, not setContentOffset).
+  if (type === "ScrollView") {
+    inst.scrollTo = (options) => {
+      const o = options || {};
+      const x = typeof o.x === "number" ? o.x : inst.scrollX;
+      const y = typeof o.y === "number" ? o.y : inst.scrollY;
+      scrollTo(inst, x, y);
+    };
+    inst.scrollToEnd = (options) => {
+      const max = maxScrollFor(inst);
+      if (!max) return;
+      if (isHorizontalScrollView(inst)) scrollTo(inst, max.x, inst.scrollY);
+      else scrollTo(inst, inst.scrollX, max.y);
+    };
+    inst.flashScrollIndicators = () => {
+      inst._flashIndicatorsUntil = Date.now() + 1200;
+      presentRoot();
+      const timer = setTimeout(() => presentRoot(), 1250);
+      if (timer && typeof timer.unref === "function") timer.unref();
+    };
+  }
+  warnUnimplementedProps(inst);
   return inst;
 }
 
@@ -918,14 +1210,20 @@ function textRuns(inst) {
   (function walk(node) {
     for (const c of node.children) {
       if (c.type === "#text") {
-        if (c.text) runs.push({ text: c.text, font: fontOf(c) });
+        if (c.text) {
+          const font = fontOf(c);
+          runs.push({ text: applyTextTransform(c.text, font.transform), font });
+        }
       } else if (c.type === "Text") walk(c);
       else {
         const box = inlineBoxOf(c);
         if (box) runs.push(box);
         else {
           const t = textContent(c);
-          if (t) runs.push({ text: t, font: fontOf(c) });
+          if (t) {
+            const font = fontOf(c);
+            runs.push({ text: applyTextTransform(t, font.transform), font });
+          }
         }
       }
     }
@@ -946,12 +1244,66 @@ function fontKey(font) {
     font.decorationColor,
   ].join("|");
 }
+// textTransform style (Wave A): uppercase/lowercase/capitalize
+// applied to the drawn+measured text. The raw value (selection,
+// copy) is unchanged, matching RN where transform is paint-only.
+function applyTextTransform(text, transform) {
+  if (!text || !transform || transform === "none") return text;
+  if (transform === "uppercase") return text.toUpperCase();
+  if (transform === "lowercase") return text.toLowerCase();
+  if (transform === "capitalize")
+    return text.replace(/(^|[\s\-/("'])(\S)/g, (m, pre, ch) => pre + ch.toUpperCase());
+  return text;
+}
+// Ellipsize one string to maxWidth (Wave A numberOfLines /
+// ellipsizeMode): tail "abc…", head "…xyz", middle "ab…yz",
+// clip hard-cuts with no ellipsis. Char-trimmed by measure so
+// measure and paint agree.
+function ellipsizeText(text, font, maxWidth, mode) {
+  if (maxWidth <= 0 || measureFont(text, font, 0).width <= maxWidth) return text;
+  const ell = mode === "clip" ? "" : "…";
+  const ellW = ell ? measureFont(ell, font, 0).width : 0;
+  const budget = Math.max(0, maxWidth - ellW);
+  const fits = (s) => measureFont(s, font, 0).width <= budget;
+  if (mode === "head") {
+    let s = text;
+    while (s && !fits(s)) s = s.slice(1);
+    return ell + s.replace(/^\s+/, "");
+  }
+  if (mode === "middle") {
+    let head = text;
+    let tail = "";
+    // Grow head/tail alternately from the full string ends.
+    let lo = 0;
+    let hi = text.length;
+    head = "";
+    while (lo < hi) {
+      const nextHead = text.slice(0, lo + 1);
+      if (!fits(nextHead + tail)) break;
+      head = nextHead;
+      lo++;
+      if (lo >= hi) break;
+      const nextTail = text[hi - 1] + tail;
+      if (!fits(head + nextTail)) break;
+      tail = nextTail;
+      hi--;
+    }
+    return head.replace(/\s+$/, "") + ell + tail.replace(/^\s+/, "");
+  }
+  let s = text;
+  while (s && !fits(s)) s = s.slice(0, -1);
+  return s.replace(/\s+$/, "") + ell;
+}
 // Wrap runs into visual lines: [{segments:[{text,font,width}],
 // width, height}]. Greedy word wrap across run boundaries — a
 // bold word mid-sentence wraps with its neighbours, it does not
 // get its own paragraph. Spaces at a wrap point are dropped;
 // explicit newlines break lines.
-function layoutTextRuns(runs, maxWidth) {
+// opts.numberOfLines / opts.ellipsizeMode (Wave A): cap the line
+// count; overflow ellipsizes the last kept line (tail default,
+// head/middle/clip per ellipsizeMode). A single-line cap
+// ellipsizes the whole text so head/middle show the real end.
+function layoutTextRuns(runs, maxWidth, opts) {
   const lines = [];
   let line = { segments: [], width: 0, height: 0 };
   const pushLine = () => {
@@ -1004,7 +1356,67 @@ function layoutTextRuns(runs, maxWidth) {
   for (const l of lines)
     if (!l.height)
       l.height = runs.length ? runs[0].font.lineHeight : tokens.type.body.size;
-  return lines;
+  const numberOfLines =
+    opts && typeof opts.numberOfLines === "number" && opts.numberOfLines > 0
+      ? Math.floor(opts.numberOfLines)
+      : 0;
+  if (!numberOfLines) return lines;
+  const mode = (opts && opts.ellipsizeMode) || "tail";
+  const hasBox = runs.some((r) => r.box);
+  // Single-line cap over a width: ellipsize the full text (head/
+  // middle need the real tail; tail fills the width by chars, not
+  // by the wrap's word break). Mixed fonts collapse to the first
+  // run's font on the truncated line — named limit.
+  if (numberOfLines === 1 && maxWidth > 0 && !hasBox) {
+    const full = runs.map((r) => r.text).join("");
+    if (!full.includes("\n") && runs.length) {
+      const font = runs[0].font;
+      if (measureFont(full, font, 0).width > maxWidth) {
+        const text = ellipsizeText(full, font, maxWidth, mode);
+        return [
+          {
+            segments: [{ text, font, width: measureFont(text, font, 0).width }],
+            width: measureFont(text, font, 0).width,
+            height: font.lineHeight,
+          },
+        ];
+      }
+      return lines.slice(0, 1);
+    }
+  }
+  if (lines.length <= numberOfLines) return lines;
+  const kept = lines.slice(0, numberOfLines);
+  const last = kept[kept.length - 1];
+  if (mode !== "clip" && last.segments.length) {
+    const font = last.segments[last.segments.length - 1].font;
+    const ell = "…";
+    const ellW = measureFont(ell, font, 0).width;
+    if (maxWidth > 0) {
+      // Trim trailing segments until the ellipsis fits the width.
+      while (last.segments.length && last.width + ellW > maxWidth) {
+        const seg = last.segments[last.segments.length - 1];
+        if (seg.box || seg.text.length <= 1) {
+          last.width -= seg.width;
+          last.segments.pop();
+        } else {
+          seg.text = seg.text.slice(0, -1).replace(/\s+$/, "");
+          const w = measureFont(seg.text, seg.font, 0).width;
+          last.width += w - seg.width;
+          seg.width = w;
+          if (!seg.text) last.segments.pop();
+        }
+      }
+    }
+    const tail = last.segments[last.segments.length - 1];
+    if (tail && !tail.box && fontKey(tail.font) === fontKey(font)) {
+      tail.text += ell;
+      tail.width += ellW;
+    } else {
+      last.segments.push({ text: ell, font, width: ellW });
+    }
+    last.width += ellW;
+  }
+  return kept;
 }
 
 // SF tracking (letter spacing) by point size, from Apple's HIG
@@ -1077,6 +1489,7 @@ function fontOf(inst) {
     "textAlign",
     "textDecorationLine",
     "textDecorationColor",
+    "textTransform",
   ];
   for (const n of chain) {
     const ns = flattenStyle(n.props && n.props.style);
@@ -1100,6 +1513,7 @@ function fontOf(inst) {
     tracking: st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
     mono: st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
     family: st.fontFamily != null ? String(st.fontFamily) : "",
+    transform: st.textTransform || "none",
   };
 }
 
@@ -1121,7 +1535,7 @@ function measureFont(text, font, maxW) {
 
 function applyStyleToNode(inst) {
   layoutDirty = true;
-  let st = flattenStyle(inst.props && inst.props.style);
+  let st = styleOf(inst);
   // RN `horizontal` arranges a ScrollView's children in a row; the
   // renderer has one node for the viewport and its content, so the
   // row direction goes on that node (without mutating the props).
@@ -1142,7 +1556,7 @@ function applyStyleToNode(inst) {
 function installTextMeasure(inst) {
   Sevyn.yogaSetMeasureFunc(inst.yogaId, (w, wm, h, hm) => {
     const maxW = wm === 2 || wm === 1 ? w : 0;
-    const lines = layoutTextRuns(textRuns(inst), maxW);
+    const lines = layoutTextRuns(textRuns(inst), maxW, inst.props);
     let width = 0;
     let height = 0;
     for (const l of lines) {
@@ -1167,8 +1581,7 @@ function installImageMeasure(inst) {
 function installTextInputMeasure(inst) {
   Sevyn.yogaSetMeasureFunc(inst.yogaId, (w, wm, h, hm) => {
     const font = fontOf(inst);
-    const value =
-      inst.props && typeof inst.props.value === "string" ? inst.props.value : "";
+    const value = textInputValue(inst);
     const display =
       value ||
       (inst.props && typeof inst.props.placeholder === "string"
@@ -1619,7 +2032,7 @@ function resolveStyleNumber(value, fallback) {
   return fallback;
 }
 function styleFx(inst) {
-  const st = flattenStyle(inst.props && inst.props.style);
+  const st = styleOf(inst);
   let dx = 0;
   let dy = 0;
   let scaleX = 1;
@@ -1681,6 +2094,8 @@ function subtreeSnapshot(inst, out) {
     props: inst.props,
     text: inst.text,
     hidden: inst.hidden,
+    pressed: !!inst._pressed,
+    hovered: !!inst._hovered,
     scrollX: inst.scrollX,
     scrollY: inst.scrollY,
     kids: inst.children.slice(),
@@ -1698,6 +2113,8 @@ function snapshotValid(snapshot) {
       inst.props !== rec.props ||
       inst.text !== rec.text ||
       inst.hidden !== rec.hidden ||
+      !!inst._pressed !== rec.pressed ||
+      !!inst._hovered !== rec.hovered ||
       inst.scrollX !== rec.scrollX ||
       inst.scrollY !== rec.scrollY ||
       inst.children.length !== rec.kids.length ||
@@ -1787,7 +2204,7 @@ function emitRefreshHeader(inst, rc, x, y, w, ops) {
 let presentRanges = null;
 let lastPresentOps = null;
 let lastPresentRanges = new Map();
-function emitInstance(inst, ox, oy, ops, clip, fx) {
+function emitInstance(inst, ox, oy, ops, clip, fx, pe) {
   if (inst.hidden) return;
   const rangeStart = ops.length;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
@@ -1826,6 +2243,7 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
         cache.clip.w === clip.w &&
         cache.clip.h === clip.h)) &&
     cache.fontKey === fontKeyOf(inst) &&
+    cache.pe === (pe || "auto") &&
     snapshotValid(cache.snapshot)
   ) {
     opsCacheHits++;
@@ -1835,7 +2253,7 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
   }
   opsCacheMisses++;
   const start = ops.length;
-  emitInstanceBody(inst, ox, oy, ops, clip, fx);
+  emitInstanceBody(inst, ox, oy, ops, clip, fx, pe);
   const snapshot = [];
   if (subtreeSnapshot(inst, snapshot)) {
     inst._opsCache = {
@@ -1846,6 +2264,7 @@ function emitInstance(inst, ox, oy, ops, clip, fx) {
       w: l.width,
       h: l.height,
       clip,
+      pe: pe || "auto",
       fontKey: fontKeyOf(inst),
       snapshot,
       ops: ops.slice(start),
@@ -1867,7 +2286,7 @@ function paintOrderedChildren(inst) {
   const kids = inst.children;
   let anyZ = false;
   for (const c of kids) {
-    const z = flattenStyle(c.props && c.props.style).zIndex;
+    const z = styleOf(c).zIndex;
     if (typeof z === "number" && z !== 0) {
       anyZ = true;
       break;
@@ -1875,14 +2294,14 @@ function paintOrderedChildren(inst) {
   }
   if (!anyZ) return kids;
   return kids
-    .map((c, i) => [c, i, Number(flattenStyle(c.props && c.props.style).zIndex) || 0])
+    .map((c, i) => [c, i, Number(styleOf(c).zIndex) || 0])
     .sort((a, b) => a[2] - b[2] || a[1] - b[1])
     .map((e) => e[0]);
 }
-function emitChildren(inst, x, y, ops, clip, fx) {
-  for (const c of paintOrderedChildren(inst)) emitInstance(c, x, y, ops, clip, fx);
+function emitChildren(inst, x, y, ops, clip, fx, pe) {
+  for (const c of paintOrderedChildren(inst)) emitInstance(c, x, y, ops, clip, fx, pe);
 }
-function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
+function emitInstanceBody(inst, ox, oy, ops, clip, fx, pe) {
   const own = styleFx(inst);
   const parentFx = fx || {
     opacity: 1,
@@ -1901,7 +2320,7 @@ function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
     active: parentFx.active || own.active,
   };
   const start = ops.length;
-  emitInstanceBodyInner(inst, ox + own.dx, oy + own.dy, ops, clip, effective);
+  emitInstanceBodyInner(inst, ox + own.dx, oy + own.dy, ops, clip, effective, pe);
   // Stamp this subtree's ops with the inherited opacity / scale.
   // Child wrappers already stamped theirs (with the same product),
   // so only unstamped ops — this instance's own — are filled here.
@@ -1915,19 +2334,39 @@ function emitInstanceBody(inst, ox, oy, ops, clip, fx) {
     }
   }
 }
-function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
+function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx, pe) {
   if (inst.hidden) return;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   const x = ox + l.x;
   const y = oy + l.y;
   const w = l.width;
   const h = l.height;
-  const st = flattenStyle(inst.props && inst.props.style);
+  const st = styleOf(inst);
   const pressable =
     inst.type === "Pressable" ||
     !!(inst.props && inst.props.onPress) ||
     hasResponderHandlers(inst);
-  const nodeId = pressable ? inst.yogaId : -1;
+  // pointerEvents gate (Wave A): self hit-testability + the mode
+  // children inherit. nodeId -1 ops never hit on the host.
+  const peGate = pointerEventsGate(pe || "auto", pointerEventsOf(inst));
+  const selfHitId = peGate.self ? inst.yogaId : -1;
+  const nodeId = pressable ? selfHitId : -1;
+  // hitSlop (Wave A): a transparent expanded hit rect under the
+  // paint, so the press area grows without growing the visual.
+  // Emitted first in the subtree: children and later siblings
+  // still win where they overlap.
+  const slop = pressable || inst.type === "TextInput" ? hitSlopOf(inst) : null;
+  if (slop && selfHitId >= 0 && inst.type !== "ScrollView") {
+    ops.push({
+      type: "rect",
+      x: x - slop.left,
+      y: y - slop.top,
+      w: w + slop.left + slop.right,
+      h: h + slop.top + slop.bottom,
+      color: "#00000000",
+      nodeId: selfHitId,
+    });
+  }
 
   if (inst.type === "ScrollView") {
     emitShadowOps(st, x, y, w, h, ops);
@@ -1957,7 +2396,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
             radii: radiiOf(st),
             nodeId:
               inst.props && (inst.props.onContextMenu || inst.props.onPress)
-                ? inst.yogaId
+                ? selfHitId
                 : -1,
           },
           strokeFields(st),
@@ -1994,9 +2433,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         radii: radiiOf(st),
         gradient,
         nodeId:
-          inst.props && (inst.props.onContextMenu || inst.props.onPress)
-            ? inst.yogaId
-            : -1,
+          inst.props && (inst.props.onContextMenu || inst.props.onPress) ? selfHitId : -1,
       });
     }
     // Content size = max descendant extent (for scroll clamping).
@@ -2059,7 +2496,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       : 0;
     dy += refreshShift;
     emitInsetShadowOps(st, x, y, w, h, ops);
-    emitChildren(inst, x + dx, y + dy, ops, { x, y, w, h }, fx);
+    emitChildren(inst, x + dx, y + dy, ops, { x, y, w, h }, fx, peGate.children);
     if (rc && (rc.refreshing || (inst._refreshPull || 0) > 0))
       emitRefreshHeader(inst, rc, x, y, w, ops);
     ops.push({ type: "popClip" });
@@ -2069,11 +2506,14 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
     // content edge like the multiline TextInput thumb and never
     // hit-testable.
     const p = inst.props || {};
+    // flashScrollIndicators() temporarily shows the thumb even
+    // when shows*ScrollIndicator is false (RN behaviour).
+    const flashing = Date.now() < (inst._flashIndicatorsUntil || 0);
     const thumb = horizontal
-      ? p.showsHorizontalScrollIndicator !== false
+      ? p.showsHorizontalScrollIndicator !== false || flashing
         ? scrollIndicatorThumb(w, cw, inst.scrollX)
         : null
-      : p.showsVerticalScrollIndicator !== false
+      : p.showsVerticalScrollIndicator !== false || flashing
         ? scrollIndicatorThumb(h, ch, inst.scrollY)
         : null;
     if (thumb) {
@@ -2144,7 +2584,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
     // other View changes behaviour. Children are emitted after this
     // rect, so an icon still wins the hit-test where it overlaps
     // the desktop surface.
-    const menuId = inst.props && inst.props.onContextMenu ? inst.yogaId : -1;
+    const menuId = inst.props && inst.props.onContextMenu ? selfHitId : -1;
     const hitId = nodeId >= 0 ? nodeId : menuId;
     emitShadowOps(st, x, y, w, h, ops);
     if (st.backgroundColor || borderOf(st).uniform) {
@@ -2224,7 +2664,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         w,
         h,
         color: "#00000000",
-        nodeId: inst.yogaId,
+        nodeId: selfHitId,
       });
       const { start, end } = selectionRangeFor(inst);
       if (raw && start !== end) {
@@ -2255,7 +2695,11 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         !runs.some((r) => r.box) &&
         (runs.length <= 1 ||
           runs.every((r) => fontKey(r.font) === fontKey(runs[0].font)));
-      if (uniform && runs.every((r) => r.font.decoration === "none")) {
+      const capped =
+        inst.props &&
+        typeof inst.props.numberOfLines === "number" &&
+        inst.props.numberOfLines > 0;
+      if (!capped && uniform && runs.every((r) => r.font.decoration === "none")) {
         // Legacy single-op path: one style for the whole
         // paragraph, host aligns within (x, w).
         ops.push({
@@ -2264,7 +2708,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
           y,
           w,
           h,
-          text: wrapText(raw, font, w),
+          text: wrapText(applyTextTransform(raw, font.transform), font, w),
           fontSize: font.size,
           bold: font.bold,
           italic: font.italic,
@@ -2279,7 +2723,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       } else {
         // Per-run paint: each wrapped line is positioned by the
         // paragraph textAlign, each segment by its own font.
-        const lines = layoutTextRuns(runs, w);
+        const lines = layoutTextRuns(runs, w, inst.props);
         let ly = y;
         lines.forEach((line, row) => {
           let lx = x;
@@ -2527,8 +2971,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
     else if (borderOf(st).any) emitBorderSideOps(st, x, y, w, h, ops);
   } else if (inst.type === "TextInput") {
     const font = fontOf(inst);
-    const value =
-      inst.props && typeof inst.props.value === "string" ? inst.props.value : "";
+    const value = textInputValue(inst);
     const showingPlaceholder =
       !value && inst.props && typeof inst.props.placeholder === "string";
     // secureTextEntry (M9 wifi password): the stored value stays
@@ -2592,7 +3035,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
           color: st.backgroundColor || "#00000000",
           radius: maxRadiusOf(st),
           radii: radiiOf(st),
-          nodeId: inst.yogaId,
+          nodeId: selfHitId,
         },
         strokeFields(st),
       ),
@@ -2656,7 +3099,9 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         lineHeight: font.lineHeight,
         letterSpacing: font.tracking,
         mono: font.mono,
-        color: showingPlaceholder ? "#6b7280" : font.color,
+        color: showingPlaceholder
+          ? (inst.props && inst.props.placeholderTextColor) || "#6b7280"
+          : font.color,
         align: font.align,
         nodeId: -1,
       });
@@ -2683,7 +3128,7 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
         nodeId: -1,
       };
     }
-    if (focusedInstance === inst) {
+    if (focusedInstance === inst && !(inst.props && inst.props.caretHidden)) {
       ops.push(caretRect(caretOffsetFor(inst), font.color));
     }
     // Text-drag drop caret (gap unit 16): the insertion point of an
@@ -2754,12 +3199,12 @@ function emitInstanceBodyInner(inst, ox, oy, ops, clip, fx) {
       radius: maxRadiusOf(st),
       radii: radiiOf(st),
     });
-    emitChildren(inst, x, y, ops, { x, y, w, h }, fx);
+    emitChildren(inst, x, y, ops, { x, y, w, h }, fx, peGate.children);
     ops.push({ type: "popClip" });
     return;
   }
 
-  emitChildren(inst, x, y, ops, clip, fx);
+  emitChildren(inst, x, y, ops, clip, fx, peGate.children);
 }
 
 // Free a Yoga node and its whole subtree (host deletions only — moves
@@ -2985,6 +3430,76 @@ function syncYogaChildren(inst) {
   for (const c of inst.children) syncYogaChildren(c);
 }
 
+// onLayout + TextInput onContentSizeChange dispatch (Wave A):
+// after a layout present, every instance whose parent-relative
+// box changed fires onLayout {nativeEvent:{layout:{x,y,width,
+// height},target}} (RN shape); multiline inputs whose content
+// size changed fire onContentSizeChange. Handlers may setState —
+// the flush below commits and re-presents, and only changed
+// boxes fire again, so it converges like RN. Nested Text
+// descendants have no Yoga box of their own and never fire.
+let layoutDispatchDepth = 0;
+function dispatchLayoutEvents() {
+  if (!rootContainer || layoutDispatchDepth > 20) return;
+  const events = [];
+  function walk(inst) {
+    if (inst.hidden) return;
+    const props = inst.props || {};
+    if (typeof props.onLayout === "function") {
+      const l = Sevyn.yogaGetLayout(inst.yogaId);
+      const box = { x: l.x, y: l.y, width: l.width, height: l.height };
+      const prev = inst._lastLayout;
+      if (
+        !prev ||
+        prev.x !== box.x ||
+        prev.y !== box.y ||
+        prev.width !== box.width ||
+        prev.height !== box.height
+      ) {
+        inst._lastLayout = box;
+        events.push(() =>
+          props.onLayout({ nativeEvent: { layout: box, target: inst.yogaId } }),
+        );
+      }
+    }
+    if (
+      inst.type === "TextInput" &&
+      props.multiline &&
+      typeof props.onContentSizeChange === "function"
+    ) {
+      const l = Sevyn.yogaGetLayout(inst.yogaId);
+      const ml = multilineTextMetrics(inst, l.width, l.height);
+      const size = { width: ml.contentW, height: ml.contentH };
+      const prev = inst._lastContentSize;
+      if (!prev || prev.width !== size.width || prev.height !== size.height) {
+        inst._lastContentSize = size;
+        events.push(() =>
+          props.onContentSizeChange({
+            nativeEvent: { contentSize: size, target: inst.yogaId },
+          }),
+        );
+      }
+    }
+    if (inst.type === "Text" || inst.type === "#text") return;
+    for (const c of inst.children) walk(c);
+  }
+  for (const c of rootContainer.children) walk(c);
+  if (!events.length) return;
+  layoutDispatchDepth++;
+  try {
+    for (const fire of events) {
+      try {
+        fire();
+      } catch (e) {
+        Sevyn.log("onLayout handler failed: " + (e && e.message ? e.message : String(e)));
+      }
+    }
+    SevynReconciler.flushSyncWork();
+  } finally {
+    layoutDispatchDepth--;
+  }
+}
+
 function presentRoot() {
   if (!rootContainer) return;
   // autoFocus: with nothing focused, the first autoFocus input takes
@@ -2995,6 +3510,7 @@ function presentRoot() {
     const auto = firstAutoFocusInput();
     if (auto) focusInstance(auto);
   }
+  const didLayout = layoutDirty;
   if (layoutDirty) {
     layoutDirty = false;
     syncYogaChildren(rootContainer);
@@ -3045,6 +3561,7 @@ function presentRoot() {
   }
   lastNonEmptyOps = ops;
   Sevyn.present(ops, backgroundColor);
+  if (didLayout) dispatchLayoutEvents();
 }
 
 // ------------------------------------------------------------------- focus
@@ -3061,12 +3578,18 @@ let accessibilityFocusedInstance = null;
 // caret, Shift+arrows extend a selection from an anchor.
 function textInputValueText(inst) {
   const props = inst.props || {};
-  const value = typeof props.value === "string" ? props.value : "";
+  const value = textInputValue(inst);
   return props.secureTextEntry ? "•".repeat(value.length) : value;
 }
 
+// Controlled `value` wins; without it the input is uncontrolled
+// and defaultValue seeds the internal value edits mutate (Wave A).
 function textInputValue(inst) {
-  return inst.props && typeof inst.props.value === "string" ? inst.props.value : "";
+  if (inst.props && typeof inst.props.value === "string") return inst.props.value;
+  return typeof inst._uncontrolledValue === "string" ? inst._uncontrolledValue : "";
+}
+function isControlledInput(inst) {
+  return !!(inst.props && typeof inst.props.value === "string");
 }
 
 function caretOffsetFor(inst) {
@@ -3249,7 +3772,7 @@ function pushUndo(inst) {
 function applyUndoSnapshot(inst, snap) {
   const prev = selectionRangeFor(inst);
   const props = inst.props || {};
-  if (typeof props.onChangeText === "function") props.onChangeText(snap.value);
+  notifyTextChange(inst, snap.value);
   const caret = Math.max(0, Math.min(snap.value.length, snap.caret));
   const anchor =
     snap.anchor == null ? null : Math.max(0, Math.min(snap.value.length, snap.anchor));
@@ -3265,6 +3788,7 @@ function applyUndoSnapshot(inst, snap) {
 }
 
 function undoEdit(inst) {
+  if (!isEditableInput(inst)) return;
   if (!Array.isArray(inst.undoStack) || inst.undoStack.length === 0) return;
   if (!Array.isArray(inst.redoStack)) inst.redoStack = [];
   inst.redoStack.push(undoSnapshotFor(inst));
@@ -3272,6 +3796,7 @@ function undoEdit(inst) {
 }
 
 function redoEdit(inst) {
+  if (!isEditableInput(inst)) return;
   if (!Array.isArray(inst.redoStack) || inst.redoStack.length === 0) return;
   if (!Array.isArray(inst.undoStack)) inst.undoStack = [];
   inst.undoStack.push(undoSnapshotFor(inst));
@@ -3347,7 +3872,7 @@ function absoluteBox(inst) {
 // the pointer path (offsetAtPoint) so a click lands on the glyph
 // under it.
 function textInputPadding(inst) {
-  const st = flattenStyle(inst.props && inst.props.style);
+  const st = styleOf(inst);
   const padL = st.paddingLeft || st.paddingHorizontal || st.padding || 0;
   const padR = st.paddingRight || st.paddingHorizontal || st.padding || 0;
   const padT = st.paddingTop || st.paddingVertical || st.padding || 0;
@@ -3591,6 +4116,20 @@ function focusInstance(inst) {
     if (previous && previous.props && typeof previous.props.onBlur === "function") {
       try {
         previous.props.onBlur({ nativeEvent: { target: previous.yogaId } });
+      } catch {}
+    }
+    // onEndEditing (Wave A): editing ended — blur for any reason
+    // (tap away, Tab, blurOnSubmit, ref.blur()).
+    if (
+      previous &&
+      previous.type === "TextInput" &&
+      previous.props &&
+      typeof previous.props.onEndEditing === "function"
+    ) {
+      try {
+        previous.props.onEndEditing({
+          nativeEvent: { text: textInputValue(previous), target: previous.yogaId },
+        });
       } catch {}
     }
     if (inst && inst.props && typeof inst.props.onFocus === "function") {
@@ -4025,13 +4564,15 @@ function moveFocus(dir) {
 }
 
 function activateFocused(ev) {
-  if (focusedInstance && focusedInstance.props && focusedInstance.props.onPress) {
-    // Keyboard activation carries the activating key's modifiers, so
-    // Ctrl+Enter / Shift+Enter reach onPress exactly like a modified
-    // click (gap unit 13: the Files rows select with the same
-    // modifiers through Tab+Enter as through a pointer press).
-    focusedInstance.props.onPress(pressEventFrom(ev));
-  }
+  const inst = focusedInstance;
+  if (!inst || isDisabled(inst)) return;
+  const props = inst.props || {};
+  // Keyboard activation is a full press cycle (Wave A):
+  // onPressIn -> onPress -> onPressOut, modifiers carried like a
+  // modified click (gap unit 13).
+  if (typeof props.onPressIn === "function") props.onPressIn(pressEventFor(inst, ev));
+  if (typeof props.onPress === "function") props.onPress(pressEventFor(inst, ev));
+  if (typeof props.onPressOut === "function") props.onPressOut(pressEventFor(inst, ev));
 }
 
 // The press event an onPress handler receives: the modifier keys held
@@ -4129,6 +4670,169 @@ const KEYMAP = {
 // when the input has them (P1 — the Terminal recalls history),
 // otherwise they are swallowed exactly as before (the M4 behaviour,
 // kept); any other Ctrl+printable is swallowed, never typed.
+// Wave A TextInput prop pipeline. Desktop has a physical
+// keyboard, so keyboardType/inputMode filter inserted characters
+// (the soft-keyboard layout they name on mobile), autoCapitalize
+// transforms inserts when explicitly set (the mobile "sentences"
+// default is NOT applied to a physical keyboard — Terminal and
+// password fields must type what was pressed; named divergence),
+// maxLength caps inserts, editable={false} blocks every edit
+// path (selection/copy still work).
+const KEYBOARD_TYPES = new Set([
+  "default",
+  "email-address",
+  "numeric",
+  "phone-pad",
+  "number-pad",
+  "decimal-pad",
+  "ascii-capable",
+  "numbers-and-punctuation",
+  "url",
+  "name-phone-pad",
+  "twitter",
+  "web-search",
+  "visible-password",
+  "ascii-capable-number-pad",
+]);
+const INPUT_MODES = new Set([
+  "none",
+  "text",
+  "decimal",
+  "numeric",
+  "tel",
+  "search",
+  "email",
+  "url",
+]);
+const RETURN_KEY_TYPES = new Set([
+  "done",
+  "go",
+  "next",
+  "search",
+  "send",
+  "default",
+  "emergency-call",
+  "google",
+  "join",
+  "route",
+  "yahoo",
+  "continue",
+  "previous",
+]);
+function inputFilterKind(inst) {
+  const props = inst.props || {};
+  if (props.inputMode && INPUT_MODES.has(props.inputMode)) return props.inputMode;
+  switch (props.keyboardType) {
+    case "number-pad":
+    case "ascii-capable-number-pad":
+      return "digits";
+    case "numeric":
+      return "numeric";
+    case "decimal-pad":
+      return "decimal";
+    case "phone-pad":
+      return "tel";
+    case "email-address":
+      return "email";
+    case "url":
+      return "url";
+    default:
+      return "text";
+  }
+}
+function filterInsertText(inst, insert, contextBefore, contextAfter) {
+  const kind = inputFilterKind(inst);
+  if (kind === "none") return "";
+  if (kind === "text" || kind === "search") return insert;
+  let out = "";
+  for (const ch of insert) {
+    if (kind === "digits") {
+      if (ch >= "0" && ch <= "9") out += ch;
+    } else if (kind === "numeric" || kind === "decimal") {
+      if (ch >= "0" && ch <= "9") out += ch;
+      else if (ch === "." && !(contextBefore + out + contextAfter).includes("."))
+        out += ch;
+      else if (ch === "-" && kind === "numeric" && contextBefore === "" && out === "")
+        out += ch;
+    } else if (kind === "tel") {
+      if ((ch >= "0" && ch <= "9") || ch === "+" || ch === "*" || ch === "#") out += ch;
+    } else if (kind === "email" || kind === "url") {
+      if (!/\s/.test(ch)) out += ch;
+    } else out += ch;
+  }
+  return out;
+}
+function capitalizeInsert(inst, insert, contextBefore) {
+  const mode = inst.props && inst.props.autoCapitalize;
+  if (!mode || mode === "none" || !insert) return insert;
+  if (mode === "characters") return insert.toUpperCase();
+  if (mode === "words") {
+    let prev = contextBefore ? contextBefore[contextBefore.length - 1] : "";
+    let out = "";
+    for (const ch of insert) {
+      const wordStart = prev === "" || /[\s\-/("']/.test(prev);
+      out += wordStart ? ch.toUpperCase() : ch;
+      prev = ch;
+    }
+    return out;
+  }
+  if (mode === "sentences") {
+    const before = contextBefore.replace(/\s+$/, "");
+    const sentenceStart = before === "" || /[.!?]$/.test(before);
+    let done = false;
+    return insert.replace(/(\S)/g, (ch) => {
+      if (!done && sentenceStart && /[a-z]/i.test(ch)) {
+        done = true;
+        return ch.toUpperCase();
+      }
+      return ch;
+    });
+  }
+  return insert;
+}
+// Prepare an insertion: filter, capitalize, cap to maxLength.
+// replacedLength is the selection length being replaced.
+function prepareInsert(inst, insert, contextBefore, contextAfter, replacedLength) {
+  let out = filterInsertText(inst, insert, contextBefore, contextAfter);
+  out = capitalizeInsert(inst, out, contextBefore);
+  const maxLength = inst.props && inst.props.maxLength;
+  if (typeof maxLength === "number" && maxLength >= 0) {
+    const current = textInputValue(inst).length;
+    const room = Math.max(0, maxLength - (current - (replacedLength || 0)));
+    out = out.slice(0, room);
+  }
+  return out;
+}
+function isEditableInput(inst) {
+  return !(inst.props && inst.props.editable === false);
+}
+// Single notify point for value changes: uncontrolled state,
+// onChangeText, and onChange {nativeEvent:{text,target}}.
+function notifyTextChange(inst, next) {
+  if (!isControlledInput(inst)) inst._uncontrolledValue = next;
+  const props = inst.props || {};
+  if (typeof props.onChangeText === "function") props.onChangeText(next);
+  if (typeof props.onChange === "function")
+    props.onChange({ nativeEvent: { text: next, target: inst.yogaId } });
+}
+// Insert text at the selection through the prop pipeline.
+function insertTextAtSelection(inst, rawInsert) {
+  const value = textInputValue(inst);
+  const { start, end } = selectionRangeFor(inst);
+  const insert = prepareInsert(
+    inst,
+    rawInsert,
+    value.slice(0, start),
+    value.slice(end),
+    end - start,
+  );
+  if (!insert && start === end) return false;
+  textInputChanger(inst)(
+    value.slice(0, start) + insert + value.slice(end),
+    start + insert.length,
+  );
+  return true;
+}
 // The edit closure for a TextInput: records one undo step, calls
 // onChangeText, and collapses the selection to the new caret.
 // Hoisted out of handleTextInputKey so the text context menu's
@@ -4140,11 +4844,23 @@ const KEYMAP = {
 function textInputChanger(inst) {
   const props = inst.props || {};
   return (next, nextOffset) => {
+    // editable={false}: no edit path mutates (Wave A).
+    if (!isEditableInput(inst)) return;
+    // maxLength safety net for any insert site that did not cap
+    // through prepareInsert: growth past the cap truncates.
+    const maxLength = props.maxLength;
+    if (
+      typeof maxLength === "number" &&
+      maxLength >= 0 &&
+      next.length > maxLength &&
+      next.length > textInputValue(inst).length
+    )
+      next = next.slice(0, maxLength);
     const prev = selectionRangeFor(inst);
     // Record the pre-edit state first: every edit through here is
     // one undo step, and a new edit clears the redo stack.
     pushUndo(inst);
-    if (typeof props.onChangeText === "function") props.onChangeText(next);
+    notifyTextChange(inst, next);
     // Clamp against the NEW value's length: props.value is still the
     // old value until the state update flushes.
     const caret = Math.max(0, Math.min(next.length, nextOffset));
@@ -4197,15 +4913,13 @@ function pasteTextInput(inst) {
     Sevyn.log("paste: clipboard empty");
   }
   if (text !== "") {
-    const { start, end } = selectionRangeFor(inst);
     // A single-line input cannot hold a newline: strip it (a
     // pasted key never has one; a pasted paragraph stays one
-    // line). Multiline keeps newlines.
+    // line). Multiline keeps newlines. The insert then runs the
+    // Wave A pipeline (keyboardType filter, autoCapitalize,
+    // maxLength, editable).
     const insert = multiline ? text : text.replace(/[\r\n]+/g, "");
-    textInputChanger(inst)(
-      value.slice(0, start) + insert + value.slice(end),
-      start + insert.length,
-    );
+    insertTextAtSelection(inst, insert);
   }
 }
 
@@ -4215,6 +4929,30 @@ function handleTextInputKey(inst, ev) {
   const multiline = !!props.multiline;
   const offset = caretOffsetFor(inst);
   const change = textInputChanger(inst);
+  // onKeyPress (Wave A): every pressed key, RN shape
+  // {nativeEvent:{key}} — printable keys carry the character,
+  // named keys their RN names. Fires before the edit it causes;
+  // there is no preventDefault in RN, so it cannot veto.
+  if (typeof props.onKeyPress === "function") {
+    const pair = KEYMAP[ev.key];
+    const keyName =
+      ev.key === 14
+        ? "Backspace"
+        : ev.key === 28
+          ? "Enter"
+          : pair
+            ? ev.shift
+              ? pair[1]
+              : pair[0]
+            : KEY_NAMES[ev.key] || "";
+    if (keyName) {
+      try {
+        props.onKeyPress({ nativeEvent: { key: keyName, target: inst.yogaId } });
+      } catch (e) {
+        Sevyn.log("onKeyPress failed: " + (e && e.message ? e.message : String(e)));
+      }
+    }
+  }
   // Copy/paste/cut (gap unit 2) and select-all / undo / redo
   // (gap unit 4): Ctrl+A/Z/Y, using the modifier state unit 1 puts
   // on the event. A Ctrl+letter that is not C/X/V/A/Z/Y/F/S is
@@ -4305,19 +5043,40 @@ function handleTextInputKey(inst, ev) {
         return true;
       }
       return false;
-    case 28: // Enter — submit, or a newline when multiline.
-      if (multiline) {
-        // A newline replaces the selection, like typed text.
-        const { start, end } = selectionRangeFor(inst);
-        change(value.slice(0, start) + "\n" + value.slice(end), start + 1);
-      } else if (typeof props.onSubmitEditing === "function") {
-        // The submit event carries the Shift state (gap unit 5): a
-        // find field tells Enter (next match) from Shift+Enter
-        // (previous match) from it. Existing handlers take no
-        // argument and are unaffected.
-        props.onSubmitEditing({ nativeEvent: { shiftKey: !!ev.shift } });
+    case 28: {
+      // Enter — submit, or a newline when multiline.
+      // submitBehavior (Wave A): "submit" submits even when
+      // multiline, "blurAndSubmit" submits then blurs, "newline"
+      // is the multiline default. blurOnSubmit blurs after submit
+      // when explicitly true — the desktop default keeps focus
+      // (Terminal/find fields submit repeatedly; RN mobile blurs
+      // by default — named divergence, explicit prop wins).
+      const behavior = props.submitBehavior;
+      const wantsNewline =
+        multiline && behavior !== "submit" && behavior !== "blurAndSubmit";
+      if (wantsNewline) {
+        insertTextAtSelection(inst, "\n");
+      } else {
+        if (typeof props.onSubmitEditing === "function") {
+          // The submit event carries the Shift state (gap unit 5)
+          // plus the RN text + returnKeyType/enterKeyHint label
+          // (Wave A — the label has no soft keyboard to paint on
+          // desktop, so it rides the event instead).
+          props.onSubmitEditing({
+            nativeEvent: {
+              text: textInputValue(inst),
+              shiftKey: !!ev.shift,
+              returnKeyType: props.returnKeyType || props.enterKeyHint || "default",
+              target: inst.yogaId,
+            },
+          });
+        }
+        if (props.blurOnSubmit === true || behavior === "blurAndSubmit") {
+          focusInstance(null);
+        }
       }
       return true;
+    }
     case 14: {
       // Backspace — delete the selection, else the char
       // before the caret.
@@ -4416,16 +5175,12 @@ function handleTextInputKey(inst, ev) {
       return true;
     default: {
       const pair = KEYMAP[ev.key];
-      if (pair && typeof props.onChangeText === "function") {
-        // Insert at the caret — replacing the selection when one
-        // exists, like Backspace/Delete above.
-        const { start, end } = selectionRangeFor(inst);
-        const ch = ev.shift ? pair[1] : pair[0];
-        if (start !== end) {
-          change(value.slice(0, start) + ch + value.slice(end), start + 1);
-        } else {
-          change(value.slice(0, offset) + ch + value.slice(offset), offset + 1);
-        }
+      if (pair) {
+        // Insert at the caret through the Wave A pipeline
+        // (keyboardType/inputMode filter, autoCapitalize,
+        // maxLength, editable, uncontrolled defaultValue) —
+        // replacing the selection when one exists.
+        insertTextAtSelection(inst, ev.shift ? pair[1] : pair[0]);
       }
       return true;
     }
@@ -4674,14 +5429,16 @@ function handleKey(ev) {
     }
   }
   if (focusedInstance && focusedInstance.type === "TextInput") {
-    const caretBefore = caretOffsetFor(focusedInstance);
-    if (handleTextInputKey(focusedInstance, ev)) {
+    const input = focusedInstance;
+    const caretBefore = caretOffsetFor(input);
+    if (handleTextInputKey(input, ev)) {
       // A keyboard caret move (arrows/Home/End/Ctrl+A) reveals
       // the caret in a multiline field; edits already asked via
       // textInputChanger. A wheel scroll never reaches here, so
-      // it never fights the reader.
-      if (caretOffsetFor(focusedInstance) !== caretBefore)
-        requestCaretReveal(focusedInstance);
+      // it never fights the reader. (blurOnSubmit may have
+      // blurred the field inside the handler — read the captured
+      // instance, not focusedInstance.)
+      if (caretOffsetFor(input) !== caretBefore) requestCaretReveal(input);
       SevynReconciler.flushSyncWork();
       presentRoot();
       return;
@@ -4831,10 +5588,10 @@ function stripNewlinesFor(inst, text) {
 // replaceRange's single-mutation point — the drag commit uses it
 // directly so a same-input move is one mutation, not two.
 function applyInputValue(inst, next, caret) {
+  if (!isEditableInput(inst)) return caretOffsetFor(inst);
   const prev = selectionRangeFor(inst);
   pushUndo(inst);
-  const props = inst.props || {};
-  if (typeof props.onChangeText === "function") props.onChangeText(next);
+  notifyTextChange(inst, next);
   const c = Math.max(0, Math.min(next.length, caret));
   inst.caretOffset = c;
   inst.selectionAnchor = null;
@@ -4846,8 +5603,14 @@ function applyInputValue(inst, next, caret) {
 }
 
 function replaceRange(inst, start, end, insert) {
-  const text = stripNewlinesFor(inst, insert);
   const value = textInputValue(inst);
+  const text = prepareInsert(
+    inst,
+    stripNewlinesFor(inst, insert),
+    value.slice(0, start),
+    value.slice(end),
+    end - start,
+  );
   const next = value.slice(0, start) + text + value.slice(end);
   return applyInputValue(inst, next, start + text.length);
 }
@@ -5110,6 +5873,260 @@ function endResponder(ev, terminated) {
   }
 }
 
+// Press/hover state (Wave A Pressable parity): pressed between
+// button-down and release (onPressIn/onPressOut/onLongPress with
+// delayLongPress, default 500ms), hovered from pointer motion
+// (onHoverIn/onHoverOut + style/children function state).
+// onPress itself still fires on button-down — the shell's
+// drag-from-press patterns depend on it (named divergence from
+// RN's release-time onPress; onPressIn precedes it, onPressOut
+// follows on release).
+let pressedInstance = null;
+let pressInside = false;
+let longPressTimer = null;
+let hoveredInstances = new Set();
+let hoverTrackingNeeded = false;
+function noteHoverInterest(inst) {
+  const p = inst.props || {};
+  if (
+    typeof p.onHoverIn === "function" ||
+    typeof p.onHoverOut === "function" ||
+    typeof p.style === "function"
+  )
+    hoverTrackingNeeded = true;
+}
+function isPressableInst(inst) {
+  const p = inst.props || {};
+  return (
+    inst.type === "Pressable" ||
+    typeof p.onPress === "function" ||
+    typeof p.onPressIn === "function" ||
+    typeof p.onPressOut === "function" ||
+    typeof p.onLongPress === "function"
+  );
+}
+function pressEventFor(inst, ev) {
+  const event = pressEventFrom(ev);
+  event.nativeEvent.target = inst.yogaId;
+  if (ev && typeof ev.x === "number") {
+    const box = absoluteBox(inst);
+    event.nativeEvent.locationX = ev.x - box.x;
+    event.nativeEvent.locationY = ev.y - box.y;
+    event.nativeEvent.pageX = ev.x;
+    event.nativeEvent.pageY = ev.y;
+  }
+  return event;
+}
+function cancelLongPress() {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+}
+function beginPress(inst, ev) {
+  if (!isPressableInst(inst) || isDisabled(inst)) return false;
+  pressedInstance = inst;
+  pressInside = true;
+  inst._pressed = true;
+  applyStyleToNode(inst);
+  const p = inst.props || {};
+  if (typeof p.onPressIn === "function") {
+    try {
+      p.onPressIn(pressEventFor(inst, ev));
+    } catch (e) {
+      Sevyn.log("onPressIn failed: " + (e && e.message ? e.message : String(e)));
+    }
+  }
+  cancelLongPress();
+  if (typeof p.onLongPress === "function") {
+    const delay =
+      typeof p.delayLongPress === "number" && p.delayLongPress >= 0
+        ? p.delayLongPress
+        : 500;
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null;
+      if (pressedInstance === inst && pressInside && !isDisabled(inst)) {
+        try {
+          p.onLongPress(pressEventFor(inst, ev));
+        } catch (e) {
+          Sevyn.log("onLongPress failed: " + (e && e.message ? e.message : String(e)));
+        }
+        SevynReconciler.flushSyncWork();
+        presentRoot();
+      }
+    }, delay);
+    if (longPressTimer && typeof longPressTimer.unref === "function")
+      longPressTimer.unref();
+  }
+  return true;
+}
+function endPress(ev) {
+  const inst = pressedInstance;
+  if (!inst) return false;
+  pressedInstance = null;
+  pressInside = false;
+  cancelLongPress();
+  if (inst._pressed) {
+    inst._pressed = false;
+    applyStyleToNode(inst);
+    const p = inst.props || {};
+    if (typeof p.onPressOut === "function") {
+      try {
+        p.onPressOut(pressEventFor(inst, ev || { x: 0, y: 0 }));
+      } catch (e) {
+        Sevyn.log("onPressOut failed: " + (e && e.message ? e.message : String(e)));
+      }
+    }
+  }
+  return true;
+}
+// Deepest hover-interested instance under the point (+ its
+// hover-interested ancestors). Walk mirrors emit coordinates,
+// including ScrollView offsets/clips and pointerEvents.
+function hoverChainAt(x, y) {
+  if (!rootContainer) return [];
+  let best = null;
+  let bestDepth = -1;
+  function walk(inst, ox, oy, clip, depth) {
+    if (inst.hidden) return;
+    const l = Sevyn.yogaGetLayout(inst.yogaId);
+    const bx = ox + l.x;
+    const by = oy + l.y;
+    const slop = hitSlopOf(inst);
+    const inBox =
+      x >= bx - (slop ? slop.left : 0) &&
+      x < bx + l.width + (slop ? slop.right : 0) &&
+      y >= by - (slop ? slop.top : 0) &&
+      y < by + l.height + (slop ? slop.bottom : 0);
+    const inClip =
+      !clip || (x >= clip.x && x < clip.x + clip.w && y >= clip.y && y < clip.y + clip.h);
+    if (!inBox && inst.type !== "ScrollView") {
+      // Children can overflow a non-clipping parent; only prune
+      // when this subtree cannot contain the point is unknowable,
+      // so keep walking (trees here are UI-sized).
+    }
+    const p = inst.props || {};
+    const interested =
+      typeof p.onHoverIn === "function" ||
+      typeof p.onHoverOut === "function" ||
+      typeof p.style === "function";
+    if (interested && inBox && inClip && pointerEventsAllow(inst, true)) {
+      if (depth >= bestDepth) {
+        best = inst;
+        bestDepth = depth;
+      }
+    }
+    let childClip = clip;
+    let dx = 0;
+    let dy = 0;
+    if (inst.type === "ScrollView") {
+      childClip = { x: bx, y: by, w: l.width, h: l.height };
+      const horizontal = isHorizontalScrollView(inst);
+      dx = horizontal ? -inst.scrollX : 0;
+      dy = horizontal ? 0 : -inst.scrollY;
+    }
+    if (inst.type === "Text" || inst.type === "#text") return;
+    for (const c of inst.children) walk(c, bx + dx, by + dy, childClip, depth + 1);
+  }
+  for (const c of rootContainer.children) walk(c, 0, 0, null, 0);
+  if (!best) return [];
+  const chain = [];
+  for (let n = best; n && n.type !== "#root"; n = n.parent) {
+    const p = n.props || {};
+    if (
+      typeof p.onHoverIn === "function" ||
+      typeof p.onHoverOut === "function" ||
+      typeof p.style === "function"
+    )
+      chain.push(n);
+  }
+  return chain;
+}
+function updateHover(ev) {
+  if (!hoverTrackingNeeded && hoveredInstances.size === 0) return false;
+  const next = new Set(hoverChainAt(ev.x, ev.y));
+  let changed = false;
+  for (const inst of Array.from(hoveredInstances)) {
+    if (!next.has(inst)) {
+      hoveredInstances.delete(inst);
+      inst._hovered = false;
+      applyStyleToNode(inst);
+      changed = true;
+      const p = inst.props || {};
+      if (typeof p.onHoverOut === "function") {
+        try {
+          p.onHoverOut(pressEventFor(inst, ev));
+        } catch {}
+      }
+    }
+  }
+  for (const inst of next) {
+    if (!hoveredInstances.has(inst)) {
+      hoveredInstances.add(inst);
+      inst._hovered = true;
+      applyStyleToNode(inst);
+      changed = true;
+      const p = inst.props || {};
+      if (typeof p.onHoverIn === "function") {
+        try {
+          p.onHoverIn(pressEventFor(inst, ev));
+        } catch {}
+      }
+    }
+  }
+  return changed;
+}
+// Press move in/out of the press rect (box + hitSlop +
+// pressRetentionOffset): leaving fires onPressOut and cancels
+// the long press; re-entering while held fires onPressIn again.
+function updatePressInside(ev) {
+  const inst = pressedInstance;
+  if (!inst || !pointerButtonHeld) return false;
+  const box = absoluteBox(inst);
+  const slop = hitSlopOf(inst) || { top: 0, left: 0, bottom: 0, right: 0 };
+  const retention =
+    inst.props && typeof inst.props.pressRetentionOffset === "object"
+      ? inst.props.pressRetentionOffset
+      : null;
+  const extra = retention
+    ? {
+        top: Number(retention.top) || 0,
+        left: Number(retention.left) || 0,
+        bottom: Number(retention.bottom) || 0,
+        right: Number(retention.right) || 0,
+      }
+    : slop;
+  const inside =
+    ev.x >= box.x - extra.left &&
+    ev.x < box.x + box.width + extra.right &&
+    ev.y >= box.y - extra.top &&
+    ev.y < box.y + box.height + extra.bottom;
+  if (inside === pressInside) return false;
+  pressInside = inside;
+  const p = inst.props || {};
+  if (!inside) {
+    cancelLongPress();
+    if (inst._pressed) {
+      inst._pressed = false;
+      applyStyleToNode(inst);
+      if (typeof p.onPressOut === "function") {
+        try {
+          p.onPressOut(pressEventFor(inst, ev));
+        } catch {}
+      }
+    }
+  } else if (!inst._pressed) {
+    inst._pressed = true;
+    applyStyleToNode(inst);
+    if (typeof p.onPressIn === "function") {
+      try {
+        p.onPressIn(pressEventFor(inst, ev));
+      } catch {}
+    }
+  }
+  return true;
+}
+
 function handlePointer(ev) {
   // Responder (RN P3): release/leave ends a claimed gesture before
   // the drag-select bookkeeping below; motion while held feeds it.
@@ -5121,6 +6138,15 @@ function handlePointer(ev) {
     endResponder(ev, true);
     SevynReconciler.flushSyncWork();
     presentRoot();
+  }
+  // Wave A: release/leave ends the press (onPressOut, pressed
+  // style clears) — the release path otherwise returns without
+  // presenting, so flush+present here when a press was active.
+  if (ev.type === "leave" || (ev.type === "button" && !ev.pressed)) {
+    if (endPress(ev)) {
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+    }
   }
   if (ev.type === "button" && !ev.pressed) {
     pointerButtonHeld = false;
@@ -5335,6 +6361,9 @@ function handlePointer(ev) {
           changed = true;
       }
     }
+    // Wave A hover + press-rect tracking on motion.
+    if (updateHover(moveEv)) changed = true;
+    if (updatePressInside(moveEv)) changed = true;
     if (changed) {
       SevynReconciler.flushSyncWork();
       presentRoot();
@@ -5362,6 +6391,66 @@ function handlePointer(ev) {
     textDrag = null;
     textDragSource = null;
     return;
+  }
+  // disabled (Wave A): no focus, no press/responder/menu.
+  if (isDisabled(inst)) {
+    textDrag = null;
+    textDragSource = null;
+    SevynReconciler.flushSyncWork();
+    presentRoot();
+    return;
+  }
+  // keyboardShouldPersistTaps (Wave A, explicit prop only — the
+  // desktop default keeps today's focus behaviour): with a field
+  // focused ("keyboard open"), a tap inside a ScrollView that
+  // sets the prop either keeps the field focused while the tap
+  // lands ("always", or "handled" when a child handles it),
+  // dismisses it ("handled" unhandled), or dismisses and
+  // swallows the tap ("never", RN semantics).
+  let suppressPress = false;
+  let keepKeyboardFocus = false;
+  let blurKeyboard = false;
+  if (
+    isLeftButton(ev) &&
+    focusedInstance &&
+    focusedInstance.type === "TextInput" &&
+    inst !== focusedInstance &&
+    inst.type !== "TextInput"
+  ) {
+    let scrollAncestor = null;
+    for (let n = inst; n && n.type !== "#root"; n = n.parent) {
+      if (
+        n.type === "ScrollView" &&
+        n.props &&
+        n.props.keyboardShouldPersistTaps !== undefined
+      ) {
+        scrollAncestor = n;
+        break;
+      }
+    }
+    if (scrollAncestor) {
+      const mode = scrollAncestor.props.keyboardShouldPersistTaps;
+      if (mode === "always") keepKeyboardFocus = true;
+      else if (mode === "never") {
+        blurKeyboard = true;
+        suppressPress = true;
+      } else if (mode === "handled") {
+        let handled = false;
+        for (let n = inst; n && n !== scrollAncestor.parent; n = n.parent) {
+          if (
+            n.type === "Pressable" ||
+            (n.props && typeof n.props.onPress === "function") ||
+            hasResponderHandlers(n)
+          ) {
+            handled = true;
+            break;
+          }
+          if (n === scrollAncestor) break;
+        }
+        if (handled) keepKeyboardFocus = true;
+        else blurKeyboard = true;
+      }
+    }
   }
   if (isRightButton(ev)) {
     // Read-only selection (fix 4d): a right-click on a selectable
@@ -5450,7 +6539,13 @@ function handlePointer(ev) {
       // would hide the range this press is supposed to drag.
       const preRange = inst.type === "TextInput" ? selectionRangeFor(inst) : null;
       const preCaret = inst.type === "TextInput" ? caretOffsetFor(inst) : 0;
-      focusInstance(inst);
+      if (keepKeyboardFocus) {
+        // Tap lands, field keeps focus (persist-taps above).
+      } else if (blurKeyboard) {
+        focusInstance(null);
+      } else {
+        focusInstance(inst);
+      }
       if (inst.type === "TextInput" && isLeftButton(ev)) {
         // Left press on a TextInput starts a drag-select: the anchor is
         // the char under the pointer (click-to-place — a press with no
@@ -5499,12 +6594,14 @@ function handlePointer(ev) {
         textDrag = null;
       }
     }
-    const responderClaimed = isLeftButton(ev) && claimResponder(inst, ev, "start");
-    if (inst.props && inst.props.onPress && !responderClaimed) {
+    if (isLeftButton(ev) && !suppressPress) beginPress(inst, ev);
+    const responderClaimed =
+      isLeftButton(ev) && !suppressPress && claimResponder(inst, ev, "start");
+    if (inst.props && inst.props.onPress && !responderClaimed && !suppressPress) {
       // A press carries the modifiers held at the moment of the
       // click (gap unit 13) — Ctrl/Cmd-click and Shift-click in the
       // Files list read them here.
-      inst.props.onPress(pressEventFrom(ev));
+      inst.props.onPress(pressEventFor(inst, ev));
       // Pinpoint a stuck tap: if the loop wedges inside the navigation,
       // the "onPress returned" line never appears; if it wedges in the
       // flush (the go-live mount render), only that line appears.
@@ -6063,6 +7160,7 @@ const hostConfig = {
 
   createInstance(type, props, rootContainerInstance, hostContext, internalHandle) {
     const inst = makeInstance(type, props);
+    noteHoverInterest(inst);
     applyStyleToNode(inst);
     if (type === "Text") installTextMeasure(inst);
     if (type === "Image") installImageMeasure(inst);
@@ -6173,6 +7271,8 @@ const hostConfig = {
   },
   commitUpdate(instance, type, prevProps, nextProps, internalInstanceHandle) {
     instance.props = nextProps;
+    noteHoverInterest(instance);
+    warnUnimplementedProps(instance);
     applyStyleToNode(instance);
     // A value change must re-measure the input: re-installing the
     // measure function marks the Yoga node dirty, so the next layout
@@ -6221,6 +7321,12 @@ const hostConfig = {
       notifyTextInputActive();
     }
     if (activeSelectableText === node) activeSelectableText = null;
+    if (pressedInstance === node) {
+      pressedInstance = null;
+      pressInside = false;
+      cancelLongPress();
+    }
+    hoveredInstances.delete(node);
   },
 
   scheduleTimeout(fn, delay) {
@@ -6606,6 +7712,31 @@ function flushScrollPhysics(instance) {
 // above; a programmatic scrollBy snaps immediately and fires
 // onScroll only; a multiline TextInput keeps the discrete path.
 function scrollByGesture(instance, dx, dy, gesture) {
+  // scrollEnabled={false} (Wave A): the user gesture does not
+  // scroll (programmatic scrollTo/scrollBy still do, as in RN).
+  if (
+    gesture &&
+    instance.type === "ScrollView" &&
+    instance.props &&
+    instance.props.scrollEnabled === false
+  )
+    return;
+  // keyboardDismissMode (Wave A): "on-drag"/"interactive" blur
+  // the focused field when a scroll gesture starts ("interactive"
+  // has no drag-tracking surface on desktop, so it dismisses at
+  // gesture start like on-drag — named limit).
+  if (
+    gesture &&
+    instance.type === "ScrollView" &&
+    instance.props &&
+    (instance.props.keyboardDismissMode === "on-drag" ||
+      instance.props.keyboardDismissMode === "interactive") &&
+    focusedInstance &&
+    focusedInstance.type === "TextInput" &&
+    (dx || dy)
+  ) {
+    focusInstance(null);
+  }
   // Pull-to-refresh: a user gesture pulling down at the top of
   // a vertical ScrollView with a refreshControl accumulates
   // raw pull (painted with rubber-band resistance); crossing
@@ -6759,7 +7890,7 @@ function scrollAt(ev) {
     const y = oy + l.y;
     if (ev.x < x || ev.y < y || ev.x >= x + l.width || ev.y >= y + l.height) return;
     if (inst.type === "ScrollView") {
-      candidates.push(inst);
+      if (pointerEventsAllow(inst, true)) candidates.push(inst);
       const horizontal = isHorizontalScrollView(inst);
       const dx = horizontal ? -inst.scrollX : 0;
       const dy = horizontal ? 0 : -inst.scrollY;
@@ -6793,9 +7924,12 @@ function scrollAt(ev) {
     const rc = horizontal ? null : refreshControlProps(inst);
     const canRefresh =
       !!rc && rc.enabled !== false && !rc.refreshing && dy < 0 && inst.scrollY <= 0;
-    const canScroll = horizontal
-      ? (dx > 0 && inst.scrollX < max.x) || (dx < 0 && inst.scrollX > 0)
-      : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0) || canRefresh;
+    const enabled = !(inst.props && inst.props.scrollEnabled === false);
+    const canScroll =
+      enabled &&
+      (horizontal
+        ? (dx > 0 && inst.scrollX < max.x) || (dx < 0 && inst.scrollX > 0)
+        : (dy > 0 && inst.scrollY < max.y) || (dy < 0 && inst.scrollY > 0) || canRefresh);
     if (canScroll) {
       target = inst;
       break;
@@ -6923,6 +8057,10 @@ module.exports = {
   _instancesByYogaId: instancesByYogaId,
   _presentRoot: presentRoot,
   _opsCacheStats: () => ({ hits: opsCacheHits, misses: opsCacheMisses }),
+  _propWarnings: () => Array.from(propWarningsSeen),
+  _resetPropWarnings: () => propWarningsSeen.clear(),
+  _ellipsizeText: ellipsizeText,
+  _applyTextTransform: applyTextTransform,
   _resetOpsCacheStats: () => {
     opsCacheHits = 0;
     opsCacheMisses = 0;
