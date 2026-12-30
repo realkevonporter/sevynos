@@ -51,12 +51,12 @@ import {
 
 export const APP_ID = "underground";
 /** Keep in lockstep with manifest.json version. */
-export const GAME_VERSION = "1.11.11";
+export const GAME_VERSION = "1.12.0";
 /** Engine release this build targets (sevyn-gamed STATUS does
  * not report an engine version, so this compile-time constant
  * tied to the game-engine pin is the honest source; bump it
  * with the pin). */
-export const ENGINE_VERSION = "0.26.1";
+export const ENGINE_VERSION = "0.27.0";
 
 // ------------------------------------------------------------------
 // Cars, paint, parts (all original names/designs)
@@ -912,6 +912,10 @@ export interface RealismLightOptions {
   adaptiveTargetMs?: number;
   /** 1.6.0 adaptive knobs UI: explicit user feature toggles. */
   knobs?: AdaptiveKnobs;
+  /** Player speed (m/s): motion-blur shutter widens with
+   * speed (0.5 at rest -> 0.85 flat-out) so the world
+   * streaks harder the faster you go. Omitted = 0.5. */
+  speedMps?: number;
 }
 
 /** Engine v0.12.0 increment-2 quality knobs per tier:
@@ -1078,14 +1082,18 @@ export function applyRealismLights(
       drs: false,
     },
     groundY: opts.groundY ?? 0,
+    // Visual overhaul (2026-12-30): full clearcoat at low
+    // roughness so paint mirrors the neon; exposure/bloom/
+    // volumetric lifted and the fog warmed toward sodium/
+    // neon haze — the old rig crushed to black between pools.
     clearcoat: wet
-      ? { amount: 0.85, roughness: 0.08 }
+      ? { amount: 1.0, roughness: 0.04 }
       : { amount: 0.5, roughness: 0.12 },
-    exposure: lights.exposure ?? 1.15,
+    exposure: lights.exposure ?? 1.3,
     wetness: wet ? 0.92 : 0,
-    bloom: wet ? 0.55 : 0,
+    bloom: wet ? 0.7 : 0,
     fog: {
-      color: lights.fog?.color ?? [0.03, 0.045, 0.095],
+      color: lights.fog?.color ?? [0.055, 0.06, 0.11],
       density: lights.fog?.density ?? 0.0055,
       // Fog hugs the wet street: density falls exp(-0.055*h)
       // above groundY, so rooftops clear while the road
@@ -1094,8 +1102,11 @@ export function applyRealismLights(
       heightFalloff: engineWorldKnobs(tier).waterSky.fogInscatterEnabled ? 0.055 : 0.035,
     },
     planar: { enabled: wet, budgetMs: opts.adaptiveTargetMs ?? 33.3 },
-    volumetric: { strength: wet ? 0.85 : 0.5 },
-    motionBlurShutter: 0.5,
+    volumetric: { strength: wet ? 1.0 : 0.5 },
+    // Shutter widens with speed: 180-degree at rest, ~0.85
+    // (long streaks) at 50+ m/s. Speed feel, not a toggle.
+    motionBlurShutter:
+      0.5 + Math.min(0.35, Math.max(0, opts.speedMps ?? 0) * 0.007),
   };
   if (opts.frameIndex !== undefined) out.frameIndex = opts.frameIndex;
   if (opts.shadowHeadlightSpots !== undefined && out.spots) {
@@ -2075,6 +2086,14 @@ export function buildStaticInstances(
   // static stream and draw count drop on weaker GPUs.
   const propRadius = quality > 0 ? 175 : 110;
   const signRadius = quality > 0 ? 190 : 120;
+  // Visual overhaul sign density is radius-gated per tier so
+  // tier 1 (GF65) holds its draw count: second-wall signs and
+  // blade signs only stream near the car, lamp glow pools
+  // nearer still; tier 2 widens every radius, tier 0 keeps
+  // only second-wall signs close in.
+  const extraSignRadius = quality >= 2 ? 175 : quality > 0 ? 145 : 110;
+  const bladeSignRadius = quality >= 2 ? 150 : quality > 0 ? 125 : 0;
+  const lampPoolRadius = quality >= 2 ? 140 : quality > 0 ? 95 : 0;
   const out: MeshInstance[] = [];
   const near = (x: number, z: number, r: number): boolean => {
     const dx = x - centerX;
@@ -2145,18 +2164,95 @@ export function buildStaticInstances(
       scale3: [b.w / 24, b.height / buildingAuthoredHeight(tier), b.d / 24],
       castShadow: near(b.x, b.z, 110),
     });
+    // Dense signage (visual overhaul): primary wall sign at a
+    // hash-varied height, a second sign on the adjacent street
+    // wall (engine sign2/signWall2 when the city gen provides
+    // them, procedural otherwise), and a vertical blade sign
+    // perpendicular at the corner on a hash share of signed
+    // buildings. Sign models carry no paint/neon slot (the
+    // emissive texture is authored per variant), so variety
+    // comes from variant + height + orientation, not tint.
+    const signHash =
+      Math.abs(Math.sin(b.x * 23.7 + b.z * 41.3) * 43758.5453) % 1;
+    const wallSpots: [number, number, number][] = [
+      [b.x, b.z - b.d / 2 - 0.15, Math.PI],
+      [b.x, b.z + b.d / 2 + 0.15, 0],
+      [b.x - b.w / 2 - 0.15, b.z, -Math.PI / 2],
+      [b.x + b.w / 2 + 0.15, b.z, Math.PI / 2],
+    ];
+    const signY = (frac: number): number =>
+      Math.min(18, Math.max(5.5, b.height * frac));
     if (b.sign >= 0 && near(b.x, b.z, signRadius)) {
-      const spots: [number, number, number][] = [
-        [b.x, b.z - b.d / 2 - 0.15, Math.PI],
-        [b.x, b.z + b.d / 2 + 0.15, 0],
-        [b.x - b.w / 2 - 0.15, b.z, -Math.PI / 2],
-        [b.x + b.w / 2 + 0.15, b.z, Math.PI / 2],
-      ];
-      const [sx, sz, rot] = spots[b.signWall];
+      const [sx, sz, rot] = wallSpots[b.signWall];
       out.push({
         model: modelPath(`sign-${b.sign}.glb`),
-        pos: [sx, Math.min(16, b.height * 0.45), sz],
+        pos: [sx, signY(0.32 + signHash * 0.28), sz],
         rotY: rot,
+        castShadow: false,
+      });
+    }
+    // sign2 is optional in the engine TS (newer city gen);
+    // read it through a cast so this compiles on either pin.
+    const b2 = b as { sign2?: number; signWall2?: number };
+    const hasSign2 = (b2.sign2 ?? -1) >= 0;
+    if (near(b.x, b.z, extraSignRadius)) {
+      if (hasSign2) {
+        const [sx, sz, rot] = wallSpots[b2.signWall2 ?? b.signWall];
+        out.push({
+          model: modelPath(`sign-${b2.sign2}.glb`),
+          pos: [sx, signY(0.26 + ((signHash * 7) % 1) * 0.3), sz],
+          rotY: rot,
+          castShadow: false,
+        });
+      } else if (b.sign >= 0 && signHash < 0.55) {
+        // Adjacent wall (corner wrap): z-wall signs wrap to an
+        // x wall and vice versa, hash picks the corner side.
+        const adjWall =
+          b.signWall < 2
+            ? signHash < 0.28
+              ? 2
+              : 3
+            : signHash < 0.28
+              ? 0
+              : 1;
+        const [sx, sz, rot] = wallSpots[adjWall];
+        out.push({
+          model: modelPath(`sign-${(b.sign + 1 + Math.floor(signHash * 3)) % 4}.glb`),
+          pos: [sx, signY(0.24 + ((signHash * 5) % 1) * 0.3), sz],
+          rotY: rot,
+          castShadow: false,
+        });
+      }
+    }
+    if (
+      (b.sign >= 0 || hasSign2) &&
+      bladeSignRadius > 0 &&
+      signHash >= 0.55 &&
+      signHash < 0.95 &&
+      near(b.x, b.z, bladeSignRadius)
+    ) {
+      // Blade: panel perpendicular to the sign wall at the
+      // corner, long axis vertical (rotZ 90deg), uniform scale
+      // so it reads right under either transform order.
+      const [sx, sz, rot] = wallSpots[b.signWall];
+      const outX = Math.sin(rot);
+      const outZ = Math.cos(rot);
+      const alongX = Math.cos(rot);
+      const alongZ = -Math.sin(rot);
+      const corner = (b.signWall < 2 ? b.w : b.d) / 2 - 1.6;
+      const side = signHash < 0.75 ? 1 : -1;
+      out.push({
+        model: modelPath(
+          `sign-${hasSign2 ? b2.sign2 : (b.sign + 2) % 4}.glb`,
+        ),
+        pos: [
+          sx + outX * 1.5 + alongX * corner * side,
+          6.5 + ((signHash * 11) % 1) * 2.5,
+          sz + outZ * 1.5 + alongZ * corner * side,
+        ],
+        rotY: rot + Math.PI / 2,
+        rotZ: Math.PI / 2,
+        scale3: [0.65, 0.65, 0.65],
         castShadow: false,
       });
     }
@@ -2187,7 +2283,7 @@ export function buildStaticInstances(
     // the ground floor is lit along the whole street.
     const shopHash =
       Math.abs(Math.sin(b.x * 39.7 + b.z * 17.3) * 43758.5453) % 1;
-    if (b.sign >= 0 || shopHash < 0.45) {
+    if (b.sign >= 0 || shopHash < 0.65) {
       const spots: [number, number, number][] = [
         [b.x, b.z - b.d / 2 - 0.4, Math.PI],
         [b.x, b.z + b.d / 2 + 0.4, 0],
@@ -2310,7 +2406,13 @@ export function buildStaticInstances(
       });
     }
   }
-  // Streetlights.
+  // Streetlights + sodium glow pools. No dedicated pool
+  // model exists (storefront spill is baked into that model),
+  // so the pool is glow-cone.glb flattened to a ground streak:
+  // neon slot colours it amber, its authored alpha gradient
+  // fades along the streak away from the pole, and the squash
+  // is on local Y so it reads as spill under either transform
+  // order. Radius-gated per tier (see lampPoolRadius).
   for (const lamp of city.streetlights) {
     if (!near(lamp.x, lamp.z, propRadius)) continue;
     out.push({
@@ -2319,6 +2421,18 @@ export function buildStaticInstances(
       rotY: lamp.heading,
       castShadow: false,
     });
+    if (lampPoolRadius > 0 && near(lamp.x, lamp.z, lampPoolRadius)) {
+      const fx = Math.sin(lamp.heading);
+      const fz = Math.cos(lamp.heading);
+      out.push({
+        model: modelPath("glow-cone.glb"),
+        pos: [lamp.x + fx * 1.1, 0.1, lamp.z + fz * 1.1],
+        rotY: lamp.heading,
+        scale3: [0.85, 0.07, 0.6],
+        neon: [0.85, 0.55, 0.25],
+        castShadow: false,
+      });
+    }
   }
   // Plaza ramps + cones.
   for (const ramp of city.ramps) {
@@ -2539,8 +2653,11 @@ export function carInstances(
       ],
       rotY: vehicle.heading,
       rotX: 0.045,
-      scale3: [0.45, 0.32, 0.55],
-      neon: [0.5, 0.46, 0.38],
+      // Visual overhaul: longer, brighter warm cone (neon slot
+      // is the instance colour) so beams read in the haze
+      // without going opaque at the chase camera.
+      scale3: [0.5, 0.36, 0.62],
+      neon: [0.72, 0.64, 0.48],
       castShadow: false,
       ...(prev ? prevPart(visual.car.headlightAlong, side, visual.car.headlightHeight, prev.heading, 0.045, 0) : {}),
     });
@@ -2565,15 +2682,90 @@ export function carInstances(
   return out;
 }
 
-/** Night lighting rig (1.4.0 realism): moon + nearest
- * streetlights + neon sign pools + headlights, height fog,
- * wet road, clearcoat, planar/volumetric/SSAO/motion-blur via
- * the quality tier. quality is the wetQuality setting:
- * 0 dry/fast tier 0, 1 wet tier 1 (default), 2 wet tier 2.
+/** Neon sign-pool colours by sign variant (visual overhaul:
+ * eight saturated hues so a street of pools never repeats one
+ * colour; index wraps for any variant count). Shared with the
+ * Hartford rig. */
+export const SIGN_NEON_COLORS: [number, number, number][] = [
+  [1.0, 0.36, 0.66], // pink
+  [0.36, 0.88, 1.0], // cyan
+  [1.0, 0.77, 0.25], // amber
+  [0.65, 0.55, 1.0], // violet
+  [0.55, 1.0, 0.4], // lime
+  [1.0, 0.45, 0.2], // orange-red
+  [0.3, 0.55, 1.0], // blue
+  [1.0, 0.3, 0.85], // magenta
+];
+
+/** Deterministic 0..1 hash for light-pool jitter (stable
+ * between re-sorts, so pools never flicker as the cache
+ * refreshes). */
+export function poolHash(x: number, z: number): number {
+  return Math.abs(Math.sin(x * 39.7 + z * 17.3) * 43758.5453) % 1;
+}
+
+/** Underglow pool under the player car, coloured by the
+ * garage neon choice (NEONS) instead of fixed cyan. Neon
+ * "Off" (black) returns null — no light, honestly. */
+export function underglowPoint(
+  vehicle: Vehicle,
+  neonIndex: number | undefined,
+): {
+  pos: [number, number, number];
+  color: [number, number, number];
+  intensity: number;
+  range: number;
+} | null {
+  const idx =
+    (((neonIndex ?? 0) % NEONS.length) + NEONS.length) % NEONS.length;
+  const rgb = NEONS[idx].rgb;
+  if (rgb[0] + rgb[1] + rgb[2] <= 0.01) return null;
+  return {
+    pos: [vehicle.x, vehicle.y - 0.32, vehicle.z],
+    color: rgb,
+    intensity: 9,
+    range: 8,
+  };
+}
+
+/** Taillight red pool just behind the player car: the wet
+ * streak the chase camera actually sees. Small range so it
+ * stays a pool, not a flood. */
+export function taillightPoint(
+  vehicle: Vehicle,
+): {
+  pos: [number, number, number];
+  color: [number, number, number];
+  intensity: number;
+  range: number;
+} {
+  const [fx, fz] = vehicleForward(vehicle);
+  return {
+    pos: [vehicle.x - fx * 2.6, vehicle.y - 0.2, vehicle.z - fz * 2.6],
+    color: [1.0, 0.12, 0.08],
+    intensity: 6,
+    range: 6.5,
+  };
+}
+
+/** Night lighting rig (1.4.0 realism, visual overhaul
+ * 2026-12-30): moon + nearest streetlights + neon sign pools
+ * (tier-gated 4/8/12) + warm storefront pools (4/6/8) +
+ * headlights + underglow/taillight, height fog, wet road,
+ * clearcoat, planar/volumetric/SSAO/motion-blur via the
+ * quality tier. quality is the wetQuality setting: 0 dry/fast
+ * tier 0, 1 wet tier 1 (default), 2 wet tier 2.
  * Streetlights are spots aimed down at the road (point-light
  * cube shadows are not implemented in the engine; spots get
- * real shadow maps), re-picked nearest-first every frame as
- * the car moves; shadow:true follows shadowSpotPlan(tier). */
+ * real shadow maps), re-picked nearest-first as the car moves
+ * (cached, re-sorted after >24 m); shadow:true follows
+ * shadowSpotPlan(tier) and shadow spots lead the list, then
+ * the other headlight, then nearest lamps — headlights and
+ * the closest lamps sit in the first 8 for the volumetric/
+ * planar passes. Point pools carry explicit 13-22 m ranges:
+ * inverse-square falloff means a pool is a local wash, not a
+ * city-wide tint, and clustered lighting (tier caps 16/32/64
+ * per cluster) absorbs the count. */
 const nightLightCache: {
   city: City | null;
   tier: number;
@@ -2581,7 +2773,8 @@ const nightLightCache: {
   z: number;
   lamps: City["streetlights"];
   signs: City["buildings"];
-} = { city: null, tier: -1, x: 0, z: 0, lamps: [], signs: [] };
+  shops: City["buildings"];
+} = { city: null, tier: -1, x: 0, z: 0, lamps: [], signs: [], shops: [] };
 
 export function nightLights(
   city: City,
@@ -2590,10 +2783,16 @@ export function nightLights(
   quality = 1,
   frameIndex?: number,
   adaptiveTargetMs?: number,
+  neonIndex?: number,
 ): SceneLights {
   const tier = qualityTier(quality);
-  // Nearest lamps/signs are re-sorted only after the car moves
-  // >24 m (was: full streetlight+building sort every frame).
+  // Pool counts by tier: sign neon 4/8/12, storefront warm
+  // 4/6/8. Tier 1 total points = 8+6+underglow+taillight = 16,
+  // inside the tier-1 clustered per-cluster cap (32).
+  const signPoolCount = tier >= 2 ? 12 : tier === 1 ? 8 : 4;
+  const shopPoolCount = tier >= 2 ? 8 : tier === 1 ? 6 : 4;
+  // Nearest lamps/signs/shops are re-sorted only after the car
+  // moves >24 m (was: full streetlight+building sort/frame).
   const cache = nightLightCache;
   const fresh =
     cache.city === city &&
@@ -2604,30 +2803,27 @@ export function nightLights(
     cache.tier = tier;
     cache.x = vehicle.x;
     cache.z = vehicle.z;
+    const byDist = (
+      a: { x: number; z: number },
+      b: { x: number; z: number },
+    ): number =>
+      Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+      Math.hypot(b.x - vehicle.x, b.z - vehicle.z);
     cache.lamps = [...city.streetlights]
-      .sort(
-        (a, b) =>
-          Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
-          Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
-      )
+      .sort(byDist)
       .slice(0, tier >= 2 ? 6 : 5);
     cache.signs = city.buildings
       .filter((b) => b.sign >= 0)
-      .sort(
-        (a, b) =>
-          Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
-          Math.hypot(b.x - vehicle.x, b.z - vehicle.z),
-      )
-      .slice(0, 2);
+      .sort(byDist)
+      .slice(0, signPoolCount);
+    // Storefront buildings mirror buildStaticInstances'
+    // placement rule (signed, or shopHash under the share).
+    cache.shops = city.buildings
+      .filter((b) => b.sign >= 0 || poolHash(b.x, b.z) < 0.65)
+      .sort(byDist)
+      .slice(0, shopPoolCount);
   }
   const lamps = cache.lamps;
-  const neonColors: [number, number, number][] = [
-    [1.0, 0.36, 0.66],
-    [0.36, 0.88, 1.0],
-    [1.0, 0.77, 0.25],
-    [0.65, 0.55, 1.0],
-  ];
-  const signs = cache.signs;
   const [fx, fz] = vehicleForward(vehicle);
   const [rx, rz] = vehicleRight(vehicle);
   const headlight = (side: number, shadow: boolean): SpotLight => ({
@@ -2655,7 +2851,7 @@ export function nightLights(
     pos: [lamp.x, 6.3, lamp.z],
     dir: [Math.sin(lamp.heading) * 0.35, -1, Math.cos(lamp.heading) * 0.35],
     color: [1.0, 0.72, 0.42],
-    intensity: 85,
+    intensity: 95,
     range: 46,
     inner: 38,
     outer: 62,
@@ -2670,13 +2866,34 @@ export function nightLights(
   ];
   // Shadow-casting spots first (the daemon gives shadow maps
   // to the first spotShadowCount shadow spots in list order),
-  // then the remaining lamps/headlight as plain spots.
+  // then the non-shadow headlight, then nearest lamps — so
+  // headlights + closest lamps fill the first 8 slots the
+  // volumetric/planar passes read.
   const spots: SpotLight[] = [
     ...headlightSpots.filter((spot) => spot.shadow),
     ...lampSpots.filter((spot) => spot.shadow),
-    ...lampSpots.filter((spot) => !spot.shadow),
     ...headlightSpots.filter((spot) => !spot.shadow),
+    ...lampSpots.filter((spot) => !spot.shadow),
   ];
+  // Pool anchor on the building's sign wall, pushed out over
+  // the sidewalk so the wash lands on street, not inside the
+  // facade (the old rig pooled at the building centre).
+  const wallAnchor = (
+    b: City["buildings"][number],
+    out: number,
+  ): [number, number] => {
+    switch (b.signWall) {
+      case 0:
+        return [b.x, b.z - b.d / 2 - out];
+      case 1:
+        return [b.x, b.z + b.d / 2 + out];
+      case 2:
+        return [b.x - b.w / 2 - out, b.z];
+      default:
+        return [b.x + b.w / 2 + out, b.z];
+    }
+  };
+  const underglow = underglowPoint(vehicle, neonIndex);
   return applyRealismLights(
     {
       sun: {
@@ -2685,30 +2902,68 @@ export function nightLights(
         intensity: 0.55,
         shadow: true,
       },
-      ambient: { sky: [0.1, 0.13, 0.24], ground: [0.05, 0.05, 0.08], intensity: 0.9 },
+      // Ambient lifted off black-crush: sky/ground hemisphere
+      // carries the unlit blocks between pools.
+      ambient: {
+        sky: [0.16, 0.2, 0.34],
+        ground: [0.09, 0.08, 0.12],
+        intensity: 1.0,
+      },
       points: [
-        // Neon sign pools: coloured light spilling onto wet asphalt.
-        ...signs.map((b) => ({
-          pos: [b.x, Math.min(14, b.height * 0.42), b.z] as [number, number, number],
-          color: neonColors[b.sign % neonColors.length],
-          intensity: 85,
-          range: 52,
-        })),
-        // Underglow pool under the player car.
-        {
-          pos: [vehicle.x, 0.5, vehicle.z] as [number, number, number],
-          color: [0.2, 0.75, 0.95] as [number, number, number],
-          intensity: 7,
-          range: 7,
-        },
+        // Neon sign pools: saturated colour spilling onto wet
+        // asphalt, explicit 16-22 m range, hash-jittered
+        // intensity so no two pools match.
+        ...cache.signs.map((b) => {
+          const [px, pz] = wallAnchor(b, 2.2);
+          const h = poolHash(b.x * 1.7, b.z * 2.3);
+          return {
+            pos: [px, Math.min(13, Math.max(4.5, b.height * 0.4)), pz] as [
+              number,
+              number,
+              number,
+            ],
+            color:
+              SIGN_NEON_COLORS[
+                ((b.sign % SIGN_NEON_COLORS.length) +
+                  SIGN_NEON_COLORS.length) %
+                  SIGN_NEON_COLORS.length
+              ],
+            intensity: 50 + h * 25,
+            range: 16 + h * 6,
+          };
+        }),
+        // Storefront warm pools at ground floor: shop-window
+        // spill, 13-17 m range, warm-white jittered per shop.
+        ...cache.shops.map((b) => {
+          const [px, pz] = wallAnchor(b, 1.6);
+          const h = poolHash(b.x * 3.1, b.z * 1.3);
+          return {
+            pos: [px, 2.4, pz] as [number, number, number],
+            color: [1.0, 0.68 + h * 0.14, 0.38 + h * 0.16] as [
+              number,
+              number,
+              number,
+            ],
+            intensity: 24 + h * 12,
+            range: 13 + h * 4,
+          };
+        }),
+        ...(underglow ? [underglow] : []),
+        taillightPoint(vehicle),
       ],
       spots,
       shadowCenter: [vehicle.x, 0, vehicle.z],
       shadowRadius: 60,
-      fog: { color: [0.03, 0.045, 0.095], density: 0.0055 },
+      fog: { color: [0.055, 0.06, 0.11], density: 0.0055 },
       time,
     },
-    { tier, frameIndex, groundY: 0, adaptiveTargetMs },
+    {
+      tier,
+      frameIndex,
+      groundY: 0,
+      adaptiveTargetMs,
+      speedMps: vehicleSpeed(vehicle),
+    },
   );
 }
 
@@ -2723,7 +2978,8 @@ export function rainQuads(
   quality: number,
 ): Quad[] {
   if (quality <= 0 || width <= 0 || height <= 0) return [];
-  const count = quality >= 2 ? 240 : 140;
+  // Visual overhaul: denser rain at every wet tier.
+  const count = quality >= 2 ? 280 : 175;
   const out: Quad[] = [];
   for (let i = 0; i < count; i++) {
     const seedA = Math.abs(Math.sin(i * 127.1) * 43758.5453) % 1;
@@ -2795,12 +3051,18 @@ export function nightSkyQuads(width: number, height: number): Quad[] {
   ];
 }
 
-/** Smoothed chase camera rig. */
+/** Smoothed chase camera rig. fov/shakeT are carried on the
+ * rig so FOV widens smoothly (lerped, never snapped) and the
+ * speed shake is smooth noise, not per-frame jitter. Both are
+ * optional so existing rig literals keep compiling; they
+ * seed on first use. */
 export interface CameraRig {
   x: number;
   y: number;
   z: number;
   heading: number;
+  fov?: number;
+  shakeT?: number;
 }
 
 export function chaseCamera(
@@ -2808,6 +3070,7 @@ export function chaseCamera(
   vehicle: Vehicle,
   dt: number,
   mode: number,
+  tier = 1,
 ): Camera3d {
   const speed = vehicleSpeed(vehicle);
   // Heading follows the car with lag (drift shows the slide).
@@ -2824,11 +3087,31 @@ export function chaseCamera(
   rig.x += (targetX - rig.x) * blend;
   rig.z += (targetZ - rig.z) * blend;
   rig.y += (targetY - rig.y) * blend;
-  const fov = 62 + Math.min(10, speed * 0.14) + (vehicle.nitroActive ? 7 : 0);
+  // Speed feel (visual overhaul): FOV target 62 + up to 14
+  // from speed + 8 on nitro, lerped at ~3.5/s so boost
+  // stretches the world instead of popping it.
+  const fovTarget =
+    62 + Math.min(14, speed * 0.32) + (vehicle.nitroActive ? 8 : 0);
+  rig.fov =
+    (rig.fov ?? 62) +
+    (fovTarget - (rig.fov ?? 62)) * Math.min(1, dt * 3.5);
+  // Subtle smooth-noise shake at speed, wet tiers only:
+  // amplitude ramps in 28 -> 48 m/s, capped at 5 cm so it
+  // reads as road buzz, never as camera error.
+  rig.shakeT = (rig.shakeT ?? 0) + dt;
+  const shakeAmp =
+    tier > 0
+      ? Math.min(1, Math.max(0, (speed - 28) / 20)) * 0.05
+      : 0;
+  const t = rig.shakeT;
+  const shakeX =
+    shakeAmp * (Math.sin(t * 31.7) * 0.6 + Math.sin(t * 47.3 + 1.7) * 0.4);
+  const shakeY =
+    shakeAmp * (Math.sin(t * 39.1 + 0.6) * 0.6 + Math.sin(t * 53.9) * 0.4);
   return {
-    eye: [rig.x, rig.y, rig.z],
+    eye: [rig.x + shakeX, rig.y + shakeY, rig.z],
     target: [vehicle.x + fx * 9, vehicle.y + 1.1, vehicle.z + fz * 9],
-    fov,
+    fov: rig.fov,
   };
 }
 

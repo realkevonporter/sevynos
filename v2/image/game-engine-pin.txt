@@ -89,4 +89,9 @@
 # Tree digest v2: sha256 over symlink targets, the executable-file
 # list, and per-file sha256sums (NUL-safe paths), run in the
 # extracted tree root — see fetch-game-engine.sh.
-eeb833f95fe918f2f61a8e337a02f992fff6fae8 14974059da19388ba53357178140a582952e9589ad037a1fede324f25f48a5c5
+# Bumped 2026-12-30 to v0.27.0 (f46307bd, Underground
+# visual overhaul: neon density/sign variants, wet streaks,
+# black-crush grade fix, paint clearcoat, 12-light arrays;
+# engine PR #34 CI green). Digest validated reproducing
+# v0.26.1 exactly (codeload extracted tree).
+f46307bd319395d5405a2039be17acf6f9949a7c cab375173e936e2b77aad1e10bf7d1278566a4582c8227c36d2d4342f5845133

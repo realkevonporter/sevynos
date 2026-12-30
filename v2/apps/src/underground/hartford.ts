@@ -49,12 +49,18 @@ import {
 import {
   BoxIndex,
   PAINTS,
+  SIGN_NEON_COLORS,
   applyUpgrades,
   carById,
   lodModelFile,
   modelPath,
+  poolHash,
+  qualityTier,
   setupFor,
+  shadowSpotPlan,
   damageForCar,
+  taillightPoint,
+  underglowPoint,
   type CarDef,
   type CarSetup,
   type Career,
@@ -275,6 +281,90 @@ function computeParkedCars(): HartfordParkedCar[] {
 }
 
 export const HARTFORD_PARKED_CARS: HartfordParkedCar[] = computeParkedCars();
+
+// Streetlamps (visual overhaul, 2026-12-30): the Hartford rig
+// previously had NO streetlight or sign lights at all — only
+// headlights, underglow and landmark flood pools, so downtown
+// read black between landmarks. Lamp positions are not in the
+// OSM data, so they are derived deterministically from the
+// real road network: every ~38 m along primary/secondary/
+// trunk roads (bridges excluded — deck height is not terrain
+// height), alternating sides at the curb, deduped on a 14 m
+// grid so overlapping ways/intersections don't double-lamp,
+// skipped inside building footprints. Heading points the arm
+// over the road centre, mirroring the fictional city's lamps.
+export interface HartfordLamp {
+  x: number;
+  z: number;
+  heading: number;
+}
+
+function computeStreetlamps(): HartfordLamp[] {
+  const out: HartfordLamp[] = [];
+  const seen = new Set<string>();
+  const inBuilding = (x: number, z: number): boolean =>
+    buildingBoxes.some(
+      (b) => x > b[0] - 0.5 && x < b[2] + 0.5 && z > b[1] - 0.5 && z < b[3] + 0.5,
+    );
+  for (const road of ROADS) {
+    if (
+      road.bridge ||
+      !["primary", "secondary", "trunk"].includes(road.c)
+    ) {
+      continue;
+    }
+    const half = Math.max(road.w, 5) / 2;
+    let dist = 0;
+    let k = 0;
+    for (let i = 0; i < road.p.length - 1; i++) {
+      const [x0, z0] = road.p[i];
+      const [x1, z1] = road.p[i + 1];
+      const dx = x1 - x0;
+      const dz = z1 - z0;
+      const ln = Math.hypot(dx, dz);
+      if (ln < 1) continue;
+      const ux = -dz / ln;
+      const uz = dx / ln;
+      let d = Math.ceil(dist / 38) * 38;
+      while (d < dist + ln) {
+        const t = (d - dist) / ln;
+        const side = k++ % 2 === 0 ? 1 : -1;
+        const cx = x0 + dx * t;
+        const cz = z0 + dz * t;
+        const px = cx + ux * (half + 1.1) * side;
+        const pz = cz + uz * (half + 1.1) * side;
+        const key = Math.round(px / 14) + "," + Math.round(pz / 14);
+        if (
+          !seen.has(key) &&
+          hartfordInBounds(px, pz) &&
+          !inBuilding(px, pz)
+        ) {
+          seen.add(key);
+          out.push({
+            x: px,
+            z: pz,
+            heading: Math.atan2(cx - px, cz - pz),
+          });
+        }
+        d += 38;
+      }
+      dist += ln;
+    }
+  }
+  return out;
+}
+
+export const HARTFORD_STREETLAMPS: HartfordLamp[] = computeStreetlamps();
+
+// Commercial frontage for shop/sign pools: building footprints
+// carry no type in the data, so a deterministic hash share of
+// real building centres stands in for lit commercial ground
+// floors. Pool anchors are pulled toward the nearest real
+// road at re-sort time so the wash lands on the street.
+export const HARTFORD_COMMERCIAL_FRONTAGE: { x: number; z: number }[] =
+  buildingBoxes
+    .map((b) => ({ x: (b[0] + b[2]) / 2, z: (b[1] + b[3]) / 2 }))
+    .filter((c) => poolHash(c.x, c.z) < 0.4);
 
 const boxIndex = new BoxIndex([
   ...buildingBoxes,
@@ -1152,19 +1242,71 @@ const FLOODLIT_LANDMARKS = new Set([
   "Colt Armory",
 ]);
 
-/** Night rig for Hartford: moon + headlights + underglow +
- * floodlights on the major landmarks near the car (the real
- * Capitol/Travelers are floodlit; minor landmarks get no
- * marker light — discovery is HUD/minimap, not 3D). */
+/** Nearest-lamp/frontage cache, re-sorted only after the car
+ * moves >24 m (same discipline as the city rig's cache). */
+const hartfordLightCache: {
+  tier: number;
+  x: number;
+  z: number;
+  lamps: HartfordLamp[];
+  shops: { x: number; z: number; px: number; pz: number }[];
+} = { tier: -1, x: 0, z: 0, lamps: [], shops: [] };
+
+/** Night rig for Hartford (visual overhaul 2026-12-30): moon
+ * + headlights + nearest derived streetlight spots (tier
+ * 4/7/10, shadow flags per shadowSpotPlan) + commercial
+ * shop/sign pools (3/6/8, warm/neon mix) + landmark flood
+ * pools + underglow in the garage neon colour + taillight
+ * pool. Spots are ordered headlights first, then nearest
+ * lamps, so the first 8 carry the volumetric/planar passes.
+ * The app wraps this in applyRealismLights (tier/adaptive,
+ * clearcoat, height fog, exposure, bloom, shutter). */
 export function hartfordLights(
   state: HartfordState,
   time: number,
   quality = 1,
 ): SceneLights {
   const vehicle = state.vehicle;
+  const tier = qualityTier(quality);
+  const lampSpotCount = tier >= 2 ? 10 : tier === 1 ? 7 : 4;
+  const shopPoolCount = tier >= 2 ? 8 : tier === 1 ? 6 : 3;
+  const cache = hartfordLightCache;
+  const fresh =
+    cache.tier === tier &&
+    Math.hypot(vehicle.x - cache.x, vehicle.z - cache.z) <= 24;
+  if (!fresh) {
+    cache.tier = tier;
+    cache.x = vehicle.x;
+    cache.z = vehicle.z;
+    const byDist = (
+      a: { x: number; z: number },
+      b: { x: number; z: number },
+    ): number =>
+      Math.hypot(a.x - vehicle.x, a.z - vehicle.z) -
+      Math.hypot(b.x - vehicle.x, b.z - vehicle.z);
+    cache.lamps = [...HARTFORD_STREETLAMPS]
+      .sort(byDist)
+      .slice(0, lampSpotCount);
+    cache.shops = [...HARTFORD_COMMERCIAL_FRONTAGE]
+      .sort(byDist)
+      .slice(0, shopPoolCount)
+      .map((c) => {
+        // Anchor pulled 65% of the way to the nearest real
+        // road point: storefront spill on the street, not a
+        // glow from inside the footprint.
+        const road = nearestHartfordRoad(c.x, c.z);
+        return {
+          x: c.x,
+          z: c.z,
+          px: c.x + (road.x - c.x) * 0.65,
+          pz: c.z + (road.z - c.z) * 0.65,
+        };
+      });
+  }
   const [fx, fz] = vehicleForward(vehicle);
   const [rx, rz] = [Math.cos(vehicle.heading), -Math.sin(vehicle.heading)];
-  const headlight = (side: number) => ({
+  const plan = shadowSpotPlan(tier);
+  const headlight = (side: number, shadow: boolean) => ({
     pos: [
       vehicle.x + fx * 2.1 + rx * side,
       vehicle.y + 0.35,
@@ -1176,7 +1318,26 @@ export function hartfordLights(
     range: 78,
     inner: 17,
     outer: 32,
+    shadow,
   });
+  const lampSpots = cache.lamps.map((lamp, i) => ({
+    pos: [lamp.x, hartfordGroundY(lamp.x, lamp.z) + 6.3, lamp.z] as [
+      number,
+      number,
+      number,
+    ],
+    dir: [
+      Math.sin(lamp.heading) * 0.35,
+      -1,
+      Math.cos(lamp.heading) * 0.35,
+    ] as [number, number, number],
+    color: [1.0, 0.72, 0.42] as [number, number, number],
+    intensity: 95,
+    range: 46,
+    inner: 38,
+    outer: 62,
+    shadow: i < plan.streetlights,
+  }));
   const pools = HARTFORD_LANDMARKS.filter(
     (lm) =>
       FLOODLIT_LANDMARKS.has(lm.n) &&
@@ -1193,6 +1354,31 @@ export function hartfordLights(
       intensity: 70,
       range: 60,
     }));
+  // Commercial pools: hash split between warm shop spill and
+  // saturated sign neon, explicit 14-20 m ranges.
+  const shopPools = cache.shops.map((shop) => {
+    const h = poolHash(shop.x * 1.9, shop.z * 2.7);
+    const neon = h >= 0.5;
+    return {
+      pos: [
+        shop.px,
+        hartfordGroundY(shop.px, shop.pz) + (neon ? 5.5 : 2.6),
+        shop.pz,
+      ] as [number, number, number],
+      color: neon
+        ? SIGN_NEON_COLORS[
+            Math.floor(h * 16) % SIGN_NEON_COLORS.length
+          ]
+        : ([1.0, 0.68 + h * 0.28, 0.38 + h * 0.32] as [
+            number,
+            number,
+            number,
+          ]),
+      intensity: neon ? 45 + h * 25 : 26 + h * 14,
+      range: 14 + h * 6,
+    };
+  });
+  const underglow = underglowPoint(vehicle, state.setup.neon);
   return {
     sun: {
       dir: [0.35, 0.8, 0.45],
@@ -1200,23 +1386,29 @@ export function hartfordLights(
       intensity: 0.55,
       shadow: true,
     },
-    ambient: { sky: [0.16, 0.2, 0.34], ground: [0.07, 0.07, 0.11], intensity: 0.95 },
+    ambient: {
+      sky: [0.18, 0.22, 0.36],
+      ground: [0.1, 0.09, 0.13],
+      intensity: 1.0,
+    },
     points: [
+      ...shopPools,
       ...pools,
-      {
-        pos: [vehicle.x, vehicle.y + 0.1, vehicle.z] as [number, number, number],
-        color: [0.2, 0.75, 0.95] as [number, number, number],
-        intensity: 7,
-        range: 7,
-      },
+      ...(underglow ? [underglow] : []),
+      taillightPoint(vehicle),
     ],
-    spots: [headlight(-0.62), headlight(0.62)],
+    spots: [
+      headlight(-0.62, plan.headlights >= 1),
+      headlight(0.62, plan.headlights >= 2),
+      ...lampSpots,
+    ],
     shadowCenter: [vehicle.x, vehicle.y - 0.42, vehicle.z],
     shadowRadius: 60,
-    exposure: 1.25,
-    fog: { color: [0.03, 0.045, 0.095], density: 0.0032 },
+    // Exposure intentionally unset: applyRealismLights owns
+    // the shared 1.3 so both rigs grade identically.
+    fog: { color: [0.055, 0.06, 0.11], density: 0.0032 },
     wetness: quality > 0 ? 0.92 : 0,
-    bloom: quality > 0 ? 0.55 : 0,
+    bloom: quality > 0 ? 0.7 : 0,
     time,
   };
 }

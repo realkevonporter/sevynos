@@ -1149,8 +1149,8 @@ def main():
             manifest = {
                 "id": "underground",
                 "name": "Sevyn Underground",
-                "version": "1.11.11",
-                "build": 27,
+                "version": "1.12.0",
+                "build": 28,
                 "entry": "app.hbc",
                 "color": "#22d3ee",
                 "glyph": "U",
@@ -1205,14 +1205,14 @@ def main():
                         f"underground asset-manifest {name} hash "
                         f"mismatch (re-cook with sevyn-cook)")
                 model_assets[entry["path"]] = data
-            # 82 engine models (50 city/hero + 15 car + 15 wheel
+            # 88 engine models (56 city/hero + 15 car + 15 wheel
             # + 2 spoiler, incl. Accord EX-L/wheel-4) + 264 Hartford twin
             # streaming cells (LOD0+LOD1)
             # (generate-hartford.py) + ped.glb (county
             # pedestrians) + asset manifest.
-            if len(model_assets) != 348:
+            if len(model_assets) != 354:
                 raise SystemExit(
-                    f"underground models: expected 347 + manifest, "
+                    f"underground models: expected 353 + manifest, "
                     f"found {len(model_assets) - 1} models")
             hartford_json = (assets_dir / "hartford.json").read_bytes()
             hartford_doc = json.loads(hartford_json)
