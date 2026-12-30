@@ -77,6 +77,19 @@ static const char *const MICROSOFT_MAIL_DOMAINS[] = {
     NULL
 };
 
+const char *webd_default_user_agent(void)
+{
+    return "Mozilla/5.0 (SevynOS; x86_64) AppleWebKit/605.1.15 "
+           "(KHTML, like Gecko) SevynBrowser/2.1.0";
+}
+
+const char *webd_microsoft_mail_user_agent(void)
+{
+    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+           "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+           "Version/18.3 Safari/605.1.15";
+}
+
 bool webd_is_microsoft_mail_host(const char *host)
 {
     if (!host || !*host)
