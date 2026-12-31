@@ -938,8 +938,8 @@ def main():
             manifest = {
                 "id": "flash",
                 "name": "Flash",
-                "version": "1.0.1",
-                "build": 2,
+                "version": "1.0.2",
+                "build": 3,
                 "entry": "app.hbc",
                 "color": "#2563eb",
                 "glyph": "F",
