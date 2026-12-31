@@ -34212,10 +34212,15 @@ static int cmd_flash(int argc, char **argv)
         NULL,
     };
     const char *bin = NULL;
-    int last_errno = ENOENT;
-    for (int i = 0; candidates[i]; i++) {
+    int local_errno = ENOENT;
+    /* Fixed-count loop, skipping NULL/empty: getenv() is NULL when
+     * SEVYN_FLASH_BIN is unset (always, on device), and a sentinel
+     * loop stops there without ever checking the staged binary
+     * (GF65 2026-12-30, e4848a9f: binary present, "not installed"). */
+    for (int i = 0; i < 3; i++) {
+        if (!candidates[i] || !candidates[i][0]) continue;
         if (access(candidates[i], X_OK) == 0) { bin = candidates[i]; break; }
-        last_errno = errno;
+        if (i == 1) local_errno = errno;
     }
     if (!bin) {
         /* Name the exact failure (GF65 2026-12-30: e4848a9f rootfs
@@ -34225,7 +34230,7 @@ static int cmd_flash(int argc, char **argv)
         fprintf(stderr,
                 "error: sevyn-flash not installed (update SevynOS; "
                 "/usr/local/bin/sevyn-flash: %s)\n",
-                strerror(last_errno));
+                strerror(local_errno));
         return 3;
     }
     char **child = malloc(sizeof(char *) * (size_t)(argc + 2));
