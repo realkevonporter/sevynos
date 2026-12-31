@@ -34212,10 +34212,20 @@ static int cmd_flash(int argc, char **argv)
         NULL,
     };
     const char *bin = NULL;
-    for (int i = 0; candidates[i]; i++)
+    int last_errno = ENOENT;
+    for (int i = 0; candidates[i]; i++) {
         if (access(candidates[i], X_OK) == 0) { bin = candidates[i]; break; }
+        last_errno = errno;
+    }
     if (!bin) {
-        fprintf(stderr, "error: sevyn-flash not installed (update SevynOS)\n");
+        /* Name the exact failure (GF65 2026-12-30: e4848a9f rootfs
+         * carries the binary, device still reported not installed —
+         * ENOENT vs EACCES vs a stale slot must be distinguishable
+         * from the Flash app's error line alone). */
+        fprintf(stderr,
+                "error: sevyn-flash not installed (update SevynOS; "
+                "/usr/local/bin/sevyn-flash: %s)\n",
+                strerror(last_errno));
         return 3;
     }
     char **child = malloc(sizeof(char *) * (size_t)(argc + 2));

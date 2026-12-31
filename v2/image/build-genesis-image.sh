@@ -5198,6 +5198,13 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     "$STAGE/usr/share/sevyn/wpe/lib/gstreamer-1.0"/*.so \
     || { echo "error: WPE prefix-only closure proof failed after dedupe-stage (final stage)" >&2; exit 1; }
 fi
+# Flash backend final-stage proof (GF65 2026-12-30: nightly
+# 06bdf539 shipped the Flash app with no sevyn-flash binary; the
+# staging fix landed in #919 but nothing verified the binary in
+# the exact stage that packs). Fail closed here, after
+# dedupe-stage, so a rootfs without the backend never publishes.
+[ -x "$STAGE/usr/local/bin/sevyn-flash" ] || { echo "error: sevyn-flash not staged executable at /usr/local/bin/sevyn-flash in final stage" >&2; exit 1; }
+echo "sevyn-flash staged: $(stat -c %s "$STAGE/usr/local/bin/sevyn-flash") bytes at /usr/local/bin/sevyn-flash"
 python3 "$ROOT/image/stage-size.py" --stage "$STAGE" --top 30
 
 # --- ESP slice 2 packing (2026-12-26) ---------------------------------
