@@ -382,6 +382,12 @@ gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/muse-ai" \
     || { echo "error: sevyn-relay cargo build failed" >&2; exit 1; }
 )
 cp "$BUILD_TMP/cargo-target/release/sevyn-relay" "$BUILD_TMP/sevyn-relay"
+# sevyn-flash: native Samsung Download Mode tool for the Flash app
+# (one-click phone flashing; zero deps, usbfs).
+( cd "$ROOT/arm/sevyn-flash" && CARGO_TARGET_DIR="$BUILD_TMP/cargo-target-flash" \
+    cargo build --release ) || { echo "error: sevyn-flash cargo build failed" >&2; exit 1; }
+cp "$BUILD_TMP/cargo-target-flash/release/sevyn-flash" "$BUILD_TMP/sevyn-flash"
+[ -x "$BUILD_TMP/sevyn-flash" ] || { echo "error: sevyn-flash binary not built" >&2; exit 1; }
 [ -x "$BUILD_TMP/sevyn-relay" ] || { echo "error: sevyn-relay binary not built" >&2; exit 1; }
 
 # The update daemon + CLI (M8): sevyn-updated owns the A/B slots and
@@ -865,6 +871,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-audiod:/usr/local/bin/sevyn-audiod" \
   "$BUILD_TMP/sevyn-videod:/usr/local/bin/sevyn-videod" \
   "$BUILD_TMP/sevyn-relay:/usr/local/bin/sevyn-relay" \
+  "$BUILD_TMP/sevyn-flash:/usr/local/bin/sevyn-flash" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
   "$BUILD_TMP/sevyn-browser:/usr/local/bin/sevyn-browser" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \

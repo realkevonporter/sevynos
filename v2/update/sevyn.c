@@ -33433,6 +33433,7 @@ static int cmd_suspend_policy(int argc, char **argv)
 
 static int cmd_web(int argc, char **argv);
 static int cmd_emulator(int argc, char **argv);
+static int cmd_flash(int argc, char **argv);
 static int dispatch(int argc, char **argv)
 {
     if (argc < 2)
@@ -33496,6 +33497,8 @@ static int dispatch(int argc, char **argv)
         return cmd_web(argc - 2, argv + 2);
     if (strcmp(argv[1], "emulator") == 0)
         return cmd_emulator(argc - 2, argv + 2);
+    if (strcmp(argv[1], "flash") == 0)
+        return cmd_flash(argc - 2, argv + 2);
     if (strcmp(argv[1], "browser") == 0)
         return cmd_browser(argc, argv);
     if (strcmp(argv[1], "comms") == 0)
@@ -34172,6 +34175,34 @@ static int cmd_emulator(int argc, char **argv)
     child[argc + 2] = NULL;
     execv(python, child);
     printf("{\"error\":\"engine-exec-failed\"}\n");
+    return 3;
+}
+
+/* sevyn flash — native Samsung Download Mode tool (sevyn-flash
+ * binary staged in the image). The Flash app drives auto-status /
+ * auto-flash / auto-restore; gates live in the binary. */
+static int cmd_flash(int argc, char **argv)
+{
+    const char *candidates[] = {
+        getenv("SEVYN_FLASH_BIN"),
+        "/usr/local/bin/sevyn-flash",
+        "/usr/bin/sevyn-flash",
+        NULL,
+    };
+    const char *bin = NULL;
+    for (int i = 0; candidates[i]; i++)
+        if (access(candidates[i], X_OK) == 0) { bin = candidates[i]; break; }
+    if (!bin) {
+        fprintf(stderr, "error: sevyn-flash not installed (update SevynOS)\n");
+        return 3;
+    }
+    char **child = malloc(sizeof(char *) * (size_t)(argc + 2));
+    if (!child) return 1;
+    child[0] = (char *)bin;
+    for (int i = 0; i < argc; i++) child[i + 1] = argv[i];
+    child[argc + 1] = NULL;
+    execv(bin, child);
+    fprintf(stderr, "error: cannot run sevyn-flash\n");
     return 3;
 }
 
