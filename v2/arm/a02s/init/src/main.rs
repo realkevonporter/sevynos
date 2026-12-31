@@ -51,7 +51,8 @@ mod sys {
 }
 
 fn log(msg: &str) {
-    println!("[sevyn-init] {msg}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "[sevyn-init] {msg}");
     if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = writeln!(f, "sevyn-init: {msg}");
     }
@@ -65,6 +66,37 @@ fn mount(src: &str, dst: &str, fstype: &str) {
 /// Display test: MDSS framebuffer. Stock kernel has FB_MSM_MDSS but no
 /// VT/FB console, so paint pixels directly: gradient + color bars +
 /// white border. Visible = display pipeline alive.
+static mut FB: Option<(usize, usize, usize, usize, usize, usize)> = None;
+/// Paint one more thick white stage bar (bottom area) + hold 3s.
+/// Last bar count on screen = last completed step before a crash.
+fn stage(n: usize) {
+    unsafe {
+        if let Some((ptr, len, stride, w, h, bpp)) = FB {
+            let px = std::slice::from_raw_parts_mut(ptr as *mut u8, len);
+            let bh = (h / 24).max(24);
+            let y0 = h.saturating_sub(bh * (n + 1) + 16);
+            for y in y0..(y0 + bh).min(h) {
+                for x in 16..w.saturating_sub(16) {
+                    let o = y * stride + x * (bpp / 8);
+                    if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
+                }
+            }
+        }
+    }
+    log(&format!("stage {n}"));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+}
+fn paint_magenta() {
+    unsafe {
+        if let Some((ptr, len, stride, w, h, bpp)) = FB {
+            let px = std::slice::from_raw_parts_mut(ptr as *mut u8, len);
+            for y in 0..h { for x in 0..w {
+                let o = y * stride + x * (bpp / 8);
+                if o + 3 < len { px[o]=255; px[o+1]=0; px[o+2]=255; px[o+3]=255; }
+            }}
+        }
+    }
+}
 fn display_test() -> String {
     for path in ["/dev/graphics/fb0", "/dev/fb0"] {
         let Ok(fb) = OpenOptions::new().read(true).write(true).open(path) else { continue };
@@ -94,7 +126,10 @@ fn display_test() -> String {
                 if o + 3 < len { px[o] = b; px[o + 1] = g; px[o + 2] = r; px[o + 3] = 255; }
             }
         }
-        let _ = sys::ioctl(fb.as_raw_fd(), 0x4601, vinfo.as_mut_ptr() as i64);
+        // Keep fd+mmap alive forever: last MDSS release blanks panel.
+        // No FBIOPUT_VSCREENINFO (identical vinfo can still reset MDSS).
+        unsafe { FB = Some((ptr as usize, len, stride, w, h, bpp)); }
+        std::mem::forget(fb);
         return format!("{path}: painted {w}x{h}@{bpp}bpp stride {stride}");
     }
     "no framebuffer device (/dev/graphics/fb0, /dev/fb0)".into()
@@ -102,9 +137,11 @@ fn display_test() -> String {
 
 fn usb_gadget() {
     let gadget = "/sys/kernel/config/usb_gadget/sevyn";
+    stage(2);
     if fs::create_dir_all(format!("{gadget}/functions/acm.usb0")).is_err() {
         log("configfs gadget unavailable - console/display only"); return;
     }
+    stage(3);
     let w = |p: &str, v: &str| { let _ = fs::write(p, v); };
     w(&format!("{gadget}/idVendor"), "0x04e8");
     w(&format!("{gadget}/idProduct"), "0x6860");
@@ -112,14 +149,28 @@ fn usb_gadget() {
     w(&format!("{gadget}/strings/0x409/manufacturer"), "SevynOS");
     w(&format!("{gadget}/strings/0x409/product"), "SevynOS A02s");
     let _ = fs::create_dir_all(format!("{gadget}/configs/c.1"));
+    w(&format!("{gadget}/bcdUSB"), "0x0200");
+    w(&format!("{gadget}/configs/c.1/MaxPower"), "500");
     let _ = std::os::unix::fs::symlink(format!("{gadget}/functions/acm.usb0"),
                                        format!("{gadget}/configs/c.1/acm.usb0"));
-    match fs::read_dir("/sys/class/udc").ok().and_then(|mut d| d.next())
-        .and_then(|e| e.ok()) {
-        Some(e) => {
-            let udc = e.file_name().to_string_lossy().into_owned();
-            w(&format!("{gadget}/UDC"), &udc);
-            log(&format!("USB gadget serial bound to {udc} - shell on /dev/ttyGS0"));
+    stage(4);
+    // Poll for UDC up to 20s; skip bind if none (never write empty).
+    let mut udc = None;
+    for _ in 0..20 {
+        if let Some(e) = fs::read_dir("/sys/class/udc").ok()
+            .and_then(|mut d| d.next()).and_then(|e| e.ok()) {
+            udc = Some(e.file_name().to_string_lossy().into_owned()); break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    match udc {
+        Some(udc) => {
+            stage(5); // about to bind: if screen stops here, UDC bind is killer
+            match fs::write(format!("{gadget}/UDC"), &udc) {
+                Ok(()) => log(&format!("USB gadget serial bound to {udc} - shell on /dev/ttyGS0")),
+                Err(e) => log(&format!("UDC bind {udc} failed: {e}")),
+            }
+            stage(6); // bind returned
         }
         None => log("no UDC found - USB shell unavailable"),
     }
@@ -168,21 +219,78 @@ fn shell(tty: &mut std::fs::File) {
     }
 }
 
-fn main() {
-    log("SevynOS A02s init - milestone 2: stock kernel + SevynOS initramfs");
+fn mknod(path: &str, major: u32, minor: u32) {
+    // mknod syscall 33 aarch64; dev_t = major<<8 | minor
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let c = std::ffi::CString::new(path).unwrap();
+        let ret: i64;
+        std::arch::asm!("svc 0", inlateout("x8") 33i64 => ret,
+            in("x0") c.as_ptr() as i64, in("x1") 0o020666i64,
+            in("x2") ((major << 8) | minor) as i64, options(nostack));
+        let _ = ret;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = (path, major, minor); }
+}
+fn run() {
+    log("SevynOS A02s init - bootfix: stage bars, panic-proof PID1");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
-    mount("devtmpfs", "/dev", "devtmpfs");
+    mount("tmpfs", "/dev", "tmpfs");
+    // DEVTMPFS may be off downstream: create nodes manually.
+    let _ = fs::create_dir_all("/dev/graphics");
+    mknod("/dev/console", 5, 1); mknod("/dev/null", 1, 3);
+    mknod("/dev/kmsg", 1, 11); mknod("/dev/fb0", 29, 0);
+    mknod("/dev/graphics/fb0", 29, 0);
     mount("configfs", "/sys/kernel/config", "configfs");
     if let Ok(c) = fs::read_to_string("/proc/cmdline") { log(&format!("cmdline: {}", c.trim())); }
     if let Ok(v) = fs::read_to_string("/proc/version") { log(&format!("kernel: {}", v.trim())); }
     log(&format!("display: {}", display_test()));
-    usb_gadget();
+    stage(1); // mounts+paint done
+    // USB setup in child: if UDC bind oops/panics, PID1 survives.
+    match unsafe { libc_fork() } {
+        0 => { let _ = std::panic::catch_unwind(usb_gadget); loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
+        pid if pid > 0 => log(&format!("usb child pid {pid}")),
+        _ => { log("fork failed, usb inline"); let _ = std::panic::catch_unwind(usb_gadget); }
+    }
     loop {
+        // ttyGS0 node appears via sysfs major:minor after ACM creation
+        if !std::path::Path::new("/dev/ttyGS0").exists() {
+            if let Ok(d) = fs::read_to_string("/sys/class/tty/ttyGS0/dev") {
+                let mut it = d.trim().split(':');
+                if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                    if let (Ok(a), Ok(b)) = (a.parse(), b.parse()) { mknod("/dev/ttyGS0", a, b); stage(7); }
+                }
+            }
+        }
         if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/ttyGS0") {
             shell(&mut tty);
         }
-        log("alive (heartbeat) - SevynOS A02s milestone 2");
+        log("alive (heartbeat) - SevynOS A02s bootfix");
         std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+}
+fn libc_fork() -> i64 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ret: i64;
+        // clone(SIGCHLD,0,0,0,0) = fork
+        std::arch::asm!("svc 0", inlateout("x8") 220i64 => ret,
+            in("x0") 17i64, in("x1") 0i64, in("x2") 0i64, in("x3") 0i64, in("x4") 0i64,
+            options(nostack));
+        ret
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { -1 }
+}
+fn main() {
+    // PID1 must never exit: exit = kernel panic + reboot.
+    loop {
+        match std::panic::catch_unwind(run) {
+            Ok(()) => log("run returned (should not happen), restarting"),
+            Err(_) => { paint_magenta(); log("PANIC caught, magenta, PID1 alive"); }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
     }
 }
