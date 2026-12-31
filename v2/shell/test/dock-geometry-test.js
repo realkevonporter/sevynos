@@ -107,10 +107,7 @@ check("vertical pill: 33 tiles on a 1080 height keep the margin", () => {
   assert.equal(geo.pillLength, 880);
   assert.ok(margin(33, 1080) >= g.DOCK_SIDE_MARGIN);
   assert.equal(g.restingTileSizeVertical(33, 1080, 0, geo.gap), geo.tile);
-  assert.equal(
-    g.restingPillHeightVertical(33, geo.tile, 0, geo.gap),
-    geo.pillLength,
-  );
+  assert.equal(g.restingPillHeightVertical(33, geo.tile, 0, geo.gap), geo.pillLength);
 });
 
 check("minimized separator costs one gap slot in the fit", () => {

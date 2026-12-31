@@ -1065,6 +1065,33 @@ jobs:
           python3 v2/image/check-boot-modules.py --self-test
           python3 v2/image/test-boot-init.py
 
+  # Dock margin + Tokrah pristine signing (2026-12-30): the dock
+  # geometry test pins the 88px side margin at 33/40 tiles (the
+  # 40px tile floor broke it on the GF65); the Tokrah test proves
+  # pristine tokrah.sevyn is image-key signed so refresh-pristine
+  # can replace the installed same-stamp Store bundle (the #905
+  # scroll fix delivery gap). Own job so a failure elsewhere in
+  # the shell jobs cannot mask these.
+  dock-tokrah:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes
+          gcc libssl-dev openssl
+      - name: Install the shell dependencies (esbuild)
+        run: npm ci --prefix v2/shell --no-audit --no-fund
+      - name: Run the dock geometry test (88px margin at 33/40 tiles)
+        run: node v2/shell/test/dock-geometry-test.js
+      - name: Run the Tokrah pristine bundle signing test
+        run: python3 v2/tokrah/test-make-tokrah-bundle.py
+
   # lock record (P2): the passcode record + `sevyn lock` verbs.
   # Compiles sevyn.c and drives the verbs against a temp record
   # path + a fake lock client — no QEMU, no Genesis. The guest
@@ -1099,10 +1126,6 @@ jobs:
         run: npm run typecheck --prefix v2/shell
       - name: Run the workspace indicator model test (gap unit 34)
         run: node v2/shell/test/workspaces-test.js
-      - name: Run the dock geometry test (88px margin at 33/40 tiles)
-        run: node v2/shell/test/dock-geometry-test.js
-      - name: Run the Tokrah pristine bundle signing test
-        run: python3 v2/tokrah/test-make-tokrah-bundle.py
       - name: Run the Genesis shell follow-ups model test (pin 79f20e41)
         run: node v2/shell/test/genesis-shell-test.js
       - name: Run the onboarding passcode step test (mock host)

@@ -144,8 +144,7 @@ export function restingGeometry(
           Math.min(
             DOCK_GAP,
             Math.floor(
-              (cap - 2 * DOCK_PAD_X - separator - totalTiles * DOCK_MIN_TILE) /
-                gapSlots,
+              (cap - 2 * DOCK_PAD_X - separator - totalTiles * DOCK_MIN_TILE) / gapSlots,
             ),
           ),
         );
@@ -233,8 +232,7 @@ export function dockTileCentersVertical(
   gap: number = DOCK_GAP,
 ): number[] {
   const pillTop =
-    (surfaceHeight - restingPillHeightVertical(totalTiles, tile, extraFixed, gap)) /
-    2;
+    (surfaceHeight - restingPillHeightVertical(totalTiles, tile, extraFixed, gap)) / 2;
   const centers: number[] = [];
   for (let i = 0; i < appCount; i += 1) {
     centers.push(pillTop + DOCK_PAD_X + tile / 2 + i * (tile + gap));
