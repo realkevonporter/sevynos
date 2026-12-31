@@ -7,10 +7,12 @@
 //                       (ERR_SEVYNOS_UNSUPPORTED), never silent success
 // HONESTY CORRECTION (2026-12-30, Kevon): "real" here means
 // classified + probe-tested, NOT full behavior parity. Behavior-
-// parity audit (v2/app-build/RN-GAP-AUDIT-20261230.md): RN 15 real /
-// 77 partial / 6 loud after Wave A renderer props (2026-12-30:
-// Switch moves partial->real; Pressable/Text/TextInput/ScrollView/
-// Modal/Button/Touchable* narrowed but still partial), turbo
+// parity audit (v2/app-build/RN-GAP-AUDIT-20261230.md): RN 18 real /
+// 80 partial / 0 loud after Wave D modules (2026-12-30:
+// StyleSheet/NativeModules/TurboModuleRegistry promoted with
+// behavior tests; Image/AppRegistry/Platform/Dimensions/
+// Appearance/Alert/ActionSheet/Share/Linking/AppState/Keyboard/
+// Animated/UIManager/LogBox narrowed but still partial), turbo
 // 16/26/21, Expo 4/30/5. Do not quote
 // 98/0 as full RN support.
 // Unclassified = CI failure (test-rn-inventory.js) and, for turbo
@@ -26,7 +28,7 @@ const RN_EXPORTS = {
   ActionSheetIOS: {
     status: "real",
     limits:
-      "system dialog options sheet (cancel/destructive/disabled) + share sheet Copy/Open-in-Browser; dismissal reports cancel index; needs cli.exec",
+      "Wave D: system dialog options sheet (cancel/destructive/disabled indices forwarded, tintColor applied), dismissal reports cancel index, dismissActionSheet kills the dialog process (sevyn dialog dismiss); anchor loud-warned (dialog is a window, not an anchored popover); needs cli.exec; GF65 proof owed",
   },
   ActivityIndicator: {
     status: "real",
@@ -36,26 +38,27 @@ const RN_EXPORTS = {
   Alert: {
     status: "real",
     limits:
-      "system dialog window, buttons/prompt/login-password two fields/keyboardType filtering, cancel/onDismiss on window close; needs cli.exec",
+      "Wave D: system dialog window, buttons/prompt (plain-text default)/login-password two fields/keyboardType filtering, cancelable:false re-presents until a button is chosen, plain button callback receives no argument, prompt string, login-password {login,password}; cancel/onDismiss on window close; needs cli.exec; GF65 proof owed",
   },
   Animated: {
     status: "real",
     limits:
-      "Track 3: full JS engine (timing/spring/decay vendored formulas, ValueXY/Color, add/subtract/multiply/divide/modulo/diffClamp, event/forkEvent, tracking toValue, parallel stopTogether, loop reset) + Fabric native AnimatedModule; useNativeDriver is JS-driven on reconciler, renderer paints resolved style values; Fabric native-driver frames coalesce to the latest present (no stale-timestamp backlog), deadline-paced ~60Hz, sync updates batch one present per frame",
+      "Track 3 + Wave D: full JS engine (timing/spring/decay vendored formulas, ValueXY/Color, arithmetic nodes, event/forkEvent, tracking, parallel/loop) + Fabric native AnimatedModule; Animated.SectionList wired, Animated.Image wraps SevynImage, attachNativeEvent wraps the JS handler (detach restores); useNativeDriver on the reconciler path loud-warns once per kind and runs JS-driven (never silently ignored); Fabric native-driver frames coalesce to latest present ~60Hz",
   },
   AppRegistry: {
     status: "real",
-    limits: "registerComponent/runApplication subset; registerRunnable/Section/HeadlessTask missing, rootTag options ignored (audit 2026-12-30)",
+    limits:
+      "Wave D: registerComponent/Runnable/Section/Config, getComponent/getRunnable/getAppKeys/getSectionKeys/getSections/getRegistry, wrapper/root-view-style/component-provider hooks, headless tasks run in-process (no OS headless scheduler), runApplication honours+returns rootTag and throws unregistered like vendored, unmount only live roots; one live root surface per process",
   },
   AppState: {
     status: "real",
     limits:
-      "currentState + change/focus/blur from windowState/shell.focusedApp poll 250ms, memoryWarning from host counter; focus distinction needs status.read",
+      "Wave D: currentState unknown off-host (no fabricated active), event-driven via renderer window-state channel when present (poll fallback), minimized=background/inactive from snapshot, memoryWarning from host counter; focus distinction needs status.read",
   },
   Appearance: {
     status: "real",
     limits:
-      "override + system scheme (host colorScheme/settings mode), change listeners on override and polled system flips, Fabric native module forwards appearanceChanged",
+      "Wave D: override + system scheme (host colorScheme/settings mode), null off-host (no fabricated light), setColorScheme forwards to shared appearance state + host verb, event-driven refresh via renderer status channel (poll fallback), Fabric native module forwards appearanceChanged",
   },
   AssetRegistry: {
     status: "real",
@@ -89,7 +92,8 @@ const RN_EXPORTS = {
   },
   DeviceEventEmitter: {
     status: "real",
-    limits: "addListener/emit/removeAllListeners EventEmitter semantics; no native device-event source beyond host emitter bridge",
+    limits:
+      "addListener/emit/removeAllListeners EventEmitter semantics; no native device-event source beyond host emitter bridge",
   },
   DeviceInfo: {
     status: "real",
@@ -99,7 +103,7 @@ const RN_EXPORTS = {
   Dimensions: {
     status: "real",
     limits:
-      "Track 3: window/screen host metrics, set() with physical-pixel conversion, change events (250ms host poll while subscribed, first set silent), unknown dim/event throws",
+      "Track 3 + Wave D: window/screen host metrics, set() physical-pixel conversion, change events event-driven via renderer surface-size channel (poll fallback only without it), off-host 800x500 default loud-warned as not measured, screen falls back to window when host publishes no screen metrics, unknown dim/event throws",
   },
   DrawerLayoutAndroid: {
     status: "real",
@@ -113,11 +117,13 @@ const RN_EXPORTS = {
   },
   Easing: {
     status: "real",
-    limits: "vendored easing formulas (linear/quad/cubic/bezier/elastic/bounce etc); pure JS, no native driver",
+    limits:
+      "vendored easing formulas (linear/quad/cubic/bezier/elastic/bounce etc); pure JS, no native driver",
   },
   EventEmitter: {
     status: "real",
-    limits: "addListener/once/removeListener/listenerCount JS semantics; no native emitter backing",
+    limits:
+      "addListener/once/removeListener/listenerCount JS semantics; no native emitter backing",
   },
   FlatList: {
     status: "real",
@@ -132,12 +138,12 @@ const RN_EXPORTS = {
   Image: {
     status: "real",
     limits:
-      "Track R: R+F load cycle onLoadStart/onProgress/onLoad/onError/onLoadEnd, default/loading sources, remote+data paint via disk cache with source headers, numeric Metro assets via AssetRegistry, getSizeWithHeaders/prefetch/queryCache; live SHM sources fire load cycle; tint/blur CPU+GPU",
+      "Track R + Wave D: array source scale selection (smallest >= display, else largest), incremental onProgress/onPartialLoad from streamed fetch (loud once when transport cannot stream), fadeDuration opacity animation, resizeMethod resize/capInsets loud-warned, placeholder preserves testID/a11y, defaultSource paints during load+after error, real prefetch/prefetchWithMetadata/abortPrefetch, resolveAssetSource pickScale+__packager_asset, SHA-256 cache key (uri+headers), 30s fetch timeout/abort; remote defaultSource does not paint during load; GF65 proof owed",
   },
   ImageBackground: {
     status: "real",
     limits:
-      "Track R: forwards source/defaultSource/load events/resizeMode/headers to Image (remote/data/numeric paint), children over image",
+      "Wave D: forwards source/defaultSource/loadingIndicatorSource, load/progress/partial events, resizeMode/resizeMethod/capInsets/fadeDuration/blurRadius/tintColor to SevynImage; identity/a11y/layout props on outer View, children over image",
   },
   InputAccessoryView: {
     status: "real",
@@ -152,7 +158,7 @@ const RN_EXPORTS = {
   Keyboard: {
     status: "real",
     limits:
-      "will/did show/hide/changeFrame from host keyboard signal poll, dismiss/metrics/isVisible, scheduleLayoutAnimation via LayoutAnimation",
+      "Wave D: Did-only show/hide/changeFrame from host keyboard signal (no fabricated Will phase; Will listeners never fire), dismiss requests host blur and transitions only on host confirmation, metrics/isVisible read host, scheduleLayoutAnimation via LayoutAnimation",
   },
   KeyboardAvoidingView: {
     status: "real",
@@ -167,12 +173,12 @@ const RN_EXPORTS = {
   Linking: {
     status: "real",
     limits:
-      "P1: sevyn open registry on Fabric + shim; url events/initial URL poll 3s; needs cli.exec on host; sendIntent rejects Unsupported (iOS semantics)",
+      "Wave D: sevyn open registry; canOpenURL host-checks every scheme incl http(s) (off-host false), openSettings propagates launch failure, initial URL is first drained URL and is not emitted as a url event, later URLs emit or buffer until first listener, getInitialURL non-draining; url poll 3s; needs cli.exec; sendIntent rejects unsupported",
   },
   LogBox: {
     status: "real",
     limits:
-      "ignore patterns/all, console install filter with uninstall restoring console, addLog/addConsoleLog/addException/clearAllLogs store",
+      "Wave D: ignore patterns/all, install captures warn/error into the store (uninstall restores console), addLog/addConsoleLog/addException/clearAllLogs + listeners/getLogs, LogBox.Surface on-screen component (SevynOS extension, not auto-mounted by shell/apps)",
   },
   Modal: {
     status: "real",
@@ -197,7 +203,7 @@ const RN_EXPORTS = {
   NativeModules: {
     status: "real",
     limits:
-      "final-4: specials resolve through the turbo registry (NativeModules.X agrees with TurboModuleRegistry.get), has/ownKeys/descriptor truthful over provided specials; unknown modules are loud proxies (calls reject ERR_SEVYNOS_UNSUPPORTED, money/auth throw) where vendored returns undefined — named divergence, load-crash avoidance",
+      "Wave D: specials resolve through the turbo registry (NativeModules.X agrees with TurboModuleRegistry.get), has/ownKeys/descriptor truthful over provided specials; unknown modules return undefined exactly like RN (feature detection works; documented divergence removed)",
   },
   Networking: {
     status: "real",
@@ -222,7 +228,7 @@ const RN_EXPORTS = {
   Platform: {
     status: "real",
     limits:
-      "final-4: OS sevyn (truthful identity), select sevyn/native/default/ios/android precedence, live Version/form-factor getters, constants shape, isPad/isTV/isVision/isMacCatalyst/isTesting/isDisableAnimations; direct OS-branching libraries need sevyn/select support",
+      "Wave D: OS sevyn (truthful identity), select precedence sevyn>native>default>ios>android documented (ios tail is iOS-shaped-API compatibility, not identity), Version/constants real-or-null (Brand/Model/Manufacturer/Release/Serial/Fingerprint from host, null when unpublished), isDisableAnimations from host reduce-motion, isPad/isTV/isTesting host-derived; direct OS-branching libraries need sevyn/select support",
   },
   PlatformColor: {
     status: "real",
@@ -269,7 +275,8 @@ const RN_EXPORTS = {
   },
   SectionList: {
     status: "real",
-    limits: "section windowed engine, sticky headers default; JS sticky overlay jitter possible, no native recycling",
+    limits:
+      "section windowed engine, sticky headers default; JS sticky overlay jitter possible, no native recycling",
   },
   Settings: {
     status: "real",
@@ -279,7 +286,7 @@ const RN_EXPORTS = {
   Share: {
     status: "real",
     limits:
-      "system share dialog Copy/Open-in-Browser, Promise sharedAction/dismissedAction, excludedActivityTypes honoured; needs cli.exec, off-host rejects",
+      "system share dialog Copy/Open-in-Falcon only (no other activity types exist), Promise sharedAction/dismissedAction, excludedActivityTypes forwarded to shell; needs cli.exec, off-host rejects; GF65 proof owed",
   },
   StatusBar: {
     status: "real",
@@ -288,7 +295,8 @@ const RN_EXPORTS = {
   },
   StyleSheet: {
     status: "real",
-    limits: "create/flatten/compose/absoluteFill; create is identity (no validation/freeze/registered ids), hairlineWidth 1",
+    limits:
+      "Wave D: create validates plain-object styles, loud-errors unknown attributes, applies preprocessors, freezes sheet+styles, registers numeric ids (non-enumerable __sevynStyleId); flatten resolves ids/arrays/preprocessors, compose vendored identity semantics, hairlineWidth scale-derived round(0.4*scale)/scale, setStyleAttributePreprocessor validated",
   },
   Switch: {
     status: "real",
@@ -337,21 +345,23 @@ const RN_EXPORTS = {
   },
   TouchableWithoutFeedback: {
     status: "real",
-    limits: "Pressable passthrough, no feedback; single-child/accessibility semantics partial",
+    limits:
+      "Pressable passthrough, no feedback; single-child/accessibility semantics partial",
   },
   TurboModuleRegistry: {
     status: "real",
     limits:
-      "final-4: get null for unclassified/optional-absent, getEnforcing throws for unclassified and classified loud-unsupported naming inventory, host/special providers shape-validated; divergence: host-only partial without provider returns loud proxy instead of throwing (load-crash avoidance)",
+      "Wave D: get returns provider or null (classified or not), getEnforcing throws for absent loud/host-only-partial/unclassified modules naming inventory classification; host/special providers shape-validated; no loud-proxy divergence remains",
   },
   UIManager: {
     status: "real",
     limits:
-      "Track U: measure family, view-manager config/constants, JS responder, layout-animation, focus/blur, paper createView/updateView/setChildren/manageChildren/lazilyLoadView against real renderer tree (paints/measures), sendAccessibilityEvent focus/click sink",
+      "Track U + Wave D: measure family, view-manager config/constants, JS responder, paper mount APIs against real renderer tree, findSubviewIn hit-testing with pointerEvents none/box-none/box-only (paper + renderer), configureNextLayoutAnimation forwards to renderer animator or reports via onFail/throws loud, sendAccessibilityEvent focus/click sink",
   },
   UTFSequence: {
     status: "real",
-    limits: "frozen Unicode sequence constants matching vendored RN (deprecated upstream)",
+    limits:
+      "frozen Unicode sequence constants matching vendored RN (deprecated upstream)",
   },
   Vibration: {
     status: "real",
@@ -370,7 +380,8 @@ const RN_EXPORTS = {
   },
   VirtualizedList: {
     status: "real",
-    limits: "windowed engine separators/viewability pairs; materializes data via getItem, no native recycling",
+    limits:
+      "windowed engine separators/viewability pairs; materializes data via getItem, no native recycling",
   },
   VirtualizedSectionList: {
     status: "real",
@@ -495,13 +506,13 @@ const TURBO_SPECS = {
   AppState: {
     status: "real",
     limits:
-      "windowState/shell.focusedApp poll emits appStateDidChange/FocusChange + memoryWarning counter",
+      "windowState/shell.focusedApp poll emits appStateDidChange/FocusChange + memoryWarning counter; initialAppState unknown off-host (Wave D)",
   },
   Appearance: {
     optional: true,
     status: "real",
     limits:
-      "shared appearance state, override + system scheme polling, appearanceChanged forwarded to device emitter",
+      "shared appearance state, override + system scheme (null off-host, Wave D), appearanceChanged forwarded to device emitter",
   },
   CPUTimeCxx: {
     status: "loud-unsupported",
@@ -561,8 +572,16 @@ const TURBO_SPECS = {
     limits:
       "host Meta NativeDOM passthrough, full Spec shape-validated (19 required + optional getElementById/linkRootNode); off-host optional get null per vendored contract, no JS DOM implementation",
   },
-  NativeFantomCxx: { status: "loud-unsupported", limits: "test-only Fantom harness spec; optional get returns null, never in production bundles" },
-  NativeFantomTestSpecificMethodsCxx: { status: "loud-unsupported", limits: "test-only Fantom harness spec; optional get returns null, never in production bundles" },
+  NativeFantomCxx: {
+    status: "loud-unsupported",
+    limits:
+      "test-only Fantom harness spec; optional get returns null, never in production bundles",
+  },
+  NativeFantomTestSpecificMethodsCxx: {
+    status: "loud-unsupported",
+    limits:
+      "test-only Fantom harness spec; optional get returns null, never in production bundles",
+  },
   NativeIdleCallbacksCxx: {
     status: "partial",
     limits:
@@ -602,9 +621,13 @@ const TURBO_SPECS = {
   PlatformConstants: {
     status: "real",
     limits:
-      "Track 3: full PlatformConstants shape from host (osVersion/systemName/interfaceIdiom/reactNativeVersion)",
+      "Track 3 + Wave D: PlatformConstants shape from host, Brand/Model/Manufacturer/Release/Serial/Fingerprint real-or-null, osVersion null when unpublished, isDisableAnimations from reduce-motion",
   },
-  SampleTurboModule: { status: "loud-unsupported", limits: "sample turbo module from vendored RN; optional get returns null, not a real surface" },
+  SampleTurboModule: {
+    status: "loud-unsupported",
+    limits:
+      "sample turbo module from vendored RN; optional get returns null, not a real surface",
+  },
   SegmentFetcher: {
     status: "partial",
     limits:
@@ -646,7 +669,8 @@ const TURBO_SPECS = {
   },
   WebSocketModule: {
     status: "real",
-    limits: "env WebSocket transport over host networking; binary frames and close codes tested",
+    limits:
+      "env WebSocket transport over host networking; binary frames and close codes tested",
   },
   AccessibilityInfo: {
     optional: true,
@@ -663,13 +687,14 @@ const TURBO_SPECS = {
   ActionSheetManager: {
     optional: true,
     status: "real",
-    limits: "share + action sheet via system dialog; needs cli.exec",
+    limits:
+      "Wave D: share + action sheet via system dialog, disabled/tintColor/userInterfaceStyle forwarded, anchor loud-warned, dismissActionSheet real dialog dismiss; needs cli.exec",
   },
   AlertManager: {
     optional: true,
     status: "real",
     limits:
-      "alertWithArgs via system dialog, callback index/value, login-password/keyboardType; needs cli.exec",
+      "Wave D: alertWithArgs via system dialog, cancelable:false re-presents, userInterfaceStyle forwarded, callback index/value, login-password/keyboardType; needs cli.exec",
   },
   BlobModule: {
     optional: true,
@@ -723,7 +748,7 @@ const TURBO_SPECS = {
     optional: true,
     status: "real",
     limits:
-      "P1: sevyn open registry, Promise shapes + url events poll 3s; needs cli.exec",
+      "Wave D: sevyn open registry, canOpenURL host-checks all schemes, openSettings propagates failure, initial URL non-draining/not emitted, later url events buffered until listener; needs cli.exec",
   },
   LogBox: {
     optional: true,
@@ -780,7 +805,7 @@ const TURBO_SPECS = {
   ShareModule: {
     optional: true,
     status: "real",
-    limits: "share via system dialog Copy/Open-in-Browser; needs cli.exec",
+    limits: "share via system dialog Copy/Open-in-Falcon only; needs cli.exec",
   },
   SoundManager: {
     optional: true,
@@ -796,25 +821,84 @@ const TURBO_SPECS = {
     optional: true,
     status: "real",
     limits:
-      "Track 2: addListener/removeListeners singleton; events from host keyboard signal (250ms poll, no host push/will phase so Will fires immediately before Did), start/end coordinates, duration/easing passthrough, height change is frame-change only",
+      "Track 2 + Wave D: addListener/removeListeners singleton; Did-only events from host keyboard signal (250ms poll, no host Will phase — Will never fires), start/end coordinates, height change is frame-change only",
   },
 };
 
-
-// Behavior-parity reclassification (Wave C, 2026-12-30; audit
+// Behavior-parity reclassification (Wave D, 2026-12-30; audit
 // RN-GAP-AUDIT-20261230.md). status above = classified/probe-tested;
 // parity below = documented props/events/methods behave equivalently
 // on the default path. Gate: test-rn-inventory.js partitions every
 // export/spec exactly once and prints parity counts — quote those,
-// never the status counts, as support level. Post-#907/Wave-A/UTFSequence
-// RN parity is 15 real / 83 partial / 0 loud.
+// never the status counts, as support level. Wave D promotes
+// StyleSheet, NativeModules and TurboModuleRegistry (behavior
+// tests: test-rn-wave-d-modules.js). RN parity is 18 real /
+// 80 partial / 0 loud.
 const RN_PARITY = {
-  real: ["AssetRegistry","DeviceEventEmitter","Easing","EventEmitter","NativeAppEventEmitter","Switch","VirtualViewMode","findNodeHandle","processColor","registerCallableModule","unstable_DEFAULT_INITIAL_NUM_TO_RENDER","unstable_VirtualArray","useAnimatedColor","useAnimatedValue","useAnimatedValueXY"],
+  real: [
+    "AssetRegistry",
+    "DeviceEventEmitter",
+    "Easing",
+    "EventEmitter",
+    "NativeAppEventEmitter",
+    "NativeModules",
+    "StyleSheet",
+    "Switch",
+    "TurboModuleRegistry",
+    "VirtualViewMode",
+    "findNodeHandle",
+    "processColor",
+    "registerCallableModule",
+    "unstable_DEFAULT_INITIAL_NUM_TO_RENDER",
+    "unstable_VirtualArray",
+    "useAnimatedColor",
+    "useAnimatedValue",
+    "useAnimatedValueXY",
+  ],
   loud: [],
 };
 const TURBO_PARITY = {
-  real: ["Clipboard","DevSettings","DeviceInfo","FileReaderModule","ImageLoader","ImageStoreManager","NativeDeviceInfo","NativeMicrotasksCxx","NativePermissionsAndroid","PlatformConstants","SettingsManager","Vibration","WebSocketModule","DeviceEventManager","Networking","UIManager"],
-  loud: ["CPUTimeCxx","NativeFantomCxx","NativeFantomTestSpecificMethodsCxx","SampleTurboModule","DevLoadingView","DialogManagerAndroid","FrameRateLogger","HeadlessJsTaskSupport","IntentAndroid","JSCHeapCapture","LogBox","NativeAnimatedTurboModule","NativeIntersectionObserverCxx","NativeMutationObserverCxx","NativeResizeObserverCxx","NativeViewTransitionCxx","ReactDevToolsRuntimeSettingsModule","ReactDevToolsSettingsManager","RedBox","SoundManager","Timing"],
+  real: [
+    "Clipboard",
+    "DevSettings",
+    "DeviceInfo",
+    "FileReaderModule",
+    "ImageLoader",
+    "ImageStoreManager",
+    "NativeDeviceInfo",
+    "NativeMicrotasksCxx",
+    "NativePermissionsAndroid",
+    "PlatformConstants",
+    "SettingsManager",
+    "Vibration",
+    "WebSocketModule",
+    "DeviceEventManager",
+    "Networking",
+    "UIManager",
+  ],
+  loud: [
+    "CPUTimeCxx",
+    "NativeFantomCxx",
+    "NativeFantomTestSpecificMethodsCxx",
+    "SampleTurboModule",
+    "DevLoadingView",
+    "DialogManagerAndroid",
+    "FrameRateLogger",
+    "HeadlessJsTaskSupport",
+    "IntentAndroid",
+    "JSCHeapCapture",
+    "LogBox",
+    "NativeAnimatedTurboModule",
+    "NativeIntersectionObserverCxx",
+    "NativeMutationObserverCxx",
+    "NativeResizeObserverCxx",
+    "NativeViewTransitionCxx",
+    "ReactDevToolsRuntimeSettingsModule",
+    "ReactDevToolsSettingsManager",
+    "RedBox",
+    "SoundManager",
+    "Timing",
+  ],
 };
 
 module.exports = { RN_EXPORTS, TURBO_SPECS, RN_PARITY, TURBO_PARITY };

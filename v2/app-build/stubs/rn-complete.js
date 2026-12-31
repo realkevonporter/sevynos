@@ -161,11 +161,9 @@ function createRnComplete(deps) {
     if (!s || typeof s.appFileRead !== "function") return;
     try {
       const raw = s.appFileRead("rn-settings.json");
-      if (typeof raw !== "string" || !raw || raw === sharedSettingsLoadedRaw)
-        return;
+      if (typeof raw !== "string" || !raw || raw === sharedSettingsLoadedRaw) return;
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object")
-        Object.assign(settingsStore, parsed);
+      if (parsed && typeof parsed === "object") Object.assign(settingsStore, parsed);
       sharedSettingsLoadedRaw = raw;
     } catch (e) {}
   }
@@ -263,12 +261,32 @@ function createRnComplete(deps) {
   };
 
   // LogBox: real ignore-pattern state; shouldIgnore is the filter the
-  // console hook consults. install() wraps console.warn/error once.
+  // console hook consults. install() wraps console.warn/error once
+  // and captures into the store (Wave D — previously it only
+  // filtered, so addLog was the only way in and the store stayed
+  // empty). LogBox.Surface is the on-screen surface: a component
+  // (SevynOS extension, needs deps.React from the shim) rendering
+  // the captured logs as a badge + list; apps/shell mount it in
+  // dev. Without React wired, Surface throws loud instead of
+  // rendering nothing silently.
   const ignorePatterns = [];
   const logBoxLogs = [];
+  const logBoxListeners = new Set();
   let ignoreAll = false;
   let installed = false;
   let savedConsole = null;
+  function logBoxNotify() {
+    logBoxListeners.forEach((fn) => {
+      try {
+        fn(logBoxLogs.slice());
+      } catch {}
+    });
+  }
+  function logBoxPush(entry) {
+    logBoxLogs.push(entry);
+    if (logBoxLogs.length > 100) logBoxLogs.shift();
+    logBoxNotify();
+  }
   const LogBox = {
     ignoreLogs(patterns) {
       (patterns || []).forEach((p) => ignorePatterns.push(p));
@@ -290,7 +308,9 @@ function createRnComplete(deps) {
         const orig = savedConsole[level];
         console[level] = function () {
           const msg = Array.prototype.join.call(arguments, " ");
-          if (!LogBox.shouldIgnore(msg)) orig.apply(console, arguments);
+          if (LogBox.shouldIgnore(msg)) return;
+          logBoxPush({ level, message: { content: msg } });
+          orig.apply(console, arguments);
         };
       });
     },
@@ -307,6 +327,75 @@ function createRnComplete(deps) {
     },
     clearAllLogs() {
       logBoxLogs.length = 0;
+      logBoxNotify();
+    },
+    addListener(fn) {
+      if (typeof fn === "function") logBoxListeners.add(fn);
+      return {
+        remove() {
+          logBoxListeners.delete(fn);
+        },
+      };
+    },
+    getLogs() {
+      return logBoxLogs.slice();
+    },
+    // On-screen surface (Wave D). Renders nothing when the store
+    // is empty; otherwise a bottom badge with the count and the
+    // latest messages, so captured warnings are visible in-app
+    // instead of store-only. Requires deps.React (the shim wires
+    // it); loud when unwired.
+    Surface(props) {
+      const React = deps.React;
+      if (!React || typeof React.createElement !== "function")
+        throw loud("LogBox.Surface — React not wired into rn-complete");
+      const p = props || {};
+      const [logs, setLogs] = React.useState(() => logBoxLogs.slice());
+      React.useEffect(() => {
+        setLogs(logBoxLogs.slice());
+        const sub = LogBox.addListener(setLogs);
+        return () => sub.remove();
+      }, []);
+      if (!logs.length) return null;
+      const shown = logs.slice(-(typeof p.max === "number" ? p.max : 3));
+      return React.createElement(
+        "View",
+        {
+          testID: p.testID || "sevyn-logbox-surface",
+          accessibilityRole: "alert",
+          accessibilityLabel: logs.length + " LogBox messages",
+          style: [
+            {
+              position: "absolute",
+              left: 12,
+              right: 12,
+              bottom: 12,
+              backgroundColor: "#7f1d1d",
+              borderRadius: 8,
+              padding: 10,
+            },
+            p.style,
+          ],
+        },
+        React.createElement(
+          "Text",
+          { style: { color: "#ffffff", fontSize: 13, fontWeight: "700" } },
+          "LogBox: " + logs.length + (logs.length === 1 ? " message" : " messages"),
+        ),
+        shown.map((log, i) =>
+          React.createElement(
+            "Text",
+            {
+              key: i,
+              style: { color: "#fecaca", fontSize: 12, marginTop: 4 },
+            },
+            String((log.message && log.message.content) || log.message || "").slice(
+              0,
+              200,
+            ),
+          ),
+        ),
+      );
     },
     addLog(log) {
       if (!installed || !log) return;
@@ -315,25 +404,22 @@ function createRnComplete(deps) {
           ? log.message.content || ""
           : String(log.message || "");
       if (LogBox.shouldIgnore(message)) return;
-      logBoxLogs.push(log);
-      if (logBoxLogs.length > 100) logBoxLogs.shift();
+      logBoxPush(log);
     },
     addConsoleLog(level) {
       if (!installed) return;
       const args = Array.prototype.slice.call(arguments, 1);
       const message = args.map((a) => String(a)).join(" ");
       if (LogBox.shouldIgnore(message)) return;
-      logBoxLogs.push({ level: level || "warn", message: { content: message } });
-      if (logBoxLogs.length > 100) logBoxLogs.shift();
+      logBoxPush({ level: level || "warn", message: { content: message } });
     },
     addException(error) {
       if (!installed || !error) return;
-      logBoxLogs.push({
+      logBoxPush({
         level: "fatal",
         message: { content: String(error.message || error) },
         exception: error,
       });
-      if (logBoxLogs.length > 100) logBoxLogs.shift();
       const s = host();
       if (s && typeof s.notify === "function") {
         try {
@@ -379,10 +465,7 @@ function createRnComplete(deps) {
       const s = host();
       if (s && typeof s.setStatus === "function") {
         try {
-          s.setStatus(
-            "dev.elementInspector",
-            DevSettings._inspectorEnabled ? "1" : "0",
-          );
+          s.setStatus("dev.elementInspector", DevSettings._inspectorEnabled ? "1" : "0");
         } catch (e) {}
       }
       return DevSettings._inspectorEnabled;
@@ -470,8 +553,7 @@ function createRnComplete(deps) {
         : dark
           ? [spec.dark, spec.light]
           : [spec.light, spec.dark];
-      for (const pick of chain)
-        if (pick != null) return resolvePaintColor(pick);
+      for (const pick of chain) if (pick != null) return resolvePaintColor(pick);
       return undefined;
     }
     const names = color.semantic || color.resource_paths;
@@ -482,9 +564,7 @@ function createRnComplete(deps) {
       }
       if (color.fallback != null) return resolvePaintColor(color.fallback);
       throw loud(
-        "PlatformColor '" +
-          names.join("', '") +
-          "' — unknown SevynOS system color",
+        "PlatformColor '" + names.join("', '") + "' — unknown SevynOS system color",
       );
     }
     return color;
@@ -558,18 +638,12 @@ function createRnComplete(deps) {
       fallback = args.pop().fallback;
     const names = args;
     if (names.length === 0) throw loud("PlatformColor requires a color name");
-    const known = names.some(
-      (name) => PLATFORM_COLORS[name] || ANDROID_COLORS[name],
-    );
+    const known = names.some((name) => PLATFORM_COLORS[name] || ANDROID_COLORS[name]);
     if (!known && fallback == null)
       throw loud(
-        "PlatformColor '" +
-          names.join("', '") +
-          "' — unknown SevynOS system color",
+        "PlatformColor '" + names.join("', '") + "' — unknown SevynOS system color",
       );
-    return fallback == null
-      ? { semantic: names }
-      : { semantic: names, fallback };
+    return fallback == null ? { semantic: names } : { semantic: names, fallback };
   }
   function processColor(color) {
     if (color == null) return null;
@@ -585,13 +659,9 @@ function createRnComplete(deps) {
             light: d.light == null ? null : processColor(d.light),
             dark: d.dark == null ? null : processColor(d.dark),
             highContrastLight:
-              d.highContrastLight == null
-                ? null
-                : processColor(d.highContrastLight),
+              d.highContrastLight == null ? null : processColor(d.highContrastLight),
             highContrastDark:
-              d.highContrastDark == null
-                ? null
-                : processColor(d.highContrastDark),
+              d.highContrastDark == null ? null : processColor(d.highContrastDark),
           },
         };
       }

@@ -9,7 +9,10 @@
 // light — black transparent header over a white feed.
 //
 // System scheme: Sevyn.colorScheme when host publishes it, else
-// `sevyn settings get mode` (shell theme source), else "light".
+// `sevyn settings get mode` (shell theme source), else null
+// (Wave D: no fabricated "light" — RN getColorScheme may return
+// null when the system scheme is unknown). On a SevynOS host the
+// mode setting always answers, so null is the off-host truth.
 // An app override via setColorScheme("dark" |
 // "light") is honoured and reachable; "auto" / "unspecified" clears
 // it back to the system scheme. Both registry stubs and the
@@ -17,7 +20,7 @@
 // agrees on the scheme.
 "use strict";
 
-let systemScheme = "light";
+let systemScheme = null;
 let systemCheckedAt = 0;
 let pollTimer = null;
 function notifyListeners() {
@@ -32,28 +35,42 @@ function refreshSystemScheme() {
   const before = systemScheme;
   const now = Date.now();
   if (!globalThis.Sevyn) {
-    systemScheme = "light";
+    systemScheme = null;
+    systemCheckedAt = 0; // do not poison the cache for the next host
     return systemScheme;
   }
   if (now - systemCheckedAt < 2000) return systemScheme;
   systemCheckedAt = now;
   try {
     const h = globalThis.Sevyn;
-    if (!h) systemScheme = "light";
     if (h && (h.colorScheme === "dark" || h.colorScheme === "light"))
       systemScheme = h.colorScheme;
     else if (h && typeof h.exec === "function") {
-      const m = String(h.exec("sevyn settings get mode")).match(/mode=(dark|light)/);
-      if (m) systemScheme = m[1];
+      const m = String(h.exec("sevyn settings get mode")).match(
+        /(?:^|\s)mode[=:]\s?([^\s]+)/,
+      );
+      // Same rule as the shim/apps theme: light stays light,
+      // anything else is the dark default.
+      if (m) systemScheme = m[1] === "light" ? "light" : "dark";
     }
   } catch {}
   if (systemScheme !== before && !override) notifyListeners();
   return systemScheme;
 }
-const SYSTEM_COLOR_SCHEME = "light";
+const SYSTEM_COLOR_SCHEME = null;
 let override = null;
 const listeners = new Set();
 
+// The reconciler shim refreshes the system scheme on its own
+// cadence; it pushes what it learns here so registry readers and
+// shim readers never disagree.
+function setSystemColorScheme(scheme) {
+  const next = scheme === "dark" || scheme === "light" ? scheme : null;
+  if (next === systemScheme) return;
+  systemScheme = next;
+  systemCheckedAt = Date.now();
+  if (!override) notifyListeners();
+}
 function getColorScheme() {
   return override || refreshSystemScheme();
 }
@@ -133,6 +150,7 @@ module.exports = {
   SYSTEM_COLOR_SCHEME,
   getColorScheme,
   setColorScheme,
+  setSystemColorScheme,
   addChangeListener,
   nativeAppearanceModule,
 };

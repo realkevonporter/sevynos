@@ -385,6 +385,7 @@ static void print_usage(FILE *f)
             "  sevyn dialog request|answer <alert|share> <id> <b64>\n"
             "  sevyn dialog fetch <alert|share>\n"
             "  sevyn dialog poll <alert|share> <id>\n"
+            "  sevyn dialog dismiss <alert|share>\n"
             "                              RN Alert/Share system dialog\n"
             "                              exchange (base64 JSON payloads;\n"
             "                              request exits 3 while busy)\n"
@@ -6335,6 +6336,11 @@ static pid_t dialog_pid(const char *kind)
  *       prints the result b64 when the id matches, "dismissed"
  *       when the dialog window is gone with no answer (the user
  *       closed it), else "pending".
+ *   sevyn dialog dismiss <alert|share>
+ *       Wave D (ActionSheetIOS.dismissActionSheet): terminates
+ *       the dialog window; the requester's poll then reports
+ *       "dismissed". Exit 1 when no dialog of that kind is open
+ *       (loud, never a silent no-op).
  * Payloads are opaque base64 JSON here: the CLI never parses app
  * text, and base64 keeps the whitespace-split exec bridge safe.
  * Ids and payloads are charset/size validated before any file
@@ -6515,6 +6521,22 @@ static int cmd_dialog(int argc, char **argv)
             printf("busy\n");
             return 3;
         }
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[2], "dismiss") == 0) {
+        if (argc != 4 || !dialog_kind_is_request(argv[3]))
+            return usage();
+        pid_t pid = dialog_pid(argv[3]);
+        if (pid < 0) {
+            fprintf(stderr, "error: no %s dialog open to dismiss\n", argv[3]);
+            return 1;
+        }
+        if (kill(pid, SIGTERM) != 0) {
+            fprintf(stderr, "error: could not dismiss %s dialog (pid %d)\n",
+                    argv[3], (int)pid);
+            return 1;
+        }
+        printf("dismissed\n");
         return 0;
     }
     if (argc >= 3 && strcmp(argv[2], "fetch") == 0) {

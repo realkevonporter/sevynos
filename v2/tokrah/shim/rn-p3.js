@@ -605,9 +605,7 @@ function createToastAndroid() {
     }
     logLine("[toast] " + text);
     if (!delivered) {
-      warnUnsupported(
-        "ToastAndroid.show() — no status channel for the shell toast pill",
-      );
+      warnUnsupported("ToastAndroid.show() — no status channel for the shell toast pill");
     }
   }
   return {
@@ -737,8 +735,7 @@ function permissionState(permission) {
   if (stateFn) {
     try {
       const state = stateFn(sevynName);
-      if (state === "granted" || state === "revoked" || state === "never")
-        return state;
+      if (state === "granted" || state === "revoked" || state === "never") return state;
       if (state === "undeclared") return "undeclared";
     } catch {}
   }
@@ -764,9 +761,7 @@ function createPermissionsAndroid() {
         : "Allow this app to use " + sevynName + "?";
     return Promise.resolve(requestFn(sevynName, title, message)).then(
       (answer) =>
-        answer === "granted" || answer === "never_ask_again"
-          ? answer
-          : "denied",
+        answer === "granted" || answer === "never_ask_again" ? answer : "denied",
       () => "denied",
     );
   };
@@ -1281,8 +1276,10 @@ const Easing = {
 // the real piecewise mapping, composition nodes are live, and
 // createAnimatedComponent re-renders with resolved style values
 // so the renderer paints opacity/translate/scale per frame.
-// useNativeDriver is accepted and ignored — there is no native
-// driver on this path; semantics are identical, frames are JS.
+// useNativeDriver:true is loud-warned once per animation kind
+// (Wave D) — there is no native driver on the reconciler path,
+// frames are JS; it is never silently ignored. Fabric runs the
+// vendored Animated over the real NativeAnimatedModule.
 function isAnimatedNode(v) {
   return !!v && typeof v === "object" && typeof v.__getValue === "function";
 }
@@ -1695,8 +1692,21 @@ function makeAnimation(run) {
   };
   return api;
 }
+const nativeDriverWarned = new Set();
+function warnNativeDriver(kind) {
+  if (nativeDriverWarned.has(kind)) return;
+  nativeDriverWarned.add(kind);
+  if (typeof console !== "undefined" && console.error)
+    console.error(
+      "[SevynOS] Animated." +
+        kind +
+        " useNativeDriver: no native driver on the reconciler path; " +
+        "animation runs on the JS driver (frames are JS, semantics preserved)",
+    );
+}
 function timingAnimation(value, config) {
   const cfg = config || {};
+  if (cfg.useNativeDriver) warnNativeDriver("timing");
   if (value instanceof AnimatedValueXY) {
     const toValue = cfg.toValue || {};
     return compositeAnimation("parallel", [
@@ -1757,6 +1767,7 @@ function timingAnimation(value, config) {
 }
 function springAnimation(value, config) {
   const cfg = config || {};
+  if (cfg.useNativeDriver) warnNativeDriver("spring");
   if (value instanceof AnimatedValueXY) {
     const toValue = cfg.toValue || {};
     const velocity = cfg.velocity || {};
@@ -1872,6 +1883,7 @@ function springAnimation(value, config) {
 }
 function decayAnimation(value, config) {
   const cfg = config || {};
+  if (cfg.useNativeDriver) warnNativeDriver("decay");
   if (value instanceof AnimatedValueXY) {
     const velocity = cfg.velocity || {};
     return compositeAnimation("parallel", [
@@ -2005,7 +2017,8 @@ function collectAnimatedNodes(style, out) {
   return out;
 }
 let animatedNodeSeq = 0;
-function createAnimated(React) {
+function createAnimated(React, components) {
+  const comps = components || {};
   function createAnimatedComponent(Component) {
     function AnimatedComponent(props, ref) {
       const p = props || {};
@@ -2086,6 +2099,7 @@ function createAnimated(React) {
       });
     },
     event(mapping, config) {
+      if (config && config.useNativeDriver) warnNativeDriver("event");
       const listener = config && config.listener;
       const handler = function () {
         const event = arguments[0];
@@ -2167,12 +2181,64 @@ function createAnimated(React) {
       if (event && event.__sevynForkListeners)
         event.__sevynForkListeners.delete(listener);
     },
+    // attachNativeEvent(viewRef, eventName, argMapping) — vendored
+    // signature. No native animated-event channel exists on the
+    // reconciler path, so the mapping is driven from the real JS
+    // event: the instance's existing prop handler (eventName is a
+    // prop name like "onScroll") is wrapped so every event the
+    // renderer dispatches also writes the mapped Animated values,
+    // then calls the original handler. A ref that does not resolve
+    // to an instance with props throws loud — never a silent
+    // no-op detach handle. detach() restores the original handler.
+    attachNativeEvent(viewRef, eventName, argMapping) {
+      const mapping =
+        Array.isArray(argMapping) && argMapping[0] && argMapping[0].nativeEvent;
+      if (!mapping)
+        throw new Error(
+          "Animated.attachNativeEvent: argMapping[0].nativeEvent is required " +
+            "(native driven events only support values inside nativeEvent)",
+        );
+      let inst = viewRef;
+      if (inst && typeof inst === "object" && inst.current) inst = inst.current;
+      if (
+        !inst ||
+        typeof inst !== "object" ||
+        !inst.props ||
+        typeof inst.props !== "object"
+      )
+        throw unsupportedError(
+          "Animated.attachNativeEvent('" +
+            String(eventName) +
+            "') — viewRef does not resolve to a mounted instance with props",
+        );
+      warnNativeDriver("attachNativeEvent");
+      const handler = Animated.event(argMapping, {});
+      const original = inst.props[eventName];
+      const wrapped = function (event) {
+        handler(event);
+        if (typeof original === "function") return original.apply(this, arguments);
+        return undefined;
+      };
+      inst.props[eventName] = wrapped;
+      let detached = false;
+      return {
+        detach() {
+          if (detached) return;
+          detached = true;
+          if (inst.props[eventName] === wrapped) inst.props[eventName] = original;
+        },
+      };
+    },
   };
-  Animated.View = createAnimatedComponent("View");
-  Animated.Text = createAnimatedComponent("Text");
-  Animated.Image = createAnimatedComponent("Image");
-  Animated.ScrollView = createAnimatedComponent("ScrollView");
+  Animated.View = createAnimatedComponent(comps.View || "View");
+  Animated.Text = createAnimatedComponent(comps.Text || "Text");
+  // Animated.Image wraps the real SevynImage when the shim wires
+  // it (load events/cache/defaultSource identical to Image);
+  // the host "Image" string is only the unwired fallback.
+  Animated.Image = createAnimatedComponent(comps.Image || "Image");
+  Animated.ScrollView = createAnimatedComponent(comps.ScrollView || "ScrollView");
   Animated.FlatList = null; // wired by react-native.js (needs its FlatList)
+  Animated.SectionList = null; // wired by react-native.js
   return Animated;
 }
 
@@ -2952,13 +3018,11 @@ function createP3Components(React, deps) {
         setKeyboardHeight(end && typeof end.height === "number" ? end.height : 0);
         setKeyboardScreenY(end && typeof end.screenY === "number" ? end.screenY : null);
       };
+      // Wave D: the host publishes no will-show/will-hide phase,
+      // so only the honest Did events drive this view.
       const show = Keyboard.addListener("keyboardDidShow", apply);
-      const willShow = Keyboard.addListener("keyboardWillShow", apply);
+      const frameChange = Keyboard.addListener("keyboardDidChangeFrame", apply);
       const hide = Keyboard.addListener("keyboardDidHide", () => {
-        setKeyboardHeight(0);
-        setKeyboardScreenY(null);
-      });
-      const willHide = Keyboard.addListener("keyboardWillHide", () => {
         setKeyboardHeight(0);
         setKeyboardScreenY(null);
       });
@@ -2971,9 +3035,8 @@ function createP3Components(React, deps) {
       }
       return () => {
         show.remove();
-        willShow.remove();
+        frameChange.remove();
         hide.remove();
-        willHide.remove();
       };
     }, []);
     const offset =
@@ -3453,6 +3516,9 @@ function specialTurboModule(name) {
       const core = require("./rn-core.js");
       return { getConstants: () => core.hostPlatformConstants() };
     }
+    case "BlobModule": {
+      return require("./rn-core.js").blobModule();
+    }
     case "Clipboard": {
       const clipboard = createClipboard();
       return {
@@ -3477,25 +3543,34 @@ function createTurboModuleRegistry(extraSpecial) {
   const lookup = (name) =>
     (typeof extraSpecial === "function" ? extraSpecial(name) : null) ||
     specialTurboModule(name);
+  // Wave D throw semantics (vendored TurboModuleRegistry): get()
+  // is the optional lookup — null when the module is absent,
+  // classified or not, so feature detection and vendor null
+  // fallbacks work. getEnforcing() throws when absent: loud-
+  // unsupported and host-only partial specs name their inventory
+  // limits, unclassified names the registry to update. The old
+  // loud-proxy return made `if (TurboModuleRegistry.get('X'))`
+  // claim absent modules existed.
   return {
     get(name) {
-      const mod = lookup(name);
-      if (mod) return mod;
-      if (!Object.prototype.hasOwnProperty.call(TURBO_SPECS, name)) return null;
-      return TURBO_SPECS[name].optional ? null : unknownModule(name);
+      return lookup(name) || null;
     },
     getEnforcing(name) {
       const mod = lookup(name);
       if (mod) return mod;
       if (Object.prototype.hasOwnProperty.call(TURBO_SPECS, name)) {
-        if (TURBO_SPECS[name].status === "loud-unsupported")
-          throw unsupportedError(
-            "TurboModuleRegistry.getEnforcing('" +
-              name +
-              "') — classified loud-unsupported in rn-inventory.js: " +
-              TURBO_SPECS[name].limits,
-          );
-        return unknownModule(name);
+        const spec = TURBO_SPECS[name];
+        throw unsupportedError(
+          "TurboModuleRegistry.getEnforcing('" +
+            name +
+            "') — " +
+            (spec.status === "loud-unsupported"
+              ? "classified loud-unsupported in rn-inventory.js: "
+              : "classified " +
+                spec.status +
+                " but no provider on this surface (host-only); limits: ") +
+            spec.limits,
+        );
       }
       throw unsupportedError(
         "TurboModuleRegistry.getEnforcing('" +

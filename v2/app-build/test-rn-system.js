@@ -202,7 +202,8 @@ async function shimSuite(label, RN) {
     at("Keyboard changeFrame fires on show/height/hide"),
     kbEvents.filter((e) => e === "keyboardDidChangeFrame").length >= 3 &&
       kbEvents.includes("keyboardDidShow") &&
-      kbEvents.includes("keyboardDidHide"),
+      kbEvents.includes("keyboardDidHide") &&
+      !kbEvents.some((e) => e.startsWith("keyboardWill")),
   );
 
   // AppState memoryWarning from host counter

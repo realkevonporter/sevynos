@@ -370,6 +370,7 @@ async function runSuite(label, RN) {
     let fetchHeaders = null;
     const writtenCache = new Set();
     global.Sevyn = {
+      scale: 2, // display scale: pickScale chooses the @2x asset
       imageInfo: (uri) =>
         writtenCache.has(uri) || uri.endsWith("ok.png")
           ? { ok: true, width: 320, height: 240, path: uri }

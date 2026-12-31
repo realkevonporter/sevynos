@@ -322,7 +322,8 @@ async function runSuite(label, RN) {
   );
   check(
     at("permission unmapped never_ask_again"),
-    (await RN.PermissionsAndroid.request("android.permission.SEND_SMS")) === "never_ask_again",
+    (await RN.PermissionsAndroid.request("android.permission.SEND_SMS")) ===
+      "never_ask_again",
   );
   const multi = await RN.PermissionsAndroid.requestMultiple([
     "android.permission.CAMERA",
@@ -714,10 +715,7 @@ async function runSuite(label, RN) {
     () => RN.codegenNativeCommands({ supportedCommands: "focus" }),
     TypeError,
   );
-  assert.throws(
-    () => RN.codegenNativeCommands({ supportedCommands: [42] }),
-    TypeError,
-  );
+  assert.throws(() => RN.codegenNativeCommands({ supportedCommands: [42] }), TypeError);
   passed += 4;
   check(
     at("codegen interfaceOnly/excludedPlatforms hosted"),
@@ -978,11 +976,8 @@ async function runSuite(label, RN) {
     at("turbo Vibration real"),
     typeof RN.TurboModuleRegistry.getEnforcing("Vibration").vibrate === "function",
   );
-  await assert.rejects(
-    () => RN.NativeModules.SomeModule.doThing(),
-    (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
-  );
-  passed++;
+  // Wave D: unknown NativeModules undefined (feature detection).
+  check(at("NativeModules unknown undefined"), RN.NativeModules.SomeModule === undefined);
   check(at("findNodeHandle"), RN.findNodeHandle({ yogaId: 42 }) === 42);
   let measured = null;
   RN.UIManager.measure({ yogaId: 7 }, (x, y, w, h, pageX, pageY) => {

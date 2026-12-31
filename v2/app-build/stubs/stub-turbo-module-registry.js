@@ -225,10 +225,10 @@ function hostModule(name) {
 // same signal the P2 reconciler Keyboard polls) and emitting on
 // RCTDeviceEventEmitter, which is where vendored NativeEventEmitter
 // subscribes. The host publishes no will-show/will-hide phase, so
-// Will fires immediately before Did with the same metrics (labelled
-// approximation, same as P2). Off-host: never visible, no events
-// fabricated. Singleton: every get() returns the same module so
-// listener counts agree across importers.
+// only the honest Did events fire (Wave D — Will was previously
+// fabricated back-to-back with Did). Off-host: never visible, no
+// events fabricated. Singleton: every get() returns the same
+// module so listener counts agree across importers.
 let keyboardObserverModule = null;
 function makeKeyboardObserverModule() {
   let listenerCount = 0;
@@ -292,9 +292,7 @@ function makeKeyboardObserverModule() {
     const raw = host() && host().keyboardMetrics;
     emitter.emit(type, {
       duration:
-        raw && typeof raw.duration === "number" && raw.duration >= 0
-          ? raw.duration
-          : 0,
+        raw && typeof raw.duration === "number" && raw.duration >= 0 ? raw.duration : 0,
       easing: raw && typeof raw.easing === "string" ? raw.easing : "keyboard",
       startCoordinates: trackedFrame || end,
       endCoordinates: end,
@@ -308,20 +306,15 @@ function makeKeyboardObserverModule() {
       trackedVisible = nowVisible;
       trackedHeight = nowVisible && nowMetrics ? nowMetrics.height : 0;
       if (nowVisible) {
-        emit("keyboardWillChangeFrame", nowMetrics);
-        emit("keyboardWillShow", nowMetrics);
         emit("keyboardDidShow", nowMetrics);
         emit("keyboardDidChangeFrame", nowMetrics);
       } else {
-        emit("keyboardWillChangeFrame", null);
-        emit("keyboardWillHide", null);
         emit("keyboardDidHide", null);
         emit("keyboardDidChangeFrame", null);
       }
       trackedFrame = frameFor(nowVisible ? nowMetrics : null);
     } else if (nowVisible && nowMetrics && nowMetrics.height !== trackedHeight) {
       trackedHeight = nowMetrics.height;
-      emit("keyboardWillChangeFrame", nowMetrics);
       emit("keyboardDidChangeFrame", nowMetrics);
       trackedFrame = frameFor(nowMetrics);
     }
@@ -562,7 +555,9 @@ function p1PresentDialog(kind, payload) {
 }
 function p1AppStateCurrent() {
   const h = p1Host();
-  if (!h) return "active";
+  // Wave D: off-host state is unknown, not fabricated "active"
+  // (RN AppStateStatus includes "unknown" for exactly this).
+  if (!h) return "unknown";
   if (h.windowState === "minimized") return "background";
   try {
     if (typeof h.getStatus === "function" && h.appId) {
@@ -635,14 +630,24 @@ function makeAlertManagerModule() {
         };
       });
       const cancelIndex = buttons.findIndex((b) => b.style === "cancel");
-      p1PresentDialog("alert", {
-        title: a.title == null ? "" : String(a.title),
-        message: a.message == null ? "" : String(a.message),
-        buttons: buttons.length > 0 ? buttons : [{ text: "OK" }],
-        type: a.type || "default",
-        defaultValue: a.defaultValue == null ? "" : String(a.defaultValue),
-        keyboardType: a.keyboardType || undefined,
-      }).then(
+      const present = () =>
+        p1PresentDialog("alert", {
+          title: a.title == null ? "" : String(a.title),
+          message: a.message == null ? "" : String(a.message),
+          buttons: buttons.length > 0 ? buttons : [{ text: "OK" }],
+          type: a.type || "default",
+          defaultValue: a.defaultValue == null ? "" : String(a.defaultValue),
+          keyboardType: a.keyboardType || undefined,
+          cancelable: a.cancelable !== false,
+          userInterfaceStyle: a.userInterfaceStyle || undefined,
+        });
+      // cancelable:false — a window close unanswered re-presents
+      // until a button is chosen (Android semantics).
+      const attempt = () =>
+        present().then((answer) =>
+          answer === null && a.cancelable === false ? attempt() : answer,
+        );
+      attempt().then(
         (answer) => {
           if (typeof callback !== "function") return;
           if (answer === null) {
@@ -708,8 +713,18 @@ function makeActionSheetManagerModule() {
     showActionSheetWithOptions: (options, callback) => {
       const o = options || {};
       const labels = Array.isArray(o.options) ? o.options : [];
-      const destructive = new Set(o.destructiveButtonIndices || []);
+      const destructive = new Set(
+        o.destructiveButtonIndices ||
+          (typeof o.destructiveButtonIndex === "number"
+            ? [o.destructiveButtonIndex]
+            : []),
+      );
       const disabled = new Set(o.disabledButtonIndices || []);
+      if (o.anchor != null && typeof console !== "undefined" && console.error)
+        console.error(
+          "[SevynOS unsupported] ActionSheetIOS anchor — the system dialog " +
+            "is a window, not an anchored popover; anchor ignored loudly",
+        );
       p1PresentDialog("alert", {
         title: o.title == null ? "" : String(o.title),
         message: o.message == null ? "" : String(o.message),
@@ -724,6 +739,8 @@ function makeActionSheetManagerModule() {
           disabled: disabled.has(i),
         })),
         type: "default",
+        tintColor: typeof o.tintColor === "string" ? o.tintColor : undefined,
+        userInterfaceStyle: o.userInterfaceStyle || undefined,
       }).then(
         (answer) => {
           if (typeof callback !== "function") return;
@@ -739,7 +756,27 @@ function makeActionSheetManagerModule() {
         },
       );
     },
-    dismissActionSheet: () => {},
+    // Real dismissal (Wave D): `sevyn dialog dismiss alert` kills
+    // the dialog window; the pending poll then reports dismissed
+    // and the sheet callback gets the cancel index. Failure is
+    // loud, never a silent no-op.
+    dismissActionSheet: () => {
+      p1Exec("sevyn dialog dismiss alert").then(
+        ({ code, out }) => {
+          if (code !== 0 && typeof console !== "undefined" && console.error)
+            console.error(
+              "[SevynOS] dismissActionSheet failed (exit " +
+                code +
+                (out ? ": " + out : "") +
+                ")",
+            );
+        },
+        (error) => {
+          if (typeof console !== "undefined" && console.error)
+            console.error("[SevynOS] dismissActionSheet failed: " + error.message);
+        },
+      );
+    },
   });
 }
 let p1ShareModule = null;
@@ -758,30 +795,39 @@ function makeLinkingManagerModule() {
   let timer = null;
   let initialURL = null;
   let initialResolved = false;
+  // Wave D non-draining initial URL: the first URL of the first
+  // successful drain is the initial URL and is NOT also emitted
+  // as a url event (RN semantics); later URLs are events, buffered
+  // until a listener exists so getInitialURL() cannot consume
+  // them. A failed drain does not resolve the initial URL.
+  const bufferedEvents = [];
   function drain() {
     const h = p1Host();
     if (!h || !h.appId) return Promise.resolve();
-    return p1OpenExec("sevyn open poll --app " + p1Quote(h.appId))
-      .then((reply) => {
-        const urls = reply && Array.isArray(reply.urls) ? reply.urls : [];
-        for (const url of urls) {
-          if (!initialResolved) {
-            initialURL = url;
-            initialResolved = true;
-          }
-          p1Emit("url", { url });
+    return p1OpenExec("sevyn open poll --app " + p1Quote(h.appId)).then((reply) => {
+      const urls = reply && Array.isArray(reply.urls) ? reply.urls : [];
+      for (const url of urls) {
+        if (!initialResolved) {
+          initialURL = url;
+          initialResolved = true;
+          continue;
         }
-        initialResolved = true;
-      })
-      .catch(() => {
-        initialResolved = true;
-      });
+        if (listenerCount > 0) p1Emit("url", { url });
+        else bufferedEvents.push(url);
+      }
+      initialResolved = true;
+    });
   }
   return p1Special({
-    getInitialURL: () => drain().then(() => initialURL),
+    getInitialURL: () =>
+      drain().then(
+        () => initialURL,
+        () => initialURL,
+      ),
     canOpenURL: (url) => {
       const target = String(url);
-      if (/^https?:\/\//i.test(target)) return Promise.resolve(true);
+      // Real registry check for every scheme incl. http(s) when a
+      // host exists; off-host there is no handler, so false.
       if (!p1Host()) return Promise.resolve(false);
       return p1OpenExec("sevyn open can " + p1Quote(target))
         .then((reply) => !!(reply && reply.canOpen))
@@ -800,20 +846,21 @@ function makeLinkingManagerModule() {
     },
     openSettings: () => {
       const h = p1Host();
-      try {
-        if (h && typeof h.setStatus === "function")
-          h.setStatus("settings.section", "privacy");
-      } catch {}
-      return p1OpenExec("sevyn app launch settings").then(
-        () => undefined,
-        () => undefined,
-      );
+      // Failure propagates (Wave D): the old code resolved even
+      // when Settings never launched.
+      if (h && typeof h.setStatus === "function")
+        h.setStatus("settings.section", "privacy");
+      return p1OpenExec("sevyn app launch settings").then(() => undefined);
     },
     addListener: () => {
       listenerCount++;
       if (listenerCount === 1) {
-        drain();
-        timer = setInterval(drain, 3000);
+        drain()
+          .catch(() => {})
+          .then(() => {
+            while (bufferedEvents.length) p1Emit("url", { url: bufferedEvents.shift() });
+          });
+        timer = setInterval(() => drain().catch(() => {}), 3000);
         if (timer && typeof timer.unref === "function") timer.unref();
       }
     },
@@ -1564,8 +1611,7 @@ function specialModule(name) {
         reload: () => c.DevSettings.reload(),
         reloadWithReason: () => c.DevSettings.reload(),
         onFastRefresh: () => c.DevSettings.onFastRefresh(),
-        setProfilingEnabled: (enabled) =>
-          c.DevSettings.setProfilingEnabled(enabled),
+        setProfilingEnabled: (enabled) => c.DevSettings.setProfilingEnabled(enabled),
         toggleElementInspector: () => c.DevSettings.toggleElementInspector(),
         setIsShakeToShowDevMenuEnabled: (enabled) =>
           c.DevSettings.setIsShakeToShowDevMenuEnabled(enabled),
@@ -1627,7 +1673,7 @@ function specialModule(name) {
   return null;
 }
 
-const { unknownModule, unsupportedError } = require("./unsupported.js");
+const { unsupportedError } = require("./unsupported.js");
 const { TURBO_SPECS } = require("./rn-inventory.js");
 
 // P0 inventory gate at runtime: a turbo module nobody classified in
@@ -1641,34 +1687,33 @@ function classified(name) {
 }
 
 module.exports = {
-  // get() is RN's optional lookup: a spec the vendor only ever
-  // get()s (inventory `optional: true`) is absent on SevynOS unless
-  // the host or a special case above provides it, so it returns
-  // null and the vendor's own null fallback runs — a proxy here
-  // would flip `isAvailable` checks true and then reject calls the
-  // vendor would never have made. getEnforcing specs keep the
-  // loud unknown-module proxy. KeyboardObserver is the exception
-  // that proved the rule: it is a get spec, but the vendored
-  // Keyboard assumes it exists on 'ios' (our Metro platform), so
-  // it is provided for real above instead of returning null.
-  get: (name) => {
-    const mod = hostModule(name) || specialModule(name);
-    if (mod) return mod;
-    if (!classified(name)) return null;
-    return TURBO_SPECS[name].optional ? null : unknownModule(name);
-  },
+  // Wave D throw semantics (vendored TurboModuleRegistry): get()
+  // is the optional lookup — null when absent, classified or not,
+  // so feature detection and vendor null fallbacks work (a proxy
+  // here flipped `isAvailable` checks true). getEnforcing()
+  // throws when absent, naming the inventory classification and
+  // limits. Eager getEnforcing specs are all provided for real
+  // above (the Tokrah build44/45 lesson), so the throw only
+  // reaches modules vendored code does not touch at load.
+  // KeyboardObserver is provided for real: the vendored Keyboard
+  // assumes it exists on 'ios' (our Metro platform).
+  get: (name) => hostModule(name) || specialModule(name) || null,
   getEnforcing: (name) => {
     const mod = hostModule(name) || specialModule(name);
     if (mod) return mod;
     if (classified(name)) {
-      if (TURBO_SPECS[name].status === "loud-unsupported")
-        throw unsupportedError(
-          "TurboModuleRegistry.getEnforcing('" +
-            name +
-            "') — classified loud-unsupported in rn-inventory.js: " +
-            TURBO_SPECS[name].limits,
-        );
-      return unknownModule(name);
+      const spec = TURBO_SPECS[name];
+      throw unsupportedError(
+        "TurboModuleRegistry.getEnforcing('" +
+          name +
+          "') — " +
+          (spec.status === "loud-unsupported"
+            ? "classified loud-unsupported in rn-inventory.js: "
+            : "classified " +
+              spec.status +
+              " but no provider on this surface (host-only); limits: ") +
+          spec.limits,
+      );
     }
     throw unsupportedError(
       "TurboModuleRegistry.getEnforcing('" +

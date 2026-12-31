@@ -101,7 +101,10 @@ async function runSuite(label, RN) {
   // ---- Off-host honest defaults
   delete global.Sevyn;
   check(at("Platform.OS is sevyn"), RN.Platform.OS === "sevyn");
-  check(at("Platform.Version defaults to 1"), RN.Platform.Version === 1);
+  check(
+    at("Platform.Version null off-host (real-or-null)"),
+    RN.Platform.Version === null,
+  );
   check(at("isPad/isTV false off-host"), !RN.Platform.isPad && !RN.Platform.isTV);
   check(
     at("Platform.constants shape"),
@@ -120,7 +123,10 @@ async function runSuite(label, RN) {
       offDims.scale === 1 &&
       offDims.fontScale === 1,
   );
-  check(at("Appearance light off-host"), RN.Appearance.getColorScheme() === "light");
+  check(
+    at("Appearance null off-host (no fabricated light)"),
+    RN.Appearance.getColorScheme() === null,
+  );
   check(at("Keyboard not visible off-host"), RN.Keyboard.isVisible() === false);
   check(at("Keyboard.metrics undefined off-host"), RN.Keyboard.metrics() === undefined);
   RN.Keyboard.dismiss(); // must not throw
@@ -242,22 +248,16 @@ async function runSuite(label, RN) {
   global.Sevyn.keyboardVisible = true;
   global.Sevyn.keyboardHeight = 300;
   await sleep(400);
+  // Wave D: no fabricated Will phase — Did only.
   check(
-    at("Keyboard will+did show with height"),
-    JSON.stringify(kbEvents) ===
-      JSON.stringify([
-        ["keyboardWillShow", 300],
-        ["keyboardDidShow", 300],
-      ]),
+    at("Keyboard did show with height (no Will)"),
+    JSON.stringify(kbEvents) === JSON.stringify([["keyboardDidShow", 300]]),
   );
   check(at("Keyboard.isVisible host"), RN.Keyboard.isVisible() === true);
   check(at("Keyboard.metrics host"), RN.Keyboard.metrics().height === 300);
   global.Sevyn.keyboardHeight = 320;
   await sleep(400);
-  check(
-    at("Keyboard frame change re-fires didShow"),
-    kbEvents.length === 3 && kbEvents[2][1] === 320,
-  );
+  check(at("Keyboard frame change does not re-fire didShow"), kbEvents.length === 1);
   let blurCalls = 0;
   const realBlur = global.Sevyn.blur;
   global.Sevyn.blur = () => {
@@ -266,11 +266,12 @@ async function runSuite(label, RN) {
   };
   RN.Keyboard.dismiss();
   check(at("Keyboard.dismiss calls host blur"), blurCalls === 1);
+  // Wave D: dismiss transitions only on host confirmation — the
+  // blur fake drops the host signal, the poll then fires DidHide.
+  await sleep(400);
   check(
-    at("Keyboard will+did hide on dismiss"),
-    kbEvents.length === 5 &&
-      kbEvents[3][0] === "keyboardWillHide" &&
-      kbEvents[4][0] === "keyboardDidHide",
+    at("Keyboard did hide on host confirm (no Will)"),
+    kbEvents.length === 2 && kbEvents[1][0] === "keyboardDidHide",
   );
   check(at("Keyboard not visible after dismiss"), RN.Keyboard.isVisible() === false);
   RN.Keyboard.removeAllListeners();
@@ -352,18 +353,18 @@ async function runSuite(label, RN) {
   await runSuite("app-build", appBuildRN);
   await runSuite("tokrah", tokrahRN);
 
-  // Documented divergence: Tokrah Appearance forwards into the
-  // shared shim/appearance.js state the Fabric registry stubs read.
+  // Both copies forward into the shared appearance.js state the
+  // Fabric registry stubs read (Wave D unified the copies).
   const appearanceState = require("../tokrah/shim/appearance.js");
   tokrahRN.Appearance.setColorScheme("dark");
   check(
-    "tokrah divergence: override forwarded to appearance.js",
+    "appearance override forwarded to appearance.js",
     appearanceState.getColorScheme() === "dark",
   );
   tokrahRN.Appearance.setColorScheme("auto");
   check(
-    "tokrah divergence: auto forwarded to appearance.js",
-    appearanceState.getColorScheme() === "light",
+    "appearance auto agrees with shared state (system or null)",
+    appearanceState.getColorScheme() === tokrahRN.Appearance.getColorScheme(),
   );
 
   console.log(`test-rn-p2-modules: ${passed} checks passed`);

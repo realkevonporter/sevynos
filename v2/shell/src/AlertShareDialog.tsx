@@ -138,6 +138,10 @@ export interface AlertRequest {
   defaultValue?: string;
   keyboardType?: string;
   userInterfaceStyle?: string;
+  // Wave D: ActionSheetIOS tintColor paints the action buttons;
+  // cancelable:false is enforced shim-side by re-presenting.
+  tintColor?: string;
+  cancelable?: boolean;
 }
 
 export interface ShareRequest {
@@ -401,12 +405,20 @@ export function AlertShareDialog(props: AlertShareDialogProps): React.ReactEleme
         </Text>
       ) : null}
       {specs.length <= 3 ? (
-        <DialogButtons mode={mode} accent={props.accent} buttons={specs} />
+        <DialogButtons
+          mode={mode}
+          accent={request.tintColor || props.accent}
+          buttons={specs}
+        />
       ) : (
         <View style={{ marginTop: 16 }}>
           {specs.map((spec, i) => (
             <View key={spec.testID} style={{ marginTop: i === 0 ? 0 : 8 }}>
-              <DialogButton mode={props.mode} accent={props.accent} {...spec} />
+              <DialogButton
+                mode={props.mode}
+                accent={request.tintColor || props.accent}
+                {...spec}
+              />
             </View>
           ))}
         </View>
