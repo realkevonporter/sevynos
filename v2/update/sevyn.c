@@ -366,6 +366,9 @@ static void print_usage(FILE *f)
             "                              time remaining, health\n"
             "  sevyn storage status      disk usage for /data and /\n"
             "                              (key=value bytes)\n"
+            "  sevyn system status       CPU, load, memory, swap,\n"
+            "                              temperature, top processes\n"
+            "                              (key=value; Monitor app)\n"
             "  sevyn lock set-passcode   set the device passcode (6\n"
             "                              digits; prompts on stdin,\n"
             "                              or <new> <confirm> / <current>\n"
@@ -22925,6 +22928,296 @@ static int cmd_storage(int argc, char **argv)
     return 0;
 }
 
+/* `sevyn system status` — real system health for the Monitor app
+ * (Kevon 2026-12-31, suggested by the on-device AI): CPU percent
+ * sampled over a short window from /proc/stat, load averages,
+ * uptime, memory/swap from /proc/meminfo, hottest thermal zone,
+ * and the top processes by resident memory from /proc/<pid>/stat.
+ * key=value lines the Monitor app parses; anything unreadable
+ * reports unknown, never a fabricated zero. Proc/thermal roots
+ * and the sample window are overridable for tests
+ * (SEVYN_PROC_ROOT / SEVYN_THERMAL_ROOT / SEVYN_SYSTEM_SAMPLE_MS). */
+static int system_cpu_times(const char *proc, unsigned long long *busy,
+                            unsigned long long *total, int *cores)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/stat", proc);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    char line[1024];
+    int got = 0;
+    *cores = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "cpu ", 4) == 0) {
+            unsigned long long v[10] = { 0 };
+            int n = sscanf(line + 4,
+                           "%llu %llu %llu %llu %llu %llu %llu %llu "
+                           "%llu %llu",
+                           &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+                           &v[6], &v[7], &v[8], &v[9]);
+            if (n < 4)
+                break;
+            unsigned long long idle = v[3] + v[4];
+            *total = 0;
+            for (int i = 0; i < n; i++)
+                *total += v[i];
+            *busy = *total > idle ? *total - idle : 0;
+            got = 1;
+        } else if (strncmp(line, "cpu", 3) == 0 &&
+                   isdigit((unsigned char)line[3])) {
+            (*cores)++;
+        }
+    }
+    fclose(f);
+    return got ? 0 : -1;
+}
+
+static long long system_meminfo_kb(const char *proc, const char *key)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/meminfo", proc);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    char line[256];
+    size_t klen = strlen(key);
+    long long val = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            val = strtoll(line + klen + 1, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+struct system_proc {
+    long pid;
+    unsigned long long rss_bytes;
+    unsigned long long cpu_ticks;
+    char name[64];
+};
+
+static int system_proc_cmp(const void *a, const void *b)
+{
+    const struct system_proc *pa = a, *pb = b;
+    if (pa->rss_bytes != pb->rss_bytes)
+        return pa->rss_bytes < pb->rss_bytes ? 1 : -1;
+    return pa->pid < pb->pid ? -1 : pa->pid > pb->pid;
+}
+
+static int cmd_system(int argc, char **argv)
+{
+    if (argc != 3 || strcmp(argv[2], "status") != 0)
+        return usage();
+    const char *proc = env_or("SEVYN_PROC_ROOT", "/proc");
+
+    /* CPU percent: two /proc/stat samples a short window apart. */
+    unsigned long long busy1 = 0, total1 = 0, busy2 = 0, total2 = 0;
+    int cores = 0;
+    int have_cpu = system_cpu_times(proc, &busy1, &total1, &cores) == 0;
+    if (have_cpu) {
+        const char *ms_env = getenv("SEVYN_SYSTEM_SAMPLE_MS");
+        long ms = ms_env ? strtol(ms_env, NULL, 10) : 200;
+        if (ms < 0)
+            ms = 0;
+        if (ms > 2000)
+            ms = 2000;
+        if (ms > 0) {
+            struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        int cores2 = 0;
+        have_cpu =
+            system_cpu_times(proc, &busy2, &total2, &cores2) == 0 &&
+            total2 > total1;
+        if (cores2 > 0)
+            cores = cores2;
+    }
+    if (have_cpu) {
+        double pct = 100.0 * (double)(busy2 - busy1) /
+                     (double)(total2 - total1);
+        if (pct < 0)
+            pct = 0;
+        if (pct > 100)
+            pct = 100;
+        printf("cpu.percent=%.1f\n", pct);
+    } else {
+        printf("cpu.percent=unknown\n");
+    }
+    if (cores > 0)
+        printf("cpu.cores=%d\n", cores);
+    else
+        printf("cpu.cores=unknown\n");
+
+    /* Load averages + uptime. */
+    {
+        char path[512], line[256];
+        snprintf(path, sizeof(path), "%s/loadavg", proc);
+        FILE *f = fopen(path, "r");
+        double l1, l5, l15;
+        if (f && fgets(line, sizeof(line), f) &&
+            sscanf(line, "%lf %lf %lf", &l1, &l5, &l15) == 3)
+            printf("load1=%.2f\nload5=%.2f\nload15=%.2f\n", l1, l5, l15);
+        else
+            printf("load1=unknown\nload5=unknown\nload15=unknown\n");
+        if (f)
+            fclose(f);
+        snprintf(path, sizeof(path), "%s/uptime", proc);
+        f = fopen(path, "r");
+        double up;
+        if (f && fgets(line, sizeof(line), f) &&
+            sscanf(line, "%lf", &up) == 1)
+            printf("uptime.seconds=%lld\n", (long long)up);
+        else
+            printf("uptime.seconds=unknown\n");
+        if (f)
+            fclose(f);
+    }
+
+    /* Memory + swap (meminfo is KiB). */
+    long long mem_total = system_meminfo_kb(proc, "MemTotal");
+    long long mem_avail = system_meminfo_kb(proc, "MemAvailable");
+    long long swap_total = system_meminfo_kb(proc, "SwapTotal");
+    long long swap_free = system_meminfo_kb(proc, "SwapFree");
+    if (mem_total > 0 && mem_avail >= 0) {
+        printf("mem.totalBytes=%lld\n", mem_total * 1024);
+        printf("mem.availableBytes=%lld\n", mem_avail * 1024);
+        printf("mem.usedBytes=%lld\n",
+               (mem_total > mem_avail ? mem_total - mem_avail : 0) * 1024);
+    } else {
+        printf("mem.totalBytes=unknown\nmem.availableBytes=unknown\n"
+               "mem.usedBytes=unknown\n");
+    }
+    if (swap_total >= 0 && swap_free >= 0) {
+        printf("swap.totalBytes=%lld\n", swap_total * 1024);
+        printf("swap.usedBytes=%lld\n",
+               (swap_total > swap_free ? swap_total - swap_free : 0) *
+                   1024);
+    } else {
+        printf("swap.totalBytes=unknown\nswap.usedBytes=unknown\n");
+    }
+
+    /* Hottest thermal zone, when the hardware exposes one. */
+    {
+        const char *thermal =
+            env_or("SEVYN_THERMAL_ROOT", "/sys/class/thermal");
+        DIR *d = opendir(thermal);
+        long hottest = -1;
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strncmp(de->d_name, "thermal_zone", 12) != 0)
+                    continue;
+                char path[768];
+                snprintf(path, sizeof(path), "%s/%s/temp", thermal,
+                         de->d_name);
+                FILE *f = fopen(path, "r");
+                if (!f)
+                    continue;
+                long milli = -1;
+                if (fscanf(f, "%ld", &milli) == 1 && milli > hottest)
+                    hottest = milli;
+                fclose(f);
+            }
+            closedir(d);
+        }
+        if (hottest >= 0)
+            printf("temp.celsius=%.1f\n", hottest / 1000.0);
+        else
+            printf("temp.celsius=unknown\n");
+    }
+
+    /* Top processes by resident memory. stat field 24 is rss in
+     * pages; comm is parenthesised and may contain spaces, so
+     * parse fields after the last ')'. */
+    {
+        DIR *d = opendir(proc);
+        struct system_proc *list = NULL;
+        size_t n = 0, cap = 0;
+        long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0)
+            page = 4096;
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (!isdigit((unsigned char)de->d_name[0]))
+                    continue;
+                char *end = NULL;
+                long pid = strtol(de->d_name, &end, 10);
+                if (!end || *end)
+                    continue;
+                char path[512];
+                snprintf(path, sizeof(path), "%s/%ld/stat", proc, pid);
+                FILE *f = fopen(path, "r");
+                if (!f)
+                    continue;
+                char buf[2048];
+                size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                if (got == 0)
+                    continue;
+                buf[got] = '\0';
+                char *lp = strchr(buf, '(');
+                char *rp = strrchr(buf, ')');
+                if (!lp || !rp || rp <= lp)
+                    continue;
+                /* After ')': state(3) ppid(4) ... utime(14)
+                 * stime(15) ... rss(24). Token index from state:
+                 * utime=11, stime=12, rss=21. */
+                unsigned long long utime = 0, stime = 0;
+                long long rss_pages = 0;
+                char *save = NULL;
+                char *tok = strtok_r(rp + 2, " ", &save);
+                for (int i = 0; tok; i++) {
+                    if (i == 11)
+                        utime = strtoull(tok, NULL, 10);
+                    else if (i == 12)
+                        stime = strtoull(tok, NULL, 10);
+                    else if (i == 21) {
+                        rss_pages = strtoll(tok, NULL, 10);
+                        break;
+                    }
+                    tok = strtok_r(NULL, " ", &save);
+                }
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 64;
+                    list = realloc(list, cap * sizeof(*list));
+                    if (!list)
+                        break;
+                }
+                struct system_proc *p = &list[n++];
+                p->pid = pid;
+                p->rss_bytes = rss_pages > 0
+                                   ? (unsigned long long)rss_pages *
+                                         (unsigned long long)page
+                                   : 0;
+                p->cpu_ticks = utime + stime;
+                size_t nlen = (size_t)(rp - lp - 1);
+                if (nlen >= sizeof(p->name))
+                    nlen = sizeof(p->name) - 1;
+                memcpy(p->name, lp + 1, nlen);
+                p->name[nlen] = '\0';
+                for (size_t i = 0; p->name[i]; i++)
+                    if (p->name[i] == ' ' || p->name[i] == '\n')
+                        p->name[i] = '_';
+            }
+            closedir(d);
+        }
+        printf("proc.count=%zu\n", n);
+        if (n > 1)
+            qsort(list, n, sizeof(*list), system_proc_cmp);
+        size_t show = n < 12 ? n : 12;
+        for (size_t i = 0; i < show; i++)
+            printf("proc=%ld %llu %llu %s\n", list[i].pid,
+                   list[i].rss_bytes, list[i].cpu_ticks, list[i].name);
+        free(list);
+    }
+    return 0;
+}
+
 /* Find the first https:// URL in `tailscale up` output (the
  * interactive-login URL). Returns 1 and copies it to out, 0 when
  * there is none. */
@@ -33503,6 +33796,8 @@ static int dispatch(int argc, char **argv)
         return cmd_battery(argc, argv);
     if (strcmp(argv[1], "storage") == 0)
         return cmd_storage(argc, argv);
+    if (strcmp(argv[1], "system") == 0)
+        return cmd_system(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
     if (strcmp(argv[1], "dialog") == 0)
