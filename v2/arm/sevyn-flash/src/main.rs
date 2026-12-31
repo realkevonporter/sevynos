@@ -26,21 +26,23 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 fn open_device(args: &[String]) -> Result<usbfs::UsbDevice, String> {
-    let path = match arg(args, "--device") {
-        Some(p) => p,
+    let dev = match arg(args, "--device") {
+        Some(p) => usbfs::DownloadDevice {
+            path: p, pid: 0, interface: 0, ep_in: 0x81, ep_out: 0x02 },
         None => {
             let devs = usbfs::find_download_devices();
             match devs.len() {
-                1 => devs[0].0.clone(),
+                1 => devs[0].clone(),
                 0 => return Err("no Samsung Download Mode device found (04e8:685d). \
                     Put phone in Download Mode and plug USB.".into()),
                 _ => return Err(format!("multiple devices {devs:?}; pass --device")),
             }
         }
     };
-    // Samsung download interface: typically interface 0, bulk in 0x81, out 0x02.
-    usbfs::UsbDevice::open(&path, 0, 0x81, 0x02)
-        .map_err(|e| format!("open {path}: {e} (permission? run as root / udev rule)"))
+    println!("progress: phone {} interface {} bulk in 0x{:02x} out 0x{:02x}",
+             dev.path, dev.interface, dev.ep_in, dev.ep_out);
+    usbfs::UsbDevice::open(&dev.path, dev.interface, dev.ep_in, dev.ep_out)
+        .map_err(|e| format!("{e} (permission? run as root / udev rule)"))
 }
 fn print_pit(p: &pit::Pit) {
     println!("{:<16} {:>4} {:>12}  {}", "PARTITION", "ID", "SIZE", "FILE");
@@ -55,7 +57,8 @@ fn main() -> ExitCode {
         Some("detect") => {
             let devs = usbfs::find_download_devices();
             if devs.is_empty() { println!("no Samsung Download Mode device"); }
-            for (p, pid) in devs { println!("{p}  04e8:{pid:04x}"); }
+            for d in devs { println!("{}  04e8:{:04x} interface {} ep_in 0x{:02x} ep_out 0x{:02x}",
+                d.path, d.pid, d.interface, d.ep_in, d.ep_out); }
             ExitCode::SUCCESS
         }
         Some("verify-stock") => {
@@ -79,9 +82,9 @@ fn main() -> ExitCode {
                 let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; } };
                 let mut loke = loke::Loke { t: dev };
                 let run = (|| -> Result<pit::Pit, String> {
-                    loke.handshake().map_err(|e| e.to_string())?;
-                    loke.begin_session().map_err(|e| e.to_string())?;
-                    let raw = loke.download_pit().map_err(|e| e.to_string())?;
+                    loke.handshake().map_err(|e| format!("Download Mode handshake (ODIN/LOKE): {e}"))?;
+                    loke.begin_session().map_err(|e| format!("begin Download Mode session: {e}"))?;
+                    let raw = loke.download_pit().map_err(|e| format!("download PIT from phone: {e}"))?;
                     if let Some(out) = arg(&args, "--out") {
                         std::fs::write(&out, &raw).map_err(|e| e.to_string())?;
                         println!("PIT saved to {out} ({} bytes, sha256 {})",
@@ -151,9 +154,9 @@ fn main() -> ExitCode {
             let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; } };
             let mut loke = loke::Loke { t: dev };
             let run = (|| -> Result<(), String> {
-                loke.handshake().map_err(|e| e.to_string())?;
-                loke.begin_session().map_err(|e| e.to_string())?;
-                let raw = loke.download_pit().map_err(|e| e.to_string())?;
+                loke.handshake().map_err(|e| format!("Download Mode handshake (ODIN/LOKE): {e}"))?;
+                loke.begin_session().map_err(|e| format!("begin Download Mode session: {e}"))?;
+                let raw = loke.download_pit().map_err(|e| format!("download PIT from phone: {e}"))?;
                 let p = pit::parse_pit(&raw).map_err(|e| e.to_string())?;
                 print_pit(&p);
                 // Gate EVERY partition before writing ANY.
@@ -223,9 +226,9 @@ fn main() -> ExitCode {
             let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; } };
             let mut loke = loke::Loke { t: dev };
             let run = (|| -> Result<(), String> {
-                loke.handshake().map_err(|e| e.to_string())?;
-                loke.begin_session().map_err(|e| e.to_string())?;
-                let raw = loke.download_pit().map_err(|e| e.to_string())?;
+                loke.handshake().map_err(|e| format!("Download Mode handshake (ODIN/LOKE): {e}"))?;
+                loke.begin_session().map_err(|e| format!("begin Download Mode session: {e}"))?;
+                let raw = loke.download_pit().map_err(|e| format!("download PIT from phone: {e}"))?;
                 let pit = pit::parse_pit(&raw).map_err(|e| e.to_string())?;
                 auto::pit_compatible(entry, &pit, loaded[0].1.len() as u64)?;
                 for (part, data) in &loaded {
