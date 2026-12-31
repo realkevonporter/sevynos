@@ -143,6 +143,10 @@ impl<T: Transport> Loke<T> {
             "{e}; no LOKE reply after 2 ODIN attempts -- exit Download Mode, re-enter it fresh, replug USB, retry (the bootloader answers ODIN once per entry; a prior session that died mid-transaction leaves it silent)")))
     }
     fn request(&mut self, cmd: u32, sub: u32, extra: &[u32]) -> io::Result<u32> {
+        self.request_timeout(cmd, sub, extra, 30_000)
+    }
+    fn request_timeout(&mut self, cmd: u32, sub: u32, extra: &[u32],
+                       timeout_ms: u32) -> io::Result<u32> {
         self.t.write_bulk(&ctrl_packet(cmd, sub, extra))?;
         // Empty packet terminates the 1024-byte control packet
         // (exact multiple of the 512-byte bulk packet size).
@@ -152,7 +156,12 @@ impl<T: Transport> Loke<T> {
         let mut buf = [0u8; 512];
         let mut n = 0;
         for _ in 0..4 {
-            n = self.t.read_bulk(&mut buf)?;
+            n = self.t.read_bulk_timeout(&mut buf, timeout_ms)
+                .map_err(|e| if e.kind() == io::ErrorKind::TimedOut {
+                    io::Error::new(e.kind(), format!(
+                        "no ack for command {cmd:#x}/{sub:#x} within {}s: {e}",
+                        timeout_ms / 1000))
+                } else { e })?;
             if n > 0 { break; }
         }
         if n < 8 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short response")); }
@@ -229,6 +238,11 @@ impl<T: Transport> Loke<T> {
             self.request(cmd::FLASH, flash_cmd::BEGIN_SEQUENCE,
                          &[padded as u32])?;
             for (part_i, part) in seq.chunks(part_len).enumerate() {
+                // Heimdall ZLP placement: an empty packet before
+                // every part after the first (part 0 gets none).
+                // Missing it left the A02s sequence-end ack
+                // hanging at 92-100% on GF65 2026-12-31.
+                if part_i > 0 { self.t.write_bulk(&[])?; }
                 if part.len() == part_len {
                     self.t.write_bulk(part)?;
                 } else {
@@ -265,11 +279,19 @@ impl<T: Transport> Loke<T> {
                 progress(sent, data.len() as u64);
             }
             let last = seq_i + 1 == sequences.len();
+            // Heimdall: ZLP before the END packet too, and the
+            // END ack gets 120 s (the bootloader writes the
+            // sequence to NAND before acking; 30 s timed out
+            // mid-commit on GF65 2026-12-31, leaving the old
+            // image in place with no white stage bars).
+            self.t.write_bulk(&[])?;
+            println!("progress: sequence {} sent; waiting for device to commit (up to 120s)", seq_i + 1);
+            { use std::io::Write; let _ = std::io::stdout().flush(); }
             // phone/AP flag, sequence length, binary type,
             // device type, partition id, last-sequence flag.
-            self.request(cmd::FLASH, flash_cmd::END_SEQUENCE,
+            self.request_timeout(cmd::FLASH, flash_cmd::END_SEQUENCE,
                 &[0, padded as u32, binary_type, device_type,
-                  partition_id, if last { 1 } else { 0 }])?;
+                  partition_id, if last { 1 } else { 0 }], 120_000)?;
         }
         Ok(())
     }
@@ -293,6 +315,8 @@ pub struct MockDevice {
     pub fail_first_odin_write: bool,
     pub silent_first_odin: bool,
     pub reset_count: u32,
+    pub zlp_count: u32,
+    pub read_timeouts: Vec<u32>,
     odin_seen: u32,
     part_index: u32,
 }
@@ -300,7 +324,7 @@ impl MockDevice {
     pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), requests: Vec::new(),
                pending: Default::default(), pit_part: 0,
                zlp_before_part_ack: false, fail_first_odin_write: false,
-               silent_first_odin: false, reset_count: 0, odin_seen: 0, part_index: 0 } }
+               silent_first_odin: false, reset_count: 0, zlp_count: 0, read_timeouts: Vec::new(), odin_seen: 0, part_index: 0 } }
     fn respond(&mut self, cmd: u32, val: u32) {
         let mut r = Vec::new();
         r.extend_from_slice(&cmd.to_le_bytes());
@@ -310,7 +334,7 @@ impl MockDevice {
 }
 impl Transport for MockDevice {
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()> {
-        if data.is_empty() { return Ok(()); } // ZLP terminator
+        if data.is_empty() { self.zlp_count += 1; return Ok(()); } // ZLP terminator
         if data == b"ODIN" {
             self.odin_seen += 1;
             if self.odin_seen == 1 && self.fail_first_odin_write {
@@ -363,8 +387,9 @@ impl Transport for MockDevice {
         buf[..n].copy_from_slice(&pkt[..n]);
         Ok(n)
     }
-    fn read_bulk_timeout(&mut self, buf: &mut [u8], _t: u32)
+    fn read_bulk_timeout(&mut self, buf: &mut [u8], t: u32)
         -> io::Result<usize> {
+        self.read_timeouts.push(t);
         if self.pending.is_empty() {
             return Err(io::Error::new(io::ErrorKind::TimedOut,
                 "Connection timed out (os error 110)"));
@@ -419,6 +444,10 @@ mod tests {
         assert_eq!(end.2[3], 2); // device type
         assert_eq!(end.2[4], 10); // partition id
         assert_eq!(end.2[5], 1); // last sequence
+        // Sequence-end regression (GF65 2026-12-31): ZLPs
+        // before later parts + before END, END ack 120 s.
+        assert!(dev.t.read_timeouts.contains(&120_000));
+        assert!(dev.t.zlp_count >= 3);
     }
     #[test]
     fn handshake_resets_and_retries_after_odin_write_timeout() {
