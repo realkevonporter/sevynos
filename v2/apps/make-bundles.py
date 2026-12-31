@@ -498,6 +498,8 @@ def main():
                     help="emulator app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--flash-hbc", default=None,
                     help="flash app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--monitor-hbc", default=None,
+                    help="monitor app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--runner-hbc", default=None,
                     help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
@@ -622,6 +624,8 @@ def main():
                      if args.emulator_hbc else hbc),
         "flash": (Path(args.flash_hbc).read_bytes()
                   if args.flash_hbc else hbc),
+        "monitor": (Path(args.monitor_hbc).read_bytes()
+                    if args.monitor_hbc else hbc),
         "runner": (Path(args.runner_hbc).read_bytes()
                    if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
@@ -950,6 +954,33 @@ def main():
                          assets=icon_font_assets(hbc_for["flash"],
                                                  icon_fonts_dir))
             print("  flash.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec'])")
+
+        if args.monitor_hbc:
+            # Standalone Store app: Monitor — system health
+            # (CPU/load/memory/swap/disk/battery/temperature/top
+            # processes) via `sevyn system status`. Backend verb
+            # ships in the image; older images show an honest
+            # update message.
+            manifest = {
+                "id": "monitor",
+                "name": "Monitor",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#0f766e",
+                "glyph": "M",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec"],
+                "bundleHash": sha256_hex(hbc_for["monitor"]),
+            }
+            write_bundle(out_dir / "monitor.sevyn", manifest,
+                         hbc_for["monitor"],
+                         assets=icon_font_assets(hbc_for["monitor"],
+                                                 icon_fonts_dir))
+            print("  monitor.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
 
         if args.runner_hbc:

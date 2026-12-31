@@ -51,6 +51,7 @@ const ENTRIES = [
   "solitaire",
   "emulator",
   "flash",
+  "monitor",
 ];
 if (!ENTRIES.includes(entry)) {
   console.error("--entry must be one of " + ENTRIES.join("|") + ", got " + entry);
