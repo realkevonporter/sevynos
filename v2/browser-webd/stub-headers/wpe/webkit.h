@@ -142,6 +142,13 @@ WebKitNetworkProxySettings *webkit_network_proxy_settings_new(const char *defaul
 void webkit_network_proxy_settings_free(WebKitNetworkProxySettings *settings);
 void webkit_cookie_manager_set_accept_policy(WebKitCookieManager *manager,
                                              WebKitCookieAcceptPolicy policy);
+typedef enum {
+    WEBKIT_COOKIE_PERSISTENT_STORAGE_TEXT,
+    WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
+} WebKitCookiePersistentStorage;
+void webkit_cookie_manager_set_persistent_storage(
+    WebKitCookieManager *manager, const char *filename,
+    WebKitCookiePersistentStorage storage);
 
 /* User content: script messages + content filters */
 WebKitUserContentManager *webkit_user_content_manager_new(void);

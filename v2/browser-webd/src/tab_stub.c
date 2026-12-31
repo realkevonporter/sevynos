@@ -25,6 +25,8 @@
 
 static char *g_id;
 static bool g_private;
+static char *g_owner;
+static char *g_state_dir;
 static char *g_stack[MAX_STACK];
 static int g_stack_len, g_index = -1;
 static double g_zoom = 1;
@@ -189,11 +191,38 @@ int tab_process_main(int argc, char **argv)
             g_width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc)
             g_height = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--owner") == 0 && i + 1 < argc)
+            g_owner = strdup(argv[++i]);
+        else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc)
+            g_state_dir = strdup(argv[++i]);
     }
+    if (!g_owner)
+        g_owner = strdup("browser");
+    if (!g_state_dir)
+        g_state_dir = strdup("/tmp/sevyn-webd-state");
     /* Round 4: prove tab stderr is captured + prefixed by the
      * supervisor into the web log (silent-127 diagnosis). */
     fprintf(stderr, "sevyn-webd tab %s: stub starting pid %d\n",
             g_id, (int)getpid());
+    /* Mirror tab_wpe's per-owner persistent profile layout so
+     * integration tests can assert the supervisor passes
+     * --owner and each PWA lands in its own profile dir. */
+    if (g_private)
+        fprintf(stderr,
+                "sevyn-webd tab %s: ephemeral profile owner=%s\n",
+                g_id, g_owner);
+    else if (strcmp(g_owner, "browser") == 0)
+        fprintf(stderr,
+                "sevyn-webd tab %s: persistent profile owner=%s "
+                "data=%s/profile cookies=%s/profile/cookies.sqlite\n",
+                g_id, g_owner, g_state_dir, g_state_dir);
+    else
+        fprintf(stderr,
+                "sevyn-webd tab %s: persistent profile owner=%s "
+                "data=%s/profiles/%s/profile "
+                "cookies=%s/profiles/%s/profile/cookies.sqlite\n",
+                g_id, g_owner, g_state_dir, g_owner, g_state_dir,
+                g_owner);
     fflush(stderr);
     Json *ready = json_new_obj();
     json_obj_set(ready, "type", json_new_str("ready"));

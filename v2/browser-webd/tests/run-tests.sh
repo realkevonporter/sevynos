@@ -62,6 +62,7 @@ OUT=$(web status)
 check "status running" "$OUT" '"running":true'
 check "status honest stub engine" "$OUT" '"engine":"stub-test"'
 check "status drm unavailable" "$OUT" '"drm":"unavailable"'
+check "status persistent-cookies capability" "$OUT" '"persistent-cookies"' 
 check "status exit 0" "$OUT" "exit:0"
 
 OUT=$(web bogus-verb)
@@ -360,6 +361,10 @@ OUT=$(web close-tab "$YT_ID"); OUT=$(web close-tab "$OFFICE_ID")
 OUT=$(web close-tab "$FB_ID")
 OUT=$(web tabs)
 check "owner tabs cleaned up" "$OUT" '"tabs":[]'
+sleep 0.3
+check "youtube persistent profile per-owner" "$(cat "$TMP/daemon.log")" "persistent profile owner=pwa-youtube-test data=$SEVYN_WEBD_STATE_DIR/profiles/pwa-youtube-test/profile cookies=$SEVYN_WEBD_STATE_DIR/profiles/pwa-youtube-test/profile/cookies.sqlite"
+check "office persistent profile per-owner" "$(cat "$TMP/daemon.log")" "persistent profile owner=pwa-office-test"
+check "browser legacy profile" "$(cat "$TMP/daemon.log")" "persistent profile owner=browser data=$SEVYN_WEBD_STATE_DIR/profile cookies=$SEVYN_WEBD_STATE_DIR/profile/cookies.sqlite"
 
 # Exec-failure diagnosis (round 4 silent 127): a tab whose execv
 # fails must log errno verbatim (prefixed) and exit 125, distinct

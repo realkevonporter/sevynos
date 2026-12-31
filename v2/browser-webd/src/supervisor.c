@@ -39,7 +39,7 @@
 #define SEVYN_WEBD_ENGINE "wpe-webkit"
 #endif
 #ifndef SEVYN_WEBD_VERSION
-#define SEVYN_WEBD_VERSION "2.57.0"
+#define SEVYN_WEBD_VERSION "2.58.0"
 #endif
 
 #define MAX_TABS 64
@@ -215,9 +215,11 @@ static Tab *find_tab(const char *id)
  * PWA window share this daemon, but never each other's tabs.
  * A tab belongs to exactly one owner app id ("browser" or a
  * pwa-* id); listing, active-tab selection and file choosers
- * are scoped to the owner. Cookies/profile stay shared — that
- * is what makes Office sign-in persist across windows — but
- * navigation state must never leak between windows: opening
+ * are scoped to the owner. Each owner also gets its own
+ * persistent WebKit profile (Falcon keeps the legacy profile/,
+ * PWAs get profiles/<app-id>/), so PWA logins persist across
+ * restarts without sharing cookies/storage between apps.
+ * Navigation state must never leak between windows: opening
  * Facebook used to repoint the YouTube and Office windows at
  * facebook.com because every window adopted the one global
  * active tab. */
@@ -553,7 +555,8 @@ static bool spawn_tab_process(Tab *tab)
             (char *)exe, "--tab-process", tab->id,
             tab->is_private ? "--private" : "--shared",
             "--width", w, "--height", h,
-            "--state-dir", g_state_dir, NULL
+            "--state-dir", g_state_dir,
+            "--owner", tab->owner, NULL
         };
         dprintf(2, "sevyn-webd tab %s: exec %s --tab-process "
                 "pid %d ppid %d uid %d gid %d "
@@ -1138,6 +1141,7 @@ static Reply dispatch(const char *verb, Json *args)
         Json *caps = json_new_arr();
         json_arr_push(caps, json_new_str("owner-tabs"));
         json_arr_push(caps, json_new_str("falcon-ua"));
+        json_arr_push(caps, json_new_str("persistent-cookies"));
         json_obj_set(r, "capabilities", caps);
         return reply_ok(r);
     }
@@ -1292,8 +1296,11 @@ static Reply dispatch(const char *verb, Json *args)
                 close(tab->fd);
                 tab->fd = -1;
             }
-            if (tab->pid > 0)
-                kill(tab->pid, SIGTERM);
+            /* No SIGTERM here: the tab got "close" above and
+             * exits its main loop cleanly, letting WebKit flush
+             * persistent cookies/storage. Killing it immediately
+             * raced that flush and lost logins. reap_children
+             * collects it; PDEATHSIG still covers daemon death. */
             drop_frame_records_for_tab(tab);
             clear_choosers_for_tab(tab);
             for (int i = 0; i < g_n_tabs; i++)
