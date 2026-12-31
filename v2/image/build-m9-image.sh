@@ -423,6 +423,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --browser-hbc "$BUILD_TMP/app-dist/browser.hbc" \
   --out "$BUILD_TMP/pristine" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
+  --signing-key-out "$BUILD_TMP/image-signing-key" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
 
 # --- React Native test apps (P1-C: the m9 headless check) -------------------
@@ -506,7 +507,10 @@ EXPO_PUBLIC_API_URL="$TOKRAH_API_URL" TOKRAH_SRC="$TOKRAH_SRC" node "$ROOT/tokra
 [ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
 "$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
 [ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
-python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc"
+# Sign pristine tokrah.sevyn with the per-image key (parity with
+# build-genesis-image.sh): unsigned, refresh-pristine can never
+# replace the installed same-stamp Store bundle.
+python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --sign-key-prefix "$BUILD_TMP/image-signing-key" --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc"
 [ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 # --- Sevyn Code (code-server) ---------------------------------------------
 # code-server 4.105.0, linux-amd64. CI downloads the release tarball;

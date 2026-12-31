@@ -960,6 +960,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --standalone-out "$BUILD_TMP/standalone" \
   --out "$BUILD_TMP/pristine" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
+  --signing-key-out "$BUILD_TMP/image-signing-key" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
 
 # App-build toolchain deps BEFORE the Tokrah bundle (W6): the
@@ -1005,7 +1006,10 @@ else
   [ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
   "$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
   [ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
-  python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --build 47 --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc" --fonts-dir "$TOKRAH_APP/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts"
+  # Sign pristine tokrah.sevyn with the per-image key: unsigned, it
+# could never refresh the installed same-stamp Store bundle, so
+# embedded fixes (list-scroll #905) never reached the device.
+python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --build 47 --renderer fabric --sign-key-prefix "$BUILD_TMP/image-signing-key" --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc" --fonts-dir "$TOKRAH_APP/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts"
   [ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 fi
 
