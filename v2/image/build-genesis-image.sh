@@ -2778,6 +2778,21 @@ for d in \
     echo "warning: $SYSROOT/$d not found, skipping" >&2
   fi
 done
+# Samsung Download Mode must never be probed as a modem: a
+# ModemManager AT probe on the CDC tty wedges the Loke
+# bootloader session (GF65/A02s 2026-12-31). ID_MM_DEVICE_IGNORE
+# is ModemManager's documented opt-out; harmless when MM is
+# absent, load-bearing if it ever ships.
+mkdir -p "$STAGE/usr/lib/udev/rules.d"
+cat >"$STAGE/usr/lib/udev/rules.d/99-sevyn-flash.rules" <<'UDEV_EOF'
+# SevynOS Flash: Samsung Download Mode (Loke) is not a modem.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="685d", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="6601", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="68c3", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="685d", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="6601", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="68c3", ENV{ID_MM_DEVICE_IGNORE}="1"
+UDEV_EOF
 # ESP slice-1 round 2: xkb geometry is ignored by libxkbcommon
 # (keymaps resolve from symbols/types/keycodes/compat/rules).
 rm -rf "$STAGE/usr/share/X11/xkb/geometry"

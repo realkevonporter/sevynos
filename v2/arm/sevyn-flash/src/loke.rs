@@ -6,7 +6,8 @@
 //! Then 1024-byte control packets: u32 type + u32 subcommand + payload.
 //! Types: 0x64 session, 0x65 PIT, 0x66 flash, 0x67 close, 0x68 param.
 //! Responses: 8 bytes (type + value). File data moves in sequences of
-//! parts (default 1 MiB), each part acked, sequence end acked with index.
+//! parts (default 1 MiB), each part acked with a type-0 streaming
+//! ack echoing the part index, sequence end acked with index.
 use std::io;
 
 pub const SAMSUNG_VID: u16 = 0x04E8;
@@ -44,6 +45,13 @@ pub mod flash_cmd {
     // 0x03 end sequence (+phone flag, sequence length, binary
     // type, device type, partition id, last-sequence flag).
     pub const REQUEST: u32 = 0x00;
+    // Streaming part ack: response type 0x00, value = part index
+    // within the sequence (NOT the 0x66 flash command type).
+    // Expecting 0x66 here was the GF65 2026-12-31 first-attempt
+    // "bad part ack": handshake/session/PIT/flash-request all
+    // passed, the first BOOT part was accepted, and we rejected
+    // its valid type-0 ack, wedging the bootloader session.
+    pub const PART_ACK: u32 = 0x00;
     pub const BEGIN_SEQUENCE: u32 = 0x02;
     pub const END_SEQUENCE: u32 = 0x03;
 }
@@ -238,7 +246,16 @@ impl<T: Transport> Loke<T> {
                     n = self.t.read_bulk(&mut buf)?;
                     if n > 0 { break; }
                 }
-                if n < 8 || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != cmd::FLASH {
+                let ack_type = if n >= 8 {
+                    u32::from_le_bytes(buf[0..4].try_into().unwrap()) } else { 0xffff_ffff };
+                let ack_val = if n >= 8 {
+                    u32::from_le_bytes(buf[4..8].try_into().unwrap()) } else { 0 };
+                // Real ack: type 0, value = part index. Accept a
+                // 0x66-typed ack too (some bootloaders echo the
+                // command type); anything else is a bad ack.
+                let ack_ok = n >= 8 && ((ack_type == flash_cmd::PART_ACK
+                    && ack_val == part_i as u32) || ack_type == cmd::FLASH);
+                if !ack_ok {
                     let hex: String = buf[..n.min(16)].iter()
                         .map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                     return Err(io::Error::new(io::ErrorKind::InvalidData,
@@ -277,12 +294,13 @@ pub struct MockDevice {
     pub silent_first_odin: bool,
     pub reset_count: u32,
     odin_seen: u32,
+    part_index: u32,
 }
 impl MockDevice {
     pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), requests: Vec::new(),
                pending: Default::default(), pit_part: 0,
                zlp_before_part_ack: false, fail_first_odin_write: false,
-               silent_first_odin: false, reset_count: 0, odin_seen: 0 } }
+               silent_first_odin: false, reset_count: 0, odin_seen: 0, part_index: 0 } }
     fn respond(&mut self, cmd: u32, val: u32) {
         let mut r = Vec::new();
         r.extend_from_slice(&cmd.to_le_bytes());
@@ -323,6 +341,8 @@ impl Transport for MockDevice {
                     self.pit_part += 1;
                 }
                 (cmd::PIT, _) => self.respond(cmd, 0),
+                (cmd::FLASH, flash_cmd::BEGIN_SEQUENCE) => {
+                    self.part_index = 0; self.respond(cmd, 0); }
                 (cmd::FLASH, _) => self.respond(cmd, 0),
                 (cmd::CLOSE, _) => self.respond(cmd, 0),
                 _ => self.respond(cmd, 0),
@@ -332,7 +352,9 @@ impl Transport for MockDevice {
         // file part
         self.flashed.extend_from_slice(data);
         if self.zlp_before_part_ack { self.pending.push_back(Vec::new()); }
-        self.respond(cmd::FLASH, 0);
+        // Real bootloader: type-0 streaming ack, value = part index.
+        self.respond(flash_cmd::PART_ACK, self.part_index);
+        self.part_index += 1;
         Ok(())
     }
     fn read_bulk(&mut self, buf: &mut [u8]) -> io::Result<usize> {

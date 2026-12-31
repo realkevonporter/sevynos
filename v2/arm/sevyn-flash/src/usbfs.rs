@@ -38,9 +38,6 @@ extern "C" { fn ioctl(fd: i32, request: u64, ...) -> i32; }
 
 pub struct UsbDevice {
     file: File,
-    // Held open for the session: opening the CDC tty makes the
-    // kernel cdc_acm driver assert DTR/RTS toward the bootloader.
-    _tty: Option<File>,
     pub ep_in: u8,
     pub ep_out: u8,
     interface: u32,
@@ -48,38 +45,17 @@ pub struct UsbDevice {
 }
 impl UsbDevice {
     pub fn open(path: &str, interface: u32, control_interface: Option<u32>,
-                ep_in: u8, ep_out: u8, tty: Option<&str>) -> io::Result<Self> {
+                ep_in: u8, ep_out: u8) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)
             .map_err(|e| io::Error::new(e.kind(),
                 format!("open USB device {path}: {e}")))?;
         let fd = file.as_raw_fd();
-        // "No LOKE reply" lever (GF65 2026-12-31): ODIN write is
-        // accepted but the bootloader stays silent. The one
-        // handshake that passed may have had DTR asserted by a
-        // tty open (ModemManager probe). Open the CDC tty and
-        // assert DTR|RTS via the kernel driver BEFORE claiming
-        // the data interface (claim detaches cdc_acm from data;
-        // the control interface keeps the tty). Manual CDC class
-        // transfers stall EPIPE on this bootloader, so let the
-        // driver do it. Non-fatal: log and continue either way.
-        let tty_file = tty.and_then(|t| {
-            use std::os::unix::fs::OpenOptionsExt;
-            match OpenOptions::new().read(true).write(true)
-                .custom_flags(0o4000 /* O_NONBLOCK */).open(t) {
-                Ok(f) => {
-                    const TIOCMBIS: u64 = 0x5416;
-                    let bits: i32 = 0x002 | 0x004; // TIOCM_DTR | TIOCM_RTS
-                    let rc = unsafe { ioctl(f.as_raw_fd(), TIOCMBIS,
-                                            &bits as *const i32) };
-                    println!("progress: opened {t}, DTR/RTS {}",
-                        if rc < 0 { format!("failed ({})", io::Error::last_os_error()) }
-                        else { "asserted".to_string() });
-                    Some(f)
-                }
-                Err(e) => { println!("progress: tty {t} open failed ({e}); continuing"); None }
-            }
-        });
-        { use std::io::Write; let _ = std::io::stdout().flush(); }
+        // No ttyACM open / DTR hold: opening the CDC tty lets
+        // cdc_acm + ModemManager-style probing talk to the
+        // bootloader mid-session (GF65 2026-12-31 attempts got
+        // worse with the hold). The image ships a udev rule
+        // (ID_MM_DEVICE_IGNORE) so ModemManager never probes
+        // Samsung Download Mode devices at all.
         // Heimdall-exact sequence (GF65/A02s 2026-12-31): older
         // MSM8953 Loke stalls CDC-ACM class requests (EPIPE on
         // SET_LINE_CODING/SET_CONTROL_LINE_STATE) and pre-ODIN
@@ -127,7 +103,7 @@ impl UsbDevice {
                           &mut si as *mut SetInterface) } < 0 {
             format!("alt-setting 0 failed ({})", io::Error::last_os_error())
         } else { "alt-setting 0 set".to_string() };
-        let dev = Self { file, _tty: tty_file, ep_in, ep_out, interface,
+        let dev = Self { file, ep_in, ep_out, interface,
                              control_interface: None };
         println!("progress: claimed data interface {interface} on {path} via {claim_path}, {alt}, no CDC setup");
         { use std::io::Write; let _ = std::io::stdout().flush(); }
@@ -270,26 +246,6 @@ pub struct DownloadDevice {
     pub control_interface: Option<u32>,
     pub ep_in: u8,
     pub ep_out: u8,
-    pub tty: Option<String>,
-}
-
-/// Find the CDC tty node (ttyACMx) under a sysfs USB device dir:
-/// interface dirs carry either tty/ttyACMx or ttyACMx directly.
-pub fn discover_tty(sysfs_device: &std::path::Path) -> Option<String> {
-    let rd = std::fs::read_dir(sysfs_device).ok()?;
-    for e in rd.flatten() {
-        for cand in [e.path().join("tty"), e.path()] {
-            if let Ok(sub) = std::fs::read_dir(&cand) {
-                for s in sub.flatten() {
-                    let name = s.file_name().to_string_lossy().to_string();
-                    if name.starts_with("ttyACM") {
-                        return Some(format!("/dev/{name}"));
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Discover the bulk interface/endpoints from sysfs instead of
@@ -366,7 +322,6 @@ pub fn find_download_devices() -> Vec<DownloadDevice> {
         out.push(DownloadDevice {
             path: format!("/dev/bus/usb/{bus:03}/{dev:03}"),
             pid, interface, control_interface, ep_in, ep_out,
-            tty: discover_tty(&p),
         });
     }
     out
@@ -409,9 +364,5 @@ mod tests {
         assert_eq!(discover_endpoints(&root), (1, 0x83, 0x04, Some(0)));
         assert_eq!(discover_endpoints(std::path::Path::new("/nonexistent")),
                    (0, 0x81, 0x02, None));
-        assert_eq!(discover_tty(&root), None);
-        let t = root.join("1-1:1.0/tty/ttyACM0");
-        std::fs::create_dir_all(&t).unwrap();
-        assert_eq!(discover_tty(&root).as_deref(), Some("/dev/ttyACM0"));
     }
 }

@@ -102,7 +102,8 @@ export function Flash() {
         setPhase("error");
         const err = r.out.match(/error: (.+)/);
         setMessage(
-          err ? err[1] : "Something failed. Phone unchanged or restorable — try again.",
+          (err ? err[1] : "Something failed. Phone unchanged or restorable.") +
+            "\nExit Download Mode, re-enter it fresh, replug USB, then try again.",
         );
       }
     });
@@ -196,7 +197,8 @@ export function Flash() {
               }}
             >
               Stock restore ({status.stock}) is downloaded and verified before anything is
-              written.
+              written.{"\n"}If a previous attempt failed, exit Download Mode, re-enter it
+              fresh, and replug USB before tapping Flash — the phone answers once per entry.
             </Text>
           ) : null}
         </View>
