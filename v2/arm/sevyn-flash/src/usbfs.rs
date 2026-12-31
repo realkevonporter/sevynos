@@ -12,7 +12,9 @@ const USBDEVFS_CLAIMINTERFACE: u64 = 0x8004_550f; // _IOR('U',15, unsigned int)
 const USBDEVFS_BULK: u64 = 0xc018_5502;
 const USBDEVFS_RELEASEINTERFACE: u64 = 0x8004_5510;
 const USBDEVFS_DISCONNECT: u64 = 0x0000_5516; // _IO('U',22)
+#[allow(dead_code)]
 const USBDEVFS_DISCONNECT_CLAIM: u64 = 0x8108_551b; // _IOR('U',27, disconnect_claim[264])
+const USBDEVFS_SETINTERFACE: u64 = 0x8008_5504; // _IOR('U',4, setinterface[8])
 
 #[repr(C)]
 struct BulkTransfer { ep: u32, len: u32, timeout: u32, data: *mut u8 }
@@ -23,7 +25,10 @@ struct CtrlTransfer {
     w_length: u16, timeout: u32, data: *mut u8,
 }
 #[repr(C)]
+#[allow(dead_code)]
 struct DisconnectClaim { interface: u32, flags: u32, driver: [u8; 256] }
+#[repr(C)]
+struct SetInterface { interface: u32, altsetting: u32 }
 
 fn libc_ebusy() -> i32 { 16 } // EBUSY on Linux
 
@@ -58,34 +63,42 @@ impl UsbDevice {
         // claim atomically with DISCONNECT_CLAIM (detach+claim in
         // one ioctl), falling back to CLAIMINTERFACE/EBUSY-detach.
         let _ = control_interface; // discovered for reporting only
-        let mut dc = DisconnectClaim { interface, flags: 0, driver: [0; 256] };
-        let mut claim_path = "disconnect-claim";
-        if unsafe { ioctl(fd, USBDEVFS_DISCONNECT_CLAIM,
-                          &mut dc as *mut DisconnectClaim) } < 0 {
-            let e = io::Error::last_os_error();
-            claim_path = "claim-interface";
-            let claim = |iface: u32| -> i32 {
-                unsafe { ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface as *const u32) }
-            };
-            if claim(interface) < 0 {
-                let e2 = io::Error::last_os_error();
-                if e2.raw_os_error() == Some(libc_ebusy()) {
-                    claim_path = "detach+claim";
-                    unsafe { ioctl(fd, USBDEVFS_DISCONNECT, &interface as *const u32) };
-                    if claim(interface) < 0 {
-                        let e3 = io::Error::last_os_error();
-                        return Err(io::Error::new(e3.kind(), format!(
-                            "claim USB interface {interface} on {path} after detach (disconnect-claim: {e}): {e3}")));
-                    }
-                } else {
-                    return Err(io::Error::new(e2.kind(), format!(
-                        "claim USB interface {interface} on {path} (disconnect-claim: {e}): {e2}")));
+        // Attempt 5 (2026-12-31, disconnect-claim + NO alt-setting)
+        // stuck at "claimed" 19s+: with 2s read retries that means
+        // the ODIN bulk OUT write itself hung. The only sequence
+        // that ever passed handshake on this A02s was claim data
+        // (detach on EBUSY) + SETINTERFACE alt 0 (Heimdall/libusb
+        // does exactly this). Restore that proven sequence;
+        // SETINTERFACE failure is logged, not fatal (some old
+        // bootloaders timeout on it).
+        let claim = |iface: u32| -> i32 {
+            unsafe { ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface as *const u32) }
+        };
+        let mut claim_path = "claim-interface";
+        if claim(interface) < 0 {
+            let e2 = io::Error::last_os_error();
+            if e2.raw_os_error() == Some(libc_ebusy()) {
+                claim_path = "detach+claim";
+                unsafe { ioctl(fd, USBDEVFS_DISCONNECT, &interface as *const u32) };
+                if claim(interface) < 0 {
+                    let e3 = io::Error::last_os_error();
+                    return Err(io::Error::new(e3.kind(), format!(
+                        "claim USB interface {interface} on {path} after detach: {e3}")));
                 }
+            } else {
+                return Err(io::Error::new(e2.kind(), format!(
+                    "claim USB interface {interface} on {path}: {e2}")));
             }
         }
+        let mut si = SetInterface { interface, altsetting: 0 };
+        let alt = if unsafe { ioctl(fd, USBDEVFS_SETINTERFACE,
+                          &mut si as *mut SetInterface) } < 0 {
+            format!("alt-setting 0 failed ({})", io::Error::last_os_error())
+        } else { "alt-setting 0 set".to_string() };
         let dev = Self { file, ep_in, ep_out, interface,
                              control_interface: None };
-        println!("progress: claimed data interface {interface} on {path} via {claim_path}, no alt-setting, no CDC setup");
+        println!("progress: claimed data interface {interface} on {path} via {claim_path}, {alt}, no CDC setup");
+        { use std::io::Write; let _ = std::io::stdout().flush(); }
         Ok(dev)
     }
     fn bulk(&mut self, ep: u8, data: *mut u8, len: usize) -> io::Result<usize> {
@@ -120,6 +133,16 @@ impl Drop for UsbDevice {
     }
 }
 impl Transport for UsbDevice {
+    fn write_bulk_timeout(&mut self, data: &[u8], timeout_ms: u32)
+        -> io::Result<()> {
+        let n = self.bulk_timeout(self.ep_out,
+            data.as_ptr() as *mut u8, data.len(), timeout_ms)?;
+        if n != data.len() {
+            return Err(io::Error::new(io::ErrorKind::WriteZero,
+                format!("usb bulk write {n}/{}", data.len())));
+        }
+        Ok(())
+    }
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
             // Zero-length packet after each 1024-byte control

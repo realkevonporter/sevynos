@@ -53,6 +53,8 @@ pub trait Transport {
     fn read_bulk(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn read_bulk_timeout(&mut self, buf: &mut [u8], _timeout_ms: u32)
         -> io::Result<usize> { self.read_bulk(buf) }
+    fn write_bulk_timeout(&mut self, data: &[u8], _timeout_ms: u32)
+        -> io::Result<()> { self.write_bulk(data) }
 }
 
 pub fn ctrl_packet(cmd: u32, sub: u32, extra: &[u32]) -> [u8; CTRL_LEN] {
@@ -79,7 +81,16 @@ impl<T: Transport> Loke<T> {
         // longer than 4 bytes; a short buffer overflows.
         let mut last_err = None;
         for attempt in 1..=2 {
-            self.t.write_bulk(b"ODIN")?;
+            // Progress BEFORE the write, flushed: attempt 5 stuck
+            // at "claimed" with no line, so write-hang vs
+            // read-timeout was indistinguishable in the GUI.
+            println!("progress: sending ODIN handshake (attempt {attempt}/2)");
+            { use std::io::Write; let _ = std::io::stdout().flush(); }
+            // Short write timeout too: a NAKing OUT endpoint must
+            // fail in 2s named, not hang 30s silent.
+            self.t.write_bulk_timeout(b"ODIN", 2_000).map_err(|e|
+                io::Error::new(e.kind(), format!(
+                    "ODIN write failed: {e}; exit Download Mode, re-enter it fresh, replug USB, retry")))?;
             let mut buf = [0u8; 512];
             match self.t.read_bulk_timeout(&mut buf, 2_000) {
                 Ok(n) if &buf[..n.min(4)] == b"LOKE" => return Ok(()),
