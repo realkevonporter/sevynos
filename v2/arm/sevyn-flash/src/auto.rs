@@ -51,16 +51,25 @@ pub const CATALOG: &[CatalogEntry] = &[CatalogEntry {
 const _: &str = REL;
 
 pub fn cache_dir() -> PathBuf {
+    // Always create the dir we return. The env/temp fallbacks used
+    // to return a path that did not exist, so the download helper
+    // (wget/curl, unlike `sevyn net download`) failed creating the
+    // .part file and the raw ENOENT was all the GUI showed
+    // (GF65 2026-12-31). A cache dir that cannot be created is
+    // skipped, never returned.
+    let mut bases: Vec<PathBuf> = Vec::new();
     if let Ok(d) = std::env::var("SEVYN_FLASH_DIR") {
-        return PathBuf::from(d);
+        if !d.is_empty() { bases.push(PathBuf::from(d)); }
     }
-    for base in ["/data/flash", "/var/lib/sevyn/flash"] {
-        let p = PathBuf::from(base);
-        if std::fs::create_dir_all(&p).is_ok() {
-            return p;
+    bases.push(PathBuf::from("/data/flash"));
+    bases.push(PathBuf::from("/var/lib/sevyn/flash"));
+    bases.push(std::env::temp_dir().join("sevyn-flash"));
+    for p in &bases {
+        if std::fs::create_dir_all(p).is_ok() && p.is_dir() {
+            return p.clone();
         }
     }
-    std::env::temp_dir().join("sevyn-flash")
+    bases.into_iter().next().unwrap()
 }
 
 fn search_dirs() -> Vec<PathBuf> {
@@ -104,35 +113,77 @@ pub fn find_verified(file: &str, sha256: &str) -> Option<PathBuf> {
 }
 
 fn download(url: &str, dest: &Path) -> Result<(), String> {
+    use std::io::Write;
     println!("progress: downloading {}", dest.file_name().unwrap().to_string_lossy());
+    let _ = std::io::stdout().flush();
+    // The dest parent must exist before any helper runs: wget/curl
+    // do not create it (only `sevyn net download` does), and a
+    // missing parent surfaces as a bare ENOENT with no path named.
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e|
+            format!("cannot create download dir {}: {e}", parent.display()))?;
+    }
     let tmp = dest.with_extension("part");
+    // Absolute helper paths first: the GUI host's PATH is not
+    // guaranteed to carry /usr/local/bin or /bin, and a bare-name
+    // spawn failure is ENOENT -- indistinguishable in the old
+    // error line from a missing image file. Child stdout/stderr
+    // are captured, not inherited: helper "error:" lines used to
+    // reach the GUI ahead of our final verdict and be shown as it.
+    let tmp_s = tmp.to_string_lossy().to_string();
     let attempts: Vec<Vec<String>> = vec![
+        vec!["/usr/local/bin/sevyn".into(), "net".into(), "download".into(),
+             "--out".into(), tmp_s.clone(), url.into()],
         vec!["sevyn".into(), "net".into(), "download".into(),
-             "--out".into(), tmp.to_string_lossy().into(), url.into()],
+             "--out".into(), tmp_s.clone(), url.into()],
+        vec!["/usr/bin/curl".into(), "-fsSL".into(), "-o".into(),
+             tmp_s.clone(), url.into()],
         vec!["curl".into(), "-fsSL".into(), "-o".into(),
-             tmp.to_string_lossy().into(), url.into()],
+             tmp_s.clone(), url.into()],
+        vec!["/bin/wget".into(), "-q".into(), "-O".into(),
+             tmp_s.clone(), url.into()],
+        vec!["/bin/busybox".into(), "wget".into(), "-q".into(), "-O".into(),
+             tmp_s.clone(), url.into()],
         vec!["wget".into(), "-q".into(), "-O".into(),
-             tmp.to_string_lossy().into(), url.into()],
+             tmp_s.clone(), url.into()],
     ];
+    let mut attempt_errors: Vec<String> = Vec::new();
     for cmd in attempts {
-        let ok = std::process::Command::new(&cmd[0])
+        // A stale .part from an earlier run must never satisfy
+        // this attempt's success check.
+        let _ = std::fs::remove_file(&tmp);
+        let output = std::process::Command::new(&cmd[0])
             .args(&cmd[1..])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .output();
+        let ok = match &output {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                let tail = String::from_utf8_lossy(&o.stderr);
+                let tail = tail.trim().lines().last().unwrap_or("").trim();
+                attempt_errors.push(format!("{} exited {}{}", cmd[0], o.status,
+                    if tail.is_empty() { String::new() } else { format!(": {tail}") }));
+                false
+            }
+            Err(e) => {
+                attempt_errors.push(format!("{}: {e}", cmd[0]));
+                false
+            }
+        };
         if ok && tmp.is_file() && tmp.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
             if url.ends_with(".gz") {
-                // SevynOS image ships busybox (gzip applet) but no
-                // standalone gzip binary/symlink — spawning bare
-                // "gzip" failed on GF65 and was misreported as a
-                // decompress failure. Try busybox first.
+                // SevynOS image ships busybox (gzip applet); the
+                // /bin/gzip symlink landed in #924, but try the
+                // applet and absolute paths before bare names.
                 let mut last_err = String::new();
                 for (prog, pre) in [("/bin/busybox", &["gzip"][..]),
+                                    ("/bin/gzip", &[][..]),
                                     ("gzip", &[][..]),
                                     ("/usr/bin/gzip", &[][..])] {
-                    let out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+                    let out = std::fs::File::create(dest).map_err(|e|
+                        format!("cannot create {}: {e}", dest.display()))?;
                     match std::process::Command::new(prog)
-                        .args(pre).args(["-dc"]).arg(&tmp).stdout(out).status() {
+                        .args(pre).args(["-dc"]).arg(&tmp)
+                        .stdout(out).stderr(std::process::Stdio::null()).status() {
                         Ok(s) if s.success() => {
                             let _ = std::fs::remove_file(&tmp);
                             return Ok(());
@@ -143,13 +194,17 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
                 }
                 let _ = std::fs::remove_file(&tmp);
                 let _ = std::fs::remove_file(dest);
-                return Err(format!("gzip decompress failed ({last_err})"));
+                return Err(format!("gzip decompress of {} failed ({last_err})",
+                    tmp.display()));
             }
-            std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, dest).map_err(|e|
+                format!("cannot move {} to {}: {e}", tmp.display(), dest.display()))?;
             return Ok(());
         }
     }
-    Err(format!("download failed: {url} (check Wi-Fi)"))
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!("download failed: {url} -> {} ({})",
+        dest.display(), attempt_errors.join("; ")))
 }
 
 /// Ensure one catalog file is present + verified, downloading if needed.
@@ -158,7 +213,7 @@ pub fn ensure(file: &str, sha256: &str, url: &str) -> Result<PathBuf, String> {
         return Ok(p);
     }
     let dest = cache_dir().join(file);
-    download(url, &dest)?;
+    download(url, &dest).map_err(|e| format!("{file}: {e}"))?;
     if sha256_file_hex(&dest).as_deref() == Some(sha256) {
         println!("progress: verified {file}");
         Ok(dest)
@@ -179,10 +234,14 @@ pub struct Prepared {
 /// Download/verify everything for an entry. Stock pair first:
 /// no restore, no flash.
 pub fn prepare(entry: &'static CatalogEntry) -> Result<Prepared, String> {
-    let stock_boot = ensure(entry.stock_boot_file, entry.stock_boot_sha256, entry.stock_boot_url)?;
-    let stock_vbmeta = ensure(entry.stock_vbmeta_file, entry.stock_vbmeta_sha256, entry.stock_vbmeta_url)?;
-    let boot = ensure(entry.boot_file, entry.boot_sha256, entry.boot_url)?;
-    let vbmeta = ensure(entry.vbmeta_file, entry.vbmeta_sha256, entry.vbmeta_url)?;
+    let stock_boot = ensure(entry.stock_boot_file, entry.stock_boot_sha256, entry.stock_boot_url)
+        .map_err(|e| format!("stock restore boot image: {e}"))?;
+    let stock_vbmeta = ensure(entry.stock_vbmeta_file, entry.stock_vbmeta_sha256, entry.stock_vbmeta_url)
+        .map_err(|e| format!("stock restore vbmeta image: {e}"))?;
+    let boot = ensure(entry.boot_file, entry.boot_sha256, entry.boot_url)
+        .map_err(|e| format!("SevynOS boot image: {e}"))?;
+    let vbmeta = ensure(entry.vbmeta_file, entry.vbmeta_sha256, entry.vbmeta_url)
+        .map_err(|e| format!("SevynOS vbmeta image: {e}"))?;
     Ok(Prepared { entry, boot, vbmeta, stock_boot, stock_vbmeta })
 }
 
@@ -227,6 +286,15 @@ mod tests {
             }
             assert!(crate::safety::SUPPORTED_MODELS.contains(&e.model));
         }
+    }
+    #[test]
+    fn cache_dir_creates_env_dir() {
+        let dir = std::env::temp_dir().join("sevyn-flash-cache-test/nested");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::env::set_var("SEVYN_FLASH_DIR", dir.to_string_lossy().to_string());
+        assert_eq!(cache_dir(), dir);
+        assert!(dir.is_dir());
+        std::env::remove_var("SEVYN_FLASH_DIR");
     }
     #[test]
     fn find_verified_rejects_wrong_hash() {

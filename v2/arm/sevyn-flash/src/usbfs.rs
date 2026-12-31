@@ -8,9 +8,10 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use crate::loke::Transport;
 
-const USBDEVFS_CLAIMINTERFACE: u64 = 0x8004_550f; // _IOR('U',15, unsigned int) approx via ioctl encoding below
+const USBDEVFS_CLAIMINTERFACE: u64 = 0x8004_550f; // _IOR('U',15, unsigned int)
 const USBDEVFS_BULK: u64 = 0xc018_5502;
 const USBDEVFS_RELEASEINTERFACE: u64 = 0x8004_5510;
+const USBDEVFS_DISCONNECT: u64 = 0x0000_5516; // _IO('U',22)
 
 #[repr(C)]
 struct BulkTransfer { ep: u32, len: u32, timeout: u32, data: *mut u8 }
@@ -25,15 +26,34 @@ pub struct UsbDevice {
 }
 impl UsbDevice {
     pub fn open(path: &str, interface: u32, ep_in: u8, ep_out: u8) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let file = OpenOptions::new().read(true).write(true).open(path)
+            .map_err(|e| io::Error::new(e.kind(),
+                format!("open USB device {path}: {e}")))?;
+        // A kernel driver (cdc_acm/option) may already be bound to
+        // the Download Mode interface; detach before claiming.
+        // Best-effort: ENODATA/EINVAL just means nothing was bound.
+        unsafe { ioctl(file.as_raw_fd(), USBDEVFS_DISCONNECT, &interface as *const u32) };
         let rc = unsafe { ioctl(file.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &interface as *const u32) };
-        if rc < 0 { return Err(io::Error::last_os_error()); }
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(e.kind(),
+                format!("claim USB interface {interface} on {path}: {e}")));
+        }
         Ok(Self { file, ep_in, ep_out, interface })
     }
     fn bulk(&mut self, ep: u8, data: *mut u8, len: usize) -> io::Result<usize> {
         let mut t = BulkTransfer { ep: ep as u32, len: len as u32, timeout: 10_000, data };
         let rc = unsafe { ioctl(self.file.as_raw_fd(), USBDEVFS_BULK, &mut t as *mut BulkTransfer) };
-        if rc < 0 { return Err(io::Error::last_os_error()); }
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            // A bare ENOENT here (GF65 2026-12-31) is how the
+            // kernel reports a bulk transfer to an endpoint that
+            // does not exist -- name ep/interface/len so the GUI
+            // error line alone identifies the stage.
+            return Err(io::Error::new(e.kind(), format!(
+                "USB bulk transfer ep 0x{ep:02x} interface {} len {len}: {e}",
+                self.interface)));
+        }
         Ok(rc as usize)
     }
 }
@@ -57,9 +77,59 @@ impl Transport for UsbDevice {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DownloadDevice {
+    pub path: String,
+    pub pid: u16,
+    pub interface: u32,
+    pub ep_in: u8,
+    pub ep_out: u8,
+}
+
+/// Discover the bulk interface/endpoints from sysfs instead of
+/// assuming interface 0 / ep 0x81 in / 0x02 out. A bulk transfer
+/// to a nonexistent endpoint fails with a bare ENOENT from the
+/// kernel, which is exactly the unnamed error the Flash GUI
+/// showed on GF65 (2026-12-31) after images were prepared.
+/// Falls back to the historical 0 / 0x81 / 0x02 when sysfs has
+/// no endpoint data (unit fixtures, exotic kernels).
+pub fn discover_endpoints(sysfs_device: &std::path::Path) -> (u32, u8, u8) {
+    let read = |p: &std::path::Path| std::fs::read_to_string(p)
+        .unwrap_or_default().trim().to_string();
+    let Ok(rd) = std::fs::read_dir(sysfs_device) else { return (0, 0x81, 0x02) };
+    let mut ifaces: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path())
+        .filter(|p| p.join("bInterfaceNumber").is_file()).collect();
+    ifaces.sort();
+    for iface in ifaces {
+        let num: u32 = read(&iface.join("bInterfaceNumber"))
+            .parse().unwrap_or(0);
+        let (mut ep_in, mut ep_out) = (0u8, 0u8);
+        if let Ok(eps) = std::fs::read_dir(&iface) {
+            let mut ep_dirs: Vec<std::path::PathBuf> =
+                eps.flatten().map(|e| e.path())
+                    .filter(|p| p.join("bEndpointAddress").is_file()).collect();
+            ep_dirs.sort();
+            for ep in ep_dirs {
+                let addr = u8::from_str_radix(
+                    read(&ep.join("bEndpointAddress")).trim_start_matches("0x"), 16)
+                    .unwrap_or(0);
+                let attrs = u8::from_str_radix(
+                    read(&ep.join("bmAttributes")).trim_start_matches("0x"), 16)
+                    .unwrap_or(0);
+                if attrs & 0x03 != 2 { continue; } // bulk only
+                if addr & 0x80 != 0 { ep_in = addr; } else { ep_out = addr; }
+            }
+        }
+        if ep_in != 0 && ep_out != 0 {
+            return (num, ep_in, ep_out);
+        }
+    }
+    (0, 0x81, 0x02)
+}
+
 /// Scan /sys/bus/usb/devices for Samsung Download Mode (04e8:685d etc).
-/// Returns (usbfs path, product id) candidates. Read-only, safe.
-pub fn find_download_devices() -> Vec<(String, u16)> {
+/// Read-only, safe.
+pub fn find_download_devices() -> Vec<DownloadDevice> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") else { return out };
     for e in rd.flatten() {
@@ -70,7 +140,42 @@ pub fn find_download_devices() -> Vec<(String, u16)> {
         if !crate::loke::DOWNLOAD_PIDS.contains(&pid) { continue; }
         let bus: u32 = read("busnum").parse().unwrap_or(0);
         let dev: u32 = read("devnum").parse().unwrap_or(0);
-        out.push((format!("/dev/bus/usb/{bus:03}/{dev:03}"), pid));
+        let (interface, ep_in, ep_out) = discover_endpoints(&p);
+        out.push(DownloadDevice {
+            path: format!("/dev/bus/usb/{bus:03}/{dev:03}"),
+            pid, interface, ep_in, ep_out,
+        });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn discover_endpoints_reads_sysfs() {
+        let root = std::env::temp_dir().join("sevyn-flash-sysfs-test");
+        let _ = std::fs::remove_dir_all(&root);
+        // Interface 0: interrupt only. Interface 1: bulk 0x83/0x04.
+        for (iface, eps) in [("1-1:1.0", [("ep_81", "81", "03")]),
+                             ("1-1:1.1", [("ep_83", "83", "02")])] {
+            let d = root.join(iface);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("bInterfaceNumber"),
+                if iface.ends_with(".0") { "0" } else { "1" }).unwrap();
+            for (ep, addr, attrs) in eps {
+                let e = d.join(ep);
+                std::fs::create_dir_all(&e).unwrap();
+                std::fs::write(e.join("bEndpointAddress"), addr).unwrap();
+                std::fs::write(e.join("bmAttributes"), attrs).unwrap();
+            }
+        }
+        let d = root.join("1-1:1.1/ep_04");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("bEndpointAddress"), "04").unwrap();
+        std::fs::write(d.join("bmAttributes"), "02").unwrap();
+        assert_eq!(discover_endpoints(&root), (1, 0x83, 0x04));
+        assert_eq!(discover_endpoints(std::path::Path::new("/nonexistent")),
+                   (0, 0x81, 0x02));
+    }
 }
