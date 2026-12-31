@@ -55,6 +55,10 @@ pub trait Transport {
         -> io::Result<usize> { self.read_bulk(buf) }
     fn write_bulk_timeout(&mut self, data: &[u8], _timeout_ms: u32)
         -> io::Result<()> { self.write_bulk(data) }
+    /// Reset the device + clear endpoint halts + re-claim, so a
+    /// second ODIN attempt starts from a clean endpoint state.
+    /// Default no-op (mock); usbfs implements the real ioctls.
+    fn reset_for_retry(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 pub fn ctrl_packet(cmd: u32, sub: u32, extra: &[u32]) -> [u8; CTRL_LEN] {
@@ -87,10 +91,27 @@ impl<T: Transport> Loke<T> {
             println!("progress: sending ODIN handshake (attempt {attempt}/2)");
             { use std::io::Write; let _ = std::io::stdout().flush(); }
             // Short write timeout too: a NAKing OUT endpoint must
-            // fail in 2s named, not hang 30s silent.
-            self.t.write_bulk_timeout(b"ODIN", 2_000).map_err(|e|
-                io::Error::new(e.kind(), format!(
-                    "ODIN write failed: {e}; exit Download Mode, re-enter it fresh, replug USB, retry")))?;
+            // fail in 2s named, not hang 30s silent. GF65
+            // 2026-12-31: the ODIN write itself timed out
+            // (ep 0x01 len 4, os error 110) on every attempt after
+            // the first session died mid-flash -- the OUT endpoint
+            // stays wedged. A Heimdall fork resets the device
+            // before handshake for exactly this libusb -7 bulk
+            // timeout. So attempt-1 write timeout / no-LOKE is
+            // NOT fatal: USB reset + clear-halt both endpoints +
+            // re-claim, then attempt 2. Only attempt 2 failing
+            // is the named fresh-entry error.
+            if let Err(e) = self.t.write_bulk_timeout(b"ODIN", 2_000) {
+                if attempt == 1 && e.kind() == io::ErrorKind::TimedOut {
+                    println!("progress: ODIN write timed out (attempt 1/2); resetting USB device + clearing endpoint halts before retry");
+                    { use std::io::Write; let _ = std::io::stdout().flush(); }
+                    self.t.reset_for_retry()?;
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(io::Error::new(e.kind(), format!(
+                    "ODIN write failed: {e}; exit Download Mode, re-enter it fresh, replug USB, retry")));
+            }
             let mut buf = [0u8; 512];
             match self.t.read_bulk_timeout(&mut buf, 2_000) {
                 Ok(n) if &buf[..n.min(4)] == b"LOKE" => return Ok(()),
@@ -99,6 +120,11 @@ impl<T: Transport> Loke<T> {
                     format!("expected LOKE, got {:?}", &buf[..n]))),
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     println!("progress: no LOKE reply (attempt {attempt}/2)");
+                    if attempt == 1 {
+                        println!("progress: resetting USB device + clearing endpoint halts before retry");
+                        { use std::io::Write; let _ = std::io::stdout().flush(); }
+                        self.t.reset_for_retry()?;
+                    }
                     last_err = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -247,11 +273,16 @@ pub struct MockDevice {
     pending: std::collections::VecDeque<Vec<u8>>,
     pit_part: usize,
     pub zlp_before_part_ack: bool,
+    pub fail_first_odin_write: bool,
+    pub silent_first_odin: bool,
+    pub reset_count: u32,
+    odin_seen: u32,
 }
 impl MockDevice {
     pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), requests: Vec::new(),
                pending: Default::default(), pit_part: 0,
-               zlp_before_part_ack: false } }
+               zlp_before_part_ack: false, fail_first_odin_write: false,
+               silent_first_odin: false, reset_count: 0, odin_seen: 0 } }
     fn respond(&mut self, cmd: u32, val: u32) {
         let mut r = Vec::new();
         r.extend_from_slice(&cmd.to_le_bytes());
@@ -262,7 +293,17 @@ impl MockDevice {
 impl Transport for MockDevice {
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.is_empty() { return Ok(()); } // ZLP terminator
-        if data == b"ODIN" { self.pending.push_back(b"LOKE".to_vec()); return Ok(()); }
+        if data == b"ODIN" {
+            self.odin_seen += 1;
+            if self.odin_seen == 1 && self.fail_first_odin_write {
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    "USB bulk transfer ep 0x01 interface 1 len 4: Connection timed out (os error 110)"));
+            }
+            if self.odin_seen == 1 && self.silent_first_odin {
+                return Ok(()); // write accepted, no LOKE queued
+            }
+            self.pending.push_back(b"LOKE".to_vec()); return Ok(());
+        }
         if data.len() == CTRL_LEN {
             let cmd = u32::from_le_bytes(data[0..4].try_into().unwrap());
             let sub = u32::from_le_bytes(data[4..8].try_into().unwrap());
@@ -299,6 +340,18 @@ impl Transport for MockDevice {
         let n = pkt.len().min(buf.len());
         buf[..n].copy_from_slice(&pkt[..n]);
         Ok(n)
+    }
+    fn read_bulk_timeout(&mut self, buf: &mut [u8], _t: u32)
+        -> io::Result<usize> {
+        if self.pending.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut,
+                "Connection timed out (os error 110)"));
+        }
+        self.read_bulk(buf)
+    }
+    fn reset_for_retry(&mut self) -> io::Result<()> {
+        self.reset_count += 1;
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -344,5 +397,23 @@ mod tests {
         assert_eq!(end.2[3], 2); // device type
         assert_eq!(end.2[4], 10); // partition id
         assert_eq!(end.2[5], 1); // last sequence
+    }
+    #[test]
+    fn handshake_resets_and_retries_after_odin_write_timeout() {
+        // GF65 2026-12-31 regression: ODIN write ep 0x01 len 4
+        // timed out and the old code returned immediately.
+        let mut mock = MockDevice::new(Vec::new());
+        mock.fail_first_odin_write = true;
+        let mut dev = Loke::new(mock);
+        dev.handshake().unwrap();
+        assert_eq!(dev.t.reset_count, 1);
+    }
+    #[test]
+    fn handshake_resets_and_retries_after_no_loke() {
+        let mut mock = MockDevice::new(Vec::new());
+        mock.silent_first_odin = true;
+        let mut dev = Loke::new(mock);
+        dev.handshake().unwrap();
+        assert_eq!(dev.t.reset_count, 1);
     }
 }
