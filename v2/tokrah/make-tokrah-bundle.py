@@ -15,10 +15,17 @@ Writes tokrah.sevyn (zip: manifest.json + app.hbc + icon fonts) for the image bu
     imports (Ionicons, MaterialCommunityIcons, MaterialIcons —
     enumerated 2026-12-10: 254 MDI + 2 Ionicons + 1 MaterialIcons
     subpath imports, root imports use Ionicons + MDI only).
-  - UNSIGNED: Tokrah is a third-party app. Per the M3 loader rules an
-    unsigned bundle installs with a user note (self-signed); only a
-    trusted signature may make it a system app, and Tokrah is not one.
-    Nothing in this script signs it.
+  - signed with the per-image key when --sign-key-prefix is given
+    (the image builds pass the key make-bundles.py generated, via
+    --signing-key-out). Pristine tokrah.sevyn MUST be trusted-signed:
+    refresh-pristine only treats a trusted pristine bundle as the
+    stock authority at equal (version, build) stamps, and key
+    continuity only lets a trusted signature replace the installed
+    official-signed Store bundle. Unsigned, the nightly's rebuilt
+    Tokrah (new list-scroll/renderer embedded) never replaced the
+    installed same-stamp bundle on the GF65 (#905 scroll fix,
+    2026-12-30). Without the flag the bundle is unsigned (standalone
+    packaging only; never ship that into pristine).
 
 The bundle is built by the image build from a pinned Tokrah source
 (TOKRAH_SRC locally, or a TOKRAH_READ_TOKEN clone in CI) and is NEVER
@@ -32,14 +39,16 @@ Usage:
 Exit 0 on success. Prints the bundle path + hash.
 """
 import argparse
-import hashlib
 import json
+import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
-
-def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+# Shared bundle signing (v2/loader/bundle_sign.py) — the same
+# canonical-JSON + Ed25519 code make-bundles.py signs stock with.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "loader"))
+from bundle_sign import build_sign_helper, sha256_hex, sign_bundle_files  # noqa: E402
 
 
 def main():
@@ -70,6 +79,12 @@ def main():
     ap.add_argument("--fonts-dir", default=None,
                     help="dir holding the icon .ttf files to pack "
                          "into assets/fonts/ (omit to pack no fonts)")
+    ap.add_argument("--sign-key-prefix", default=None,
+                    help="sign with the per-image key at "
+                    "<prefix>.pem + <prefix>.pub (raw), as written by "
+                    "make-bundles.py --signing-key-out; required for "
+                    "pristine so refresh-pristine can replace the "
+                    "installed Store bundle at equal stamps")
     ap.add_argument("--fonts",
                     default="Ionicons.ttf,MaterialCommunityIcons.ttf,"
                             "MaterialIcons.ttf",
@@ -104,6 +119,20 @@ def main():
     }
     if args.renderer == "fabric":
         manifest["renderer"] = "fabric"
+    if args.sign_key_prefix:
+        priv = Path(args.sign_key_prefix + ".pem")
+        pub = Path(args.sign_key_prefix + ".pub").read_bytes()
+        if len(pub) != 32:
+            raise SystemExit(
+                f"error: {args.sign_key_prefix}.pub is {len(pub)} bytes, "
+                "want the raw 32-byte Ed25519 public key")
+        files_bytes = {"app.hbc": hbc, "assets/icon.txt": b"Tokrah\n"}
+        for name, data in fonts:
+            files_bytes[f"assets/fonts/{name}"] = data
+        with tempfile.TemporaryDirectory(prefix="sevyn-tokrah-sign-") as tmp:
+            sign_bin = build_sign_helper(Path(tmp))
+            manifest["signature"] = sign_bundle_files(
+                sign_bin, priv, pub, manifest, files_bytes)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "tokrah.sevyn"
@@ -126,9 +155,10 @@ def main():
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(hbc)
     fonts_bytes = sum(len(data) for _, data in fonts)
+    signed = "signed" if "signature" in manifest else "UNSIGNED"
     print(f"tokrah.sevyn: {out_path} ({len(hbc)} bytes hbc, "
           f"sha256 {manifest['bundleHash'][:16]}…, "
-          f"{len(fonts)} icon font(s) {fonts_bytes} bytes)")
+          f"{len(fonts)} icon font(s) {fonts_bytes} bytes, {signed})")
     return 0
 
 

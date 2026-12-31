@@ -1099,6 +1099,10 @@ jobs:
         run: npm run typecheck --prefix v2/shell
       - name: Run the workspace indicator model test (gap unit 34)
         run: node v2/shell/test/workspaces-test.js
+      - name: Run the dock geometry test (88px margin at 33/40 tiles)
+        run: node v2/shell/test/dock-geometry-test.js
+      - name: Run the Tokrah pristine bundle signing test
+        run: python3 v2/tokrah/test-make-tokrah-bundle.py
       - name: Run the Genesis shell follow-ups model test (pin 79f20e41)
         run: node v2/shell/test/genesis-shell-test.js
       - name: Run the onboarding passcode step test (mock host)

@@ -56,7 +56,9 @@ unaffected: comms.hbc serves Calls only since the Messages split.
     bundle, renderer "fabric", v2.0.0); store.hbc for
     the P7 App Store; photos.hbc for the Photos redesign;
     video.hbc for the M5 native Video player on videod).
-  - every other stock app: unsigned, no permissions, the template hbc.
+  - every pristine stock bundle is signed with the image keypair
+    (refresh-pristine's trusted-authority rule); apps without
+    their own hbc ship the template hbc.
   - with --browser-native, the browser bundle is a native app: its
     manifest carries native:true + binary:/usr/local/bin/sevyn-browser
     and it is signed with the image keypair, so the dock launches the
@@ -84,8 +86,6 @@ Usage:
 Exit 0 on success. Prints one line per bundle + the trusted keyId.
 """
 import argparse
-import base64
-import hashlib
 import json
 import os
 import re
@@ -99,7 +99,17 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 APPS_TS = REPO / "v2" / "shell" / "src" / "apps.ts"
-SIGN_HELPER = REPO / "v2" / "loader" / "ed25519-sign.c"
+
+# Shared bundle signing (v2/loader/bundle_sign.py): one canonical-JSON
+# + Ed25519 implementation for every pristine packager, Tokrah's
+# included — a second copy would drift from the loader's verifier.
+sys.path.insert(0, str(REPO / "v2" / "loader"))
+from bundle_sign import (  # noqa: E402
+    build_sign_helper,
+    gen_keypair,
+    sha256_hex,
+    sign_bundle_files,
+)
 
 # Store version/build stamps: pristine manifest version+build must
 # be >= the Store catalog entry for that app. BELOW catalog is the
@@ -373,95 +383,18 @@ def parse_apps_ts():
     return apps
 
 
-def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def b64(data: bytes) -> str:
-    return base64.b64encode(data).decode()
-
-
-def build_sign_helper(tmp: Path) -> Path:
-    sign_bin = tmp / "ed25519-sign"
-    build = subprocess.run(
-        ["gcc", "-O2", "-Wall", "-Wextra", "-o", str(sign_bin),
-         str(SIGN_HELPER), "-lcrypto"],
-        capture_output=True, text=True)
-    if build.returncode != 0:
-        print("sign helper build failed", file=sys.stderr)
-        print(build.stderr, file=sys.stderr)
-        raise SystemExit(1)
-    return sign_bin
-
-
-def gen_keypair(tmp: Path):
-    priv = tmp / "trusted.pem"
-    pub_der = tmp / "trusted.der"
-    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519",
-                    "-out", str(priv)], check=True, capture_output=True)
-    subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout",
-                    "-outform", "DER", "-out", str(pub_der)],
-                   check=True, capture_output=True)
-    pub = pub_der.read_bytes()[-32:]
-    return priv, pub
-
-
-def canonical_json(value) -> str:
-    """Canonical JSON for signature v2 (v2/app-build/SIGNING.md):
-    object keys sorted recursively (code-point order = UTF-8 byte
-    order), compact, JSON.stringify string escaping, numbers as
-    written. Must stay byte-identical to json_canonical_excluding
-    in v2/loader/json.c and canonicalJSON in
-    v2/app-build/sign-bundle.mjs. Manifests built here hold only
-    str/bool/int/list/dict, so int formatting is the whole number
-    story (repr for float matches json.dumps if one ever appears).
-    """
-    if value is None:
-        return "null"
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return repr(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, list):
-        return "[" + ",".join(canonical_json(v) for v in value) + "]"
-    if isinstance(value, dict):
-        return "{" + ",".join(
-            json.dumps(k, ensure_ascii=False) + ":" +
-            canonical_json(value[k]) for k in sorted(value)) + "}"
-    raise TypeError(f"cannot canonicalize {type(value)}")
-
-
 def sign_bundle(sign_bin: Path, priv: Path, pub: bytes, manifest: dict,
                 hbc: bytes, assets=None) -> dict:
     """Signature v2: covers the canonical manifest (without the
     signature) and every bundle file except manifest.json. The file
     set must match write_bundle exactly: app.hbc, assets/icon.txt
     (the app name + newline), plus any extra assets."""
-    key_id = sha256_hex(pub)[:16]
-    files = {
-        "app.hbc": sha256_hex(hbc),
-        "assets/icon.txt": sha256_hex(
-            (manifest["name"] + "\n").encode()),
+    files_bytes = {
+        "app.hbc": hbc,
+        "assets/icon.txt": (manifest["name"] + "\n").encode(),
     }
-    for arcname, data in (assets or {}).items():
-        files[arcname] = sha256_hex(data)
-    files = dict(sorted(files.items()))
-    unsigned = {k: v for k, v in manifest.items() if k != "signature"}
-    signed_text = "sevyn-bundle-v2\n" + canonical_json(unsigned) + "\n"
-    for path, digest in files.items():
-        signed_text += f"{path}\n{digest}\n"
-    sig = subprocess.run([str(sign_bin), str(priv)],
-                         input=signed_text.encode(),
-                         capture_output=True, check=True).stdout
-    assert len(sig) == 64, f"bad signature length {len(sig)}"
-    return {"algorithm": "ed25519", "version": 2, "keyId": key_id,
-            "publicKey": b64(pub), "value": b64(sig), "files": files}
+    files_bytes.update(assets or {})
+    return sign_bundle_files(sign_bin, priv, pub, manifest, files_bytes)
 
 
 def _writestr(z, arcname, data):
@@ -586,6 +519,12 @@ def main():
                     "the pinned package in v2/app-build/node_modules)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
     ap.add_argument("--trusted-keys-dir", required=True)
+    ap.add_argument("--signing-key-out", default=None,
+                    help="also write the per-image signing key to "
+                    "<prefix>.pem (0600) + <prefix>.pub (raw) in the "
+                    "build temp dir, so make-tokrah-bundle.py can sign "
+                    "pristine tokrah.sevyn with the same trusted image "
+                    "key; never stage these files into the image")
     ap.add_argument("--test-bundles-dir", default=None)
     ap.add_argument("--standalone-apps", action="store_true",
                     help="Store build: also write standalone Calls/Messages bundles to --out")
@@ -712,6 +651,18 @@ def main():
         key_id = sha256_hex(pub)[:16]
         (trusted_dir / (key_id + ".pub")).write_bytes(pub)
         print(f"trusted key: {key_id}")
+        if args.signing_key_out:
+            # Hand the image key to the Tokrah packager (same build
+            # temp dir, never staged): pristine tokrah.sevyn must be
+            # trusted-signed or refresh-pristine can never replace
+            # the installed Store bundle at equal stamps, and its
+            # embedded code (list-scroll, renderer) stays stale.
+            key_prefix = Path(args.signing_key_out)
+            key_prefix.parent.mkdir(parents=True, exist_ok=True)
+            pem_out = Path(str(key_prefix) + ".pem")
+            pem_out.write_bytes(priv.read_bytes())
+            pem_out.chmod(0o600)
+            Path(str(key_prefix) + ".pub").write_bytes(pub)
 
         for app in apps:
             if app["id"] == "tokrah":

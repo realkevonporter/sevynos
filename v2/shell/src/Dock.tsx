@@ -65,6 +65,54 @@ import { tokens } from "../../rn/renderer/tokens";
 import { appIconSizeFor, resolveAccent, type ThemeMode } from "./theme";
 import type { MinimizedWindow } from "./minimized";
 import { dockDragItems } from "./genesis-shell";
+import {
+  DOCK_BOTTOM_MARGIN,
+  DOCK_DOT,
+  DOCK_DOT_GAP,
+  DOCK_GAP,
+  DOCK_MAX_TILE,
+  DOCK_PAD_X,
+  DOCK_PAD_Y,
+  DOCK_SEPARATOR_COLOR,
+  DOCK_SEPARATOR_W,
+  dockTileCenters,
+  dockTileCentersVertical,
+  restingGeometry,
+  restingPillHeight,
+  restingPillHeightVertical,
+  restingPillWidth,
+  restingPillWidthVertical,
+} from "./dock-geometry";
+
+// The pill geometry (constants + shrink-to-fit math) lives in
+// dock-geometry.ts so it is node-testable without the renderer;
+// re-exported here so existing Dock imports keep working.
+export {
+  DOCK_BOTTOM_MARGIN,
+  DOCK_DOT,
+  DOCK_DOT_GAP,
+  DOCK_GAP,
+  DOCK_MAX_TILE,
+  DOCK_MIN_GAP,
+  DOCK_MIN_TILE,
+  DOCK_PAD_X,
+  DOCK_PAD_Y,
+  DOCK_SEPARATOR_COLOR,
+  DOCK_SEPARATOR_W,
+  DOCK_SIDE_MARGIN,
+  dockTileCenters,
+  dockTileCentersVertical,
+  minimizedExtraWidth,
+  restingGap,
+  restingGeometry,
+  restingPillHeight,
+  restingPillHeightVertical,
+  restingPillWidth,
+  restingPillWidthVertical,
+  restingTileSize,
+  restingTileSizeVertical,
+  type DockGeometry,
+} from "./dock-geometry";
 
 // Where the pill anchors (dock fix slice C): the bottom edge
 // (the measured m-check geometry, unchanged), or a vertical pill
@@ -112,35 +160,8 @@ export interface DockProps {
   gamepadFocusId?: string | null;
 }
 
-// --- geometry (pure; exercised by the shell e2e test) ---
+// --- glass + icons (geometry: dock-geometry.ts) ---
 
-export const DOCK_MAX_TILE = 56;
-export const DOCK_MIN_TILE = 40;
-// Gap 14 / pad 12 (2026-12-18, Kevon: "the apps has no space in
-// between"): the icon face paints at 112% of the tile, so an 8px
-// slot gap left only ~1px between icon faces. 14px leaves ~7px
-// of visible glass between faces at the 56px resting tile.
-export const DOCK_GAP = 14;
-export const DOCK_PAD_X = 12;
-export const DOCK_PAD_Y = 8;
-export const DOCK_BOTTOM_MARGIN = 8;
-// Side margin (2026-12-30, Kevon: dock needs a wider horizontal
-// margin so the AI launcher doesn't overlap it): the AI button
-// sits bottom-right at tokens.chat.buttonOffset (16) with size
-// tokens.chat.buttonSize (56), so its left edge is 72px from the
-// right edge. Reserving 88px on each side keeps the centered
-// bottom pill's right edge 16px clear of the button at every
-// width (tiles shrink to fit the narrower cap), and the same
-// reserve on the vertical axis keeps a left/right pill's ends
-// clear of the button and the top bar.
-export const DOCK_SIDE_MARGIN = 88;
-export const DOCK_DOT = 4;
-export const DOCK_DOT_GAP = 4;
-// The minimized-section separator (gap unit 36): a 1px rule with a
-// normal tile gap on each side, so it costs DOCK_GAP + 1 beyond
-// the tiles themselves.
-export const DOCK_SEPARATOR_W = 1;
-export const DOCK_SEPARATOR_COLOR = "#ffffff33";
 export const DOCK_RADIUS = tokens.radii.dock;
 
 // Glass (P2: the token values, dark glass — the dock keeps its
@@ -192,122 +213,6 @@ export function iconPath(appId: string, mode: ThemeMode = "dark"): string {
 export function bundleIconPath(app: ShellApp, mode: ThemeMode = "dark"): string | null {
   const p = mode === "light" ? app.iconLight : app.iconDark;
   return p && p.startsWith("/") ? p : null;
-}
-
-// Extra fixed pill width the minimized section costs beyond its
-// tiles (gap unit 36): the separator rule plus one gap. Zero when
-// nothing is minimized — the apps-only geometry is unchanged.
-export function minimizedExtraWidth(minimizedCount: number): number {
-  return minimizedCount > 0 ? DOCK_GAP + DOCK_SEPARATOR_W : 0;
-}
-
-// Resting tile size for n tiles (apps + minimized) on a surface of
-// width surfaceWidth: as large as possible up to DOCK_MAX_TILE,
-// shrinking so the whole pill fits between the side margins.
-// extraFixed is minimizedExtraWidth's separator cost. Faces are
-// always resting size and the pill never widens on hover.
-export function restingTileSize(
-  n: number,
-  surfaceWidth: number,
-  extraFixed: number = 0,
-): number {
-  if (n <= 0) return DOCK_MAX_TILE;
-  const cap = surfaceWidth - 2 * DOCK_SIDE_MARGIN;
-  const fixed = 2 * DOCK_PAD_X + (n - 1) * DOCK_GAP + extraFixed;
-  return Math.max(DOCK_MIN_TILE, Math.min(DOCK_MAX_TILE, Math.floor((cap - fixed) / n)));
-}
-
-export function restingPillWidth(
-  n: number,
-  tile: number,
-  extraFixed: number = 0,
-): number {
-  if (n <= 0) return 2 * DOCK_PAD_X;
-  return 2 * DOCK_PAD_X + n * tile + (n - 1) * DOCK_GAP + extraFixed;
-}
-
-export function restingPillHeight(tile: number): number {
-  return 2 * DOCK_PAD_Y + tile + DOCK_DOT_GAP + DOCK_DOT;
-}
-
-// Resting centers of the app tiles, left to right, for a surface
-// of width surfaceWidth: the pill is centered, so the first tile's
-// center sits a pad + half a tile right of the pill's left edge.
-// totalTiles counts apps + minimized (the pill is wider than the
-// app section when minimized tiles sit right of the separator);
-// the centers returned are the appCount app tiles only — the drag
-// reorder only ever targets those. (Pure; exercised by the node
-// tests.)
-export function dockTileCenters(
-  appCount: number,
-  tile: number,
-  surfaceWidth: number,
-  totalTiles: number = appCount,
-  extraFixed: number = 0,
-): number[] {
-  const pillLeft = (surfaceWidth - restingPillWidth(totalTiles, tile, extraFixed)) / 2;
-  const centers: number[] = [];
-  for (let i = 0; i < appCount; i += 1) {
-    centers.push(pillLeft + DOCK_PAD_X + tile / 2 + i * (tile + DOCK_GAP));
-  }
-  return centers;
-}
-
-// --- vertical geometry (left/right pill; pure, e2e-exercised) ---
-// The bottom pill mirrored: the tile axis runs down the surface
-// height, the dot sits beside the tile on the screen-edge side
-// (the macOS model), and the pill centers vertically on its
-// edge. The axis length is restingPillWidth's formula and the
-// cross-axis thickness is restingPillHeight's — the same numbers,
-// swapped — so only the shrink-to-fit cap and the centers need
-// their own helpers.
-
-// Resting tile size for n tiles on a surface of height
-// surfaceHeight: restingTileSize with the height as the cap.
-export function restingTileSizeVertical(
-  n: number,
-  surfaceHeight: number,
-  extraFixed: number = 0,
-): number {
-  if (n <= 0) return DOCK_MAX_TILE;
-  const cap = surfaceHeight - 2 * DOCK_SIDE_MARGIN;
-  const fixed = 2 * DOCK_PAD_X + (n - 1) * DOCK_GAP + extraFixed;
-  return Math.max(DOCK_MIN_TILE, Math.min(DOCK_MAX_TILE, Math.floor((cap - fixed) / n)));
-}
-
-// Pill length along the edge (its height when vertical).
-export function restingPillHeightVertical(
-  n: number,
-  tile: number,
-  extraFixed: number = 0,
-): number {
-  return restingPillWidth(n, tile, extraFixed);
-}
-
-// Pill thickness across the edge (its width when vertical): tile
-// plus the dot beside it, padded like the bottom pill's height.
-export function restingPillWidthVertical(tile: number): number {
-  return restingPillHeight(tile);
-}
-
-// Resting centers of the app tiles, top to bottom, for a surface
-// of height surfaceHeight: the pill is centered vertically, so
-// the first tile's center sits a pad + half a tile below the
-// pill's top edge. totalTiles/extraFixed as in dockTileCenters.
-export function dockTileCentersVertical(
-  appCount: number,
-  tile: number,
-  surfaceHeight: number,
-  totalTiles: number = appCount,
-  extraFixed: number = 0,
-): number[] {
-  const pillTop =
-    (surfaceHeight - restingPillHeightVertical(totalTiles, tile, extraFixed)) / 2;
-  const centers: number[] = [];
-  for (let i = 0; i < appCount; i += 1) {
-    centers.push(pillTop + DOCK_PAD_X + tile / 2 + i * (tile + DOCK_GAP));
-  }
-  return centers;
 }
 
 // One tile's face (monogram + real icon). Module-level so the
@@ -382,6 +287,7 @@ interface DockTileProps {
   appIndex: number;
   index: number;
   tile: number;
+  gap: number;
   hovered: boolean;
   accentFill: string;
   position: DockPosition;
@@ -398,20 +304,20 @@ interface DockTileProps {
 // hover transition re-renders at most the old and new tiles.
 // There is no animation loop.
 const DockTile = React.memo(function DockTile(props: DockTileProps): React.ReactElement {
-  const { app, tile, position, index } = props;
+  const { app, tile, gap, position, index } = props;
   const ts = tile;
   const vertical = position !== "bottom";
   const slotStyle = vertical
     ? {
         height: tile,
-        marginTop: index === 0 ? 0 : DOCK_GAP,
+        marginTop: index === 0 ? 0 : gap,
         flexDirection: "row",
         alignItems: "center",
         flexShrink: 0,
       }
     : {
         width: tile,
-        marginLeft: index === 0 ? 0 : DOCK_GAP,
+        marginLeft: index === 0 ? 0 : gap,
         flexDirection: "column",
         alignItems: "center",
         flexShrink: 0,
@@ -532,18 +438,23 @@ export function Dock(props: DockProps): React.ReactElement {
   const n = props.apps.length;
   const minimized = props.minimized ?? [];
   const totalTiles = n + minimized.length;
-  const extraFixed = minimizedExtraWidth(minimized.length);
   // Bottom geometry is the measured m-check geometry, untouched;
-  // left/right mirror it onto the surface height.
-  const tile = vertical
-    ? restingTileSizeVertical(totalTiles, size.height, extraFixed)
-    : restingTileSize(totalTiles, surfaceWidth, extraFixed);
+  // left/right mirror it onto the surface height. Tile and gap are
+  // solved together so the pill always fits between the side
+  // margins (dock-geometry.ts: at 33+ tiles the gap shrinks, then
+  // the tile, never the margin).
+  const geometry = restingGeometry(
+    totalTiles,
+    vertical ? size.height : surfaceWidth,
+    minimized.length,
+  );
+  const { tile, gap, extraFixed } = geometry;
   const pillHeight = vertical
-    ? restingPillHeightVertical(totalTiles, tile, extraFixed)
+    ? restingPillHeightVertical(totalTiles, tile, extraFixed, gap)
     : restingPillHeight(tile);
   const pillWidth = vertical
     ? restingPillWidthVertical(tile)
-    : restingPillWidth(totalTiles, tile, extraFixed);
+    : restingPillWidth(totalTiles, tile, extraFixed, gap);
   const pillLeft = vertical
     ? position === "left"
       ? DOCK_BOTTOM_MARGIN
@@ -561,8 +472,8 @@ export function Dock(props: DockProps): React.ReactElement {
   const glass = dockGlassFor(props.mode ?? "dark");
   const accentFill = resolveAccent(props.accent ?? null, props.mode ?? "dark").fill;
   const centers = vertical
-    ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed)
-    : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed);
+    ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed, gap)
+    : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed, gap);
   // Static hover (2026-12-20): no magnification, no easing loop.
   // The pointer feed only resolves which tile is hovered; state
   // changes (and therefore presents) happen solely when that tile
@@ -574,6 +485,7 @@ export function Dock(props: DockProps): React.ReactElement {
     appIds: [] as string[],
     centers: [] as number[],
     tile: DOCK_MAX_TILE,
+    gap: DOCK_GAP,
     pillLeft: 0,
     pillTop: 0,
     pillWidth: 0,
@@ -615,7 +527,7 @@ export function Dock(props: DockProps): React.ReactElement {
       // Half a pitch either side of a centre: the gaps belong to
       // the nearer tile, but the pill padding past the end tiles
       // does not hover anything.
-      if (best < 0 || bestDistance > (g.tile + DOCK_GAP) / 2) return setHovered(null);
+      if (best < 0 || bestDistance > (g.tile + g.gap) / 2) return setHovered(null);
       return setHovered(g.appIds[best] ?? null);
     });
     const unsubUp = subscribePointerUp((ev) => (ev.left ? setHovered(null) : false));
@@ -667,16 +579,16 @@ export function Dock(props: DockProps): React.ReactElement {
       // outside it cancels, the tile goes home.
       if (vertical) {
         if (
-          y < pillTop - DOCK_GAP ||
-          y > pillTop + pillHeight + DOCK_GAP ||
+          y < pillTop - gap ||
+          y > pillTop + pillHeight + gap ||
           x < pillLeft - 32 ||
           x > pillLeft + pillWidth + 32
         ) {
           return null;
         }
       } else if (
-        x < pillLeft - DOCK_GAP ||
-        x > pillLeft + pillWidth + DOCK_GAP ||
+        x < pillLeft - gap ||
+        x > pillLeft + pillWidth + gap ||
         y < pillTop - 32 ||
         y > size.height
       ) {
@@ -688,8 +600,8 @@ export function Dock(props: DockProps): React.ReactElement {
         vertical ? y : x,
         from,
         vertical
-          ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed)
-          : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed),
+          ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed, gap)
+          : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed, gap),
       );
     },
     onDrop: (from, to) => {
@@ -729,6 +641,7 @@ export function Dock(props: DockProps): React.ReactElement {
     appIds: props.apps.map((a) => a.id),
     centers,
     tile,
+    gap,
     pillLeft,
     pillTop,
     pillWidth,
@@ -808,14 +721,14 @@ export function Dock(props: DockProps): React.ReactElement {
     vertical
       ? {
           height: tile,
-          marginTop: i === 0 ? 0 : DOCK_GAP,
+          marginTop: i === 0 ? 0 : gap,
           flexDirection: "row",
           alignItems: "center",
           flexShrink: 0,
         }
       : {
           width: tile,
-          marginLeft: i === 0 ? 0 : DOCK_GAP,
+          marginLeft: i === 0 ? 0 : gap,
           flexDirection: "column",
           alignItems: "center",
           flexShrink: 0,
@@ -894,11 +807,11 @@ export function Dock(props: DockProps): React.ReactElement {
                       ? {
                           height: tile,
                           width: tile + DOCK_DOT_GAP + DOCK_DOT,
-                          marginTop: i === 0 ? 0 : DOCK_GAP,
+                          marginTop: i === 0 ? 0 : gap,
                         }
                       : {
                           width: tile,
-                          marginLeft: i === 0 ? 0 : DOCK_GAP,
+                          marginLeft: i === 0 ? 0 : gap,
                         }
                   }
                 />
@@ -928,6 +841,7 @@ export function Dock(props: DockProps): React.ReactElement {
                 appIndex={appIndex}
                 index={i}
                 tile={tile}
+                gap={gap}
                 hovered={highlightedApp?.id === app.id}
                 accentFill={accentFill}
                 position={position}
@@ -960,14 +874,14 @@ export function Dock(props: DockProps): React.ReactElement {
                       // offset past the dot on a left dock.
                       height: DOCK_SEPARATOR_W,
                       width: tile,
-                      marginTop: DOCK_GAP,
+                      marginTop: gap,
                       marginLeft: position === "left" ? DOCK_DOT_GAP + DOCK_DOT : 0,
                       backgroundColor: DOCK_SEPARATOR_COLOR,
                     }
                   : {
                       width: DOCK_SEPARATOR_W,
                       height: tile,
-                      marginLeft: DOCK_GAP,
+                      marginLeft: gap,
                       marginBottom: DOCK_DOT_GAP + DOCK_DOT,
                       backgroundColor: DOCK_SEPARATOR_COLOR,
                     }
