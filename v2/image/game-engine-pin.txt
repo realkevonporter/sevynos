@@ -102,5 +102,12 @@
 # (codeload extracted tree).
 # Bumped 2026-12-30 to v0.28.1 (1f8a1f8b, realistic moon
 # size 0.045 -> 0.018 screen radius, CPU+WGSL; engine PR
-# #36 CI green).
-1f8a1f8b17fef5a1d50789739124f2b9a972ab52 8dacd3b53b2658073eaaf98296d4a0b6f53ead97789f2f796af67d511c239769
+# #36 CI green). That pin broke every nightly from
+# f80d7636 on: #36 bumped Cargo.toml to 0.28.1 but left
+# Cargo.lock at 0.28.0, so the image build's
+# `cargo build --locked` for sevyn-gamed failed (nightly
+# run 52866635856). Engine PR #37 synced the lock
+# (CI green test + license-scan); re-pinned to that head.
+# Digest validated reproducing the 1f8a1f8b pin digest
+# exactly via the fetch-game-engine.sh v2 method.
+20e61340caacd6ce08f8afc1c5accd2048d0b1d8 e939511d03dbd5d1fe740eeba0f72d1b32d6aac1728cdf47fe55df052be7c407
