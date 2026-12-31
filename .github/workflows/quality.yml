@@ -1032,6 +1032,8 @@ jobs:
           -lpthread && /tmp/test-compositor-bridge
       - name: Run the CLI browser tests (fake runtime socket)
         run: python3 v2/update/test-browser.py
+      - name: Run the CLI flash tests (null env candidate regression)
+        run: python3 v2/update/test-flash.py
       - name: Run the CLI app-close tests (fake appd socket)
         run: python3 v2/update/test-app-close.py
       - name: Run the CLI app dev-verbs tests (fake appd socket)
