@@ -12,7 +12,7 @@ const USBDEVFS_CLAIMINTERFACE: u64 = 0x8004_550f; // _IOR('U',15, unsigned int)
 const USBDEVFS_BULK: u64 = 0xc018_5502;
 const USBDEVFS_RELEASEINTERFACE: u64 = 0x8004_5510;
 const USBDEVFS_DISCONNECT: u64 = 0x0000_5516; // _IO('U',22)
-const USBDEVFS_SETINTERFACE: u64 = 0x8008_5504; // _IOR('U',4, setinterface)
+const USBDEVFS_DISCONNECT_CLAIM: u64 = 0x8108_551b; // _IOR('U',27, disconnect_claim[264])
 
 #[repr(C)]
 struct BulkTransfer { ep: u32, len: u32, timeout: u32, data: *mut u8 }
@@ -23,7 +23,7 @@ struct CtrlTransfer {
     w_length: u16, timeout: u32, data: *mut u8,
 }
 #[repr(C)]
-struct SetInterface { interface: u32, altsetting: u32 }
+struct DisconnectClaim { interface: u32, flags: u32, driver: [u8; 256] }
 
 fn libc_ebusy() -> i32 { 16 } // EBUSY on Linux
 
@@ -50,29 +50,42 @@ impl UsbDevice {
         // one-shot handshake. Claim DATA interface only; detach
         // kernel driver only if claim fails EBUSY; alt-setting 0;
         // no CDC transfers, no clear-halt, no drain. Then ODIN.
+        // Attempt 4 (2026-12-31) handshake timed out after attempt 3
+        // died mid-session: stale bootloader state is most likely,
+        // but SETINTERFACE alt-0 is a known lockup trigger on older
+        // devices and separate DISCONNECT+CLAIM lets cdc_acm/
+        // ModemManager re-probe between ioctls. Skip SETINTERFACE;
+        // claim atomically with DISCONNECT_CLAIM (detach+claim in
+        // one ioctl), falling back to CLAIMINTERFACE/EBUSY-detach.
         let _ = control_interface; // discovered for reporting only
-        let claim = |iface: u32| -> i32 {
-            unsafe { ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface as *const u32) }
-        };
-        if claim(interface) < 0 {
+        let mut dc = DisconnectClaim { interface, flags: 0, driver: [0; 256] };
+        let mut claim_path = "disconnect-claim";
+        if unsafe { ioctl(fd, USBDEVFS_DISCONNECT_CLAIM,
+                          &mut dc as *mut DisconnectClaim) } < 0 {
             let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc_ebusy()) {
-                unsafe { ioctl(fd, USBDEVFS_DISCONNECT, &interface as *const u32) };
-                if claim(interface) < 0 {
-                    let e = io::Error::last_os_error();
-                    return Err(io::Error::new(e.kind(),
-                        format!("claim USB interface {interface} on {path} after detach: {e}")));
+            claim_path = "claim-interface";
+            let claim = |iface: u32| -> i32 {
+                unsafe { ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface as *const u32) }
+            };
+            if claim(interface) < 0 {
+                let e2 = io::Error::last_os_error();
+                if e2.raw_os_error() == Some(libc_ebusy()) {
+                    claim_path = "detach+claim";
+                    unsafe { ioctl(fd, USBDEVFS_DISCONNECT, &interface as *const u32) };
+                    if claim(interface) < 0 {
+                        let e3 = io::Error::last_os_error();
+                        return Err(io::Error::new(e3.kind(), format!(
+                            "claim USB interface {interface} on {path} after detach (disconnect-claim: {e}): {e3}")));
+                    }
+                } else {
+                    return Err(io::Error::new(e2.kind(), format!(
+                        "claim USB interface {interface} on {path} (disconnect-claim: {e}): {e2}")));
                 }
-            } else {
-                return Err(io::Error::new(e.kind(),
-                    format!("claim USB interface {interface} on {path}: {e}")));
             }
         }
         let dev = Self { file, ep_in, ep_out, interface,
                              control_interface: None };
-        let si = SetInterface { interface, altsetting: 0 };
-        unsafe { ioctl(fd, USBDEVFS_SETINTERFACE, &si as *const SetInterface) };
-        println!("progress: claimed data interface {interface} (Heimdall sequence, no CDC setup)");
+        println!("progress: claimed data interface {interface} on {path} via {claim_path}, no alt-setting, no CDC setup");
         Ok(dev)
     }
     fn bulk(&mut self, ep: u8, data: *mut u8, len: usize) -> io::Result<usize> {
@@ -133,6 +146,10 @@ impl Transport for UsbDevice {
     }
     fn read_bulk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.bulk(self.ep_in, buf.as_mut_ptr(), buf.len())
+    }
+    fn read_bulk_timeout(&mut self, buf: &mut [u8], timeout_ms: u32)
+        -> io::Result<usize> {
+        self.bulk_timeout(self.ep_in, buf.as_mut_ptr(), buf.len(), timeout_ms)
     }
 }
 
@@ -233,7 +250,7 @@ mod tests {
         // Kernel usbdevfs struct sizes the ioctl numbers encode.
         assert_eq!(std::mem::size_of::<CtrlTransfer>(), 24);
         assert_eq!(std::mem::size_of::<BulkTransfer>(), 24);
-        assert_eq!(std::mem::size_of::<SetInterface>(), 8);
+        assert_eq!(std::mem::size_of::<DisconnectClaim>(), 264);
     }
     #[test]
     fn discover_endpoints_reads_sysfs() {

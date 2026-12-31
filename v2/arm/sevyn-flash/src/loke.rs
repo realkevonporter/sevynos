@@ -51,6 +51,8 @@ pub mod flash_cmd {
 pub trait Transport {
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()>;
     fn read_bulk(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn read_bulk_timeout(&mut self, buf: &mut [u8], _timeout_ms: u32)
+        -> io::Result<usize> { self.read_bulk(buf) }
 }
 
 pub fn ctrl_packet(cmd: u32, sub: u32, extra: &[u32]) -> [u8; CTRL_LEN] {
@@ -70,21 +72,30 @@ impl<T: Transport> Loke<T> {
 }
 impl<T: Transport> Loke<T> {
     pub fn handshake(&mut self) -> io::Result<()> {
-        self.t.write_bulk(b"ODIN")?;
+        // 2 s per attempt, one ODIN retry: a stale session (prior
+        // attempt died mid-transaction, GF65 2026-12-31) must fail
+        // fast with the fresh-entry instruction, not hang 30 s.
         // Read a full bulk packet: newer bootloaders can reply
         // longer than 4 bytes; a short buffer overflows.
-        let mut buf = [0u8; 512];
-        let n = self.t.read_bulk(&mut buf).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                io::Error::new(e.kind(), format!(
-                    "{e}; no LOKE reply -- exit Download Mode,                      re-enter it fresh, replug USB, retry                      (the bootloader answers ODIN once per entry)"))
-            } else { e }
-        })?;
-        if &buf[..n.min(4)] != b"LOKE" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("expected LOKE, got {:?}", &buf[..n])));
+        let mut last_err = None;
+        for attempt in 1..=2 {
+            self.t.write_bulk(b"ODIN")?;
+            let mut buf = [0u8; 512];
+            match self.t.read_bulk_timeout(&mut buf, 2_000) {
+                Ok(n) if &buf[..n.min(4)] == b"LOKE" => return Ok(()),
+                Ok(n) => return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected LOKE, got {:?}", &buf[..n]))),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    println!("progress: no LOKE reply (attempt {attempt}/2)");
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(())
+        let e = last_err.unwrap();
+        Err(io::Error::new(e.kind(), format!(
+            "{e}; no LOKE reply after 2 ODIN attempts -- exit Download Mode, re-enter it fresh, replug USB, retry (the bootloader answers ODIN once per entry; a prior session that died mid-transaction leaves it silent)")))
     }
     fn request(&mut self, cmd: u32, sub: u32, extra: &[u32]) -> io::Result<u32> {
         self.t.write_bulk(&ctrl_packet(cmd, sub, extra))?;
