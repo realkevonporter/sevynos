@@ -1663,6 +1663,19 @@ def main():
               fake_api.requests[0]["messages"][0]["content"] and
               "Never import from 'sevyn-host'" in
               fake_api.requests[0]["messages"][0]["content"])
+        check("god-on prompt names the flash tool + consent rule",
+              "flash auto-status" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "flash auto-flash" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "/usr/local/bin/sevyn-flash" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "Never flash or restore" in
+              fake_api.requests[0]["messages"][0]["content"])
+        check("exec tool description names flash auto-status",
+              any("flash auto-status" in t["function"]["description"]
+                  for t in fake_api.requests[0].get("tools", [])
+                  if t["function"]["name"] == "exec"))
         check("exec tool description names app apply",
               any("app apply" in t["function"]["description"]
                   for t in fake_api.requests[0].get("tools", [])

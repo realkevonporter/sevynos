@@ -333,16 +333,23 @@
  * can prove the classification with scaled-down bounds. */
 #define EXEC_TIMEOUT_S 30
 #define EXEC_BUILD_TIMEOUT_S 180
+/* Flash verbs download + verify + write a phone image; the host
+ * exec bound for them is 900 s, and killing one mid-write is the
+ * worst outcome. auto-status stays on the short bound. */
+#define EXEC_FLASH_TIMEOUT_S 900
 static int exec_timeout_s(int build)
 {
-    const char *v = getenv(build ? "SEVYN_AID_EXEC_BUILD_TIMEOUT_S"
-                                 : "SEVYN_AID_EXEC_TIMEOUT_S");
+    const char *v = getenv(build == 2 ? "SEVYN_AID_EXEC_FLASH_TIMEOUT_S"
+                           : build ? "SEVYN_AID_EXEC_BUILD_TIMEOUT_S"
+                                   : "SEVYN_AID_EXEC_TIMEOUT_S");
     if (v && *v) {
         int n = atoi(v);
         if (n >= 1 && n <= 3600)
             return n;
     }
-    return build ? EXEC_BUILD_TIMEOUT_S : EXEC_TIMEOUT_S;
+    return build == 2 ? EXEC_FLASH_TIMEOUT_S
+           : build    ? EXEC_BUILD_TIMEOUT_S
+                      : EXEC_TIMEOUT_S;
 }
 #define UPDATE_APPLY_WAIT_S 5
 /* Pristine stock bundles: the offline reinstall source, never
@@ -2088,6 +2095,10 @@ static int exec_cli(const struct action *a, char *err, size_t errcap)
          strcmp(argv[3], "build") == 0 ||
          strcmp(argv[3], "create") == 0))
         timeout_s = exec_timeout_s(1);
+    if (nargs >= 3 && strcmp(argv[1], "flash") == 0 &&
+        (strcmp(argv[2], "auto-flash") == 0 ||
+         strcmp(argv[2], "auto-restore") == 0))
+        timeout_s = exec_timeout_s(2);
     /* Capture stdout+stderr (tail): the RESULT detail is what the
      * model re-plans from, so it must carry the verb's real
      * output — "installed=1 enabled=1" on success, the actual
