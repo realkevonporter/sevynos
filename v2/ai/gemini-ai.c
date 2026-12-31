@@ -1778,7 +1778,8 @@ static const char *TOOLS_BASE_JSON =
     "{\"name\":\"exec\","
     "\"description\":\"Run sevyn CLI verbs (e.g. \\\"update status\\\", "
     "\\\"app apply <src-dir>\\\", \\\"shell component apply <dir>\\\" "
-    "for a custom dock/top-bar/launcher). "
+    "for a custom dock/top-bar/launcher, \\\"flash auto-status\\\" "
+    "to check a connected phone in Samsung Download Mode). "
     "Never a shell command; only sevyn verbs.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
     "{\"args\":{\"type\":\"string\",\"description\":\"The sevyn CLI arguments, e.g. \\\"update status\\\".\"}},"
@@ -3077,7 +3078,23 @@ int main(void)
               "fails, quote its real error from the RESULT. "
               "Never invent a reason — no 'upcoming update', no "
               "'format constraints' — and never say you created "
-              "or installed something a RESULT did not confirm. ");
+              "or installed something a RESULT did not confirm. "
+              "10. SevynOS HAS a native flash tool for a connected "
+              "phone: the Flash app and the sevyn CLI flash verbs "
+              "(binary /usr/local/bin/sevyn-flash — it is NOT in "
+              "/data/bin, and read cannot see it; never claim no "
+              "flash tool exists). When the user asks about "
+              "flashing a connected phone, first run exec "
+              "\\\"flash auto-status\\\" (read-only: detects a "
+              "phone in Samsung Download Mode and reports the "
+              "matched device and image) and report its real "
+              "output. Only when the user explicitly asks you to "
+              "flash that connected phone, run exec "
+              "\\\"flash auto-flash\\\"; only when they explicitly "
+              "ask to restore stock firmware, run exec "
+              "\\\"flash auto-restore\\\". Never flash or restore "
+              "unprompted, never invent a device or image, and "
+              "quote the verb's real progress/error RESULT. ");
     if (g_god_mode) {
         /* God mode is on: the grant line above already lists the
          * god permissions, so these rules name what they mean. */
