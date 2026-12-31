@@ -217,6 +217,14 @@ jobs:
           if grep -q "wlc_hybrid" /tmp/initramfs-list.txt; then
             echo "error: Broadcom core object in rootfs - it must never ship" >&2; exit 1
           fi
+      - name: Guard sevyn-flash backend in rootfs
+        run: |
+          # GF65 2026-12-30: Flash app shipped without its backend
+          # (sevyn-flash staged only in the m13 image fork). Assert
+          # the binary is in the exact rootfs artifact that
+          # publishes — fail closed, previous nightly stays live.
+          zstd -dc v2/image/build/rootfs.cpio.zst | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          grep -qx "usr/local/bin/sevyn-flash" /tmp/initramfs-list.txt || { echo "error: missing usr/local/bin/sevyn-flash in rootfs (Flash app backend not staged)" >&2; exit 1; }
       - name: Guard boot-only initramfs (boot bits + <100 MiB)
         run: |
           # ESP slice 2: the boot image must carry the boot init,
