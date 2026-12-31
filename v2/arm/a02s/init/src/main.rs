@@ -219,35 +219,47 @@ fn shell(tty: &mut std::fs::File) {
     }
 }
 
-fn mknod(path: &str, major: u32, minor: u32) {
-    // mknod syscall 33 aarch64; dev_t = major<<8 | minor
+fn mknod(path: &str, major: u32, minor: u32) -> bool {
+    // aarch64 syscall 33 is mknodat(dirfd, path, mode, dev), NOT
+    // mknod(path, mode, dev) - m2b passed shifted args, kernel read
+    // mode as path pointer -> EFAULT, no nodes ever created.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let c = std::ffi::CString::new(path).unwrap();
         let ret: i64;
         std::arch::asm!("svc 0", inlateout("x8") 33i64 => ret,
-            in("x0") c.as_ptr() as i64, in("x1") 0o020666i64,
-            in("x2") ((major << 8) | minor) as i64, options(nostack));
-        let _ = ret;
+            in("x0") -100i64, in("x1") c.as_ptr() as i64,
+            in("x2") 0o020666i64,
+            in("x3") ((major << 8) | minor) as i64, options(nostack));
+        ret == 0
     }
     #[cfg(not(target_arch = "aarch64"))]
-    { let _ = (path, major, minor); }
+    { let _ = (path, major, minor); false }
 }
 fn run() {
-    log("SevynOS A02s init - bootfix: stage bars, panic-proof PID1");
+    log("SevynOS A02s init - m2c: devtmpfs, paint-first, stage bars");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
-    mount("tmpfs", "/dev", "tmpfs");
-    // DEVTMPFS may be off downstream: create nodes manually.
+    // devtmpfs is the proven m2 path (fb0 existed, paint seen). m2b
+    // mounted empty tmpfs + broken mknod, so fb0 never existed.
+    // Fall back to tmpfs + manual nodes only if devtmpfs fails.
+    if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
+        log("devtmpfs mount FAILED, tmpfs + manual nodes");
+        mount("tmpfs", "/dev", "tmpfs");
+    }
     let _ = fs::create_dir_all("/dev/graphics");
-    mknod("/dev/console", 5, 1); mknod("/dev/null", 1, 3);
-    mknod("/dev/kmsg", 1, 11); mknod("/dev/fb0", 29, 0);
-    mknod("/dev/graphics/fb0", 29, 0);
+    for (p, a, b) in [("/dev/console",5,1),("/dev/null",1,3),("/dev/kmsg",1,11),
+                      ("/dev/fb0",29,0),("/dev/graphics/fb0",29,0)] {
+        if !std::path::Path::new(p).exists() && !mknod(p, a, b) {
+            log(&format!("mknod {p} FAILED"));
+        }
+    }
+    // Paint FIRST, before configfs/USB: stage bars must discriminate.
+    log(&format!("display: {}", display_test()));
+    stage(1); // mounts+paint done
     mount("configfs", "/sys/kernel/config", "configfs");
     if let Ok(c) = fs::read_to_string("/proc/cmdline") { log(&format!("cmdline: {}", c.trim())); }
     if let Ok(v) = fs::read_to_string("/proc/version") { log(&format!("kernel: {}", v.trim())); }
-    log(&format!("display: {}", display_test()));
-    stage(1); // mounts+paint done
     // USB setup in child: if UDC bind oops/panics, PID1 survives.
     match unsafe { libc_fork() } {
         0 => { let _ = std::panic::catch_unwind(usb_gadget); loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
