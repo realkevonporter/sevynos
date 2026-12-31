@@ -122,12 +122,28 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
             .unwrap_or(false);
         if ok && tmp.is_file() && tmp.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
             if url.ends_with(".gz") {
-                let out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-                let st = std::process::Command::new("gzip")
-                    .args(["-dc"]).arg(&tmp).stdout(out).status();
+                // SevynOS image ships busybox (gzip applet) but no
+                // standalone gzip binary/symlink — spawning bare
+                // "gzip" failed on GF65 and was misreported as a
+                // decompress failure. Try busybox first.
+                let mut last_err = String::new();
+                for (prog, pre) in [("/bin/busybox", &["gzip"][..]),
+                                    ("gzip", &[][..]),
+                                    ("/usr/bin/gzip", &[][..])] {
+                    let out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+                    match std::process::Command::new(prog)
+                        .args(pre).args(["-dc"]).arg(&tmp).stdout(out).status() {
+                        Ok(s) if s.success() => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Ok(());
+                        }
+                        Ok(s) => last_err = format!("{prog} exited {s}"),
+                        Err(e) => last_err = format!("{prog}: {e}"),
+                    }
+                }
                 let _ = std::fs::remove_file(&tmp);
-                if st.map(|s| s.success()).unwrap_or(false) { return Ok(()); }
-                return Err("gzip decompress failed".into());
+                let _ = std::fs::remove_file(dest);
+                return Err(format!("gzip decompress failed ({last_err})"));
             }
             std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
             return Ok(());

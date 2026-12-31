@@ -1281,6 +1281,7 @@ ln -s busybox "$STAGE/bin/sh"
 ln -s busybox "$STAGE/bin/poweroff"
 ln -s busybox "$STAGE/bin/reboot"
 ln -s busybox "$STAGE/bin/wget"
+ln -s busybox "$STAGE/bin/gzip"
 
 # efibootmgr lives in /usr/sbin on some systems and /usr/bin on
 # usr-merged Ubuntu 24.04 — resolve it like busybox above.
