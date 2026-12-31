@@ -26,17 +26,25 @@ pub mod session {
     pub const BEGIN: u32 = 0x00;
     pub const DEVICE_TYPE: u32 = 0x01;
     pub const TOTAL_BYTES: u32 = 0x02;
+    pub const PACKET_SIZE: u32 = 0x05;
 }
 pub mod pit_cmd {
-    pub const DOWNLOAD: u32 = 0x01; // device -> host
-    pub const UPLOAD: u32 = 0x02;   // host -> device (repartition; gated off by default)
-    pub const PART: u32 = 0x03;
-    pub const END: u32 = 0x04;
+    // Dump sequence (verified against documented wire format):
+    // 0x01 -> ack value = PIT size; 0x02 + block index -> raw
+    // 500/512-byte block (NOT an ack); 0x03 + 0 ends the dump.
+    // The old PART=0x03/END=0x04 numbering would have hung the
+    // first PIT read after a successful handshake.
+    pub const DOWNLOAD: u32 = 0x01;
+    pub const PART: u32 = 0x02;
+    pub const END: u32 = 0x03;
 }
 pub mod flash_cmd {
-    pub const BEGIN: u32 = 0x00;
-    pub const PART: u32 = 0x01;
-    pub const END: u32 = 0x02;
+    // 0x00 request file flash; 0x02 begin sequence (+padded
+    // sequence length); raw parts, each acked with its index;
+    // 0x03 end sequence (+phone flag, sequence length, binary
+    // type, device type, partition id, last-sequence flag).
+    pub const REQUEST: u32 = 0x00;
+    pub const BEGIN_SEQUENCE: u32 = 0x02;
     pub const END_SEQUENCE: u32 = 0x03;
 }
 
@@ -56,12 +64,22 @@ pub fn ctrl_packet(cmd: u32, sub: u32, extra: &[u32]) -> [u8; CTRL_LEN] {
     p
 }
 
-pub struct Loke<T: Transport> { pub t: T }
+pub struct Loke<T: Transport> { pub t: T, pub part_len: usize }
+impl<T: Transport> Loke<T> {
+    pub fn new(t: T) -> Self { Self { t, part_len: PART_LEN } }
+}
 impl<T: Transport> Loke<T> {
     pub fn handshake(&mut self) -> io::Result<()> {
         self.t.write_bulk(b"ODIN")?;
-        let mut buf = [0u8; 64];
-        let n = self.t.read_bulk(&mut buf)?;
+        // Read a full bulk packet: newer bootloaders can reply
+        // longer than 4 bytes; a short buffer overflows.
+        let mut buf = [0u8; 512];
+        let n = self.t.read_bulk(&mut buf).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                io::Error::new(e.kind(), format!(
+                    "{e}; no LOKE reply -- exit Download Mode,                      re-enter it fresh, replug USB, retry                      (the bootloader answers ODIN once per entry)"))
+            } else { e }
+        })?;
         if &buf[..n.min(4)] != b"LOKE" {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 format!("expected LOKE, got {:?}", &buf[..n])));
@@ -70,11 +88,18 @@ impl<T: Transport> Loke<T> {
     }
     fn request(&mut self, cmd: u32, sub: u32, extra: &[u32]) -> io::Result<u32> {
         self.t.write_bulk(&ctrl_packet(cmd, sub, extra))?;
-        let mut buf = [0u8; 64];
+        // Empty packet terminates the 1024-byte control packet
+        // (exact multiple of the 512-byte bulk packet size).
+        self.t.write_bulk(&[])?;
+        let mut buf = [0u8; 512];
         let n = self.t.read_bulk(&mut buf)?;
         if n < 8 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short response")); }
         let rcmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let val = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        if rcmd == 0xffff_ffff || rcmd == 0xff {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("device rejected command {cmd:#x}/{sub:#x} (status {val:#x})")));
+        }
         if rcmd != cmd {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 format!("response type {rcmd:#x} != request {cmd:#x}")));
@@ -82,7 +107,20 @@ impl<T: Transport> Loke<T> {
         Ok(val)
     }
     pub fn begin_session(&mut self) -> io::Result<u32> {
-        self.request(cmd::SESSION, session::BEGIN, &[])
+        // intData[0] = requested protocol version (catch-all);
+        // ack packs version in bits 16+ (e.g. 0x38000 = v3).
+        let ack = self.request(cmd::SESSION, session::BEGIN, &[0x7fff_ffff])?;
+        let version = ack >> 16;
+        if version >= 2 {
+            // Negotiate 1 MiB file parts; older protocol stays
+            // at the 128 KiB default part size.
+            self.request(cmd::SESSION, session::PACKET_SIZE,
+                         &[PART_LEN as u32])?;
+            self.part_len = PART_LEN;
+        } else {
+            self.part_len = 128 * 1024;
+        }
+        Ok(ack)
     }
     pub fn set_total_bytes(&mut self, total: u64) -> io::Result<()> {
         self.request(cmd::SESSION, session::TOTAL_BYTES,
@@ -92,47 +130,72 @@ impl<T: Transport> Loke<T> {
     /// Download PIT from device.
     pub fn download_pit(&mut self) -> io::Result<Vec<u8>> {
         let size = self.request(cmd::PIT, pit_cmd::DOWNLOAD, &[])? as usize;
+        if size == 0 || size > 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("implausible PIT size {size}")));
+        }
         let mut data = Vec::with_capacity(size);
         let mut index = 0u32;
         while data.len() < size {
             self.t.write_bulk(&ctrl_packet(cmd::PIT, pit_cmd::PART, &[index]))?;
-            let mut buf = vec![0u8; 4096];
+            self.t.write_bulk(&[])?;
+            // Raw block reply (500 or 512 bytes), not an ack.
+            let mut buf = [0u8; 512];
             let n = self.t.read_bulk(&mut buf)?;
             if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PIT part empty")); }
             data.extend_from_slice(&buf[..n]);
             index += 1;
         }
         data.truncate(size);
-        self.request(cmd::PIT, pit_cmd::END, &[])?;
+        self.request(cmd::PIT, pit_cmd::END, &[0])?;
         Ok(data)
     }
     /// Flash one partition image. Caller enforces safety gates first.
     pub fn flash_partition(&mut self, data: &[u8], binary_type: u32,
                            device_type: u32, partition_id: u32,
                            progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-        let sequences: Vec<&[u8]> = data.chunks(PART_LEN * PARTS_PER_SEQUENCE).collect();
+        self.request(cmd::FLASH, flash_cmd::REQUEST, &[])?;
+        let part_len = self.part_len;
+        let seq_len = part_len * PARTS_PER_SEQUENCE;
+        let sequences: Vec<&[u8]> = data.chunks(seq_len).collect();
+        let mut sent = 0u64;
         for (seq_i, seq) in sequences.iter().enumerate() {
-            // begin sequence: size of this sequence
-            self.request(cmd::FLASH, flash_cmd::BEGIN, &[seq.len() as u32])?;
-            for part in seq.chunks(PART_LEN) {
-                self.t.write_bulk(part)?;
-                let mut buf = [0u8; 64];
+            // Parts are sent padded to the negotiated part size;
+            // announce the padded sequence length.
+            let padded = seq.len().div_ceil(part_len) * part_len;
+            self.request(cmd::FLASH, flash_cmd::BEGIN_SEQUENCE,
+                         &[padded as u32])?;
+            for (part_i, part) in seq.chunks(part_len).enumerate() {
+                if part.len() == part_len {
+                    self.t.write_bulk(part)?;
+                } else {
+                    let mut buf = vec![0u8; part_len];
+                    buf[..part.len()].copy_from_slice(part);
+                    self.t.write_bulk(&buf)?;
+                }
+                let mut buf = [0u8; 512];
                 let n = self.t.read_bulk(&mut buf)?;
                 if n < 8 || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != cmd::FLASH {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "bad part ack"));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        format!("bad part ack (sequence {seq_i} part {part_i})")));
                 }
-                progress((seq_i * PART_LEN * PARTS_PER_SEQUENCE) as u64, data.len() as u64);
+                sent += part.len() as u64;
+                progress(sent, data.len() as u64);
             }
             let last = seq_i + 1 == sequences.len();
-            // end sequence: binary_type, device_type, partition_id, eof flag
+            // phone/AP flag, sequence length, binary type,
+            // device type, partition id, last-sequence flag.
             self.request(cmd::FLASH, flash_cmd::END_SEQUENCE,
-                &[binary_type, device_type, partition_id, if last { 1 } else { 0 }])?;
+                &[0, padded as u32, binary_type, device_type,
+                  partition_id, if last { 1 } else { 0 }])?;
         }
         Ok(())
     }
     pub fn end_session_reboot(&mut self) -> io::Result<()> {
-        // close: 0 = end session, then param reboot handled by caller choice
+        // 0x67/0 end session, 0x67/1 reboot. Best-effort: the
+        // device may drop off USB as it reboots.
         let _ = self.request(cmd::CLOSE, 0, &[]);
+        let _ = self.request(cmd::CLOSE, 1, &[]);
         Ok(())
     }
 }
@@ -141,11 +204,12 @@ impl<T: Transport> Loke<T> {
 pub struct MockDevice {
     pub pit: Vec<u8>,
     pub flashed: Vec<u8>,
+    pub requests: Vec<(u32, u32, Vec<u32>)>,
     pending: Vec<u8>,
     pit_part: usize,
 }
 impl MockDevice {
-    pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), pending: Vec::new(), pit_part: 0 } }
+    pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), requests: Vec::new(), pending: Vec::new(), pit_part: 0 } }
     fn respond(&mut self, cmd: u32, val: u32) {
         let mut r = Vec::new();
         r.extend_from_slice(&cmd.to_le_bytes());
@@ -155,16 +219,23 @@ impl MockDevice {
 }
 impl Transport for MockDevice {
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() { return Ok(()); } // ZLP terminator
         if data == b"ODIN" { self.pending = b"LOKE".to_vec(); return Ok(()); }
         if data.len() == CTRL_LEN {
             let cmd = u32::from_le_bytes(data[0..4].try_into().unwrap());
             let sub = u32::from_le_bytes(data[4..8].try_into().unwrap());
+            let extra: Vec<u32> = (0..6).map(|i| {
+                let o = 8 + i * 4;
+                u32::from_le_bytes(data[o..o+4].try_into().unwrap())
+            }).collect();
+            self.requests.push((cmd, sub, extra));
             match (cmd, sub) {
+                (cmd::SESSION, session::BEGIN) => self.respond(cmd, 0x0003_8000),
                 (cmd::SESSION, _) => self.respond(cmd, 0),
                 (cmd::PIT, pit_cmd::DOWNLOAD) => { self.pit_part = 0; self.respond(cmd, self.pit.len() as u32); }
                 (cmd::PIT, pit_cmd::PART) => {
-                    let start = self.pit_part * 4096;
-                    let end = (start + 4096).min(self.pit.len());
+                    let start = self.pit_part * 512;
+                    let end = (start + 512).min(self.pit.len());
                     self.pending = self.pit[start..end].to_vec();
                     self.pit_part += 1;
                 }
@@ -199,13 +270,32 @@ mod tests {
             partition_name: "BOOT".into(), flash_filename: "boot.img".into(),
             fota_filename: String::new() };
         let pit_bytes = build_pit(&[entry]);
-        let mut dev = Loke { t: MockDevice::new(pit_bytes) };
+        let mut dev = Loke::new(MockDevice::new(pit_bytes));
         dev.handshake().unwrap();
         dev.begin_session().unwrap();
         let pit = parse_pit(&dev.download_pit().unwrap()).unwrap();
         assert_eq!(pit.find("BOOT").unwrap().identifier, 10);
         let img = vec![0xABu8; 2 * 1024 * 1024 + 123];
         dev.flash_partition(&img, 0, 2, 10, &mut |_, _| {}).unwrap();
-        assert_eq!(dev.t.flashed, img);
+        // Last part is zero-padded to the negotiated part size.
+        assert_eq!(&dev.t.flashed[..img.len()], &img[..]);
+        assert_eq!(dev.t.flashed.len(),
+                   img.len().div_ceil(PART_LEN) * PART_LEN);
+        // Wire sequence: session begin+packet-size, PIT dump
+        // 1/2/3, flash request/begin/end 0/2/3 with phone flag.
+        let seq: Vec<(u32, u32)> = dev.t.requests.iter()
+            .map(|(c, s, _)| (*c, *s)).collect();
+        assert_eq!(seq[0], (cmd::SESSION, session::BEGIN));
+        assert_eq!(seq[1], (cmd::SESSION, session::PACKET_SIZE));
+        assert!(seq.contains(&(cmd::PIT, pit_cmd::DOWNLOAD)));
+        assert!(seq.contains(&(cmd::PIT, pit_cmd::PART)));
+        assert!(seq.contains(&(cmd::PIT, pit_cmd::END)));
+        let end = dev.t.requests.iter()
+            .find(|(c, s, _)| *c == cmd::FLASH && *s == flash_cmd::END_SEQUENCE)
+            .unwrap();
+        assert_eq!(end.2[0], 0); // phone/AP
+        assert_eq!(end.2[3], 2); // device type
+        assert_eq!(end.2[4], 10); // partition id
+        assert_eq!(end.2[5], 1); // last sequence
     }
 }

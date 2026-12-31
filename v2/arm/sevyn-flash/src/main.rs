@@ -28,7 +28,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn open_device(args: &[String]) -> Result<usbfs::UsbDevice, String> {
     let dev = match arg(args, "--device") {
         Some(p) => usbfs::DownloadDevice {
-            path: p, pid: 0, interface: 0, ep_in: 0x81, ep_out: 0x02 },
+            path: p, pid: 0, interface: 1, control_interface: Some(0),
+            ep_in: 0x81, ep_out: 0x01 },
         None => {
             let devs = usbfs::find_download_devices();
             match devs.len() {
@@ -39,9 +40,10 @@ fn open_device(args: &[String]) -> Result<usbfs::UsbDevice, String> {
             }
         }
     };
-    println!("progress: phone {} interface {} bulk in 0x{:02x} out 0x{:02x}",
-             dev.path, dev.interface, dev.ep_in, dev.ep_out);
-    usbfs::UsbDevice::open(&dev.path, dev.interface, dev.ep_in, dev.ep_out)
+    println!("progress: phone {} data interface {} control {:?} bulk in 0x{:02x} out 0x{:02x}",
+             dev.path, dev.interface, dev.control_interface, dev.ep_in, dev.ep_out);
+    usbfs::UsbDevice::open(&dev.path, dev.interface, dev.control_interface,
+                           dev.ep_in, dev.ep_out)
         .map_err(|e| format!("{e} (permission? run as root / udev rule)"))
 }
 fn print_pit(p: &pit::Pit) {
@@ -80,7 +82,7 @@ fn main() -> ExitCode {
                 }
             } else {
                 let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; } };
-                let mut loke = loke::Loke { t: dev };
+                let mut loke = loke::Loke::new(dev);
                 let run = (|| -> Result<pit::Pit, String> {
                     loke.handshake().map_err(|e| format!("Download Mode handshake (ODIN/LOKE): {e}"))?;
                     loke.begin_session().map_err(|e| format!("begin Download Mode session: {e}"))?;
@@ -152,7 +154,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; } };
-            let mut loke = loke::Loke { t: dev };
+            let mut loke = loke::Loke::new(dev);
             let run = (|| -> Result<(), String> {
                 loke.handshake().map_err(|e| format!("Download Mode handshake (ODIN/LOKE): {e}"))?;
                 loke.begin_session().map_err(|e| format!("begin Download Mode session: {e}"))?;
@@ -224,7 +226,7 @@ fn main() -> ExitCode {
                     std::fs::read(path).expect("verified image readable")))
                 .collect();
             let dev = match open_device(&args) { Ok(d) => d, Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; } };
-            let mut loke = loke::Loke { t: dev };
+            let mut loke = loke::Loke::new(dev);
             let run = (|| -> Result<(), String> {
                 loke.handshake().map_err(|e| format!("Download Mode handshake (ODIN/LOKE): {e}"))?;
                 loke.begin_session().map_err(|e| format!("begin Download Mode session: {e}"))?;
