@@ -463,6 +463,14 @@ gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/gemini-ai" \
 )
 cp "$BUILD_TMP/cargo-target/release/sevyn-relay" "$BUILD_TMP/sevyn-relay"
 [ -x "$BUILD_TMP/sevyn-relay" ] || { echo "error: sevyn-relay binary not built" >&2; exit 1; }
+# sevyn-flash: native Samsung Download Mode tool for the Flash app
+# (one-click phone flashing; zero deps, usbfs). MUST stage in the
+# genesis image (nightly path) — it was only in build-m13-image.sh,
+# so GF65 nightly 06bdf539 shipped the Flash app with no backend.
+( cd "$ROOT/arm/sevyn-flash" && CARGO_TARGET_DIR="$BUILD_TMP/cargo-target-flash" \
+    cargo build --release ) || { echo "error: sevyn-flash cargo build failed" >&2; exit 1; }
+cp "$BUILD_TMP/cargo-target-flash/release/sevyn-flash" "$BUILD_TMP/sevyn-flash"
+[ -x "$BUILD_TMP/sevyn-flash" ] || { echo "error: sevyn-flash binary not built" >&2; exit 1; }
 
 # The game surface host (engine slice 2): sevyn-gamed renders an
 # app's draw-list with wgpu (Vulkan where an ICD exists, GL/Mesa
@@ -1346,6 +1354,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-alsa-probe:/usr/local/bin/sevyn-alsa-probe" \
   "$BUILD_TMP/sevyn-videod:/usr/local/bin/sevyn-videod" \
   "$BUILD_TMP/sevyn-relay:/usr/local/bin/sevyn-relay" \
+  "$BUILD_TMP/sevyn-flash:/usr/local/bin/sevyn-flash" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
   "$SYSROOT/usr/lib/x86_64-linux-gnu/libavif.so.16:/usr/lib/x86_64-linux-gnu/libavif.so.16" \
   "$BUILD_TMP/sevyn-browser:/usr/local/bin/sevyn-browser" \
@@ -1369,7 +1378,7 @@ python3 "$ROOT/image/copy-closure.py" \
 for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
     sevyn-statusd sevyn-status-client sevyn-gamepadd sevyn-gamed sevyn-loader sevyn-appd \
     sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
-    sevyn-audiod sevyn-videod; do
+    sevyn-audiod sevyn-videod sevyn-flash; do
   strip --strip-all "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
 done
 strip --strip-all "$STAGE/usr/share/sevyn/code-server/lib/node" 2>/dev/null || true

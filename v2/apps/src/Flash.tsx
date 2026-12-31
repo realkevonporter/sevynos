@@ -45,14 +45,16 @@ export function Flash() {
   const refresh = React.useCallback(() => {
     if (busy.current) return;
     runCliAsync("sevyn flash auto-status").then((r) => {
-    if (r.code !== 0) {
-      setPhase("error");
-      setMessage("Flash tool not available yet — update SevynOS, then reopen Flash.");
-      return;
-    }
-    const s = parseStatus(r.out);
-    setStatus(s);
-    setPhase(s.device ? "ready" : "waiting");
+      if (r.code !== 0) {
+        setPhase("error");
+        setMessage(
+          "Flash tool error (" + r.code + "): " + (r.out || "").trim().slice(0, 200),
+        );
+        return;
+      }
+      const s = parseStatus(r.out);
+      setStatus(s);
+      setPhase(s.device ? "ready" : "waiting");
     });
   }, []);
 
@@ -87,28 +89,42 @@ export function Flash() {
         setMessage(line.slice(6));
       }
     }).then((r) => {
-    busy.current = false;
-    if (r.code === 0) {
-      setPct(100);
-      setPhase("done");
-      setMessage(
-        verb === "auto-flash"
-          ? "Done — your phone is rebooting into SevynOS."
-          : "Done — stock firmware restored, phone rebooting.",
-      );
-    } else {
-      setPhase("error");
-      const err = r.out.match(/error: (.+)/);
-      setMessage(err ? err[1] : "Something failed. Phone unchanged or restorable — try again.");
-    }
+      busy.current = false;
+      if (r.code === 0) {
+        setPct(100);
+        setPhase("done");
+        setMessage(
+          verb === "auto-flash"
+            ? "Done — your phone is rebooting into SevynOS."
+            : "Done — stock firmware restored, phone rebooting.",
+        );
+      } else {
+        setPhase("error");
+        const err = r.out.match(/error: (.+)/);
+        setMessage(
+          err ? err[1] : "Something failed. Phone unchanged or restorable — try again.",
+        );
+      }
     });
   };
 
   const ready = phase === "ready" && status?.device;
   return (
-    <View style={{ flex: 1, backgroundColor: "#0b0f14", padding: 40, alignItems: "center", justifyContent: "center" }}>
-      <Text style={{ color: "#ffffff", fontSize: 34, fontWeight: "700" }}>Flash SevynOS</Text>
-      <Text style={{ color: "#9fb3c8", fontSize: 16, marginTop: 10, textAlign: "center" }}>
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: "#0b0f14",
+        padding: 40,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <Text style={{ color: "#ffffff", fontSize: 34, fontWeight: "700" }}>
+        Flash SevynOS
+      </Text>
+      <Text
+        style={{ color: "#9fb3c8", fontSize: 16, marginTop: 10, textAlign: "center" }}
+      >
         {phase === "waiting"
           ? "Plug your phone in Download Mode into this computer.\n(Phone off, hold Volume Up + Volume Down + Power, then short-press Volume Up.)"
           : status
@@ -119,14 +135,30 @@ export function Flash() {
       {phase === "working" ? (
         <View style={{ width: 420, marginTop: 36 }}>
           <View style={{ height: 12, borderRadius: 6, backgroundColor: "#1c2733" }}>
-            <View style={{ height: 12, borderRadius: 6, backgroundColor: "#2563eb", width: pct + "%" }} />
+            <View
+              style={{
+                height: 12,
+                borderRadius: 6,
+                backgroundColor: "#2563eb",
+                width: pct + "%",
+              }}
+            />
           </View>
-          <Text style={{ color: "#cfe3f5", fontSize: 15, marginTop: 14, textAlign: "center" }}>
+          <Text
+            style={{ color: "#cfe3f5", fontSize: 15, marginTop: 14, textAlign: "center" }}
+          >
             {message} {pct > 0 ? pct + "%" : ""}
           </Text>
         </View>
       ) : phase === "done" || phase === "error" ? (
-        <Text style={{ color: phase === "done" ? "#4ade80" : "#f87171", fontSize: 17, marginTop: 36, textAlign: "center" }}>
+        <Text
+          style={{
+            color: phase === "done" ? "#4ade80" : "#f87171",
+            fontSize: 17,
+            marginTop: 36,
+            textAlign: "center",
+          }}
+        >
           {message}
         </Text>
       ) : (
@@ -135,7 +167,9 @@ export function Flash() {
             onPress={() => ready && run("auto-flash")}
             style={{
               backgroundColor: ready ? "#2563eb" : "#334155",
-              borderRadius: 16, paddingVertical: 18, paddingHorizontal: 64,
+              borderRadius: 16,
+              paddingVertical: 18,
+              paddingHorizontal: 64,
             }}
           >
             <Text style={{ color: "#ffffff", fontSize: 20, fontWeight: "700" }}>
@@ -143,13 +177,26 @@ export function Flash() {
             </Text>
           </Pressable>
           {ready ? (
-            <Pressable onPress={() => run("auto-restore")} style={{ marginTop: 18, padding: 10 }}>
-              <Text style={{ color: "#9fb3c8", fontSize: 15 }}>Restore stock firmware instead</Text>
+            <Pressable
+              onPress={() => run("auto-restore")}
+              style={{ marginTop: 18, padding: 10 }}
+            >
+              <Text style={{ color: "#9fb3c8", fontSize: 15 }}>
+                Restore stock firmware instead
+              </Text>
             </Pressable>
           ) : null}
           {status ? (
-            <Text style={{ color: "#64748b", fontSize: 13, marginTop: 16, textAlign: "center" }}>
-              Stock restore ({status.stock}) is downloaded and verified before anything is written.
+            <Text
+              style={{
+                color: "#64748b",
+                fontSize: 13,
+                marginTop: 16,
+                textAlign: "center",
+              }}
+            >
+              Stock restore ({status.stock}) is downloaded and verified before anything is
+              written.
             </Text>
           ) : null}
         </View>

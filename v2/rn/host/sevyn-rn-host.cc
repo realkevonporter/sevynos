@@ -426,8 +426,14 @@ std::string runSevynStreaming(
   const bool isEmulatorStart =
       tokens.size() >= 3 && tokens[1] == "emulator" &&
       tokens[2] == "start";
+  // `sevyn flash auto-flash/auto-restore` downloads + verifies
+  // images then flashes over USB — minutes, far past 10 s; killing
+  // mid-flash is the worst outcome. 900 s like emulator install.
+  const bool isFlash = tokens.size() >= 3 && tokens[1] == "flash" &&
+                       (tokens[2] == "auto-flash" ||
+                        tokens[2] == "auto-restore");
   const int execTimeoutSec =
-      isEmulatorInstall
+      (isEmulatorInstall || isFlash)
           ? 900
           : (isInstall
                  ? 300
