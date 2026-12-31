@@ -15,6 +15,8 @@ const USBDEVFS_DISCONNECT: u64 = 0x0000_5516; // _IO('U',22)
 #[allow(dead_code)]
 const USBDEVFS_DISCONNECT_CLAIM: u64 = 0x8108_551b; // _IOR('U',27, disconnect_claim[264])
 const USBDEVFS_SETINTERFACE: u64 = 0x8008_5504; // _IOR('U',4, setinterface[8])
+const USBDEVFS_RESET: u64 = 0x0000_5514; // _IO('U',20)
+const USBDEVFS_CLEAR_HALT: u64 = 0x8004_5515; // _IOR('U',21, unsigned int)
 
 #[repr(C)]
 struct BulkTransfer { ep: u32, len: u32, timeout: u32, data: *mut u8 }
@@ -203,6 +205,60 @@ impl Transport for UsbDevice {
     fn read_bulk_timeout(&mut self, buf: &mut [u8], timeout_ms: u32)
         -> io::Result<usize> {
         self.bulk_timeout(self.ep_in, buf.as_mut_ptr(), buf.len(), timeout_ms)
+    }
+    fn reset_for_retry(&mut self) -> io::Result<()> {
+        // GF65/A02s 2026-12-31: ODIN bulk OUT write times out
+        // (ep 0x01 len 4, os error 110) after a prior session
+        // died mid-flash; the endpoint stays wedged across
+        // attempts. Heimdall forks reset the device before
+        // handshake for this exact bulk timeout. Reset, clear
+        // halt on both bulk endpoints, re-claim data interface
+        // (reset drops claims), alt-setting 0. Every step
+        // logged; only a failed re-claim is fatal here -- the
+        // retry ODIN is the real verdict.
+        let fd = self.file.as_raw_fd();
+        let mut log = Vec::new();
+        let rc = unsafe { ioctl(fd, USBDEVFS_RESET, 0u32) };
+        log.push(if rc < 0 { format!("reset failed ({})", io::Error::last_os_error()) }
+                 else { "reset ok".to_string() });
+        // Give the bootloader a moment to re-enumerate/settle.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for ep in [self.ep_out, self.ep_in] {
+            let e = ep as u32;
+            let rc = unsafe { ioctl(fd, USBDEVFS_CLEAR_HALT, &e as *const u32) };
+            log.push(if rc < 0 {
+                format!("clear-halt 0x{ep:02x} failed ({})", io::Error::last_os_error())
+            } else { format!("clear-halt 0x{ep:02x} ok") });
+        }
+        let iface = self.interface;
+        let claim = |fd: i32| unsafe {
+            ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface as *const u32) };
+        if claim(fd) < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc_ebusy()) {
+                unsafe { ioctl(fd, USBDEVFS_DISCONNECT, &iface as *const u32) };
+                if claim(fd) < 0 {
+                    let e2 = io::Error::last_os_error();
+                    println!("progress: USB {} ; re-claim failed ({e2})", log.join(", "));
+                    return Err(io::Error::new(e2.kind(), format!(
+                        "re-claim USB interface {iface} after reset: {e2}")));
+                }
+                log.push("re-claimed via detach+claim".to_string());
+            } else {
+                log.push(format!("re-claim note ({e}; claim may have survived reset)"));
+            }
+        } else {
+            log.push("re-claimed".to_string());
+        }
+        let mut si = SetInterface { interface: iface, altsetting: 0 };
+        let rc = unsafe { ioctl(fd, USBDEVFS_SETINTERFACE,
+                                &mut si as *mut SetInterface) };
+        log.push(if rc < 0 {
+            format!("alt-setting 0 failed ({})", io::Error::last_os_error())
+        } else { "alt-setting 0 set".to_string() });
+        println!("progress: USB {}", log.join(", "));
+        { use std::io::Write; let _ = std::io::stdout().flush(); }
+        Ok(())
     }
 }
 
