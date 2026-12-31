@@ -202,11 +202,21 @@ impl<T: Transport> Loke<T> {
                     buf[..part.len()].copy_from_slice(part);
                     self.t.write_bulk(&buf)?;
                 }
+                // Skip zero-length IN packets before the real ack
+                // (same terminators request() skips): GF65 first
+                // attempt 2026-12-31 likely died here with a false
+                // "bad part ack" after the part was accepted.
                 let mut buf = [0u8; 512];
-                let n = self.t.read_bulk(&mut buf)?;
+                let mut n = 0;
+                for _ in 0..4 {
+                    n = self.t.read_bulk(&mut buf)?;
+                    if n > 0 { break; }
+                }
                 if n < 8 || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != cmd::FLASH {
+                    let hex: String = buf[..n.min(16)].iter()
+                        .map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                     return Err(io::Error::new(io::ErrorKind::InvalidData,
-                        format!("bad part ack (sequence {seq_i} part {part_i})")));
+                        format!("bad part ack (sequence {seq_i} part {part_i}): {n} bytes [{hex}]")));
                 }
                 sent += part.len() as u64;
                 progress(sent, data.len() as u64);
@@ -234,22 +244,25 @@ pub struct MockDevice {
     pub pit: Vec<u8>,
     pub flashed: Vec<u8>,
     pub requests: Vec<(u32, u32, Vec<u32>)>,
-    pending: Vec<u8>,
+    pending: std::collections::VecDeque<Vec<u8>>,
     pit_part: usize,
+    pub zlp_before_part_ack: bool,
 }
 impl MockDevice {
-    pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), requests: Vec::new(), pending: Vec::new(), pit_part: 0 } }
+    pub fn new(pit: Vec<u8>) -> Self { Self { pit, flashed: Vec::new(), requests: Vec::new(),
+               pending: Default::default(), pit_part: 0,
+               zlp_before_part_ack: false } }
     fn respond(&mut self, cmd: u32, val: u32) {
         let mut r = Vec::new();
         r.extend_from_slice(&cmd.to_le_bytes());
         r.extend_from_slice(&val.to_le_bytes());
-        self.pending = r;
+        self.pending.push_back(r);
     }
 }
 impl Transport for MockDevice {
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.is_empty() { return Ok(()); } // ZLP terminator
-        if data == b"ODIN" { self.pending = b"LOKE".to_vec(); return Ok(()); }
+        if data == b"ODIN" { self.pending.push_back(b"LOKE".to_vec()); return Ok(()); }
         if data.len() == CTRL_LEN {
             let cmd = u32::from_le_bytes(data[0..4].try_into().unwrap());
             let sub = u32::from_le_bytes(data[4..8].try_into().unwrap());
@@ -265,7 +278,7 @@ impl Transport for MockDevice {
                 (cmd::PIT, pit_cmd::PART) => {
                     let start = self.pit_part * 512;
                     let end = (start + 512).min(self.pit.len());
-                    self.pending = self.pit[start..end].to_vec();
+                    self.pending.push_back(self.pit[start..end].to_vec());
                     self.pit_part += 1;
                 }
                 (cmd::PIT, _) => self.respond(cmd, 0),
@@ -277,13 +290,14 @@ impl Transport for MockDevice {
         }
         // file part
         self.flashed.extend_from_slice(data);
+        if self.zlp_before_part_ack { self.pending.push_back(Vec::new()); }
         self.respond(cmd::FLASH, 0);
         Ok(())
     }
     fn read_bulk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.pending.len().min(buf.len());
-        buf[..n].copy_from_slice(&self.pending[..n]);
-        self.pending.drain(..n);
+        let pkt = self.pending.pop_front().unwrap_or_default();
+        let n = pkt.len().min(buf.len());
+        buf[..n].copy_from_slice(&pkt[..n]);
         Ok(n)
     }
 }
@@ -299,7 +313,9 @@ mod tests {
             partition_name: "BOOT".into(), flash_filename: "boot.img".into(),
             fota_filename: String::new() };
         let pit_bytes = build_pit(&[entry]);
-        let mut dev = Loke::new(MockDevice::new(pit_bytes));
+        let mut mock = MockDevice::new(pit_bytes);
+        mock.zlp_before_part_ack = true; // regression: false bad part ack
+        let mut dev = Loke::new(mock);
         dev.handshake().unwrap();
         dev.begin_session().unwrap();
         let pit = parse_pit(&dev.download_pit().unwrap()).unwrap();
