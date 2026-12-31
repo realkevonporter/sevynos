@@ -668,13 +668,28 @@ export function Browser(): React.ReactElement {
     // every window. Restart it once; init respawns the on-disk
     // binary. The client's own-tab guard covers the gap either
     // way, so a failed restart degrades, never mirrors.
-    if (running && !(caps.includes("owner-tabs") && caps.includes("falcon-ua"))) {
-      Sevyn.log("BROWSER stale webd, restarting for owner-tabs/falcon-ua");
+    if (
+      running &&
+      !(
+        caps.includes("owner-tabs") &&
+        caps.includes("falcon-ua") &&
+        caps.includes("persistent-cookies")
+      )
+    ) {
+      Sevyn.log(
+        "BROWSER stale webd, restarting for owner-tabs/falcon-ua/persistent-cookies",
+      );
       await cli.restartDaemon().catch(() => {});
       for (let attempt = 0; attempt < 20; attempt++) {
         await new Promise((r) => setTimeout(r, 500));
         const st = await cli.status().catch(() => null);
-        if (st?.running && st.capabilities.includes("owner-tabs") && st.capabilities.includes("falcon-ua")) break;
+        if (
+          st?.running &&
+          st.capabilities.includes("owner-tabs") &&
+          st.capabilities.includes("falcon-ua") &&
+          st.capabilities.includes("persistent-cookies")
+        )
+          break;
       }
     }
     let devPreview = false;

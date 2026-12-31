@@ -286,7 +286,7 @@ export class MockWebd implements WebdClient {
       running: false,
       version: "mock",
       drm: "unavailable",
-      capabilities: ["owner-tabs", "falcon-ua"],
+      capabilities: ["owner-tabs", "falcon-ua", "persistent-cookies"],
     };
   }
   async restartDaemon() {}

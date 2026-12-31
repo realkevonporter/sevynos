@@ -15,6 +15,8 @@
  *    the first navigation; attempted tracker loads are counted via
  *    resource-load-started and reported per navigation;
  *  - third-party cookies blocked (cookie accept policy) + ITP on;
+ *  - non-private tabs: persistent per-owner profile with
+ *    SQLite cookie storage, so PWA/Falcon logins survive restarts;
  *  - private tabs: ephemeral network session, nothing persisted,
  *    no history/tracker events leave this process;
  *  - permission requests default to deny unless the supervisor's
@@ -66,6 +68,7 @@ typedef struct {
 typedef struct {
     char *id;
     bool is_private;
+    char *owner;        /* "browser" or pwa-* app id */
     char *state_dir;
     int width, height;
     double scale;
@@ -1563,6 +1566,7 @@ int tab_process_main(int argc, char **argv)
     t->height = 800;
     t->scale = 1;
     t->find_req = -1;
+    t->owner = strdup("browser");
     t->state_dir = strdup("/tmp/sevyn-webd-state");
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--private") == 0)
@@ -1574,6 +1578,9 @@ int tab_process_main(int argc, char **argv)
         else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
             free(t->state_dir);
             t->state_dir = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--owner") == 0 && i + 1 < argc) {
+            free(t->owner);
+            t->owner = strdup(argv[++i]);
         }
     }
     t->downloads = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
@@ -1582,9 +1589,9 @@ int tab_process_main(int argc, char **argv)
                                              g_free, NULL);
     fprintf(stderr,
             "sevyn-webd tab %s: starting pid %d uid %d gid %d "
-            "private=%d state-dir=%s drm=%s runtime=%s bus=%s\n",
+            "private=%d owner=%s state-dir=%s drm=%s runtime=%s bus=%s\n",
             t->id, (int)getpid(), (int)getuid(), (int)getgid(),
-            t->is_private, t->state_dir,
+            t->is_private, t->owner, t->state_dir,
             getenv("SEVYN_WEBD_DRM_DEVICE") ?: "(default)",
             getenv("XDG_RUNTIME_DIR") ?: "(unset)",
             getenv("DBUS_SESSION_BUS_ADDRESS") ? "set" : "(unset)");
@@ -1635,28 +1642,76 @@ int tab_process_main(int argc, char **argv)
      * (evdev-in-tab) fallback. See gamepad_wpe.h. */
     sevyn_gamepad_install(t->display);
 
-    /* Network session: private = ephemeral (memory only). Shared
-     * tabs use one profile directory. NOTE: each tab process has
-     * its own NetworkProcess over that directory — concurrent
-     * cookie/cache access across tabs needs GF65 validation
-     * (README, open questions). */
+    /* Network session: private = ephemeral (memory only).
+     * Non-private tabs get a persistent per-owner profile:
+     * Falcon ("browser") keeps the legacy profile/ + cache/ so
+     * existing localStorage/IndexedDB survives; each PWA gets
+     * profiles/<app-id>/ so its login cookies/storage persist
+     * across restarts without sharing with other apps (and
+     * without several NetworkProcesses contending on one
+     * cookies.sqlite). Owner was validated by the supervisor;
+     * re-validate here before using it as a path component. */
+    char *cookie_file = NULL;
     if (t->is_private) {
         t->session = webkit_network_session_new_ephemeral();
     } else {
-        char *data_dir = g_build_filename(t->state_dir, "profile", NULL);
-        char *cache_dir = g_build_filename(t->state_dir, "cache", NULL);
+        bool owner_ok = t->owner && *t->owner &&
+                        strlen(t->owner) <= 128;
+        for (const char *q = t->owner; owner_ok && *q; q++)
+            owner_ok = (*q >= 'a' && *q <= 'z') ||
+                       (*q >= '0' && *q <= '9') || *q == '-' ||
+                       *q == '.';
+        if (!owner_ok || strstr(t->owner, "..")) {
+            fprintf(stderr,
+                    "sevyn-webd tab %s: invalid owner %s\n",
+                    t->id, t->owner ? t->owner : "(null)");
+            fflush(stderr);
+            return 1;
+        }
+        char *data_dir, *cache_dir;
+        if (strcmp(t->owner, "browser") == 0) {
+            data_dir = g_build_filename(t->state_dir, "profile", NULL);
+            cache_dir = g_build_filename(t->state_dir, "cache", NULL);
+        } else {
+            char *owner_dir = g_build_filename(t->state_dir, "profiles",
+                                               t->owner, NULL);
+            data_dir = g_build_filename(owner_dir, "profile", NULL);
+            cache_dir = g_build_filename(owner_dir, "cache", NULL);
+            g_free(owner_dir);
+        }
         g_mkdir_with_parents(data_dir, 0700);
         g_mkdir_with_parents(cache_dir, 0700);
+        cookie_file = g_build_filename(data_dir, "cookies.sqlite", NULL);
         t->session = webkit_network_session_new(data_dir, cache_dir);
+        fprintf(stderr,
+                "sevyn-webd tab %s: persistent profile owner=%s "
+                "data=%s cookies=%s\n",
+                t->id, t->owner, data_dir, cookie_file);
+        fflush(stderr);
         g_free(data_dir);
         g_free(cache_dir);
     }
     webkit_network_session_set_itp_enabled(t->session, TRUE);
     WebKitCookieManager *cookies =
         webkit_network_session_get_cookie_manager(t->session);
-    if (cookies)
+    if (cookies) {
         webkit_cookie_manager_set_accept_policy(
             cookies, WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
+        /* THE login-persistence fix (GF65 2026-12-30): by
+         * default WebKit does NOT store cookies persistently —
+         * a profile directory alone keeps localStorage/IndexedDB
+         * but login cookies lived only in NetworkProcess memory
+         * and died on every app restart. Point the cookie
+         * manager at an SQLite file inside the owner profile.
+         * Private tabs stay ephemeral (cookie_file NULL).
+         * Session cookies (no expiry) are still never persisted,
+         * by WebKit design; persistent login cookies are. */
+        if (cookie_file)
+            webkit_cookie_manager_set_persistent_storage(
+                cookies, cookie_file,
+                WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    }
+    g_free(cookie_file);
     const char *proxy = getenv("https_proxy");
     if (proxy && *proxy) {
         WebKitNetworkProxySettings *settings =
