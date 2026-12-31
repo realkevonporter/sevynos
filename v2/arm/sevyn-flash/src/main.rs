@@ -29,7 +29,7 @@ fn open_device(args: &[String]) -> Result<usbfs::UsbDevice, String> {
     let dev = match arg(args, "--device") {
         Some(p) => usbfs::DownloadDevice {
             path: p, pid: 0, interface: 1, control_interface: Some(0),
-            ep_in: 0x81, ep_out: 0x01 },
+            ep_in: 0x81, ep_out: 0x01, tty: None },
         None => {
             let devs = usbfs::find_download_devices();
             match devs.len() {
@@ -43,7 +43,7 @@ fn open_device(args: &[String]) -> Result<usbfs::UsbDevice, String> {
     println!("progress: phone {} data interface {} control {:?} bulk in 0x{:02x} out 0x{:02x}",
              dev.path, dev.interface, dev.control_interface, dev.ep_in, dev.ep_out);
     usbfs::UsbDevice::open(&dev.path, dev.interface, dev.control_interface,
-                           dev.ep_in, dev.ep_out)
+                           dev.ep_in, dev.ep_out, dev.tty.as_deref())
         .map_err(|e| format!("{e} (permission? run as root / udev rule)"))
 }
 fn print_pit(p: &pit::Pit) {
