@@ -109,11 +109,18 @@ impl Drop for UsbDevice {
 impl Transport for UsbDevice {
     fn write_bulk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
-            // Zero-length packet: Loke expects an empty packet
-            // after each 1024-byte control packet (a multiple of
-            // the 512-byte bulk packet size) to end the transfer.
+            // Zero-length packet after each 1024-byte control
+            // packet. Heimdall-exact: 100 ms timeout, failure is
+            // a warning, never fatal -- many bootloaders (A02s
+            // MSM8953, GF65 2026-12-31) NAK the empty transfer
+            // while already processing the control packet, and
+            // the session ack still arrives. Our old 30 s fatal
+            // ZLP timed out begin-session (ep 0x01 len 0) after
+            // a successful ODIN/LOKE handshake.
             let mut dummy = 0u8;
-            self.bulk(self.ep_out, &mut dummy, 0)?;
+            if let Err(e) = self.bulk_timeout(self.ep_out, &mut dummy, 0, 100) {
+                println!("progress: empty bulk transfer failed ({e}); continuing");
+            }
             return Ok(());
         }
         let mut off = 0;

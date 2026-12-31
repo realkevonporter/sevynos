@@ -91,8 +91,14 @@ impl<T: Transport> Loke<T> {
         // Empty packet terminates the 1024-byte control packet
         // (exact multiple of the 512-byte bulk packet size).
         self.t.write_bulk(&[])?;
+        // Skip zero-length IN packets (empty-transfer terminators
+        // some bootloaders emit before the real ack).
         let mut buf = [0u8; 512];
-        let n = self.t.read_bulk(&mut buf)?;
+        let mut n = 0;
+        for _ in 0..4 {
+            n = self.t.read_bulk(&mut buf)?;
+            if n > 0 { break; }
+        }
         if n < 8 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short response")); }
         let rcmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let val = u32::from_le_bytes(buf[4..8].try_into().unwrap());
@@ -107,13 +113,14 @@ impl<T: Transport> Loke<T> {
         Ok(val)
     }
     pub fn begin_session(&mut self) -> io::Result<u32> {
-        // intData[0] = requested protocol version (catch-all);
-        // ack packs version in bits 16+ (e.g. 0x38000 = v3).
-        let ack = self.request(cmd::SESSION, session::BEGIN, &[0x7fff_ffff])?;
-        let version = ack >> 16;
-        if version >= 2 {
-            // Negotiate 1 MiB file parts; older protocol stays
-            // at the 128 KiB default part size.
+        // Heimdall-exact for this bootloader generation:
+        // 0x64/0x00 with intData all zero. (Newer Thor-style
+        // 0x7fffffff version catch-all is for newer units; the
+        // A02s MSM8953 Loke is Heimdall-era.) Ack nonzero means
+        // packet-size negotiation is supported -> 1 MiB parts;
+        // ack 0 keeps the 128 KiB default part size.
+        let ack = self.request(cmd::SESSION, session::BEGIN, &[])?;
+        if ack != 0 {
             self.request(cmd::SESSION, session::PACKET_SIZE,
                          &[PART_LEN as u32])?;
             self.part_len = PART_LEN;
@@ -286,6 +293,8 @@ mod tests {
         let seq: Vec<(u32, u32)> = dev.t.requests.iter()
             .map(|(c, s, _)| (*c, *s)).collect();
         assert_eq!(seq[0], (cmd::SESSION, session::BEGIN));
+        // Heimdall-exact begin: intData all zero.
+        assert_eq!(dev.t.requests[0].2[0], 0);
         assert_eq!(seq[1], (cmd::SESSION, session::PACKET_SIZE));
         assert!(seq.contains(&(cmd::PIT, pit_cmd::DOWNLOAD)));
         assert!(seq.contains(&(cmd::PIT, pit_cmd::PART)));
