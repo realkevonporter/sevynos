@@ -2731,12 +2731,54 @@ const {
   renderWindowedCells,
   separatorElement,
   headerElement,
+  footerElement,
   withStickyOverlay,
 } = require("./list-scroll.js");
 
+// Wave E helpers: renderScrollComponent, refreshing/onRefresh
+// synthesis, lazy VirtualizedList data.
+function listScrollElement(props, scroll, children) {
+  const scrollProps = listScrollViewProps(props, scroll);
+  if (!scrollProps.refreshControl && props && typeof props.onRefresh === "function")
+    scrollProps.refreshControl = React.createElement(RefreshControl, {
+      refreshing: !!props.refreshing,
+      onRefresh: props.onRefresh,
+      progressViewOffset: props.progressViewOffset,
+    });
+  const renderScroll = props && props.renderScrollComponent;
+  if (typeof renderScroll === "function") {
+    const el = renderScroll(Object.assign({}, scrollProps, { children }));
+    if (el && typeof el === "object" && el.type !== undefined) return el;
+  }
+  return React.createElement("ScrollView", scrollProps, children);
+}
+function lazyData(props) {
+  // VirtualizedList opaque data: holes array, items resolved only
+  // for rendered cells (renderItem wrapper), never materialized.
+  if (
+    props &&
+    typeof props.getItem === "function" &&
+    typeof props.getItemCount === "function"
+  ) {
+    const count = props.getItemCount(props.data);
+    return { data: new Array(count), lazy: true };
+  }
+  return { data: (props && props.data) || [], lazy: false };
+}
+
 function renderFlatList(props, ref) {
+  const lazy = !!(props && props.__sevynLazy);
   const data = (props && props.data) || [];
-  const renderItem = props && props.renderItem;
+  const baseRenderItem = props && props.renderItem;
+  const renderItem =
+    lazy && baseRenderItem
+      ? (info) =>
+          baseRenderItem(
+            Object.assign({}, info, {
+              item: props.getItem(props.__sevynRawData, info.index),
+            }),
+          )
+      : baseRenderItem;
   const keyExtractor =
     (props && props.keyExtractor) ||
     ((item, i) =>
@@ -2791,24 +2833,22 @@ function renderFlatList(props, ref) {
     scroll,
     cells,
     renderCell,
-    (cell) => separatorElement(props, scroll, cell),
+    (cell, next) => separatorElement(props, scroll, cell, next),
     "View",
     !!(props && props.horizontal),
   );
   const header = headerElement(props, scroll);
-  const footer = renderListComponentProp(props && props.ListFooterComponent);
+  const footer = footerElement(props);
   return withStickyOverlay(
     scroll,
-    React.createElement(
-      "ScrollView",
-      listScrollViewProps(props, scroll),
+    listScrollElement(props, scroll, [
       inverted ? footer : header,
       items,
       data.length === 0
         ? renderListComponentProp(props && props.ListEmptyComponent)
         : null,
       inverted ? header : footer,
-    ),
+    ]),
     renderCell,
     "View",
     !!(props && props.horizontal),
@@ -2822,7 +2862,8 @@ function renderSectionList(props, ref) {
   const renderItem = props && props.renderItem;
   const renderSectionHeader = props && props.renderSectionHeader;
   const renderSectionFooter = props && props.renderSectionFooter;
-  const { cells, keys, itemCount } = buildSectionCells(sections);
+  const inverted = !!(props && props.inverted);
+  const { cells, keys, itemCount } = buildSectionCells(sections, props);
   // Flat index across sections, for scrollToLocation.
   const flatIndexOf = (sectionIndex, itemIndex) => {
     let flat = 0;
@@ -2830,12 +2871,9 @@ function renderSectionList(props, ref) {
       flat += (sections[si] && sections[si].data && sections[si].data.length) || 0;
     return flat + itemIndex;
   };
-  // SectionList inverted is not rendered reversed (section
-  // header/footer order would need flipping too); strip it so
-  // the scroll semantics match what is on screen.
   const scroll = useListScroll(
     Object.assign({}, props, {
-      inverted: false,
+      inverted,
       data: sections,
       stickySectionHeadersEnabled:
         props && props.stickySectionHeadersEnabled != null
@@ -2887,38 +2925,44 @@ function renderSectionList(props, ref) {
       );
     }
     if (!renderItem) return React.createElement(React.Fragment, { key: cell.key });
-    return React.createElement(
-      React.Fragment,
-      { key: cell.key },
-      withItemLayout(
-        renderItem({
-          item: cell.item,
-          index: cell.index,
-          section: cell.section,
-          separators: scroll.separatorsFor(cell),
-        }),
-        scroll.itemLayoutHandler([cell.flatIndex], cell.key),
-      ),
+    const cellElement = withItemLayout(
+      renderItem({
+        item: cell.item,
+        index: cell.index,
+        section: cell.section,
+        separators: scroll.separatorsFor(cell),
+      }),
+      scroll.itemLayoutHandler([cell.flatIndex], cell.key),
     );
+    if (props && props.CellRendererComponent)
+      return React.createElement(
+        props.CellRendererComponent,
+        { key: cell.key, item: cell.item, index: cell.index, section: cell.section },
+        cellElement,
+      );
+    return React.createElement(React.Fragment, { key: cell.key }, cellElement);
   };
   const items = renderWindowedCells(
     scroll,
     cells,
     renderCell,
-    (cell) => (cell.kind === "item" ? separatorElement(props, scroll, cell) : null),
+    (cell, next) =>
+      cell.kind === "item" || cell.kind === "footer"
+        ? separatorElement(props, scroll, cell, next)
+        : null,
     "View",
     !!(props && props.horizontal),
   );
+  const header = headerElement(props, scroll);
+  const footer = footerElement(props);
   return withStickyOverlay(
     scroll,
-    React.createElement(
-      "ScrollView",
-      listScrollViewProps(props, scroll),
-      headerElement(props, scroll),
+    listScrollElement(props, scroll, [
+      inverted ? footer : header,
       items,
       itemCount === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
-      renderListComponentProp(props && props.ListFooterComponent),
-    ),
+      inverted ? header : footer,
+    ]),
     renderCell,
     "View",
     !!(props && props.horizontal),
@@ -2930,42 +2974,48 @@ Animated.SectionList = Animated.createAnimatedComponent(SectionList);
 // getItemCount/getItem when provided, else sections as-is.
 function renderVirtualizedSectionList(props, ref) {
   let sections = (props && props.sections) || [];
+  let renderItem = props && props.renderItem;
   if (
     props &&
     typeof props.getItem === "function" &&
     typeof props.getItemCount === "function"
   ) {
-    sections = sections.map((section) => {
-      const count = props.getItemCount(section.data);
-      const data = new Array(count);
-      for (let i = 0; i < count; i++) data[i] = props.getItem(section.data, i);
-      return Object.assign({}, section, { data });
-    });
+    // Lazy: holes per section, getItem only for rendered cells.
+    const raw = sections;
+    sections = sections.map((section) =>
+      Object.assign({}, section, { data: new Array(props.getItemCount(section.data)) }),
+    );
+    if (renderItem) {
+      const base = renderItem;
+      renderItem = (info) => {
+        const si = raw.indexOf(info.section);
+        const rawSection = si >= 0 ? raw[si] : info.section;
+        return base(
+          Object.assign({}, info, {
+            item: props.getItem(rawSection.data, info.index),
+            section: rawSection,
+          }),
+        );
+      };
+    }
   }
   return React.createElement(
     SectionList,
-    Object.assign({}, props, { sections, ref: ref || (props && props.ref) }),
+    Object.assign({}, props, { sections, renderItem, ref: ref || (props && props.ref) }),
   );
 }
 const VirtualizedSectionList = forwardRefCompat(renderVirtualizedSectionList);
 
 function renderVirtualizedList(props, ref) {
-  // VirtualizedList's data is opaque: getItemCount/getItem
-  // materialize it for the FlatList window engine.
-  let data = props && props.data;
-  if (
-    props &&
-    typeof props.getItem === "function" &&
-    typeof props.getItemCount === "function"
-  ) {
-    const count = props.getItemCount(data);
-    const materialized = new Array(count);
-    for (let i = 0; i < count; i++) materialized[i] = props.getItem(data, i);
-    data = materialized;
-  }
+  const { data, lazy } = lazyData(props);
   return React.createElement(
     FlatList,
-    Object.assign({}, props, { data, ref: ref || (props && props.ref) }),
+    Object.assign({}, props, {
+      data,
+      __sevynLazy: lazy,
+      __sevynRawData: props && props.data,
+      ref: ref || (props && props.ref),
+    }),
   );
 }
 const VirtualizedList = forwardRefCompat(renderVirtualizedList);

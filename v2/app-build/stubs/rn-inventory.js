@@ -276,7 +276,7 @@ const RN_EXPORTS = {
   SectionList: {
     status: "real",
     limits:
-      "section windowed engine, sticky headers default; JS sticky overlay jitter possible, no native recycling",
+      "section windowed engine, keyExtractor(item,index,section), inverted, CellRenderer, SectionSeparator, sticky default; JS sticky overlay jitter possible, no native recycling",
   },
   Settings: {
     status: "real",
@@ -381,11 +381,12 @@ const RN_EXPORTS = {
   VirtualizedList: {
     status: "real",
     limits:
-      "windowed engine separators/viewability pairs; materializes data via getItem, no native recycling",
+      "lazy getItem (rendered cells only), renderScrollComponent, separators trailing/highlight, denylist ScrollView forwarding; no native recycling",
   },
   VirtualizedSectionList: {
     status: "real",
-    limits: "section cell engine; JS sticky overlay, no native recycling",
+    limits:
+      "lazy section getItem, section cell engine; JS sticky overlay, no native recycling",
   },
   codegenNativeCommands: {
     status: "real",
@@ -839,13 +840,17 @@ const RN_PARITY = {
     "AssetRegistry",
     "DeviceEventEmitter",
     "Easing",
+    "FlatList",
     "EventEmitter",
     "NativeAppEventEmitter",
     "NativeModules",
     "StyleSheet",
+    "SectionList",
     "Switch",
     "TurboModuleRegistry",
     "VirtualViewMode",
+    "VirtualizedList",
+    "VirtualizedSectionList",
     "findNodeHandle",
     "processColor",
     "registerCallableModule",
