@@ -1068,6 +1068,7 @@ jobs:
           python3 v2/image/test-make-v2-feed.py
           python3 v2/image/check-boot-modules.py --self-test
           python3 v2/image/test-boot-init.py
+          python3 v2/image/test-grow-data.py
 
   # Dock margin + Tokrah pristine signing (2026-12-30): the dock
   # geometry test pins the 88px side margin at 33/40 tiles (the

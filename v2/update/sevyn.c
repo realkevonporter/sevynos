@@ -27750,7 +27750,6 @@ static int cmd_tokrah(int argc, char **argv)
 #define INST_APPLE_BOOT_TYPE "426F6F74-0000-11AA-AA11-00306543ECAC"
 #define INST_ESP_MB 2048
 #define INST_DATA_MIN_MB 1536
-#define INST_DATA_MAX_MB 8192
 #define INST_MIN_FREE_MB (INST_ESP_MB + INST_DATA_MIN_MB)
 /* Legacy sizes: replace mode falls back to these when the existing
  * SevynOS run is too small for the fresh-install sizes above. */
@@ -29719,8 +29718,7 @@ static int inst_compute_plan(inst_disk *d, const char *target,
      * text (2026-12-14 Mac fix): Linux cannot shrink an APFS
      * container, so the only shrink path is Disk Utility inside
      * macOS, freeing 16-32 GB and leaving it unallocated (the
-     * install itself uses ~10 GB: 2048 MiB ESP + up to 8192 MiB
-     * data). */
+     * data partition uses all of the space freed). */
     int has_apfs = 0;
     for (int i = 0; i < d->nparts; i++)
         if (strcmp(d->parts[i].type, INST_APFS_TYPE) == 0)
@@ -29854,10 +29852,11 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         plan->esp_start = inst_align_sectors(d);
         plan->esp_end = plan->esp_start + inst_mb_sectors(d, INST_ESP_MB) - 1;
         plan->data_start = plan->esp_end + 1;
-        unsigned long long data_max_end =
-            plan->data_start + inst_mb_sectors(d, INST_DATA_MAX_MB) - 1;
-        plan->data_end = data_max_end < d->last_usable ? data_max_end
-                                                       : d->last_usable;
+        /* Whole-disk: data takes every remaining usable sector.
+         * The old 8192 MiB cap stranded the rest of the drive
+         * unallocated (GF65 Monitor showed 8.4 GB on a full disk,
+         * 2027-01-01). */
+        plan->data_end = d->last_usable;
         if (inst_sectors_mb(d, plan->data_end - plan->data_start + 1) <
             INST_DATA_MIN_MB) {
             snprintf(err, errcap,
@@ -29890,10 +29889,9 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         plan->esp_start = d->free_start;
         plan->esp_end = plan->esp_start + inst_mb_sectors(d, INST_ESP_MB) - 1;
         plan->data_start = plan->esp_end + 1;
-        unsigned long long data_max_end =
-            plan->data_start + inst_mb_sectors(d, INST_DATA_MAX_MB) - 1;
-        plan->data_end = data_max_end < d->free_end ? data_max_end
-                                                    : d->free_end;
+        /* Free-space: data takes all of the unallocated run the
+         * user freed — no 8192 MiB cap (see whole-disk above). */
+        plan->data_end = d->free_end;
         if (inst_sectors_mb(d, plan->data_end - plan->data_start + 1) <
             INST_DATA_MIN_MB) {
             snprintf(err, errcap,
