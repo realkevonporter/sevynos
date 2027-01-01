@@ -459,6 +459,11 @@ const BAD_CASES = [
   ["unknown field refused", { ...HELLO_MANIFEST, signature: {} }],
   ["glyph too long", { ...HELLO_MANIFEST, glyph: "HELLO" }],
   ["singleInstance wrong type", { ...HELLO_MANIFEST, singleInstance: "yes" }],
+  ["window non-object", { ...HELLO_MANIFEST, window: "big" }],
+  ["window header wrong type", { ...HELLO_MANIFEST, window: { header: "no" } }],
+  ["window width out of range", { ...HELLO_MANIFEST, window: { width: 99, height: 800 } }],
+  ["window height fraction", { ...HELLO_MANIFEST, window: { width: 480, height: 800.5 } }],
+  ["window unknown field", { ...HELLO_MANIFEST, window: { header: false, frame: true } }],
 ];
 for (const [name, manifest] of BAD_CASES) {
   check("manifest rejected: " + name, () => {
@@ -530,6 +535,7 @@ function assertBundle(outPath, id, version, extraNames) {
 
 if (!HERMESC) {
   skip("full build: hello app", "no hermesc found");
+  skip("full build: window block rides into the bundle manifest", "no hermesc found");
   skip("full build: tic-tac-toe app", "no hermesc found");
   skip("full build: tic-tac-toe app from react-native imports", "no hermesc found");
   skip("full build: SafeAreaView + Button + stub set", "no hermesc found");
@@ -547,6 +553,18 @@ if (!HERMESC) {
     assertBundle(out, "hello", "1.0.0", ["assets/icon.txt"]);
     const zip = readZip(out);
     assert.equal(zip.readText("assets/icon.txt"), "Hello\n");
+  });
+  check("full build: window block rides into the bundle manifest", () => {
+    const dir = writeSrc(
+      "headerless",
+      { ...HELLO_MANIFEST, id: "headerless", window: { width: 900, height: 600, header: false } },
+      HELLO_ENTRY,
+    );
+    const out = path.join(TMP, "headerless.sevyn");
+    const r = runBuild(dir, ["--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    const manifest = assertBundle(out, "headerless", "1.0.0", []);
+    assert.deepEqual(manifest.window, { width: 900, height: 600, header: false });
   });
   check("full build: tic-tac-toe app", () => {
     const dir = writeSrc("tictactoe", TTT_MANIFEST, TTT_ENTRY);

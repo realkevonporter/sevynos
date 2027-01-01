@@ -46,6 +46,7 @@
     "description": "Falcon \u2014 open pages, search the web, manage tabs.",
     "sdk": 1
   },
+  "build": 18,
   "color": "#0ea5e9",
   "glyph": "F",
   "id": "browser",
@@ -55,5 +56,8 @@
   ],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "2.1.0"
+  "version": "2.2.0",
+  "window": {
+    "header": false
+  }
 }

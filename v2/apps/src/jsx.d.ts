@@ -387,12 +387,24 @@ declare global {
     // fails (no compositor is a false, never a throw).
     textInputActive(active: boolean): boolean;
     closeApp(): boolean;
+    // Window header: false only when the app opted out in its
+    // manifest ("window": {"header": false}) and the compositor
+    // honored it — the app then draws its own window controls
+    // (traffic lights) and drag area. True when the compositor
+    // draws the header (the default, and the fallback when the
+    // compositor refuses the opt-out).
+    windowHeader: boolean;
     // Window state (app windows only): minimize hides the window
     // (a dock click restores it through the focus path); maximize /
-    // unmaximize ask the compositor. Fullscreen entry is
-    // compositor-only after S1 (frame ▢ button or frame title-bar
-    // double-click); unfullscreenApp is the fullscreen EXIT, used
-    // by Esc and by the top-edge reveal's exit button. windowState
+    // unmaximize ask the compositor. Headered windows get these
+    // from the compositor frame; headerless windows drive them
+    // from their own controls. startWindowMove begins an
+    // interactive move grab — call it from a press handler on
+    // the app's drag area (it carries the last press serial).
+    // Fullscreen entry is compositor-only after S1 (frame ▢
+    // button or frame title-bar double-click); unfullscreenApp
+    // is the fullscreen EXIT, used by Esc and by the top-edge
+    // reveal's exit button. windowState
     // is the host's tracked state ("normal" | "maximized"); the
     // renderer subscribes via onWindowState and re-renders the
     // title bar when it changes. The event carries the full
@@ -404,6 +416,7 @@ declare global {
     minimizeApp(): boolean;
     maximizeApp(): boolean;
     unmaximizeApp(): boolean;
+    startWindowMove(): boolean;
     fullscreenApp(): boolean;
     unfullscreenApp(): boolean;
     windowState: string;

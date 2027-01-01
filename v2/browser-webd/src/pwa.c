@@ -438,6 +438,12 @@ int pwa_write_bundle(const PwaApp *app, const char *browser_hbc_path,
     json_obj_set(m, "system", json_new_bool(false));
     json_obj_set(m, "singleInstance", json_new_bool(true));
     json_obj_set(m, "renderer", json_new_str("fabric"));
+    /* Headerless like Falcon: the PWA window's slim title bar
+     * carries the traffic lights (Browser.tsx isPwaWindow), so
+     * the compositor header opts out the same way. */
+    Json *window = json_new_obj();
+    json_obj_set(window, "header", json_new_bool(false));
+    json_obj_set(m, "window", window);
     Json *perms = json_new_arr();
     json_arr_push(perms, json_new_str("cli.exec"));
     json_obj_set(m, "permissions", perms);

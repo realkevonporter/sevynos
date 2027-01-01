@@ -59,6 +59,16 @@ XDG_OUTPUT_XML="$PROTOCOLS_DIR/unstable/xdg-output/xdg-output-unstable-v1.xml"
   echo "error: missing $XDG_OUTPUT_XML (wayland-protocols unstable — the host needs xdg-output for HDMI P4)" >&2
   exit 1
 }
+# xdg-decoration (window-header opt-out: the host requests
+# client-side decorations for window.header=false apps) ships
+# in wayland-protocols unstable: fail loudly when it is
+# missing, so the host never silently builds without the
+# header opt-out.
+XDG_DECORATION_XML="$PROTOCOLS_DIR/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
+[ -f "$XDG_DECORATION_XML" ] || {
+  echo "error: missing $XDG_DECORATION_XML (wayland-protocols unstable — the host needs xdg-decoration for the window-header opt-out)" >&2
+  exit 1
+}
 wayland-scanner client-header \
   "$PROTOCOLS_DIR/stable/xdg-shell/xdg-shell.xml" \
   "$BUILD_TMP/xdg-shell-client-protocol.h"
@@ -71,6 +81,9 @@ wayland-scanner client-header \
 wayland-scanner client-header \
   "$XDG_OUTPUT_XML" \
   "$BUILD_TMP/xdg-output-unstable-v1-client-protocol.h"
+wayland-scanner client-header \
+  "$XDG_DECORATION_XML" \
+  "$BUILD_TMP/xdg-decoration-unstable-v1-client-protocol.h"
 wayland-scanner private-code \
   "$PROTOCOLS_DIR/stable/xdg-shell/xdg-shell.xml" \
   "$BUILD_TMP/xdg-shell-protocol.c"
@@ -83,6 +96,9 @@ wayland-scanner private-code \
 wayland-scanner private-code \
   "$XDG_OUTPUT_XML" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.c"
+wayland-scanner private-code \
+  "$XDG_DECORATION_XML" \
+  "$BUILD_TMP/xdg-decoration-unstable-v1-protocol.c"
 
 # wayland-scanner's private-code output is C: its `const struct
 # wl_interface` definitions have external linkage in C, but in C++
@@ -107,6 +123,10 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
   -I"$BUILD_TMP" \
   -o "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.c"
+gcc -O2 -c $(pkg-config --cflags wayland-client) \
+  -I"$BUILD_TMP" \
+  -o "$BUILD_TMP/xdg-decoration-unstable-v1-protocol.o" \
+  "$BUILD_TMP/xdg-decoration-unstable-v1-protocol.c"
 
 # The native browser: Wayland + Painter + CompositorBridge, driven by
 # the `sevyn browser` CLI. genesis-presenter.cc links as its no-EGL
@@ -128,6 +148,7 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
+  "$BUILD_TMP/xdg-decoration-unstable-v1-protocol.o" \
   $(pkg-config --libs wayland-client freetype2 libpng) -lpthread
 
 echo "browser built: $OUT"

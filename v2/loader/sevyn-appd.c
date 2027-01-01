@@ -44,6 +44,18 @@
  *     painted its first frame and is still the live one".
  *     Native apps never take the slot path (the loader refuses a
  *     native shell component at install).
+ *   - window header opt-out (manifest "window": {"header": false}):
+ *     the RN host argv gains --no-window-header, so the host asks
+ *     the compositor for client-side decorations and draws none —
+ *     the app owns its whole window. Absent/true keeps the
+ *     compositor-drawn header. Native apps do NOT get the flag
+ *     (a stock binary's argv is just binary + open path; an
+ *     unknown flag could break it), so a native app declaring
+ *     header:false launches with its header and appd logs that
+ *     the opt-out was ignored. A native binary missing at launch
+ *     falls back to the RN host and DOES get the flag. Shell
+ *     components are layer surfaces (no header to opt out of), so
+ *     the flag is not passed with --slot either.
  *
  * Single-instance is a per-app property (manifest/registry
  * singleInstance, default true): a single-instance app refuses a
@@ -1280,6 +1292,29 @@ static int manifest_window(const char *id, int *w, int *h)
     return ok;
 }
 
+/* Window-header opt-out from the bundle manifest ("window":
+ * {"header": false}). Returns 1 only when header is explicitly
+ * false; absent window/header, header:true, a non-object window,
+ * or a non-bool header all keep the compositor-drawn header (the
+ * loader refuses a malformed window block at install, but the
+ * check here stands on its own for a hand-edited manifest: only
+ * an explicit false removes the header). */
+static int manifest_no_window_header(const char *id)
+{
+    jval_t *root = read_manifest(id);
+    if (!root)
+        return 0;
+    int no_header = 0;
+    const jval_t *win = json_obj_get(root, "window");
+    if (win && win->type == J_OBJ) {
+        const jval_t *header = json_obj_get(win, "header");
+        if (header && header->type == J_BOOL && !header->boolean)
+            no_header = 1;
+    }
+    json_free(root);
+    return no_header;
+}
+
 /* PWA start URL from the bundle manifest ("pwa": {"startUrl": …},
  * Add to Dock). The loader validated https + scope at install;
  * appd re-validates the https shape here so a hand-edited manifest
@@ -1451,6 +1486,26 @@ static int launch_app(const char *id, const char *path, int *opened,
         else if (ready_path[0])
             unlink(ready_path);
     }
+    /* Window-header opt-out (manifest window.header=false): the
+     * RN host argv gains --no-window-header. Read before fork,
+     * like the window size. Native launches never get the flag
+     * (the stock binary's argv is binary + open path; an unknown
+     * flag could break it) and slot components are layer
+     * surfaces with no header to remove — both log the ignored
+     * opt-out instead of silently dropping it. A native binary
+     * missing at launch already fell back to the RN host above,
+     * so that launch DOES get the flag. */
+    int no_window_header = manifest_no_window_header(id);
+    if (no_window_header && use_native)
+        log_line("APPD %s declares window.header=false but is "
+                 "native; keeping its window header (native "
+                 "binaries do not take --no-window-header)",
+                 id);
+    else if (no_window_header && is_slot)
+        log_line("APPD %s declares window.header=false but is a "
+                 "shell component (layer surface, no window "
+                 "header); flag not passed",
+                 id);
     /* Per-app log tee: pipe the child's stdout/stderr through
      * appd to /data/logs/<id>.log + console (drain_app_log).
      * Best-effort: if the log dir/file or pipe cannot be created
@@ -1588,6 +1643,8 @@ static int launch_app(const char *id, const char *path, int *opened,
                 argv[ai++] = "--permissions";
                 argv[ai++] = perms;
             }
+            if (no_window_header && !is_slot)
+                argv[ai++] = "--no-window-header";
             if (is_slot) {
                 argv[ai++] = "--slot";
                 argv[ai++] = slot;
