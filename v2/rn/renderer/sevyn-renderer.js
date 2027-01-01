@@ -6810,8 +6810,73 @@ function getWindowStateSnapshot() {
   return windowStateSnapshot;
 }
 function subscribeWindowState(fn) {
+  installWindowStateChain();
   windowStateListeners.add(fn);
   return () => windowStateListeners.delete(fn);
+}
+// The host holds ONE onWindowState slot. The renderer needs it
+// for this store, but apps register their own handler too
+// (Falcon's fullscreen-exit sync) — a direct registration by
+// either side overwrites the other. In the Fabric/Metro bundle
+// render() never runs, so the store was never fed at all, and
+// Falcon's own registration would have overwritten it anyway:
+// the headerless traffic lights read a snapshot frozen at
+// launch, so green maximized once and could never restore
+// (Kevon GF65 2027-01-01). Chain instead, the onMenuPick
+// pattern: wrap Sevyn.onWindowState so later app registrations
+// are captured (last-wins, the host's single-slot semantics)
+// while the one host slot dispatches to the store first, then
+// the app handler. Installed from subscribeWindowState (first
+// render, before app effects register) and from render() boot.
+// An app that registered before either ran cannot be recovered
+// — the host slot's previous handler is not readable — so
+// subscribing early is the contract.
+let windowStateChainInstalled = false;
+let appWindowStateHandler = null;
+function installWindowStateChain() {
+  if (windowStateChainInstalled) return;
+  if (typeof Sevyn === "undefined" || typeof Sevyn.onWindowState !== "function")
+    return;
+  try {
+    const origFn = Sevyn.onWindowState;
+    const orig = origFn.bind(Sevyn);
+    const wrapper = (fn) => {
+      if (typeof fn === "function") appWindowStateHandler = fn;
+    };
+    Sevyn.onWindowState = wrapper;
+    if (Sevyn.onWindowState !== wrapper) {
+      // Host object not patchable: feed the store directly. An
+      // app registration can still overwrite it — logged, never
+      // silent.
+      Sevyn.log(
+        "window state chain unavailable: host Sevyn object is not patchable",
+      );
+      orig(handleWindowState);
+      windowStateChainInstalled = true;
+      return;
+    }
+    orig((ev) => {
+      handleWindowState(ev);
+      if (appWindowStateHandler) {
+        try {
+          appWindowStateHandler(ev);
+        } catch (e) {
+          Sevyn.log(
+            "app window state handler failed: " +
+              (e && e.message ? e.message : String(e)),
+          );
+        }
+      }
+    });
+    windowStateChainInstalled = true;
+  } catch (e) {
+    try {
+      Sevyn.log(
+        "window state chain install failed: " +
+          (e && e.message ? e.message : String(e)),
+      );
+    } catch {}
+  }
 }
 function handleWindowState(ev) {
   const maximized = !!(ev && ev.state === "maximized");
@@ -7404,7 +7469,7 @@ function render(element, options) {
   subscribeDragDrop(handleTextDragDrop);
   if (typeof Sevyn.onScroll === "function") Sevyn.onScroll(scrollAt);
   if (typeof Sevyn.onAppEvent === "function") Sevyn.onAppEvent(handleAppEvent);
-  if (typeof Sevyn.onWindowState === "function") Sevyn.onWindowState(handleWindowState);
+  installWindowStateChain();
   // M9 surface resize: the host resized the painters already; re-size
   // the root Yoga node and re-present at the new size. The event
   // carries the new size (Sevyn.width/height are updated too).

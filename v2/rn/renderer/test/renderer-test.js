@@ -1448,6 +1448,33 @@ check(
   },
 );
 
+check(
+  "window state: an app onWindowState registration does not starve the store",
+  () => {
+    // Falcon registers its own handler (fullscreen-exit sync)
+    // after subscribing. The host holds one slot; the chain must
+    // feed the store AND the app handler, or the headerless
+    // traffic lights read a frozen snapshot and green can
+    // maximize but never restore (Kevon GF65 2027-01-01).
+    const appEvents = [];
+    Sevyn.onWindowState((ev) => appEvents.push(ev.state));
+    Sevyn._handlers.windowState({
+      state: "maximized",
+      fullscreen: false,
+      active: true,
+    });
+    assert.equal(renderer.getWindowStateSnapshot().maximized, true);
+    assert.deepEqual(appEvents, ["maximized"]);
+    Sevyn._handlers.windowState({
+      state: "normal",
+      fullscreen: false,
+      active: true,
+    });
+    assert.equal(renderer.getWindowStateSnapshot().maximized, false);
+    assert.deepEqual(appEvents, ["maximized", "normal"]);
+  },
+);
+
 // Restore the shell tree for a clean end state.
 renderer.update(h(App));
 
