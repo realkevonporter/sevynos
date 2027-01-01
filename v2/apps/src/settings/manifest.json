@@ -105,9 +105,10 @@
   "permissions": [
     "cli.exec",
     "status.read",
-    "gamepad"
+    "gamepad",
+    "location"
   ],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "2.3.0"
+  "version": "2.4.0"
 }

@@ -218,16 +218,23 @@ const PRIVACY_TOGGLES: ToggleDef[] = [
     desc: "Share anonymous statistics about how you use SevynOS.",
   },
   {
-    key: "privacyLocationServices",
-    label: "Location Services",
-    desc: "Let apps ask to use your location.",
-  },
-  {
     key: "privacyPersonalizedSuggestions",
     label: "Personalized Suggestions",
     desc: "Let SevynOS suggest apps and content based on what you do.",
   },
 ];
+// Location Services (2027-01-01): the master switch for the real
+// sevyn-locationd service (GPS / manual / approximate IP). It
+// lives in its own Privacy card with live service status, the
+// current fix, and the manual-location controls — not buried in
+// Data & Suggestions, whose copy used to claim no location
+// service existed. Default OFF: the daemon refuses every fix
+// until this is on, and per-app grants below still apply.
+const LOCATION_TOGGLE: ToggleDef = {
+  key: "privacyLocationServices",
+  label: "Location Services",
+  desc: "Let apps with location permission use this device's location (GPS when available, otherwise approximate).",
+};
 const LANGUAGE_OPTIONS = [
   { label: "English", value: "en" },
   { label: "Espa\u00f1ol", value: "es" },
@@ -1753,6 +1760,103 @@ export function Settings(): React.ReactElement {
         "SETTINGS perm " + perm.appId + "." + perm.name + "=" + (next ? "1" : "0"),
       );
     }
+  }
+  // Location service state (sevyn-locationd via `sevyn location
+  // status` / `get --app settings`; Settings declares the
+  // location permission so it can show the current fix here).
+  // Status is read when the Privacy pane opens and on Refresh;
+  // the fix itself is only fetched on demand (an IP lookup can
+  // take seconds — async exec, never freeze the pane).
+  type LocationStatus = {
+    enabled?: boolean;
+    source?: string;
+    accuracy?: number;
+    hasFix?: boolean;
+    fixAgeMs?: number;
+    gps?: { present?: boolean; device?: string; fix?: boolean; satellites?: number };
+    manual?: boolean;
+    watchers?: number;
+    geofences?: number;
+    daemon?: boolean;
+  };
+  type LocationFix = {
+    latitude?: number;
+    longitude?: number;
+    accuracy?: number;
+    source?: string;
+    city?: string;
+    region?: string;
+    country?: string;
+    stale?: boolean;
+    error?: string;
+  };
+  const [locationStatus, setLocationStatus] =
+    React.useState<LocationStatus | null>(null);
+  const [locationFix, setLocationFix] = React.useState<LocationFix | null>(null);
+  const [locationMessage, setLocationMessage] = React.useState<string>("");
+  const [manualLat, setManualLat] = React.useState<string>("");
+  const [manualLon, setManualLon] = React.useState<string>("");
+  function refreshLocationStatus(): void {
+    try {
+      const { out } = runCli("sevyn location status");
+      const parsed = JSON.parse(out.trim().split("\n").pop() || "{}");
+      setLocationStatus(parsed);
+    } catch {
+      setLocationStatus({ enabled: false, source: "none", daemon: false });
+    }
+  }
+  async function refreshLocationFix(): Promise<void> {
+    setLocationMessage("Finding your location…");
+    const { code, out } = await runCliAsync("sevyn location get --app settings");
+    try {
+      const parsed = JSON.parse(out.trim().split("\n").pop() || "{}");
+      if (code === 0 && parsed.ok) {
+        setLocationFix(parsed);
+        setLocationMessage("");
+      } else {
+        setLocationFix(null);
+        setLocationMessage(
+          parsed.error || "Location unavailable right now. Nothing was fabricated.",
+        );
+      }
+    } catch {
+      setLocationFix(null);
+      setLocationMessage("Location unavailable right now. Nothing was fabricated.");
+    }
+    refreshLocationStatus();
+  }
+  function applyManualLocation(): void {
+    const lat = manualLat.trim();
+    const lon = manualLon.trim();
+    const latN = Number(lat);
+    const lonN = Number(lon);
+    if (
+      !lat || !lon || Number.isNaN(latN) || Number.isNaN(lonN) ||
+      latN < -90 || latN > 90 || lonN < -180 || lonN > 180
+    ) {
+      setLocationMessage("Enter a latitude between -90 and 90 and a longitude between -180 and 180.");
+      return;
+    }
+    const { code, out } = runCli("sevyn location set-manual " + lat + " " + lon);
+    if (code === 0) {
+      setLocationMessage("Manual location set. Apps will use it when no GPS fix is available.");
+      Sevyn.log("SETTINGS location manual set");
+    } else {
+      setLocationMessage(out.trim() || "Could not set the manual location.");
+    }
+    refreshLocationStatus();
+  }
+  function clearManualLocation(): void {
+    const { code, out } = runCli("sevyn location clear-manual");
+    if (code === 0) {
+      setManualLat("");
+      setManualLon("");
+      setLocationMessage("Manual location cleared.");
+      Sevyn.log("SETTINGS location manual cleared");
+    } else {
+      setLocationMessage(out.trim() || "Could not clear the manual location.");
+    }
+    refreshLocationStatus();
   }
   function setToggleSetting(key: string, next: boolean): void {
     const { code } = runCli("sevyn settings set " + key + " " + (next ? "1" : "0"));
@@ -3518,6 +3622,7 @@ export function Settings(): React.ReactElement {
     }
     if (next === "privacy") {
       refreshAppPerms();
+      refreshLocationStatus();
     }
   }
 
@@ -6608,7 +6713,7 @@ export function Settings(): React.ReactElement {
       <View>
         {paneTitle(
           "Privacy & Security",
-          "The passcode unlocks this device on the lock screen. App camera and microphone access is controlled below.",
+          "The passcode unlocks this device on the lock screen. Location, app camera, and microphone access are controlled below.",
         )}
         {card(
           <>
@@ -6736,6 +6841,155 @@ export function Settings(): React.ReactElement {
                 lineHeight: 19,
                 fontWeight: "bold",
                 color: palette.text,
+                marginBottom: 4,
+              }}
+            >
+              Location
+            </Text>
+            {toggleRow(LOCATION_TOGGLE, true)}
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 12,
+              }}
+            >
+              {locationStatus === null
+                ? "Checking the location service…"
+                : locationStatus.daemon === false
+                  ? "The location service is not running on this build yet — update SevynOS, then reopen Settings. No location is shared."
+                  : toggleSettings[LOCATION_TOGGLE.key] !== true
+                    ? "Off. Apps cannot get your location until you turn this on, and each app still needs its own permission below."
+                    : "On. " +
+                      (locationStatus.gps?.present
+                        ? locationStatus.gps.fix
+                          ? "GPS receiver connected with a fix" +
+                            (locationStatus.gps.satellites
+                              ? " (" + locationStatus.gps.satellites + " satellites)"
+                              : "") +
+                            "."
+                          : "GPS receiver connected, waiting for a fix — approximate location is used meanwhile."
+                        : "No GPS receiver on this device, so location is approximate (from your network connection).") +
+                      (locationStatus.manual
+                        ? " A manual location is set and is used when there is no GPS fix."
+                        : "")}
+            </Text>
+            {locationFix ? (
+              <Text
+                style={{
+                  fontSize: 14,
+                  lineHeight: 20,
+                  color: palette.text,
+                  marginTop: 12,
+                }}
+              >
+                {(locationFix.city
+                  ? locationFix.city +
+                    (locationFix.region ? ", " + locationFix.region : "") +
+                    " — "
+                  : "") +
+                  (locationFix.source === "gps"
+                    ? "GPS"
+                    : locationFix.source === "manual"
+                      ? "Set manually"
+                      : "Approximate (IP)") +
+                  (locationFix.accuracy
+                    ? " · ±" + Math.round(locationFix.accuracy) + " m"
+                    : "") +
+                  (locationFix.stale ? " · last known" : "")}
+              </Text>
+            ) : null}
+            {locationMessage ? (
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 18,
+                  color: palette.text2,
+                  marginTop: 8,
+                }}
+              >
+                {locationMessage}
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {primaryButton("Show My Location", () => {
+                void refreshLocationFix();
+              }, toggleSettings[LOCATION_TOGGLE.key] !== true)}
+              {secondaryButton("Refresh Status", () => refreshLocationStatus(), true)}
+            </View>
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 16,
+              }}
+            >
+              Manual location (optional): used when there is no GPS fix, for
+              example on a desktop. Leave blank to use approximate location.
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 4 }}>
+              <TextInput
+                value={manualLat}
+                onChangeText={setManualLat}
+                placeholder="Latitude, e.g. 41.7637"
+                placeholderTextColor={palette.text3}
+                accessibilityLabel="Manual latitude"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{
+                  flex: 1,
+                  height: 40,
+                  backgroundColor: palette.field,
+                  borderWidth: 1,
+                  borderColor: palette.fieldBorder,
+                  borderRadius: 10,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  marginTop: 10,
+                  marginRight: 12,
+                  fontSize: 14,
+                  color: palette.text,
+                }}
+              />
+              <TextInput
+                value={manualLon}
+                onChangeText={setManualLon}
+                placeholder="Longitude, e.g. -72.6851"
+                placeholderTextColor={palette.text3}
+                accessibilityLabel="Manual longitude"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{
+                  flex: 1,
+                  height: 40,
+                  backgroundColor: palette.field,
+                  borderWidth: 1,
+                  borderColor: palette.fieldBorder,
+                  borderRadius: 10,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  marginTop: 10,
+                  fontSize: 14,
+                  color: palette.text,
+                }}
+              />
+            </View>
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {secondaryButton("Set Manual Location", () => applyManualLocation())}
+              {secondaryButton("Clear Manual", () => clearManualLocation(), true)}
+            </View>
+          </>,
+        )}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
                 marginBottom: 12,
               }}
             >
@@ -6806,8 +7060,9 @@ export function Settings(): React.ReactElement {
               }}
             >
               These choices save immediately. SevynOS has no crash reporter, analytics
-              pipeline, location service, or suggestion engine yet — each one must honour
-              your choice here when it arrives.
+              pipeline, or suggestion engine yet — each one must honour your choice
+              here when it arrives. Location is separate, above: the location
+              service enforces that switch on every request.
             </Text>
           </>,
         )}

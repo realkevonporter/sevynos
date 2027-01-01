@@ -143,7 +143,7 @@ OVERRIDES = {
     # through the `settings.section` status key, so Settings reads
     # status — without status.read the host gates getStatus() /
     # onStatus and the key never arrives (Files already holds it).
-    "settings": {"permissions": ["cli.exec", "status.read", "gamepad"]},
+    "settings": {"permissions": ["cli.exec", "status.read", "gamepad", "location"]},
     # Files update (2026-12-27): metadata/sorting/preview/New Folder,
     # clipboard + history + Trash fixes. Was the indistinguishable
     # pristine default 1.0.0 build 0 — stamp it so refresh-pristine
@@ -553,8 +553,11 @@ def main():
             **OVERRIDES["settings"],
             "renderer": "fabric",
             # Controllers pane: catalog 2.2.0 build 10 -> 2.3.0/11.
-            "version": "2.3.0",
-            "build": 12,
+            # Location card (2027-01-01): 2.4.0 build 13, above
+            # the Store catalog 2.3.0/12 so refresh-pristine
+            # lands it; republishing stamps catalog == 2.4.0/13.
+            "version": "2.4.0",
+            "build": 13,
             "singleInstance": True,
         }
 

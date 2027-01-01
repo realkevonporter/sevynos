@@ -28,9 +28,11 @@ assert(manifest.id === "settings", "manifest id is settings");
 assert(manifest.renderer === "fabric", "manifest renderer is fabric");
 assert(manifest.singleInstance === true, "manifest singleInstance");
 assert(
-  JSON.stringify(manifest.permissions) === JSON.stringify(["cli.exec", "status.read"]),
-  "manifest permissions are cli.exec + status.read",
+  JSON.stringify(manifest.permissions) ===
+    JSON.stringify(["cli.exec", "status.read", "gamepad", "location"]),
+  "manifest permissions are cli.exec + status.read + gamepad + location",
 );
+assert(manifest.version === "2.4.0", "manifest version 2.4.0 (location card)");
 
 const index = read(path.join(dir, "index.tsx"));
 assert(
@@ -234,3 +236,22 @@ assert(
   settings.includes('"sevyn settings set " + key'),
   "toggle/choice writes go through sevyn settings set",
 );
+
+// Location card (2027-01-01): real sevyn-locationd status/fix/
+// manual controls in Privacy; the stale "no location service
+// yet" copy must never come back.
+for (const verb of [
+  '"sevyn location status"',
+  '"sevyn location get --app settings"',
+  '"sevyn location set-manual "',
+  '"sevyn location clear-manual"',
+]) {
+  assert(settings.includes(verb), "location verb " + verb);
+}
+assert(settings.includes('"Show My Location"'), "location show-my-location button");
+assert(settings.includes('"Set Manual Location"'), "location manual set button");
+assert(
+  !settings.includes("location service, or suggestion engine yet"),
+  "stale no-location-service copy gone",
+);
+console.log("settings fabric: location card ok");
