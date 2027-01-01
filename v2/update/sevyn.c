@@ -2432,9 +2432,20 @@ static int cmd_shell(int argc, char **argv)
         return cmd_shell_component(argc, argv);
     if (argc >= 3 && strcmp(argv[2], "dock-position") == 0) {
         if (argc == 3) {
-            char *v = settings_value_dup("dockPosition");
+            /* Report the EFFECTIVE position (explicit setting >
+             * enabled dock manifest preference > bottom), the same
+             * value appd anchors the dock at and `component status`
+             * prints. Reporting only the setting (default bottom)
+             * hid a manifest-preferred left/right dock from both
+             * Settings and the shell: they believed the dock was
+             * already at the bottom, so picking Bottom wrote the
+             * explicit value but no position change was ever
+             * detected and the dock never relaunched/moved. */
+            char *enabled = shell_component_get("dock");
+            char *v = dock_position_effective(enabled);
             printf("dockPosition=%s\n", v ? v : "bottom");
             free(v);
+            free(enabled);
             return 0;
         }
         if (argc != 4 || !valid_dock_position(argv[3])) {

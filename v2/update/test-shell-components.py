@@ -99,6 +99,32 @@ with tempfile.TemporaryDirectory() as td:
     run("settings", "set", "mode", "light")
     check("unrelated set leaves dockPosition unset",
           "dockPosition" not in (td / "settings.json").read_text())
+    # Regression (Kevon, 2027-01-01: "Bottom position doesn't
+    # work"): with no explicit setting, an enabled dock whose
+    # manifest prefers left is anchored left by appd, so the
+    # dock-position verb must report left — reporting the
+    # bottom default made Settings/shell believe the dock was
+    # already at the bottom, and picking Bottom then detected
+    # no change and never moved/relaunched the dock.
+    manifest_dir = td / "apps" / "left-dock"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps({"id": "left-dock", "dockPosition": "left"}))
+    run("shell", "component", "enable", "dock", "left-dock")
+    r = run("shell", "dock-position")
+    check("dock-position reports manifest preference",
+          r.stdout.strip() == "dockPosition=left", r.stdout)
+    r = run("shell", "dock-position", "bottom")
+    check("dock-position set bottom over manifest",
+          r.returncode == 0
+          and r.stdout.strip() == "dockPosition=bottom",
+          r.stdout + r.stderr)
+    r = run("shell", "dock-position")
+    check("explicit bottom wins over manifest preference",
+          r.stdout.strip() == "dockPosition=bottom", r.stdout)
+    r = run("shell", "component", "status", "dock")
+    check("status position agrees on bottom",
+          "position=bottom" in r.stdout, r.stdout)
     run("shell", "reset")
     r = run("shell", "dock-position")
     check("reset restores dockPosition=bottom",
