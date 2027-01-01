@@ -525,6 +525,113 @@ static const char *PROBE_JS =
     "pwaInstallable:!!document.querySelector('link[rel=\"manifest\"]')}));"
     "}catch(e){}})()";
 
+/* Passkey bridge: WPE WebKit has no WebAuthn, so Falcon injects
+ * this at document start (top frame only). It implements
+ * navigator.credentials.create/get for public-key credentials by
+ * parking the ceremony with the supervisor; the Browser app shows
+ * the consent prompt, the user enters the device passcode, and
+ * `sevyn passkey create|get` (the platform authenticator, ES256,
+ * attestation "none") produces the credential. Private keys never
+ * enter this process — only the finished assertion/attestation
+ * JSON comes back. Installed only when the engine has no native
+ * PublicKeyCredential, so a future WPE with real WebAuthn wins.
+ *
+ * Honest limits surfaced to the page: cross-platform (USB/NFC/BLE)
+ * authenticators are NotSupportedError (no libfido2 path on this
+ * device), conditional mediation is unavailable, extensions are
+ * not processed (getClientExtensionResults returns {}). */
+static const char *PASSKEY_BRIDGE_JS =
+    "(function(){"
+    "if(window.__sevynPasskeyBridge)return;"
+    "if(window.PublicKeyCredential&&navigator.credentials&&"
+    "navigator.credentials.create)return;"
+    "window.__sevynPasskeyBridge=true;"
+    "var pending={},seq=0;"
+    "function b64url(buf){var bytes=new Uint8Array(buf),bin='';"
+    "for(var i=0;i<bytes.length;i+=32768)"
+    "bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+32768));"
+    "return btoa(bin).replace(/\\+/g,'-').replace(/\\//g,'_')"
+    ".replace(/=+$/,'');}"
+    "function unb64url(s){s=s.replace(/-/g,'+').replace(/_/g,'/');"
+    "while(s.length%4)s+='=';var bin=atob(s),bytes=new Uint8Array(bin.length);"
+    "for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);"
+    "return bytes.buffer;}"
+    "function domError(name,message){"
+    "try{return new DOMException(message,name);}"
+    "catch(e){var err=new Error(message);err.name=name;return err;}}"
+    "window.__sevynPasskeyResolve=function(id,result){"
+    "var entry=pending[id];if(!entry)return;delete pending[id];"
+    "clearTimeout(entry.timer);"
+    "if(!result||result.error){"
+    "entry.reject(domError((result&&result.name)||'NotAllowedError',"
+    "(result&&result.error)||'passkey ceremony failed'));return;}"
+    "var response={clientDataJSON:unb64url(result.response.clientDataJSON)};"
+    "if(result.response.attestationObject){"
+    "response.attestationObject=unb64url(result.response.attestationObject);"
+    "response.getTransports=function(){return['internal'];};}"
+    "if(result.response.authenticatorData){"
+    "response.authenticatorData=unb64url(result.response.authenticatorData);"
+    "response.signature=unb64url(result.response.signature);"
+    "response.userHandle=result.response.userHandle?"
+    "unb64url(result.response.userHandle):null;}"
+    "entry.resolve({id:result.id,rawId:unb64url(result.rawId),"
+    "type:'public-key',authenticatorAttachment:'platform',"
+    "response:response,getClientExtensionResults:function(){return{};}});};"
+    "function ceremony(kind,options){"
+    "return new Promise(function(resolve,reject){"
+    "var pk=options&&options.publicKey;"
+    "if(!pk){reject(domError('TypeError',"
+    "'only public-key credentials are supported'));return;}"
+    "if(options.mediation==='conditional'){"
+    "reject(domError('NotSupportedError',"
+    "'conditional mediation is not available on SevynOS'));return;}"
+    "var request={origin:location.origin,"
+    "rpId:(pk.rp&&pk.rp.id)||location.hostname,"
+    "challenge:b64url(pk.challenge)};"
+    "if(kind==='create'){"
+    "var sel=pk.authenticatorSelection||{};"
+    "if(sel.authenticatorAttachment==='cross-platform'){"
+    "reject(domError('NotSupportedError',"
+    "'USB security keys are not supported on this device'));return;}"
+    "request.rpName=(pk.rp&&pk.rp.name)||'';"
+    "request.userId=b64url(pk.user.id);"
+    "request.userName=pk.user.name||'';"
+    "request.userDisplayName=pk.user.displayName||'';"
+    "request.excludeCredentials=(pk.excludeCredentials||[])"
+    ".map(function(c){return b64url(c.id);});"
+    "request.algorithms=(pk.pubKeyCredParams||[])"
+    ".map(function(p){return p.alg;});"
+    "}else{"
+    "request.allowCredentials=(pk.allowCredentials||[])"
+    ".map(function(c){return b64url(c.id);});}"
+    "var id='pk-'+Date.now()+'-'+(++seq)+'-'"
+    "+Math.floor(Math.random()*1e9);"
+    "var timeout=pk.timeout||60000;"
+    "pending[id]={resolve:resolve,reject:reject,timer:setTimeout("
+    "function(){delete pending[id];"
+    "try{window.webkit.messageHandlers.sevyn.postMessage("
+    "JSON.stringify({passkeyCancel:id}));}catch(e){}"
+    "reject(domError('NotAllowedError','passkey ceremony timed out'));},"
+    "timeout)};"
+    "window.webkit.messageHandlers.sevyn.postMessage(JSON.stringify("
+    "{passkey:true,id:id,kind:kind,request:request}));"
+    "});}"
+    "function PublicKeyCredential(){}"
+    "PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable="
+    "function(){return Promise.resolve(true);};"
+    "PublicKeyCredential.isConditionalMediationAvailable="
+    "function(){return Promise.resolve(false);};"
+    "window.PublicKeyCredential=PublicKeyCredential;"
+    "var credentials={"
+    "create:function(options){return ceremony('create',options);},"
+    "get:function(options){return ceremony('get',options);},"
+    "preventSilentAccess:function(){return Promise.resolve();},"
+    "store:function(){return Promise.resolve();}};"
+    "try{Object.defineProperty(navigator,'credentials',"
+    "{value:credentials,configurable:true});}"
+    "catch(e){navigator.credentials=credentials;}"
+    "})()";
+
 static void eval_js(const char *script)
 {
     webkit_web_view_evaluate_javascript(g_tab->view, script, -1, NULL, NULL,
@@ -543,7 +650,29 @@ static void on_script_message(WebKitUserContentManager *manager, JSCValue *value
     g_free(text);
     if (!msg)
         return;
-    if (json_obj_get_bool(msg, "probe", false)) {
+    if (json_obj_get_bool(msg, "passkey", false)) {
+        /* WebAuthn ceremony from the injected bridge: forward to
+         * the supervisor, which parks it for the Browser app's
+         * consent prompt (and checks the claimed origin against
+         * this tab's real URL — the page can post here directly). */
+        Json *fwd = json_new_obj();
+        json_obj_set(fwd, "type", json_new_str("passkey-request"));
+        json_obj_set(fwd, "id",
+                     json_new_str(json_obj_get_str(msg, "id", "")));
+        json_obj_set(fwd, "kind",
+                     json_new_str(json_obj_get_str(msg, "kind", "")));
+        Json *request = json_obj_get(msg, "request");
+        json_obj_set(fwd, "request",
+                     request ? json_clone(request) : json_new_obj());
+        send_msg(fwd);
+    } else if (json_obj_get_str(msg, "passkeyCancel", NULL)) {
+        Json *fwd = json_new_obj();
+        json_obj_set(fwd, "type", json_new_str("passkey-cancel"));
+        json_obj_set(fwd, "id",
+                     json_new_str(json_obj_get_str(msg, "passkeyCancel",
+                                                   "")));
+        send_msg(fwd);
+    } else if (json_obj_get_bool(msg, "probe", false)) {
         g_reader_available = json_obj_get_bool(msg, "readerAvailable", false);
         g_pwa_installable = json_obj_get_bool(msg, "pwaInstallable", false);
         push_state(true);
@@ -1503,6 +1632,28 @@ static void handle_command(Json *cmd)
          * state (and YouTube's controls) agree. */
         eval_js("if(document.fullscreenElement)"
                 "document.exitFullscreen().catch(function(){});");
+    } else if (strcmp(name, "passkey-resolve") == 0) {
+        /* Consent prompt answered: hand the credential (or error)
+         * JSON to the bridge promise in the page. The id is
+         * bridge-generated (pk-<ts>-<seq>-<rand>); still, only
+         * pass it through when it is plain [A-Za-z0-9-]. */
+        const char *id = json_obj_get_str(cmd, "id", "");
+        Json *result = json_obj_get(cmd, "result");
+        bool id_ok = *id != '\0';
+        for (const char *q = id; *q; q++)
+            id_ok = id_ok && ((*q >= 'a' && *q <= 'z') ||
+                              (*q >= 'A' && *q <= 'Z') ||
+                              (*q >= '0' && *q <= '9') || *q == '-');
+        if (id_ok && result) {
+            char *result_json = json_stringify(result);
+            char *script = g_strdup_printf(
+                "window.__sevynPasskeyResolve&&"
+                "window.__sevynPasskeyResolve(\"%s\",%s)",
+                id, result_json);
+            eval_js(script);
+            g_free(script);
+            free(result_json);
+        }
     } else if (strcmp(name, "pwa-manifest") == 0) {
         char *script = g_strdup_printf(
             PWA_JS, req,
@@ -1728,6 +1879,15 @@ int tab_process_main(int argc, char **argv)
         t->content_manager, "sevyn", NULL);
     g_signal_connect(t->content_manager, "script-message-received::sevyn",
                      G_CALLBACK(on_script_message), NULL);
+    /* Passkey bridge (navigator.credentials): document start, top
+     * frame only — WebAuthn ceremonies are top-level, and a
+     * cross-origin iframe must not mint assertions for the page. */
+    WebKitUserScript *passkey_script = webkit_user_script_new(
+        PASSKEY_BRIDGE_JS, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(t->content_manager,
+                                           passkey_script);
+    webkit_user_script_unref(passkey_script);
 
     t->view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
                            "display", t->display,

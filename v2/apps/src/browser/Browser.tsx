@@ -13,6 +13,7 @@
 // pill, Start Page (Favorites / Reading List / Privacy Report),
 // Reader (A−/A+), Privacy Report, private tabs, PWA Add to Dock,
 // file-upload picker (webd file-chooser, also in PWA windows),
+// passkey consent prompt (WebAuthn via webd + `sevyn passkey`),
 // extensions panel (per-site grants), downloads, find-in-page, zoom,
 // history. Privacy copy is plain and daemon-backed: tracker blocking
 // on, no third-party cookies, private tabs leave nothing behind, no
@@ -41,6 +42,7 @@ import type {
   FileChooserRequest,
   HistoryEntry,
   PageContent,
+  PasskeyRequest,
   PwaManifest,
   ReaderArticle,
   ReadingItem,
@@ -561,6 +563,258 @@ function FileChooserSheet(props: {
   );
 }
 
+// --- Passkey consent -------------------------------------------------
+//
+// A page's navigator.credentials.create/get parks in webd as a
+// PasskeyRequest; this sheet is the consent prompt + user
+// verification. Nothing is signed until the user enters the device
+// passcode and taps Continue: the ceremony runs in `sevyn passkey
+// create|get` (the platform authenticator — ES256, attestation
+// "none", key encrypted under the passcode), never in the tab.
+// Cancel answers the page NotAllowedError, which is what a
+// dismissed passkey prompt means everywhere. A wrong passcode
+// keeps the sheet up for another try and tells the page nothing.
+// USB security keys are not supported on this device — stated in
+// the sheet, not discovered mid-sign-in.
+
+// base64url of a UTF-8 string, no btoa dependency (Hermes).
+function b64urlUtf8(text: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.codePointAt(i) ?? 0;
+    if (cp > 0xffff) i++;
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000)
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+  }
+  const tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const v =
+      (bytes[i] << 16) |
+      ((bytes[i + 1] ?? 0) << 8) |
+      (bytes[i + 2] ?? 0);
+    out += tbl[(v >> 18) & 63] + tbl[(v >> 12) & 63];
+    if (i + 1 < bytes.length) out += tbl[(v >> 6) & 63];
+    if (i + 2 < bytes.length) out += tbl[v & 63];
+  }
+  return out;
+}
+
+function PasskeySheet(props: {
+  request: PasskeyRequest;
+  p: Palette;
+  onResolve: (resultJson: string) => Promise<void>;
+}): React.ReactElement {
+  const { request, p } = props;
+  const [passcode, setPasscode] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const host = hostOf(request.request.origin) || request.request.rpId;
+  const site =
+    request.request.rpName && request.request.rpName !== host
+      ? request.request.rpName + " (" + host + ")"
+      : host;
+  const creating = request.kind === "create";
+  const account =
+    request.request.userDisplayName || request.request.userName || null;
+
+  async function cancel(): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await props.onResolve(
+        JSON.stringify({
+          error: "cancelled by user",
+          name: "NotAllowedError",
+        }),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  }
+
+  async function confirm(): Promise<void> {
+    if (busy || passcode.length !== 6) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const raw = await Sevyn.execAsync(
+        "sevyn passkey " +
+          request.kind +
+          " " +
+          quoteArg(passcode) +
+          " " +
+          quoteArg(b64urlUtf8(JSON.stringify(request.request))),
+      );
+      setPasscode("");
+      const nl = raw.indexOf("\n");
+      const code = nl < 0 ? -1 : parseInt(raw.slice(0, nl), 10);
+      const out = (nl < 0 ? raw : raw.slice(nl + 1)).trim();
+      let parsed: { error?: string; name?: string } | null = null;
+      try {
+        parsed = JSON.parse(out) as { error?: string; name?: string };
+      } catch {
+        parsed = null;
+      }
+      if (code === 0 && parsed && !parsed.error) {
+        Sevyn.log("BROWSER passkey " + request.kind + " " + host + " ok");
+        await props.onResolve(out);
+        return;
+      }
+      const reason =
+        parsed?.error || out || "passkey ceremony failed (" + code + ")";
+      Sevyn.log(
+        "BROWSER passkey " + request.kind + " " + host + " failed: " + reason,
+      );
+      if (parsed?.name === "NotAllowedError" && /passcode/i.test(reason)) {
+        // Wrong passcode: keep the sheet up, page hears nothing yet.
+        setError("Incorrect passcode. Try again.");
+        setBusy(false);
+        return;
+      }
+      // Any other failure is the ceremony's real answer — hand it
+      // to the page as the DOMException it names.
+      await props.onResolve(
+        parsed && parsed.error
+          ? out
+          : JSON.stringify({ error: reason, name: "UnknownError" }),
+      );
+    } catch (e) {
+      setPasscode("");
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        backgroundColor: "rgba(0,0,0,0.45)",
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <View
+        style={{
+          width: 440,
+          backgroundColor: p.card,
+          borderColor: p.border,
+          borderWidth: 1,
+          borderRadius: 16,
+          padding: 22,
+        }}
+      >
+        <Text style={{ fontSize: 19, fontWeight: "700", color: p.textPrimary }}>
+          {creating ? "Create a passkey for " : "Sign in to "}
+          {site}
+          {creating ? "?" : " with your passkey?"}
+        </Text>
+        <Text
+          style={{
+            fontSize: 14,
+            color: p.textSecondary,
+            marginTop: 8,
+            lineHeight: 20,
+          }}
+        >
+          {creating
+            ? "The passkey is created on this device" +
+              (account ? " for " + account : "") +
+              " and never leaves it. " +
+              host +
+              " gets a public key it can use to recognize you — no " +
+              "password to type or leak."
+            : host +
+              " is asking this device to prove it's you. Nothing " +
+              "is sent until you enter your passcode."}{" "}
+          USB security keys aren&apos;t supported on this device.
+        </Text>
+        <Text
+          style={{ fontSize: 13, color: p.textMuted, marginTop: 16 }}
+        >
+          Device passcode
+        </Text>
+        <TextInput
+          value={passcode}
+          onChangeText={(t) => setPasscode(t.replace(/[^0-9]/g, "").slice(0, 6))}
+          secureTextEntry
+          placeholder="6 digits"
+          placeholderTextColor={p.textMuted}
+          style={{
+            fontSize: 17,
+            color: p.textPrimary,
+            backgroundColor: p.hover,
+            borderColor: p.border,
+            borderWidth: 1,
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            marginTop: 6,
+          }}
+        />
+        {error ? (
+          <Text
+            style={{
+              fontSize: 13,
+              color: "#e5484d",
+              marginTop: 12,
+              lineHeight: 18,
+            }}
+          >
+            {error}
+          </Text>
+        ) : null}
+        <View
+          style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 18 }}
+        >
+          <Pressable
+            disabled={busy}
+            onPress={() => void cancel()}
+            style={{
+              paddingHorizontal: 16,
+              paddingVertical: 9,
+              borderRadius: 9,
+              marginRight: 8,
+            }}
+          >
+            <Text style={{ fontSize: 14, color: p.textSecondary }}>Cancel</Text>
+          </Pressable>
+          <Pressable
+            disabled={busy || passcode.length !== 6}
+            onPress={() => void confirm()}
+            style={{
+              paddingHorizontal: 16,
+              paddingVertical: 9,
+              borderRadius: 9,
+              backgroundColor: p.accent,
+              opacity: busy || passcode.length !== 6 ? 0.6 : 1,
+            }}
+          >
+            <Text style={{ fontSize: 14, fontWeight: "600", color: p.onAccent }}>
+              {busy ? "Working…" : creating ? "Create passkey" : "Sign in"}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    </View>
+  );
+}
+
 export function Browser(): React.ReactElement {
   const [mode] = React.useState<"light" | "dark">(readMode);
   const p: Palette = paletteFor(mode);
@@ -582,6 +836,7 @@ export function Browser(): React.ReactElement {
   const [extensions, setExtensions] = React.useState<Extension[]>([]);
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
   const [choosers, setChoosers] = React.useState<FileChooserRequest[]>([]);
+  const [passkeys, setPasskeys] = React.useState<PasskeyRequest[]>([]);
   const [pwa, setPwa] = React.useState<PwaManifest | null>(null);
   const [pwaBusy, setPwaBusy] = React.useState(false);
   const [pwaError, setPwaError] = React.useState<string | null>(null);
@@ -689,11 +944,12 @@ export function Browser(): React.ReactElement {
       !(
         caps.includes("owner-tabs") &&
         caps.includes("falcon-ua") &&
-        caps.includes("persistent-cookies")
+        caps.includes("persistent-cookies") &&
+        caps.includes("passkey-webauthn")
       )
     ) {
       Sevyn.log(
-        "BROWSER stale webd, restarting for owner-tabs/falcon-ua/persistent-cookies",
+        "BROWSER stale webd, restarting for owner-tabs/falcon-ua/persistent-cookies/passkey-webauthn",
       );
       await cli.restartDaemon().catch(() => {});
       for (let attempt = 0; attempt < 20; attempt++) {
@@ -751,11 +1007,13 @@ export function Browser(): React.ReactElement {
     inFlight: boolean;
     lastJson: string;
     chooserJson: string;
+    passkeyJson: string;
     hadTabs: boolean;
   }>({
     inFlight: false,
     lastJson: "",
     chooserJson: "",
+    passkeyJson: "",
     hadTabs: false,
   });
   React.useEffect(() => {
@@ -776,6 +1034,8 @@ export function Browser(): React.ReactElement {
           st.lastJson = "";
           st.chooserJson = "[]";
           setChoosers([]);
+          st.passkeyJson = "[]";
+          setPasskeys([]);
           const fresh = await client().openTab("sevyn://start");
           await syncTabs(client(), fresh.id);
           return;
@@ -799,6 +1059,15 @@ export function Browser(): React.ReactElement {
           if (chooserJson !== st.chooserJson) {
             st.chooserJson = chooserJson;
             setChoosers(pending);
+          }
+          // Passkey ceremonies piggyback the same way: a page
+          // calling navigator.credentials parks in webd until
+          // the consent sheet answers it.
+          const ceremonies = await client().passkeyRequests();
+          const passkeyJson = JSON.stringify(ceremonies);
+          if (passkeyJson !== st.passkeyJson) {
+            st.passkeyJson = passkeyJson;
+            setPasskeys(ceremonies);
           }
         }
       } catch {
@@ -1056,6 +1325,17 @@ export function Browser(): React.ReactElement {
         " " +
         (paths.length === 0 ? "cancelled" : paths.length + " file(s)"),
     );
+  }
+
+  // Answer the head passkey ceremony with the credential JSON
+  // (or an {error,name} object). Throws on failure so the sheet
+  // stays up with the real reason.
+  async function resolvePasskey(resultJson: string): Promise<void> {
+    const request = passkeys[0];
+    if (!request) return;
+    const remaining = await client().resolvePasskey(request.id, resultJson);
+    pollStateRef.current.passkeyJson = JSON.stringify(remaining);
+    setPasskeys(remaining);
   }
 
   function share() {
@@ -1786,11 +2066,23 @@ export function Browser(): React.ReactElement {
     />
   ) : null;
 
+  // Same keying for passkey ceremonies: one consent prompt at a
+  // time, fresh passcode field per request.
+  const passkeySheet = passkeys[0] ? (
+    <PasskeySheet
+      key={passkeys[0].id}
+      request={passkeys[0]}
+      p={p}
+      onResolve={resolvePasskey}
+    />
+  ) : null;
+
   if (pageFullscreen) {
     return (
       <View style={{ flex: 1, backgroundColor: "#000000" }}>
         {pageSurface}
         {chooserSheet}
+        {passkeySheet}
       </View>
     );
   }
@@ -1852,6 +2144,7 @@ export function Browser(): React.ReactElement {
           </View>
         ) : null}
         {chooserSheet}
+        {passkeySheet}
       </View>
     );
   }
@@ -2392,6 +2685,7 @@ export function Browser(): React.ReactElement {
         </View>
       ) : null}
       {chooserSheet}
+        {passkeySheet}
     </View>
   );
 }

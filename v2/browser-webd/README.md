@@ -62,7 +62,12 @@ through appd (`sevyn app install`), which owns the registry and
 EVENT INSTALLED; webd never writes the registry. Private tabs
 refuse. Re-adding the same scope replaces the same app id),
 `pwa-catalog` / `pwa-catalog-install <key>` (curated major-app
-catalog, below), `file-chooser` / `file-chooser-resolve` (upload
+catalog, below), `passkey-requests` / `passkey-resolve` (WebAuthn
+ceremonies from the injected `navigator.credentials` bridge, parked
+for the Browser consent prompt; the supervisor checks the claimed
+origin against the tab's real URL and refuses private tabs — keys
+live in `sevyn passkey`, never here), `file-chooser` /
+`file-chooser-resolve` (upload
 picker, below), `permission`, `share`. Honest stubs, by design:
 - `extensions` → `[]`; `extension …` → `no-such-extension`. WPE's
   GLib API has no WebExtensions engine; an empty list is the truth.

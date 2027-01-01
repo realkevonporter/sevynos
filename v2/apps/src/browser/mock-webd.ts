@@ -26,6 +26,7 @@ import type {
   FileChooserRequest,
   HistoryEntry,
   PageContent,
+  PasskeyRequest,
   PwaCatalogApp,
   PwaManifest,
   ReaderArticle,
@@ -567,6 +568,15 @@ export class MockWebd implements WebdClient {
   }
   async resolveFileChooser(): Promise<FileChooserRequest[]> {
     throw new Error("Engine preview — file uploads need sevyn-webd; nothing was sent.");
+  }
+
+  // No fixture page runs a passkey ceremony, and resolving one
+  // here would fake a credential — refuse instead.
+  async passkeyRequests(): Promise<PasskeyRequest[]> {
+    return [];
+  }
+  async resolvePasskey(): Promise<PasskeyRequest[]> {
+    throw new Error("Engine preview — passkeys need sevyn-webd; nothing was signed.");
   }
 
   // Static mirror of the curated catalog so the dev preview can

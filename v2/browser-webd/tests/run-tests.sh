@@ -278,6 +278,38 @@ else
   echo "FAIL: could not find private tab pid"; FAIL=1
 fi
 
+# Passkey: stub tab parks a WebAuthn ceremony on a "passkey-test"
+# URL; supervisor lists it for the consent prompt and resolves it.
+# A spoofed origin ("passkey-spoof") must never be parked.
+wait_passkey() {
+  for _ in $(seq 1 50); do
+    OUT=$(web passkey-requests)
+    case "$OUT" in *"$1"*) echo "$OUT"; return 0 ;; esac
+    sleep 0.1
+  done
+  echo "$OUT"
+}
+OUT=$(web passkey-requests)
+check "passkey-requests empty initially" "$OUT" '"requests":[]'
+OUT=$(web status)
+check "status advertises passkey-webauthn" "$OUT" '"passkey-webauthn"'
+OUT=$(web navigate tab-1 "https://auth.example/passkey-test")
+OUT=$(wait_passkey 'pk-stub-1')
+check "passkey pending listed" "$OUT" '"id":"pk-stub-1"'
+check "passkey pending kind" "$OUT" '"kind":"get"'
+check "passkey pending origin" "$OUT" '"origin":"https://auth.example"'
+OUT=$(web passkey-resolve pk-stub-1 '{"error":"cancelled","name":"NotAllowedError"}')
+check "passkey resolve exit 0" "$OUT" "exit:0"
+check "passkey resolve empties pending" "$OUT" '"requests":[]'
+OUT=$(web navigate tab-1 "https://auth.example/passkey-spoof")
+sleep 0.5
+OUT=$(web passkey-requests)
+check "passkey spoofed origin not parked" "$OUT" '"requests":[]'
+OUT=$(web passkey-resolve pk-nope '{}')
+check "passkey resolve unknown id" "$OUT" "no-such-passkey-request"
+OUT=$(web passkey-resolve pk-stub-1 'not-json')
+check "passkey resolve bad json usage" "$OUT" "exit:2"
+
 # File chooser: stub tab asks on a "file-chooser" URL; supervisor
 # tracks it, the shell resolves with paths or [] (cancel), and tab
 # close clears a pending ask.

@@ -2429,6 +2429,15 @@ export function Settings(): React.ReactElement {
   const [passcodeConfirm, setPasscodeConfirm] = React.useState<string>("");
   const [passcodeClearConfirm, setPasscodeClearConfirm] = React.useState<boolean>(false);
   const [passcodeMessage, setPasscodeMessage] = React.useState<string>("");
+  // Passkeys (WebAuthn): resident credentials on this device, from
+  // `sevyn passkey list` (no secret material). Removal is gated on
+  // the device passcode, same as a ceremony.
+  const [passkeys, setPasskeys] = React.useState<
+    { id: string; rpId: string; rpName: string; userName: string; created: number }[] | null
+  >(null);
+  const [passkeyRemovingId, setPasskeyRemovingId] = React.useState<string | null>(null);
+  const [passkeyRemoveCode, setPasskeyRemoveCode] = React.useState<string>("");
+  const [passkeyMessage, setPasskeyMessage] = React.useState<string>("");
 
   function setChannelTo(next: string): void {
     const { code } = runCli("sevyn update channel " + next);
@@ -3641,6 +3650,7 @@ export function Settings(): React.ReactElement {
     if (next === "privacy") {
       refreshAppPerms();
       refreshLocationStatus();
+      refreshPasskeys();
     }
   }
 
@@ -6720,6 +6730,47 @@ export function Settings(): React.ReactElement {
     }
   }
 
+  function refreshPasskeys(): void {
+    const { code, out } = runCli("sevyn passkey list");
+    if (code !== 0) {
+      setPasskeys(null);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(out) as {
+        passkeys?: { id: string; rpId: string; rpName: string; userName: string; created: number }[];
+      };
+      setPasskeys(Array.isArray(parsed.passkeys) ? parsed.passkeys : null);
+    } catch {
+      setPasskeys(null);
+    }
+  }
+
+  function removePasskey(): void {
+    if (!passkeyRemovingId || passkeyRemoveCode.length !== 6) return;
+    const { code, out } = runCli(
+      "sevyn passkey remove " + q(passkeyRemoveCode) + " " + q(passkeyRemovingId),
+    );
+    setPasskeyRemoveCode("");
+    if (code === 0) {
+      setPasskeyMessage("Passkey removed. The site will ask for another way to sign in.");
+      setPasskeyRemovingId(null);
+      Sevyn.log("SETTINGS passkey=removed");
+      refreshPasskeys();
+    } else {
+      let reason = "Could not remove the passkey.";
+      try {
+        const parsed = JSON.parse(out) as { error?: string };
+        if (parsed.error) reason = parsed.error;
+      } catch {
+        // keep the plain fallback
+      }
+      setPasskeyMessage(
+        reason === "incorrect passcode" ? "Incorrect passcode. Try again." : reason,
+      );
+    }
+  }
+
   function renderPrivacyPane(): React.ReactElement {
     const isSet = passcodeState === "set";
     const digitsOnly = (s: string): string => s.replace(/[^0-9]/g, "").slice(0, 6);
@@ -6851,6 +6902,121 @@ export function Settings(): React.ReactElement {
             {secondaryButton("Turn Off Passcode", () => setPasscodeClearConfirm(true))}
           </View>
         ) : null}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+                marginBottom: 4,
+              }}
+            >
+              Passkeys
+            </Text>
+            <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2 }}>
+              Passkeys sign you in to websites from this device, verified
+              with your device passcode. They are created in Falcon when a
+              site offers one. USB security keys aren&apos;t supported on
+              this device, and a passkey here does not unlock the lock
+              screen.
+              {passcodeState !== "set"
+                ? " Set a device passcode above before creating one."
+                : ""}
+            </Text>
+            {passkeys === null ? (
+              <Text
+                style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 10 }}
+              >
+                Passkeys could not be read.
+              </Text>
+            ) : passkeys.length === 0 ? (
+              <Text
+                style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 10 }}
+              >
+                No passkeys on this device yet.
+              </Text>
+            ) : (
+              passkeys.map((pk) => (
+                <View
+                  key={pk.id}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    marginTop: 12,
+                  }}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 14, lineHeight: 19, color: colors.textPrimary }}>
+                      {pk.rpName && pk.rpName !== pk.rpId
+                        ? pk.rpName + " (" + pk.rpId + ")"
+                        : pk.rpId}
+                    </Text>
+                    <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
+                      {(pk.userName ? pk.userName + " · " : "") +
+                        "Created " +
+                        new Date(pk.created * 1000).toLocaleDateString()}
+                    </Text>
+                  </View>
+                  {secondaryButton(
+                    passkeyRemovingId === pk.id ? "Cancel" : "Remove",
+                    () => {
+                      setPasskeyRemovingId(
+                        passkeyRemovingId === pk.id ? null : pk.id,
+                      );
+                      setPasskeyRemoveCode("");
+                      setPasskeyMessage("");
+                    },
+                    true,
+                  )}
+                </View>
+              ))
+            )}
+            {passkeyRemovingId ? (
+              <>
+                <Text
+                  style={{
+                    fontSize: 14,
+                    lineHeight: 20,
+                    color: colors.textPrimary,
+                    marginTop: 14,
+                  }}
+                >
+                  Enter your device passcode to remove this passkey:
+                </Text>
+                <SecretField
+                  key="passkey-remove-code"
+                  value={passkeyRemoveCode}
+                  onChangeText={(t: string) =>
+                    setPasskeyRemoveCode(t.replace(/[^0-9]/g, "").slice(0, 6))
+                  }
+                  placeholder="Device passcode"
+                  label="Device passcode"
+                  palette={palette}
+                  accent={accentFill}
+                  resetKey={pane}
+                  wide={true}
+                  marginTop={8}
+                />
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {primaryButton(
+                    "Remove passkey",
+                    removePasskey,
+                    passkeyRemoveCode.length !== 6,
+                  )}
+                </View>
+              </>
+            ) : null}
+            {passkeyMessage ? (
+              <Text
+                style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 10 }}
+              >
+                {passkeyMessage}
+              </Text>
+            ) : null}
+          </>,
+        )}
         {card(
           <>
             <Text

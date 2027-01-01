@@ -156,6 +156,30 @@ static void commit_navigation(void)
         send_msg(ask);
         free(host);
     }
+    /* Passkey proof (test build only): a page calling
+     * navigator.credentials.get — one ask per navigation to a URL
+     * containing "passkey-test", same shape tab_wpe's bridge
+     * forwards. "passkey-spoof" claims a foreign origin; the
+     * supervisor must refuse to park it. */
+    if (strstr(url, "passkey-test") || strstr(url, "passkey-spoof")) {
+        char *host = webd_host_of(url);
+        char origin[300];
+        snprintf(origin, sizeof(origin), "https://%s",
+                 strstr(url, "passkey-spoof") ? "evil.example" : host);
+        Json *request = json_new_obj();
+        json_obj_set(request, "origin", json_new_str(origin));
+        json_obj_set(request, "rpId", json_new_str(host));
+        json_obj_set(request, "challenge",
+                     json_new_str("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"));
+        json_obj_set(request, "allowCredentials", json_new_arr());
+        Json *ask = json_new_obj();
+        json_obj_set(ask, "type", json_new_str("passkey-request"));
+        json_obj_set(ask, "id", json_new_str("pk-stub-1"));
+        json_obj_set(ask, "kind", json_new_str("get"));
+        json_obj_set(ask, "request", request);
+        send_msg(ask);
+        free(host);
+    }
 }
 
 static void navigate(const char *url)
@@ -349,6 +373,16 @@ int tab_process_main(int argc, char **argv)
                          files && files->type == JSON_ARR
                              ? json_clone(files)
                              : json_new_arr());
+            send_msg(ev);
+        } else if (strcmp(name, "passkey-resolve") == 0) {
+            /* Record + report the resolution the way tab_wpe does
+             * after handing the credential to the page promise. */
+            Json *ev = json_new_obj();
+            json_obj_set(ev, "type", json_new_str("event"));
+            json_obj_set(ev, "event",
+                         json_new_str("passkey-resolved"));
+            json_obj_set(ev, "id",
+                         json_new_str(json_obj_get_str(cmd, "id", "")));
             send_msg(ev);
         }
         /* input/focus/release/permission/download-cancel: accepted,
