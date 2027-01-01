@@ -7633,6 +7633,292 @@ static int sevyn_id_post(const char *url, const char *body, char *resp,
 
 /* --- verbs ------------------------------------------------------------ */
 
+/* --- loopback callback listener ------------------------------------ */
+/* The redirect URI is http://127.0.0.1:8765/callback, but nothing
+ * used to listen there: capture depended on the private Falcon
+ * tab's reported URL becoming the callback URL after the
+ * connection-refused error page. On the GF65 that never landed —
+ * Kevon signed in through the popup and the device stayed signed
+ * out (2027-01-01). So `begin` now also spawns a detached
+ * loopback listener on the redirect port: the browser's redirect
+ * is a real HTTP request, the listener validates state against
+ * the pending record and runs the exchange itself, and the tab
+ * shows a real "signed in" page. The tab-URL poll stays as a
+ * fallback (and the JS treats an already-signed-in status after
+ * a failed second exchange as success, since the code is
+ * single-use and the listener may have spent it).
+ *
+ * Safety: binds 127.0.0.1 only; a callback whose state does not
+ * match the CURRENT pending record is refused with 409 and the
+ * listener keeps waiting — the comms MAS flow shares this
+ * redirect URI, and its callback must not delete or consume the
+ * Sevyn ID pending record (its own tab poll still captures it,
+ * now against a real page instead of an error page). The
+ * listener exits after an exchange attempt, when the pending
+ * record disappears/expires, or at the pending TTL. A second
+ * `begin` while a listener waits: bind fails, no second listener
+ * spawns, and the waiting one serves the new pending record
+ * (it re-reads it per callback).
+ *
+ * Test hooks: SEVYN_ID_CALLBACK_PORT overrides the port,
+ * SEVYN_ID_CALLBACK_LISTENER=0 disables spawning. */
+static int cmd_id_exchange(const char *code, const char *state);
+
+static int sevyn_id_callback_port(void)
+{
+    const char *env = getenv("SEVYN_ID_CALLBACK_PORT");
+    if (env && *env) {
+        long p = strtol(env, NULL, 10);
+        if (p > 0 && p < 65536)
+            return (int)p;
+    }
+    return 8765;
+}
+
+static int sevyn_id_hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Percent-decode src[0..len) into out (NUL-terminated). -1 on
+ * overflow or a control character in the result. */
+static int sevyn_id_pct_decode(const char *src, size_t len, char *out,
+                               size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = src[i];
+        if (c == '%' && i + 2 < len) {
+            int hi = sevyn_id_hexval(src[i + 1]);
+            int lo = sevyn_id_hexval(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                c = (char)(hi * 16 + lo);
+                i += 2;
+            }
+        } else if (c == '+') {
+            c = ' ';
+        }
+        if ((unsigned char)c <= 0x20 || (unsigned char)c >= 0x7f)
+            return -1;
+        if (o + 1 >= cap)
+            return -1;
+        out[o++] = c;
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+/* Extract one query parameter (percent-decoded) from a request
+ * target's query string. 0 found, -1 absent/malformed. */
+static int sevyn_id_query_param(const char *query, const char *name,
+                                char *out, size_t cap)
+{
+    size_t name_len = strlen(name);
+    const char *p = query;
+    while (p && *p) {
+        const char *amp = strchr(p, '&');
+        size_t pair_len = amp ? (size_t)(amp - p) : strlen(p);
+        const char *eq = memchr(p, '=', pair_len);
+        if (eq && (size_t)(eq - p) == name_len &&
+            memcmp(p, name, name_len) == 0) {
+            return sevyn_id_pct_decode(eq + 1,
+                                       pair_len - name_len - 1, out, cap);
+        }
+        p = amp ? amp + 1 : NULL;
+    }
+    return -1;
+}
+
+static void sevyn_id_callback_reply(int fd, int status,
+                                    const char *title, const char *body)
+{
+    char page[1024];
+    int plen = snprintf(page, sizeof(page),
+                        "<!doctype html><html><head><meta charset=utf-8>"
+                        "<title>%s</title></head><body style=\"font-family:"
+                        "system-ui;text-align:center;padding:48px\">"
+                        "<h1>%s</h1><p>%s</p></body></html>",
+                        title, title, body);
+    char head[256];
+    int hlen = snprintf(head, sizeof(head),
+                        "HTTP/1.1 %d %s\r\nContent-Type: text/html; "
+                        "charset=utf-8\r\nContent-Length: %d\r\n"
+                        "Connection: close\r\n\r\n",
+                        status, status == 200 ? "OK" : "Error", plen);
+    const char *parts[2] = { head, page };
+    int lens[2] = { hlen, plen };
+    for (int i = 0; i < 2; i++) {
+        int off = 0;
+        while (off < lens[i]) {
+            ssize_t w = write(fd, parts[i] + off,
+                              (size_t)(lens[i] - off));
+            if (w <= 0)
+                break;
+            off += (int)w;
+        }
+    }
+}
+
+/* The detached listener loop (child process). Never returns. */
+static void sevyn_id_callback_loop(int listen_fd)
+{
+    signal(SIGPIPE, SIG_IGN);
+    long deadline = (long)time(NULL) + SEVYN_ID_PENDING_TTL + 60;
+    for (;;) {
+        if ((long)time(NULL) > deadline)
+            _exit(0);
+        sevyn_id_pending_t pend;
+        if (sevyn_id_read_pending(&pend) != 0)
+            _exit(0); /* exchanged, cancelled, or expired */
+        lock_wipe(&pend, sizeof(pend));
+        struct pollfd pfd = { .fd = listen_fd, .events = POLLIN };
+        if (poll(&pfd, 1, 1000) <= 0)
+            continue;
+        int fd = accept(listen_fd, NULL, NULL);
+        if (fd < 0)
+            continue;
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char req[8192];
+        ssize_t got = read(fd, req, sizeof(req) - 1);
+        if (got <= 0) {
+            close(fd);
+            continue;
+        }
+        req[got] = '\0';
+        /* Request line: GET /callback?<query> HTTP/1.1 */
+        char *sp1 = strchr(req, ' ');
+        char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
+        if (!sp1 || !sp2 || strncmp(req, "GET ", 4) != 0) {
+            sevyn_id_callback_reply(fd, 400, "Bad request",
+                                    "This page only completes Sevyn ID "
+                                    "sign-in.");
+            close(fd);
+            continue;
+        }
+        *sp2 = '\0';
+        const char *target = sp1 + 1;
+        const char *query = strchr(target, '?');
+        if (!query || (size_t)(query - target) != strlen("/callback") ||
+            memcmp(target, "/callback", strlen("/callback")) != 0) {
+            sevyn_id_callback_reply(fd, 404, "Not found",
+                                    "This page only completes Sevyn ID "
+                                    "sign-in.");
+            close(fd);
+            continue;
+        }
+        query++;
+        char error[128];
+        if (sevyn_id_query_param(query, "error", error,
+                                 sizeof(error)) == 0) {
+            /* IdP declined: say so, keep waiting — the tab poll
+             * surfaces the same error and the user can retry. */
+            sevyn_id_callback_reply(fd, 200, "Sign-in not completed",
+                                    "Sevyn ID sign-in was declined. "
+                                    "Return to SevynOS and try again.");
+            close(fd);
+            continue;
+        }
+        char code[1024], state[128];
+        if (sevyn_id_query_param(query, "code", code, sizeof(code)) != 0 ||
+            sevyn_id_query_param(query, "state", state,
+                                 sizeof(state)) != 0 ||
+            !*code || !*state) {
+            sevyn_id_callback_reply(fd, 400, "Sign-in not completed",
+                                    "The sign-in reply was incomplete. "
+                                    "Return to SevynOS and try again.");
+            close(fd);
+            continue;
+        }
+        /* Only the current pending record's state may exchange.
+         * Anything else (the comms MAS callback sharing this
+         * redirect, a stale tab) is refused WITHOUT touching the
+         * pending record, and the listener keeps waiting. */
+        if (sevyn_id_read_pending(&pend) != 0) {
+            close(fd);
+            _exit(0);
+        }
+        int state_ok = strlen(state) == strlen(pend.state) &&
+                       lock_ct_equal((const unsigned char *)state,
+                                     (const unsigned char *)pend.state,
+                                     strlen(state));
+        lock_wipe(&pend, sizeof(pend));
+        if (!state_ok) {
+            sevyn_id_callback_reply(fd, 409, "Sign-in not completed",
+                                    "This sign-in reply does not match "
+                                    "the current attempt.");
+            close(fd);
+            continue;
+        }
+        int rc = cmd_id_exchange(code, state);
+        lock_wipe(code, sizeof(code));
+        if (rc == 0) {
+            sevyn_id_callback_reply(fd, 200, "You're signed in",
+                                    "Sevyn ID sign-in is complete on "
+                                    "this device. You can close this tab.");
+        } else {
+            sevyn_id_callback_reply(fd, 200, "Sign-in not completed",
+                                    "SevynOS could not finish sign-in. "
+                                    "Return to SevynOS and try again.");
+        }
+        close(fd);
+        _exit(rc == 0 ? 0 : 1);
+    }
+}
+
+/* Bind the redirect port and fork the detached listener. Bind
+ * happens in the parent so the port is accepting before `begin`
+ * returns (no race with a fast redirect) and a bind failure —
+ * a listener from an earlier begin already waiting, which will
+ * serve this pending record too — is a quiet no-op, never a
+ * begin failure: the tab-URL poll remains as fallback. */
+static void sevyn_id_spawn_callback_listener(void)
+{
+    const char *off = getenv("SEVYN_ID_CALLBACK_LISTENER");
+    if (off && strcmp(off, "0") == 0)
+        return;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)sevyn_id_callback_port());
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(fd, 4) != 0) {
+        close(fd);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fd);
+        return;
+    }
+    if (pid > 0) {
+        close(fd);
+        return;
+    }
+    /* Child: detach from the CLI's session/process group (the
+     * exec bridge may kill the group) and from its stdio. */
+    setsid();
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO)
+            close(devnull);
+    }
+    sevyn_id_callback_loop(fd);
+    _exit(0);
+}
+
 /* `sevyn id begin [--create]`: generate the PKCE verifier (32
  * random bytes -> 43-char base64url) + S256 challenge + state (16
  * random bytes, base64url), write the pending record, print the
@@ -7730,6 +8016,7 @@ static int cmd_id_begin(int argc, char **argv)
     }
     /* The challenge and the state are in the URL by design (PKCE);
      * the verifier never leaves the pending record. */
+    sevyn_id_spawn_callback_listener();
     printf("authorize_url=%s\n", url);
     lock_wipe(verifier, sizeof(verifier));
     lock_wipe(&pend, sizeof(pend));
