@@ -187,6 +187,57 @@ fn main() -> ExitCode {
             }
         }
 
+        Some("auto-log") => {
+            // Read the A02s init USB ACM log dump (m2k+): phone
+            // booted SevynOS init, gadget 04e8:6860, ttyACM*.
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut tty: Option<String> = arg(&args, "--device");
+            if tty.is_none() {
+                if let Ok(rd) = std::fs::read_dir("/sys/class/tty") {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if !name.starts_with("ttyACM") { continue; }
+                        // Walk up from tty device to USB device idVendor.
+                        let mut p = e.path().join("device");
+                        for _ in 0..5 {
+                            if let Ok(v) = std::fs::read_to_string(p.join("idVendor")) {
+                                if v.trim() == "04e8" { tty = Some(format!("/dev/{name}")); }
+                                break;
+                            }
+                            p = p.join("..");
+                        }
+                        if tty.is_some() { break; }
+                    }
+                }
+            }
+            let Some(path) = tty else {
+                eprintln!("error: no SevynOS phone log device (04e8 ttyACM) found; \
+                           boot the phone into SevynOS and plug USB");
+                return ExitCode::FAILURE;
+            };
+            println!("log-device: {path}");
+            match std::fs::OpenOptions::new().read(true).custom_flags(0o4000).open(&path) {
+                Ok(mut f) => {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs(25);
+                    let mut buf = [0u8; 4096];
+                    let mut got = 0usize;
+                    while std::time::Instant::now() < deadline {
+                        match f.read(&mut buf) {
+                            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                            Ok(n) => { got += n; print!("{}", String::from_utf8_lossy(&buf[..n])); }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock =>
+                                std::thread::sleep(std::time::Duration::from_millis(200)),
+                            Err(e) => { eprintln!("error: read {path}: {e}"); break; }
+                        }
+                    }
+                    println!("\nlog-bytes: {got}");
+                    if got > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                Err(e) => { eprintln!("error: open {path}: {e}"); ExitCode::FAILURE }
+            }
+        }
         Some("auto-status") => {
             // Machine-readable, GUI polls this. No USB session opened.
             let devs = usbfs::find_download_devices();
