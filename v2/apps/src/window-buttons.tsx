@@ -59,6 +59,7 @@ function trafficLight(
   color: string,
   active: boolean,
   onPress: () => void,
+  last = false,
 ) {
   return (
     <Pressable
@@ -69,7 +70,7 @@ function trafficLight(
         width: 12,
         height: 12,
         borderRadius: 6,
-        marginRight: 8,
+        marginRight: last ? 0 : 8,
         alignItems: "center",
         justifyContent: "center",
         backgroundColor: active ? color : "#c8c8cc",
@@ -90,7 +91,7 @@ function trafficLight(
 }
 
 // Traffic-light close / minimize / maximize(-restore) for a
-// headerless window, at the left of the app's toolbar. Dimmed
+// headerless window, at the complete right of the app's toolbar. Dimmed
 // to gray while the window is inactive (macOS behavior). The
 // green button restores a maximized window and exits
 // fullscreen; otherwise it maximizes. Every verb is the real
@@ -117,7 +118,7 @@ export function WindowButtons() {
       style={{
         flexDirection: "row",
         alignItems: "center",
-        paddingLeft: 6,
+        paddingLeft: 10,
         paddingRight: 2,
       }}
     >
@@ -147,6 +148,7 @@ export function WindowButtons() {
               ? Sevyn.unmaximizeApp()
               : Sevyn.maximizeApp(),
         ),
+        true,
       )}
     </View>
   );

@@ -595,8 +595,10 @@ def main():
             # false; toolbar traffic lights + drag). Above the
             # Store catalog 2.1.0/17 so refresh-pristine lands
             # it; republishing stamps catalog == 2.2.0/18.
+            # Build 19: window actions at the complete right of
+            # the Falcon toolbar (Kevon 2027-01-01).
             "version": "2.2.0",
-            "build": 18,
+            "build": 19,
             "singleInstance": True,
             "window": {"header": False},
         }

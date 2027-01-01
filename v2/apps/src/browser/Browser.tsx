@@ -2107,7 +2107,8 @@ export function Browser(): React.ReactElement {
               borderBottomWidth: 1,
             }}
           >
-            <WindowButtons />
+            {/* Balance the traffic lights so the name centers. */}
+            <View style={{ width: 64 }} />
             <Text
               style={{
                 flex: 1,
@@ -2121,8 +2122,7 @@ export function Browser(): React.ReactElement {
                 ? Sevyn.appName
                 : ""}
             </Text>
-            {/* Balance the traffic lights so the name centers. */}
-            <View style={{ width: 68 }} />
+            <WindowButtons />
           </Pressable>
         ) : null}
         {showStart && !reader ? startPage : pageSurface}
@@ -2233,8 +2233,8 @@ export function Browser(): React.ReactElement {
 
       <View style={{ flex: 1, flexDirection: "column" }}>
         {/* Toolbar FIRST (44px), tab strip below — 2026-12-07 revision.
-            Headerless: traffic lights at the left (before the
-            sidebar button, never overlapping it) and the toolbar
+            Headerless: window actions at the complete right
+            (after share / new-tab) and the toolbar
             background is the window drag area — nested buttons
             and the address field keep their own presses. */}
         <Pressable
@@ -2249,7 +2249,6 @@ export function Browser(): React.ReactElement {
             borderBottomWidth: 1,
           }}
         >
-          {!windowHeader ? <WindowButtons /> : null}
           {btn("▤", () => setSidebar(!sidebar), { size: 15 })}
           {btn("‹", () => navAction("back"), { dim: !active?.canGoBack, size: 22 })}
           {btn("›", () => navAction("forward"), { dim: !active?.canGoForward, size: 22 })}
@@ -2339,6 +2338,7 @@ export function Browser(): React.ReactElement {
           ) : null}
           {btn("↗", share, { dim: showStart, size: 15 })}
           {btn("＋", () => newTab(false), { size: 16 })}
+          {!windowHeader ? <WindowButtons /> : null}
         </Pressable>
 
         {/* Tab strip (also a drag area when headerless) */}
