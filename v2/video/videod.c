@@ -114,6 +114,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
 #include <libavutil/opt.h>
 #include <libavutil/rational.h>
 #include <libswresample/swresample.h>
@@ -165,6 +166,28 @@ static void log_msg(const char *fmt, ...)
     fprintf(stderr, "\n");
     fflush(stderr);
     va_end(ap);
+}
+
+/* OPEN failures must leave their reason in videod.log: the reply
+ * code alone (open-failed) cannot distinguish DNS, TLS, HTTP
+ * status, and demux failures on the device. The URI query is
+ * stripped so a signed URL never lands in the log. */
+static void log_open_failure(const char *uri, const char *what, int av_err)
+{
+    char shown[256];
+    size_t n = 0;
+    while (uri[n] != '\0' && uri[n] != '?' && n < sizeof(shown) - 1) {
+        shown[n] = uri[n];
+        n++;
+    }
+    shown[n] = '\0';
+    if (av_err != 0) {
+        char errbuf[128];
+        av_strerror(av_err, errbuf, sizeof(errbuf));
+        log_msg("open failed: %s (%s) %s", what, errbuf, shown);
+    } else {
+        log_msg("open failed: %s %s", what, shown);
+    }
 }
 
 static int64_t now_ms(void)
@@ -1208,15 +1231,19 @@ static void handle_open(FILE *out, const char *uri)
         av_dict_set(&opts, "allowed_extensions", "ALL", 0);
         av_dict_set(&opts, "allowed_segment_extensions", "ALL", 0);
     }
-    if (avformat_open_input(&fmt, path, NULL, &opts) != 0) {
+    int open_rc = avformat_open_input(&fmt, path, NULL, &opts);
+    if (open_rc != 0) {
         av_dict_free(&opts);
+        log_open_failure(uri, "cannot open URI (demux failed)", open_rc);
         reply_err(out, "open-failed", "cannot open URI (demux failed)");
         v->closing = 1;
         video_unref(v);
         return;
     }
     av_dict_free(&opts);
-    if (avformat_find_stream_info(fmt, NULL) < 0) {
+    int probe_rc = avformat_find_stream_info(fmt, NULL);
+    if (probe_rc < 0) {
+        log_open_failure(uri, "cannot probe streams", probe_rc);
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot probe streams");
         v->closing = 1;
@@ -1226,6 +1253,7 @@ static void handle_open(FILE *out, const char *uri)
     const AVCodec *vcodec = NULL;
     int vstream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vcodec, 0);
     if (vstream < 0 || vcodec == NULL) {
+        log_open_failure(uri, "no video stream in URI", 0);
         avformat_close_input(&fmt);
         reply_err(out, "no-video-stream", "no video stream in URI");
         v->closing = 1;
@@ -1233,6 +1261,7 @@ static void handle_open(FILE *out, const char *uri)
         return;
     }
     if (!codec_supported_video(vcodec->id)) {
+        log_open_failure(uri, avcodec_get_name(vcodec->id), 0);
         avformat_close_input(&fmt);
         reply_err(out, "unsupported-codec",
                   "video codec is not supported (h264/hevc/vp8/vp9/av1 only)");
