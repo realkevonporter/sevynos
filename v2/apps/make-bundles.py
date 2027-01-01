@@ -508,6 +508,8 @@ def main():
                     help="monitor app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--disk-utility-hbc", default=None,
                     help="disk-utility app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--find-my-hbc", default=None,
+                    help="find-my app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--runner-hbc", default=None,
                     help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
@@ -641,6 +643,8 @@ def main():
                     if args.monitor_hbc else hbc),
         "disk-utility": (Path(args.disk_utility_hbc).read_bytes()
                     if args.disk_utility_hbc else hbc),
+        "find-my": (Path(args.find_my_hbc).read_bytes()
+                    if args.find_my_hbc else hbc),
         "runner": (Path(args.runner_hbc).read_bytes()
                    if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
@@ -1028,6 +1032,31 @@ def main():
                                                 icon_fonts_dir))
             print("  disk-utility.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
+
+        if args.find_my_hbc:
+            # Standalone Store app: Find My — this device's real
+            # location via sevyn-locationd + tailnet peer devices
+            # (location not shared yet, honestly labelled).
+            manifest = {
+                "id": "find-my",
+                "name": "Find My",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#16a34a",
+                "glyph": "◎",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec", "location"],
+                "bundleHash": sha256_hex(hbc_for["find-my"]),
+            }
+            write_bundle(out_dir / "find-my.sevyn", manifest,
+                         hbc_for["find-my"],
+                         assets=icon_font_assets(hbc_for["find-my"],
+                                                icon_fonts_dir))
+            print("  find-my.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec','location'])")
 
         if args.runner_hbc:
             # Standalone Store app (Kevon, 2026-12-25): Sevyn
