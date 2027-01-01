@@ -48,7 +48,15 @@
 //     queue in status "loading" instead of erroring, and promote
 //     as slots free (release/remove/error) — a queued player that
 //     wants to play (the visible card) promotes ahead of queued
-//     preloads. Transient
+//     preloads, and preempts the oldest idle holder (a paused
+//     preload that never releases while its cell stays mounted:
+//     Tokrah's preload set only grows, so without preemption the
+//     first four preloads squat every slot and every later
+//     visible video queues forever — GF65 2027-01-01). The
+//     evicted player stops its daemon video, re-queues its load
+//     (position preserved), and reopens when a slot frees or it
+//     is played (preempting another idle holder in turn).
+//     Transient
 //     open failures (too-many-videos from a holder outside this
 //     shim, open-failed, video-unavailable) retry with backoff;
 //     play() on a transiently-errored player retries the load.
@@ -95,6 +103,21 @@ const POLL_MS = 500;
 const MAX_VIDEO_SLOTS = 4;
 let videoSlotsInUse = 0;
 const videoSlotWaiters = [];
+// Slot holders, for idle preemption: a player that wants to play
+// but cannot get a slot evicts the oldest holder that is neither
+// playing nor wanting to play (see the slot-manager note above).
+const videoSlotHolders = new Set();
+let videoSlotGrantSeq = 0;
+function evictIdleSlotHolder(except) {
+  let victim = null;
+  for (const holder of videoSlotHolders) {
+    if (holder === except || !holder.canEvict()) continue;
+    if (victim === null || holder.seq < victim.seq) victim = holder;
+  }
+  if (victim === null) return false;
+  victim.evict();
+  return true;
+}
 function promoteVideoSlotWaiters() {
   while (videoSlotsInUse < MAX_VIDEO_SLOTS && videoSlotWaiters.length > 0) {
     // A waiter that wants to play (the visible card) promotes
@@ -190,6 +213,8 @@ function createVideoPlayer(source) {
     poster: null, // source poster/artwork URI, painted pre-first-frame
     slotHeld: false, // this player owns one of the 4 daemon slots
     slotWaiter: null, // pending FIFO slot request, if queued
+    evicting: false, // an idle-preemption stop/requeue is in flight
+    resumeSeek: 0, // position to restore after an eviction reload
     appliedMuted: false, // daemon-confirmed mute for the current id
     muteOpPending: false,
     listeners: {}, // event -> [listener]
@@ -210,11 +235,76 @@ function createVideoPlayer(source) {
   // (release while queued) resolves false. A player that already
   // holds a slot (replace) keeps it — no re-queue, no starvation
   // of its own next source.
+  // This player's slot-holder record (idle preemption). evict()
+  // runs on this player's own queue, so it serializes against its
+  // load/play/pause ops; beginLoad/enqueue/setStatus/stopPolling
+  // are hoisted function declarations in this scope.
+  const holderRecord = {
+    seq: 0,
+    canEvict() {
+      return (
+        !s.released &&
+        !s.evicting &&
+        s.slotHeld &&
+        s.id !== null &&
+        s.status === "readyToPlay" &&
+        !s.desiredPlaying &&
+        !s.playing &&
+        s.source !== null
+      );
+    },
+    evict() {
+      if (!holderRecord.canEvict()) return;
+      s.evicting = true;
+      const generation = s.generation;
+      enqueue(async () => {
+        s.evicting = false;
+        if (s.generation !== generation || !holderRecord.canEvict()) {
+          // Replaced, released, or play was requested meanwhile:
+          // this holder keeps its slot; offer the urgent waiter
+          // another idle holder instead of starving it.
+          evictIdleSlotHolder(holderRecord);
+          return;
+        }
+        const resumeAt = s.currentTime;
+        const uri = s.source.uri;
+        const poster = s.poster;
+        const id = s.id;
+        s.id = null;
+        stopPolling();
+        s.frames = 0;
+        s.firstFrameReady = false;
+        setStatus("loading");
+        notifyViews();
+        try {
+          await SevynVideo.stop(id);
+        } catch {
+          // A dead daemon video still frees the slot below.
+        }
+        if (s.released) {
+          releaseSlot();
+          return;
+        }
+        // Free the slot BEFORE re-queueing this load, so the
+        // urgent waiter promotes ahead of the evicted reload.
+        releaseSlot();
+        s.resumeSeek = resumeAt > 0 ? resumeAt : 0;
+        beginLoad({ uri, poster }).catch(() => {});
+      });
+    },
+  };
+
+  function noteSlotGranted() {
+    s.slotHeld = true;
+    holderRecord.seq = ++videoSlotGrantSeq;
+    videoSlotHolders.add(holderRecord);
+  }
+
   function acquireSlot() {
     if (s.slotHeld) return Promise.resolve(true);
     if (videoSlotsInUse < MAX_VIDEO_SLOTS && videoSlotWaiters.length === 0) {
       videoSlotsInUse++;
-      s.slotHeld = true;
+      noteSlotGranted();
       return Promise.resolve(true);
     }
     return new Promise((resolve) => {
@@ -223,7 +313,7 @@ function createVideoPlayer(source) {
         urgent: s.desiredPlaying,
         grant() {
           if (s.slotWaiter === waiter) s.slotWaiter = null;
-          s.slotHeld = true;
+          noteSlotGranted();
           resolve(true);
         },
         cancel() {
@@ -234,6 +324,9 @@ function createVideoPlayer(source) {
       };
       s.slotWaiter = waiter;
       videoSlotWaiters.push(waiter);
+      // A player that wants to play must not queue behind idle
+      // preload holders that may never release (mounted cells).
+      if (waiter.urgent) evictIdleSlotHolder(holderRecord);
     });
   }
 
@@ -248,6 +341,7 @@ function createVideoPlayer(source) {
     cancelSlotWait();
     if (!s.slotHeld) return;
     s.slotHeld = false;
+    videoSlotHolders.delete(holderRecord);
     videoSlotsInUse--;
     promoteVideoSlotWaiters();
   }
@@ -437,6 +531,16 @@ function createVideoPlayer(source) {
 
   function fail(err) {
     const info = errorInfo(err);
+    // Loud, not silent: a dead video must leave its reason in the
+    // app log (code + message + source path, query stripped so a
+    // signed URL never lands in a log).
+    if (typeof console !== "undefined" && console.error)
+      console.error(
+        "[expo-video] playback failed",
+        info.code,
+        info.message,
+        s.source ? String(s.source.uri).split("?")[0].slice(0, 160) : "",
+      );
     s.desiredPlaying = false;
     setPlaying(false);
     stopPolling();
@@ -610,6 +714,19 @@ function createVideoPlayer(source) {
         throw err;
       }
       if (s.released || s.generation !== generation) return;
+      // Eviction reload: restore the position the evicted player
+      // was paused at, before ready (and before any queued play).
+      if (s.resumeSeek > 0) {
+        const target = s.resumeSeek;
+        s.resumeSeek = 0;
+        try {
+          const st = await SevynVideo.seek(s.id, target);
+          if (!s.released && s.generation === generation) applyStatus(st);
+        } catch {
+          // A failed resume seek plays from 0; not a dead player.
+        }
+        if (s.released || s.generation !== generation) return;
+      }
       emit("sourceLoad", {
         videoSource: { uri: normalized.uri },
         duration: s.duration,
@@ -699,7 +816,10 @@ function createVideoPlayer(source) {
         return;
       }
       s.desiredPlaying = true;
-      if (s.slotWaiter !== null) s.slotWaiter.urgent = true;
+      if (s.slotWaiter !== null) {
+        s.slotWaiter.urgent = true;
+        evictIdleSlotHolder(holderRecord);
+      }
       if (s.playing && !s.ended) return;
       enqueuePlay();
     },
@@ -766,6 +886,7 @@ function createVideoPlayer(source) {
     },
     replaceAsync(nextSource) {
       if (s.released) return Promise.reject(new Error("Player is released."));
+      s.resumeSeek = 0;
       const normalized = normalizeSource(nextSource);
       const oldSource = s.source;
       const wasDesired = s.desiredPlaying;
@@ -783,6 +904,7 @@ function createVideoPlayer(source) {
     },
     remove() {
       if (s.released) return Promise.resolve();
+      s.resumeSeek = 0;
       s.desiredPlaying = false;
       setPlaying(false);
       const loaded = beginLoad({ uri: null });
@@ -793,6 +915,7 @@ function createVideoPlayer(source) {
     },
     release() {
       if (s.released) return Promise.resolve();
+      s.resumeSeek = 0;
       s.released = true;
       s.generation++;
       s.desiredPlaying = false;

@@ -442,6 +442,42 @@ function callIndex(prefix, from) {
   await preload.release();
   check("prio slots freed", host.videos.size === 0);
 
+  // -- Idle-holder preemption: four paused preloads squat every
+  //    slot and never release (mounted feed cells; Tokrah's
+  //    preload set only grows). A fifth player that wants to play
+  //    must preempt the oldest idle holder instead of queueing
+  //    forever (GF65 2027-01-01: videos don't play). The evicted
+  //    preload re-queues in loading and reopens when a slot
+  //    frees; playing it preempts another idle holder.
+  const squat = [];
+  for (let i = 0; i < 4; i++)
+    squat.push(createVideoPlayer("https://example.com/squat" + i + ".mp4"));
+  await waitFor("squat preloads open", () =>
+    squat.every((p) => p.status === "readyToPlay"),
+  );
+  const starved = createVideoPlayer("https://example.com/starved.mp4");
+  await waitFor("starved queued", () => starved.status === "loading");
+  starved.play();
+  await waitFor(
+    "starved preempts idle holder and plays",
+    () => starved.status === "readyToPlay" && starved.playing,
+  );
+  check("oldest idle holder evicted to loading", squat[0].status === "loading");
+  check("other preloads keep their slots", squat[1].status === "readyToPlay");
+  check("daemon cap still respected", host.videos.size === 4);
+  // Playing the evicted preload preempts the next idle holder;
+  // the playing starved player is never a victim.
+  squat[0].play();
+  await waitFor(
+    "evicted preload reopens on play",
+    () => squat[0].status === "readyToPlay" && squat[0].playing,
+  );
+  check("playing player never evicted", starved.playing);
+  check("next idle holder evicted", squat[1].status === "loading");
+  for (const p of squat) await p.release();
+  await starved.release();
+  await waitFor("preemption slots freed", () => host.videos.size === 0);
+
   // -- Transient STATUS poll failures do not kill a playing video;
   //    a sustained outage still fails it (and frees the slot).
   const poller = createVideoPlayer("https://example.com/long.mp4");
