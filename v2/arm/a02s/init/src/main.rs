@@ -41,6 +41,15 @@ mod sys {
                           672274793, cmd, 0, 0, 0) };
         loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
     }
+    /// LINUX_REBOOT_CMD_RESTART2 (0xa1b2c3d4) with reason string:
+    /// Samsung bootloader reads "download" and enters Download Mode.
+    pub fn reboot_download() -> ! {
+        let reason = CString::new("download").unwrap();
+        unsafe { syscall6(SYS_REBOOT, 0xfee1_dead_u32 as i32 as i64,
+                          672274793, 0xa1b2_c3d4_u32 as i32 as i64,
+                          reason.as_ptr() as i64, 0, 0) };
+        loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
+    }
 }
 #[cfg(not(target_arch = "aarch64"))]
 mod sys {
@@ -48,6 +57,7 @@ mod sys {
     pub fn ioctl(_: i32, _: u64, _: i64) -> i64 { -1 }
     pub fn mmap(_: usize, _: i32) -> *mut u8 { std::ptr::null_mut() }
     pub fn reboot(_: bool) -> ! { loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
+    pub fn reboot_download() -> ! { loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
 }
 
 fn log(msg: &str) {
@@ -301,58 +311,17 @@ fn mknod(path: &str, major: u32, minor: u32) -> bool {
     { let _ = (path, major, minor); false }
 }
 fn run() {
-    log("SevynOS A02s init - m2d: fb poll/sysfs, fscreeninfo, pan/unblank, heartbeat retry");
-    mount("proc", "/proc", "proc");
-    mount("sysfs", "/sys", "sysfs");
-    // devtmpfs is the proven m2 path (fb0 existed, paint seen). m2b
-    // mounted empty tmpfs + broken mknod, so fb0 never existed.
-    // Fall back to tmpfs + manual nodes only if devtmpfs fails.
-    if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
-        log("devtmpfs mount FAILED, tmpfs + manual nodes");
-        mount("tmpfs", "/dev", "tmpfs");
-    }
-    let _ = fs::create_dir_all("/dev/graphics");
-    // fb0 nodes are created by ensure_fb_nodes() from sysfs
-    // major:minor during the display poll, not assumed 29:0 here.
-    for (p, a, b) in [("/dev/console",5,1),("/dev/null",1,3),("/dev/kmsg",1,11)] {
-        if !std::path::Path::new(p).exists() && !mknod(p, a, b) {
-            log(&format!("mknod {p} FAILED"));
-        }
-    }
-    // Paint FIRST, before configfs/USB: stage bars must discriminate.
-    log(&format!("display: {}", display_test_poll(30)));
-    stage(1); // mounts+paint done
-    mount("configfs", "/sys/kernel/config", "configfs");
-    if let Ok(c) = fs::read_to_string("/proc/cmdline") { log(&format!("cmdline: {}", c.trim())); }
-    if let Ok(v) = fs::read_to_string("/proc/version") { log(&format!("kernel: {}", v.trim())); }
-    // USB setup in child: if UDC bind oops/panics, PID1 survives.
-    match unsafe { libc_fork() } {
-        0 => { let _ = std::panic::catch_unwind(usb_gadget); loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
-        pid if pid > 0 => log(&format!("usb child pid {pid}")),
-        _ => { log("fork failed, usb inline"); let _ = std::panic::catch_unwind(usb_gadget); }
-    }
-    loop {
-        // ttyGS0 node appears via sysfs major:minor after ACM creation
-        if !std::path::Path::new("/dev/ttyGS0").exists() {
-            if let Ok(d) = fs::read_to_string("/sys/class/tty/ttyGS0/dev") {
-                let mut it = d.trim().split(':');
-                if let (Some(a), Some(b)) = (it.next(), it.next()) {
-                    if let (Ok(a), Ok(b)) = (a.parse(), b.parse()) { mknod("/dev/ttyGS0", a, b); stage(7); }
-                }
-            }
-        }
-        if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/ttyGS0") {
-            shell(&mut tty);
-        }
-        if !fb_ready() {
-            // Late MDSS registration: keep retrying display in the
-            // heartbeat so a late fb0 still paints + shows bar 1.
-            log(&format!("display retry: {}", display_test_poll(2)));
-            if fb_ready() { stage(1); }
-        }
-        log("alive (heartbeat) - SevynOS A02s m2d");
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    }
+    // m2e DISCRIMINATOR: no display, no USB, no mounts; log to console only
+    // log. Four revisions (m2-m2d) never painted; init execution
+    // itself is unproven. Sleep 20s, then reboot into Download
+    // Mode. Lands in Download Mode ~20s after logo = init runs,
+    // fault is in fb/USB code (bisect next). Reset timing
+    // unaffected by the sleep = init never executes / kernel dies
+    // first. The fb/USB code below is kept for the bisect step.
+    log("SevynOS A02s init - m2e minimal: sleep 20, reboot download");
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    log("m2e: rebooting to download mode now");
+    sys::reboot_download();
 }
 fn libc_fork() -> i64 {
     #[cfg(target_arch = "aarch64")]
