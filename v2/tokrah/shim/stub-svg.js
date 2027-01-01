@@ -933,26 +933,72 @@ function parsePath(d) {
       const e = [rx(next()), ry(next())];
       quad(a[0], a[1], e[0], e[1]);
     } else if (C === "A") {
-      const rX = next(),
-        rY = next();
-      next();
-      const large = next(),
-        sweep = next();
+      // SVG 1.1 F.6.5 endpoint-to-center conversion. The center is NOT
+      // generally the chord midpoint (that broke Tokrah's tabbar scoop:
+      // center (300,29) instead of (320,29), curve 20pt too deep).
+      let radiusX = Math.abs(next()),
+        radiusY = Math.abs(next());
+      const phi = ((next() % 360) * Math.PI) / 180;
+      const large = next() ? 1 : 0,
+        sweep = next() ? 1 : 0;
       const x = rx(next()),
         y = ry(next());
-      const mx = (cx + x) / 2,
-        my = (cy + y) / 2;
-      const r = Math.max(rX, rY, Math.hypot(x - cx, y - cy) / 2);
-      const a0 = Math.atan2(cy - my, cx - mx);
-      let a1 = Math.atan2(y - my, x - mx);
-      let da = a1 - a0;
-      if (sweep && da < 0) da += Math.PI * 2;
-      if (!sweep && da > 0) da -= Math.PI * 2;
-      if (large && Math.abs(da) < Math.PI) da += da > 0 ? -Math.PI * 2 : Math.PI * 2;
-      const steps = Math.max(4, Math.round(Math.abs(da) / (Math.PI / 12)));
-      for (let t = 1; t <= steps; t++) {
-        const a = a0 + (da * t) / steps;
-        line(mx + r * Math.cos(a), my + r * Math.sin(a));
+      if (radiusX === 0 || radiusY === 0) {
+        line(x, y);
+      } else if (cx !== x || cy !== y) {
+        const cosPhi = Math.cos(phi),
+          sinPhi = Math.sin(phi);
+        const dx = (cx - x) / 2,
+          dy = (cy - y) / 2;
+        const x1p = cosPhi * dx + sinPhi * dy;
+        const y1p = -sinPhi * dx + cosPhi * dy;
+        // F.6.6: scale radii up when too small to reach both endpoints.
+        const lambda =
+          (x1p * x1p) / (radiusX * radiusX) + (y1p * y1p) / (radiusY * radiusY);
+        if (lambda > 1) {
+          const s = Math.sqrt(lambda);
+          radiusX *= s;
+          radiusY *= s;
+        }
+        const rx2 = radiusX * radiusX,
+          ry2 = radiusY * radiusY;
+        const num = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p;
+        const den = rx2 * y1p * y1p + ry2 * x1p * x1p;
+        const co = Math.sqrt(Math.max(0, num / den));
+        const sign = large !== sweep ? 1 : -1;
+        const cxp = (sign * co * radiusX * y1p) / radiusY;
+        const cyp = (sign * co * -radiusY * x1p) / radiusX;
+        const centerX = cosPhi * cxp - sinPhi * cyp + (cx + x) / 2;
+        const centerY = sinPhi * cxp + cosPhi * cyp + (cy + y) / 2;
+        const angle = (ux, uy, vx, vy) => {
+          const dot = ux * vx + uy * vy;
+          const len = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+          let a = Math.acos(Math.max(-1, Math.min(1, dot / len)));
+          if (ux * vy - uy * vx < 0) a = -a;
+          return a;
+        };
+        const ux = (x1p - cxp) / radiusX,
+          uy = (y1p - cyp) / radiusY;
+        const vx = (-x1p - cxp) / radiusX,
+          vy = (-y1p - cyp) / radiusY;
+        const theta1 = angle(1, 0, ux, uy);
+        let dTheta = angle(ux, uy, vx, vy);
+        if (!sweep && dTheta > 0) dTheta -= Math.PI * 2;
+        if (sweep && dTheta < 0) dTheta += Math.PI * 2;
+        const steps = Math.max(4, Math.round(Math.abs(dTheta) / (Math.PI / 24)));
+        for (let t = 1; t <= steps; t++) {
+          if (t === steps) {
+            line(x, y);
+            break;
+          }
+          const theta = theta1 + (dTheta * t) / steps;
+          const cosT = Math.cos(theta),
+            sinT = Math.sin(theta);
+          line(
+            centerX + cosPhi * radiusX * cosT - sinPhi * radiusY * sinT,
+            centerY + sinPhi * radiusX * cosT + cosPhi * radiusY * sinT,
+          );
+        }
       }
       cx = x;
       cy = y;
