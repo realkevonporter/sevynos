@@ -83,6 +83,30 @@ export interface FileChooserRequest {
 }
 
 /**
+ * A page called navigator.credentials.create/get (WebAuthn): webd
+ * parks the ceremony until the shell answers it. The request is
+ * the bridge's serialization (base64url fields); origin was
+ * already checked against the tab's real URL by the supervisor,
+ * and `sevyn passkey` re-validates origin/RP binding before
+ * signing. The shell's job is consent + device passcode (user
+ * verification), then resolving with the credential JSON — or an
+ * {error, name} object on cancel.
+ */
+export interface PasskeyRequest {
+  id: string;
+  tabId: string;
+  kind: "create" | "get";
+  request: {
+    origin: string;
+    rpId: string;
+    rpName?: string;
+    userName?: string;
+    userDisplayName?: string;
+    [key: string]: unknown;
+  };
+}
+
+/**
  * One entry of the curated web-app catalog (Office / YouTube /
  * Facebook / Instagram / WhatsApp / X). These are web apps, not
  * native ports: `webApp: true` is on the wire so no surface can
@@ -153,6 +177,9 @@ export interface WebdClient {
   pwaManifest(id: string): Promise<PwaManifest | null>;
   pwaInstall(id: string): Promise<{ id: string; name: string }>;
   fileChoosers(): Promise<FileChooserRequest[]>;
+  passkeyRequests(): Promise<PasskeyRequest[]>;
+  /** Resolve with the credential JSON (or {error,name}); returns what's left. */
+  resolvePasskey(id: string, resultJson: string): Promise<PasskeyRequest[]>;
   /** Resolve with absolute paths ([] = cancel); returns what's left. */
   resolveFileChooser(
     id: string,
@@ -464,6 +491,25 @@ export class CliWebdClient implements WebdClient {
     if (code !== 0 || !data || data.error)
       throw new Error(
         data?.error ?? "file-chooser-resolve failed (" + code + ")",
+      );
+    return data.requests ?? [];
+  }
+  async passkeyRequests() {
+    const { data } = await verb<{ requests: PasskeyRequest[] }>([
+      "passkey-requests",
+      "--owner",
+      this.owner,
+    ]);
+    return data?.requests ?? [];
+  }
+  async resolvePasskey(id: string, resultJson: string) {
+    const { code, data } = await verb<{
+      requests?: PasskeyRequest[];
+      error?: string;
+    }>(["passkey-resolve", id, resultJson]);
+    if (code !== 0 || !data || data.error)
+      throw new Error(
+        data?.error ?? "passkey-resolve failed (" + code + ")",
       );
     return data.requests ?? [];
   }

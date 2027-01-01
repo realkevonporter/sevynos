@@ -105,6 +105,7 @@ for (const label of [
   'label="Current passcode"',
   'label="New passcode"',
   'label="Confirm passcode"',
+  'label="Device passcode"',
 ]) {
   assert(settings.includes(label), "secret field " + label);
 }
@@ -113,7 +114,7 @@ assert(
   "provider API key secret fields (Muse/ChatGPT/Gemini)",
 );
 const secretUses = settings.split("<SecretField").length - 1;
-assert(secretUses === 6, "six SecretField sites, got " + secretUses);
+assert(secretUses === 7, "seven SecretField sites, got " + secretUses);
 
 // CLI parity: every sevyn command literal in the port exists in
 // the reconciler Settings.tsx — or, for verbs newer than the

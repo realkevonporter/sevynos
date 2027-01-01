@@ -57,6 +57,14 @@
  *                              client's verify path; exit 0 match,
  *                              1 mismatch, 2 no/corrupt record)
  *   sevyn lock clear-passcode  delete the passcode record (recovery)
+ *   sevyn passkey status|list  platform WebAuthn authenticator
+ *                              (ES256, attestation "none"; list
+ *                              prints no secret material)
+ *   sevyn passkey create|get <passcode> <request-b64url>
+ *                              WebAuthn ceremony for Falcon's
+ *                              navigator.credentials bridge; the
+ *                              device passcode is user verification
+ *   sevyn passkey remove <passcode> <credential-id>
  *   sevyn dialog about|force-quit|incall
  *                              open About This SevynOS / Force Quit
  *                              as a real toplevel window (its own
@@ -389,6 +397,15 @@ static void print_usage(FILE *f)
             "                              2 no/corrupt record)\n"
             "  sevyn lock clear-passcode delete the passcode record\n"
             "                              (recovery use)\n"
+            "  sevyn passkey status      platform authenticator: ES256,\n"
+            "                              attestation none, count\n"
+            "  sevyn passkey list        passkeys on this device (no\n"
+            "                              secret material)\n"
+            "  sevyn passkey create|get <passcode> <request-b64url>\n"
+            "                              WebAuthn ceremony (Falcon\n"
+            "                              consent prompt drives this;\n"
+            "                              passcode = user verification)\n"
+            "  sevyn passkey remove <passcode> <credential-id>\n"
             "  sevyn dialog about|force-quit|incall\n"
             "                              open About This SevynOS / Force Quit / In Call\n"
             "                              as a real toplevel window (its own\n"
@@ -8521,6 +8538,1318 @@ static int cmd_id(int argc, char **argv)
         if (argc != 3)
             return usage();
         return cmd_id_signout();
+    }
+    return usage();
+}
+
+/* passkey — platform WebAuthn authenticator (`sevyn passkey`)        */
+/* ------------------------------------------------------------------ */
+
+/* A real ES256 platform authenticator, in-tree, because WPE WebKit
+ * has no WebAuthn and the GF65 has no TPM / libfido2 / USB security
+ * key path. Falcon's injected navigator.credentials bridge parks a
+ * ceremony in webd; the Browser app shows the consent prompt, the
+ * user enters the device passcode, and this verb runs the ceremony.
+ * Keys never enter the tab process: the tab only ever sees the
+ * finished assertion/attestation JSON.
+ *
+ * Honest limits, stated not hidden:
+ *  - attestation format is "none" (no attestation statement, zero
+ *    AAGUID): we have no authenticator certificate to present, and
+ *    inventing one would be a fake. RPs that require direct
+ *    attestation will refuse registration — that is their call.
+ *  - ES256 (COSE -7) only. No RS256/EdDSA, no cross-platform
+ *    (USB/NFC/BLE) authenticator: `authenticatorAttachment:
+ *    "cross-platform"` requests fail NotSupportedError in Falcon.
+ *  - The private key is AES-256-GCM encrypted at rest under a key
+ *    derived from the device passcode (PBKDF2-HMAC-SHA256), in a
+ *    0600 record under a 0700 directory. That is not a secure
+ *    enclave: an attacker with the record AND the 6-digit passcode
+ *    (or enough offline guesses against PBKDF2) has the key. The
+ *    passcode is verified against the lock record first, and the
+ *    UV flag is set only after that verification succeeds.
+ *  - No passcode set = no user verification = no ceremony. We do
+ *    not mint passkeys gated on nothing.
+ *  - Passkey lock-screen unlock is NOT claimed: the lock client
+ *    has no WebAuthn RP to assert to. This is for web sign-in
+ *    (e.g. Sevyn ID / Zitadel at auth.sevynid.com).
+ *
+ * Ceremony request (one base64url JSON argument — the exec bridge
+ * splits on whitespace, same reason dialog payloads are base64):
+ *   create: {origin, rpId, rpName, challenge, userId, userName,
+ *            userDisplayName, excludeCredentials[], algorithms[]}
+ *   get:    {origin, rpId, challenge, allowCredentials[]}
+ * challenge/userId/credential ids are base64url. Origin and RP id
+ * are re-validated HERE (the tab is untrusted): https origin (http
+ * only for localhost), rpId must be the origin host or a registrable
+ * suffix of it. clientDataJSON is built here from the validated
+ * origin + challenge, never taken from the page.
+ *
+ * Output: one JSON object on stdout (the WebAuthn credential in
+ * base64url fields, ready for Falcon to rehydrate into ArrayBuffers),
+ * or {"error": "...", "name": "<DOMException name>"} + exit 1.
+ * The passcode arrives as an argv argument like `lock set-passcode`
+ * (the host exec bridge gives children stdin /dev/null); it is copied
+ * and the argv string wiped at once. It is never logged.
+ *
+ * Records: $SEVYN_PASSKEY_DIR (default /data/passkeys), one
+ * <credential-id>.json per resident credential. Creating a passkey
+ * for an rpId+userId that already has one replaces it (platform
+ * authenticator behaviour), after the excludeCredentials check.
+ */
+
+#define PASSKEY_DIR_DEFAULT "/data/passkeys"
+#define PASSKEY_PBKDF2_ITERATIONS 210000
+#define PASSKEY_MAX_RECORDS 256
+
+static const char *passkey_dir(void)
+{
+    return env_or("SEVYN_PASSKEY_DIR", PASSKEY_DIR_DEFAULT);
+}
+
+/* fprint_json_escaped escapes but does not quote; passkey output
+ * wants quoted JSON strings everywhere. */
+static void pk_print_json_string(FILE *f, const char *s)
+{
+    fputc('"', f);
+    fprint_json_escaped(f, s ? s : "");
+    fputc('"', f);
+}
+
+/* Ceremony failure: machine-readable DOMException name for Falcon
+ * plus a plain reason for the consent sheet / Terminal. */
+static int passkey_fail(const char *name, const char *reason)
+{
+    printf("{\"error\":");
+    pk_print_json_string(stdout, reason);
+    printf(",\"name\":");
+    pk_print_json_string(stdout, name);
+    printf("}\n");
+    fprintf(stderr, "error: %s\n", reason);
+    return 1;
+}
+
+/* --- small JSON readers (request + record are flat objects) ------ */
+
+/* Find `"key"` then its ':'; returns pointer just past ':' or NULL. */
+static const char *pk_json_value(const char *text, const char *key)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(text, pat);
+    if (!p)
+        return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    if (*p != ':')
+        return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    return p;
+}
+
+static void pk_utf8_encode(char **out, unsigned int cp)
+{
+    if (cp < 0x80) {
+        *(*out)++ = (char)cp;
+    } else if (cp < 0x800) {
+        *(*out)++ = (char)(0xc0 | (cp >> 6));
+        *(*out)++ = (char)(0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+        *(*out)++ = (char)(0xe0 | (cp >> 12));
+        *(*out)++ = (char)(0x80 | ((cp >> 6) & 0x3f));
+        *(*out)++ = (char)(0x80 | (cp & 0x3f));
+    } else {
+        *(*out)++ = (char)(0xf0 | (cp >> 18));
+        *(*out)++ = (char)(0x80 | ((cp >> 12) & 0x3f));
+        *(*out)++ = (char)(0x80 | ((cp >> 6) & 0x3f));
+        *(*out)++ = (char)(0x80 | (cp & 0x3f));
+    }
+}
+
+/* Parse one JSON string at p (p points at the opening quote).
+ * Returns malloc'd unescaped value and advances *next past the
+ * closing quote, or NULL on malformed input. */
+static char *pk_json_parse_string(const char *p, const char **next)
+{
+    if (*p != '"')
+        return NULL;
+    p++;
+    char *out = malloc(strlen(p) + 1);
+    if (!out)
+        return NULL;
+    char *o = out;
+    while (*p && *p != '"') {
+        if (*p != '\\') {
+            *o++ = *p++;
+            continue;
+        }
+        p++;
+        switch (*p) {
+        case '"': *o++ = '"'; p++; break;
+        case '\\': *o++ = '\\'; p++; break;
+        case '/': *o++ = '/'; p++; break;
+        case 'b': *o++ = '\b'; p++; break;
+        case 'f': *o++ = '\f'; p++; break;
+        case 'n': *o++ = '\n'; p++; break;
+        case 'r': *o++ = '\r'; p++; break;
+        case 't': *o++ = '\t'; p++; break;
+        case 'u': {
+            unsigned int cp = 0;
+            int ok = 1;
+            for (int i = 1; i <= 4; i++) {
+                char c = p[i];
+                cp <<= 4;
+                if (c >= '0' && c <= '9') cp |= (unsigned int)(c - '0');
+                else if (c >= 'a' && c <= 'f') cp |= (unsigned int)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') cp |= (unsigned int)(c - 'A' + 10);
+                else ok = 0;
+            }
+            if (!ok) { free(out); return NULL; }
+            p += 5;
+            /* Surrogate pair. */
+            if (cp >= 0xd800 && cp <= 0xdbff && p[0] == '\\' && p[1] == 'u') {
+                unsigned int lo = 0;
+                int ok2 = 1;
+                for (int i = 2; i <= 5; i++) {
+                    char c = p[i];
+                    lo <<= 4;
+                    if (c >= '0' && c <= '9') lo |= (unsigned int)(c - '0');
+                    else if (c >= 'a' && c <= 'f') lo |= (unsigned int)(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') lo |= (unsigned int)(c - 'A' + 10);
+                    else ok2 = 0;
+                }
+                if (ok2 && lo >= 0xdc00 && lo <= 0xdfff) {
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    p += 6;
+                }
+            }
+            pk_utf8_encode(&o, cp);
+            break;
+        }
+        default:
+            free(out);
+            return NULL;
+        }
+    }
+    if (*p != '"') {
+        free(out);
+        return NULL;
+    }
+    *o = '\0';
+    if (next)
+        *next = p + 1;
+    return out;
+}
+
+static char *pk_json_string(const char *text, const char *key)
+{
+    const char *p = pk_json_value(text, key);
+    if (!p)
+        return NULL;
+    return pk_json_parse_string(p, NULL);
+}
+
+static long pk_json_long(const char *text, const char *key, long dflt)
+{
+    const char *p = pk_json_value(text, key);
+    if (!p)
+        return dflt;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    return end == p ? dflt : v;
+}
+
+/* String array at "key": fills items[] with malloc'd strings.
+ * Returns count, or -1 when the key is absent / not an array. */
+static int pk_json_string_array(const char *text, const char *key,
+                                char **items, int cap)
+{
+    const char *p = pk_json_value(text, key);
+    if (!p || *p != '[')
+        return -1;
+    p++;
+    int n = 0;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == ',')
+            p++;
+        if (*p == ']')
+            return n;
+        if (*p != '"' || n >= cap)
+            return -1;
+        const char *next = NULL;
+        char *s = pk_json_parse_string(p, &next);
+        if (!s)
+            return -1;
+        items[n++] = s;
+        p = next;
+    }
+}
+
+/* Does the integer array at "key" contain want? -1 absent, else 0/1. */
+static int pk_json_int_array_has(const char *text, const char *key, long want)
+{
+    const char *p = pk_json_value(text, key);
+    if (!p || *p != '[')
+        return -1;
+    p++;
+    while (*p && *p != ']') {
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end != p) {
+            if (v == want)
+                return 1;
+            p = end;
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
+/* --- CBOR writer (the subset attestation/COSE need) -------------- */
+
+typedef struct {
+    unsigned char *buf;
+    size_t len, cap;
+    int err;
+} pk_cbor_t;
+
+static void pk_cbor_put(pk_cbor_t *c, const void *data, size_t n)
+{
+    if (c->err)
+        return;
+    if (c->len + n > c->cap) {
+        size_t cap = (c->len + n) * 2 + 64;
+        unsigned char *nb = realloc(c->buf, cap);
+        if (!nb) {
+            c->err = 1;
+            return;
+        }
+        c->buf = nb;
+        c->cap = cap;
+    }
+    memcpy(c->buf + c->len, data, n);
+    c->len += n;
+}
+
+static void pk_cbor_head(pk_cbor_t *c, unsigned int major,
+                         unsigned long long val)
+{
+    unsigned char b[9];
+    unsigned int mt = major << 5;
+    if (val < 24) {
+        b[0] = (unsigned char)(mt | val);
+        pk_cbor_put(c, b, 1);
+    } else if (val <= 0xff) {
+        b[0] = (unsigned char)(mt | 24);
+        b[1] = (unsigned char)val;
+        pk_cbor_put(c, b, 2);
+    } else if (val <= 0xffff) {
+        b[0] = (unsigned char)(mt | 25);
+        b[1] = (unsigned char)(val >> 8);
+        b[2] = (unsigned char)val;
+        pk_cbor_put(c, b, 3);
+    } else if (val <= 0xffffffffULL) {
+        b[0] = (unsigned char)(mt | 26);
+        for (int i = 0; i < 4; i++)
+            b[1 + i] = (unsigned char)(val >> (24 - 8 * i));
+        pk_cbor_put(c, b, 5);
+    } else {
+        b[0] = (unsigned char)(mt | 27);
+        for (int i = 0; i < 8; i++)
+            b[1 + i] = (unsigned char)(val >> (56 - 8 * i));
+        pk_cbor_put(c, b, 9);
+    }
+}
+
+static void pk_cbor_int(pk_cbor_t *c, long long v)
+{
+    if (v >= 0)
+        pk_cbor_head(c, 0, (unsigned long long)v);
+    else
+        pk_cbor_head(c, 1, (unsigned long long)(-1 - v));
+}
+
+static void pk_cbor_bytes(pk_cbor_t *c, const unsigned char *data, size_t n)
+{
+    pk_cbor_head(c, 2, n);
+    pk_cbor_put(c, data, n);
+}
+
+static void pk_cbor_text(pk_cbor_t *c, const char *s)
+{
+    pk_cbor_head(c, 3, strlen(s));
+    pk_cbor_put(c, s, strlen(s));
+}
+
+/* --- credential records ------------------------------------------- */
+
+typedef struct {
+    char *id;              /* credential id, base64url */
+    char *rp_id;
+    char *rp_name;
+    char *user_id;         /* base64url */
+    char *user_name;
+    char *user_display_name;
+    long created;          /* epoch seconds */
+    long sign_count;
+    char *salt;            /* base64url, PBKDF2 salt */
+    char *iv;              /* base64url, AES-GCM iv */
+    char *tag;             /* base64url, AES-GCM tag */
+    char *key;             /* base64url, encrypted PKCS#8 DER */
+} pk_record_t;
+
+static void pk_record_free(pk_record_t *r)
+{
+    free(r->id); free(r->rp_id); free(r->rp_name); free(r->user_id);
+    free(r->user_name); free(r->user_display_name); free(r->salt);
+    free(r->iv); free(r->tag); free(r->key);
+    memset(r, 0, sizeof(*r));
+}
+
+static int pk_ensure_dir(void)
+{
+    const char *dir = passkey_dir();
+    if (mkdir(dir, 0700) == 0) {
+        chmod(dir, 0700);
+        return 0;
+    }
+    if (errno == EEXIST) {
+        struct stat st;
+        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode))
+            return 0;
+    }
+    return -1;
+}
+
+/* Credential ids are base64url: safe as a filename, but verify
+ * before using one from argv/records as a path component. */
+static int pk_id_filename_safe(const char *id)
+{
+    size_t n = strlen(id);
+    if (n == 0 || n > 128)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+static int pk_record_path(const char *id, char *out, size_t cap)
+{
+    if (!pk_id_filename_safe(id))
+        return -1;
+    return snprintf(out, cap, "%s/%s.json", passkey_dir(), id) >= (int)cap
+               ? -1
+               : 0;
+}
+
+/* Atomic 0600 write (temp + rename, the lock record's pattern). */
+static int pk_write_record(const pk_record_t *r)
+{
+    if (pk_ensure_dir() != 0)
+        return -1;
+    char path[1024], tmp[1088];
+    if (pk_record_path(r->id, path, sizeof(path)) != 0)
+        return -1;
+    snprintf(tmp, sizeof(tmp), "%s/.tmp.%ld", passkey_dir(), (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return -1;
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        return -1;
+    }
+    fprintf(f, "{\"v\":1,\"id\":");
+    pk_print_json_string(f, r->id);
+    fprintf(f, ",\"rpId\":");
+    pk_print_json_string(f, r->rp_id);
+    fprintf(f, ",\"rpName\":");
+    pk_print_json_string(f, r->rp_name ? r->rp_name : "");
+    fprintf(f, ",\"userId\":");
+    pk_print_json_string(f, r->user_id);
+    fprintf(f, ",\"userName\":");
+    pk_print_json_string(f, r->user_name ? r->user_name : "");
+    fprintf(f, ",\"userDisplayName\":");
+    pk_print_json_string(f, r->user_display_name ? r->user_display_name : "");
+    fprintf(f, ",\"created\":%ld,\"signCount\":%ld,\"salt\":", r->created,
+            r->sign_count);
+    pk_print_json_string(f, r->salt);
+    fprintf(f, ",\"iv\":");
+    pk_print_json_string(f, r->iv);
+    fprintf(f, ",\"tag\":");
+    pk_print_json_string(f, r->tag);
+    fprintf(f, ",\"key\":");
+    pk_print_json_string(f, r->key);
+    fprintf(f, "}\n");
+    int ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    chmod(path, 0600);
+    return 0;
+}
+
+static int pk_read_record_file(const char *path, pk_record_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    char *text = read_file_cap(path, 65536);
+    if (!text)
+        return -1;
+    r->id = pk_json_string(text, "id");
+    r->rp_id = pk_json_string(text, "rpId");
+    r->rp_name = pk_json_string(text, "rpName");
+    r->user_id = pk_json_string(text, "userId");
+    r->user_name = pk_json_string(text, "userName");
+    r->user_display_name = pk_json_string(text, "userDisplayName");
+    r->created = pk_json_long(text, "created", 0);
+    r->sign_count = pk_json_long(text, "signCount", 0);
+    r->salt = pk_json_string(text, "salt");
+    r->iv = pk_json_string(text, "iv");
+    r->tag = pk_json_string(text, "tag");
+    r->key = pk_json_string(text, "key");
+    free(text);
+    if (!r->id || !r->rp_id || !r->user_id || !r->salt || !r->iv ||
+        !r->tag || !r->key || !pk_id_filename_safe(r->id)) {
+        pk_record_free(r);
+        return -1;
+    }
+    return 0;
+}
+
+/* Load every readable record. Returns count (records[] malloc'd
+ * entries the caller frees with pk_record_free), or -1 when the
+ * directory cannot be read for a reason other than absence. */
+static int pk_load_records(pk_record_t *records, int cap)
+{
+    DIR *d = opendir(passkey_dir());
+    if (!d)
+        return errno == ENOENT ? 0 : -1;
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && n < cap) {
+        size_t len = strlen(ent->d_name);
+        if (len < 6 || strcmp(ent->d_name + len - 5, ".json") != 0)
+            continue;
+        char path[1024];
+        if (snprintf(path, sizeof(path), "%s/%s", passkey_dir(),
+                     ent->d_name) >= (int)sizeof(path))
+            continue;
+        if (pk_read_record_file(path, &records[n]) == 0)
+            n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static void pk_free_records(pk_record_t *records, int n)
+{
+    for (int i = 0; i < n; i++)
+        pk_record_free(&records[i]);
+}
+
+/* --- key encryption (passcode-derived AES-256-GCM) ---------------- */
+
+static int pk_derive_key(const char *passcode, const unsigned char *salt,
+                         size_t salt_len, unsigned char key[32])
+{
+    return PKCS5_PBKDF2_HMAC(passcode, (int)strlen(passcode), salt,
+                             (int)salt_len, PASSKEY_PBKDF2_ITERATIONS,
+                             EVP_sha256(), 32, key) == 1
+               ? 0
+               : -1;
+}
+
+static int pk_gcm_crypt(int encrypt, const unsigned char key[32],
+                        const unsigned char *iv, size_t iv_len,
+                        const unsigned char *in, size_t in_len,
+                        unsigned char *out, unsigned char tag[16])
+{
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx)
+        return -1;
+    int ok = 0, len = 0;
+    if ((encrypt ? EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL,
+                                      NULL)
+                 : EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL,
+                                      NULL)) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv_len,
+                            NULL) == 1 &&
+        (encrypt ? EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv)
+                 : EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv)) == 1 &&
+        (encrypt ? EVP_EncryptUpdate(ctx, out, &len, in, (int)in_len)
+                 : EVP_DecryptUpdate(ctx, out, &len, in, (int)in_len)) == 1 &&
+        (size_t)len == in_len) {
+        if (encrypt) {
+            ok = EVP_EncryptFinal_ex(ctx, out + len, &len) == 1 &&
+                 EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
+        } else {
+            ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
+                                     (void *)tag) == 1 &&
+                 EVP_DecryptFinal_ex(ctx, out + in_len, &len) == 1;
+        }
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    return ok ? 0 : -1;
+}
+
+/* --- origin / RP validation --------------------------------------- */
+
+/* Parse "scheme://host[:port]" (a serialized origin: no path).
+ * Fills host (lowercased) and *is_https. 0 ok, -1 malformed. */
+static int pk_parse_origin(const char *origin, char *host, size_t cap,
+                           int *is_https)
+{
+    const char *p;
+    if (strncmp(origin, "https://", 8) == 0) {
+        *is_https = 1;
+        p = origin + 8;
+    } else if (strncmp(origin, "http://", 7) == 0) {
+        *is_https = 0;
+        p = origin + 7;
+    } else {
+        return -1;
+    }
+    if (!*p || strchr(p, '/') || strchr(p, '@') || strchr(p, '?') ||
+        strchr(p, '#'))
+        return -1;
+    /* Strip :port (digits only). IPv6 literals are not valid RP ids
+     * for WebAuthn purposes here; refuse rather than guess. */
+    char buf[256];
+    if (strlen(p) >= sizeof(buf) || strchr(p, '['))
+        return -1;
+    snprintf(buf, sizeof(buf), "%s", p);
+    char *colon = strrchr(buf, ':');
+    if (colon) {
+        if (!colon[1])
+            return -1;
+        for (char *q = colon + 1; *q; q++)
+            if (!isdigit((unsigned char)*q))
+                return -1;
+        *colon = '\0';
+    }
+    size_t n = strlen(buf);
+    if (n == 0 || n >= cap)
+        return -1;
+    for (size_t i = 0; i < n; i++) {
+        char c = (char)tolower((unsigned char)buf[i]);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+              c == '.'))
+            return -1;
+        host[i] = c;
+    }
+    host[n] = '\0';
+    if (host[0] == '.' || host[n - 1] == '.' || strstr(host, ".."))
+        return -1;
+    return 0;
+}
+
+static int pk_rp_id_valid_for_host(const char *rp_id, const char *host)
+{
+    size_t rn = strlen(rp_id), hn = strlen(host);
+    if (rn == 0 || rn > hn)
+        return 0;
+    for (size_t i = 0; i < rn; i++) {
+        char c = rp_id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+              c == '.'))
+            return 0;
+    }
+    if (rp_id[0] == '.' || rp_id[rn - 1] == '.' || strstr(rp_id, ".."))
+        return 0;
+    if (strcmp(rp_id, host) == 0)
+        return 1;
+    /* Registrable suffix: host ends with ".<rpId>". (Public-suffix
+     * list checks are out of scope; an RP claiming "com" would pass
+     * here but no real RP does, and the consent prompt shows the
+     * origin host the user is actually on.) */
+    return hn > rn && host[hn - rn - 1] == '.' &&
+           strcmp(host + hn - rn, rp_id) == 0;
+}
+
+/* Shared ceremony gate: decode the request, validate origin/RP/
+ * challenge, verify the passcode (user verification). On success
+ * the caller owns the malloc'd strings. Returns 0, or the exit code
+ * after printing the failure JSON. */
+typedef struct {
+    char *origin;
+    char *rp_id;
+    char *challenge_b64;   /* re-encoded, canonical */
+    unsigned char challenge[64];
+    size_t challenge_len;
+} pk_ceremony_t;
+
+static int pk_ceremony_begin(const char *request_json, const char *passcode,
+                             pk_ceremony_t *cer)
+{
+    memset(cer, 0, sizeof(*cer));
+    cer->origin = pk_json_string(request_json, "origin");
+    cer->rp_id = pk_json_string(request_json, "rpId");
+    char *challenge = pk_json_string(request_json, "challenge");
+    if (!cer->origin || !cer->rp_id || !challenge) {
+        free(challenge);
+        return passkey_fail("TypeError",
+                            "passkey request is missing origin, rpId or "
+                            "challenge");
+    }
+    char host[256];
+    int is_https = 0;
+    if (pk_parse_origin(cer->origin, host, sizeof(host), &is_https) != 0) {
+        free(challenge);
+        return passkey_fail("SecurityError",
+                            "passkey origin is not a valid web origin");
+    }
+    if (!is_https && strcmp(host, "localhost") != 0 &&
+        strcmp(host, "127.0.0.1") != 0) {
+        free(challenge);
+        return passkey_fail("SecurityError",
+                            "passkeys require a secure (https) origin");
+    }
+    if (!pk_rp_id_valid_for_host(cer->rp_id, host)) {
+        free(challenge);
+        return passkey_fail("SecurityError",
+                            "passkey rpId does not match the origin");
+    }
+    if (sevyn_id_b64url_decode(challenge, cer->challenge,
+                               sizeof(cer->challenge),
+                               &cer->challenge_len) != 0 ||
+        cer->challenge_len < 16) {
+        free(challenge);
+        return passkey_fail("TypeError",
+                            "passkey challenge must be at least 16 bytes");
+    }
+    free(challenge);
+    cer->challenge_b64 = malloc(96);
+    if (!cer->challenge_b64 ||
+        sevyn_id_b64url_encode(cer->challenge, cer->challenge_len,
+                               cer->challenge_b64, 96) != 0)
+        return passkey_fail("UnknownError", "out of memory");
+    /* User verification: the device passcode, checked against the
+     * lock record. No record -> UV is impossible -> refuse honestly
+     * instead of minting an ungated credential. */
+    int v = lock_verify_code(passcode);
+    if (v == -1)
+        return passkey_fail("NotSupportedError",
+                            "set a device passcode first — passkeys are "
+                            "verified with it");
+    if (v != 1)
+        return passkey_fail("NotAllowedError",
+                            v == 0 ? "incorrect passcode"
+                                   : "passcode record is unreadable");
+    return 0;
+}
+
+static void pk_ceremony_free(pk_ceremony_t *cer)
+{
+    free(cer->origin);
+    free(cer->rp_id);
+    free(cer->challenge_b64);
+    memset(cer, 0, sizeof(*cer));
+}
+
+/* clientDataJSON, built here from validated fields only. */
+static char *pk_client_data_json(const char *type, const pk_ceremony_t *cer)
+{
+    size_t cap = strlen(type) + strlen(cer->challenge_b64) +
+                 strlen(cer->origin) + 96;
+    char *out = malloc(cap);
+    if (!out)
+        return NULL;
+    /* origin/challenge are validated charsets (no quotes/backslash),
+     * so plain interpolation cannot break out of the JSON string. */
+    snprintf(out, cap,
+             "{\"type\":\"%s\",\"challenge\":\"%s\",\"origin\":\"%s\","
+             "\"crossOrigin\":false}",
+             type, cer->challenge_b64, cer->origin);
+    return out;
+}
+
+static char *pk_b64url_dup(const unsigned char *data, size_t len)
+{
+    size_t cap = ((len + 2) / 3) * 4 + 1;
+    char *out = malloc(cap);
+    if (!out)
+        return NULL;
+    if (sevyn_id_b64url_encode(data, len, out, cap) != 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* --- create -------------------------------------------------------- */
+
+static int cmd_passkey_create(const char *passcode, const char *request_json)
+{
+    pk_ceremony_t cer;
+    int rc = pk_ceremony_begin(request_json, passcode, &cer);
+    if (rc != 0) {
+        pk_ceremony_free(&cer);
+        return rc;
+    }
+    /* ES256 must be among the offered algorithms when the RP listed
+     * any (Falcon forwards pubKeyCredParams verbatim). */
+    if (pk_json_int_array_has(request_json, "algorithms", -7) == 0) {
+        pk_ceremony_free(&cer);
+        return passkey_fail("NotSupportedError",
+                            "this device creates ES256 passkeys only, and "
+                            "the site did not offer ES256");
+    }
+    char *user_id = pk_json_string(request_json, "userId");
+    char *user_name = pk_json_string(request_json, "userName");
+    char *user_display = pk_json_string(request_json, "userDisplayName");
+    char *rp_name = pk_json_string(request_json, "rpName");
+    unsigned char user_id_bytes[64];
+    size_t user_id_len = 0;
+    if (!user_id ||
+        sevyn_id_b64url_decode(user_id, user_id_bytes,
+                               sizeof(user_id_bytes), &user_id_len) != 0 ||
+        user_id_len == 0) {
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("TypeError",
+                            "passkey request is missing a valid user id");
+    }
+    /* Canonical userId encoding for storage/comparison. */
+    char *user_id_canon = pk_b64url_dup(user_id_bytes, user_id_len);
+    free(user_id);
+    user_id = user_id_canon;
+
+    pk_record_t *records = calloc(PASSKEY_MAX_RECORDS, sizeof(pk_record_t));
+    if (!records) {
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "out of memory");
+    }
+    int n = pk_load_records(records, PASSKEY_MAX_RECORDS);
+    if (n < 0) {
+        free(records);
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError",
+                            "passkey store is unreadable");
+    }
+    /* excludeCredentials: the RP says this authenticator already has
+     * a credential for the account — InvalidStateError, per spec. */
+    char *excluded[32];
+    int n_excluded = pk_json_string_array(request_json, "excludeCredentials",
+                                          excluded, 32);
+    int excluded_hit = 0;
+    for (int i = 0; i < n_excluded && !excluded_hit; i++)
+        for (int j = 0; j < n; j++)
+            if (strcmp(excluded[i], records[j].id) == 0)
+                excluded_hit = 1;
+    for (int i = 0; i < n_excluded; i++)
+        free(excluded[i]);
+    if (excluded_hit) {
+        pk_free_records(records, n);
+        free(records);
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("InvalidStateError",
+                            "a passkey for this account already exists on "
+                            "this device");
+    }
+
+    /* ES256 keypair. */
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+    EVP_PKEY *pkey = NULL;
+    if (!kctx || EVP_PKEY_keygen_init(kctx) <= 0 ||
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(
+            kctx, NID_X9_62_prime256v1) <= 0 ||
+        EVP_PKEY_keygen(kctx, &pkey) <= 0 || !pkey) {
+        EVP_PKEY_CTX_free(kctx);
+        pk_free_records(records, n);
+        free(records);
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "could not generate a key");
+    }
+    EVP_PKEY_CTX_free(kctx);
+
+    unsigned char cred_id[32];
+    unsigned char salt[16], iv[12];
+    if (sevyn_id_random_bytes(cred_id, sizeof(cred_id)) != 0 ||
+        sevyn_id_random_bytes(salt, sizeof(salt)) != 0 ||
+        sevyn_id_random_bytes(iv, sizeof(iv)) != 0) {
+        EVP_PKEY_free(pkey);
+        pk_free_records(records, n);
+        free(records);
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "could not generate randomness");
+    }
+    char *cred_id_b64 = pk_b64url_dup(cred_id, sizeof(cred_id));
+
+    /* Public point for the COSE key. */
+    BIGNUM *qx = NULL, *qy = NULL;
+    unsigned char x[32], y[32];
+    int have_point = EVP_PKEY_get_bn_param(pkey, "qx", &qx) == 1 &&
+                     EVP_PKEY_get_bn_param(pkey, "qy", &qy) == 1 &&
+                     BN_bn2binpad(qx, x, 32) == 32 &&
+                     BN_bn2binpad(qy, y, 32) == 32;
+    BN_free(qx);
+    BN_free(qy);
+
+    /* Encrypt the private key (PKCS#8 DER) under the passcode. */
+    unsigned char *der = NULL;
+    int der_len = i2d_PrivateKey(pkey, &der);
+    unsigned char wrap_key[32], tag[16];
+    unsigned char *cipher = NULL;
+    int stored = 0;
+    pk_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    if (have_point && cred_id_b64 && der_len > 0 &&
+        pk_derive_key(passcode, salt, sizeof(salt), wrap_key) == 0) {
+        cipher = malloc((size_t)der_len);
+        if (cipher &&
+            pk_gcm_crypt(1, wrap_key, iv, sizeof(iv), der, (size_t)der_len,
+                         cipher, tag) == 0) {
+            rec.id = strdup(cred_id_b64);
+            rec.rp_id = strdup(cer.rp_id);
+            rec.rp_name = rp_name ? strdup(rp_name) : strdup("");
+            rec.user_id = strdup(user_id);
+            rec.user_name = user_name ? strdup(user_name) : strdup("");
+            rec.user_display_name =
+                user_display ? strdup(user_display) : strdup("");
+            rec.created = (long)time(NULL);
+            rec.sign_count = 0;
+            rec.salt = pk_b64url_dup(salt, sizeof(salt));
+            rec.iv = pk_b64url_dup(iv, sizeof(iv));
+            rec.tag = pk_b64url_dup(tag, sizeof(tag));
+            rec.key = pk_b64url_dup(cipher, (size_t)der_len);
+            stored = rec.id && rec.rp_id && rec.user_id && rec.salt &&
+                     rec.iv && rec.tag && rec.key &&
+                     pk_write_record(&rec) == 0;
+        }
+    }
+    lock_wipe(wrap_key, sizeof(wrap_key));
+    if (der) {
+        lock_wipe(der, (size_t)(der_len > 0 ? der_len : 0));
+        OPENSSL_free(der);
+    }
+    free(cipher);
+    EVP_PKEY_free(pkey);
+    if (!stored) {
+        pk_record_free(&rec);
+        free(cred_id_b64);
+        pk_free_records(records, n);
+        free(records);
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError",
+                            "could not store the new passkey");
+    }
+    /* Resident-credential replacement: same rpId+userId, older record
+     * goes away now that the new one is safely stored. */
+    for (int j = 0; j < n; j++) {
+        if (strcmp(records[j].rp_id, cer.rp_id) == 0 &&
+            strcmp(records[j].user_id, user_id) == 0 &&
+            strcmp(records[j].id, cred_id_b64) != 0) {
+            char path[1024];
+            if (pk_record_path(records[j].id, path, sizeof(path)) == 0)
+                unlink(path);
+        }
+    }
+    pk_free_records(records, n);
+    free(records);
+
+    /* authData: rpIdHash | flags(UP|UV|AT) | signCount(0) |
+     * AAGUID(0) | credIdLen | credId | COSE_Key. */
+    unsigned char rp_hash[32];
+    ai_relay_sha256((const unsigned char *)cer.rp_id, strlen(cer.rp_id),
+                    rp_hash);
+    pk_cbor_t cose = {0};
+    pk_cbor_head(&cose, 5, 5);
+    pk_cbor_int(&cose, 1);  pk_cbor_int(&cose, 2);   /* kty: EC2 */
+    pk_cbor_int(&cose, 3);  pk_cbor_int(&cose, -7);  /* alg: ES256 */
+    pk_cbor_int(&cose, -1); pk_cbor_int(&cose, 1);   /* crv: P-256 */
+    pk_cbor_int(&cose, -2); pk_cbor_bytes(&cose, x, 32);
+    pk_cbor_int(&cose, -3); pk_cbor_bytes(&cose, y, 32);
+
+    size_t auth_len = 32 + 1 + 4 + 16 + 2 + sizeof(cred_id) + cose.len;
+    unsigned char *auth = malloc(auth_len);
+    char *client_data = pk_client_data_json("webauthn.create", &cer);
+    pk_cbor_t att = {0};
+    if (auth && client_data && !cose.err) {
+        unsigned char *o = auth;
+        memcpy(o, rp_hash, 32); o += 32;
+        *o++ = 0x45;                    /* UP | UV | AT */
+        memset(o, 0, 4); o += 4;        /* signCount 0 */
+        memset(o, 0, 16); o += 16;      /* AAGUID: none attestation */
+        *o++ = (unsigned char)(sizeof(cred_id) >> 8);
+        *o++ = (unsigned char)sizeof(cred_id);
+        memcpy(o, cred_id, sizeof(cred_id)); o += sizeof(cred_id);
+        memcpy(o, cose.buf, cose.len);
+        pk_cbor_head(&att, 5, 3);
+        pk_cbor_text(&att, "fmt");
+        pk_cbor_text(&att, "none");
+        pk_cbor_text(&att, "attStmt");
+        pk_cbor_head(&att, 5, 0);
+        pk_cbor_text(&att, "authData");
+        pk_cbor_bytes(&att, auth, auth_len);
+    }
+    free(cose.buf);
+    free(auth);
+    char *att_b64 = att.buf && !att.err ? pk_b64url_dup(att.buf, att.len)
+                                         : NULL;
+    free(att.buf);
+    char *cd_b64 = client_data
+                       ? pk_b64url_dup((const unsigned char *)client_data,
+                                       strlen(client_data))
+                       : NULL;
+    free(client_data);
+    if (!att_b64 || !cd_b64) {
+        free(att_b64); free(cd_b64); free(cred_id_b64);
+        pk_record_free(&rec);
+        free(user_id); free(user_name); free(user_display); free(rp_name);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "could not build attestation");
+    }
+    printf("{\"id\":");
+    pk_print_json_string(stdout, cred_id_b64);
+    printf(",\"rawId\":");
+    pk_print_json_string(stdout, cred_id_b64);
+    printf(",\"type\":\"public-key\",\"authenticatorAttachment\":"
+           "\"platform\",\"response\":{\"clientDataJSON\":");
+    pk_print_json_string(stdout, cd_b64);
+    printf(",\"attestationObject\":");
+    pk_print_json_string(stdout, att_b64);
+    printf(",\"transports\":[\"internal\"]}}\n");
+    free(att_b64);
+    free(cd_b64);
+    free(cred_id_b64);
+    pk_record_free(&rec);
+    free(user_id); free(user_name); free(user_display); free(rp_name);
+    pk_ceremony_free(&cer);
+    return 0;
+}
+
+/* --- get ----------------------------------------------------------- */
+
+static int cmd_passkey_get(const char *passcode, const char *request_json)
+{
+    pk_ceremony_t cer;
+    int rc = pk_ceremony_begin(request_json, passcode, &cer);
+    if (rc != 0) {
+        pk_ceremony_free(&cer);
+        return rc;
+    }
+    pk_record_t *records = calloc(PASSKEY_MAX_RECORDS, sizeof(pk_record_t));
+    if (!records) {
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "out of memory");
+    }
+    int n = pk_load_records(records, PASSKEY_MAX_RECORDS);
+    if (n < 0) {
+        free(records);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "passkey store is unreadable");
+    }
+    char *allowed[32];
+    int n_allowed = pk_json_string_array(request_json, "allowCredentials",
+                                         allowed, 32);
+    /* Pick: an allowed credential for this RP, else (discoverable
+     * flow) the most recently created credential for this RP. The
+     * consent prompt has already shown the site; with several
+     * accounts on one RP the newest wins — stated limit, account
+     * picker is future work. */
+    int pick = -1;
+    for (int j = 0; j < n; j++) {
+        if (strcmp(records[j].rp_id, cer.rp_id) != 0)
+            continue;
+        if (n_allowed > 0) {
+            int listed = 0;
+            for (int i = 0; i < n_allowed; i++)
+                if (strcmp(allowed[i], records[j].id) == 0)
+                    listed = 1;
+            if (!listed)
+                continue;
+        }
+        if (pick < 0 || records[j].created >= records[pick].created)
+            pick = j;
+    }
+    for (int i = 0; i < n_allowed; i++)
+        free(allowed[i]);
+    if (pick < 0) {
+        pk_free_records(records, n);
+        free(records);
+        pk_ceremony_free(&cer);
+        return passkey_fail("NotAllowedError",
+                            "no passkey for this site on this device");
+    }
+    pk_record_t *rec = &records[pick];
+
+    /* Decrypt the private key with the verified passcode. */
+    unsigned char salt[32], iv[16], tag[16];
+    size_t salt_len = 0, iv_len = 0, tag_len = 0;
+    unsigned char cipher[512], der[512];
+    size_t cipher_len = 0;
+    unsigned char wrap_key[32];
+    EVP_PKEY *pkey = NULL;
+    if (sevyn_id_b64url_decode(rec->salt, salt, sizeof(salt), &salt_len) ==
+            0 &&
+        sevyn_id_b64url_decode(rec->iv, iv, sizeof(iv), &iv_len) == 0 &&
+        sevyn_id_b64url_decode(rec->tag, tag, sizeof(tag), &tag_len) == 0 &&
+        tag_len == 16 &&
+        sevyn_id_b64url_decode(rec->key, cipher, sizeof(cipher),
+                               &cipher_len) == 0 &&
+        pk_derive_key(passcode, salt, salt_len, wrap_key) == 0 &&
+        pk_gcm_crypt(0, wrap_key, iv, iv_len, cipher, cipher_len, der,
+                     tag) == 0) {
+        const unsigned char *p = der;
+        pkey = d2i_PrivateKey(EVP_PKEY_EC, NULL, &p, (long)cipher_len);
+    }
+    lock_wipe(wrap_key, sizeof(wrap_key));
+    lock_wipe(der, sizeof(der));
+    if (!pkey) {
+        pk_free_records(records, n);
+        free(records);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError",
+                            "stored passkey could not be unlocked");
+    }
+
+    /* Bump + persist the signature counter BEFORE signing, so a
+     * crash cannot reuse a count (clone detection relies on it). */
+    rec->sign_count += 1;
+    if (pk_write_record(rec) != 0) {
+        EVP_PKEY_free(pkey);
+        pk_free_records(records, n);
+        free(records);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError",
+                            "could not update the passkey counter");
+    }
+
+    unsigned char rp_hash[32];
+    ai_relay_sha256((const unsigned char *)cer.rp_id, strlen(cer.rp_id),
+                    rp_hash);
+    unsigned char auth[37];
+    memcpy(auth, rp_hash, 32);
+    auth[32] = 0x05;                    /* UP | UV */
+    auth[33] = (unsigned char)(rec->sign_count >> 24);
+    auth[34] = (unsigned char)(rec->sign_count >> 16);
+    auth[35] = (unsigned char)(rec->sign_count >> 8);
+    auth[36] = (unsigned char)rec->sign_count;
+
+    char *client_data = pk_client_data_json("webauthn.get", &cer);
+    unsigned char cd_hash[32];
+    unsigned char *sig = NULL;
+    size_t sig_len = 0;
+    if (client_data) {
+        ai_relay_sha256((const unsigned char *)client_data,
+                        strlen(client_data), cd_hash);
+        EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+        if (mctx &&
+            EVP_DigestSignInit(mctx, NULL, EVP_sha256(), NULL, pkey) == 1 &&
+            EVP_DigestSignUpdate(mctx, auth, sizeof(auth)) == 1 &&
+            EVP_DigestSignUpdate(mctx, cd_hash, sizeof(cd_hash)) == 1 &&
+            EVP_DigestSignFinal(mctx, NULL, &sig_len) == 1) {
+            sig = malloc(sig_len);
+            if (!sig ||
+                EVP_DigestSignFinal(mctx, sig, &sig_len) != 1) {
+                free(sig);
+                sig = NULL;
+            }
+        }
+        EVP_MD_CTX_free(mctx);
+    }
+    EVP_PKEY_free(pkey);
+    if (!sig || !client_data) {
+        free(sig);
+        free(client_data);
+        pk_free_records(records, n);
+        free(records);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "could not sign the assertion");
+    }
+    char *auth_b64 = pk_b64url_dup(auth, sizeof(auth));
+    char *sig_b64 = pk_b64url_dup(sig, sig_len);
+    char *cd_b64 = pk_b64url_dup((const unsigned char *)client_data,
+                                 strlen(client_data));
+    free(sig);
+    free(client_data);
+    if (!auth_b64 || !sig_b64 || !cd_b64) {
+        free(auth_b64); free(sig_b64); free(cd_b64);
+        pk_free_records(records, n);
+        free(records);
+        pk_ceremony_free(&cer);
+        return passkey_fail("UnknownError", "out of memory");
+    }
+    printf("{\"id\":");
+    pk_print_json_string(stdout, rec->id);
+    printf(",\"rawId\":");
+    pk_print_json_string(stdout, rec->id);
+    printf(",\"type\":\"public-key\",\"authenticatorAttachment\":"
+           "\"platform\",\"response\":{\"clientDataJSON\":");
+    pk_print_json_string(stdout, cd_b64);
+    printf(",\"authenticatorData\":");
+    pk_print_json_string(stdout, auth_b64);
+    printf(",\"signature\":");
+    pk_print_json_string(stdout, sig_b64);
+    printf(",\"userHandle\":");
+    pk_print_json_string(stdout, rec->user_id);
+    printf("}}\n");
+    free(auth_b64);
+    free(sig_b64);
+    free(cd_b64);
+    pk_free_records(records, n);
+    free(records);
+    pk_ceremony_free(&cer);
+    return 0;
+}
+
+/* --- status / list / remove ---------------------------------------- */
+
+static int cmd_passkey_status(void)
+{
+    pk_record_t *records = calloc(PASSKEY_MAX_RECORDS, sizeof(pk_record_t));
+    int n = records ? pk_load_records(records, PASSKEY_MAX_RECORDS) : -1;
+    int count = n < 0 ? 0 : n;
+    if (records && n > 0)
+        pk_free_records(records, n);
+    free(records);
+    lock_record_t lock_rec;
+    int lock_rc = lock_read_record(&lock_rec);
+    if (lock_rc == 0)
+        lock_wipe(&lock_rec, sizeof(lock_rec));
+    printf("{\"platformAuthenticator\":true,\"userVerifying\":true,"
+           "\"attestation\":\"none\",\"algorithm\":\"ES256\","
+           "\"usbSecurityKeys\":false,\"count\":%d,\"passcodeSet\":%s}\n",
+           count, lock_rc == 0 ? "true" : "false");
+    return 0;
+}
+
+/* No secret material: ids, RP, account label, dates, counter. */
+static int cmd_passkey_list(void)
+{
+    pk_record_t *records = calloc(PASSKEY_MAX_RECORDS, sizeof(pk_record_t));
+    if (!records)
+        return passkey_fail("UnknownError", "out of memory");
+    int n = pk_load_records(records, PASSKEY_MAX_RECORDS);
+    if (n < 0) {
+        free(records);
+        return passkey_fail("UnknownError", "passkey store is unreadable");
+    }
+    printf("{\"passkeys\":[");
+    for (int i = 0; i < n; i++) {
+        if (i)
+            printf(",");
+        printf("{\"id\":");
+        pk_print_json_string(stdout, records[i].id);
+        printf(",\"rpId\":");
+        pk_print_json_string(stdout, records[i].rp_id);
+        printf(",\"rpName\":");
+        pk_print_json_string(stdout,
+                            records[i].rp_name ? records[i].rp_name : "");
+        printf(",\"userName\":");
+        pk_print_json_string(stdout,
+                            records[i].user_name ? records[i].user_name : "");
+        printf(",\"created\":%ld,\"signCount\":%ld}", records[i].created,
+               records[i].sign_count);
+    }
+    printf("]}\n");
+    pk_free_records(records, n);
+    free(records);
+    return 0;
+}
+
+static int cmd_passkey_remove(const char *passcode, const char *id)
+{
+    int v = lock_verify_code(passcode);
+    if (v == -1)
+        return passkey_fail("NotSupportedError",
+                            "set a device passcode first — passkeys are "
+                            "verified with it");
+    if (v != 1)
+        return passkey_fail("NotAllowedError",
+                            v == 0 ? "incorrect passcode"
+                                   : "passcode record is unreadable");
+    char path[1024];
+    if (pk_record_path(id, path, sizeof(path)) != 0)
+        return passkey_fail("TypeError", "invalid passkey id");
+    if (unlink(path) != 0) {
+        if (errno == ENOENT)
+            return passkey_fail("NotFoundError", "no such passkey");
+        return passkey_fail("UnknownError", "could not remove the passkey");
+    }
+    printf("{\"removed\":true}\n");
+    return 0;
+}
+
+/* Copy an argv secret into a local and wipe the argv string at once
+ * (the `lock set-passcode` argv-form pattern). */
+static int pk_take_passcode(char *arg, char *out, size_t cap)
+{
+    size_t n = strlen(arg);
+    int ok = n > 0 && n < cap;
+    if (ok)
+        memcpy(out, arg, n + 1);
+    lock_wipe(arg, n);
+    return ok ? 0 : -1;
+}
+
+static int cmd_passkey(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "status") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_passkey_status();
+    }
+    if (strcmp(argv[2], "list") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_passkey_list();
+    }
+    if (strcmp(argv[2], "create") == 0 || strcmp(argv[2], "get") == 0) {
+        if (argc != 5)
+            return usage();
+        char passcode[64];
+        if (pk_take_passcode(argv[3], passcode, sizeof(passcode)) != 0)
+            return passkey_fail("NotAllowedError", "incorrect passcode");
+        /* Request rides base64url-encoded (whitespace-split bridge). */
+        size_t req_cap = strlen(argv[4]) + 1;
+        unsigned char *req = malloc(req_cap);
+        size_t req_len = 0;
+        int rc;
+        if (!req ||
+            sevyn_id_b64url_decode(argv[4], req, req_cap, &req_len) != 0 ||
+            req_len == 0 || req_len >= req_cap) {
+            rc = passkey_fail("TypeError", "malformed passkey request");
+        } else {
+            req[req_len] = '\0';
+            rc = strcmp(argv[2], "create") == 0
+                     ? cmd_passkey_create(passcode, (const char *)req)
+                     : cmd_passkey_get(passcode, (const char *)req);
+        }
+        free(req);
+        lock_wipe(passcode, sizeof(passcode));
+        return rc;
+    }
+    if (strcmp(argv[2], "remove") == 0) {
+        if (argc != 5)
+            return usage();
+        char passcode[64];
+        if (pk_take_passcode(argv[3], passcode, sizeof(passcode)) != 0)
+            return passkey_fail("NotAllowedError", "incorrect passcode");
+        int rc = cmd_passkey_remove(passcode, argv[4]);
+        lock_wipe(passcode, sizeof(passcode));
+        return rc;
     }
     return usage();
 }
@@ -34539,6 +35868,8 @@ static int dispatch(int argc, char **argv)
         return cmd_system(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
+    if (strcmp(argv[1], "passkey") == 0)
+        return cmd_passkey(argc, argv);
     if (strcmp(argv[1], "dialog") == 0)
         return cmd_dialog(argc, argv);
     if (strcmp(argv[1], "id") == 0)

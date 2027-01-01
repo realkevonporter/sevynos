@@ -32,6 +32,7 @@ static const char *const VERBS[] = {
     "reader", "privacy-report", "downloads", "download", "extensions",
     "extension", "pwa-manifest", "pwa-install", "pwa-catalog",
     "pwa-catalog-install", "file-chooser", "file-chooser-resolve",
+    "passkey-requests", "passkey-resolve",
     "permission", "share",
     "resize", "input", "exit-fullscreen", NULL
 };

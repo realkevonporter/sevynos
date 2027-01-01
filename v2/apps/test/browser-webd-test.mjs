@@ -281,4 +281,28 @@ await checkAsync("pwaCatalogInstall daemon error throws", async () => {
   );
 });
 
+await checkAsync("passkeyRequests parses parked ceremonies", async () => {
+  const calls = stubExec([
+    '0\n{"requests":[{"id":"pk-1","tabId":"tab-1","kind":"get","request":{"origin":"https://auth.sevynid.com","rpId":"sevynid.com","challenge":"AQE"}}]}',
+  ]);
+  const pending = await new CliWebdClient().passkeyRequests();
+  assert.equal(calls[0], 'sevyn web "passkey-requests" "--owner" "browser"');
+  assert.equal(pending[0].kind, "get");
+  assert.equal(pending[0].request.rpId, "sevynid.com");
+});
+await checkAsync("resolvePasskey sends result JSON; errors throw", async () => {
+  const calls = stubExec(['0\n{"requests":[]}']);
+  const remaining = await new CliWebdClient().resolvePasskey(
+    "pk-1",
+    '{"error":"cancelled by user","name":"NotAllowedError"}',
+  );
+  assert.deepEqual(remaining, []);
+  assert.match(calls[0], /^sevyn web "passkey-resolve" "pk-1" /);
+  stubExec(['1\n{"error":"no-such-passkey-request"}']);
+  await assert.rejects(
+    () => new CliWebdClient().resolvePasskey("pk-1", "{}"),
+    /no-such-passkey-request/,
+  );
+});
+
 console.log(passed + " checks passed");

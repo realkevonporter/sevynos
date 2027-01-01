@@ -124,6 +124,23 @@ static int g_n_queue;
 static PendingChooser *g_choosers;
 static int g_n_choosers, g_cap_choosers;
 
+/* Pending passkey (WebAuthn) ceremony parked by a tab process.
+ * The tab's injected navigator.credentials bridge posts the
+ * ceremony request; the supervisor parks it here so the Browser
+ * app can show the consent prompt, run `sevyn passkey create|get`
+ * (keys live in the CLI's store, never in the tab or here), and
+ * resolve with the finished credential JSON. Mirrors the
+ * file-chooser parking above. */
+typedef struct {
+    char *id;                 /* pk-<tab pid>-<seq> */
+    Tab *tab;                 /* owning tab (cleared before free) */
+    char *kind;               /* "create" | "get" */
+    Json *request;            /* {origin,rpId,challenge,...} */
+} PendingPasskey;
+
+static PendingPasskey *g_passkeys;
+static int g_n_passkeys, g_cap_passkeys;
+
 
 /* Drop root to the dedicated browser user before owning any socket,
  * state, tab, or WebKit helper process. WebKit's Bubblewrap sandbox
@@ -382,6 +399,82 @@ static void clear_choosers_for_tab(Tab *tab)
     }
 }
 
+/* --- pending passkey ceremonies ------------------------------------- */
+
+static int find_passkey(const char *id)
+{
+    if (!id)
+        return -1;
+    for (int i = 0; i < g_n_passkeys; i++)
+        if (strcmp(g_passkeys[i].id, id) == 0)
+            return i;
+    return -1;
+}
+
+static void remove_passkey_at(int index)
+{
+    free(g_passkeys[index].id);
+    free(g_passkeys[index].kind);
+    json_free(g_passkeys[index].request);
+    memmove(&g_passkeys[index], &g_passkeys[index + 1],
+            sizeof(PendingPasskey) * (size_t)(g_n_passkeys - index - 1));
+    g_n_passkeys--;
+}
+
+/* Tab close/crash: its parked ceremonies die with the process.
+ * Broadcast a resolved event per request so a consent sheet for
+ * that tab dismisses instead of resolving into the void. */
+static void clear_passkeys_for_tab(Tab *tab)
+{
+    for (int i = 0; i < g_n_passkeys;) {
+        if (g_passkeys[i].tab != tab) {
+            i++;
+            continue;
+        }
+        Json *ev = json_new_obj();
+        json_obj_set(ev, "type", json_new_str("event"));
+        json_obj_set(ev, "event", json_new_str("passkey-resolved"));
+        json_obj_set(ev, "id", json_new_str(g_passkeys[i].id));
+        json_obj_set(ev, "tabId", json_new_str(tab->id));
+        broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+        json_free(ev);
+        remove_passkey_at(i);
+    }
+}
+
+static Json *passkey_request_json(const PendingPasskey *pending)
+{
+    Json *r = json_new_obj();
+    json_obj_set(r, "id", json_new_str(pending->id));
+    json_obj_set(r, "tabId", json_new_str(pending->tab->id));
+    json_obj_set(r, "kind", json_new_str(pending->kind));
+    json_obj_set(r, "request", json_clone(pending->request));
+    return r;
+}
+
+static Json *passkey_requests_json(const char *owner)
+{
+    Json *requests = json_new_arr();
+    for (int i = 0; i < g_n_passkeys; i++) {
+        if (owner && strcmp(g_passkeys[i].tab->owner, owner) != 0)
+            continue;
+        json_arr_push(requests, passkey_request_json(&g_passkeys[i]));
+    }
+    return requests;
+}
+
+/* Answer a parked ceremony in its tab: result is the credential
+ * JSON from `sevyn passkey create|get`, or {error,name} on
+ * cancel/failure. The tab rehydrates it into the page promise. */
+static void passkey_resolve_tab(Tab *tab, const char *id, Json *result)
+{
+    Json *cmd = json_new_obj();
+    json_obj_set(cmd, "cmd", json_new_str("passkey-resolve"));
+    json_obj_set(cmd, "id", json_new_str(id));
+    json_obj_set(cmd, "result", result);   /* takes ownership */
+    tab_send(tab, cmd);
+}
+
 static Json *default_tab_state(const char *id, const char *url, bool is_private,
                                const char *owner)
 {
@@ -620,6 +713,7 @@ static void mark_tab_crashed(Tab *tab, const char *reason)
     json_obj_set(tab->state, "crashed", json_new_str(reason));
     drop_frame_records_for_tab(tab);
     clear_choosers_for_tab(tab);
+    clear_passkeys_for_tab(tab);
     log_msg("tab %s crashed: %s", tab->id, reason);
     broadcast_tab_state(tab);
     if (g_wait.tab == tab && !g_wait.done) {
@@ -915,6 +1009,88 @@ static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
                     tab->id, chooser->id, chooser->host,
                     chooser->multiple);
         }
+    } else if (strcmp(type, "passkey-request") == 0) {
+        /* WebAuthn ceremony from the tab's injected
+         * navigator.credentials bridge. The page is untrusted and
+         * can post to the script-message handler directly, so the
+         * claimed origin is checked against the tab's real URL
+         * here (and again, with rpId binding, in `sevyn passkey`).
+         * A mismatch is answered with SecurityError at once and
+         * never reaches the consent prompt. Private tabs refuse:
+         * a passkey ceremony identifies the device to the site,
+         * which is the opposite of what a private tab promises. */
+        const char *id = json_obj_get_str(msg, "id", "");
+        const char *kind = json_obj_get_str(msg, "kind", "");
+        Json *request = json_obj_get(msg, "request");
+        const char *origin = request
+                                 ? json_obj_get_str(request, "origin", "")
+                                 : "";
+        char *origin_host = webd_host_of(origin);
+        char *tab_host = webd_host_of(
+            json_obj_get_str(tab->state, "url", ""));
+        bool kind_ok = strcmp(kind, "create") == 0 ||
+                       strcmp(kind, "get") == 0;
+        if (!*id || !kind_ok || !request || request->type != JSON_OBJ) {
+            log_msg("tab %s passkey request malformed", tab->id);
+        } else if (tab->is_private) {
+            Json *err = json_new_obj();
+            json_obj_set(err, "error",
+                         json_new_str("passkeys are unavailable in "
+                                      "private tabs"));
+            json_obj_set(err, "name", json_new_str("NotAllowedError"));
+            passkey_resolve_tab(tab, id, err);
+        } else if (!*origin_host || strcmp(origin_host, tab_host) != 0) {
+            Json *err = json_new_obj();
+            json_obj_set(err, "error",
+                         json_new_str("passkey origin does not match "
+                                      "the page"));
+            json_obj_set(err, "name", json_new_str("SecurityError"));
+            passkey_resolve_tab(tab, id, err);
+            log_msg("tab %s passkey origin mismatch origin=%s tab=%s",
+                    tab->id, origin, tab_host);
+        } else {
+            int existing = find_passkey(id);
+            if (existing >= 0)
+                remove_passkey_at(existing);
+            if (g_n_passkeys == g_cap_passkeys) {
+                g_cap_passkeys = g_cap_passkeys ? g_cap_passkeys * 2 : 8;
+                g_passkeys = realloc(g_passkeys, sizeof(PendingPasskey) *
+                                     (size_t)g_cap_passkeys);
+            }
+            PendingPasskey *pending = &g_passkeys[g_n_passkeys++];
+            pending->id = strdup(id);
+            pending->tab = tab;
+            pending->kind = strdup(kind);
+            pending->request = json_clone(request);
+            Json *ev = json_new_obj();
+            json_obj_set(ev, "type", json_new_str("event"));
+            json_obj_set(ev, "event", json_new_str("passkey-request"));
+            json_obj_set(ev, "id", json_new_str(pending->id));
+            json_obj_set(ev, "tabId", json_new_str(tab->id));
+            json_obj_set(ev, "kind", json_new_str(pending->kind));
+            json_obj_set(ev, "request", json_clone(pending->request));
+            broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+            json_free(ev);
+            log_msg("tab %s passkey %s %s origin=%s", tab->id,
+                    pending->id, kind, origin);
+        }
+        free(origin_host);
+        free(tab_host);
+    } else if (strcmp(type, "passkey-cancel") == 0) {
+        /* Page-side ceremony timeout: drop the parked request so
+         * the consent sheet dismisses. Only the owning tab may
+         * cancel its own ceremony. */
+        int index = find_passkey(json_obj_get_str(msg, "id", ""));
+        if (index >= 0 && g_passkeys[index].tab == tab) {
+            Json *ev = json_new_obj();
+            json_obj_set(ev, "type", json_new_str("event"));
+            json_obj_set(ev, "event", json_new_str("passkey-resolved"));
+            json_obj_set(ev, "id", json_new_str(g_passkeys[index].id));
+            json_obj_set(ev, "tabId", json_new_str(tab->id));
+            broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+            json_free(ev);
+            remove_passkey_at(index);
+        }
     } else if (strcmp(type, "permission-request") == 0 ||
                strcmp(type, "event") == 0) {
         /* A tab-side resolution (shell resolve landing, or the
@@ -1142,6 +1318,7 @@ static Reply dispatch(const char *verb, Json *args)
         json_arr_push(caps, json_new_str("owner-tabs"));
         json_arr_push(caps, json_new_str("falcon-ua"));
         json_arr_push(caps, json_new_str("persistent-cookies"));
+        json_arr_push(caps, json_new_str("passkey-webauthn"));
         json_obj_set(r, "capabilities", caps);
         return reply_ok(r);
     }
@@ -1266,6 +1443,42 @@ static Reply dispatch(const char *verb, Json *args)
         return reply_ok(r);
     }
 
+    /* Passkey ceremonies: list parked asks, resolve one with the
+     * credential JSON from `sevyn passkey create|get` (or an
+     * {error,name} object on cancel). The supervisor never sees a
+     * private key — only the finished assertion/attestation. */
+    if (strcmp(verb, "passkey-requests") == 0) {
+        const char *owner = parse_owner_arg(args, false);
+        Json *r = json_new_obj();
+        json_obj_set(r, "requests", passkey_requests_json(owner));
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "passkey-resolve") == 0) {
+        const char *id = arg_str(args, 0);
+        const char *result_json = arg_str(args, 1);
+        if (!id || !result_json)
+            return reply_err(2, "usage: passkey-resolve <id> "
+                                "<result-json>");
+        Json *result = json_parse(result_json);
+        if (!result || result->type != JSON_OBJ) {
+            json_free(result);
+            return reply_err(2, "usage: passkey-resolve <id> "
+                                "<result-json object>");
+        }
+        int index = find_passkey(id);
+        if (index < 0) {
+            json_free(result);
+            return reply_err(1, "no-such-passkey-request");
+        }
+        Tab *owner = g_passkeys[index].tab;
+        remove_passkey_at(index);
+        passkey_resolve_tab(owner, id, result);
+        Json *r = json_new_obj();
+        json_obj_set(r, "requests",
+                     passkey_requests_json(owner->owner));
+        return reply_ok(r);
+    }
+
     /* Verbs taking a tab id first. */
     static const char *const tab_verbs[] = {
         "close-tab", "activate", "navigate", "back", "forward", "reload",
@@ -1303,6 +1516,7 @@ static Reply dispatch(const char *verb, Json *args)
              * collects it; PDEATHSIG still covers daemon death. */
             drop_frame_records_for_tab(tab);
             clear_choosers_for_tab(tab);
+            clear_passkeys_for_tab(tab);
             for (int i = 0; i < g_n_tabs; i++)
                 if (g_tabs[i] == tab) {
                     memmove(&g_tabs[i], &g_tabs[i + 1],

@@ -554,6 +554,14 @@ std::string runSevynStreaming(
   if (tokens.size() >= 3 && tokens[1] == "lock" &&
       tokens[2] == "set-passcode")
     logCmdline = "sevyn lock set-passcode <redacted>";
+  // Passkey ceremonies: `passkey create|get|remove <passcode> …`
+  // carries the device passcode in argv (Falcon consent prompt /
+  // Settings removal, same stdin /dev/null constraint); redact it
+  // the same way. `passkey status|list` carry no secret.
+  if (tokens.size() >= 3 && tokens[1] == "passkey" &&
+      (tokens[2] == "create" || tokens[2] == "get" ||
+       tokens[2] == "remove"))
+    logCmdline = "sevyn passkey " + tokens[2] + " <redacted>";
   // W7 Wave D: `comms livekit join <url> <token>` carries a
   // LiveKit JWT in argv; redact it from the EXEC log the same way.
   if (tokens.size() >= 4 && tokens[1] == "comms" &&

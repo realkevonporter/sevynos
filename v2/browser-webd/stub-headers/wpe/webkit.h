@@ -156,6 +156,22 @@ gboolean webkit_user_content_manager_register_script_message_handler(
     WebKitUserContentManager *manager, const char *name, const char *world_name);
 void webkit_user_content_manager_add_filter(WebKitUserContentManager *manager,
                                             WebKitUserContentFilter *filter);
+typedef struct _WebKitUserScript WebKitUserScript;
+typedef enum {
+    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+    WEBKIT_USER_CONTENT_INJECT_TOP_FRAME
+} WebKitUserContentInjectedFrames;
+typedef enum {
+    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END
+} WebKitUserScriptInjectionTime;
+WebKitUserScript *webkit_user_script_new(
+    const char *source, WebKitUserContentInjectedFrames injected_frames,
+    WebKitUserScriptInjectionTime injection_time,
+    const char *const *allow_list, const char *const *block_list);
+void webkit_user_script_unref(WebKitUserScript *script);
+void webkit_user_content_manager_add_script(
+    WebKitUserContentManager *manager, WebKitUserScript *script);
 WebKitUserContentFilterStore *webkit_user_content_filter_store_new(const char *storage_path);
 void webkit_user_content_filter_store_save(WebKitUserContentFilterStore *store,
                                            const char *identifier, GBytes *source,

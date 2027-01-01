@@ -1124,9 +1124,15 @@ jobs:
       - name: Install build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          gcc libssl-dev zlib1g-dev
+          gcc libssl-dev openssl zlib1g-dev
       - name: Run the CLI lock tests (temp record + fake client)
         run: python3 v2/update/test-lock.py
+      # Passkey authenticator: ES256 create/get ceremonies verified
+      # RP-side (CBOR attestation parse + openssl signature check)
+      # against temp lock/passkey records. GF65 proof (Falcon
+      # consent prompt + live Sevyn ID) is separate and owed.
+      - name: Run the CLI passkey tests (temp records, RP verification)
+        run: python3 v2/update/test-passkey.py
       - uses: actions/setup-node@v5
         with:
           node-version: 24

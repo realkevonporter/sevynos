@@ -575,6 +575,14 @@ export function Terminal(): React.ReactElement {
     if (trimmed === "") return;
     if (trimmed === "lock set-passcode" || trimmed.startsWith("lock set-passcode "))
       return;
+    // Same for passkey ceremonies: `passkey create|get|remove`
+    // carries the device passcode on the line.
+    if (
+      trimmed.startsWith("passkey create ") ||
+      trimmed.startsWith("passkey get ") ||
+      trimmed.startsWith("passkey remove ")
+    )
+      return;
     const list = ensureHistory();
     if (trimmed === list[list.length - 1]) return;
     const next = [...list, trimmed].slice(-HISTORY_MAX);
