@@ -310,14 +310,57 @@ fn mknod(path: &str, major: u32, minor: u32) -> bool {
     #[cfg(not(target_arch = "aarch64"))]
     { let _ = (path, major, minor); false }
 }
+/// Set every plausible panel backlight to max. DTBO panels are
+/// bl_ctrl_dcs (brightness = DCS 0x51 via MDSS), exposed downstream
+/// as LED class lcd-backlight (no BACKLIGHT_CLASS in config).
+/// Only lcd/backlight/panel names: never flash/torch LEDs.
+fn set_brightness(tag: &str) {
+    let mut wrote = 0;
+    for base in ["/sys/class/leds", "/sys/class/backlight"] {
+        if let Ok(rd) = fs::read_dir(base) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if !(name.contains("lcd") || name.contains("backlight")
+                     || name.contains("panel")) { continue; }
+                let dir = e.path();
+                let max: u32 = fs::read_to_string(dir.join("max_brightness"))
+                    .ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4095);
+                let cur = fs::read_to_string(dir.join("brightness"))
+                    .unwrap_or_else(|_| "?".into());
+                match fs::write(dir.join("brightness"), max.to_string()) {
+                    Ok(()) => { wrote += 1;
+                        log(&format!("m2i {tag}: {base}/{name} brightness {} -> {max}",
+                                     cur.trim())); }
+                    Err(err) => log(&format!("m2i {tag}: {base}/{name} write {max} FAILED {err}")),
+                }
+            }
+        }
+    }
+    // fb0 sysfs brightness attrs if this MDSS build has any.
+    if let Ok(rd) = fs::read_dir("/sys/class/graphics/fb0") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.contains("brightness") {
+                match fs::write(e.path(), "4095") {
+                    Ok(()) => { wrote += 1; log(&format!("m2i {tag}: fb0/{name} -> 4095")); }
+                    Err(err) => log(&format!("m2i {tag}: fb0/{name} FAILED {err}")),
+                }
+            }
+        }
+    }
+    log(&format!("m2i {tag}: brightness writes ok={wrote}"));
+}
 fn run() {
-    // m2h BISECT: m2g black then Download Mode = mmap+white write
-    // innocent, panel never committed. Add ONLY FBIOPAN_DISPLAY +
-    // FBIOBLANK unblank + repaint - no USB - hold 10s, reboot
-    // Download. White then Download = pan/unblank was missing
-    // commit. Black then Download = panel needs more (brightness/
-    // vendor init). Loop/poweroff = pan/unblank ioctl killer.
-    log("SevynOS A02s init - m2h bisect: white+pan+unblank, reboot download");
+    // m2i BISECT: m2h white+pan+unblank still BLACK then Download.
+    // Audit: all DTBO panels bl_ctrl_dcs bl-max 4095, no backlight
+    // class; MDSS bl_level starts 0, Android HAL normally sets it.
+    // Staged holds identify cause by WHEN white appears:
+    //  A paint+pan+unblank hold 3 (m2h repro, expect black)
+    //  B brightness=max (leds lcd-backlight etc) hold 6
+    //  C FBIOPUT activate-force + pan toggle hold 6
+    //  D brightness + unblank again hold 6
+    // then reboot Download. No USB.
+    log("SevynOS A02s init - m2i bisect: brightness stages, reboot download");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
@@ -336,14 +379,14 @@ fn run() {
         for path in ["/dev/graphics/fb0", "/dev/fb0"] {
             let fb = match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(f) => f,
-                Err(e) => { log(&format!("m2h: {path} open errno {:?}", e.raw_os_error())); continue; }
+                Err(e) => { log(&format!("m2i: {path} open errno {:?}", e.raw_os_error())); continue; }
             };
             let mut vinfo = [0u32; 40];
             if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
-                log(&format!("m2h: {path} VSCREENINFO failed")); continue;
+                log(&format!("m2i: {path} VSCREENINFO failed")); continue;
             }
             let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
-            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2h: bad vinfo {w}x{h}@{bpp}")); continue; }
+            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2i: bad vinfo {w}x{h}@{bpp}")); continue; }
             let mut finfo = [0u8; 88];
             let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
             let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
@@ -352,28 +395,52 @@ fn run() {
                 let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
                 if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
                 if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
-                log(&format!("m2h: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
+                log(&format!("m2i: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
             }
             let ptr = sys::mmap(len, fb.as_raw_fd());
-            if ptr.is_null() { log(&format!("m2h: mmap {len} failed")); continue; }
-            log(&format!("m2h: mmap ok {w}x{h}@{bpp}, writing white"));
+            if ptr.is_null() { log(&format!("m2i: mmap {len} failed")); continue; }
+            log(&format!("m2i: mmap ok {w}x{h}@{bpp}, writing white"));
             let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
             for y in 0..h { for x in 0..w {
                 let o = y * stride + x * (bpp / 8);
                 if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
             }}
-            log("m2h: white written, pan");
+            log("m2i: white written, pan");
             vinfo[4] = 0; vinfo[5] = 0;
             let pan = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
-            log(&format!("m2h: FBIOPAN_DISPLAY -> {pan}"));
+            log(&format!("m2i: FBIOPAN_DISPLAY -> {pan}"));
             std::thread::sleep(std::time::Duration::from_secs(1));
             let blank = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
-            log(&format!("m2h: FBIOBLANK unblank -> {blank}, repaint white"));
+            log(&format!("m2i: FBIOBLANK unblank -> {blank}, repaint white"));
             for y in 0..h { for x in 0..w {
                 let o = y * stride + x * (bpp / 8);
                 if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
             }}
-            log("m2h: repainted, hold 10s");
+            // Fill whole mmap (both buffers if virtual is double).
+            for b in px.iter_mut() { *b = 255; }
+            log("m2i: stage A hold 3s (m2h repro)");
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            set_brightness("stage B");
+            log("m2i: stage B hold 6s (brightness)");
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            vinfo[21] = 128; // activate = FB_ACTIVATE_FORCE
+            let put = sys::ioctl(fb.as_raw_fd(), 0x4601, vinfo.as_mut_ptr() as i64);
+            log(&format!("m2i: FBIOPUT_VSCREENINFO force -> {put}"));
+            if vinfo[3] as usize >= 2 * h {
+                vinfo[5] = h as u32;
+                let pan2 = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
+                log(&format!("m2i: pan yoffset={h} -> {pan2}"));
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                vinfo[5] = 0;
+                let pan3 = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
+                log(&format!("m2i: pan yoffset=0 -> {pan3}"));
+            }
+            log("m2i: stage C hold 6s (put/pan toggle)");
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            set_brightness("stage D");
+            let blank2 = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
+            log(&format!("m2i: stage D unblank -> {blank2}, hold 6s"));
+            std::thread::sleep(std::time::Duration::from_secs(6));
             std::mem::forget(fb);
             painted = true;
             break;
@@ -381,8 +448,7 @@ fn run() {
         if painted { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    log(&format!("m2h: painted={painted}, sleep 10, reboot download"));
-    std::thread::sleep(std::time::Duration::from_secs(10));
+    log(&format!("m2i: painted={painted}, reboot download"));
     sys::reboot_download();
 }
 fn libc_fork() -> i64 {
