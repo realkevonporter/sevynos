@@ -12,7 +12,15 @@
 //     and the tablet UI — the tablet auto-select waits on a
 //     form-factor signal that does not exist yet, so v1 ships both
 //     modes on desktop with Spotlight the default). Typing filters
-//     the grid by app name; tapping a tile launches it.
+//     the grid by app name; tapping a tile launches it. NO panel
+//     (Kevon, 2027-01-01, mockup v2): the apps sit directly on a
+//     blurred desktop background — a full-screen BlurView over
+//     the wallpaper/desktop in this surface, the same real
+//     backdrop blur the dock glass uses — with only a floating
+//     Search pill at the top. Every installed app is here;
+//     right-clicking one offers Add to Dock / Remove from Dock
+//     (the shell owns the menu + pins), and dock-pinned apps
+//     wear a green check badge.
 //
 // Search: searchSync runs on every keystroke (synchronous — apps +
 // settings + actions, no I/O). The file walk is async and debounced
@@ -22,7 +30,8 @@
 // the shell's hourly time resync).
 
 import * as React from "react";
-import { View, Text, Pressable, Image, TextInput, ScrollView } from "./host";
+import { View, Text, Pressable, Image, TextInput, ScrollView, BlurView } from "./host";
+import type { ContextMenuEvent } from "../../rn/renderer/sevyn-renderer";
 import { tokens } from "../../rn/renderer/tokens";
 import {
   subscribeSurfaceSize,
@@ -71,6 +80,12 @@ export interface LauncherProps {
   onAction(actionId: string): void;
   onClose(): void;
   initialMode: "spotlight" | "grid";
+  // Dock pins (Kevon, 2027-01-01): pinned app ids wear the
+  // green check badge in the grid; right-clicking a grid tile
+  // or an app search row forwards here — the shell opens the
+  // Genesis Add/Remove-from-Dock menu (it owns the pins).
+  pinnedIds?: string[];
+  onAppContextMenu?(appId: string, ev: ContextMenuEvent): void;
   // Game-controller navigation (gamepad-nav.ts): the shell owns
   // the one subscription and forwards actions here while the
   // launcher is open. The launcher registers its handler in this
@@ -357,6 +372,46 @@ export function Launcher(props: LauncherProps): React.ReactElement {
     </View>
   );
 
+  // The grid's floating Search pill (mockup v2): glass over the
+  // blurred background, centred placeholder, no panel and no
+  // mode toggle — the grid IS the app launcher. Same handlers
+  // as the Spotlight field (arrows/Enter/Esc); typing filters
+  // the grid by app name.
+  const gridSearchPill = (
+    <View
+      style={{
+        flexDirection: "row",
+        height: 48,
+        borderRadius: 24,
+        backgroundColor: mode === "light" ? "#ffffffb3" : "#ffffff2e",
+        borderWidth: 1,
+        borderColor: mode === "light" ? "#00000026" : "#ffffff40",
+        paddingLeft: 20,
+        paddingRight: 20,
+        alignItems: "center",
+      }}
+    >
+      <TextInput
+        testID="launcher-search-input"
+        value={query}
+        onChangeText={setQuery}
+        onSubmitEditing={activateHighlighted}
+        onArrowUp={() => moveHighlight(-1)}
+        onArrowDown={() => moveHighlight(1)}
+        onEscape={props.onClose}
+        placeholder="Search apps"
+        autoFocus
+        style={{
+          flex: 1,
+          height: 48,
+          fontSize: 17,
+          textAlign: "center",
+          color: mode === "light" ? palette.textPrimary : "#ffffff",
+        }}
+      />
+    </View>
+  );
+
   // Segmented Spotlight ↔ Grid toggle (the Control Center's
   // segmented shape: a sunken well, the active segment raised).
   const modeToggle = (
@@ -465,6 +520,11 @@ export function Launcher(props: LauncherProps): React.ReactElement {
               key={r.kind + ":" + r.id}
               testID={"launcher-result-" + r.kind + "-" + r.id}
               onPress={() => activate(r)}
+              onContextMenu={
+                r.kind === "app" && props.onAppContextMenu
+                  ? (ev: ContextMenuEvent) => props.onAppContextMenu?.(r.id, ev)
+                  : undefined
+              }
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -597,15 +657,24 @@ export function Launcher(props: LauncherProps): React.ReactElement {
           </Pressable>
         </View>
       ) : (
-        <View
+        // NO panel (Kevon, 2027-01-01, mockup v2): the apps sit
+        // directly on a blurred desktop background. The BlurView
+        // is the host painter's real backdrop blur over what this
+        // surface already painted (wallpaper + desktop icons) —
+        // the same mechanism as the dock glass — tinted so the
+        // labels stay readable. Only the floating Search pill
+        // floats above the grid.
+        <BlurView
           testID="launcher-grid"
+          intensity={80}
+          tint={mode === "light" ? "light" : "dark"}
           style={{
             position: "absolute",
             left: 0,
             top: 0,
             width: size.width,
             height: size.height,
-            backgroundColor: palette.surface,
+            backgroundColor: mode === "light" ? "#ffffff8c" : "#0b1026b3",
           }}
         >
           {/* Explicit left/top (the Control Center pattern): the
@@ -614,26 +683,24 @@ export function Launcher(props: LauncherProps): React.ReactElement {
           <View
             style={{
               position: "absolute",
-              top: 48,
-              left: (size.width - LAUNCHER_WIDTH) / 2,
-              width: LAUNCHER_WIDTH,
+              top: 56,
+              left: (size.width - 520) / 2,
+              width: 520,
             }}
           >
-            {searchField}
-            {modeToggle}
+            {gridSearchPill}
           </View>
-          {/* Rows start below the field + toggle (48 + 48 + 8 +
-              32 + 24 gap); each row is full-width with centred
-              tiles, so no row depends on the parent's alignment.
-              The grid scrolls (mockup overflow:auto) — more apps
-              than fit must not run off the surface. */}
+          {/* Rows start below the pill (56 + 48 + 36 gap); each
+              row is full-width with centred tiles, so no row
+              depends on the parent's alignment. The grid scrolls
+              — more apps than fit must not run off the surface. */}
           <ScrollView
             style={{
               position: "absolute",
-              top: 160,
+              top: 140,
               left: 0,
               width: size.width,
-              height: Math.max(0, size.height - 160),
+              height: Math.max(0, size.height - 140),
             }}
           >
             {gridApps.length === 0 ? (
@@ -641,12 +708,12 @@ export function Launcher(props: LauncherProps): React.ReactElement {
                 testID="launcher-grid-empty"
                 style={{
                   ...typeStyle("body"),
-                  color: palette.textSecondary,
+                  color: mode === "light" ? palette.textSecondary : "#ffffff",
                   textAlign: "center",
                   marginTop: 24,
                 }}
               >
-                {"No apps match “" + query.trim() + "”"}
+                {"No apps match \u201c" + query.trim() + "\u201d"}
               </Text>
             ) : null}
             {gridRows.map((row, ri) => (
@@ -667,6 +734,11 @@ export function Launcher(props: LauncherProps): React.ReactElement {
                       props.onLaunch(app.id);
                       props.onClose();
                     }}
+                    onContextMenu={
+                      props.onAppContextMenu
+                        ? (ev: ContextMenuEvent) => props.onAppContextMenu?.(app.id, ev)
+                        : undefined
+                    }
                     style={{
                       width: GRID_COLUMN,
                       marginLeft: i === 0 ? 0 : GRID_GAP,
@@ -680,16 +752,46 @@ export function Launcher(props: LauncherProps): React.ReactElement {
                       borderColor: accentFill,
                       backgroundColor:
                         ri * gridPerRow + i === gridHighlight
-                          ? palette.sunken
+                          ? mode === "light"
+                            ? "#00000014"
+                            : "#ffffff26"
                           : "transparent",
                     }}
                   >
                     {tileFace(app, GRID_TILE, mode)}
+                    {/* Dock-pinned check badge (mockup v2): green
+                        circle at the icon's top-right corner. */}
+                    {(props.pinnedIds ?? []).includes(app.id) ? (
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: (GRID_COLUMN + GRID_TILE) / 2 - 10,
+                          top: 0,
+                          width: 20,
+                          height: 20,
+                          borderRadius: 10,
+                          backgroundColor: "#30d158",
+                          justifyContent: "center",
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "bold",
+                            color: "#ffffff",
+                            textAlign: "center",
+                          }}
+                        >
+                          {"\u2713"}
+                        </Text>
+                      </View>
+                    ) : null}
                     <Text
                       style={{
                         marginTop: 8,
                         ...typeStyle("subhead"),
-                        color: palette.textPrimary,
+                        color: mode === "light" ? palette.textPrimary : "#ffffff",
                         textAlign: "center",
                       }}
                     >
@@ -700,7 +802,7 @@ export function Launcher(props: LauncherProps): React.ReactElement {
               </View>
             ))}
           </ScrollView>
-        </View>
+        </BlurView>
       )}
     </React.Fragment>
   );

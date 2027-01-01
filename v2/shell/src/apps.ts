@@ -19,6 +19,46 @@
 // publishes its state on the `music.miniplayer` status key.
 export const MINI_PLAYER_APP_ID = "music-mini-player";
 
+// The Launcher tile (Kevon, 2027-01-01): a permanent first dock
+// tile that opens the all-apps launcher grid. It is NOT an
+// installed app — appd never lists it, it cannot be pinned,
+// removed, dragged, or launched; Shell intercepts its id and
+// opens the grid instead. Every installed app lives in the
+// launcher; the dock shows pinned apps (plus running unpinned
+// ones) — see dock-pins.ts.
+export const LAUNCHER_APP_ID = "launcher";
+
+export const LAUNCHER_APP: ShellApp = {
+  id: LAUNCHER_APP_ID,
+  name: "Launcher",
+  color: "#111827",
+  glyph: "▦",
+  singleInstance: true,
+};
+
+// Default dock pins (Kevon, 2027-01-01): the preinstalled set
+// minus Mini Player, in APPS order. Used only until the user
+// adds/removes a dock app, which writes the pins file
+// (dock-pins.ts); after that the file is the truth, even when
+// it is empty.
+export const DEFAULT_DOCK_PIN_IDS: string[] = [
+  "files",
+  "terminal",
+  "browser",
+  "settings",
+  "music",
+  "photos",
+  "calendar",
+  "notes",
+  "calculator",
+  "camera",
+  "video",
+  "calls",
+  "store",
+  "messages",
+  "tokrah",
+];
+
 export interface ShellApp {
   id: string;
   name: string;
