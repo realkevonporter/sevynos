@@ -188,13 +188,17 @@ fn main() -> ExitCode {
         }
 
         Some("auto-log") => {
-            // Read the A02s init USB ACM log dump (m2k+): phone
+            // Read the A02s init USB ACM log dump (m2l+): phone
             // booted SevynOS init, gadget 04e8:6860, ttyACM*.
             use std::io::Read;
             use std::os::unix::fs::OpenOptionsExt;
             let mut tty: Option<String> = arg(&args, "--device");
-            if tty.is_none() {
-                if let Ok(rd) = std::fs::read_dir("/sys/class/tty") {
+            // m2l: wait/poll up to 180s for enumeration instead of
+            // erroring instantly (human timing missed m2k's window).
+            let wait_deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(180);
+            while tty.is_none() {
+              if let Ok(rd) = std::fs::read_dir("/sys/class/tty") {
                     for e in rd.flatten() {
                         let name = e.file_name().to_string_lossy().into_owned();
                         if !name.starts_with("ttyACM") { continue; }
@@ -209,7 +213,12 @@ fn main() -> ExitCode {
                         }
                         if tty.is_some() { break; }
                     }
-                }
+              }
+              if tty.is_none() {
+                if std::time::Instant::now() >= wait_deadline { break; }
+                println!("waiting for phone log device (04e8 ttyACM)...");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+              }
             }
             let Some(path) = tty else {
                 eprintln!("error: no SevynOS phone log device (04e8 ttyACM) found; \

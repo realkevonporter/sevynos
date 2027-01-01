@@ -218,7 +218,11 @@ fn usb_gadget() {
         log("configfs gadget unavailable - console/display only"); return;
     }
     stage(3);
-    let w = |p: &str, v: &str| { let _ = fs::write(p, v); };
+    let w = |p: &str, v: &str| {
+        if let Err(e) = fs::write(p, v) {
+            log(&format!("m2l: configfs write {p} errno {:?} {e}", e.raw_os_error()));
+        }
+    };
     w(&format!("{gadget}/idVendor"), "0x04e8");
     w(&format!("{gadget}/idProduct"), "0x6860");
     let _ = fs::create_dir_all(format!("{gadget}/strings/0x409"));
@@ -331,9 +335,9 @@ fn set_brightness(tag: &str) {
                     .unwrap_or_else(|_| "?".into());
                 match fs::write(dir.join("brightness"), max.to_string()) {
                     Ok(()) => { wrote += 1;
-                        log(&format!("m2k {tag}: {base}/{name} brightness {} -> {max}",
+                        log(&format!("m2l {tag}: {base}/{name} brightness {} -> {max}",
                                      cur.trim())); }
-                    Err(err) => log(&format!("m2k {tag}: {base}/{name} write {max} FAILED {err}")),
+                    Err(err) => log(&format!("m2l {tag}: {base}/{name} write {max} FAILED {err}")),
                 }
             }
         }
@@ -344,13 +348,13 @@ fn set_brightness(tag: &str) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.contains("brightness") {
                 match fs::write(e.path(), "4095") {
-                    Ok(()) => { wrote += 1; log(&format!("m2k {tag}: fb0/{name} -> 4095")); }
-                    Err(err) => log(&format!("m2k {tag}: fb0/{name} FAILED {err}")),
+                    Ok(()) => { wrote += 1; log(&format!("m2l {tag}: fb0/{name} -> 4095")); }
+                    Err(err) => log(&format!("m2l {tag}: fb0/{name} FAILED {err}")),
                 }
             }
         }
     }
-    log(&format!("m2k {tag}: brightness writes ok={wrote}"));
+    log(&format!("m2l {tag}: brightness writes ok={wrote}"));
 }
 fn fill(ptr: *mut u8, len: usize, stride: usize, w: usize, h: usize, bpp: usize,
         r: u8, g: u8, b: u8) {
@@ -371,22 +375,22 @@ fn display_commit(fd: i32, vinfo: &[u32; 40], tag: &str) {
     let var = unsafe { std::slice::from_raw_parts(vinfo.as_ptr() as *const u8, 160) };
     commit[8..168].copy_from_slice(var);
     let r = sys::ioctl(fd, 0x40cc_6da4, commit.as_mut_ptr() as i64);
-    log(&format!("m2k {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
+    log(&format!("m2l {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
 }
 fn dump_panel(tag: &str) {
     if let Ok(c) = fs::read_to_string("/proc/cmdline") {
-        log(&format!("m2k {tag}: cmdline {}", c.trim()));
+        log(&format!("m2l {tag}: cmdline {}", c.trim()));
     }
     for f in ["msm_fb_type","msm_fb_panel_info","msm_fb_panel_status",
               "show_blank_event","msm_cmd_autorefresh_en","idle_time"] {
         if let Ok(v) = fs::read_to_string(format!("/sys/class/graphics/fb0/{f}")) {
-            log(&format!("m2k {tag}: fb0/{f}={}", v.trim()));
+            log(&format!("m2l {tag}: fb0/{f}={}", v.trim()));
         }
     }
     for base in ["/sys/class/leds","/sys/class/backlight","/sys/class/lcd"] {
         if let Ok(rd) = fs::read_dir(base) {
             for e in rd.flatten() {
-                log(&format!("m2k {tag}: {base}/{}", e.file_name().to_string_lossy()));
+                log(&format!("m2l {tag}: {base}/{}", e.file_name().to_string_lossy()));
             }
         }
     }
@@ -398,11 +402,11 @@ fn dump_tree(base: &str, depth: usize) {
             let path = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
-                log(&format!("m2k sysfs {base}/{name}/"));
+                log(&format!("m2l sysfs {base}/{name}/"));
                 dump_tree(&path.to_string_lossy(), depth + 1);
             } else if let Ok(v) = fs::read_to_string(&path) {
                 let v = v.trim();
-                if v.len() < 200 { log(&format!("m2k sysfs {base}/{name}={v}")); }
+                if v.len() < 200 { log(&format!("m2l sysfs {base}/{name}={v}")); }
             }
         }
     }
@@ -418,8 +422,8 @@ fn panel_power(tag: &str) {
                     if p.exists() {
                         for val in ["1","0"] {
                             match fs::write(&p, val) {
-                                Ok(()) => log(&format!("m2k {tag}: {} <- {val} ok", p.display())),
-                                Err(err) => log(&format!("m2k {tag}: {} <- {val} FAILED {err}", p.display())),
+                                Ok(()) => log(&format!("m2l {tag}: {} <- {val} ok", p.display())),
+                                Err(err) => log(&format!("m2l {tag}: {} <- {val} FAILED {err}", p.display())),
                             }
                         }
                     }
@@ -435,9 +439,13 @@ fn gadget_dump() {
     mount("configfs", "/sys/kernel/config", "configfs");
     let gadget = "/sys/kernel/config/usb_gadget/sevyn";
     if fs::create_dir_all(format!("{gadget}/functions/acm.usb0")).is_err() {
-        log("m2k: configfs gadget unavailable"); return;
+        log("m2l: configfs gadget unavailable"); return;
     }
-    let w = |p: &str, v: &str| { let _ = fs::write(p, v); };
+    let w = |p: &str, v: &str| {
+        if let Err(e) = fs::write(p, v) {
+            log(&format!("m2l: configfs write {p} errno {:?} {e}", e.raw_os_error()));
+        }
+    };
     w(&format!("{gadget}/idVendor"), "0x04e8");
     w(&format!("{gadget}/idProduct"), "0x6860");
     let _ = fs::create_dir_all(format!("{gadget}/strings/0x409"));
@@ -456,13 +464,29 @@ fn gadget_dump() {
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    match udc {
-        Some(u) => match fs::write(format!("{gadget}/UDC"), &u) {
-            Ok(()) => log(&format!("m2k: gadget bound {u}, log on ttyGS0")),
-            Err(e) => { log(&format!("m2k: UDC bind failed {e}")); return; }
-        },
-        None => { log("m2k: no UDC"); return; }
+    // m2l: never give up on gadget failure - log errno + UDC
+    // states and retry bind for up to ~10 min. Early return here
+    // collapsed m2k's whole log window to seconds.
+    let mut bound = false;
+    for attempt in 0..60 {
+        let udcs: Vec<String> = fs::read_dir("/sys/class/udc").map(|rd|
+            rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        for u in &udcs {
+            let state = fs::read_to_string(format!("/sys/class/udc/{u}/state"))
+                .unwrap_or_else(|_| "?".into());
+            log(&format!("m2l: UDC {u} state {}", state.trim()));
+        }
+        match udcs.first() {
+            Some(u) => match fs::write(format!("{gadget}/UDC"), u) {
+                Ok(()) => { log(&format!("m2l: gadget bound {u}, log on ttyGS0")); bound = true; break; }
+                Err(e) => log(&format!("m2l: UDC bind attempt {attempt} failed errno {:?} {e}", e.raw_os_error())),
+            },
+            None => log(&format!("m2l: no UDC attempt {attempt}")),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(10));
     }
+    if !bound { log("m2l: gadget never bound after retries"); return; }
     // ttyGS0 node from sysfs major:minor
     for _ in 0..20 {
         if let Ok(dev) = fs::read_to_string("/sys/class/tty/ttyGS0/dev") {
@@ -475,30 +499,31 @@ fn gadget_dump() {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    for round in 0..18 {
+    for round in 0..60 {
         match OpenOptions::new().read(true).write(true).open("/dev/ttyGS0") {
             Ok(mut tty) => {
                 let snapshot = LOG.lock().map(|l| l.clone()).unwrap_or_default();
-                let _ = writeln!(tty, "=== sevyn m2k log round {round} ===");
+                let _ = writeln!(tty, "=== sevyn m2l log round {round} ===");
                 let _ = write!(tty, "{snapshot}");
                 let _ = writeln!(tty, "=== end round {round} ===");
                 let _ = tty.flush();
-                log(&format!("m2k: dumped log round {round} ({} bytes)", snapshot.len()));
+                log(&format!("m2l: dumped log round {round} ({} bytes)", snapshot.len()));
             }
-            Err(e) => log(&format!("m2k: ttyGS0 open failed {e}")),
+            Err(e) => log(&format!("m2l: ttyGS0 open failed {e}")),
         }
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
 }
 fn run() {
-    // m2k: m2j all stages screen OFF then Download Mode. Init
+    // m2l: m2j all stages screen OFF then Download Mode. Init
     // survives; panel powers down / never powers. LCD class is a
     // module (=m) never loaded here. Stop blind bisects: try
     // panel-power sysfs, white+commit+brightness, then USB ACM
-    // log dump for 180s (GF65: sevyn flash auto-log), reboot
+    // log dump gadget-first ~600s (GF65: sevyn flash auto-log), reboot
     // download. Log carries vinfo/finfo/ioctl returns/panel
     // sysfs/regulators/leds/cmdline.
-    log("SevynOS A02s init - m2k panel-power + USB log dump, reboot download");
+    log("SevynOS A02s init - m2l gadget-first USB log + panel-power, reboot download");
+    let t0 = std::time::Instant::now();
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
@@ -511,6 +536,10 @@ fn run() {
             log(&format!("mknod {p} FAILED"));
         }
     }
+    // m2l: USB log gadget FIRST, in its own thread, before any
+    // panel/fb work that might hang or power the phone down.
+    // It dumps the growing log every 10s for ~10 minutes.
+    std::thread::spawn(gadget_dump);
     dump_panel("pre");
     dump_tree("/sys/class/graphics/fb0", 0);
     dump_tree("/sys/class/lcd", 0);
@@ -524,16 +553,16 @@ fn run() {
         for path in ["/dev/graphics/fb0", "/dev/fb0"] {
             let fb = match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(f) => f,
-                Err(e) => { log(&format!("m2k: {path} open errno {:?}", e.raw_os_error())); continue; }
+                Err(e) => { log(&format!("m2l: {path} open errno {:?}", e.raw_os_error())); continue; }
             };
             let mut vinfo = [0u32; 40];
             if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
-                log(&format!("m2k: {path} VSCREENINFO failed")); continue;
+                log(&format!("m2l: {path} VSCREENINFO failed")); continue;
             }
-            log(&format!("m2k: vinfo xres {} yres {} xvirt {} yvirt {} bpp {} grayscale {}",
+            log(&format!("m2l: vinfo xres {} yres {} xvirt {} yvirt {} bpp {} grayscale {}",
                          vinfo[0], vinfo[1], vinfo[2], vinfo[3], vinfo[6], vinfo[7]));
             let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
-            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2k: bad vinfo {w}x{h}@{bpp}")); continue; }
+            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2l: bad vinfo {w}x{h}@{bpp}")); continue; }
             let mut finfo = [0u8; 88];
             let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
             let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
@@ -541,20 +570,20 @@ fn run() {
                 let id = String::from_utf8_lossy(&finfo[0..16]).trim_end_matches('\0').to_string();
                 let smem_len = u32::from_le_bytes(finfo[24..28].try_into().unwrap()) as usize;
                 let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
-                log(&format!("m2k: finfo id '{id}' smem {smem_len} line {line_len}"));
+                log(&format!("m2l: finfo id '{id}' smem {smem_len} line {line_len}"));
                 if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
                 if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
             }
             let ptr = sys::mmap(len, fb.as_raw_fd());
-            if ptr.is_null() { log(&format!("m2k: mmap {len} failed")); continue; }
-            log(&format!("m2k: mmap ok {w}x{h}@{bpp} stride {stride} len {len}"));
+            if ptr.is_null() { log(&format!("m2l: mmap {len} failed")); continue; }
+            log(&format!("m2l: mmap ok {w}x{h}@{bpp} stride {stride} len {len}"));
             vinfo[4] = 0; vinfo[5] = 0;
             panel_power("post-open");
             fill(ptr, len, stride, w, h, bpp, 255, 255, 255);
             display_commit(fb.as_raw_fd(), &vinfo, "white");
             set_brightness("white");
             let ub = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
-            log(&format!("m2k: unblank -> {ub}"));
+            log(&format!("m2l: unblank -> {ub}"));
             fill(ptr, len, stride, w, h, bpp, 255, 255, 255);
             display_commit(fb.as_raw_fd(), &vinfo, "white2");
             panel_power("post-commit");
@@ -568,9 +597,12 @@ fn run() {
         if painted { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    log(&format!("m2k: painted={painted}, USB log dump 180s"));
-    gadget_dump();
-    log("m2k: reboot download");
+    log(&format!("m2l: painted={painted}, holding for USB log dump"));
+    // Hold ~10 min total so GF65 auto-log can collect rounds.
+    while t0.elapsed() < std::time::Duration::from_secs(600) {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+    log("m2l: reboot download");
     sys::reboot_download();
 }
 fn libc_fork() -> i64 {
