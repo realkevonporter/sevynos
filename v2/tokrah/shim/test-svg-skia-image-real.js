@@ -187,6 +187,42 @@ const el = ReactStub.createElement;
   );
   check("SVG ClipPath circle clips exact (80px, radius 40)", !!clip);
 
+  // Arc endpoint-to-center (SVG F.6.5): Tokrah tabbar pill — left
+  // semicircle + concave right scoop around the create circle. The
+  // scoop center is (320,29), deepest point x=286; the old
+  // chord-midpoint center cut it to x=266.
+  const pill = Svg.__test
+    .parsePath("M 29 0 L 300 1.51 A 34 34 0 0 0 300 56.49 L 29 58 A 29 29 0 0 1 29 0 Z")
+    .flat();
+  const pillXs = pill.map((p) => p[0]);
+  check(
+    "SVG arc scoop deepest point x≈286 (Tokrah pill)",
+    Math.abs(Math.min(...pillXs.filter((x) => x > 200)) - 286) < 1,
+  );
+  check("SVG arc left semicircle reaches x≈0", Math.abs(Math.min(...pillXs)) < 1);
+  // Large-arc + sweep pick the long way around; rotation tilts ellipse.
+  const largeArc = Svg.__test.parsePath("M0 0 A50 50 0 1 1 60 0").flat();
+  check(
+    "SVG large-arc sweep goes the long way (y beyond chord)",
+    Math.max(...largeArc.map((p) => Math.abs(p[1]))) > 60,
+  );
+  const smallArc = Svg.__test.parsePath("M0 0 A50 50 0 0 1 60 0").flat();
+  check(
+    "SVG small-arc stays shallow",
+    Math.max(...smallArc.map((p) => Math.abs(p[1]))) < 15,
+  );
+  const rotated = Svg.__test.parsePath("M0 0 A60 20 90 0 1 0 80").flat();
+  check(
+    "SVG rotated ellipse arc bulges sideways",
+    Math.max(...rotated.map((p) => Math.abs(p[0]))) > 5,
+  );
+  const shrunk = Svg.__test.parsePath("M0 0 A10 10 0 0 1 100 0").flat();
+  check(
+    "SVG undersized radii scale up to reach endpoint",
+    Math.abs(shrunk[shrunk.length - 1][0] - 100) < 0.001 &&
+      Math.max(...shrunk.map((p) => Math.abs(p[1]))) > 40,
+  );
+
   // Path gradient fill bars + dash stroke.
   const pathTree = renderTree(
     el(
