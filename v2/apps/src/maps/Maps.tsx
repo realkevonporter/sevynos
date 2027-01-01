@@ -20,17 +20,18 @@
 //   directions — OSRM demo car / bike / foot (interim, labelled):
 //                route polyline + summary + step list, camera
 //                fitted to the route.
-//   location   — honest: manual set + saved places. SevynOS has
-//                no location service yet; no GPS fix is faked and
-//                the UI says so where it offers the button.
+//   location   — sevyn-locationd via `sevyn location get --app
+//                maps` (GPS/manual/IP, source + accuracy labelled),
+//                plus manual set + saved places as the fallback.
+//                Needs Location Services on in Settings > Privacy.
 //   navigation — turn-by-turn (Kevon, 2026-12-11): next-turn
 //                banner, remaining distance + ETA, off-route
 //                recalculation, over a location-provider
-//                interface. No GPS on SevynOS hardware yet, so
-//                the V1 providers are simulated (drive the route)
-//                and manual (tap to place yourself), labelled as
-//                such; a real location service plugs into the
-//                same shape. Voice prompts need a speech service
+//                interface. Providers are simulated (drive the
+//                route) and manual (tap to place yourself),
+//                labelled as such; the location service fix sets
+//                My Location from the browse panel. Voice prompts
+//                need a speech service
 //                SevynOS does not have yet — visual only, named.
 //
 // Service calls ride `sevyn net fetch` through cli.exec (the
@@ -246,6 +247,48 @@ export function Maps(): React.ReactElement {
     },
     [moveCamera],
   );
+
+  // Current location from sevyn-locationd (GPS/manual/IP). The
+  // status line names the source + accuracy honestly; a refusal
+  // (Location Services off, no fix) says so and manual set remains.
+  const locateMe = React.useCallback(async () => {
+    setStatus("Finding your location…");
+    try {
+      const { code, out } = await runCliAsync("sevyn location get --app maps");
+      const fix = JSON.parse(out.trim().split("\n").pop() ?? "{}");
+      if (code !== 0 || !fix.ok) {
+        setStatus(
+          fix.error ??
+            "Location unavailable. Turn on Location Services in Settings > Privacy, or set your location manually.",
+        );
+        return;
+      }
+      const place: Place = {
+        id: "my-location",
+        name: fix.city ? fix.city : "My Location",
+        subtitle:
+          (fix.source === "gps"
+            ? "GPS"
+            : fix.source === "manual"
+              ? "Set manually"
+              : "Approximate (IP)") +
+          " · ±" +
+          Math.round(fix.accuracy) +
+          " m",
+        latitude: fix.latitude,
+        longitude: fix.longitude,
+      };
+      updateState({ ...stateRef.current, myLocation: place });
+      goToPlace(place, fix.source === "gps" ? 16 : 12);
+      setStatus("My Location updated — " + place.subtitle + ".");
+      Sevyn.log("MAPS my-location service source=" + fix.source);
+    } catch (e) {
+      setStatus(
+        "Location unavailable right now. Set your location manually from any pin.",
+      );
+      Sevyn.log("MAPS locate failed: " + (e instanceof Error ? e.message : String(e)));
+    }
+  }, [goToPlace, updateState]);
 
   // --- interim services -------------------------------------------
 
@@ -914,13 +957,27 @@ export function Maps(): React.ReactElement {
             placeRow(place, "star", FAVORITE_AMBER, () => selectPlace(place, false)),
           )}
           {sectionTitle("My Location")}
+          {placeRow(
+            {
+              id: "locate-me",
+              name: "Use Current Location",
+              subtitle: "From the location service (GPS when available)",
+              latitude: camera.latitude,
+              longitude: camera.longitude,
+            },
+            "locate",
+            LOCATION_BLUE,
+            () => {
+              void locateMe();
+            },
+          )}
           {state.myLocation !== null ? (
             placeRow(state.myLocation, "locate", LOCATION_BLUE, () => {
               if (state.myLocation !== null) goToPlace(state.myLocation, 15);
             })
           ) : (
             <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
-              Not set. SevynOS has no GPS yet — set your location manually from any pin or
+              Not set. Use Current Location above, or set it manually from any pin or
               search result, and directions will start there.
             </Text>
           )}
@@ -994,7 +1051,7 @@ export function Maps(): React.ReactElement {
           {actionButton("Set as My Location", false, () => {
             updateState({ ...stateRef.current, myLocation: selected });
             setStatus(
-              "My Location set manually — SevynOS has no GPS yet, so this stays where you put it.",
+              "My Location set manually — it stays where you put it until you use Current Location.",
             );
             Sevyn.log("MAPS my-location set " + selected.name);
           })}

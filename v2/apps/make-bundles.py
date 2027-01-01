@@ -842,23 +842,24 @@ def main():
             # image build never passes it, so no maps bundle is
             # baked into the image. Manifest fields mirror the stock
             # fields; colour/glyph must match the Store listing.
-            # renderer "fabric" + version 2.0.2 build 9 (vector-icons
-            # republish, catalog 8 -> 9; bump together): S6 RN rebuild
+            # renderer "fabric" + version 2.0.3 build 11 (location
+            # service: "location" permission for sevyn-locationd
+            # via `sevyn location get --app maps`): S6 RN rebuild
             # (native MapLibre, no WebView) — permissions drop
             # "browser" (tiles fetch host-side; interim services
             # ride `sevyn net fetch` through cli.exec).
             manifest = {
                 "id": "maps",
                 "name": "Maps",
-                "version": "2.0.2",
-                "build": 10,
+                "version": "2.0.3",
+                "build": 11,
                 "entry": "app.hbc",
                 "color": "#15803d",
                 "glyph": "M",
                 "system": False,
                 "protected": False,
                 "singleInstance": True,
-                "permissions": ["cli.exec"],
+                "permissions": ["cli.exec", "location"],
                 "renderer": "fabric",
                 "bundleHash": sha256_hex(hbc_for["maps"]),
             }
@@ -867,7 +868,8 @@ def main():
                          assets=icon_font_assets(hbc_for["maps"],
                                                  icon_fonts_dir))
             print("  maps.sevyn (standalone Store app, unsigned, "
-                  "system=False, perms=['cli.exec'], renderer=fabric)")
+                  "system=False, perms=['cli.exec', 'location'], "
+                  "renderer=fabric)")
 
         if args.messages_hbc and args.standalone_apps:
             # Standalone Store app (Kevon, 2026-12-08): Messages is

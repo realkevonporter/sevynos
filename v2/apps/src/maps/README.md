@@ -35,9 +35,11 @@ times.
   the route, speed multiplier) and manual (tap to place yourself),
   labelled in the banner. Voice prompts need a speech service
   SevynOS does not have yet — visual only, named follow-up.
-- **Honest location** — manual set + saved places. SevynOS has no
-  location service yet; no GPS fix is faked, and the UI says so
-  where it offers the button.
+- **Honest location** — "Use Current Location" asks
+  sevyn-locationd (`sevyn location get --app maps`; GPS/manual/IP
+  with source + accuracy labelled, Location Services master
+  switch in Settings > Privacy), plus manual set + saved places
+  as the fallback. No fix is faked.
 - Light/dark + user accent through the shared theme, like
   Music/Messages. Map chrome: zoom, compass (bearing readout +
   reset), 3D tilt toggle, My Location, scale bar.
