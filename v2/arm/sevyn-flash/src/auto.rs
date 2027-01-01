@@ -33,10 +33,10 @@ const REL: &str =
 pub const CATALOG: &[CatalogEntry] = &[CatalogEntry {
     model: "SM-A025U",
     name: "Samsung Galaxy A02s",
-    image_label: "SevynOS A02s milestone 2e (minimal init test: reboots to Download Mode)",
-    boot_file: "boot-sevyn-a02s-m2e.img",
-    boot_sha256: "e46c42f77fe6a7183b311d5a0206e73fd897c3553daec777460a1ea690c35fed",
-    boot_url: "https://store.sevynos.org/flash/boot-sevyn-a02s-m2e.img.gz",
+    image_label: "SevynOS A02s milestone 2f (bisect: mounts+mknod+fb open, reboots to Download Mode)",
+    boot_file: "boot-sevyn-a02s-m2f.img",
+    boot_sha256: "84e2063225ed12808ab4c252e19696adb2745be46a6f49dfa317d88095162d40",
+    boot_url: "https://store.sevynos.org/flash/boot-sevyn-a02s-m2f.img.gz",
     vbmeta_file: "vbmeta-disabled-a02s.img",
     vbmeta_sha256: "3e679bb0b8b2e6fb5d94d8316846b7459eead2209cee8f038cbbdda8c6483750",
     vbmeta_url: "https://store.sevynos.org/flash/vbmeta-disabled-a02s.img.gz",
@@ -300,8 +300,8 @@ mod tests {
     fn find_verified_rejects_wrong_hash() {
         let dir = std::env::temp_dir().join("sevyn-flash-test");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("boot-sevyn-a02s-m2e.img"), b"nope").unwrap();
+        std::fs::write(dir.join("boot-sevyn-a02s-m2f.img"), b"nope").unwrap();
         std::env::set_var("SEVYN_FLASH_SEARCH", dir.to_string_lossy().to_string());
-        assert!(find_verified("boot-sevyn-a02s-m2e.img.gz", CATALOG[0].boot_sha256).is_none());
+        assert!(find_verified("boot-sevyn-a02s-m2f.img.gz", CATALOG[0].boot_sha256).is_none());
     }
 }

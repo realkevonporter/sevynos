@@ -311,16 +311,51 @@ fn mknod(path: &str, major: u32, minor: u32) -> bool {
     { let _ = (path, major, minor); false }
 }
 fn run() {
-    // m2e DISCRIMINATOR: no display, no USB, no mounts; log to console only
-    // log. Four revisions (m2-m2d) never painted; init execution
-    // itself is unproven. Sleep 20s, then reboot into Download
-    // Mode. Lands in Download Mode ~20s after logo = init runs,
-    // fault is in fb/USB code (bisect next). Reset timing
-    // unaffected by the sleep = init never executes / kernel dies
-    // first. The fb/USB code below is kept for the bisect step.
-    log("SevynOS A02s init - m2e minimal: sleep 20, reboot download");
-    std::thread::sleep(std::time::Duration::from_secs(20));
-    log("m2e: rebooting to download mode now");
+    // m2f BISECT: m2e proved init runs (Download Mode ~20s after
+    // logo). Now add back ONLY mounts + mknod + fb open - no fb
+    // write/mmap/pan/unblank, no USB - then reboot to Download
+    // Mode. Lands in Download Mode = mounts/mknod/fb-open are
+    // innocent, fault is in write/pan/USB (bisect next). Loop /
+    // poweroff instead = one of these three steps kills PID1 or
+    // wedges the kernel.
+    log("SevynOS A02s init - m2f bisect: mounts+mknod+fb open, reboot download");
+    mount("proc", "/proc", "proc");
+    mount("sysfs", "/sys", "sysfs");
+    // Stock kernel has no CONFIG_DEVTMPFS, so this fails and we
+    // fall back to tmpfs + manual nodes (the real m2c/m2d path).
+    if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
+        log("devtmpfs mount FAILED, tmpfs + manual nodes");
+        mount("tmpfs", "/dev", "tmpfs");
+    }
+    let _ = fs::create_dir_all("/dev/graphics");
+    for (p, a, b) in [("/dev/console",5,1),("/dev/null",1,3),("/dev/kmsg",1,11)] {
+        if !std::path::Path::new(p).exists() && !mknod(p, a, b) {
+            log(&format!("mknod {p} FAILED"));
+        }
+    }
+    log("m2f: mounts+mknod done, opening fb0 (poll 10s, open only)");
+    // Poll: MDSS may register fb0 late. Open only - no ioctl,
+    // no mmap, no write. ensure_fb_nodes creates nodes from the
+    // sysfs major:minor each attempt.
+    let mut opened = false;
+    for _ in 0..20 {
+        ensure_fb_nodes();
+        for path in ["/dev/graphics/fb0", "/dev/fb0"] {
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(fb) => {
+                    log(&format!("m2f: fb open OK {path}"));
+                    drop(fb);
+                    opened = true;
+                    break;
+                }
+                Err(e) => log(&format!("m2f: {path} open errno {:?}", e.raw_os_error())),
+            }
+        }
+        if opened { break; }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    log(&format!("m2f: fb opened={opened}, sleep 10, reboot download"));
+    std::thread::sleep(std::time::Duration::from_secs(10));
     sys::reboot_download();
 }
 fn libc_fork() -> i64 {
