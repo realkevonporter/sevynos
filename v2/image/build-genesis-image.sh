@@ -1336,6 +1336,8 @@ python3 "$ROOT/image/copy-closure.py" \
   "$SYSROOT/usr/sbin/mkfs.ext4:/usr/sbin/mkfs.ext4" \
   "$SYSROOT/usr/sbin/resize2fs:/usr/sbin/resize2fs" \
   "$SYSROOT/usr/sbin/blkid:/usr/sbin/blkid" \
+  "$SYSROOT/usr/sbin/e2fsck:/usr/sbin/e2fsck" \
+  "$SYSROOT/usr/sbin/dosfsck:/usr/sbin/dosfsck" \
   "$efibootmgr_bin:/usr/sbin/efibootmgr" \
   "$SYSROOT/usr/bin/mcopy:/usr/bin/mcopy" \
   "$SYSROOT/usr/bin/mdir:/usr/bin/mdir" \

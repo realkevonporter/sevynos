@@ -500,6 +500,8 @@ def main():
                     help="flash app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--monitor-hbc", default=None,
                     help="monitor app.hbc (standalone Store bundle when passed)")
+    ap.add_argument("--disk-utility-hbc", default=None,
+                    help="disk-utility app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--runner-hbc", default=None,
                     help="runner app.hbc (standalone Store bundle when passed)")
     ap.add_argument("--radio-hbc", default=None,
@@ -626,6 +628,8 @@ def main():
                   if args.flash_hbc else hbc),
         "monitor": (Path(args.monitor_hbc).read_bytes()
                     if args.monitor_hbc else hbc),
+        "disk-utility": (Path(args.disk_utility_hbc).read_bytes()
+                    if args.disk_utility_hbc else hbc),
         "runner": (Path(args.runner_hbc).read_bytes()
                    if args.runner_hbc else hbc),
         "radio": (Path(args.radio_hbc).read_bytes()
@@ -981,6 +985,31 @@ def main():
                          assets=icon_font_assets(hbc_for["monitor"],
                                                  icon_fonts_dir))
             print("  monitor.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec'])")
+
+        if args.disk_utility_hbc:
+            # Standalone Store app: Disk Utility — disks/partitions,
+            # verify/eject/mount/erase/partition via `sevyn disk`
+            # (removable non-system only, backend-enforced).
+            manifest = {
+                "id": "disk-utility",
+                "name": "Disk Utility",
+                "version": "1.0.0",
+                "build": 1,
+                "entry": "app.hbc",
+                "color": "#334155",
+                "glyph": "D",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec"],
+                "bundleHash": sha256_hex(hbc_for["disk-utility"]),
+            }
+            write_bundle(out_dir / "disk-utility.sevyn", manifest,
+                         hbc_for["disk-utility"],
+                         assets=icon_font_assets(hbc_for["disk-utility"],
+                                                icon_fonts_dir))
+            print("  disk-utility.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec'])")
 
         if args.runner_hbc:

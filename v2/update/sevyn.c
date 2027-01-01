@@ -366,6 +366,15 @@ static void print_usage(FILE *f)
             "                              time remaining, health\n"
             "  sevyn storage status      disk usage for /data and /\n"
             "                              (key=value bytes)\n"
+            "  sevyn disk list           disks + partitions (Disk Utility)\n"
+            "  sevyn disk verify <part>  read-only filesystem check\n"
+            "  sevyn disk eject <dev>    unmount a disk/partition\n"
+            "  sevyn disk mount <part>   mount under /media/<label>\n"
+            "  sevyn disk erase <part> <vfat|ext4> <label> --confirm <dev>\n"
+            "                              format a removable partition\n"
+            "  sevyn disk partition <disk> <vfat|ext4> <label> --confirm <dev>\n"
+            "                              GPT single partition + format\n"
+            "                              (removable non-system only)\n"
             "  sevyn system status       CPU, load, memory, swap,\n"
             "                              temperature, top processes\n"
             "                              (key=value; Monitor app)\n"
@@ -22928,6 +22937,371 @@ static int cmd_storage(int argc, char **argv)
     return 0;
 }
 
+/* `sevyn disk` — Disk Utility backend (Kevon 2027-01-01).
+ * list/verify/eject/mount/erase/partition. Hard guards in the
+ * backend, not just the UI: destructive ops only on removable,
+ * non-system disks, require exact --confirm <device>, unmount
+ * first or refuse busy. System = holds /, /data, /boot or
+ * /boot/efi. Roots/tools overridable for fixture tests. */
+struct disk_mount { char dev[128]; char point[512]; };
+static int disk_mounts(struct disk_mount **out)
+{
+    const char *path = env_or("SEVYN_DISK_PROC_MOUNTS", "/proc/mounts");
+    FILE *f = fopen(path, "r");
+    if (!f) { *out = NULL; return 0; }
+    struct disk_mount *list = NULL; size_t n = 0, cap = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char dev[512], point[512];
+        if (sscanf(line, "%511s %511s", dev, point) != 2) continue;
+        const char *base = strrchr(dev, '/');
+        base = base ? base + 1 : dev;
+        if (n == cap) { cap = cap ? cap * 2 : 32;
+            list = realloc(list, cap * sizeof(*list)); if (!list) break; }
+        snprintf(list[n].dev, sizeof(list[n].dev), "%s", base);
+        /* unescape \040 spaces */
+        char *w = list[n].point;
+        for (char *r = point; *r && w < list[n].point + 511; r++) {
+            if (r[0] == '\\' && r[1] == '0' && r[2] == '4' && r[3] == '0') { *w++ = ' '; r += 3; }
+            else *w++ = *r;
+        }
+        *w = '\0'; n++;
+    }
+    fclose(f); *out = list; return (int)n;
+}
+static const char *disk_mount_of(struct disk_mount *m, int n, const char *dev)
+{
+    for (int i = 0; i < n; i++) if (strcmp(m[i].dev, dev) == 0) return m[i].point;
+    return NULL;
+}
+static int disk_is_system_point(const char *p)
+{
+    return p && (strcmp(p, "/") == 0 || strcmp(p, "/data") == 0 ||
+                 strcmp(p, "/boot") == 0 || strcmp(p, "/boot/efi") == 0);
+}
+static unsigned long long disk_size_bytes(const char *sysroot, const char *name)
+{
+    char path[768]; snprintf(path, sizeof(path), "%s/%s/size", sysroot, name);
+    char *v = read_file_cap(path, 64);
+    if (!v) { /* partition: size under parent dir */
+        return 0; }
+    unsigned long long s = strtoull(v, NULL, 10); free(v);
+    return s * 512ULL;
+}
+static int disk_name_ok(const char *s)
+{
+    if (!s || !*s || strlen(s) > 63) return 0;
+    for (const char *p = s; *p; p++)
+        if (!islower((unsigned char)*p) && !isdigit((unsigned char)*p) && *p != '-') return 0;
+    return 1;
+}
+/* Locate name in sys/block: fills parent (==name for whole disk),
+ * is_part, removable, system. Returns 0 ok. */
+static int disk_locate(const char *name, char *parent, size_t pcap,
+                       int *is_part, int *removable, int *system)
+{
+    const char *sysroot = env_or("SEVYN_DISK_SYS_ROOT", "/sys/block");
+    struct disk_mount *m = NULL; int nm = disk_mounts(&m);
+    DIR *d = opendir(sysroot); int found = 0;
+    *is_part = 0; *removable = 0; *system = 0;
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && !found) {
+            if (de->d_name[0] == '.') continue;
+            char path[900]; struct stat st;
+            snprintf(path, sizeof(path), "%s/%s", sysroot, de->d_name);
+            if (stat(path, &st) != 0) continue;
+            if (strcmp(de->d_name, name) == 0) {
+                snprintf(parent, pcap, "%s", name); found = 1; *is_part = 0;
+            } else {
+                snprintf(path, sizeof(path), "%s/%s/%s/partition",
+                         sysroot, de->d_name, name);
+                if (stat(path, &st) == 0) {
+                    snprintf(parent, pcap, "%s", de->d_name);
+                    found = 1; *is_part = 1;
+                }
+            }
+            if (found) {
+                snprintf(path, sizeof(path), "%s/%s/removable", sysroot, parent);
+                char *v = read_file_cap(path, 16);
+                *removable = v && v[0] == '1'; free(v);
+                /* system if disk or any partition holds system point */
+                if (disk_is_system_point(disk_mount_of(m, nm, parent))) *system = 1;
+                char pdir[768]; snprintf(pdir, sizeof(pdir), "%s/%s", sysroot, parent);
+                DIR *pd = opendir(pdir);
+                if (pd) { struct dirent *pe;
+                    while ((pe = readdir(pd)) != NULL)
+                        if (disk_is_system_point(disk_mount_of(m, nm, pe->d_name))) *system = 1;
+                    closedir(pd); }
+            }
+        }
+        closedir(d);
+    }
+    free(m);
+    return found ? 0 : -1;
+}
+static void disk_tool(char *buf, size_t cap, const char *name)
+{
+    const char *dir = getenv("SEVYN_DISK_TOOL_DIR");
+    if (dir && *dir) snprintf(buf, cap, "%s/%s", dir, name);
+    else snprintf(buf, cap, "/usr/sbin/%s", name);
+}
+static int disk_blkid(const char *devpath, char *type, size_t tcap,
+                      char *label, size_t lcap)
+{
+    char tool[768]; disk_tool(tool, sizeof(tool), "blkid");
+    char *args[] = { tool, "-o", "export", (char *)devpath, NULL };
+    char *out = NULL; int rc = run_capture_quiet(args, &out);
+    snprintf(type, tcap, "unknown"); snprintf(label, lcap, "-");
+    if (rc != 0 || !out) { free(out); return -1; }
+    for (char *line = strtok(out, "\n"); line; line = strtok(NULL, "\n")) {
+        if (strncmp(line, "TYPE=", 5) == 0) snprintf(type, tcap, "%s", line + 5);
+        else if (strncmp(line, "LABEL=", 6) == 0 && line[6]) {
+            snprintf(label, lcap, "%s", line + 6);
+            for (char *p = label; *p; p++) if (*p == ' ') *p = '_';
+        }
+    }
+    free(out); return 0;
+}
+static int disk_list(void)
+{
+    const char *sysroot = env_or("SEVYN_DISK_SYS_ROOT", "/sys/block");
+    const char *devroot = env_or("SEVYN_DISK_DEV_ROOT", "/dev");
+    struct disk_mount *m = NULL; int nm = disk_mounts(&m);
+    DIR *d = opendir(sysroot);
+    if (!d) { fprintf(stderr, "error: cannot read %s\n", sysroot); free(m); return 1; }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.' || strncmp(name, "loop", 4) == 0 ||
+            strncmp(name, "ram", 3) == 0 || strncmp(name, "zram", 4) == 0 ||
+            strncmp(name, "dm-", 3) == 0) continue;
+        char parent[128]; int is_part, removable, system;
+        if (disk_locate(name, parent, sizeof(parent), &is_part,
+                        &removable, &system) != 0 || is_part) continue;
+        char path[900];
+        snprintf(path, sizeof(path), "%s/%s/device/model", sysroot, name);
+        char *model = read_file_cap(path, 128);
+        if (!model || !*model) { free(model); model = strdup("unknown"); }
+        for (char *p = model; *p; p++) if (*p == ' ') *p = '_';
+        printf("disk=%s %llu %d %d %s\n", name,
+               disk_size_bytes(sysroot, name), removable, system, model);
+        free(model);
+        char pdir[768]; snprintf(pdir, sizeof(pdir), "%s/%s", sysroot, name);
+        DIR *pd = opendir(pdir);
+        if (!pd) continue;
+        struct dirent *pe;
+        while ((pe = readdir(pd)) != NULL) {
+            snprintf(path, sizeof(path), "%s/%s/%s/partition",
+                     sysroot, name, pe->d_name);
+            struct stat st; if (stat(path, &st) != 0) continue;
+            snprintf(path, sizeof(path), "%s/%s/%s/size", sysroot, name, pe->d_name);
+            char *v = read_file_cap(path, 64);
+            unsigned long long bytes = v ? strtoull(v, NULL, 10) * 512ULL : 0;
+            free(v);
+            char devpath[768]; snprintf(devpath, sizeof(devpath), "%s/%s", devroot, pe->d_name);
+            char type[64], label[128];
+            disk_blkid(devpath, type, sizeof(type), label, sizeof(label));
+            const char *point = disk_mount_of(m, nm, pe->d_name);
+            char used[32] = "unknown", freeb[32] = "unknown";
+            if (point) { struct statvfs sv;
+                if (statvfs(point, &sv) == 0) {
+                    unsigned long long tot = (unsigned long long)sv.f_blocks * sv.f_frsize;
+                    unsigned long long fr = (unsigned long long)sv.f_bavail * sv.f_frsize;
+                    snprintf(used, sizeof(used), "%llu", tot > fr ? tot - fr : 0);
+                    snprintf(freeb, sizeof(freeb), "%llu", fr);
+                } }
+            char point_enc[512];
+            if (point) { snprintf(point_enc, sizeof(point_enc), "%s", point);
+                for (char *p = point_enc; *p; p++) if (*p == ' ') *p = '_'; }
+            else snprintf(point_enc, sizeof(point_enc), "-");
+            printf("part=%s %s %llu %s %s %s %s %s %d\n", name, pe->d_name,
+                   bytes, type, label, point_enc, used, freeb,
+                   disk_is_system_point(point) ? 1 : 0);
+        }
+        closedir(pd);
+    }
+    closedir(d); free(m); return 0;
+}
+static int disk_guard_destructive(const char *name, const char *confirm,
+                                  int want_part, char *parent, size_t pcap)
+{
+    int is_part, removable, system;
+    if (!disk_name_ok(name)) { fprintf(stderr, "error: bad device name\n"); return 1; }
+    if (disk_locate(name, parent, pcap, &is_part, &removable, &system) != 0) {
+        fprintf(stderr, "error: no such disk %s\n", name); return 1; }
+    if (want_part && !is_part) {
+        fprintf(stderr, "error: %s is a whole disk; use partition\n", name); return 1; }
+    if (!want_part && is_part) {
+        fprintf(stderr, "error: %s is a partition; use erase\n", name); return 1; }
+    if (system) {
+        fprintf(stderr, "error: %s holds the SevynOS system — refused\n", name); return 1; }
+    if (!removable) {
+        fprintf(stderr, "error: %s is not removable/external — refused\n", name); return 1; }
+    char expect[160]; snprintf(expect, sizeof(expect), "/dev/%s", name);
+    if (!confirm || (strcmp(confirm, name) != 0 && strcmp(confirm, expect) != 0)) {
+        fprintf(stderr, "error: destructive op needs --confirm %s\n", expect); return 1; }
+    return 0;
+}
+static int disk_unmount_dev(const char *name)
+{
+    struct disk_mount *m = NULL; int nm = disk_mounts(&m);
+    const char *point = disk_mount_of(m, nm, name);
+    int rc = 0;
+    if (point) {
+        if (disk_is_system_point(point)) rc = -1;
+        else if (umount(point) != 0) rc = -1;
+    }
+    free(m); return rc;
+}
+static int disk_unmount_disk(const char *disk)
+{
+    const char *sysroot = env_or("SEVYN_DISK_SYS_ROOT", "/sys/block");
+    char pdir[768]; snprintf(pdir, sizeof(pdir), "%s/%s", sysroot, disk);
+    DIR *pd = opendir(pdir); int rc = 0;
+    if (disk_unmount_dev(disk) != 0) rc = -1;
+    if (pd) { struct dirent *pe;
+        while ((pe = readdir(pd)) != NULL) {
+            char path[900]; struct stat st;
+            snprintf(path, sizeof(path), "%s/%s/%s/partition", sysroot, disk, pe->d_name);
+            if (stat(path, &st) == 0 && disk_unmount_dev(pe->d_name) != 0) rc = -1;
+        }
+        closedir(pd); }
+    return rc;
+}
+static int disk_label_ok(const char *s)
+{
+    if (!s || !*s || strlen(s) > 32) return 0;
+    for (const char *p = s; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_') return 0;
+    return 1;
+}
+static int disk_mkfs(const char *devpath, const char *fs, const char *label)
+{
+    char tool[768]; char *out = NULL; int rc;
+    if (strcmp(fs, "vfat") == 0) {
+        disk_tool(tool, sizeof(tool), "mkfs.vfat");
+        char *args[] = { tool, "-F", "32", "-n", (char *)label, (char *)devpath, NULL };
+        rc = run_capture(args, &out);
+    } else if (strcmp(fs, "ext4") == 0) {
+        disk_tool(tool, sizeof(tool), "mkfs.ext4");
+        char *args[] = { tool, "-F", "-L", (char *)label, (char *)devpath, NULL };
+        rc = run_capture(args, &out);
+    } else { fprintf(stderr, "error: filesystem must be vfat or ext4\n"); return 1; }
+    if (out && *out) fputs(out, rc == 0 ? stdout : stderr);
+    free(out);
+    if (rc != 0) fprintf(stderr, "error: format of %s failed\n", devpath);
+    return rc == 0 ? 0 : 1;
+}
+static int cmd_disk(int argc, char **argv)
+{
+    if (argc < 3) return usage();
+    const char *devroot = env_or("SEVYN_DISK_DEV_ROOT", "/dev");
+    if (strcmp(argv[2], "list") == 0 && argc == 3) return disk_list();
+    if (strcmp(argv[2], "verify") == 0 && argc == 4) {
+        char parent[128]; int is_part, removable, system;
+        if (!disk_name_ok(argv[3]) ||
+            disk_locate(argv[3], parent, sizeof(parent), &is_part,
+                        &removable, &system) != 0 || !is_part) {
+            fprintf(stderr, "error: verify needs a partition device\n"); return 1; }
+        struct disk_mount *m = NULL; int nm = disk_mounts(&m);
+        const char *point = disk_mount_of(m, nm, argv[3]);
+        int mounted = point != NULL; free(m);
+        if (mounted) { fprintf(stderr, "error: %s is mounted — eject first\n", argv[3]); return 1; }
+        char devpath[768]; snprintf(devpath, sizeof(devpath), "%s/%s", devroot, argv[3]);
+        char type[64], label[128];
+        disk_blkid(devpath, type, sizeof(type), label, sizeof(label));
+        char tool[768]; char *out = NULL; int rc;
+        if (strncmp(type, "ext", 3) == 0) {
+            disk_tool(tool, sizeof(tool), "e2fsck");
+            char *args[] = { tool, "-n", devpath, NULL };
+            rc = run_capture(args, &out);
+        } else if (strcmp(type, "vfat") == 0) {
+            disk_tool(tool, sizeof(tool), "dosfsck");
+            char *args[] = { tool, "-n", devpath, NULL };
+            rc = run_capture(args, &out);
+        } else {
+            fprintf(stderr, "error: verify unsupported for filesystem %s\n", type);
+            return 1; }
+        if (out && *out) fputs(out, stdout);
+        free(out);
+        printf("verify=%s %s\n", argv[3], rc == 0 ? "ok" : "errors");
+        return rc == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[2], "eject") == 0 && argc == 4) {
+        char parent[128]; int is_part, removable, system;
+        if (!disk_name_ok(argv[3]) ||
+            disk_locate(argv[3], parent, sizeof(parent), &is_part,
+                        &removable, &system) != 0) {
+            fprintf(stderr, "error: no such disk %s\n", argv[3]); return 1; }
+        if (system) { fprintf(stderr, "error: %s holds the system — refused\n", argv[3]); return 1; }
+        int rc = is_part ? disk_unmount_dev(argv[3]) : disk_unmount_disk(argv[3]);
+        if (rc != 0) { fprintf(stderr, "error: eject %s failed (busy?)\n", argv[3]); return 1; }
+        printf("ejected=%s\n", argv[3]); return 0;
+    }
+    if (strcmp(argv[2], "mount") == 0 && argc == 4) {
+        char parent[128]; int is_part, removable, system;
+        if (!disk_name_ok(argv[3]) ||
+            disk_locate(argv[3], parent, sizeof(parent), &is_part,
+                        &removable, &system) != 0 || !is_part) {
+            fprintf(stderr, "error: mount needs a partition device\n"); return 1; }
+        char devpath[768]; snprintf(devpath, sizeof(devpath), "%s/%s", devroot, argv[3]);
+        char type[64], label[128];
+        disk_blkid(devpath, type, sizeof(type), label, sizeof(label));
+        if (strcmp(type, "unknown") == 0) {
+            fprintf(stderr, "error: no filesystem found on %s\n", argv[3]); return 1; }
+        const char *media = env_or("SEVYN_DISK_MEDIA_ROOT", "/media");
+        char point[768];
+        snprintf(point, sizeof(point), "%s/%s", media,
+                 strcmp(label, "-") == 0 ? argv[3] : label);
+        mkdir(media, 0755); mkdir(point, 0755);
+        if (mount(devpath, point, type, 0, NULL) != 0) {
+            fprintf(stderr, "error: mount %s failed: %s\n", argv[3], strerror(errno));
+            return 1; }
+        printf("mounted=%s %s\n", argv[3], point); return 0;
+    }
+    if ((strcmp(argv[2], "erase") == 0 || strcmp(argv[2], "partition") == 0) &&
+        argc == 8 && strcmp(argv[6], "--confirm") == 0) {
+        int want_part = strcmp(argv[2], "erase") == 0;
+        if (!disk_label_ok(argv[5])) {
+            fprintf(stderr, "error: label must be 1-32 letters/digits/-/_ \n"); return 1; }
+        if (strcmp(argv[4], "vfat") != 0 && strcmp(argv[4], "ext4") != 0) {
+            fprintf(stderr, "error: filesystem must be vfat or ext4\n"); return 1; }
+        char parent[128];
+        if (disk_guard_destructive(argv[3], argv[7], want_part,
+                                   parent, sizeof(parent)) != 0) return 1;
+        if (disk_unmount_disk(parent) != 0) {
+            fprintf(stderr, "error: %s is busy — close files and eject first\n", argv[3]);
+            return 1; }
+        char devpath[768]; snprintf(devpath, sizeof(devpath), "%s/%s", devroot, argv[3]);
+        if (!want_part) {
+            char tool[768]; disk_tool(tool, sizeof(tool), "sgdisk");
+            char typecode[64];
+            snprintf(typecode, sizeof(typecode), "1:%s",
+                     strcmp(argv[4], "vfat") == 0 ? "0700" : "8300");
+            char namearg[96]; snprintf(namearg, sizeof(namearg), "1:%s", argv[5]);
+            char *args[] = { tool, "--zap-all", "--new=1:0:0",
+                             "--typecode", typecode, "--change-name", namearg,
+                             devpath, NULL };
+            char *out = NULL; int rc = run_capture(args, &out);
+            if (out && *out) fputs(out, rc == 0 ? stdout : stderr);
+            free(out);
+            if (rc != 0) { fprintf(stderr, "error: partitioning %s failed\n", argv[3]); return 1; }
+            /* partition node: sdb1, nvme0n1p1, mmcblk0p1 */
+            size_t len = strlen(argv[3]);
+            snprintf(devpath, sizeof(devpath), "%s/%s%s1", devroot, argv[3],
+                     isdigit((unsigned char)argv[3][len - 1]) ? "p" : "");
+            for (int i = 0; i < 20; i++) { struct stat st;
+                if (stat(devpath, &st) == 0) break;
+                struct timespec ts = { 0, 100000000L }; nanosleep(&ts, NULL); }
+        }
+        if (disk_mkfs(devpath, argv[4], argv[5]) != 0) return 1;
+        printf("%s=%s %s %s\n", argv[2], argv[3], argv[4], argv[5]);
+        return 0;
+    }
+    return usage();
+}
+
 /* `sevyn system status` — real system health for the Monitor app
  * (Kevon 2026-12-31, suggested by the on-device AI): CPU percent
  * sampled over a short window from /proc/stat, load averages,
@@ -33794,6 +34168,8 @@ static int dispatch(int argc, char **argv)
         return cmd_battery(argc, argv);
     if (strcmp(argv[1], "storage") == 0)
         return cmd_storage(argc, argv);
+    if (strcmp(argv[1], "disk") == 0)
+        return cmd_disk(argc, argv);
     if (strcmp(argv[1], "system") == 0)
         return cmd_system(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
