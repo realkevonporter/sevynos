@@ -72,6 +72,22 @@
  *                 multi-instance (Files, Terminal, Notes, Browser)
  *   permissions   array of strings, each from the known set
  *                 {"status.read"} — unknown permissions refuse install
+ *   window        optional {width, height, header} — launch window.
+ *                 width/height: optional integers 100-4096 (appd
+ *                 applies the size only when both are present,
+ *                 else 800x500). header: optional bool, default
+ *                 true — false opts out of the compositor-drawn
+ *                 window header (title bar): appd passes
+ *                 --no-window-header to the RN host, which asks
+ *                 the compositor for client-side decorations
+ *                 (zxdg_decoration_manager_v1) and draws none, so
+ *                 the app owns its whole window (and its own
+ *                 close affordance). Native apps do not take the
+ *                 flag (appd logs and keeps the header); shell
+ *                 components are layer surfaces and never had one.
+ *                 A present-but-invalid window block (non-object,
+ *                 non-bool header, non-integer or out-of-range
+ *                 width/height) refuses install.
  *   pwa           optional {startUrl, scope, display} — a web app
  *                 added to the Dock (Browser Add to Dock). The
  *                 bundle carries the Browser app.hbc; appd opens
@@ -1034,6 +1050,39 @@ static int parse_manifest(const jval_t *obj, const char *bundle_dir,
     } else if (v) {
         snprintf(err, errcap, "manifest: slot requires kind 'shell-component'");
         goto fail;
+    }
+    /* Optional window block: {width, height, header}. appd reads
+     * it at launch (size + the header opt-out); validate the shape
+     * here so a malformed block refuses install instead of being
+     * silently half-applied at launch. Unknown keys inside the
+     * block are ignored, like unknown top-level fields. */
+    v = json_obj_get(obj, "window");
+    if (v) {
+        if (v->type != J_OBJ) {
+            snprintf(err, errcap, "manifest: window must be an object");
+            goto fail;
+        }
+        const jval_t *header = json_obj_get(v, "header");
+        if (header && header->type != J_BOOL) {
+            snprintf(err, errcap,
+                     "manifest: window.header must be a boolean");
+            goto fail;
+        }
+        const char *dims[2] = { "width", "height" };
+        for (int i = 0; i < 2; i++) {
+            const jval_t *dim = json_obj_get(v, dims[i]);
+            if (!dim)
+                continue;
+            if (dim->type != J_NUM || dim->number < 100 ||
+                dim->number > 4096 ||
+                dim->number != (double)(long)dim->number) {
+                snprintf(err, errcap,
+                         "manifest: window.%s must be an integer "
+                         "100-4096",
+                         dims[i]);
+                goto fail;
+            }
+        }
     }
     /* Optional PWA block (Add to Dock). A PWA bundle is a user app
      * wrapping the Browser hbc; it may never claim system,

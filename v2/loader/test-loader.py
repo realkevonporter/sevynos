@@ -1045,6 +1045,42 @@ def main():
           rc != 0 and reg_path.is_dir(), out)
     reg_path.rmdir()
 
+    # 38. Window block (launch size + header opt-out): a valid
+    # window installs (header false/true, size pair, header
+    # only); a malformed block refuses install and verify.
+    for label, window in [
+        ("header-false", {"header": False}),
+        ("header-true-size", {"width": 480, "height": 800,
+                              "header": True}),
+        ("size-only", {"width": 1024, "height": 700}),
+        ("empty", {}),
+    ]:
+        bw = tmp / f"window-{label}.sevyn"
+        make_bundle(bw, app_id="windowapp", name="Window",
+                    extra_manifest={"window": window})
+        rc, out = run_loader(env, "install", str(bw))
+        check(f"window {label} installs", rc == 0, out)
+    rc, out = run_loader(env, "uninstall", "windowapp")
+    check("window app uninstalls", rc == 0, out)
+    for label, window in [
+        ("non-object", "big"),
+        ("header-string", {"header": "no"}),
+        ("header-number", {"header": 0}),
+        ("width-string", {"width": "480", "height": 800}),
+        ("width-small", {"width": 99, "height": 800}),
+        ("height-large", {"width": 480, "height": 4097}),
+        ("width-fraction", {"width": 480.5, "height": 800}),
+    ]:
+        bw = tmp / f"window-bad-{label}.sevyn"
+        make_bundle(bw, app_id="windowbad", name="WindowBad",
+                    extra_manifest={"window": window})
+        rc, out = run_loader(env, "install", str(bw))
+        check(f"window {label} install refused",
+              rc != 0 and "window" in out, out)
+        rc, out = run_loader(env, "verify", str(bw))
+        check(f"window {label} verify refused",
+              rc != 0 and "window" in out, out)
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")

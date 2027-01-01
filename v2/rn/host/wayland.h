@@ -29,6 +29,11 @@
 // painters and fires the size handler; a left-button press in the
 // title bar (minus the close-X zone) starts an interactive move, and
 // in the 8px right/bottom edge strips an interactive resize.
+// An app window may opt out of the compositor-drawn header
+// (--no-window-header, manifest window.header=false): the host
+// requests client-side decorations via zxdg_decoration_manager_v1
+// and draws none. No manager global (or a server-side configure
+// answer) keeps the header, logged loudly.
 // Double-buffered SHM: two Painters, each with its own wl_buffer; a
 // buffer is only reused after the compositor releases it, so frames
 // never tear. Pointer, touch + keyboard events are forwarded to
@@ -71,6 +76,8 @@ struct ext_session_lock_v1;
 struct ext_session_lock_surface_v1;
 struct zxdg_output_manager_v1;
 struct zxdg_output_v1;
+struct zxdg_decoration_manager_v1;
+struct zxdg_toplevel_decoration_v1;
 
 namespace sevyn {
 
@@ -165,12 +172,23 @@ class Wayland {
   // panels WxH), so JS lays out at the strip size from the
   // first frame; the layer configure then confirms/corrects it
   // through the existing resize path.
+  // noWindowHeader=true (app windows only, `sevyn-rn-host
+  // --no-window-header`, from manifest window.header=false): the
+  // toplevel asks the compositor for client-side decorations
+  // (zxdg_decoration_manager_v1) and the host draws none, so the
+  // app owns its whole window — no compositor title bar, close
+  // X, or frame drag. When the compositor does not advertise
+  // the decoration manager, or answers the request with
+  // server-side mode, the header stays and the host logs that
+  // loudly (the opt-out is a request, never a fake). Ignored
+  // for layer/lock surfaces, which have no window header.
   Wayland(int width, int height, bool fullscreen = true,
           const std::string& title = "SevynOS Shell",
           const std::string& appId = "sevyn-shell",
           bool lockMode = false, bool overlayMode = false,
           const std::string& slot = "",
-          const std::string& dockPosition = "bottom");
+          const std::string& dockPosition = "bottom",
+          bool noWindowHeader = false);
   ~Wayland();
 
   Wayland(const Wayland&) = delete;
@@ -192,6 +210,10 @@ class Wayland {
   // slot name ("" outside slot mode); dockPosition() the dock
   // edge ("bottom" outside slot mode / for non-dock slots).
   bool isSlotMode() const { return !slot_.empty(); }
+  // True when this app window opted out of the compositor-drawn
+  // header (--no-window-header); whether the compositor honored
+  // it is in the log (decoration configure event).
+  bool noWindowHeader() const { return noWindowHeader_; }
   const std::string& slot() const { return slot_; }
   const std::string& dockPosition() const { return dockPosition_; }
 
@@ -433,13 +455,35 @@ class Wayland {
   // re-maximized on the new surface.
   void remap();
   // Window state (xdg_toplevel): after S1 the host initiates no
-  // window management — the compositor frame owns minimize,
-  // maximize and fullscreen entry. The one verb that stays is the
-  // fullscreen EXIT: Esc and the top-edge reveal's exit button both
-  // call unsetFullscreen(), confirmed by the compositor through the
-  // configure states array (see appFullscreen()).
+  // window management for headered windows — the compositor frame
+  // owns minimize, maximize and fullscreen entry. A headerless
+  // window (--no-window-header) has no frame, so the app's own
+  // controls drive these verbs instead (Sevyn.minimizeApp /
+  // maximizeApp / unmaximizeApp / startWindowMove): each sends
+  // the real xdg_toplevel request and returns false when there
+  // is no app toplevel to act on (shell/layer/lock/headless).
+  // The compositor confirms maximize state through the configure
+  // states array; minimize is fire-and-forget per protocol.
+  // startWindowMove begins an interactive move grab with the
+  // seat + the last press serial (the toolbar drag); false when
+  // no press serial is known. The fullscreen EXIT stays as it
+  // was: Esc and the top-edge reveal's exit button both call
+  // unsetFullscreen().
+  bool setMinimized();
+  bool setMaximized(bool maximized);
+  bool startWindowMove();
   void setFullscreen();
   void unsetFullscreen();
+  // True when the header opt-out was requested AND the
+  // compositor has not answered server-side (client-side
+  // confirmed, or no answer yet — the request went out before
+  // the first commit, so the header is already gone or going).
+  // False when no opt-out was requested, the decoration global
+  // was missing, or the compositor kept its header.
+  bool windowHeaderRemoved() const {
+    return noWindowHeader_ && decoration_ != nullptr &&
+           decorationMode_ != 2 /* server-side */;
+  }
   bool maximized() const { return maximized_; }
   bool appFullscreen() const { return appFullscreen_; }
   // Fired when the compositor's configure changes the maximized or
@@ -610,6 +654,13 @@ class Wayland {
                                      int32_t width, int32_t height,
                                      wl_array* states);
   static void onXdgToplevelClose(void* data, xdg_toplevel* toplevel);
+  // xdg-decoration configure: the mode the compositor chose for
+  // this toplevel. Client-side confirms the header opt-out;
+  // server-side means the compositor kept its header despite
+  // the request — logged loudly, never silently claimed.
+  static void onDecorationConfigure(
+      void* data, zxdg_toplevel_decoration_v1* decoration,
+      uint32_t mode);
   // Layer-shell surface events (shell only): the configure carries
   // the size the background must paint at — ack it, resize when it
   // differs (the first configure can carry the compositor's fallback
@@ -862,6 +913,22 @@ class Wayland {
   wl_surface* surface_ = nullptr;
   xdg_surface* xdgSurface_ = nullptr;
   xdg_toplevel* xdgToplevel_ = nullptr;
+  // Window-header opt-out (--no-window-header): the decoration
+  // manager global (null when the compositor does not advertise
+  // zxdg_decoration_manager_v1 — the header then stays, logged)
+  // and this toplevel's decoration object (created with the
+  // toplevel in createSurface, destroyed before it on remap /
+  // teardown; a recreated toplevel re-requests client-side).
+  bool noWindowHeader_ = false;
+  zxdg_decoration_manager_v1* decorationManager_ = nullptr;
+  zxdg_toplevel_decoration_v1* decoration_ = nullptr;
+  // Last decoration configure mode (1 client-side, 2
+  // server-side; 0 = no answer yet). Reset when a new
+  // decoration object is created (remap re-requests).
+  uint32_t decorationMode_ = 0;
+  // Serial of the last pointer-button / touch press: the
+  // implicit-grab serial xdg_toplevel_move requires.
+  uint32_t lastPressSerial_ = 0;
   // Layer-shell (shell only): the zwlr_layer_shell_v1 global and
   // the Background layer surface, when the compositor offers it.
   // layerMode_ is true while the surface is a layer surface (never

@@ -789,6 +789,119 @@ def main():
         _stopped, _seen = wait_stopped(sub, "files", 0)
         check("files stopped after close (default window)",
               _stopped != "", f"saw {_seen}")
+        # 12a. Window-header opt-out: manifest window.header=false
+        # gains --no-window-header on the RN host argv; header
+        # true/absent does not. A native app declaring it keeps
+        # its header (no flag to the stock binary, logged), but
+        # the RN-host fallback when its binary is missing DOES
+        # get the flag.
+        headerless_bundle = tmp / "headerless.sevyn"
+        make_bundle(headerless_bundle, app_id="headerless",
+                    name="Headerless",
+                    window={"width": 900, "height": 600,
+                            "header": False})
+        c.send(f"INSTALL {headerless_bundle}")
+        check("socket INSTALL headerless ok",
+              c.readline() == f"OK installed {headerless_bundle}")
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH headerless")
+        check("LAUNCH headerless ok",
+              c.readline() == "OK launched headerless")
+        check("header=false gains --no-window-header",
+              wait_for(
+                  "headerless host args",
+                  lambda: "--app headerless" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "--no-window-header" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "--width 900 --height 600" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE headerless")
+        check("CLOSE headerless ok",
+              c.readline() == "OK closed headerless")
+        _stopped, _seen = wait_stopped(sub, "headerless", 0)
+        check("headerless stopped after close",
+              _stopped != "", f"saw {_seen}")
+        headered_bundle = tmp / "headered.sevyn"
+        make_bundle(headered_bundle, app_id="headered",
+                    name="Headered", window={"header": True})
+        c.send(f"INSTALL {headered_bundle}")
+        check("socket INSTALL headered ok",
+              c.readline() == f"OK installed {headered_bundle}")
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH headered")
+        check("LAUNCH headered ok",
+              c.readline() == "OK launched headered")
+        check("header=true gets no --no-window-header",
+              wait_for(
+                  "headered host args",
+                  lambda: "--app headered" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "--no-window-header" not in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE headered")
+        check("CLOSE headered ok",
+              c.readline() == "OK closed headered")
+        _stopped, _seen = wait_stopped(sub, "headered", 0)
+        check("headered stopped after close",
+              _stopped != "", f"saw {_seen}")
+        # Native + header=false: no flag to the stock binary,
+        # the ignored opt-out is logged; binary missing -> the
+        # RN fallback launch gets the flag.
+        native_bin.write_text(
+            "#!/bin/sh\n"
+            f"echo \"FAKE-NATIVE args: $@\" >> \"{native_log}\"\n"
+            "exec sleep \"${FAKE_HOST_SLEEP:-300}\"\n")
+        native_bin.chmod(0o755)
+        native_headerless = tmp / "native-headerless.sevyn"
+        make_bundle(native_headerless, app_id="nativeheaderless",
+                    name="NativeHeaderless", sign=True, native=True,
+                    binary=str(native_bin),
+                    window={"header": False})
+        c.send(f"INSTALL {native_headerless}")
+        check("socket INSTALL native headerless ok",
+              c.readline() == f"OK installed {native_headerless}")
+        native_log_before = (native_log.read_text()
+                             if native_log.exists() else "")
+        c.send("LAUNCH nativeheaderless")
+        check("LAUNCH nativeheaderless ok",
+              c.readline() == "OK launched nativeheaderless")
+        check("native launch gets no --no-window-header",
+              wait_for(
+                  "native headerless args",
+                  lambda: "FAKE-NATIVE args:" in
+                  native_log.read_text()[len(native_log_before):] and
+                  "--no-window-header" not in
+                  native_log.read_text()[len(native_log_before):]))
+        check("native header opt-out ignored is logged",
+              wait_for(
+                  "native header log",
+                  lambda: "nativeheaderless declares "
+                  "window.header=false but is native" in log_text()))
+        c.send("CLOSE nativeheaderless")
+        check("CLOSE nativeheaderless ok",
+              c.readline() == "OK closed nativeheaderless")
+        _stopped, _seen = wait_stopped(sub, "nativeheaderless", 0)
+        check("nativeheaderless stopped after close",
+              _stopped != "", f"saw {_seen}")
+        native_bin.unlink()
+        host_log_before = fake_host_log.read_text()
+        c.send("LAUNCH nativeheaderless")
+        check("LAUNCH nativeheaderless ok (fallback)",
+              c.readline() == "OK launched nativeheaderless")
+        check("RN fallback gains --no-window-header",
+              wait_for(
+                  "native fallback host args",
+                  lambda: "--app nativeheaderless" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "--no-window-header" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE nativeheaderless")
+        check("CLOSE nativeheaderless ok (fallback)",
+              c.readline() == "OK closed nativeheaderless")
+        _stopped, _seen = wait_stopped(sub, "nativeheaderless", 0)
+        check("nativeheaderless stopped after fallback close",
+              _stopped != "", f"saw {_seen}")
         # 12b. Shell component slot launch: kind=shell-component
         # + slot=dock gains --slot/--dock-position on the host
         # argv and SEVYN_SLOT_READY_FILE in the child env; the

@@ -52,12 +52,21 @@ import { paletteFor } from "./theme";
 import { action, declareActions, param, ActionError } from "@sevynos/agent";
 import type { Palette } from "./theme";
 import { VectorIcon, VectorIconMCI } from "./vector-icon";
+import {
+  WindowButtons,
+  startWindowDrag,
+  useWindowHeader,
+} from "../window-buttons";
 
 declare const Sevyn: {
   exec(cmdline: string): string;
   execAsync(cmdline: string): Promise<string>;
   log(msg: string): void;
   appId?: string;
+  appName?: string;
+  // False when the manifest header opt-out was honored: Falcon
+  // draws its own traffic lights and drags by its toolbar.
+  windowHeader?: boolean;
   openFile?: string;
   onAppEvent?: (fn: (line: string) => void) => void;
   clipboardWrite?: (text: string) => void;
@@ -586,9 +595,10 @@ export function Browser(): React.ReactElement {
   // pwa-* app id: standalone means its own tabs (owner-scoped in
   // webd — never another window's), no sidebar, no nested Add to
   // Dock, and no Browser chrome at all: no address pill, no tab
-  // strip, no status bar. The window title/icon are the app's
-  // own (shell titlebar); the page fills the window like a native
-  // app (Kevon, GF65 2026-12-29).
+  // strip, no status bar. The page fills the window like a
+  // native app (Kevon, GF65 2026-12-29); headerless (the PWA
+  // manifest opts out like Falcon's), a slim title bar with the
+  // traffic lights sits above the page.
   const ownerId =
     typeof Sevyn !== "undefined" &&
     typeof Sevyn.appId === "string" &&
@@ -597,6 +607,12 @@ export function Browser(): React.ReactElement {
       : "browser";
   const isPwaWindow = ownerId.startsWith("pwa-");
   const [sidebar, setSidebar] = React.useState(!isPwaWindow);
+  // Headerless window (manifest window.header=false, honored by
+  // the compositor): the toolbar carries the traffic lights and
+  // is the drag area. When the compositor kept its header, the
+  // controls stay hidden — never duplicated.
+  const windowHeader = useWindowHeader();
+  const dragWindow = windowHeader ? undefined : startWindowDrag;
   const findSeqRef = React.useRef(0);
   // A launch path delivered before the engine/tab is ready
   // (fresh launch to a captive-portal sign-in page): held until
@@ -1782,6 +1798,41 @@ export function Browser(): React.ReactElement {
   if (isPwaWindow) {
     return (
       <View style={{ flex: 1, backgroundColor: p.page }}>
+        {/* Headerless PWA window: a slim title bar carries the
+            traffic lights and is the drag area (the page no
+            longer fills the whole window — the compositor
+            header that used to hold these is gone). */}
+        {!windowHeader ? (
+          <Pressable
+            onPressIn={dragWindow}
+            style={{
+              height: 40,
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              backgroundColor: p.toolbar,
+              borderBottomColor: p.border,
+              borderBottomWidth: 1,
+            }}
+          >
+            <WindowButtons />
+            <Text
+              style={{
+                flex: 1,
+                textAlign: "center",
+                fontSize: 13,
+                fontWeight: "600",
+                color: p.textPrimary,
+              }}
+            >
+              {typeof Sevyn !== "undefined" && Sevyn.appName
+                ? Sevyn.appName
+                : ""}
+            </Text>
+            {/* Balance the traffic lights so the name centers. */}
+            <View style={{ width: 68 }} />
+          </Pressable>
+        ) : null}
         {showStart && !reader ? startPage : pageSurface}
         {notice ? (
           <View
@@ -1888,8 +1939,13 @@ export function Browser(): React.ReactElement {
       ) : null}
 
       <View style={{ flex: 1, flexDirection: "column" }}>
-        {/* Toolbar FIRST (44px), tab strip below — 2026-12-07 revision. */}
-        <View
+        {/* Toolbar FIRST (44px), tab strip below — 2026-12-07 revision.
+            Headerless: traffic lights at the left (before the
+            sidebar button, never overlapping it) and the toolbar
+            background is the window drag area — nested buttons
+            and the address field keep their own presses. */}
+        <Pressable
+          onPressIn={dragWindow}
           style={{
             height: 52,
             flexDirection: "row",
@@ -1900,6 +1956,7 @@ export function Browser(): React.ReactElement {
             borderBottomWidth: 1,
           }}
         >
+          {!windowHeader ? <WindowButtons /> : null}
           {btn("▤", () => setSidebar(!sidebar), { size: 15 })}
           {btn("‹", () => navAction("back"), { dim: !active?.canGoBack, size: 22 })}
           {btn("›", () => navAction("forward"), { dim: !active?.canGoForward, size: 22 })}
@@ -1989,10 +2046,11 @@ export function Browser(): React.ReactElement {
           ) : null}
           {btn("↗", share, { dim: showStart, size: 15 })}
           {btn("＋", () => newTab(false), { size: 16 })}
-        </View>
+        </Pressable>
 
-        {/* Tab strip */}
-        <View
+        {/* Tab strip (also a drag area when headerless) */}
+        <Pressable
+          onPressIn={dragWindow}
           style={{
             height: 40,
             flexDirection: "row",
@@ -2069,7 +2127,7 @@ export function Browser(): React.ReactElement {
           </ScrollView>
           {btn("＋", () => newTab(false), { size: 15 })}
           {btn("◐", () => newTab(true), { size: 15 })}
-        </View>
+        </Pressable>
 
         {panel === "find" ? (
           <View

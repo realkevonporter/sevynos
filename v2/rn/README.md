@@ -115,6 +115,21 @@ CRASHED / INSTALLED / UNINSTALLED <id>` lines. The renderer keeps an
 - `Sevyn.closeApp()` — M3: apps only; the host exits 0 (appd reports
   STOPPED). The shell returns false (it is not closable; the
   compositor's close button does the same thing for apps).
+- `Sevyn.windowHeader` / `Sevyn.minimizeApp()` /
+  `Sevyn.maximizeApp()` / `Sevyn.unmaximizeApp()` /
+  `Sevyn.startWindowMove()` — the headerless-window verbs. An app
+  whose manifest declares `"window": {"header": false}` is
+  launched by appd with `--no-window-header`; the host requests
+  client-side decorations (`zxdg_decoration_manager_v1`) and
+  draws none. `Sevyn.windowHeader` is false only when that
+  opt-out was honored (no decoration global, or a server-side
+  configure answer, keeps the header, logged loudly, and the
+  property stays true). The app then draws its own controls:
+  minimize/maximize/unmaximize send the real `xdg_toplevel`
+  requests, and `startWindowMove()` (call from a press handler
+  on the drag area) starts the compositor move grab with the
+  last press serial. All return false without an app toplevel.
+  Falcon's toolbar traffic lights are the reference UI.
 - `Sevyn.verifyPasscode(code)` / `Sevyn.unlock()` / `Sevyn.isLock` —
   P3, lock mode only (`sevyn-rn-host --lock`): `verifyPasscode`
   checks the entered 6-digit code against the passcode record

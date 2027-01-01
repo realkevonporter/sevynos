@@ -18,6 +18,7 @@
 //                      [--slot <dock|top-bar|launcher|control-center|
 //                               notification-center|desktop-widget>
 //                       [--dock-position <bottom|left|right>]]
+//                      [--no-window-header]
 //   bundle default: /usr/share/sevyn/shell/shell.hbc
 //   (lock default: /usr/share/sevyn/shell/lock.hbc)
 //   (overlay default: /usr/share/sevyn/shell/ai-overlay.hbc)
@@ -55,6 +56,15 @@
 //   shell can prove the component actually painted before it
 //   hides the stock surface. An unknown slot/position, or
 //   --slot with --lock/--overlay, exits 2 before any surface.
+//   no-window-header (manifest window.header=false; appd passes
+//   it for RN app windows only): the toplevel requests
+//   client-side decorations (zxdg_decoration_manager_v1) and
+//   the host draws none, so the app owns its whole window. A
+//   compositor without the decoration global, or one that
+//   answers server-side, keeps its header — logged loudly.
+//   --no-window-header with --lock/--overlay/--slot, or without
+//   --app (the shell), exits 2 before any surface: those
+//   surfaces have no window header to opt out of.
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -1269,7 +1279,8 @@ class RnHost {
          std::string headlessInput = "", std::string openFile = "",
          std::string rendererOverride = "", bool lockMode = false,
          int lockDieAfterMs = 0, bool overlayMode = false,
-         std::string slot = "", std::string dockPosition = "bottom")
+         std::string slot = "", std::string dockPosition = "bottom",
+         bool noWindowHeader = false)
       : width_(width),
         height_(height),
         bundle_(std::move(bundle)),
@@ -1288,7 +1299,8 @@ class RnHost {
         lockDieAfterMs_(lockDieAfterMs),
         overlayMode_(overlayMode),
         slot_(std::move(slot)),
-        dockPosition_(std::move(dockPosition)) {}
+        dockPosition_(std::move(dockPosition)),
+        noWindowHeader_(noWindowHeader) {}
 
   // Stop the subscriber threads FIRST, while every member their
   // handlers touch (statusMutex_/statusQueue_/statusSnapshot_,
@@ -1602,6 +1614,11 @@ class RnHost {
   // (Super+Q on a focused dock must not kill the dock).
   std::string slot_;
   std::string dockPosition_ = "bottom";
+  // Window-header opt-out (--no-window-header, manifest
+  // window.header=false): app windows only (main validates);
+  // passed to the Wayland constructor, which requests
+  // client-side decorations and draws none.
+  bool noWindowHeader_ = false;
   // One timed input event from the headless input file. Events are
   // separated by ';' (the file is written through the Terminal's
   // single-line input, so it is one line):
@@ -1825,9 +1842,8 @@ class RnHost {
   // maximized comes from the compositor's configure states
   // (Wayland state handler). Published to JS as Sevyn.windowState
   // and to the renderer's window-state store via onWindowState.
-  // "minimized" is unreachable after S1 (minimizeApp is deleted;
-  // the compositor frame owns minimize via unmap, which never
-  // touches this string).
+  // "minimized" is unreachable in this string (minimize unmaps
+  // the window, frame- or app-initiated, and never touches it).
   std::string windowState_ = "normal";
   // Fullscreen + keyboard-focus + top-edge-reveal flags, from the
   // same Wayland state handler (configure states + keyboard
@@ -5472,13 +5488,46 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            return jsi::Value(true);
          });
   // Window state (app windows only — the fullscreen shell has no
-  // minimize/maximize/fullscreen). After S1 the host initiates no
-  // window management: the compositor frame owns minimize, maximize
-  // and fullscreen entry. The one verb that stays is the fullscreen
-  // EXIT — Esc and the top-edge reveal's exit button both come here
-  // (see dispatchKey and the title bar's revealed controls). The new
+  // minimize/maximize/fullscreen). After S1 the compositor frame
+  // owns minimize, maximize and fullscreen entry for headered
+  // windows; a headerless window (--no-window-header) has no
+  // frame, so its own traffic-light controls drive
+  // minimizeApp/maximizeApp/unmaximizeApp and its toolbar drag
+  // drives startWindowMove — each sends the real xdg_toplevel
+  // request through the Wayland layer and returns false when
+  // there is no app toplevel (or, for the move, no press
+  // serial). The fullscreen EXIT stays as it was — Esc and the
+  // top-edge reveal's exit button both come here. Maximize
   // state is confirmed through the configure states array (see
   // setWindowState / emitWindowStateEvent).
+  hostFn("minimizeApp", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (appId_.empty() || !wayland_)
+             return jsi::Value(false);
+           return jsi::Value(wayland_->setMinimized());
+         });
+  hostFn("maximizeApp", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (appId_.empty() || !wayland_)
+             return jsi::Value(false);
+           return jsi::Value(wayland_->setMaximized(true));
+         });
+  hostFn("unmaximizeApp", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (appId_.empty() || !wayland_)
+             return jsi::Value(false);
+           return jsi::Value(wayland_->setMaximized(false));
+         });
+  hostFn("startWindowMove", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (appId_.empty() || !wayland_)
+             return jsi::Value(false);
+           return jsi::Value(wayland_->startWindowMove());
+         });
   hostFn("fullscreenApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {
@@ -5547,6 +5596,16 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // Window state (see setWindowState): "normal" at startup; the
   // renderer subscribes via Sevyn.onWindowState.
   sevyn.setProperty(rt, "windowState", windowState_.c_str());
+  // Window header: false only when this app opted out
+  // (--no-window-header) and the compositor honored it (or has
+  // not refused yet) — the app then draws its own window
+  // controls. True for headered windows, the shell, and when
+  // the compositor kept its header despite the opt-out.
+  // Headless has no compositor: the requested opt-out stands,
+  // so headerless UI is provable in headless checks.
+  sevyn.setProperty(
+      rt, "windowHeader",
+      wayland_ ? !wayland_->windowHeaderRemoved() : !noWindowHeader_);
   // Safe-area metrics, initial values (publishWindowMetrics keeps
   // them current on resize/state change; see the truth table at
   // the declaration). topBarHeight is the shell bar's real height
@@ -7478,7 +7537,7 @@ int RnHost::run() {
       overlayMode_ ? "sevyn-ai-overlay"
                    : (lockMode_ ? "sevyn-lock"
                                 : (isApp ? appId_ : "sevyn-shell")),
-      lockMode_, overlayMode_, slot_, dockPosition_);
+      lockMode_, overlayMode_, slot_, dockPosition_, noWindowHeader_);
   if (!wayland_->ok()) {
     logLine("HOST Wayland setup failed");
     // Belt and braces: createSurface already fail-open released
@@ -8176,6 +8235,9 @@ int main(int argc, char** argv) {
   // passes --app/--bundle as for any app, plus these two.
   std::string slot;
   std::string dockPosition = "bottom";
+  // Window-header opt-out: appd passes it when the manifest
+  // declares window.header=false (RN app windows only).
+  bool noWindowHeader = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--bundle" && i + 1 < argc) {
@@ -8215,6 +8277,8 @@ int main(int argc, char** argv) {
       slot = argv[++i];
     else if (a == "--dock-position" && i + 1 < argc)
       dockPosition = argv[++i];
+    else if (a == "--no-window-header")
+      noWindowHeader = true;
     else if (a == "--die-after-ms" && i + 1 < argc)
       lockDieAfterMs = atoi(argv[++i]);
     else if (a == "--help" || a == "-h") {
@@ -8227,7 +8291,8 @@ int main(int argc, char** argv) {
               "[--headless-seconds <n>] [--headless-out <path>] "
               "[--headless-input <path>] [--open <path>] [--lock [--die-after-ms <n>]] [--overlay] "
               "[--slot <dock|top-bar|launcher|control-center|notification-center|desktop-widget> "
-              "[--dock-position <bottom|left|right>]]\n");
+              "[--dock-position <bottom|left|right>]] "
+              "[--no-window-header]\n");
       return 0;
     }
   }
@@ -8256,6 +8321,21 @@ int main(int argc, char** argv) {
     }
     sevyn::logLine("HOST slot %s position=%s", slot.c_str(),
                    dockPosition.c_str());
+  }
+  // Window-header opt-out validation, before any surface: only
+  // an app window has a compositor header to opt out of. The
+  // shell (no --app), lock, overlay, and slot surfaces are
+  // layer/lock surfaces — combining the flag with them is a
+  // launch error, exit 2, never a silently ignored flag.
+  if (noWindowHeader) {
+    if (appId.empty() || lockMode || overlayMode || !slot.empty()) {
+      fprintf(stderr,
+              "sevyn-rn-host: --no-window-header requires an app "
+              "window (--app) and cannot combine with "
+              "--lock/--overlay/--slot\n");
+      return 2;
+    }
+    sevyn::logLine("HOST no-window-header app=%s", appId.c_str());
   }
   if (lockMode && !bundleGiven)
     bundle = kLockBundle;
@@ -8297,7 +8377,7 @@ int main(int argc, char** argv) {
     RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
                 permissions, headless, headlessSeconds, headlessOut,
                 headlessInput, openFile, renderer, lockMode, lockDieAfterMs,
-                overlayMode, slot, dockPosition);
+                overlayMode, slot, dockPosition, noWindowHeader);
     exitCode = host.run();
     reload = host.reloadRequested();
   }

@@ -22,6 +22,39 @@ is staged into the image at `/usr/share/sevyn/app-build/` (see
   the builder aliases `sevyn-renderer` / `sevyn-host` to.
 - `node_modules/` — esbuild, react, react-reconciler (frozen lockfile).
 
+## The manifest `window` block — launch size and header opt-out
+
+`manifest.json` may carry an optional `window` object:
+
+```json
+{ "window": { "width": 480, "height": 800, "header": false } }
+```
+
+- `width` / `height` — launch window size, integers 100–4096.
+  appd applies them only as a pair; otherwise the window opens
+  at the 800×500 default.
+- `header` — boolean, default `true`. `false` opts out of the
+  compositor-drawn window header (title bar): the host requests
+  client-side decorations and draws none, so your app owns its
+  whole window — including its own close/minimize/maximize
+  controls and drag area. `Sevyn.windowHeader` is `false` only
+  when the opt-out was honored; draw your controls only then
+  (if the compositor keeps its header, the host logs it and
+  `Sevyn.windowHeader` stays `true` — never duplicate controls).
+  The verbs are `Sevyn.closeApp()`, `Sevyn.minimizeApp()`,
+  `Sevyn.maximizeApp()`, `Sevyn.unmaximizeApp()`, and
+  `Sevyn.startWindowMove()` (call it from a press handler on
+  your toolbar/drag area; it starts the compositor's move
+  grab). Falcon is the reference: traffic lights at the left of
+  its toolbar, drag by the toolbar background.
+
+A malformed `window` block (non-object, non-boolean `header`,
+non-integer or out-of-range size, unknown field) fails the
+build here and refuses install in the loader. Native apps do
+not take the opt-out (appd logs it ignored and keeps the
+header); shell components are layer surfaces and never had a
+header.
+
 ## The import contract — `from "react-native"`
 
 `from "react-native"` resolves to the v1 shim in this directory. The

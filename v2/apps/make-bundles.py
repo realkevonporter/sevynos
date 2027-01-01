@@ -150,7 +150,13 @@ OVERRIDES = {
     # and the Store can tell this build from every older one.
     "files": {"permissions": ["status.read", "cli.exec"],
               "singleInstance": False, "version": "1.1.0", "build": 2},
-    "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},
+    # Falcon opts out of the compositor window header (its
+    # toolbar carries the traffic lights); the native variant
+    # inherits the declaration and appd logs it ignored there
+    # (native binaries take no --no-window-header flag), while
+    # the RN fallback launches headerless.
+    "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False,
+                "window": {"header": False}},
     # Camera is a real app with its own hbc (native camd via
     # `sevyn camera`): cli.exec for the CLI, plus the camera
     # capability the app checks on launch (first-use consent screen).
@@ -580,9 +586,14 @@ def main():
             # Build 16: sevyn-ua capability handshake (honest UA).
             # Build 17: renamed Falcon (Kevon 2026-12-29); app id
             # stays "browser" so installs/PWAs do not break.
-            "version": "2.1.0",
-            "build": 17,
+            # 2.2.0 build 18: headerless window (window.header
+            # false; toolbar traffic lights + drag). Above the
+            # Store catalog 2.1.0/17 so refresh-pristine lands
+            # it; republishing stamps catalog == 2.2.0/18.
+            "version": "2.2.0",
+            "build": 18,
             "singleInstance": True,
+            "window": {"header": False},
         }
 
     hbc = Path(args.hbc).read_bytes()
@@ -708,6 +719,10 @@ def main():
                 # bundle still carries app.hbc (the RN fallback).
                 manifest["native"] = True
                 manifest["binary"] = ov["binary"]
+            if ov.get("window"):
+                # Launch window block (size / header opt-out);
+                # signing v2 covers it like the rest.
+                manifest["window"] = ov["window"]
             # Every pristine stock bundle is signed with the image
             # key (trusted): refresh-pristine must be able to replace
             # an installed official-signed Store bundle, and key

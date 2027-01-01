@@ -20,7 +20,12 @@
 //
 // Input — a source dir with:
 //   manifest.json  {id, name, version, color, glyph,
-//                   permissions?, singleInstance?}
+//                   permissions?, singleInstance?, window?}
+//                   window: {width?, height?, header?} — launch
+//                   size (integers 100-4096, both or neither
+//                   applied) and header:false to opt out of the
+//                   compositor-drawn window header (the app
+//                   draws its own controls; see README).
 //   index.tsx (or index.ts / index.js) — the entry; must call render().
 //   assets/ (optional) — copied verbatim into the bundle's assets/.
 // Imports available to the entry: react, react-native (the v1 shim:
@@ -364,11 +369,12 @@ function validateManifest(raw) {
     "slot",
     "agent",
     "schemes",
+    "window",
   ]);
   for (const k of Object.keys(m)) {
     if (!allowed.has(k))
       fail(
-        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot, agent, schemes)`,
+        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot, agent, schemes, window)`,
       );
   }
   if (m.system === true || m.protected === true)
@@ -447,6 +453,37 @@ function validateManifest(raw) {
       );
   } else if (m.slot !== undefined)
     fail("manifest.json: slot requires kind 'shell-component'");
+  // Launch window block (loader parity): {width?, height?,
+  // header?}. header:false opts out of the compositor-drawn
+  // window header; width/height size the launch window (appd
+  // applies them only as a pair). Normalized to the known
+  // fields only; an empty block is omitted from the output.
+  let windowBlock = null;
+  if (m.window !== undefined) {
+    if (!m.window || typeof m.window !== "object" || Array.isArray(m.window))
+      fail("manifest.json: window must be an object");
+    for (const k of Object.keys(m.window)) {
+      if (k !== "width" && k !== "height" && k !== "header")
+        fail(
+          `manifest.json: window: unknown field '${k}' (allowed: width, height, header)`,
+        );
+    }
+    if (m.window.header !== undefined && typeof m.window.header !== "boolean")
+      fail("manifest.json: window.header must be a boolean");
+    for (const dim of ["width", "height"]) {
+      const v = m.window[dim];
+      if (
+        v !== undefined &&
+        (!Number.isInteger(v) || v < 100 || v > 4096)
+      )
+        fail(`manifest.json: window.${dim} must be an integer 100-4096`);
+    }
+    windowBlock = {};
+    if (m.window.width !== undefined) windowBlock.width = m.window.width;
+    if (m.window.height !== undefined) windowBlock.height = m.window.height;
+    if (m.window.header !== undefined) windowBlock.header = m.window.header;
+    if (Object.keys(windowBlock).length === 0) windowBlock = null;
+  }
   return {
     kind: m.kind || "app",
     slot: m.slot || null,
@@ -460,6 +497,7 @@ function validateManifest(raw) {
     singleInstance: m.singleInstance !== undefined ? m.singleInstance : true,
     renderer: m.renderer !== undefined ? m.renderer : "reconciler",
     agent: validateAgentBlock(m.agent, m.id),
+    window: windowBlock,
   };
 }
 
@@ -1068,6 +1106,9 @@ const outManifest = {
   // S4: deep-link schemes ride in the output manifest (signing v2
   // covers them); absent when the app declares none.
   ...(manifest.schemes && manifest.schemes.length ? { schemes: manifest.schemes } : {}),
+  // Launch window block (size / header opt-out) rides in the
+  // output manifest; absent when the app declares none.
+  ...(manifest.window ? { window: manifest.window } : {}),
 };
 const entries = [
   {
