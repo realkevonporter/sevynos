@@ -1036,6 +1036,8 @@ jobs:
         run: python3 v2/update/test-flash.py
       - name: Run the CLI system-status tests (Monitor backend)
         run: python3 v2/update/test-system.py
+      - name: Run the CLI disk tests (Disk Utility backend guards)
+        run: python3 v2/update/test-disk.py
       - name: Run the CLI app-close tests (fake appd socket)
         run: python3 v2/update/test-app-close.py
       - name: Run the CLI app dev-verbs tests (fake appd socket)

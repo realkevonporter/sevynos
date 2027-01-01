@@ -52,6 +52,7 @@ const ENTRIES = [
   "emulator",
   "flash",
   "monitor",
+  "disk-utility",
 ];
 if (!ENTRIES.includes(entry)) {
   console.error("--entry must be one of " + ENTRIES.join("|") + ", got " + entry);
