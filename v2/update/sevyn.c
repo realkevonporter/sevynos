@@ -807,10 +807,14 @@ static void print_usage(FILE *f)
             "                              scheme in its app (deep link)\n"
             "  sevyn open can <url>      can any handler open this URL?\n"
             "  sevyn open poll --app <id>  drain queued deep links\n"
-            "  sevyn location get|last|geocode|reverse|permission|\n"
-            "               status --app <id>\n"
-            "                              permission-gated IP-based\n"
-            "                              location (honest accuracy)\n"
+            "  sevyn location get|last|watch|geocode|reverse|\n"
+            "               permission|status --app <id>\n"
+            "                              location service (GPS/IP/\n"
+            "                              manual, honest accuracy)\n"
+            "  sevyn location set-manual <lat> <lon>|clear-manual\n"
+            "  sevyn location geofence add|list|remove|events\n"
+            "               --app <id> [--id <id> --lat <n> --lon <n>\n"
+            "               --radius <m>]\n"
             "  sevyn tokrah run [--seconds N] [--width W] [--height H]\n"
             "                   [--input <f>] [--out <f>]\n"
             "                              run Tokrah headless (M6 bring-up:\n"
@@ -24827,13 +24831,15 @@ static int cmd_notify(int argc, char **argv)
 /* for initial-URL + event delivery. Unregistered schemes refuse.    */
 /*                                                                    */
 /* Location: permission-gated ("location" manifest permission,       */
-/* Settings-revocable). The only fix source today is IP-based        */
-/* geolocation over the existing net-fetch transport, reported with  */
-/* honest city-level accuracy (25 km) and source "ip" — never a      */
-/* fabricated precise fix. No network / lookup failure is an error,  */
-/* not a coordinate. Geocode/reverse use Nominatim (OSM) and fail    */
-/* honestly offline. There is no GPS/compass, so heading and         */
-/* background location stay unsupported in the shim.                 */
+/* Settings-revocable) and served by sevyn-locationd                  */
+/* (v2/services/locationd.c, 2027-01-01): NMEA GPS serial when a      */
+/* receiver is present, a user-set manual fix, else IP geolocation   */
+/* at honest city-level accuracy (25 km) — never a fabricated        */
+/* precise fix. The daemon enforces the Settings > Privacy >         */
+/* Location Services master switch; these verbs enforce the          */
+/* per-app grant in front of it. Geocode/reverse use Nominatim       */
+/* (OSM) here in the CLI and fail honestly offline. Heading comes    */
+/* from GPS course; without a receiver it stays null.                */
 /* ------------------------------------------------------------------ */
 
 static long long s4_now_ms(void)
@@ -26470,10 +26476,31 @@ static int cmd_open(int argc, char **argv)
 
 /* --- location ---------------------------------------------------------- */
 
-static const char *location_cache_path(void)
+/* One request line to sevyn-locationd, one JSON reply line back.
+ * Prints the reply; exit code mirrors the reply's ok flag. The
+ * daemon owns providers/cache/watchers/geofences; this CLI owns
+ * the per-app permission gate in front of it. */
+static int location_daemon_rpc(const char *request)
 {
-    return env_or("SEVYN_LOCATION_CACHE_PATH",
-                  "/data/.sevyn/location-cache.json");
+    int fd = connect_sock("SEVYN_LOCATION_SOCK",
+                          "/run/sevyn-location.sock");
+    if (fd < 0)
+        return s4_error("location service is not running "
+                        "(sevyn-locationd unreachable) — no fix, "
+                        "nothing fabricated");
+    struct timeval tv = { .tv_sec = 20 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (send_line(fd, request) != 0) {
+        close(fd);
+        return s4_error("location service request failed");
+    }
+    static char reply[32768];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0)
+        return s4_error("location service did not reply");
+    printf("%s\n", reply);
+    return strstr(reply, "\"ok\":true") ? 0 : 1;
 }
 
 /* One HTTP(S) GET through the net-fetch transport into a malloc'd
@@ -26505,56 +26532,8 @@ static int cmd_location_get(int argc, char **argv)
         return s4_error("location permission denied (not declared in "
                         "the app manifest, or revoked in Settings "
                         "Privacy)");
-    long long now = s4_now_ms();
-    /* Cache: an IP fix is city-level; refetching more than every
-     * 10 minutes buys nothing and leaks query timing. */
-    char *cached = read_file_cap(location_cache_path(), 65536);
-    if (cached && !s4_has_flag(argc, argv, "--fresh")) {
-        long long ts = s4_json_ll_field(cached, "ts", 0);
-        if (ts > 0 && now - ts < 10 * 60 * 1000) {
-            printf("%s\n", cached);
-            free(cached);
-            return 0;
-        }
-    }
-    free(cached);
-    const char *url =
-        env_or("SEVYN_LOCATION_URL", "https://ipapi.co/json/");
-    char *body = s4_http_get(url);
-    if (!body)
-        return s4_error("location unavailable: IP geolocation lookup "
-                        "failed (no network, or the service refused) — "
-                        "no fix, nothing fabricated");
-    int lat_found = 0, lon_found = 0;
-    double lat = s4_json_double_field(body, "latitude", &lat_found);
-    double lon = s4_json_double_field(body, "longitude", &lon_found);
-    if (!lat_found || !lon_found) {
-        free(body);
-        return s4_error("location unavailable: lookup returned no "
-                        "coordinates");
-    }
-    char *city = s4_json_str_field(body, "city");
-    char *region = s4_json_str_field(body, "region");
-    char *country = s4_json_str_field(body, "country_name");
-    free(body);
-    char *e_city = s4_json_escape(city ? city : "");
-    char *e_region = s4_json_escape(region ? region : "");
-    char *e_country = s4_json_escape(country ? country : "");
-    char out[1024];
-    snprintf(out, sizeof(out),
-             "{\"ok\":true,\"latitude\":%.6f,\"longitude\":%.6f,"
-             "\"accuracy\":25000,\"source\":\"ip\",\"city\":\"%s\","
-             "\"region\":\"%s\",\"country\":\"%s\",\"ts\":%lld}",
-             lat, lon, e_city, e_region, e_country, now);
-    free(city); free(region); free(country);
-    free(e_city); free(e_region); free(e_country);
-    const char *cache = location_cache_path();
-    if (s4_mkdir_parent(cache) == 0) {
-        char *one[1] = { out };
-        s4_write_lines(cache, one, 1);
-    }
-    printf("%s\n", out);
-    return 0;
+    return location_daemon_rpc(
+        s4_has_flag(argc, argv, "--fresh") ? "GET FRESH" : "GET");
 }
 
 static int cmd_location_last(int argc, char **argv)
@@ -26564,11 +26543,77 @@ static int cmd_location_last(int argc, char **argv)
         return s4_error("location last needs --app <id>");
     if (s4_permission_state(app, "location") != 2)
         return s4_error("location permission denied");
-    char *cached = read_file_cap(location_cache_path(), 65536);
-    printf("{\"ok\":true,\"fix\":%s}\n",
-           cached && *cached ? cached : "null");
-    free(cached);
+    return location_daemon_rpc("LAST");
+}
+
+/* Stream fixes as they change (one JSON object per line) until
+ * killed. The daemon pushes; this verb just relays. */
+static int cmd_location_watch(int argc, char **argv)
+{
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("location watch needs --app <id>");
+    if (s4_permission_state(app, "location") != 2)
+        return s4_error("location permission denied");
+    const char *dist = s4_flag(argc, argv, "--distance");
+    int fd = connect_sock("SEVYN_LOCATION_SOCK",
+                          "/run/sevyn-location.sock");
+    if (fd < 0)
+        return s4_error("location service is not running "
+                        "(sevyn-locationd unreachable)");
+    char req[128];
+    snprintf(req, sizeof(req), "WATCH %s", dist ? dist : "0");
+    if (send_line(fd, req) != 0) {
+        close(fd);
+        return s4_error("location service request failed");
+    }
+    static char line[8192];
+    int n;
+    while ((n = read_line(fd, line, sizeof(line))) > 0) {
+        printf("%s\n", line);
+        fflush(stdout);
+        if (strstr(line, "\"ok\":false")) {
+            close(fd);
+            return 1;
+        }
+    }
+    close(fd);
     return 0;
+}
+
+static int cmd_location_geofence(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    const char *app = s4_flag(argc, argv, "--app");
+    if (!app || !valid_app_id(app))
+        return s4_error("location geofence needs --app <id>");
+    if (s4_permission_state(app, "location") != 2)
+        return s4_error("location permission denied");
+    char req[512];
+    if (strcmp(argv[3], "add") == 0) {
+        const char *id = s4_flag(argc, argv, "--id");
+        const char *lat = s4_flag(argc, argv, "--lat");
+        const char *lon = s4_flag(argc, argv, "--lon");
+        const char *radius = s4_flag(argc, argv, "--radius");
+        if (!id || !lat || !lon || !radius)
+            return s4_error("geofence add needs --id --lat --lon "
+                            "--radius");
+        snprintf(req, sizeof(req), "GEOFENCE_ADD %s %s %s %s %s",
+                 app, id, lat, lon, radius);
+    } else if (strcmp(argv[3], "list") == 0) {
+        snprintf(req, sizeof(req), "GEOFENCE_LIST %s", app);
+    } else if (strcmp(argv[3], "remove") == 0) {
+        const char *id = s4_flag(argc, argv, "--id");
+        if (!id)
+            return s4_error("geofence remove needs --id");
+        snprintf(req, sizeof(req), "GEOFENCE_REMOVE %s %s", app, id);
+    } else if (strcmp(argv[3], "events") == 0) {
+        snprintf(req, sizeof(req), "GEOFENCE_EVENTS %s", app);
+    } else {
+        return usage();
+    }
+    return location_daemon_rpc(req);
 }
 
 /* URL-encode into a malloc'd string (query component). */
@@ -26714,10 +26759,23 @@ static int cmd_location(int argc, char **argv)
         return cmd_location_get(argc, argv);
     if (strcmp(argv[2], "last") == 0)
         return cmd_location_last(argc, argv);
+    if (strcmp(argv[2], "watch") == 0)
+        return cmd_location_watch(argc, argv);
     if (strcmp(argv[2], "geocode") == 0)
         return cmd_location_geocode(argc, argv, 0);
     if (strcmp(argv[2], "reverse") == 0)
         return cmd_location_geocode(argc, argv, 1);
+    if (strcmp(argv[2], "geofence") == 0)
+        return cmd_location_geofence(argc, argv);
+    if (strcmp(argv[2], "set-manual") == 0) {
+        if (argc != 5)
+            return s4_error("location set-manual needs <lat> <lon>");
+        char req[160];
+        snprintf(req, sizeof(req), "SET_MANUAL %s %s", argv[3], argv[4]);
+        return location_daemon_rpc(req);
+    }
+    if (strcmp(argv[2], "clear-manual") == 0)
+        return location_daemon_rpc("CLEAR_MANUAL");
     if (strcmp(argv[2], "permission") == 0 ||
         strcmp(argv[2], "request") == 0) {
         const char *app = s4_flag(argc, argv, "--app");
@@ -26726,12 +26784,18 @@ static int cmd_location(int argc, char **argv)
         return s4_print_permission(app, "location");
     }
     if (strcmp(argv[2], "status") == 0) {
-        /* The service exists (IP fix + geocode); whether a fix is
-         * obtainable right now depends on the network, which `get`
-         * reports honestly per call. */
-        printf("{\"ok\":true,\"enabled\":true,\"source\":\"ip\","
-               "\"accuracy\":25000}\n");
-        return 0;
+        /* Daemon truth: enabled reflects the Settings master
+         * switch; source/accuracy describe the current fix. A
+         * dead daemon reports enabled:false, not a fake service. */
+        int fd = connect_sock("SEVYN_LOCATION_SOCK",
+                              "/run/sevyn-location.sock");
+        if (fd < 0) {
+            printf("{\"ok\":true,\"enabled\":false,"
+                   "\"source\":\"none\",\"daemon\":false}\n");
+            return 0;
+        }
+        close(fd);
+        return location_daemon_rpc("STATUS");
     }
     return usage();
 }

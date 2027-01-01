@@ -398,6 +398,12 @@ gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.
 # hid-microsoft, uhid).
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-gamepadd" \
   "$ROOT/services/gamepadd.c"
+# The location daemon: owns /run/sevyn-location.sock (GPS NMEA
+# serial / manual / IP providers, watchers, geofences; Settings
+# Location Services master switch enforced inside). Links OpenSSL
+# for the IP provider's HTTPS lookup (libssl already staged).
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-locationd" \
+  "$ROOT/services/locationd.c" -lssl -lcrypto -lm
 
 # The loader + app daemon (M3): install/verify/uninstall .sevyn
 # bundles, own the registry, seed it from pristine at first boot, and
@@ -1347,6 +1353,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-gamepadd:/usr/local/bin/sevyn-gamepadd" \
+  "$BUILD_TMP/sevyn-locationd:/usr/local/bin/sevyn-locationd" \
   "$BUILD_TMP/sevyn-gamed:/usr/local/bin/sevyn-gamed" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
@@ -1385,7 +1392,7 @@ python3 "$ROOT/image/copy-closure.py" \
 # 142,360,119 B gz -> 29,855,048 B raw / 11,313,776 B gz.
 for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
     sevyn-statusd sevyn-status-client sevyn-gamepadd sevyn-gamed sevyn-loader sevyn-appd \
-    sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
+    sevyn-mountd sevyn-locationd sevyn-aid sevyn-updated sevyn sevyn-camd \
     sevyn-audiod sevyn-videod sevyn-flash; do
   strip --strip-all "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
 done
@@ -4156,6 +4163,13 @@ if ! grep -q '^uhid ' /proc/modules 2>/dev/null; then
 fi
 /usr/local/bin/sevyn-gamepadd &
 echo "M4 init: sevyn-gamepadd started @ $(cut -d" " -f1 /proc/uptime)s"
+# Location daemon: owns /run/sevyn-location.sock. Starts with the
+# other services; providers stay idle until Location Services is
+# on in Settings > Privacy and an app asks (GPS scan is cheap,
+# IP lookup only on demand/watch). Log to /data/logs like mountd.
+mkdir -p /data/logs
+/usr/local/bin/sevyn-locationd >/data/logs/locationd.log 2>&1 &
+echo "M4 init: sevyn-locationd started @ $(cut -d" " -f1 /proc/uptime)s"
 # Game surface host (engine slice 2): sevyn-gamed owns the wgpu
 # device and serves /run/sevyn-game.sock; apps render through
 # Sevyn.gameRender ("game" permission) into /sevyn-game-<id> SHM.

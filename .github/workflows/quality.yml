@@ -997,6 +997,8 @@ jobs:
           -lpthread && /tmp/test-game-client
       - name: Run the gamepadd daemon tests (mapping + protocol)
         run: python3 v2/services/test-gamepadd.py
+      - name: Run the locationd daemon tests (privacy/IP/GPS/watch/geofence)
+        run: python3 v2/services/test-locationd.py
       - name: Build the Rust workspace
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -1038,6 +1040,8 @@ jobs:
         run: python3 v2/update/test-system.py
       - name: Run the CLI disk tests (Disk Utility backend guards)
         run: python3 v2/update/test-disk.py
+      - name: Run the CLI location tests (permission gate + daemon)
+        run: python3 v2/update/test-location.py
       - name: Run the CLI app-close tests (fake appd socket)
         run: python3 v2/update/test-app-close.py
       - name: Run the CLI app dev-verbs tests (fake appd socket)

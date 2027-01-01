@@ -91,7 +91,7 @@ const EXPO_MODULES = {
   "expo-location": {
     status: "partial",
     limits:
-      "works for named subset; silent-fake corners and missing props in audit §5, Wave B owns fixes",
+      "sevyn-locationd (2027-01-01): GPS NMEA/manual/IP providers, watch, heading from GPS course, geofencing + background task delivery while app process lives; no compass, no OS background scheduler",
   },
   "expo-web-browser": {
     status: "partial",
