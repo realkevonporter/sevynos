@@ -60,8 +60,10 @@ mod sys {
     pub fn reboot_download() -> ! { loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
 }
 
+static LOG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn log(msg: &str) {
     use std::io::Write as _;
+    if let Ok(mut l) = LOG.lock() { l.push_str(msg); l.push('\n'); }
     let _ = writeln!(std::io::stdout(), "[sevyn-init] {msg}");
     if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = writeln!(f, "sevyn-init: {msg}");
@@ -329,9 +331,9 @@ fn set_brightness(tag: &str) {
                     .unwrap_or_else(|_| "?".into());
                 match fs::write(dir.join("brightness"), max.to_string()) {
                     Ok(()) => { wrote += 1;
-                        log(&format!("m2j {tag}: {base}/{name} brightness {} -> {max}",
+                        log(&format!("m2k {tag}: {base}/{name} brightness {} -> {max}",
                                      cur.trim())); }
-                    Err(err) => log(&format!("m2j {tag}: {base}/{name} write {max} FAILED {err}")),
+                    Err(err) => log(&format!("m2k {tag}: {base}/{name} write {max} FAILED {err}")),
                 }
             }
         }
@@ -342,13 +344,13 @@ fn set_brightness(tag: &str) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.contains("brightness") {
                 match fs::write(e.path(), "4095") {
-                    Ok(()) => { wrote += 1; log(&format!("m2j {tag}: fb0/{name} -> 4095")); }
-                    Err(err) => log(&format!("m2j {tag}: fb0/{name} FAILED {err}")),
+                    Ok(()) => { wrote += 1; log(&format!("m2k {tag}: fb0/{name} -> 4095")); }
+                    Err(err) => log(&format!("m2k {tag}: fb0/{name} FAILED {err}")),
                 }
             }
         }
     }
-    log(&format!("m2j {tag}: brightness writes ok={wrote}"));
+    log(&format!("m2k {tag}: brightness writes ok={wrote}"));
 }
 fn fill(ptr: *mut u8, len: usize, stride: usize, w: usize, h: usize, bpp: usize,
         r: u8, g: u8, b: u8) {
@@ -369,36 +371,134 @@ fn display_commit(fd: i32, vinfo: &[u32; 40], tag: &str) {
     let var = unsafe { std::slice::from_raw_parts(vinfo.as_ptr() as *const u8, 160) };
     commit[8..168].copy_from_slice(var);
     let r = sys::ioctl(fd, 0x40cc_6da4, commit.as_mut_ptr() as i64);
-    log(&format!("m2j {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
+    log(&format!("m2k {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
 }
 fn dump_panel(tag: &str) {
     if let Ok(c) = fs::read_to_string("/proc/cmdline") {
-        log(&format!("m2j {tag}: cmdline {}", c.trim()));
+        log(&format!("m2k {tag}: cmdline {}", c.trim()));
     }
     for f in ["msm_fb_type","msm_fb_panel_info","msm_fb_panel_status",
               "show_blank_event","msm_cmd_autorefresh_en","idle_time"] {
         if let Ok(v) = fs::read_to_string(format!("/sys/class/graphics/fb0/{f}")) {
-            log(&format!("m2j {tag}: fb0/{f}={}", v.trim()));
+            log(&format!("m2k {tag}: fb0/{f}={}", v.trim()));
         }
     }
     for base in ["/sys/class/leds","/sys/class/backlight","/sys/class/lcd"] {
         if let Ok(rd) = fs::read_dir(base) {
             for e in rd.flatten() {
-                log(&format!("m2j {tag}: {base}/{}", e.file_name().to_string_lossy()));
+                log(&format!("m2k {tag}: {base}/{}", e.file_name().to_string_lossy()));
             }
         }
     }
 }
+fn dump_tree(base: &str, depth: usize) {
+    if depth > 2 { return; }
+    if let Ok(rd) = fs::read_dir(base) {
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                log(&format!("m2k sysfs {base}/{name}/"));
+                dump_tree(&path.to_string_lossy(), depth + 1);
+            } else if let Ok(v) = fs::read_to_string(&path) {
+                let v = v.trim();
+                if v.len() < 200 { log(&format!("m2k sysfs {base}/{name}={v}")); }
+            }
+        }
+    }
+}
+fn panel_power(tag: &str) {
+    // Samsung lcd class is =m (module, never loaded in initramfs);
+    // try every plausible panel-power sysfs knob that exists.
+    for base in ["/sys/class/lcd", "/sys/class/backlight", "/sys/class/leds"] {
+        if let Ok(rd) = fs::read_dir(base) {
+            for e in rd.flatten() {
+                for attr in ["lcd_power","power","panel_power","bl_power","state"] {
+                    let p = e.path().join(attr);
+                    if p.exists() {
+                        for val in ["1","0"] {
+                            match fs::write(&p, val) {
+                                Ok(()) => log(&format!("m2k {tag}: {} <- {val} ok", p.display())),
+                                Err(err) => log(&format!("m2k {tag}: {} <- {val} FAILED {err}", p.display())),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+fn gadget_dump() {
+    // USB ACM gadget: dump full log + sysfs snapshot to ttyGS0
+    // repeatedly so the GF65 can read it (sevyn flash auto-log).
+    // Blind color bisects are exhausted; get data.
+    mount("configfs", "/sys/kernel/config", "configfs");
+    let gadget = "/sys/kernel/config/usb_gadget/sevyn";
+    if fs::create_dir_all(format!("{gadget}/functions/acm.usb0")).is_err() {
+        log("m2k: configfs gadget unavailable"); return;
+    }
+    let w = |p: &str, v: &str| { let _ = fs::write(p, v); };
+    w(&format!("{gadget}/idVendor"), "0x04e8");
+    w(&format!("{gadget}/idProduct"), "0x6860");
+    let _ = fs::create_dir_all(format!("{gadget}/strings/0x409"));
+    w(&format!("{gadget}/strings/0x409/manufacturer"), "SevynOS");
+    w(&format!("{gadget}/strings/0x409/product"), "SevynOS A02s log");
+    let _ = fs::create_dir_all(format!("{gadget}/configs/c.1"));
+    w(&format!("{gadget}/bcdUSB"), "0x0200");
+    w(&format!("{gadget}/configs/c.1/MaxPower"), "500");
+    let _ = std::os::unix::fs::symlink(format!("{gadget}/functions/acm.usb0"),
+                                       format!("{gadget}/configs/c.1/acm.usb0"));
+    let mut udc = None;
+    for _ in 0..20 {
+        if let Some(e) = fs::read_dir("/sys/class/udc").ok()
+            .and_then(|mut d| d.next()).and_then(|e| e.ok()) {
+            udc = Some(e.file_name().to_string_lossy().into_owned()); break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    match udc {
+        Some(u) => match fs::write(format!("{gadget}/UDC"), &u) {
+            Ok(()) => log(&format!("m2k: gadget bound {u}, log on ttyGS0")),
+            Err(e) => { log(&format!("m2k: UDC bind failed {e}")); return; }
+        },
+        None => { log("m2k: no UDC"); return; }
+    }
+    // ttyGS0 node from sysfs major:minor
+    for _ in 0..20 {
+        if let Ok(dev) = fs::read_to_string("/sys/class/tty/ttyGS0/dev") {
+            let mut it = dev.trim().split(':');
+            if let (Some(Ok(a)), Some(Ok(b))) =
+                (it.next().map(|x| x.parse::<u32>()), it.next().map(|x| x.parse::<u32>())) {
+                if !std::path::Path::new("/dev/ttyGS0").exists() { mknod("/dev/ttyGS0", a, b); }
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    for round in 0..18 {
+        match OpenOptions::new().read(true).write(true).open("/dev/ttyGS0") {
+            Ok(mut tty) => {
+                let snapshot = LOG.lock().map(|l| l.clone()).unwrap_or_default();
+                let _ = writeln!(tty, "=== sevyn m2k log round {round} ===");
+                let _ = write!(tty, "{snapshot}");
+                let _ = writeln!(tty, "=== end round {round} ===");
+                let _ = tty.flush();
+                log(&format!("m2k: dumped log round {round} ({} bytes)", snapshot.len()));
+            }
+            Err(e) => log(&format!("m2k: ttyGS0 open failed {e}")),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+}
 fn run() {
-    // m2j BISECT: m2i brightness+put+pan still BLACK. Audit+Claude:
-    // backlight gated until first MDP kickoff; FBIOPAN may never
-    // commit in cont-splash mode; DISPLAY_ON deferred to first
-    // frame. Color+timing identifies cause, no USB, reboot download:
-    //  A RED + DISPLAY_COMMIT only (no pan/blank/brightness) hold 6
-    //  B GREEN + brightness max + commit hold 6
-    //  C BLUE + blank POWERDOWN->UNBLANK + commit + brightness hold 6
-    //  D WHITE + autorefresh_en + commit + pan hold 6
-    log("SevynOS A02s init - m2j bisect: display-commit stages, reboot download");
+    // m2k: m2j all stages screen OFF then Download Mode. Init
+    // survives; panel powers down / never powers. LCD class is a
+    // module (=m) never loaded here. Stop blind bisects: try
+    // panel-power sysfs, white+commit+brightness, then USB ACM
+    // log dump for 180s (GF65: sevyn flash auto-log), reboot
+    // download. Log carries vinfo/finfo/ioctl returns/panel
+    // sysfs/regulators/leds/cmdline.
+    log("SevynOS A02s init - m2k panel-power + USB log dump, reboot download");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
@@ -412,63 +512,55 @@ fn run() {
         }
     }
     dump_panel("pre");
+    dump_tree("/sys/class/graphics/fb0", 0);
+    dump_tree("/sys/class/lcd", 0);
+    dump_tree("/sys/class/leds", 0);
+    dump_tree("/sys/class/backlight", 0);
+    dump_tree("/sys/class/regulator", 1);
+    panel_power("pre-fb");
     let mut painted = false;
     for _ in 0..20 {
         ensure_fb_nodes();
         for path in ["/dev/graphics/fb0", "/dev/fb0"] {
             let fb = match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(f) => f,
-                Err(e) => { log(&format!("m2j: {path} open errno {:?}", e.raw_os_error())); continue; }
+                Err(e) => { log(&format!("m2k: {path} open errno {:?}", e.raw_os_error())); continue; }
             };
             let mut vinfo = [0u32; 40];
             if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
-                log(&format!("m2j: {path} VSCREENINFO failed")); continue;
+                log(&format!("m2k: {path} VSCREENINFO failed")); continue;
             }
+            log(&format!("m2k: vinfo xres {} yres {} xvirt {} yvirt {} bpp {} grayscale {}",
+                         vinfo[0], vinfo[1], vinfo[2], vinfo[3], vinfo[6], vinfo[7]));
             let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
-            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2j: bad vinfo {w}x{h}@{bpp}")); continue; }
+            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2k: bad vinfo {w}x{h}@{bpp}")); continue; }
             let mut finfo = [0u8; 88];
             let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
             let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
             if sys::ioctl(fb.as_raw_fd(), 0x4602, finfo.as_mut_ptr() as i64) == 0 {
+                let id = String::from_utf8_lossy(&finfo[0..16]).trim_end_matches('\0').to_string();
                 let smem_len = u32::from_le_bytes(finfo[24..28].try_into().unwrap()) as usize;
                 let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
+                log(&format!("m2k: finfo id '{id}' smem {smem_len} line {line_len}"));
                 if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
                 if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
-                log(&format!("m2j: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
             }
             let ptr = sys::mmap(len, fb.as_raw_fd());
-            if ptr.is_null() { log(&format!("m2j: mmap {len} failed")); continue; }
-            log(&format!("m2j: mmap ok {w}x{h}@{bpp} vres {}x{}", vinfo[2], vinfo[3]));
+            if ptr.is_null() { log(&format!("m2k: mmap {len} failed")); continue; }
+            log(&format!("m2k: mmap ok {w}x{h}@{bpp} stride {stride} len {len}"));
             vinfo[4] = 0; vinfo[5] = 0;
-            fill(ptr, len, stride, w, h, bpp, 255, 0, 0);
-            display_commit(fb.as_raw_fd(), &vinfo, "stage A red");
-            log("m2j: stage A hold 6s (red, commit only)");
-            std::thread::sleep(std::time::Duration::from_secs(6));
-            set_brightness("stage B");
-            fill(ptr, len, stride, w, h, bpp, 0, 255, 0);
-            display_commit(fb.as_raw_fd(), &vinfo, "stage B green");
-            log("m2j: stage B hold 6s (green, brightness+commit)");
-            std::thread::sleep(std::time::Duration::from_secs(6));
-            let pd = sys::ioctl(fb.as_raw_fd(), 0x4611, 4); // FB_BLANK_POWERDOWN
-            log(&format!("m2j: stage C blank POWERDOWN -> {pd}"));
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let ub = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
-            log(&format!("m2j: stage C unblank -> {ub}"));
-            fill(ptr, len, stride, w, h, bpp, 0, 0, 255);
-            display_commit(fb.as_raw_fd(), &vinfo, "stage C blue");
-            set_brightness("stage C");
-            log("m2j: stage C hold 6s (blue, blank cycle)");
-            std::thread::sleep(std::time::Duration::from_secs(6));
-            match fs::write("/sys/class/graphics/fb0/msm_cmd_autorefresh_en", "1") {
-                Ok(()) => log("m2j: stage D autorefresh_en=1 ok"),
-                Err(e) => log(&format!("m2j: stage D autorefresh_en FAILED {e}")),
-            }
+            panel_power("post-open");
             fill(ptr, len, stride, w, h, bpp, 255, 255, 255);
-            display_commit(fb.as_raw_fd(), &vinfo, "stage D white");
-            let pan = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
-            log(&format!("m2j: stage D pan -> {pan}, hold 6s (white)"));
-            std::thread::sleep(std::time::Duration::from_secs(6));
+            display_commit(fb.as_raw_fd(), &vinfo, "white");
+            set_brightness("white");
+            let ub = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
+            log(&format!("m2k: unblank -> {ub}"));
+            fill(ptr, len, stride, w, h, bpp, 255, 255, 255);
+            display_commit(fb.as_raw_fd(), &vinfo, "white2");
+            panel_power("post-commit");
+            set_brightness("post-commit");
             dump_panel("post");
+            dump_tree("/sys/class/graphics/fb0", 0);
             std::mem::forget(fb);
             painted = true;
             break;
@@ -476,7 +568,9 @@ fn run() {
         if painted { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    log(&format!("m2j: painted={painted}, reboot download"));
+    log(&format!("m2k: painted={painted}, USB log dump 180s"));
+    gadget_dump();
+    log("m2k: reboot download");
     sys::reboot_download();
 }
 fn libc_fork() -> i64 {
