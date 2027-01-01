@@ -329,9 +329,9 @@ fn set_brightness(tag: &str) {
                     .unwrap_or_else(|_| "?".into());
                 match fs::write(dir.join("brightness"), max.to_string()) {
                     Ok(()) => { wrote += 1;
-                        log(&format!("m2i {tag}: {base}/{name} brightness {} -> {max}",
+                        log(&format!("m2j {tag}: {base}/{name} brightness {} -> {max}",
                                      cur.trim())); }
-                    Err(err) => log(&format!("m2i {tag}: {base}/{name} write {max} FAILED {err}")),
+                    Err(err) => log(&format!("m2j {tag}: {base}/{name} write {max} FAILED {err}")),
                 }
             }
         }
@@ -342,25 +342,63 @@ fn set_brightness(tag: &str) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.contains("brightness") {
                 match fs::write(e.path(), "4095") {
-                    Ok(()) => { wrote += 1; log(&format!("m2i {tag}: fb0/{name} -> 4095")); }
-                    Err(err) => log(&format!("m2i {tag}: fb0/{name} FAILED {err}")),
+                    Ok(()) => { wrote += 1; log(&format!("m2j {tag}: fb0/{name} -> 4095")); }
+                    Err(err) => log(&format!("m2j {tag}: fb0/{name} FAILED {err}")),
                 }
             }
         }
     }
-    log(&format!("m2i {tag}: brightness writes ok={wrote}"));
+    log(&format!("m2j {tag}: brightness writes ok={wrote}"));
+}
+fn fill(ptr: *mut u8, len: usize, stride: usize, w: usize, h: usize, bpp: usize,
+        r: u8, g: u8, b: u8) {
+    let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    for y in 0..h { for x in 0..w {
+        let o = y * stride + x * (bpp / 8);
+        if o + 3 < len { px[o]=b; px[o+1]=g; px[o+2]=r; px[o+3]=255; }
+    }}
+}
+/// MSMFB_DISPLAY_COMMIT _IOW('m',164,struct mdp_display_commit):
+/// flags u32, wait_for_finish u32, fb_var_screeninfo (160B),
+/// l_roi/r_roi mdp_rect (16B each), frame_rate u32 = 204B.
+/// Pan alone may never kick off MDP in cont-splash/atomic mode,
+/// and MDSS gates backlight (bl_ctrl_dcs) until first real commit.
+fn display_commit(fd: i32, vinfo: &[u32; 40], tag: &str) {
+    let mut commit = [0u8; 204];
+    commit[4..8].copy_from_slice(&1u32.to_le_bytes()); // wait_for_finish
+    let var = unsafe { std::slice::from_raw_parts(vinfo.as_ptr() as *const u8, 160) };
+    commit[8..168].copy_from_slice(var);
+    let r = sys::ioctl(fd, 0x40cc_6da4, commit.as_mut_ptr() as i64);
+    log(&format!("m2j {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
+}
+fn dump_panel(tag: &str) {
+    if let Ok(c) = fs::read_to_string("/proc/cmdline") {
+        log(&format!("m2j {tag}: cmdline {}", c.trim()));
+    }
+    for f in ["msm_fb_type","msm_fb_panel_info","msm_fb_panel_status",
+              "show_blank_event","msm_cmd_autorefresh_en","idle_time"] {
+        if let Ok(v) = fs::read_to_string(format!("/sys/class/graphics/fb0/{f}")) {
+            log(&format!("m2j {tag}: fb0/{f}={}", v.trim()));
+        }
+    }
+    for base in ["/sys/class/leds","/sys/class/backlight","/sys/class/lcd"] {
+        if let Ok(rd) = fs::read_dir(base) {
+            for e in rd.flatten() {
+                log(&format!("m2j {tag}: {base}/{}", e.file_name().to_string_lossy()));
+            }
+        }
+    }
 }
 fn run() {
-    // m2i BISECT: m2h white+pan+unblank still BLACK then Download.
-    // Audit: all DTBO panels bl_ctrl_dcs bl-max 4095, no backlight
-    // class; MDSS bl_level starts 0, Android HAL normally sets it.
-    // Staged holds identify cause by WHEN white appears:
-    //  A paint+pan+unblank hold 3 (m2h repro, expect black)
-    //  B brightness=max (leds lcd-backlight etc) hold 6
-    //  C FBIOPUT activate-force + pan toggle hold 6
-    //  D brightness + unblank again hold 6
-    // then reboot Download. No USB.
-    log("SevynOS A02s init - m2i bisect: brightness stages, reboot download");
+    // m2j BISECT: m2i brightness+put+pan still BLACK. Audit+Claude:
+    // backlight gated until first MDP kickoff; FBIOPAN may never
+    // commit in cont-splash mode; DISPLAY_ON deferred to first
+    // frame. Color+timing identifies cause, no USB, reboot download:
+    //  A RED + DISPLAY_COMMIT only (no pan/blank/brightness) hold 6
+    //  B GREEN + brightness max + commit hold 6
+    //  C BLUE + blank POWERDOWN->UNBLANK + commit + brightness hold 6
+    //  D WHITE + autorefresh_en + commit + pan hold 6
+    log("SevynOS A02s init - m2j bisect: display-commit stages, reboot download");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
@@ -373,20 +411,21 @@ fn run() {
             log(&format!("mknod {p} FAILED"));
         }
     }
+    dump_panel("pre");
     let mut painted = false;
     for _ in 0..20 {
         ensure_fb_nodes();
         for path in ["/dev/graphics/fb0", "/dev/fb0"] {
             let fb = match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(f) => f,
-                Err(e) => { log(&format!("m2i: {path} open errno {:?}", e.raw_os_error())); continue; }
+                Err(e) => { log(&format!("m2j: {path} open errno {:?}", e.raw_os_error())); continue; }
             };
             let mut vinfo = [0u32; 40];
             if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
-                log(&format!("m2i: {path} VSCREENINFO failed")); continue;
+                log(&format!("m2j: {path} VSCREENINFO failed")); continue;
             }
             let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
-            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2i: bad vinfo {w}x{h}@{bpp}")); continue; }
+            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2j: bad vinfo {w}x{h}@{bpp}")); continue; }
             let mut finfo = [0u8; 88];
             let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
             let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
@@ -395,52 +434,41 @@ fn run() {
                 let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
                 if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
                 if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
-                log(&format!("m2i: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
+                log(&format!("m2j: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
             }
             let ptr = sys::mmap(len, fb.as_raw_fd());
-            if ptr.is_null() { log(&format!("m2i: mmap {len} failed")); continue; }
-            log(&format!("m2i: mmap ok {w}x{h}@{bpp}, writing white"));
-            let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            for y in 0..h { for x in 0..w {
-                let o = y * stride + x * (bpp / 8);
-                if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
-            }}
-            log("m2i: white written, pan");
+            if ptr.is_null() { log(&format!("m2j: mmap {len} failed")); continue; }
+            log(&format!("m2j: mmap ok {w}x{h}@{bpp} vres {}x{}", vinfo[2], vinfo[3]));
             vinfo[4] = 0; vinfo[5] = 0;
-            let pan = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
-            log(&format!("m2i: FBIOPAN_DISPLAY -> {pan}"));
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let blank = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
-            log(&format!("m2i: FBIOBLANK unblank -> {blank}, repaint white"));
-            for y in 0..h { for x in 0..w {
-                let o = y * stride + x * (bpp / 8);
-                if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
-            }}
-            // Fill whole mmap (both buffers if virtual is double).
-            for b in px.iter_mut() { *b = 255; }
-            log("m2i: stage A hold 3s (m2h repro)");
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            fill(ptr, len, stride, w, h, bpp, 255, 0, 0);
+            display_commit(fb.as_raw_fd(), &vinfo, "stage A red");
+            log("m2j: stage A hold 6s (red, commit only)");
+            std::thread::sleep(std::time::Duration::from_secs(6));
             set_brightness("stage B");
-            log("m2i: stage B hold 6s (brightness)");
+            fill(ptr, len, stride, w, h, bpp, 0, 255, 0);
+            display_commit(fb.as_raw_fd(), &vinfo, "stage B green");
+            log("m2j: stage B hold 6s (green, brightness+commit)");
             std::thread::sleep(std::time::Duration::from_secs(6));
-            vinfo[21] = 128; // activate = FB_ACTIVATE_FORCE
-            let put = sys::ioctl(fb.as_raw_fd(), 0x4601, vinfo.as_mut_ptr() as i64);
-            log(&format!("m2i: FBIOPUT_VSCREENINFO force -> {put}"));
-            if vinfo[3] as usize >= 2 * h {
-                vinfo[5] = h as u32;
-                let pan2 = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
-                log(&format!("m2i: pan yoffset={h} -> {pan2}"));
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                vinfo[5] = 0;
-                let pan3 = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
-                log(&format!("m2i: pan yoffset=0 -> {pan3}"));
+            let pd = sys::ioctl(fb.as_raw_fd(), 0x4611, 4); // FB_BLANK_POWERDOWN
+            log(&format!("m2j: stage C blank POWERDOWN -> {pd}"));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let ub = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
+            log(&format!("m2j: stage C unblank -> {ub}"));
+            fill(ptr, len, stride, w, h, bpp, 0, 0, 255);
+            display_commit(fb.as_raw_fd(), &vinfo, "stage C blue");
+            set_brightness("stage C");
+            log("m2j: stage C hold 6s (blue, blank cycle)");
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            match fs::write("/sys/class/graphics/fb0/msm_cmd_autorefresh_en", "1") {
+                Ok(()) => log("m2j: stage D autorefresh_en=1 ok"),
+                Err(e) => log(&format!("m2j: stage D autorefresh_en FAILED {e}")),
             }
-            log("m2i: stage C hold 6s (put/pan toggle)");
+            fill(ptr, len, stride, w, h, bpp, 255, 255, 255);
+            display_commit(fb.as_raw_fd(), &vinfo, "stage D white");
+            let pan = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
+            log(&format!("m2j: stage D pan -> {pan}, hold 6s (white)"));
             std::thread::sleep(std::time::Duration::from_secs(6));
-            set_brightness("stage D");
-            let blank2 = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
-            log(&format!("m2i: stage D unblank -> {blank2}, hold 6s"));
-            std::thread::sleep(std::time::Duration::from_secs(6));
+            dump_panel("post");
             std::mem::forget(fb);
             painted = true;
             break;
@@ -448,7 +476,7 @@ fn run() {
         if painted { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    log(&format!("m2i: painted={painted}, reboot download"));
+    log(&format!("m2j: painted={painted}, reboot download"));
     sys::reboot_download();
 }
 fn libc_fork() -> i64 {

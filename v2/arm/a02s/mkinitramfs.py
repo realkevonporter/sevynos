@@ -20,7 +20,7 @@ def main(init_path, out_path):
         ("etc", b"", stat.S_IFDIR | 0o755),
         ("dev/console", b"", stat.S_IFCHR | 0o600),
         ("dev/null", b"", stat.S_IFCHR | 0o666),
-        ("etc/sevyn-release", b"SevynOS A02s m2i\n", stat.S_IFREG | 0o644),
+        ("etc/sevyn-release", b"SevynOS A02s m2j\n", stat.S_IFREG | 0o644),
     ]
     rdevs = {"dev/console": (5, 1), "dev/null": (1, 3)}
     blob = b"".join(newc(n, d, m, i + 1, rdevs.get(n, (0, 0))) for i, (n, d, m) in enumerate(entries))
