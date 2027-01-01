@@ -415,6 +415,9 @@ export class SevynIdFlow {
       }
       if (!found && this.authTabIdValue) {
         this.authTabIdValue = "";
+        // Closed after the callback listener completed sign-in
+        // is success, not a cancel.
+        if (this.finishIfSignedIn()) return;
         this.fail("The sign-in tab was closed. Try again.");
         return;
       }
@@ -456,6 +459,13 @@ export class SevynIdFlow {
       this.exchangeCmdValue + " " + q(parsed.code) + " " + q(parsed.state),
     );
     if (res.code !== 0) {
+      // The loopback callback listener `sevyn id begin` spawns
+      // may already have exchanged this single-use code (that is
+      // the primary capture path now — the tab-URL poll is the
+      // fallback). A second exchange then fails on the spent
+      // code / deleted pending record even though the device IS
+      // signed in; the status verb tells the truth.
+      if (this.finishIfSignedIn()) return;
       this.fail("Sign-in failed — the code was rejected. Try again.");
       return;
     }
@@ -467,6 +477,25 @@ export class SevynIdFlow {
     this.handleValue = exchanged.handle;
     this.verifiedValue = exchanged.verified;
     this.setState("done");
+  }
+
+  /** Default Sevyn ID flow only: if the device record already
+   *  reads signed-in (the loopback callback listener exchanged
+   *  the code), finish as done with that handle. The comms MAS
+   *  flow never takes this path — its session is the daemon's,
+   *  and a pre-existing Sevyn ID sign-in must not fake it. */
+  private finishIfSignedIn(): boolean {
+    if (this.exchangeCmdValue !== "sevyn id exchange") return false;
+    const res = runCli(this.execFn, "sevyn id status");
+    if (res.code !== 0) return false;
+    const m = res.out.match(/signed_in=1\s+handle=([^\s]+)\s+verified=([01])/);
+    if (!m) return false;
+    this.handleValue = m[1];
+    this.verifiedValue = m[2] === "1";
+    this.clearPoll();
+    this.closeAuthTab();
+    this.setState("done");
+    return true;
   }
 
   private fail(message: string): void {

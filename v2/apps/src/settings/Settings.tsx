@@ -2325,6 +2325,15 @@ export function Settings(): React.ReactElement {
       }
       if (flow.cancelled || accountSignInRef.current !== flow) return;
       if (pollFailures === 0 && !tabSeen) {
+        // Closed after the loopback callback listener completed
+        // sign-in is success, not a cancel.
+        const done = readAccount();
+        if (done?.signedIn) {
+          stopAccountSignIn(false);
+          Sevyn.log("SETTINGS account signed-in");
+          refreshAccount();
+          return;
+        }
         fail(
           "The sign-in tab was closed before sign-in finished. " +
             "Tap Sign In to try again.",
@@ -2358,7 +2367,16 @@ export function Settings(): React.ReactElement {
             "sevyn id exchange " + q(code) + " " + q(state),
           );
           if (exchanged.code !== 0) {
+            // The loopback callback listener `sevyn id begin`
+            // spawns may already have exchanged this single-use
+            // code — then this exchange fails on the spent code
+            // even though the device IS signed in.
+            const done = readAccount();
             refreshAccount();
+            if (done?.signedIn) {
+              Sevyn.log("SETTINGS account signed-in");
+              return;
+            }
             setAccountMessage(
               "Sevyn ID sign-in didn't complete. Check your " +
                 "connection and tap Sign In to try again.",

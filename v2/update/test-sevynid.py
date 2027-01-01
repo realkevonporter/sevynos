@@ -197,6 +197,10 @@ def main():
         "SEVYN_SETTINGS_PATH": str(settings),
         "SEVYN_ID_CLIENT_ID": "mock-client-123",
         "SEVYN_ID_ISSUER": issuer,
+        # The loopback callback listener is exercised explicitly
+        # below on its own port; every other begin stays
+        # listener-free so no detached process outlives a check.
+        "SEVYN_ID_CALLBACK_LISTENER": "0",
     }
     # gcc writes its temp files under TMPDIR; point it at the test's
     # own temp dir so the build works even where /tmp is small/full
@@ -748,6 +752,54 @@ def main():
     check("comms crypto verify-accept without id: usage",
           r.returncode == 1)
     srv.close()
+
+
+    # --- loopback callback listener -----------------------------------
+    # begin spawns a detached listener on the redirect port; the
+    # browser redirect itself completes sign-in (the GF65 bug:
+    # capture depended on the error-page tab URL and the device
+    # stayed signed out). Wrong state is refused without touching
+    # the pending record (the comms MAS flow shares the redirect);
+    # the right state exchanges and the record lands.
+    import socket as _socket
+    import urllib.request
+    import urllib.error
+    run(binary, ["id", "signout"], extra_env=base_env)
+    _probe = _socket.socket()
+    _probe.bind(("127.0.0.1", 0))
+    cb_port = _probe.getsockname()[1]
+    _probe.close()
+    env_cb = dict(base_env)
+    env_cb["SEVYN_ID_CALLBACK_LISTENER"] = "1"
+    env_cb["SEVYN_ID_CALLBACK_PORT"] = str(cb_port)
+    MockIdP.mode = "ok"
+    r = run(binary, ["id", "begin"], extra_env=env_cb)
+    check("callback begin: exit 0", r.returncode == 0, r.stderr)
+    cb_state = read_pending(pending)["state"]
+
+    def cb_get(path):
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{cb_port}{path}", timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    status, _body = cb_get("/callback?code=x&state=wrong-state")
+    check("callback wrong state: 409", status == 409, str(status))
+    check("callback wrong state: pending kept", pending.exists())
+    r = run(binary, ["id", "status"], extra_env=base_env)
+    check("callback wrong state: still signed out",
+          "signed_in=0" in r.stdout, r.stdout)
+    status, body = cb_get(f"/callback?code=mock-code&state={cb_state}")
+    check("callback right state: 200 signed-in page",
+          status == 200 and "signed in" in body, f"{status} {body[:80]}")
+    check("callback right state: pending deleted", not pending.exists())
+    r = run(binary, ["id", "status"], extra_env=base_env)
+    check("callback right state: device signed in",
+          "signed_in=1" in r.stdout and
+          MockIdP.mock_handle in r.stdout, r.stdout)
+    run(binary, ["id", "signout"], extra_env=base_env)
 
     # --- REPL dispatch ---------------------------------------------------
     r = run(binary, [], inp="id status\nexit\n", extra_env=base_env)
