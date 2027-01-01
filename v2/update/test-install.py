@@ -531,6 +531,16 @@ def main():
               "destroyed: none" in r.stdout and
               "new-esp: 1" in r.stdout and "new-data: 2" in r.stdout,
               r.stdout[:400])
+        # Whole-disk data takes the whole drive: the old 8192 MiB
+        # cap left the rest unallocated (GF65 Monitor 8.4 GB).
+        d_big = build_disk("big-empty.img", "empty",
+                           extra=["--empty-mb", "16384"])
+        r = sevyn_install("plan", "--disk", str(d_big),
+                          "--target", "whole", expect=0)
+        m = _re.search(r"new-data: 2 .*size-mb: (\d+)", r.stdout)
+        check("plan whole-disk data uses the whole drive (no 8 GiB cap)",
+              m is not None and int(m.group(1)) > 8192,
+              r.stdout[:400])
         r = sevyn_install("plan", "--disk", str(d_empty), expect=1)
         check("plan auto on an empty (non-GPT) disk refuses, names whole",
               "no GPT partition table" in r.stderr and

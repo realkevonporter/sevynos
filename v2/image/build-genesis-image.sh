@@ -1334,6 +1334,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$SYSROOT/usr/sbin/sgdisk:/usr/sbin/sgdisk" \
   "$SYSROOT/usr/sbin/mkfs.vfat:/usr/sbin/mkfs.vfat" \
   "$SYSROOT/usr/sbin/mkfs.ext4:/usr/sbin/mkfs.ext4" \
+  "$SYSROOT/usr/sbin/resize2fs:/usr/sbin/resize2fs" \
   "$SYSROOT/usr/sbin/blkid:/usr/sbin/blkid" \
   "$efibootmgr_bin:/usr/sbin/efibootmgr" \
   "$SYSROOT/usr/bin/mcopy:/usr/bin/mcopy" \
@@ -2083,6 +2084,10 @@ cp -a "$ROOT/ai/backends/"* "$STAGE/usr/share/sevyn/ai/backends/"
 # is not staged: the image has no systemd.)
 cp "$TAILSCALE_DIR/tailscaled" "$STAGE/usr/local/bin/tailscaled"
 cp "$TAILSCALE_DIR/tailscale" "$STAGE/usr/local/bin/tailscale"
+# Data-partition grow healer (2027-01-01): existing installs capped
+# at 8192 MiB grow into adjacent unallocated space at boot.
+cp "$ROOT/image/grow-data.sh" "$STAGE/usr/local/bin/sevyn-grow-data"
+chmod 0755 "$STAGE/usr/local/bin/sevyn-grow-data"
 cp "$ROOT/ai/grant.json" "$STAGE/usr/share/sevyn/ai/grant.json"
 cp "$ROOT/ai/grant-god.json" "$STAGE/usr/share/sevyn/ai/grant-god.json"
 
@@ -3526,6 +3531,10 @@ if [ "$BOOT_MODE" != "persistent" ]; then
     echo "ERROR init: live tmpfs /data mount failed (continuing without it)"
   fi
 elif [ -n "$DATA_DEV" ]; then
+  # Heal pre-2027-01-01 installs whose data partition was capped
+  # at 8192 MiB: grow into adjacent unallocated space before
+  # mounting. No-op when already full; never blocks boot.
+  /usr/local/bin/sevyn-grow-data "$DATA_DEV" || true
   if /bin/busybox mount -t ext4 "$DATA_DEV" /data 2>/dev/null; then
     DATA_MOUNTED=1
     echo "M7 init: data disk mounted ($DATA_DEV)"
