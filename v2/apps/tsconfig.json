@@ -13,7 +13,8 @@
     "target": "ES2019",
     "types": ["node"],
     "paths": {
-      "@sevynos/game-engine": ["../.game-engine/ts/engine.ts"]
+      "@sevynos/game-engine": ["../.game-engine/ts/engine.ts"],
+      "sevyn-renderer": ["../rn/renderer/sevyn-renderer.d.ts"]
     }
   },
   "include": ["src"]
