@@ -94,6 +94,12 @@ await build({
     // package from the app-build toolchain instead.
     "@expo/vector-icons": join(root, "node_modules/@expo/vector-icons"),
     "react-native": join(root, "../app-build/react-native-adapter.js"),
+    // Window controls (header opt-out): src/window-buttons.tsx is
+    // shared with the Fabric/Metro browser bundle, so it imports
+    // the renderer by bare name (a relative path into v2/rn is
+    // outside Metro's watchFolders there); alias it to the same
+    // file the relative imports elsewhere in src/ reach.
+    "sevyn-renderer": join(root, "../rn/renderer/sevyn-renderer.js"),
     "expo-font": join(root, "../app-build/stubs/expo-font.js"),
     // Real SVG renderer (S3): Solitaire card art imports
     // react-native-svg; Metro maps it to the same implementation.

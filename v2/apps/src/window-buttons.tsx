@@ -16,10 +16,19 @@
 
 import * as React from "react";
 import { Pressable, Text, View } from "react-native";
+// Bare "sevyn-renderer", not a relative path into v2/rn: this
+// module is shared by the esbuild stock apps (Files/Installer)
+// and the Fabric/Metro browser bundle, whose watchFolders cover
+// src/browser, src, and the staged toolchain — a relative import
+// to v2/rn/renderer is outside every watchFolder, so Metro fails
+// to resolve it and the nightly image build dies bundling
+// Falcon (Public build 53189135316). Metro (metro.config.js),
+// build-user-app.mjs, and build-app.mjs all map the bare name
+// to the same renderer file.
 import {
   subscribeWindowState,
   getWindowStateSnapshot,
-} from "../../rn/renderer/sevyn-renderer";
+} from "sevyn-renderer";
 
 export function useWindowActive(): boolean {
   const snap = React.useSyncExternalStore(subscribeWindowState, getWindowStateSnapshot);
