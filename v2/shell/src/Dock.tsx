@@ -52,7 +52,7 @@
 
 import * as React from "react";
 import { View, Text, Pressable, Image, BlurView } from "./host";
-import { type ShellApp } from "./apps";
+import { LAUNCHER_APP_ID, type ShellApp } from "./apps";
 import type { ContextMenuEvent, PressEvent } from "../../rn/renderer/sevyn-renderer";
 import {
   subscribeSurfaceSize,
@@ -226,6 +226,58 @@ function TileFace(props: {
 }): React.ReactElement {
   const { app, ts, tile, mode } = props;
   const radius = (appIconSizeFor(tile).iconRadius * ts) / tile;
+  // The Launcher tile's face (Kevon, 2027-01-01): a 3x3 grid of
+  // white dots on the dark tile — drawn, not a glyph (the shell
+  // font has no grid glyph) and not an icon file (none staged).
+  if (app.id === LAUNCHER_APP_ID) {
+    const dot = Math.max(3, Math.round(ts * 0.15));
+    const gap = Math.max(2, Math.round(ts * 0.08));
+    const row = (key: number) => (
+      <View key={key} style={{ flexDirection: "row", marginTop: key === 0 ? 0 : gap }}>
+        {[0, 1, 2].map((i) => (
+          <View
+            key={i}
+            style={{
+              width: dot,
+              height: dot,
+              marginLeft: i === 0 ? 0 : gap,
+              borderRadius: dot / 2,
+              backgroundColor: "#ffffff",
+            }}
+          />
+        ))}
+      </View>
+    );
+    return (
+      <View
+        style={{
+          width: ts,
+          height: ts,
+          backgroundColor: app.color,
+          borderRadius: radius,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        {row(0)}
+        {row(1)}
+        {row(2)}
+        {/* Same staged-icon slot as every tile: no launcher.png
+            is staged today, so this draws nothing and the dots
+            show; staging one later replaces the dots. */}
+        <Image
+          source={iconPath(app.id, mode)}
+          style={{
+            position: "absolute",
+            left: -ts * 0.06,
+            top: -ts * 0.06,
+            width: ts * 1.12,
+            height: ts * 1.12,
+          }}
+        />
+      </View>
+    );
+  }
   return (
     <View
       style={{
@@ -481,6 +533,16 @@ export function Dock(props: DockProps): React.ReactElement {
   // tile, or across the gaps at pointer rate, presents nothing.
   const [hoveredId, setHoveredId] = React.useState<string | null>(null);
   const hoveredIdRef = React.useRef<string | null>(null);
+  // Launcher tile press (Kevon, 2027-01-01): the tile is fixed
+  // (no reorder drag), but it must still open on RELEASE like
+  // every other tile launches — opening on press would put the
+  // launcher backdrop under the pointer and the release would
+  // dismiss it instantly. The press position is recorded here;
+  // the pointer-up subscription below opens on a nearby
+  // release (a press-dragged-away release is not a click).
+  const launcherPressRef = React.useRef<{ x: number; y: number } | null>(null);
+  const launchRef = React.useRef(props.onLaunch);
+  launchRef.current = props.onLaunch;
   const hoverGeometryRef = React.useRef({
     appIds: [] as string[],
     centers: [] as number[],
@@ -530,7 +592,22 @@ export function Dock(props: DockProps): React.ReactElement {
       if (best < 0 || bestDistance > (g.tile + g.gap) / 2) return setHovered(null);
       return setHovered(g.appIds[best] ?? null);
     });
-    const unsubUp = subscribePointerUp((ev) => (ev.left ? setHovered(null) : false));
+    const unsubUp = subscribePointerUp((ev) => {
+      const press = launcherPressRef.current;
+      if (press) {
+        launcherPressRef.current = null;
+        // ev.left is pointer-leave, not a release: no open.
+        if (
+          !ev.left &&
+          Math.abs(ev.x - press.x) <= 12 &&
+          Math.abs(ev.y - press.y) <= 12
+        ) {
+          launchRef.current(LAUNCHER_APP_ID);
+          return true;
+        }
+      }
+      return ev.left ? setHovered(null) : false;
+    });
     return () => {
       unsubMove();
       unsubUp();
@@ -596,13 +673,16 @@ export function Dock(props: DockProps): React.ReactElement {
       }
       const from = reorder.dragFrom;
       if (from === null) return null;
-      return dockInsertionIndex(
+      const index = dockInsertionIndex(
         vertical ? y : x,
         from,
         vertical
           ? dockTileCentersVertical(n, tile, size.height, totalTiles, extraFixed, gap)
           : dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed, gap),
       );
+      // The Launcher tile is fixed first (Kevon, 2027-01-01):
+      // nothing drops ahead of it.
+      return props.apps[0]?.id === LAUNCHER_APP_ID ? Math.max(1, index) : index;
     },
     onDrop: (from, to) => {
       const id = pressedIdRef.current;
@@ -627,7 +707,9 @@ export function Dock(props: DockProps): React.ReactElement {
             : y < pillTop - 32;
       if (!out) return false;
       const app = props.apps[from];
-      if (!app || typeof Sevyn.startServerDrag !== "function") return false;
+      // The Launcher tile never drags out — it is not an app.
+      if (!app || app.id === LAUNCHER_APP_ID) return false;
+      if (typeof Sevyn.startServerDrag !== "function") return false;
       const ok = Sevyn.startServerDrag(dockDragItems(app.id, app.name), ["copy"]);
       Sevyn.log("DRAG dock-out " + app.id + " " + (ok ? "ok" : "failed"));
       return ok;
@@ -691,6 +773,21 @@ export function Dock(props: DockProps): React.ReactElement {
   const onPressTile = React.useCallback(
     (app: ShellApp, appIndex: number, ev: PressEvent) => {
       pressedIdRef.current = app.id;
+      // The Launcher tile is fixed: it never arms a reorder
+      // drag. A pointer press records its position and the
+      // pointer-up subscription opens the launcher on release
+      // (Shell intercepts the id); a keyboard activation (no
+      // position) opens immediately, like other tiles launch.
+      if (app.id === LAUNCHER_APP_ID) {
+        const x = ev.nativeEvent.x;
+        const y = ev.nativeEvent.y;
+        if (typeof x === "number" && typeof y === "number") {
+          launcherPressRef.current = { x, y };
+        } else {
+          tileHandlersRef.current.onLaunch(app.id);
+        }
+        return;
+      }
       if (!tileHandlersRef.current.beginDrag(ev, appIndex))
         tileHandlersRef.current.onLaunch(app.id);
     },

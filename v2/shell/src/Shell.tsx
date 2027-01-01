@@ -26,14 +26,22 @@ import { Onboarding } from "./Onboarding";
 import { ToastOverlay } from "./ToastOverlay";
 import { AiButton } from "./AiButton";
 import { AiQuickAsk } from "./AiQuickAsk";
-import { APPS, MINI_PLAYER_APP_ID, type ShellApp } from "./apps";
+import {
+  APPS,
+  LAUNCHER_APP,
+  LAUNCHER_APP_ID,
+  MINI_PLAYER_APP_ID,
+  type ShellApp,
+} from "./apps";
 import {
   applyOrder,
   DOCK_ORDER_PATH,
+  DOCK_PINS_PATH,
   moveItem,
   readOrder,
   writeOrder,
 } from "./order-store";
+import { isPinned, resolvePins, setPinned } from "./dock-pins";
 import { StatusTray } from "./StatusTray";
 import { WorkspaceIndicator } from "./WorkspaceIndicator";
 import { Launcher } from "./Launcher";
@@ -1003,9 +1011,27 @@ export function Shell(): React.ReactElement {
   // from the file on every render — the file is the source of truth,
   // so a reorder survives a relaunch; unknown ids append in default
   // order, stale ids drop. Same read-on-render pattern as the
-  // wallpaper settings and the desktop re-list.
+  // wallpaper settings and the desktop re-list. `apps` is every
+  // installed app (the launcher grid/search, top-bar name, launch
+  // lookup); the dock itself shows `dockTiles` below.
   const apps: ShellApp[] = applyOrder(dockApps, readOrder(DOCK_ORDER_PATH), (a) => a.id);
   const running = new Set(snap.running);
+  // Dock pins (Kevon, 2027-01-01): the dock shows the permanent
+  // Launcher tile first, then the pinned apps in dock order, then
+  // any running unpinned app (a running app always has a tile to
+  // focus/close; it leaves when it stops). Pins read on every
+  // render like the order; no pins file yet = the preinstalled
+  // defaults (dock-pins.ts). Every installed app stays reachable
+  // in the launcher, where right-click adds/removes the pin.
+  const pins = resolvePins(
+    readOrder(DOCK_PINS_PATH),
+    apps.map((a) => a.id),
+  );
+  const pinnedApps = apps.filter((a) => isPinned(pins, a.id));
+  const runningUnpinned = apps.filter(
+    (a) => running.has(a.id) && !isPinned(pins, a.id),
+  );
+  const dockTiles: ShellApp[] = [LAUNCHER_APP, ...pinnedApps, ...runningUnpinned];
 
   // Mini player (P6): publish the mini-player window's state for
   // the Music app's toggle — "open" while the window is running,
@@ -1036,6 +1062,14 @@ export function Shell(): React.ReactElement {
   }, [musicOpen]);
 
   const onLaunch = (appId: string) => {
+    // The Launcher dock tile (Kevon, 2027-01-01): not an app —
+    // it opens the all-apps launcher grid. (openLauncher is
+    // defined above; the dock, gamepad select, and the tile's
+    // context menu all funnel through here.)
+    if (appId === LAUNCHER_APP_ID) {
+      openLauncher("grid");
+      return;
+    }
     const app = apps.find((a) => a.id === appId);
     // Notifications (mockup): tapping Messages with unread mail opens
     // the newest unread thread — the room id rides the openRoom key
@@ -1059,11 +1093,37 @@ export function Shell(): React.ReactElement {
     if (Sevyn.launchApp(appId)) setLaunching(appId);
   };
 
+  // Dock pins (Kevon, 2027-01-01): add/remove a dock app,
+  // persisted to the pins file and re-rendered from it (the
+  // order tick doubles as the pins re-render trigger — both
+  // files are read on every render). The Launcher tile itself
+  // can never be pinned or removed (dock-pins.ts refuses it),
+  // so access to every app is never lost.
+  function setDockPinned(appId: string, pinned: boolean): void {
+    const next = setPinned(
+      pins,
+      appId,
+      pinned,
+      apps.map((a) => a.id),
+    );
+    writeOrder(DOCK_PINS_PATH, next);
+    Sevyn.log("DOCK " + (pinned ? "pin " : "unpin ") + appId);
+    setOrderTick((t) => t + 1);
+  }
+
+  // The Add/Remove item shared by the dock tile menu and the
+  // launcher app menu (mockup: Add to Dock / Remove from Dock).
+  function pinMenuItem(app: ShellApp): SevynMenuItem {
+    return isPinned(pins, app.id)
+      ? { id: "remove-from-dock", label: "Remove from Dock" }
+      : { id: "add-to-dock", label: "Add to Dock" };
+  }
+
   // Dock right-click menu (M6): the items are only actions that
   // exist today for the app, backed by real appd verbs (LAUNCH /
   // FOCUS via Sevyn.launchApp / focusApp, CLOSE via
-  // `sevyn app close <id>`). There is no pin/unpin: the dock has
-  // no pin concept (every installed app is always in the dock).
+  // `sevyn app close <id>`), plus Add/Remove from Dock (pins,
+  // above). The Launcher tile's menu is Open only — it stays.
   // Genesis reports the pick by id — no onSelect here (the M4
   // wire model) — so dispatchDockMenuPick maps the id back to
   // the action.
@@ -1076,13 +1136,12 @@ export function Shell(): React.ReactElement {
   //     (the dock click's behaviour for a running multi-instance
   //     app, split out so both verbs are reachable) — plus Close.
   function dockMenuItems(app: ShellApp): SevynMenuItem[] {
+    if (app.id === LAUNCHER_APP_ID) {
+      return [{ id: "open", label: "Open Launcher" }];
+    }
+    const pin = pinMenuItem(app);
     if (!running.has(app.id)) {
-      return [
-        {
-          id: "open",
-          label: "Open " + app.name,
-        },
-      ];
+      return [pin, { id: "open", label: "Open " + app.name }];
     }
     const show: SevynMenuItem = {
       id: "show",
@@ -1096,8 +1155,9 @@ export function Shell(): React.ReactElement {
       id: "close",
       label: "Close",
     };
-    if (app.singleInstance) return [show, close];
+    if (app.singleInstance) return [pin, show, close];
     return [
+      pin,
       show,
       {
         id: "new-window",
@@ -1121,13 +1181,22 @@ export function Shell(): React.ReactElement {
       case "close":
         Sevyn.exec("sevyn app close " + app.id);
         break;
+      case "add-to-dock":
+        setDockPinned(app.id, true);
+        break;
+      case "remove-from-dock":
+        setDockPinned(app.id, false);
+        break;
       default:
         break;
     }
   }
 
   function onDockTileContextMenu(appId: string, ev: ContextMenuEvent): void {
-    const app = apps.find((a) => a.id === appId);
+    // Dock tiles first (the Launcher tile is not in `apps`), then
+    // every installed app (a minimized tile's app).
+    const app =
+      dockTiles.find((a) => a.id === appId) ?? apps.find((a) => a.id === appId);
     if (!app) return;
     setControlCenter(false);
     const ok = openContextMenu(
@@ -1141,18 +1210,48 @@ export function Shell(): React.ReactElement {
     if (ok) setContextMenuOpen(true);
   }
 
+  // Launcher app right-click (Kevon, 2027-01-01): every installed
+  // app in the grid (and every app search row) offers Add to
+  // Dock / Remove from Dock, plus Open. Pinning keeps the
+  // launcher open — the tile's check badge updates in place;
+  // Open launches and closes, like a tile tap.
+  function onLauncherAppContextMenu(appId: string, ev: ContextMenuEvent): void {
+    const app = apps.find((a) => a.id === appId);
+    if (!app) return;
+    const ok = openContextMenu(
+      "launcher-app",
+      ev.nativeEvent.x,
+      ev.nativeEvent.y,
+      [pinMenuItem(app), { id: "open", label: "Open " + app.name }],
+      (item) => {
+        if (item === "add-to-dock") setDockPinned(app.id, true);
+        else if (item === "remove-from-dock") setDockPinned(app.id, false);
+        else if (item === "open") {
+          onLaunch(app.id);
+          closeLauncher();
+        }
+      },
+      () => setContextMenuOpen(false),
+    );
+    if (ok) setContextMenuOpen(true);
+  }
+
   // Dock reorder (gap unit 17, audit #20): persist the new order
   // and re-render from the file. A drop back on its own slot is a
   // no-op — nothing is written or logged.
   function onDockReorder(appId: string, toIndex: number): void {
-    const fromIndex = apps.findIndex((a) => a.id === appId);
-    if (fromIndex < 0 || fromIndex === toIndex) return;
-    const next = moveItem(
-      apps.map((a) => a.id),
-      fromIndex,
-      toIndex,
-    );
-    writeOrder(DOCK_ORDER_PATH, next);
+    // toIndex is a dock-tile index (Launcher fixed at 0, so
+    // toIndex >= 1 — Dock clamps it). The persisted order is the
+    // reordered dock apps first, then the remaining installed
+    // apps in their current order, so the launcher grid order
+    // only changes where the dock order did.
+    const tileIds = dockTiles.slice(1).map((a) => a.id);
+    const fromIndex = tileIds.indexOf(appId);
+    const toTileIndex = toIndex - 1;
+    if (fromIndex < 0 || fromIndex === toTileIndex) return;
+    const moved = moveItem(tileIds, fromIndex, toTileIndex);
+    const rest = apps.map((a) => a.id).filter((id) => !moved.includes(id));
+    writeOrder(DOCK_ORDER_PATH, [...moved, ...rest]);
     // The m9-check assertion line: one per reorder.
     Sevyn.log("DOCK reorder " + appId + " to " + toIndex);
     setOrderTick((t) => t + 1);
@@ -1664,7 +1763,7 @@ export function Shell(): React.ReactElement {
       if (action === "back") setControlCenter(false);
       return;
     }
-    if (customSlots.dock || apps.length === 0) return;
+    if (customSlots.dock || dockTiles.length === 0) return;
     const vertical = dockPosition !== "bottom";
     const delta =
       action === (vertical ? "up" : "left")
@@ -1673,7 +1772,7 @@ export function Shell(): React.ReactElement {
           ? 1
           : 0;
     if (delta !== 0) {
-      const current = apps.findIndex((a) => a.id === dockGamepadFocusRef.current);
+      const current = dockTiles.findIndex((a) => a.id === dockGamepadFocusRef.current);
       // First dpad press rings the focused app (or the first tile)
       // without moving — the ring has to appear somewhere visible
       // before it can step.
@@ -1681,22 +1780,22 @@ export function Shell(): React.ReactElement {
         current < 0
           ? Math.max(
               0,
-              apps.findIndex((a) => a.id === focused?.appId),
+              dockTiles.findIndex((a) => a.id === focused?.appId),
             )
-          : moveIndex(current, delta, apps.length);
-      dockGamepadFocusRef.current = apps[next].id;
-      setDockGamepadFocusId(apps[next].id);
+          : moveIndex(current, delta, dockTiles.length);
+      dockGamepadFocusRef.current = dockTiles[next].id;
+      setDockGamepadFocusId(dockTiles[next].id);
       return;
     }
     if (action === "select") {
       const id = dockGamepadFocusRef.current;
-      if (id && apps.some((a) => a.id === id)) {
+      if (id && dockTiles.some((a) => a.id === id)) {
         onLaunch(id);
       } else {
         // A with nothing ringed rings the first tile instead of
         // launching blind.
-        dockGamepadFocusRef.current = apps[0].id;
-        setDockGamepadFocusId(apps[0].id);
+        dockGamepadFocusRef.current = dockTiles[0].id;
+        setDockGamepadFocusId(dockTiles[0].id);
       }
       return;
     }
@@ -2165,7 +2264,7 @@ export function Shell(): React.ReactElement {
           </View>
           {customSlots.dock ? null : (<Dock
             position={dockPosition}
-            apps={apps}
+            apps={dockTiles}
             running={running}
             mode={mode}
             accent={accent}
@@ -2252,6 +2351,8 @@ export function Shell(): React.ReactElement {
               onAction={dispatchSystemAction}
               onClose={closeLauncher}
               initialMode={launcher.mode}
+              pinnedIds={pins}
+              onAppContextMenu={onLauncherAppContextMenu}
               gamepadNavRef={launcherGamepadRef}
             />
           ) : null}

@@ -14,9 +14,11 @@
 // through the next render's cat, the way a relaunch re-reads them.
 //
 // The mock's app list is extended to 13 apps (the 12 stock apps plus
-// the M10 calls app under its working title). At the 1024px mock
+// the M10 calls app under its working title). All 13 are default
+// dock pins, and the permanent Launcher tile sits first
+// (2027-01-01), so the dock shows 14 tiles. At the 1024px mock
 // surface the 88px side margins (AI-launcher clearance,
-// 2026-12-30) shrink 13 tiles to 50px.
+// 2026-12-30) shrink 14 tiles to 45px.
 //
 // Run: node test/shell-e2e-test.js   (from v2/shell, after npm run build)
 //
@@ -1327,34 +1329,36 @@ check("desktop icons: /data/Desktop entries render as tiles", () => {
   );
 });
 
-check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
+check("dock shows Launcher + 13 pinned tiles, no chevrons, as a centered glass pill", () => {
   const last = lastPresent();
   const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
   assert.ok(!texts.includes("‹"), "no left chevron");
   assert.ok(!texts.includes("›"), "no right chevron");
-  // 13 app glyphs: F > B S M P C N = O M S V — count tiles by their
-  // pressable rects instead (the two Ms and two Ss collide).
+  // Launcher tile first, then the 13 pinned app glyphs
+  // F > B S M P C N = O M S V — count tiles by their pressable
+  // rects instead (the two Ms and two Ss collide).
   const hits = tiles(last.ops);
-  assert.equal(hits.length, 13, "13 pressable rects, got " + hits.length);
-  // 13 tiles at the 1024px mock surface shrink to 50px: the 88px
+  assert.equal(hits.length, 14, "14 pressable rects, got " + hits.length);
+  // 14 tiles at the 1024px mock surface shrink to 45px: the 88px
   // side margins reserve room for the AI launcher (2026-12-30).
   assert.ok(
-    hits.every((t) => t.w === 50 && t.h === 50),
-    "all tiles 50x50, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
+    hits.every((t) => t.w === 45 && t.h === 45),
+    "all tiles 45x45, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
   );
-  // Centered pill, not a full-width bar: 842px pill at x91 — 13
-  // tiles at 50px, 14px gaps, 12px pads — so the first tile
-  // starts at x103, the last tile ends at x921, and neighbouring
-  // slots sit 14px apart. The pill's right edge (933 with pad)
-  // stays clear of the AI button's left edge (1024-16-56=952).
-  assert.equal(hits[0].x, 103, "first tile x=103, got " + hits[0].x);
+  // Centered pill, not a full-width bar: 836px pill at x94 — 14
+  // tiles at 45px, 14px gaps, 12px pads — so the first tile
+  // (Launcher) starts at x106, the last tile ends at x918, and
+  // neighbouring slots sit 14px apart. The pill's right edge
+  // (930 with pad) stays clear of the AI button's left edge
+  // (1024-16-56=952).
+  assert.equal(hits[0].x, 106, "first tile x=106, got " + hits[0].x);
   assert.equal(
-    hits[12].x + hits[12].w,
-    921,
-    "last tile right=921, got " + (hits[12].x + hits[12].w),
+    hits[13].x + hits[13].w,
+    918,
+    "last tile right=918, got " + (hits[13].x + hits[13].w),
   );
   assert.ok(
-    hits[12].x + hits[12].w + 12 <= 1024 - 16 - 56 - 16,
+    hits[13].x + hits[13].w + 12 <= 1024 - 16 - 56 - 16,
     "pill clears the AI launcher by 16px",
   );
   assert.equal(hits[1].x - (hits[0].x + hits[0].w), 14, "14px gap between tile slots");
@@ -1374,7 +1378,7 @@ check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
         im.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
         !im.asset.includes("/symbols/"),
     );
-  assert.equal(images.length, 13, "13 icon images, got " + images.length);
+  assert.equal(images.length, 14, "14 icon images, got " + images.length);
   assert.ok(
     images.every((im) => im.asset.endsWith(".png")),
     "icon paths under /usr/share/sevyn/shell/icons/",
@@ -1383,8 +1387,8 @@ check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
 
 check("clicking a dock tile logs LAUNCH and shows Starting…", () => {
   const last = lastPresent();
-  // The first tile is Files (glyph F): the leftmost tile rect.
-  const filesTile = tiles(last.ops)[0];
+  // Launcher is first; Files (glyph F) is the second tile.
+  const filesTile = tiles(last.ops)[1];
   // Click-at-release (gap unit 17): the press alone arms the drag
   // and launches nothing; the release is the click.
   const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
@@ -1929,13 +1933,14 @@ check(
     const last = lastPresent();
     // Files is running (multi-instance) at this point: LAUNCHED in
     // the desktop-icon check and never stopped since.
-    const filesTile = tiles(last.ops)[0];
+    const filesTile = tiles(last.ops)[1];
     const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
     rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
     assert.deepEqual(
       lastOpenMenuCall(),
       {
         items: [
+          { id: "remove-from-dock", label: "Remove from Dock" },
           { id: "show", label: "Show Files" },
           { id: "new-window", label: "Open New Window" },
           { id: "close", label: "Close" },
@@ -1943,7 +1948,7 @@ check(
         x: filesTile.x + 2,
         y: filesTile.y + 2,
       },
-      "running multi-instance tile offers Show + Open New Window + Close",
+      "running multi-instance tile offers Remove + Show + Open New Window + Close",
     );
     assert.ok(
       Sevyn._logs.some((l) => l === "MENU open dock ok"),
@@ -1974,7 +1979,7 @@ check(
 
 check("dock right-click: Show focuses a running multi-instance app", () => {
   const last = lastPresent();
-  const filesTile = tiles(last.ops)[0];
+  const filesTile = tiles(last.ops)[1];
   const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
   rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
   fireMenuPick("show");
@@ -1997,7 +2002,7 @@ check("dock right-click: Show focuses a running multi-instance app", () => {
 
 check("dock right-click: Open New Window launches another instance", () => {
   const last = lastPresent();
-  const filesTile = tiles(last.ops)[0];
+  const filesTile = tiles(last.ops)[1];
   const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
   rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
   fireMenuPick("new-window");
@@ -2017,21 +2022,24 @@ check("dock right-click: Open New Window launches another instance", () => {
 });
 
 check(
-  "dock right-click: a not-running tile offers Open only; choosing it launches",
+  "dock right-click: a not-running tile offers Remove + Open; choosing Open launches",
   () => {
     const last = lastPresent();
     // Tile order follows the mock app list: files, terminal, browser,
-    // settings, music, … — music (index 4) has never launched.
-    const musicTile = tiles(last.ops)[4];
+    // settings, music, … — music (index 5, after Launcher) has never launched.
+    const musicTile = tiles(last.ops)[5];
     rightClickRect(musicTile, musicTile.x + 2, musicTile.y + 2);
     assert.deepEqual(
       lastOpenMenuCall(),
       {
-        items: [{ id: "open", label: "Open Music" }],
+        items: [
+          { id: "remove-from-dock", label: "Remove from Dock" },
+          { id: "open", label: "Open Music" },
+        ],
         x: musicTile.x + 2,
         y: musicTile.y + 2,
       },
-      "not-running tile offers Open only",
+      "not-running tile offers Remove + Open",
     );
     fireMenuPick("open");
     flushSync();
@@ -2050,11 +2058,11 @@ check(
   },
 );
 
-check("dock right-click: a running single-instance tile offers Show only", () => {
+check("dock right-click: a running single-instance tile offers Remove + Show + Close", () => {
   const last = lastPresent();
-  // Settings (index 3) is single-instance: launch it first so it
+  // Settings (index 4, after Launcher) is single-instance: launch it first so it
   // is running, then its menu must offer Show and nothing else.
-  const settingsTile = tiles(last.ops)[3];
+  const settingsTile = tiles(last.ops)[4];
   click(settingsTile);
   assert.ok(
     Sevyn._logs.some((l) => l === "LAUNCH settings"),
@@ -2062,19 +2070,20 @@ check("dock right-click: a running single-instance tile offers Show only", () =>
   );
   Sevyn._handlers.appEvent("EVENT LAUNCHED settings");
   const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH settings").length;
-  const tile = tiles(lastPresent().ops)[3];
+  const tile = tiles(lastPresent().ops)[4];
   rightClickRect(tile, tile.x + 2, tile.y + 2);
   assert.deepEqual(
     lastOpenMenuCall(),
     {
       items: [
+        { id: "remove-from-dock", label: "Remove from Dock" },
         { id: "show", label: "Show Settings" },
         { id: "close", label: "Close" },
       ],
       x: tile.x + 2,
       y: tile.y + 2,
     },
-    "running single-instance tile offers Show + Close",
+    "running single-instance tile offers Remove + Show + Close",
   );
   fireMenuPick("show");
   flushSync();
@@ -2097,13 +2106,14 @@ check("dock right-click: a running single-instance tile offers Show only", () =>
 check("dock right-click: Close stops a running app", () => {
   const last = lastPresent();
   // Files is running (multi-instance) at this point.
-  const filesTile = tiles(last.ops)[0];
+  const filesTile = tiles(last.ops)[1];
   const dotsBefore = runningDots(last.ops).length;
   rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
   assert.deepEqual(
     lastOpenMenuCall(),
     {
       items: [
+        { id: "remove-from-dock", label: "Remove from Dock" },
         { id: "show", label: "Show Files" },
         { id: "new-window", label: "Open New Window" },
         { id: "close", label: "Close" },
@@ -2111,7 +2121,7 @@ check("dock right-click: Close stops a running app", () => {
       x: filesTile.x + 2,
       y: filesTile.y + 2,
     },
-    "running multi-instance tile offers Show + Open New Window + Close",
+    "running multi-instance tile offers Remove + Show + Open New Window + Close",
   );
   fireMenuPick("close");
   flushSync();
@@ -2157,27 +2167,138 @@ check("status push re-renders the tray", () => {
   // Let the microtask queue flush before driving the pointer.
   await new Promise((r) => setTimeout(r, 0));
 
+  // Launcher tile + dock pins (Kevon, 2027-01-01): the first
+  // dock tile opens the all-apps grid — no panel, apps on a
+  // blurred background with a floating Search pill — and
+  // right-clicking a grid app removes/adds its dock pin,
+  // persisted to dock-pins.json. Camera is the probe: never
+  // launched, so removing its pin drops its dock tile (a
+  // running unpinned app would keep one until it stops).
+  await checkAsync(
+    "launcher tile opens blurred no-panel grid; grid right-click removes/adds dock pin",
+    async () => {
+      const launcherTile = tiles(lastPresent().ops)[0];
+      click(launcherTile);
+      await flush();
+      let ops = lastPresent().ops;
+      let texts = launcherTexts(ops);
+      assert.ok(texts.includes("Search apps"), "floating Search pill present");
+      assert.ok(!texts.includes("Grid"), "no mode toggle / panel in the grid");
+      assert.ok(
+        ops.some(
+          (o) => o.type === "backdropBlur" && o.color === "#0b1026b3" && o.w === 1024,
+        ),
+        "full-screen blurred background, no solid panel",
+      );
+      // Every installed app is in the grid, each pinned one
+      // wearing the green check badge (13 default pins).
+      for (const name of ["Files", "Camera", "Calls", "Store"]) {
+        assert.ok(texts.includes(name), name + " in launcher grid");
+      }
+      assert.equal(
+        texts.filter((t) => t === "\u2713").length,
+        13,
+        "13 pinned check badges",
+      );
+      // Right-click Camera: Remove from Dock + Open.
+      const cameraTile = pressableAtText(ops, "Camera");
+      rightClickRect(cameraTile, cameraTile.x + 2, cameraTile.y + 2);
+      assert.deepEqual(
+        lastOpenMenuCall().items,
+        [
+          { id: "remove-from-dock", label: "Remove from Dock" },
+          { id: "open", label: "Open Camera" },
+        ],
+        "grid app menu offers Remove from Dock + Open",
+      );
+      fireMenuPick("remove-from-dock");
+      await flush();
+      assert.ok(
+        Sevyn._logs.some((l) => l === "DOCK unpin camera"),
+        "unpin logged, logs=" + JSON.stringify(Sevyn._logs.slice(-6)),
+      );
+      assert.ok(
+        Sevyn._logs.some((l) => l.includes("dock-pins.json")),
+        "pins file written",
+      );
+      ops = lastPresent().ops;
+      assert.equal(
+        launcherTexts(ops).filter((t) => t === "\u2713").length,
+        12,
+        "check badge gone after remove",
+      );
+      assert.ok(
+        launcherTexts(ops).includes("Search apps"),
+        "launcher stays open after pinning change",
+      );
+      // Right-click Camera again: now Add to Dock; adding
+      // restores the badge and the dock tile.
+      const cameraTile2 = pressableAtText(ops, "Camera");
+      rightClickRect(cameraTile2, cameraTile2.x + 2, cameraTile2.y + 2);
+      assert.deepEqual(
+        lastOpenMenuCall().items,
+        [
+          { id: "add-to-dock", label: "Add to Dock" },
+          { id: "open", label: "Open Camera" },
+        ],
+        "unpinned grid app offers Add to Dock + Open",
+      );
+      fireMenuPick("add-to-dock");
+      await flush();
+      assert.ok(
+        Sevyn._logs.some((l) => l === "DOCK pin camera"),
+        "pin logged",
+      );
+      assert.equal(
+        launcherTexts(lastPresent().ops).filter((t) => t === "\u2713").length,
+        13,
+        "check badge back after add",
+      );
+      // Esc closes the grid; the dock is whole again
+      // (Launcher + 13 pinned).
+      pressEsc();
+      await flush();
+      assert.ok(
+        !launcherTexts(lastPresent().ops).includes("Search apps"),
+        "grid closed on Esc",
+      );
+      assert.equal(tiles(lastPresent().ops).length, 14, "dock whole again");
+      // The Launcher tile itself cannot be removed: its menu
+      // is Open only.
+      const lt = tiles(lastPresent().ops)[0];
+      rightClickRect(lt, lt.x + 2, lt.y + 2);
+      assert.deepEqual(
+        lastOpenMenuCall().items,
+        [{ id: "open", label: "Open Launcher" }],
+        "Launcher tile menu is Open only, never Remove",
+      );
+      fireMenuDismiss();
+      await flush();
+    },
+  );
+
   // Icon drag / dock reorder (gap unit 17, audit #20): dragging a
   // dock tile past its neighbours slides the others aside and drops
   // it into the new slot; the order persists through the order file.
-  // Geometry at the mock surface (13 apps, 50px tiles, 842px pill
-  // at x91 — tile centres 128 + i*64): Files starts at centre 128,
-  // Browser's centre is 256, so a release at x272 lands at index 2
-  // (past Browser's centre). The pointer path uses the hover test's
+  // Geometry at the mock surface (Launcher + 13 pinned apps, 45px
+  // tiles, 836px pill at x94 — tile centres 128.5 + i*59): Files
+  // starts at centre 187.5, Browser's centre is 305.5, so a
+  // release at x322 lands at tile index 3 (past Browser's centre;
+  // Launcher is fixed at index 0). The pointer path uses the hover test's
   // assumed-geometry tile centre y (715.5): the mock stacks the dock
   // below the surface vertically, so the rect y is not the tile's
   // real y — the press dispatches by nodeId, and 715.5 sits inside
   // the dock's commit zone either way.
   await checkAsync(
-    "dock drag: Files dragged past Browser lands at index 2 and persists",
+    "dock drag: Files dragged past Browser lands at index 3 and persists",
     async () => {
       const last = lastPresent();
       assert.deepEqual(
-        tileGlyphs(last.ops).slice(0, 3),
-        ["F", ">", "B"],
-        "row starts files, terminal, browser",
+        tileGlyphs(last.ops).slice(0, 4),
+        ["?", "F", ">", "B"],
+        "row starts launcher, files, terminal, browser",
       );
-      const filesTile = tiles(last.ops)[0];
+      const filesTile = tiles(last.ops)[1];
       const cx = filesTile.x + filesTile.w / 2;
       const tileY = 715.5;
       const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
@@ -2195,19 +2316,19 @@ check("status push re-renders the tray", () => {
         nodeId: filesTile.nodeId,
       });
       moveTo(cx + 2, tileY);
-      assert.equal(tiles(lastPresent().ops).length, 13, "no drag under the threshold");
+      assert.equal(tiles(lastPresent().ops).length, 14, "no drag under the threshold");
       // Past Browser's centre: the tile lifts and the others slide —
       // the second move sees the armed drag and slots it at 2. The
       // drag visual renders synchronously in the move handler,
       // throttled to one commit per ~16ms, so the first move already
       // committed the lifted tile (the flush below is a no-op wait
       // kept for the mock's async cadence).
-      moveTo(272, tileY);
-      moveTo(272, tileY);
+      moveTo(322, tileY);
+      moveTo(322, tileY);
       await flush();
       assert.equal(
         tiles(lastPresent().ops).length,
-        12,
+        13,
         "dragged tile lifts out of the row",
       );
       // The dragged tile floats at the pointer: the mock lays text out
@@ -2217,7 +2338,7 @@ check("status push re-renders the tray", () => {
         (o) =>
           o.type === "text" &&
           o.text === "F" &&
-          Math.abs(o.x - (272 - filesTile.w / 2)) < 3 &&
+          Math.abs(o.x - (322 - filesTile.w / 2)) < 3 &&
           Math.abs(o.y - filesTile.y) < 40,
       );
       assert.ok(floating, "dragged tile floats at the pointer");
@@ -2228,15 +2349,15 @@ check("status push re-renders the tray", () => {
       );
       // Release commits: the log line, the persisted file, and the
       // re-rendered row all agree on [terminal, browser, files, ...].
-      release(filesTile, 272, tileY);
+      release(filesTile, 322, tileY);
       assert.equal(
         Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
         reordersBefore + 1,
         "one reorder logged",
       );
       assert.ok(
-        Sevyn._logs.some((l) => l === "DOCK reorder files to 2"),
-        "reorder files to 2 logged",
+        Sevyn._logs.some((l) => l === "DOCK reorder files to 3"),
+        "reorder files to 3 logged",
       );
       const expectedOrder = [
         "terminal",
@@ -2262,9 +2383,9 @@ check("status push re-renders the tray", () => {
         "order file written, logs=" + JSON.stringify(Sevyn._logs),
       );
       assert.deepEqual(
-        tileGlyphs(lastPresent().ops).slice(0, 3),
-        [">", "B", "F"],
-        "row re-rendered from the persisted order",
+        tileGlyphs(lastPresent().ops).slice(0, 4),
+        ["?", ">", "B", "F"],
+        "row re-rendered from the persisted order, Launcher still first",
       );
     },
   );
@@ -2529,14 +2650,14 @@ check("status push re-renders the tray", () => {
   });
 
   // A dock tile dropped outside the dock cancels: no log, no write,
-  // the row unchanged. Files is at index 2 after the reorder above.
+  // the row unchanged. Files is at index 3 after the reorder above.
   await checkAsync(
     "dock drag: dropping outside the dock cancels, order unchanged",
     async () => {
       const last = lastPresent();
       const glyphsBefore = tileGlyphs(last.ops);
       const filesIdx = glyphsBefore.indexOf("F");
-      assert.equal(filesIdx, 2, "Files sits at index 2");
+      assert.equal(filesIdx, 3, "Files sits at index 3");
       const filesTile = tiles(last.ops)[filesIdx];
       const cx = filesTile.x + filesTile.w / 2;
       const tileY = 715.5;
@@ -2563,7 +2684,7 @@ check("status push re-renders the tray", () => {
       // committed the lifted tile (the flush below is a no-op wait
       // kept for the mock's async cadence).
       await flush();
-      assert.equal(tiles(lastPresent().ops).length, 12, "tile lifts mid-drag");
+      assert.equal(tiles(lastPresent().ops).length, 13, "tile lifts mid-drag");
       release(filesTile, 500, 300);
       assert.equal(
         Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,

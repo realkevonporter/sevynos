@@ -1100,6 +1100,8 @@ jobs:
         run: npm ci --prefix v2/shell --no-audit --no-fund
       - name: Run the dock geometry test (88px margin at 33/40 tiles)
         run: node v2/shell/test/dock-geometry-test.js
+      - name: Run the dock pins test (Launcher tile + Add/Remove from Dock)
+        run: node v2/shell/test/dock-pins-test.js
       - name: Run the Tokrah pristine bundle signing test
         run: python3 v2/tokrah/test-make-tokrah-bundle.py
 

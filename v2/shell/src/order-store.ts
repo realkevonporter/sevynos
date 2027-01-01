@@ -20,6 +20,10 @@ export { applyOrder, moveItem };
 
 export const ORDER_DIR = "/data/.sevyn";
 export const DOCK_ORDER_PATH = ORDER_DIR + "/dock-order.json";
+// Dock pins (dock-pins.ts): same JSON-array-of-ids shape, same
+// read/write helpers. Absent file = default pins; a written
+// file (even "[]") is the user's truth.
+export const DOCK_PINS_PATH = ORDER_DIR + "/dock-pins.json";
 export const DESKTOP_ORDER_PATH = ORDER_DIR + "/desktop-order.json";
 
 // Double-quote one CLI argument (the host's tokenizer strips the
