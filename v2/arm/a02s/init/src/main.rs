@@ -97,43 +97,107 @@ fn paint_magenta() {
         }
     }
 }
-fn display_test() -> String {
+fn fb_ready() -> bool { unsafe { FB.is_some() } }
+/// Stock kernel has no CONFIG_DEVTMPFS, so fb0 node must be created
+/// manually - with the major:minor sysfs actually reports, not an
+/// assumed 29:0. MDSS/DSI probe may also register fb0 late, so this
+/// is called on every poll attempt.
+fn ensure_fb_nodes() {
+    let Ok(dev) = fs::read_to_string("/sys/class/graphics/fb0/dev") else { return };
+    let mut it = dev.trim().split(':');
+    let (Some(Ok(major)), Some(Ok(minor))) =
+        (it.next().map(|s| s.parse::<u32>()), it.next().map(|s| s.parse::<u32>()))
+        else { return };
+    use std::os::unix::fs::MetadataExt;
+    let want = (((major & 0xfff) as u64) << 8) | ((minor & 0xff) as u64)
+        | (((minor & !0xff) as u64) << 12) | (((major & !0xfff) as u64) << 32);
+    for p in ["/dev/fb0", "/dev/graphics/fb0"] {
+        match fs::metadata(p) {
+            Ok(m) if m.rdev() == want => {}
+            Ok(_) => { let _ = fs::remove_file(p); mknod(p, major, minor); }
+            Err(_) => { mknod(p, major, minor); }
+        }
+    }
+}
+fn paint_pattern(ptr: *mut u8, len: usize, stride: usize, w: usize, h: usize, bpp: usize) {
+    let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    for y in 0..h {
+        for x in 0..w {
+            let (mut r, mut g, mut b) = (10u8, (40 + 160 * y / h) as u8,
+                                         (90 + 120 * (h - y) / h) as u8);
+            if y < h / 8 {
+                let bars = [(255,255,255),(255,255,0),(0,255,255),(0,255,0),
+                            (255,0,255),(255,0,0),(0,0,255)];
+                let (br, bg, bb) = bars[(x * 7 / w).min(6)];
+                r = br; g = bg; b = bb;
+            }
+            if x < 8 || y < 8 || x + 8 >= w || y + 8 >= h { r = 255; g = 255; b = 255; }
+            let o = y * stride + x * (bpp / 8);
+            if o + 3 < len { px[o] = b; px[o + 1] = g; px[o + 2] = r; px[o + 3] = 255; }
+        }
+    }
+}
+fn display_try() -> Result<String, String> {
+    ensure_fb_nodes();
+    let mut last = "no framebuffer device".to_string();
     for path in ["/dev/graphics/fb0", "/dev/fb0"] {
-        let Ok(fb) = OpenOptions::new().read(true).write(true).open(path) else { continue };
+        let fb = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => f,
+            Err(e) => { last = format!("{path}: open errno {:?}", e.raw_os_error()); continue; }
+        };
         let mut vinfo = [0u32; 40];
         if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
-            return format!("{path}: FBIOGET_VSCREENINFO failed");
+            last = format!("{path}: FBIOGET_VSCREENINFO failed"); continue;
         }
         let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
-        if w == 0 || h == 0 || bpp < 24 { return format!("{path}: bad vinfo {w}x{h}@{bpp}"); }
-        let stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
-        let len = stride * vinfo[3].max(vinfo[1]) as usize;
+        if w == 0 || h == 0 || bpp < 24 { last = format!("{path}: bad vinfo {w}x{h}@{bpp}"); continue; }
+        // FBIOGET_FSCREENINFO: smem_len u32 @24, line_length u32 @48
+        // (aarch64 fb_fix_screeninfo). Trust them only if sane.
+        let mut finfo = [0u8; 88];
+        let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
+        let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
+        if sys::ioctl(fb.as_raw_fd(), 0x4602, finfo.as_mut_ptr() as i64) == 0 {
+            let smem_len = u32::from_le_bytes(finfo[24..28].try_into().unwrap()) as usize;
+            let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
+            if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
+            if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
+            log(&format!("finfo smem_len {smem_len} line_length {line_len} -> stride {stride} len {len}"));
+        } else { log("FBIOGET_FSCREENINFO failed, vinfo stride/len"); }
         let ptr = sys::mmap(len, fb.as_raw_fd());
-        if ptr.is_null() { return format!("{path}: mmap {len} failed"); }
-        let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-        for y in 0..h {
-            for x in 0..w {
-                let (mut r, mut g, mut b) = (10u8, (40 + 160 * y / h) as u8,
-                                             (90 + 120 * (h - y) / h) as u8);
-                if y < h / 8 {
-                    let bars = [(255,255,255),(255,255,0),(0,255,255),(0,255,0),
-                                (255,0,255),(255,0,0),(0,0,255)];
-                    let (br, bg, bb) = bars[(x * 7 / w).min(6)];
-                    r = br; g = bg; b = bb;
-                }
-                if x < 8 || y < 8 || x + 8 >= w || y + 8 >= h { r = 255; g = 255; b = 255; }
-                let o = y * stride + x * (bpp / 8);
-                if o + 3 < len { px[o] = b; px[o + 1] = g; px[o + 2] = r; px[o + 3] = 255; }
-            }
-        }
+        if ptr.is_null() { last = format!("{path}: mmap {len} failed"); continue; }
+        paint_pattern(ptr, len, stride, w, h, bpp);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Commit + unblank: paint may sit in fb memory while the panel
+        // stays blanked (continuous-splash handoff). No FBIOPUT.
+        vinfo[4] = 0; vinfo[5] = 0; // xoffset, yoffset
+        let pan = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
+        log(&format!("FBIOPAN_DISPLAY -> {pan}"));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let blank = sys::ioctl(fb.as_raw_fd(), 0x4611, 0); // FB_BLANK_UNBLANK
+        log(&format!("FBIOBLANK unblank -> {blank}"));
+        paint_pattern(ptr, len, stride, w, h, bpp);
         // Keep fd+mmap alive forever: last MDSS release blanks panel.
-        // No FBIOPUT_VSCREENINFO (identical vinfo can still reset MDSS).
         unsafe { FB = Some((ptr as usize, len, stride, w, h, bpp)); }
         std::mem::forget(fb);
-        return format!("{path}: painted {w}x{h}@{bpp}bpp stride {stride}");
+        return Ok(format!("{path}: painted {w}x{h}@{bpp}bpp stride {stride} pan {pan} unblank {blank}"));
     }
-    "no framebuffer device (/dev/graphics/fb0, /dev/fb0)".into()
+    Err(last)
 }
+/// Poll for fb0 up to `secs`: MDSS probe can register it after init
+/// starts; m2c tried once, early, and stage() no-oped forever.
+fn display_test_poll(secs: u64) -> String {
+    if fb_ready() { return "already painted".into(); }
+    let mut last = String::new();
+    for _ in 0..(secs * 2).max(1) {
+        match display_try() {
+            Ok(s) => return s,
+            Err(e) => last = e,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    format!("no framebuffer after {secs}s poll: {last}")
+}
+fn display_test() -> String { display_test_poll(5) }
 
 fn usb_gadget() {
     let gadget = "/sys/kernel/config/usb_gadget/sevyn";
@@ -237,7 +301,7 @@ fn mknod(path: &str, major: u32, minor: u32) -> bool {
     { let _ = (path, major, minor); false }
 }
 fn run() {
-    log("SevynOS A02s init - m2c: devtmpfs, paint-first, stage bars");
+    log("SevynOS A02s init - m2d: fb poll/sysfs, fscreeninfo, pan/unblank, heartbeat retry");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     // devtmpfs is the proven m2 path (fb0 existed, paint seen). m2b
@@ -248,14 +312,15 @@ fn run() {
         mount("tmpfs", "/dev", "tmpfs");
     }
     let _ = fs::create_dir_all("/dev/graphics");
-    for (p, a, b) in [("/dev/console",5,1),("/dev/null",1,3),("/dev/kmsg",1,11),
-                      ("/dev/fb0",29,0),("/dev/graphics/fb0",29,0)] {
+    // fb0 nodes are created by ensure_fb_nodes() from sysfs
+    // major:minor during the display poll, not assumed 29:0 here.
+    for (p, a, b) in [("/dev/console",5,1),("/dev/null",1,3),("/dev/kmsg",1,11)] {
         if !std::path::Path::new(p).exists() && !mknod(p, a, b) {
             log(&format!("mknod {p} FAILED"));
         }
     }
     // Paint FIRST, before configfs/USB: stage bars must discriminate.
-    log(&format!("display: {}", display_test()));
+    log(&format!("display: {}", display_test_poll(30)));
     stage(1); // mounts+paint done
     mount("configfs", "/sys/kernel/config", "configfs");
     if let Ok(c) = fs::read_to_string("/proc/cmdline") { log(&format!("cmdline: {}", c.trim())); }
@@ -279,7 +344,13 @@ fn run() {
         if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/ttyGS0") {
             shell(&mut tty);
         }
-        log("alive (heartbeat) - SevynOS A02s bootfix");
+        if !fb_ready() {
+            // Late MDSS registration: keep retrying display in the
+            // heartbeat so a late fb0 still paints + shows bar 1.
+            log(&format!("display retry: {}", display_test_poll(2)));
+            if fb_ready() { stage(1); }
+        }
+        log("alive (heartbeat) - SevynOS A02s m2d");
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
 }
