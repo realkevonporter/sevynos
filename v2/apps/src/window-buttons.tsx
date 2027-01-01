@@ -90,8 +90,10 @@ function trafficLight(
   );
 }
 
-// Traffic-light close / minimize / maximize(-restore) for a
-// headerless window, at the complete right of the app's toolbar. Dimmed
+// Traffic-light minimize / maximize(-restore) / close for a
+// headerless window, at the complete right of the app's toolbar,
+// ordered yellow, green, red (Kevon 2027-01-01) so close sits at
+// the far edge. Dimmed
 // to gray while the window is inactive (macOS behavior). The
 // green button restores a maximized window and exits
 // fullscreen; otherwise it maximizes. Every verb is the real
@@ -123,13 +125,6 @@ export function WindowButtons() {
       }}
     >
       {trafficLight(
-        "Close window",
-        "×",
-        "#ff5f57",
-        active,
-        run("close", () => Sevyn.closeApp()),
-      )}
-      {trafficLight(
         "Minimize window",
         "−",
         "#febc2e",
@@ -148,6 +143,13 @@ export function WindowButtons() {
               ? Sevyn.unmaximizeApp()
               : Sevyn.maximizeApp(),
         ),
+      )}
+      {trafficLight(
+        "Close window",
+        "×",
+        "#ff5f57",
+        active,
+        run("close", () => Sevyn.closeApp()),
         true,
       )}
     </View>

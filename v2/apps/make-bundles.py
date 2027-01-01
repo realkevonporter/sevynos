@@ -597,8 +597,9 @@ def main():
             # it; republishing stamps catalog == 2.2.0/18.
             # Build 19: window actions at the complete right of
             # the Falcon toolbar (Kevon 2027-01-01).
+            # Build 20: lights ordered yellow, green, red.
             "version": "2.2.0",
-            "build": 19,
+            "build": 20,
             "singleInstance": True,
             "window": {"header": False},
         }
