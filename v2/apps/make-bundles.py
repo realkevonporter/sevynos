@@ -598,8 +598,11 @@ def main():
             # Build 19: window actions at the complete right of
             # the Falcon toolbar (Kevon 2027-01-01).
             # Build 20: lights ordered yellow, green, red.
+            # Build 21: lights match the compositor header
+            # (geometry glyphs, 28px hit rects) and green
+            # restores — the window-state store is fed again.
             "version": "2.2.0",
-            "build": 20,
+            "build": 21,
             "singleInstance": True,
             "window": {"header": False},
         }

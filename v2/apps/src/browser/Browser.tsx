@@ -2108,7 +2108,7 @@ export function Browser(): React.ReactElement {
             }}
           >
             {/* Balance the traffic lights so the name centers. */}
-            <View style={{ width: 64 }} />
+            <View style={{ width: 84 }} />
             <Text
               style={{
                 flex: 1,

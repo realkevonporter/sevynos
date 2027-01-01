@@ -15,7 +15,7 @@
 // window is inactive, Installer to dim its header.
 
 import * as React from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, View } from "react-native";
 // Bare "sevyn-renderer", not a relative path into v2/rn: this
 // module is shared by the esbuild stock apps (Files/Installer)
 // and the Fabric/Metro browser bundle, whose watchFolders cover
@@ -53,39 +53,122 @@ export function startWindowDrag(): void {
   } catch {}
 }
 
-function trafficLight(
-  label: string,
-  glyph: string,
-  color: string,
-  active: boolean,
-  onPress: () => void,
-  last = false,
-) {
+// One traffic light, drawn exactly as the Genesis compositor
+// frame draws its header buttons (frame.rs): a 12px circle
+// centered in a 28px hit rect (the rects are the hit targets,
+// 28px pitch), macOS colors, gray #d6d6d6 while inactive, a
+// subtle dark rim, hover darkens 12% and pressed 25%. The
+// glyphs are the frame's geometry in a 7px box with a 1.5px
+// stroke at black 55% — a horizontal bar for minimize, a
+// hollow square for maximize/restore, two diagonal bars for
+// close — not text glyphs (Kevon 2027-01-01: the headerless
+// lights had different icons from the window header actions,
+// and green showed +/− where the header shows the square).
+// The frame shows glyphs on hover only; these stay visible
+// because Fabric Pressable hover delivery is unproven on the
+// GF65, and an icon that never appears is worse than one that
+// always does. Hover/press darkening still applies when the
+// events arrive.
+type LightKind = "minimize" | "maximize" | "close";
+
+function LightGlyph({ kind }: { kind: LightKind }) {
+  const color = "rgba(0,0,0,0.55)";
+  if (kind === "minimize") {
+    return <View style={{ width: 7, height: 1.5, backgroundColor: color }} />;
+  }
+  if (kind === "maximize") {
+    return (
+      <View
+        style={{
+          width: 7,
+          height: 7,
+          borderWidth: 1.5,
+          borderColor: color,
+          backgroundColor: "transparent",
+        }}
+      />
+    );
+  }
+  return (
+    <View style={{ width: 7, height: 7 }}>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 2.75,
+          width: 7,
+          height: 1.5,
+          backgroundColor: color,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 2.75,
+          width: 7,
+          height: 1.5,
+          backgroundColor: color,
+          transform: [{ rotate: "-45deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
+function TrafficLight(props: {
+  label: string;
+  kind: LightKind;
+  color: string;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const [hovered, setHovered] = React.useState(false);
+  const [pressed, setPressed] = React.useState(false);
+  const darken = pressed ? 0.25 : hovered ? 0.12 : 0;
   return (
     <Pressable
-      key={label}
-      accessibilityLabel={label}
-      onPress={onPress}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
       style={{
-        width: 12,
-        height: 12,
-        borderRadius: 6,
-        marginRight: last ? 0 : 8,
+        width: 28,
+        height: 28,
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: active ? color : "#c8c8cc",
       }}
     >
-      <Text
+      <View
         style={{
-          fontSize: 8,
-          lineHeight: 10,
-          fontWeight: "700",
-          color: active ? "rgba(0,0,0,0.55)" : "rgba(0,0,0,0.35)",
+          width: 12,
+          height: 12,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: "rgba(0,0,0,0.15)",
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: props.active ? props.color : "#d6d6d6",
         }}
       >
-        {glyph}
-      </Text>
+        {darken > 0 ? (
+          <View
+            style={{
+              position: "absolute",
+              left: -1,
+              top: -1,
+              width: 12,
+              height: 12,
+              borderRadius: 6,
+              backgroundColor: `rgba(0,0,0,${darken})`,
+            }}
+          />
+        ) : null}
+        <LightGlyph kind={props.kind} />
+      </View>
     </Pressable>
   );
 }
@@ -120,38 +203,35 @@ export function WindowButtons() {
       style={{
         flexDirection: "row",
         alignItems: "center",
-        paddingLeft: 10,
-        paddingRight: 2,
       }}
     >
-      {trafficLight(
-        "Minimize window",
-        "−",
-        "#febc2e",
-        active,
-        run("minimize", () => Sevyn.minimizeApp()),
-      )}
-      {trafficLight(
-        expanded ? "Restore window" : "Maximize window",
-        expanded ? "−" : "+",
-        "#28c840",
-        active,
-        run(expanded ? "restore" : "maximize", () =>
+      <TrafficLight
+        label="Minimize window"
+        kind="minimize"
+        color="#febc2e"
+        active={active}
+        onPress={run("minimize", () => Sevyn.minimizeApp())}
+      />
+      <TrafficLight
+        label={expanded ? "Restore window" : "Maximize window"}
+        kind="maximize"
+        color="#28c840"
+        active={active}
+        onPress={run(expanded ? "restore" : "maximize", () =>
           snap.fullscreen
             ? Sevyn.unfullscreenApp()
             : snap.maximized
               ? Sevyn.unmaximizeApp()
               : Sevyn.maximizeApp(),
-        ),
-      )}
-      {trafficLight(
-        "Close window",
-        "×",
-        "#ff5f57",
-        active,
-        run("close", () => Sevyn.closeApp()),
-        true,
-      )}
+        )}
+      />
+      <TrafficLight
+        label="Close window"
+        kind="close"
+        color="#ff5f57"
+        active={active}
+        onPress={run("close", () => Sevyn.closeApp())}
+      />
     </View>
   );
 }

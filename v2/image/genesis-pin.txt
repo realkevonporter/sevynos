@@ -14,10 +14,12 @@
 #
 # Bumped 2027-01-01 to 482254f5 (xdg-decoration client-side mode:
 # window-header opt-out, Genesis #98).
+# Bumped 2027-01-01 to d60cdf48 (client xdg set_minimized handled:
+# headerless yellow light, Genesis #99).
 #
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
 # Tree digest v2 (2026-12-16): sha256 over symlink targets, the
 # executable-file list, and per-file sha256sums (NUL-safe paths),
 # run in the extracted tree root — see fetch-genesis.sh. v1 hashed
 # contents only, so a repack stripping +x would have passed.
-482254f581670a481b729c80090725cdbf3cdfc6 e4fd209dfde13485f05d22e9cf29a478404511c723a791539fa34b83870f39fd
+d60cdf485b01a39abd7eb4f13ef57d27707a239b 9d9c70e84f81f0029f028296d139eef9c21d1e570bc7c0e8808b4ff35ea8f6ec
