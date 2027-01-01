@@ -311,14 +311,13 @@ fn mknod(path: &str, major: u32, minor: u32) -> bool {
     { let _ = (path, major, minor); false }
 }
 fn run() {
-    // m2g BISECT: m2f cleared mounts+mknod+fb open (Download Mode
-    // again). Now add ONLY fb mmap + white write - no pan, no
-    // unblank, no USB - hold 10s, reboot to Download Mode.
-    // White screen then Download Mode = mmap/write innocent AND
-    // panel commits without pan/unblank. Black then Download
-    // Mode = write innocent, panel needs pan/unblank (next).
-    // Loop/poweroff = mmap/write kills PID1 or wedges kernel.
-    log("SevynOS A02s init - m2g bisect: mmap+white write, reboot download");
+    // m2h BISECT: m2g black then Download Mode = mmap+white write
+    // innocent, panel never committed. Add ONLY FBIOPAN_DISPLAY +
+    // FBIOBLANK unblank + repaint - no USB - hold 10s, reboot
+    // Download. White then Download = pan/unblank was missing
+    // commit. Black then Download = panel needs more (brightness/
+    // vendor init). Loop/poweroff = pan/unblank ioctl killer.
+    log("SevynOS A02s init - m2h bisect: white+pan+unblank, reboot download");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
     if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
@@ -337,14 +336,14 @@ fn run() {
         for path in ["/dev/graphics/fb0", "/dev/fb0"] {
             let fb = match OpenOptions::new().read(true).write(true).open(path) {
                 Ok(f) => f,
-                Err(e) => { log(&format!("m2g: {path} open errno {:?}", e.raw_os_error())); continue; }
+                Err(e) => { log(&format!("m2h: {path} open errno {:?}", e.raw_os_error())); continue; }
             };
             let mut vinfo = [0u32; 40];
             if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
-                log(&format!("m2g: {path} VSCREENINFO failed")); continue;
+                log(&format!("m2h: {path} VSCREENINFO failed")); continue;
             }
             let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
-            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2g: bad vinfo {w}x{h}@{bpp}")); continue; }
+            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2h: bad vinfo {w}x{h}@{bpp}")); continue; }
             let mut finfo = [0u8; 88];
             let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
             let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
@@ -353,17 +352,28 @@ fn run() {
                 let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
                 if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
                 if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
-                log(&format!("m2g: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
+                log(&format!("m2h: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
             }
             let ptr = sys::mmap(len, fb.as_raw_fd());
-            if ptr.is_null() { log(&format!("m2g: mmap {len} failed")); continue; }
-            log(&format!("m2g: mmap ok {w}x{h}@{bpp}, writing white"));
+            if ptr.is_null() { log(&format!("m2h: mmap {len} failed")); continue; }
+            log(&format!("m2h: mmap ok {w}x{h}@{bpp}, writing white"));
             let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
             for y in 0..h { for x in 0..w {
                 let o = y * stride + x * (bpp / 8);
                 if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
             }}
-            log("m2g: white written, hold 10s (no pan/unblank)");
+            log("m2h: white written, pan");
+            vinfo[4] = 0; vinfo[5] = 0;
+            let pan = sys::ioctl(fb.as_raw_fd(), 0x4606, vinfo.as_mut_ptr() as i64);
+            log(&format!("m2h: FBIOPAN_DISPLAY -> {pan}"));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let blank = sys::ioctl(fb.as_raw_fd(), 0x4611, 0);
+            log(&format!("m2h: FBIOBLANK unblank -> {blank}, repaint white"));
+            for y in 0..h { for x in 0..w {
+                let o = y * stride + x * (bpp / 8);
+                if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
+            }}
+            log("m2h: repainted, hold 10s");
             std::mem::forget(fb);
             painted = true;
             break;
@@ -371,7 +381,7 @@ fn run() {
         if painted { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    log(&format!("m2g: painted={painted}, sleep 10, reboot download"));
+    log(&format!("m2h: painted={painted}, sleep 10, reboot download"));
     std::thread::sleep(std::time::Duration::from_secs(10));
     sys::reboot_download();
 }
