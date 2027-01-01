@@ -311,18 +311,16 @@ fn mknod(path: &str, major: u32, minor: u32) -> bool {
     { let _ = (path, major, minor); false }
 }
 fn run() {
-    // m2f BISECT: m2e proved init runs (Download Mode ~20s after
-    // logo). Now add back ONLY mounts + mknod + fb open - no fb
-    // write/mmap/pan/unblank, no USB - then reboot to Download
-    // Mode. Lands in Download Mode = mounts/mknod/fb-open are
-    // innocent, fault is in write/pan/USB (bisect next). Loop /
-    // poweroff instead = one of these three steps kills PID1 or
-    // wedges the kernel.
-    log("SevynOS A02s init - m2f bisect: mounts+mknod+fb open, reboot download");
+    // m2g BISECT: m2f cleared mounts+mknod+fb open (Download Mode
+    // again). Now add ONLY fb mmap + white write - no pan, no
+    // unblank, no USB - hold 10s, reboot to Download Mode.
+    // White screen then Download Mode = mmap/write innocent AND
+    // panel commits without pan/unblank. Black then Download
+    // Mode = write innocent, panel needs pan/unblank (next).
+    // Loop/poweroff = mmap/write kills PID1 or wedges kernel.
+    log("SevynOS A02s init - m2g bisect: mmap+white write, reboot download");
     mount("proc", "/proc", "proc");
     mount("sysfs", "/sys", "sysfs");
-    // Stock kernel has no CONFIG_DEVTMPFS, so this fails and we
-    // fall back to tmpfs + manual nodes (the real m2c/m2d path).
     if !sys::mount("devtmpfs", "/dev", "devtmpfs") {
         log("devtmpfs mount FAILED, tmpfs + manual nodes");
         mount("tmpfs", "/dev", "tmpfs");
@@ -333,28 +331,47 @@ fn run() {
             log(&format!("mknod {p} FAILED"));
         }
     }
-    log("m2f: mounts+mknod done, opening fb0 (poll 10s, open only)");
-    // Poll: MDSS may register fb0 late. Open only - no ioctl,
-    // no mmap, no write. ensure_fb_nodes creates nodes from the
-    // sysfs major:minor each attempt.
-    let mut opened = false;
+    let mut painted = false;
     for _ in 0..20 {
         ensure_fb_nodes();
         for path in ["/dev/graphics/fb0", "/dev/fb0"] {
-            match OpenOptions::new().read(true).write(true).open(path) {
-                Ok(fb) => {
-                    log(&format!("m2f: fb open OK {path}"));
-                    drop(fb);
-                    opened = true;
-                    break;
-                }
-                Err(e) => log(&format!("m2f: {path} open errno {:?}", e.raw_os_error())),
+            let fb = match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(f) => f,
+                Err(e) => { log(&format!("m2g: {path} open errno {:?}", e.raw_os_error())); continue; }
+            };
+            let mut vinfo = [0u32; 40];
+            if sys::ioctl(fb.as_raw_fd(), 0x4600, vinfo.as_mut_ptr() as i64) != 0 {
+                log(&format!("m2g: {path} VSCREENINFO failed")); continue;
             }
+            let (w, h, bpp) = (vinfo[0] as usize, vinfo[1] as usize, vinfo[6] as usize);
+            if w == 0 || h == 0 || bpp < 24 { log(&format!("m2g: bad vinfo {w}x{h}@{bpp}")); continue; }
+            let mut finfo = [0u8; 88];
+            let mut stride = vinfo[2].max(vinfo[0]) as usize * (bpp / 8);
+            let mut len = stride * vinfo[3].max(vinfo[1]) as usize;
+            if sys::ioctl(fb.as_raw_fd(), 0x4602, finfo.as_mut_ptr() as i64) == 0 {
+                let smem_len = u32::from_le_bytes(finfo[24..28].try_into().unwrap()) as usize;
+                let line_len = u32::from_le_bytes(finfo[48..52].try_into().unwrap()) as usize;
+                if line_len >= w * (bpp / 8) && line_len <= w * 8 { stride = line_len; }
+                if smem_len >= stride * h && smem_len <= stride * h * 4 { len = smem_len; }
+                log(&format!("m2g: finfo smem {smem_len} line {line_len} stride {stride} len {len}"));
+            }
+            let ptr = sys::mmap(len, fb.as_raw_fd());
+            if ptr.is_null() { log(&format!("m2g: mmap {len} failed")); continue; }
+            log(&format!("m2g: mmap ok {w}x{h}@{bpp}, writing white"));
+            let px = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            for y in 0..h { for x in 0..w {
+                let o = y * stride + x * (bpp / 8);
+                if o + 3 < len { px[o]=255; px[o+1]=255; px[o+2]=255; px[o+3]=255; }
+            }}
+            log("m2g: white written, hold 10s (no pan/unblank)");
+            std::mem::forget(fb);
+            painted = true;
+            break;
         }
-        if opened { break; }
+        if painted { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    log(&format!("m2f: fb opened={opened}, sleep 10, reboot download"));
+    log(&format!("m2g: painted={painted}, sleep 10, reboot download"));
     std::thread::sleep(std::time::Duration::from_secs(10));
     sys::reboot_download();
 }
