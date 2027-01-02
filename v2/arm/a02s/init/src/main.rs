@@ -10,25 +10,34 @@ use std::os::unix::io::AsRawFd;
 
 /// Unique build ID: emitted first in the log and in every gadget
 /// dump header, so a collected log proves THIS image booted.
-const BUILD_ID: &str = "m2o-20270102-usb-bisect";
+const BUILD_ID: &str = "m2p-20270102-usb-state";
 /// Deadman deadline: reboot to Download Mode this many seconds
 /// after init starts, no matter what the main thread is doing.
 /// m2l's reboot depended on the main thread surviving its panel
 /// work; a hang there left the phone dark past its 600s hold
 /// (2027-01-01). The deadman thread takes no locks and does no
 /// allocation after spawn.
-const DEADMAN_SECS: u64 = 400;
-/// USB outcome, timing-encoded in the reboot-to-Download delay
-/// (m2o proved the deadman timing channel on device 2027-01-01,
-/// splash stuck, no ttyACM ever): 1 = gadget never bound,
-/// 2 = bound but UDC not attached, 3 = attached/configured.
-/// Main reboots at 180/240/300s by outcome; deadman at 420s.
-static USB_OUTCOME: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+const DEADMAN_SECS: u64 = 690;
+/// USB session state bits, timing-encoded in the
+/// reboot-to-Download delay. m2o on device (2027-01-02):
+/// splash stayed up (display work blanked m2n, USB writes are
+/// safe), Download back 270s after timing started mid-hold,
+/// excluding never-bound; most likely bound-but-not-attached,
+/// no log collected. m2p applies every role write up front,
+/// binds once with soft-connect cycles, then polls the session
+/// state and encodes what it saw: reboot at 225 + bits*25s
+/// (225..600s), panic 650s, deadman 690s.
+///   bit0 (1): VBUS seen (extcon USB/VBUS=1 or usb power
+///             supply online)
+///   bit1 (2): configfs gadget bound to a UDC
+///   bit2 (4): UDC attached/configured (host enumerated us)
+///   bit3 (8): legacy android gadget CONNECTED/CONFIGURED
+static STATE_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static PANICKED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-fn set_outcome(v: u64) {
-    USB_OUTCOME.fetch_max(v, std::sync::atomic::Ordering::SeqCst);
+fn set_bit(bit: u64) {
+    STATE_BITS.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
 }
 fn deadman() {
     std::thread::spawn(|| {
@@ -249,7 +258,7 @@ fn usb_gadget() {
     stage(3);
     let w = |p: &str, v: &str| {
         if let Err(e) = fs::write(p, v) {
-            log(&format!("m2o: configfs write {p} errno {:?} {e}", e.raw_os_error()));
+            log(&format!("m2p: configfs write {p} errno {:?} {e}", e.raw_os_error()));
         }
     };
     w(&format!("{gadget}/idVendor"), "0x04e8");
@@ -364,9 +373,9 @@ fn set_brightness(tag: &str) {
                     .unwrap_or_else(|_| "?".into());
                 match fs::write(dir.join("brightness"), max.to_string()) {
                     Ok(()) => { wrote += 1;
-                        log(&format!("m2o {tag}: {base}/{name} brightness {} -> {max}",
+                        log(&format!("m2p {tag}: {base}/{name} brightness {} -> {max}",
                                      cur.trim())); }
-                    Err(err) => log(&format!("m2o {tag}: {base}/{name} write {max} FAILED {err}")),
+                    Err(err) => log(&format!("m2p {tag}: {base}/{name} write {max} FAILED {err}")),
                 }
             }
         }
@@ -377,13 +386,13 @@ fn set_brightness(tag: &str) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.contains("brightness") {
                 match fs::write(e.path(), "4095") {
-                    Ok(()) => { wrote += 1; log(&format!("m2o {tag}: fb0/{name} -> 4095")); }
-                    Err(err) => log(&format!("m2o {tag}: fb0/{name} FAILED {err}")),
+                    Ok(()) => { wrote += 1; log(&format!("m2p {tag}: fb0/{name} -> 4095")); }
+                    Err(err) => log(&format!("m2p {tag}: fb0/{name} FAILED {err}")),
                 }
             }
         }
     }
-    log(&format!("m2o {tag}: brightness writes ok={wrote}"));
+    log(&format!("m2p {tag}: brightness writes ok={wrote}"));
 }
 fn fill(ptr: *mut u8, len: usize, stride: usize, w: usize, h: usize, bpp: usize,
         r: u8, g: u8, b: u8) {
@@ -404,27 +413,27 @@ fn display_commit(fd: i32, vinfo: &[u32; 40], tag: &str) {
     let var = unsafe { std::slice::from_raw_parts(vinfo.as_ptr() as *const u8, 160) };
     commit[8..168].copy_from_slice(var);
     let r = sys::ioctl(fd, 0x40cc_6da4, commit.as_mut_ptr() as i64);
-    log(&format!("m2o {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
+    log(&format!("m2p {tag}: MSMFB_DISPLAY_COMMIT -> {r}"));
 }
 fn dump_panel(tag: &str) {
     if let Ok(c) = fs::read_to_string("/proc/cmdline") {
-        log(&format!("m2o {tag}: cmdline {}", c.trim()));
+        log(&format!("m2p {tag}: cmdline {}", c.trim()));
     }
     for f in ["msm_fb_type","msm_fb_panel_info","msm_fb_panel_status",
               "show_blank_event","msm_cmd_autorefresh_en","idle_time"] {
         if let Ok(v) = fs::read_to_string(format!("/sys/class/graphics/fb0/{f}")) {
-            log(&format!("m2o {tag}: fb0/{f}={}", v.trim()));
+            log(&format!("m2p {tag}: fb0/{f}={}", v.trim()));
         }
     }
     for base in ["/sys/class/leds","/sys/class/backlight","/sys/class/lcd"] {
         if let Ok(rd) = fs::read_dir(base) {
             for e in rd.flatten() {
-                log(&format!("m2o {tag}: {base}/{}", e.file_name().to_string_lossy()));
+                log(&format!("m2p {tag}: {base}/{}", e.file_name().to_string_lossy()));
             }
         }
     }
 }
-/// m2o USB role forcing. m2o on device (2027-01-01): splash
+/// m2p USB role forcing. m2p on device (2027-01-01): splash
 /// stuck, deadman returned Download at ~300s, auto-log never saw
 /// a 04e8 ttyACM. m2m's role force only scanned
 /// /sys/devices/platform/soc/*{ssusb,dwc3}/mode one level deep,
@@ -438,17 +447,17 @@ fn dump_panel(tag: &str) {
 fn log_attr(dir: &std::path::Path, attr: &str, tag: &str) -> Option<String> {
     let v = fs::read_to_string(dir.join(attr)).ok()?;
     let v = v.trim().to_string();
-    log(&format!("m2o {tag}: {}/{attr}={v}", dir.display()));
+    log(&format!("m2p {tag}: {}/{attr}={v}", dir.display()));
     Some(v)
 }
 fn write_attr(dir: &std::path::Path, attr: &str, val: &str, tag: &str) {
     let cur = fs::read_to_string(dir.join(attr)).unwrap_or_default();
     if cur.trim() == val { return; }
     match fs::write(dir.join(attr), val) {
-        Ok(()) => log(&format!("m2o {tag}: {}/{attr} {} <- {val} ok, now {}",
+        Ok(()) => log(&format!("m2p {tag}: {}/{attr} {} <- {val} ok, now {}",
             dir.display(), cur.trim(),
             fs::read_to_string(dir.join(attr)).unwrap_or_default().trim())),
-        Err(e) => log(&format!("m2o {tag}: {}/{attr} <- {val} FAILED errno {:?} {e}",
+        Err(e) => log(&format!("m2p {tag}: {}/{attr} <- {val} FAILED errno {:?} {e}",
             dir.display(), e.raw_os_error())),
     }
 }
@@ -486,12 +495,58 @@ fn log_extcon(tag: &str) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Ok(v) = fs::read_to_string(e.path().join("state")) {
-                log(&format!("m2o {tag}: extcon {name} state {}", v.trim()));
+                log(&format!("m2p {tag}: extcon {name} state {}", v.trim()));
             }
         }
     }
 }
-/// Step 1 class: legacy android gadget disable + foreign unbind.
+/// VBUS present? extcon state lines are NAME=0/1 (USB=1 is the
+/// device-session cable event; USB-HOST=1 is host mode, not
+/// VBUS). Samsung PMIC also exposes a usb power_supply with
+/// online=1 when VBUS is up. Either sets bit0.
+fn vbus_seen(tag: &str) -> bool {
+    let mut seen = false;
+    if let Ok(rd) = fs::read_dir("/sys/class/extcon") {
+        for e in rd.flatten() {
+            if let Ok(v) = fs::read_to_string(e.path().join("state")) {
+                for line in v.lines() {
+                    let line = line.trim();
+                    if line == "USB=1" || line == "VBUS=1" { seen = true; }
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir("/sys/class/power_supply") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if !name.contains("usb") { continue; }
+            let online = fs::read_to_string(e.path().join("online"))
+                .unwrap_or_default();
+            log(&format!("m2p {tag}: power_supply {name} online {}",
+                         online.trim()));
+            if online.trim() == "1" { seen = true; }
+        }
+    }
+    if seen { set_bit(1); }
+    seen
+}
+/// One poll of every session-state source; logs + sets bits.
+fn poll_state(tag: &str) -> bool {
+    let vbus = vbus_seen(tag);
+    log_extcon(tag);
+    let attached = udc_attached(tag);
+    let android = std::path::Path::new("/sys/class/android_usb/android0");
+    if android.exists() {
+        let state = fs::read_to_string(android.join("state"))
+            .unwrap_or_else(|_| "?".into());
+        log(&format!("m2p {tag}: android state {}", state.trim()));
+        if matches!(state.trim(), "CONNECTED" | "CONFIGURED") { set_bit(8); }
+    }
+    log(&format!("m2p {tag}: vbus {vbus} attached {attached} bits {}",
+        STATE_BITS.load(std::sync::atomic::Ordering::SeqCst)));
+    attached
+}
+/// Legacy android gadget disable + foreign unbind.
 fn android_disable(tag: &str) {
     log_extcon(tag);
     let android = std::path::Path::new("/sys/class/android_usb/android0");
@@ -500,13 +555,13 @@ fn android_disable(tag: &str) {
             let _ = log_attr(android, attr, tag);
         }
         write_attr(android, "enable", "0", tag);
-    } else { log(&format!("m2o {tag}: no android_usb gadget")); }
+    } else { log(&format!("m2p {tag}: no android_usb gadget")); }
     if let Ok(rd) = fs::read_dir("/sys/kernel/config/usb_gadget") {
         for e in rd.flatten() {
             if e.file_name() == "sevyn" { continue; }
             let bound = fs::read_to_string(e.path().join("UDC")).unwrap_or_default();
             if !bound.trim().is_empty() {
-                log(&format!("m2o {tag}: unbinding foreign gadget {} from {}",
+                log(&format!("m2p {tag}: unbinding foreign gadget {} from {}",
                              e.file_name().to_string_lossy(), bound.trim()));
                 let _ = fs::write(e.path().join("UDC"), "\n");
             }
@@ -540,10 +595,10 @@ fn udc_attached(tag: &str) -> bool {
             .unwrap_or_else(|_| "?".into());
         let speed = fs::read_to_string(format!("/sys/class/udc/{u}/current_speed"))
             .unwrap_or_else(|_| "?".into());
-        log(&format!("m2o {tag}: UDC {u} state {} speed {}",
+        log(&format!("m2p {tag}: UDC {u} state {} speed {}",
                      state.trim(), speed.trim()));
         if matches!(state.trim(), "configured" | "addressed" | "powered" | "default") {
-            attached = true; set_outcome(3);
+            attached = true; set_bit(4);
         }
     }
     attached
@@ -551,23 +606,23 @@ fn udc_attached(tag: &str) -> bool {
 fn try_bind(gadget: &str, tag: &str) -> bool {
     if udc_attached(tag) { return true; }
     let list = udcs();
-    if list.is_empty() { log(&format!("m2o {tag}: no UDC present")); return false; }
+    if list.is_empty() { log(&format!("m2p {tag}: no UDC present")); return false; }
     match fs::write(format!("{gadget}/UDC"), &list[0]) {
-        Ok(()) => { log(&format!("m2o {tag}: bound {}", list[0])); set_outcome(2); true }
-        Err(e) => { log(&format!("m2o {tag}: bind {} failed errno {:?} {e}",
+        Ok(()) => { log(&format!("m2p {tag}: bound {}", list[0])); set_bit(2); true }
+        Err(e) => { log(&format!("m2p {tag}: bind {} failed errno {:?} {e}",
                                  list[0], e.raw_os_error())); false }
     }
 }
 fn unbind(gadget: &str, tag: &str) {
     let bound = fs::read_to_string(format!("{gadget}/UDC")).unwrap_or_default();
     if !bound.trim().is_empty() {
-        log(&format!("m2o {tag}: unbind {}", bound.trim()));
+        log(&format!("m2p {tag}: unbind {}", bound.trim()));
         let _ = fs::write(format!("{gadget}/UDC"), "\n");
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 fn dump_thread() {
-    for round in 0..40 {
+    for round in 0..70 {
         // ttyGS0 node from sysfs major:minor, once it exists.
         if !std::path::Path::new("/dev/ttyGS0").exists() {
             if let Ok(dev) = fs::read_to_string("/sys/class/tty/ttyGS0/dev") {
@@ -590,32 +645,38 @@ fn dump_thread() {
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
 }
+fn soft_connect_cycle(tag: &str) {
+    for u in udcs() {
+        let sc = format!("/sys/class/udc/{u}/soft_connect");
+        if std::path::Path::new(&sc).exists() {
+            let _ = fs::write(&sc, "disconnect");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            match fs::write(&sc, "connect") {
+                Ok(()) => log(&format!("m2p {tag}: soft_connect reconnect ok")),
+                Err(e) => log(&format!("m2p {tag}: soft_connect FAILED errno {:?} {e}",
+                                        e.raw_os_error())),
+            }
+        }
+    }
+}
 fn gadget_dump() {
-    // m2o staged USB bisect. m2o predecessor m2n on device
-    // 2027-01-02: screen blank, Download back "not long" -
-    // either outcome-1 (180s, never bound) or an early kernel/
-    // init death from one of m2n's new role-force write classes.
-    // m2o applies ONE write class every 40s and does NO display
-    // work, so the splash->Download time names the culprit:
-    //   <40s plain bind/display-free boot, 40-80 android disable,
-    //   80-120 dwc3 mode=peripheral, 120-160 typec/role switches,
-    //   160-200 power/control + soft_connect, 200-260 legacy
-    //   android acm fallback. Surviving to the end encodes
-    //   outcome: 260 never bound / 300 bound / 340 attached /
-    //   380 panicked. Deadman 400s.
+    // m2p USB session-state probe. m2o (2027-01-02): splash
+    // stayed up, Download back 270s after timing started
+    // mid-hold - gadget bound, host never configured it, no
+    // log. All role writes are proven safe, so apply them all
+    // up front, bind once, soft-connect cycle, and poll
+    // VBUS/UDC/android state; the bits ride out in the
+    // reboot timing (200 + bits*25s) even if no log collects.
+    // NO display work (that blanked m2n).
     let t0 = std::time::Instant::now();
-    let wait_until = |secs: u64| {
-        let target = std::time::Duration::from_secs(secs);
-        if t0.elapsed() < target { std::thread::sleep(target - t0.elapsed()); }
-    };
     mount("configfs", "/sys/kernel/config", "configfs");
     let gadget = "/sys/kernel/config/usb_gadget/sevyn";
     if fs::create_dir_all(format!("{gadget}/functions/acm.usb0")).is_err() {
-        log("m2o: configfs gadget unavailable"); return;
+        log("m2p: configfs gadget unavailable"); return;
     }
     let w = |p: &str, v: &str| {
         if let Err(e) = fs::write(p, v) {
-            log(&format!("m2o: configfs write {p} errno {:?} {e}", e.raw_os_error()));
+            log(&format!("m2p: configfs write {p} errno {:?} {e}", e.raw_os_error()));
         }
     };
     w(&format!("{gadget}/idVendor"), "0x04e8");
@@ -626,92 +687,58 @@ fn gadget_dump() {
     let _ = fs::create_dir_all(format!("{gadget}/strings/0x409"));
     w(&format!("{gadget}/strings/0x409/manufacturer"), "SevynOS");
     w(&format!("{gadget}/strings/0x409/product"), "SevynOS A02s log");
-    w(&format!("{gadget}/strings/0x409/serialnumber"), "sevyn-a02s-m2o");
+    w(&format!("{gadget}/strings/0x409/serialnumber"), "sevyn-a02s-m2p");
     let _ = fs::create_dir_all(format!("{gadget}/configs/c.1/strings/0x409"));
     w(&format!("{gadget}/configs/c.1/strings/0x409/configuration"), "SevynOS log");
     w(&format!("{gadget}/configs/c.1/MaxPower"), "500");
     let _ = std::os::unix::fs::symlink(format!("{gadget}/functions/acm.usb0"),
                                        format!("{gadget}/configs/c.1/acm.usb0"));
     std::thread::spawn(dump_thread);
-    // Step 0 (0-40s): plain bind, no role writes at all.
-    log("m2o step0: plain bind");
-    log_extcon("step0");
-    for i in 0..4 {
-        if try_bind(gadget, &format!("step0.{i}")) && udc_attached("step0") { return; }
-        std::thread::sleep(std::time::Duration::from_secs(8));
-    }
-    // Step 1 (40-80s): android gadget disable + foreign unbind.
-    wait_until(40);
-    log("m2o step1: android disable");
-    unbind(gadget, "step1");
-    android_disable("step1");
-    for i in 0..4 {
-        if try_bind(gadget, &format!("step1.{i}")) && udc_attached("step1") { return; }
-        std::thread::sleep(std::time::Duration::from_secs(8));
-    }
-    // Step 2 (80-120s): dwc3 mode=peripheral (nested walk).
-    wait_until(80);
-    log("m2o step2: dwc3 mode peripheral");
-    unbind(gadget, "step2");
-    walk_usb(std::path::Path::new("/sys/devices/platform/soc"), 3, "step2", "mode");
-    for i in 0..4 {
-        if try_bind(gadget, &format!("step2.{i}")) && udc_attached("step2") { return; }
-        std::thread::sleep(std::time::Duration::from_secs(8));
-    }
-    // Step 3 (120-160s): usb_role/typec switches.
-    wait_until(120);
-    log("m2o step3: role switches");
-    unbind(gadget, "step3");
-    role_switches("step3");
-    for i in 0..4 {
-        if try_bind(gadget, &format!("step3.{i}")) && udc_attached("step3") { return; }
-        std::thread::sleep(std::time::Duration::from_secs(8));
-    }
-    // Step 4 (160-200s): power/control pin + soft_connect.
-    wait_until(160);
-    log("m2o step4: power pin + soft_connect");
-    walk_usb(std::path::Path::new("/sys/devices/platform/soc"), 3, "step4", "power");
-    for u in udcs() {
-        let sc = format!("/sys/class/udc/{u}/soft_connect");
-        if std::path::Path::new(&sc).exists() {
-            let _ = fs::write(&sc, "disconnect");
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            match fs::write(&sc, "connect") {
-                Ok(()) => log("m2o step4: soft_connect reconnect ok"),
-                Err(e) => log(&format!("m2o step4: soft_connect FAILED errno {:?} {e}",
-                                        e.raw_os_error())),
-            }
+    // All role writes up front (m2o proved every class safe).
+    log("m2p: role writes up front");
+    poll_state("pre");
+    android_disable("role");
+    walk_usb(std::path::Path::new("/sys/devices/platform/soc"), 3, "role", "mode");
+    role_switches("role");
+    walk_usb(std::path::Path::new("/sys/devices/platform/soc"), 3, "role", "power");
+    // dwc3 mode readback after the write (log only).
+    walk_usb(std::path::Path::new("/sys/devices/platform/soc"), 3, "readback", "mode");
+    // Bind once; soft-connect cycle + poll for ~120s.
+    log("m2p: bind + soft-connect cycles");
+    let mut attached = false;
+    for i in 0..6 {
+        let tag = format!("bind.{i}");
+        if try_bind(gadget, &tag) { soft_connect_cycle(&tag); }
+        for j in 0..5 {
+            if poll_state(&format!("{tag}.{j}")) { attached = true; break; }
+            std::thread::sleep(std::time::Duration::from_secs(4));
         }
+        if attached { break; }
+        if t0.elapsed() > std::time::Duration::from_secs(120) { break; }
     }
-    if !udc_attached("step4") {
-        unbind(gadget, "step4");
-        for i in 0..4 {
-            if try_bind(gadget, &format!("step4.{i}")) && udc_attached("step4") { return; }
-            std::thread::sleep(std::time::Duration::from_secs(8));
-        }
-    } else { return; }
-    // Step 5 (200-260s): legacy Samsung android gadget, acm only.
-    wait_until(200);
-    log("m2o step5: legacy android acm");
-    unbind(gadget, "step5");
+    if attached {
+        log("m2p: attached - log should be collecting, holding");
+        return;
+    }
+    // Legacy Samsung android gadget, acm only, poll ~60s. If
+    // this enumerates where configfs did not, bit3 says so.
+    log("m2p: legacy android acm fallback");
+    unbind(gadget, "legacy");
     let android = std::path::Path::new("/sys/class/android_usb/android0");
     if android.exists() {
-        write_attr(android, "enable", "0", "step5");
-        write_attr(android, "functions", "acm", "step5");
-        write_attr(android, "enable", "1", "step5");
-        for i in 0..6 {
-            let state = fs::read_to_string(android.join("state"))
-                .unwrap_or_else(|_| "?".into());
-            log(&format!("m2o step5.{i}: android state {}", state.trim()));
-            if udc_attached("step5") { return; }
-            if state.trim() == "CONFIGURED" { set_outcome(3); return; }
-            std::thread::sleep(std::time::Duration::from_secs(8));
+        write_attr(android, "enable", "0", "legacy");
+        write_attr(android, "functions", "acm", "legacy");
+        write_attr(android, "enable", "1", "legacy");
+        for i in 0..10 {
+            if poll_state(&format!("legacy.{i}")) { break; }
+            std::thread::sleep(std::time::Duration::from_secs(6));
         }
-    } else { log("m2o step5: no android_usb gadget"); }
-    log("m2o: steps done, holding for outcome-encoded reboot");
+    } else { log("m2p legacy: no android_usb gadget"); }
+    log(&format!("m2p: probe done bits {} holding for encoded reboot",
+        STATE_BITS.load(std::sync::atomic::Ordering::SeqCst)));
 }
 fn run() {
-    // m2o: m2j all stages screen OFF then Download Mode. Init
+    // m2p: m2j all stages screen OFF then Download Mode. Init
     // survives; panel powers down / never powers. LCD class is a
     // module (=m) never loaded here. Stop blind bisects: try
     // white+commit+brightness, USB ACM
@@ -733,26 +760,26 @@ fn run() {
             log(&format!("mknod {p} FAILED"));
         }
     }
-    // m2o: USB log gadget FIRST, in its own thread, before any
-    // panel/fb work that might hang or power the phone down.
-    // It dumps the growing log every 10s for ~4 minutes.
+    // m2p: USB state probe FIRST, in its own thread, before
+    // any panel/fb work. It dumps the growing log every 10s.
     std::thread::spawn(gadget_dump);
-    // m2o: NO display/fb/brightness work at all. m2m splash
-    // stuck, m2n blanked - if m2o splash stays, display work
+    // m2p: NO display/fb/brightness work at all. m2m splash
+    // stuck, m2n blanked - if m2p splash stays, display work
     // blanked it; if it blanks anyway, a USB step did.
-    log("m2o: display work skipped (USB bisect)");
+    log("m2p: display work skipped (USB state probe)");
     dump_panel("pre");
-    // Outcome-encoded reboot: 260 never bound / 300 bound not
-    // attached / 340 attached / 380 panicked. Deadman 400s.
+    // State-bit-encoded reboot: 225 + bits*25s (225..600),
+    // panic 650s, deadman 690s. Bits: 1 VBUS, 2 bound,
+    // 4 attached/configured, 8 android CONNECTED+.
     loop {
-        let outcome = USB_OUTCOME.load(std::sync::atomic::Ordering::SeqCst);
-        let target = if PANICKED.load(std::sync::atomic::Ordering::SeqCst) { 380 }
-                     else { 220 + outcome.max(1) * 40 };
+        let bits = STATE_BITS.load(std::sync::atomic::Ordering::SeqCst);
+        let target = if PANICKED.load(std::sync::atomic::Ordering::SeqCst) { 650 }
+                     else { 225 + bits * 25 };
         if t0.elapsed() >= std::time::Duration::from_secs(target) { break; }
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    log(&format!("m2o: reboot download outcome {} panicked {}",
-        USB_OUTCOME.load(std::sync::atomic::Ordering::SeqCst),
+    log(&format!("m2p: reboot download bits {} panicked {}",
+        STATE_BITS.load(std::sync::atomic::Ordering::SeqCst),
         PANICKED.load(std::sync::atomic::Ordering::SeqCst)));
     sys::reboot_download();
 }
