@@ -576,11 +576,17 @@ class GenesisPresenter {
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
   int texRect_ = -1, texRadius_ = -1;
   int texBlurStep_ = -1;
+  int texBlurBias_ = -1, texBlurTexSize_ = -1, texBlurCopy_ = -1;
+  // GL_OES_texture_npot present: NPOT textures may carry mip
+  // chains (the backdrop-blur copy is exact-size then; without
+  // it the copy texture is padded to the next power of two).
+  bool npotOk_ = false;
   int texImageTint_ = -1, texImageTintOn_ = -1;
   uint32_t blurTex_ = 0;
-  // Allocated size of blurTex_ (full surface, so screen-space UVs
-  // stay valid); 0 = not allocated yet. The backdrop copy itself
-  // is sub-rect only (see present() BackdropBlur).
+  // Allocated size of blurTex_ (sized to the backdrop copy, POT
+  // padded without NPOT support); 0 = not allocated yet. The
+  // shader maps screen px into it via u_blur_copy/u_blur_tex_size
+  // (see present() BackdropBlur).
   int blurTexW_ = 0, blurTexH_ = 0;
   // Rounded-clip uniforms (both programs): up to kMaxRoundedClips
   // rounded clips as SDF coverage; square clips ride the scissor.
@@ -590,12 +596,12 @@ class GenesisPresenter {
   int texPos_ = -1, texUv_ = -1;
   int rectLinear_ = -1, texLinear_ = -1;
   // Opacity/transform: vertex-shader affine (u_affine/u_affine_t,
-  // identity for the blit) + tex u_opacity / u_surface (blur taps
-  // sample the backdrop in screen space via v_screen).
+  // identity for the blit) + tex u_opacity (blur taps sample the
+  // backdrop in screen space via v_screen).
   int rectAffine_ = -1, rectAffineT_ = -1;
   int texAffine_ = -1, texAffineT_ = -1;
   int blitAffine_ = -1, blitAffineT_ = -1;
-  int texOpacity_ = -1, texSurface_ = -1;
+  int texOpacity_ = -1;
   // L2 gamma: linear-light offscreen target + encode blit. Text (and
   // rects/images) blend in linear light in the FBO, then one blit
   // encodes the frame back to sRGB for the window surface — the only
