@@ -2023,6 +2023,52 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
   };
   if (op.opacity <= 0 || op.w <= 0 || op.h <= 0)
     return;
+  // Image blur taps area-average (integral image, premultiplied):
+  // point taps spaced radius/2 apart alias detail into visible
+  // squares — the CPU twin of the presenter mip-bias fix
+  // (2027-01-01). Built once per blurred blit; each tap is then
+  // an O(1) box average over a radius-sized footprint.
+  std::vector<double> blurIntegral;
+  if (op.imageBlurRadius > 0) {
+    blurIntegral.assign((size_t)(iw + 1) * (ih + 1) * 4, 0.0);
+    for (int yy = 0; yy < ih; yy++) {
+      double run[4] = {0, 0, 0, 0};
+      for (int xx = 0; xx < iw; xx++) {
+        const uint8_t* px = rgba + ((size_t)yy * iw + xx) * 4;
+        double pa = px[3] / 255.0;
+        run[0] += px[0] * pa;
+        run[1] += px[1] * pa;
+        run[2] += px[2] * pa;
+        run[3] += pa;
+        double* dst = &blurIntegral[((size_t)(yy + 1) * (iw + 1) + xx + 1) * 4];
+        const double* above =
+            &blurIntegral[((size_t)yy * (iw + 1) + xx + 1) * 4];
+        for (int k = 0; k < 4; k++)
+          dst[k] = above[k] + run[k];
+      }
+    }
+  }
+  auto blurBoxAvg = [&](float cx, float cy, float boxW, float boxH,
+                        float& outR, float& outG, float& outB,
+                        float& outA) {
+    int xLo = std::min(iw - 1, std::max(0, (int)lroundf(cx + 0.5f - boxW / 2)));
+    int xHi = std::min(iw, std::max(1, (int)lroundf(cx + 0.5f + boxW / 2)));
+    int yLo = std::min(ih - 1, std::max(0, (int)lroundf(cy + 0.5f - boxH / 2)));
+    int yHi = std::min(ih, std::max(1, (int)lroundf(cy + 0.5f + boxH / 2)));
+    if (xHi <= xLo)
+      xHi = std::min(iw, xLo + 1);
+    if (yHi <= yLo)
+      yHi = std::min(ih, yLo + 1);
+    const double* d = &blurIntegral[((size_t)yHi * (iw + 1) + xHi) * 4];
+    const double* b = &blurIntegral[((size_t)yLo * (iw + 1) + xHi) * 4];
+    const double* c = &blurIntegral[((size_t)yHi * (iw + 1) + xLo) * 4];
+    const double* a = &blurIntegral[((size_t)yLo * (iw + 1) + xLo) * 4];
+    double area = (double)(xHi - xLo) * (yHi - yLo);
+    outR = (float)((d[0] - b[0] - c[0] + a[0]) / area);
+    outG = (float)((d[1] - b[1] - c[1] + a[1]) / area);
+    outB = (float)((d[2] - b[2] - c[2] + a[2]) / area);
+    outA = (float)((d[3] - b[3] - c[3] + a[3]) / area);
+  };
   Affine inv;
   if (!op.transform.inverse(inv))
     return;
@@ -2108,14 +2154,18 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       }
       if (op.imageBlurRadius > 0) {
         // RN blurRadius: 5x5 gaussian taps in source space, radius
-        // converted from destination px. Premultiplied like above.
+        // converted from destination px, each tap area-averaged
+        // over a radius-sized box (integral image above) instead
+        // of point-sampled. Premultiplied like above.
         float brx = op.imageBlurRadius * srcW / std::max(1.0f, fr.dstW);
         float bry = op.imageBlurRadius * srcH / std::max(1.0f, fr.dstH);
         float ba=0,br=0,bg=0,bb=0,wsum=0;
         for(int j=-2;j<=2;j++) for(int i=-2;i<=2;i++){
           float gw=expf(-(float)(i*i+j*j)/2.0f);
-          const uint8_t* px=texel((int)lroundf(sx+i*brx/2),(int)lroundf(sy+j*bry/2));
-          float pa=px[3]/255.0f; wsum+=gw; ba+=gw*pa; br+=gw*px[0]*pa; bg+=gw*px[1]*pa; bb+=gw*px[2]*pa;
+          float tr,tg,tb,ta;
+          blurBoxAvg(sx+i*brx/2, sy+j*bry/2, std::max(1.0f,brx),
+                     std::max(1.0f,bry), tr, tg, tb, ta);
+          wsum+=gw; ba+=gw*ta; br+=gw*tr; bg+=gw*tg; bb+=gw*tb;
         }
         a=ba/wsum; r=br/wsum; g=bg/wsum; b=bb/wsum;
       }

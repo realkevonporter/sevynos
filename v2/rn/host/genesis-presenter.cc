@@ -234,13 +234,15 @@ const char* kTexFragmentShader =
     "varying vec2 v_screen;\n"
     "uniform sampler2D u_tex;\n"
     "uniform float u_opacity;\n"
-    "uniform vec2 u_surface;\n"
     "uniform vec4 u_tint;\n"
     "uniform float u_mode;\n"
     "uniform float u_linear;\n"
     "uniform vec4 u_rect;\n"
     "uniform vec4 u_radius;\n"
     "uniform vec2 u_blur_step;\n"
+    "uniform float u_blur_bias;\n"
+    "uniform vec2 u_blur_tex_size;\n"
+    "uniform vec4 u_blur_copy;\n"
     "uniform vec4 u_image_tint;\n"
     "uniform float u_image_tint_on;\n"
     "vec3 srgbToLin(vec3 c) {\n"
@@ -262,7 +264,7 @@ const char* kTexFragmentMain =
     "    gl_FragColor = vec4(rgb, u_tint.a * cov.r * clip);\n"
     "  } else if (u_mode < 1.5) {\n"
     "    vec4 tex = texture2D(u_tex, v_uv);\n"
-    "    if (u_blur_step.x > 0.0 || u_blur_step.y > 0.0) { vec4 acc=vec4(0.0); float ws=0.0; for(int i=-2;i<=2;i++) for(int j=-2;j<=2;j++){ float gw=exp(-float(i*i+j*j)/2.0); vec4 t=texture2D(u_tex, v_uv+vec2(float(i),float(j))*u_blur_step); acc+=gw*vec4(t.rgb*t.a,t.a); ws+=gw; } acc/=ws; tex=vec4(acc.a>0.001?acc.rgb/acc.a:vec3(0.0),acc.a); }\n"
+    "    if (u_blur_step.x > 0.0 || u_blur_step.y > 0.0) { vec4 acc=vec4(0.0); float ws=0.0; for(int i=-2;i<=2;i++) for(int j=-2;j<=2;j++){ float gw=exp(-float(i*i+j*j)/2.0); vec4 t=texture2D(u_tex, v_uv+vec2(float(i),float(j))*u_blur_step, u_blur_bias); acc+=gw*vec4(t.rgb*t.a,t.a); ws+=gw; } acc/=ws; tex=vec4(acc.a>0.001?acc.rgb/acc.a:vec3(0.0),acc.a); }\n"
     "    vec3 srcRgb = u_image_tint_on > 0.5 ? u_image_tint.rgb : tex.rgb;\n"
     "    float srcA = tex.a * (u_image_tint_on > 0.5 ? u_image_tint.a : 1.0);\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(srcRgb) : srcRgb;\n"
@@ -276,22 +278,27 @@ const char* kTexFragmentMain =
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
     "    gl_FragColor = vec4(rgb * cov * clip * u_opacity, 1.0);\n"
     "  } else {\n"
-    // Mode 4: backdrop blur (expo-blur). u_tex holds a copy of
-    // the frame so far; 7x7 taps at u_blur_step spacing (the
-    // step is 4/3 the old 9x9 kernel's, same reach and
-    // gaussian shape, 49 taps instead of 81 — dock hover
-    // replays this every frame and the 9x9 kernel was a fan
-    // driver on the GF65), tint mixed over. Alpha is the mask
+    // Mode 4: backdrop blur (expo-blur). u_tex holds a mipmapped
+    // copy of the frame so far (u_blur_copy = copy origin x,
+    // copy bottom y, copy w/h in screen px); 7x7 taps at
+    // u_blur_step spacing, each tap mip-biased by u_blur_bias =
+    // log2(step) so it area-averages a step-sized block instead
+    // of point-sampling — plain LINEAR taps ~13px apart aliased
+    // the Launcher wallpaper into visible squares (2027-01-01).
+    // Tint mixed over. Alpha is the mask
     // alone — the blurred backdrop REPLACES what is under it
     // (Crew privacy).
-    "    vec2 buv = vec2(v_screen.x / u_surface.x,"
-    " 1.0 - v_screen.y / u_surface.y);\n"
+    "    vec2 buv = vec2((v_screen.x - u_blur_copy.x) / u_blur_tex_size.x,"
+    " (u_blur_copy.y - v_screen.y) / u_blur_tex_size.y);\n"
+    "    vec2 blo = vec2(0.5) / u_blur_tex_size;\n"
+    "    vec2 bhi = (u_blur_copy.zw - vec2(0.5)) / u_blur_tex_size;\n"
     "    vec3 acc = vec3(0.0);\n"
     "    float wsum = 0.0;\n"
     "    for (int i = -3; i <= 3; i++)\n"
     "      for (int j = -3; j <= 3; j++) {\n"
     "        float gw = exp(-float(i * i + j * j) / 4.5);\n"
-    "        acc += gw * texture2D(u_tex, buv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
+    "        vec2 tuv = clamp(buv + vec2(float(i), float(j)) * u_blur_step, blo, bhi);\n"
+    "        acc += gw * texture2D(u_tex, tuv, u_blur_bias).rgb;\n"
     "        wsum += gw;\n"
     "      }\n"
     "    acc /= wsum;\n"
@@ -598,6 +605,13 @@ bool GenesisPresenter::initGl() {
   texRect_ = glGetUniformLocation(progTex_, "u_rect");
   texRadius_ = glGetUniformLocation(progTex_, "u_radius");
   texBlurStep_ = glGetUniformLocation(progTex_, "u_blur_step");
+  texBlurBias_ = glGetUniformLocation(progTex_, "u_blur_bias");
+  texBlurTexSize_ = glGetUniformLocation(progTex_, "u_blur_tex_size");
+  texBlurCopy_ = glGetUniformLocation(progTex_, "u_blur_copy");
+  {
+    const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+    npotOk_ = ext && strstr(ext, "GL_OES_texture_npot");
+  }
   texImageTint_ = glGetUniformLocation(progTex_, "u_image_tint");
   texImageTintOn_ = glGetUniformLocation(progTex_, "u_image_tint_on");
   rectClipRect_ = glGetUniformLocation(progRect_, "u_clipRect");
@@ -613,7 +627,6 @@ bool GenesisPresenter::initGl() {
   texAffine_ = glGetUniformLocation(progTex_, "u_affine");
   texAffineT_ = glGetUniformLocation(progTex_, "u_affine_t");
   texOpacity_ = glGetUniformLocation(progTex_, "u_opacity");
-  texSurface_ = glGetUniformLocation(progTex_, "u_surface");
   blitAffine_ = glGetUniformLocation(progBlit_, "u_affine");
   blitAffineT_ = glGetUniformLocation(progBlit_, "u_affine_t");
   blitProj_ = glGetUniformLocation(progBlit_, "u_proj");
@@ -1098,6 +1111,21 @@ void setAffineUniforms(int affineLoc, int tLoc, const Affine& t) {
   glUniform4f(affineLoc, t.a, t.b, t.c, t.d);
   glUniform2f(tLoc, t.tx, t.ty);
 }
+// Mip bias for a blur tap spaced stepPx apart: sampling at mip
+// level log2(step) makes each tap average a step x step block, so
+// sparse gaussian taps compose into a real blur instead of a
+// point-sampled ghost grid.
+// Image blur passes 2*step here: its 5x5 kernel (sigma = step)
+// needs the wider footprint for neighbouring taps to overlap.
+float blurBias(float stepPx) {
+  return stepPx > 1.0f ? log2f(stepPx) : 0.0f;
+}
+int nextPow2(int v) {
+  int p = 1;
+  while (p < v)
+    p <<= 1;
+  return p;
+}
 float clampRadius(float radius, float w, float h) {
   if (radius <= 0 || w <= 0 || h <= 0)
     return 0;
@@ -1238,6 +1266,16 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
   }
   // Else: the identical cached frame is already in the texture
   // (still page, chrome-only repaint) — no upload at all.
+  {
+    bool pot = (img->w & (img->w - 1)) == 0 && (img->h & (img->h - 1)) == 0;
+    if (op.imageBlurRadius > 0 && (pot || npotOk_)) {
+      glGenerateMipmap(GL_TEXTURE_2D);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                      GL_LINEAR_MIPMAP_LINEAR);
+    } else {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    }
+  }
   glUseProgram(progTex_);
   glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
   setAffineUniforms(texAffine_, texAffineT_, op.transform);
@@ -1255,6 +1293,10 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
                 op.imageBlurRadius > 0
                     ? op.imageBlurRadius * 0.5f / std::max(1.0f, op.h)
                     : 0);
+    float srcScale = std::max((float)img->w / std::max(1.0f, op.w),
+                              (float)img->h / std::max(1.0f, op.h));
+    glUniform1f(texBlurBias_,
+                blurBias(op.imageBlurRadius * srcScale));
   }
   glUniform1f(texMode_, 1.0f);
   // borderRadius on the image: mask the quad to the rounded rect
@@ -1386,7 +1428,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   glUniform1f(texLinear_, linear ? 1.0f : 0.0f);
   setAffineUniforms(texAffine_, texAffineT_, Affine{});
   glUniform1f(texOpacity_, 1.0f);
-  glUniform2f(texSurface_, (float)width_, (float)height_);
+  glUniform1f(texBlurBias_, 0.0f);
   for (const DrawOp& op : ops) {
     // Damage-limited replay: ops that cannot touch the dirty rect
     // are already correct in the retained frame. Clip ops always
@@ -1544,6 +1586,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               glUniform4f(texTint_, cr, cg, cb, ca * op.opacity);
               glUniform1f(texImageTintOn_, 0);
               glUniform2f(texBlurStep_, 0, 0);
+              glUniform1f(texBlurBias_, 0.0f);
               glUniform4f(texRect_, gx, gy, (float)gw, (float)gh);
               glUniform4f(texRadius_, 0.0f, 0.0f, 0.0f, 0.0f);
               // Color glyphs draw from the RGBA atlas through the
@@ -1611,6 +1654,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
                       op.imageBlurRadius > 0
                           ? op.imageBlurRadius * 0.5f / std::max(1.0f, op.h)
                           : 0);
+          float srcScale = std::max((float)iw / std::max(1.0f, op.w),
+                                    (float)ih / std::max(1.0f, op.h));
+          glUniform1f(texBlurBias_,
+                      blurBias(op.imageBlurRadius * srcScale));
         }
         glUniform1f(texMode_, 1.0f);
         // borderRadius on the image: mask the quad to the
@@ -1680,47 +1727,78 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         // expo-blur BlurView: copy the frame so far and redraw
         // the rect sampling it blurred (tex mode 4). Only the
         // rect (transformed bounds) expanded by the kernel reach
-        // is copied — the texture stays full-surface sized so
-        // screen-space UVs are unchanged, but a dock pill copies
-        // ~1000x120 instead of the whole 1920x1080 frame, and
-        // the storage is allocated once, not per present
-        // (glCopyTexImage2D reallocates every call; dock hover
-        // replays this at frame rate and it spun the GF65 fans).
-        // Taps near the rect edge still read real neighbours:
-        // the expansion covers the full kernel reach. If the
-        // copy cannot be made the tint rect still paints at
-        // full alpha — obscuring is the contract (Crew privacy),
+        // plus the mip footprint is copied, into a mipmapped
+        // texture sized to the copy (exact size with
+        // OES_texture_npot, next power of two without — GLES2
+        // only mipmaps POT textures otherwise). Each shader tap
+        // is mip-biased by log2(step) so it area-averages a
+        // step-sized block; the old plain-LINEAR taps ~13px
+        // apart point-sampled the backdrop and aliased the
+        // Launcher wallpaper into visible squares (2027-01-01).
+        // Storage reallocates only when the copy size bucket
+        // changes (glCopyTexImage2D reallocates every call; dock
+        // hover replays this at frame rate and it spun the GF65
+        // fans). If the copy cannot be made the tint rect still
+        // paints — obscuring is the contract (Crew privacy),
         // transparency is never the fallback.
+        float step = std::max(1.5f, op.blurRadius * 0.4667f);
+        float bx, by, bw, bh;
+        op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
+        // Kernel reach 3*step + mip footprint ~2*step + margin:
+        // a tap's averaged block must stay inside copied pixels.
+        int pad = (int)ceilf(6.0f * step) + 2;
+        int cx0 = std::max(0, (int)floorf(bx) - pad);
+        int cy0 = std::max(0, (int)floorf(by) - pad);
+        int cx1 = std::min(width_, (int)ceilf(bx + bw) + pad);
+        int cy1 = std::min(height_, (int)ceilf(by + bh) + pad);
+        int copyW = std::max(1, cx1 - cx0);
+        int copyH = std::max(1, cy1 - cy0);
+        int texW = npotOk_ ? copyW : nextPow2(copyW);
+        int texH = npotOk_ ? copyH : nextPow2(copyH);
         if (!blurTex_) {
           glGenTextures(1, &blurTex_);
           glBindTexture(GL_TEXTURE_2D, blurTex_);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
           glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
           glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
           glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         } else {
           glBindTexture(GL_TEXTURE_2D, blurTex_);
         }
-        if (blurTexW_ != width_ || blurTexH_ != height_) {
-          glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0,
-                       GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-          blurTexW_ = width_;
-          blurTexH_ = height_;
+        if (blurTexW_ != texW || blurTexH_ != texH) {
+          // Zero-filled so POT padding outside the copy is a
+          // defined colour, never stale frame garbage.
+          std::vector<uint8_t> zeros((size_t)texW * texH * 4, 0);
+          glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+          glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texW, texH, 0, GL_RGBA,
+                       GL_UNSIGNED_BYTE, zeros.data());
+          blurTexW_ = texW;
+          blurTexH_ = texH;
         }
-        float step = std::max(1.5f, op.blurRadius * 0.4667f);
-        float bx, by, bw, bh;
-        op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
-        int pad = (int)ceilf(3.0f * step) + 2;
-        int cx0 = std::max(0, (int)floorf(bx) - pad);
-        int cy0 = std::max(0, (int)floorf(by) - pad);
-        int cx1 = std::min(width_, (int)ceilf(bx + bw) + pad);
-        int cy1 = std::min(height_, (int)ceilf(by + bh) + pad);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        GL_LINEAR_MIPMAP_LINEAR);
         if (cx1 > cx0 && cy1 > cy0) {
           glDisable(GL_SCISSOR_TEST);
-          // Framebuffer y is bottom-up; the texture keeps
-          // framebuffer orientation, so offsets match source.
-          glCopyTexSubImage2D(GL_TEXTURE_2D, 0, cx0, height_ - cy1,
-                              cx0, height_ - cy1, cx1 - cx0, cy1 - cy0);
+          // Framebuffer y is bottom-up; the copy lands at the
+          // texture origin in framebuffer orientation (v=0 is
+          // the copy's bottom edge, screen y = cy1).
+          glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cx0, height_ - cy1,
+                              copyW, copyH);
+          // POT padding past the right/top surface edge: replicate
+          // the edge column/row so mip generation there averages
+          // edge pixels, not the zero fill (darkened border).
+          if (texW > copyW && cx1 == width_) {
+            int cols = std::min(pad, texW - copyW);
+            for (int i = 0; i < cols; i++)
+              glCopyTexSubImage2D(GL_TEXTURE_2D, 0, copyW + i, 0,
+                                  width_ - 1, height_ - cy1, 1, copyH);
+          }
+          if (texH > copyH && cy0 == 0) {
+            int rows = std::min(pad, texH - copyH);
+            for (int i = 0; i < rows; i++)
+              glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, copyH + i, cx0,
+                                  height_ - 1, copyW, 1);
+          }
+          glGenerateMipmap(GL_TEXTURE_2D);
         }
         glUseProgram(progTex_);
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
@@ -1730,12 +1808,14 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         rgba01(op.color, cr, cg, cb, ca);
         glUniform4f(texTint_, cr, cg, cb, ca);
         glUniform1f(texImageTintOn_, 0);
-        glUniform2f(texBlurStep_, 0, 0);
         glUniform1f(texMode_, 4.0f);
         glUniform4f(texRect_, op.x, op.y, op.w, op.h);
         setRadiiUniform(texRadius_, op);
-        glUniform2f(texBlurStep_, step / (float)width_,
-                    step / (float)height_);
+        glUniform2f(texBlurStep_, step / (float)texW, step / (float)texH);
+        glUniform1f(texBlurBias_, blurBias(step));
+        glUniform2f(texBlurTexSize_, (float)texW, (float)texH);
+        glUniform4f(texBlurCopy_, (float)cx0, (float)cy1, (float)copyW,
+                    (float)copyH);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, blurTex_);
         applyClip();
@@ -1746,11 +1826,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glEnableVertexAttribArray((GLuint)texUv_);
         glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                               4 * sizeof(float), (void*)(2 * sizeof(float)));
-        // Texture v=0 is the framebuffer bottom; op y is y-down.
-        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h,
-                 op.x / (float)width_, 1.0f - op.y / (float)height_,
-                 (op.x + op.w) / (float)width_,
-                 1.0f - (op.y + op.h) / (float)height_);
+        // Mode 4 samples by v_screen, not v_uv; UVs are nominal.
+        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, 0, 0, 1, 1);
         glDisableVertexAttribArray((GLuint)texPos_);
         glDisableVertexAttribArray((GLuint)texUv_);
         break;

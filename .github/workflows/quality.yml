@@ -331,6 +331,23 @@ jobs:
           v2/rn/host/common.cc v2/rn/host/test-painter-blur.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-blur
+      # Blur squares (2027-01-01): Launcher BlurView showed visible
+      # squares — presenter backdrop/image taps point-sampled ~13px
+      # apart. GPU pixel proof on llvmpipe + CPU image blur.
+      - name: Compile + run the presenter blur test (GPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-blur
+          v2/rn/host/test-presenter-blur.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-blur
+          /tmp/blur-test
       # Image minification AA (2026-12-18): 256px icon at 56px dock
       # tile must area-average, not speckle.
       - name: Compile + run the painter downscale test (CPU pixels)
