@@ -3173,9 +3173,21 @@ void SevynMount::emitNode(
       // in CSS degrees or a corner keyword, colour stops with
       // percent/point/unspecified positions); resolve to the
       // DrawOp form here. Radial layers paint too (S3).
-      // Colour-hint stops (a position with no colour) are dropped:
-      // they only bend the interpolation curve, and nothing in
-      // Tokrah emits them. Radial layers paint through the same
+      // Transparent-black stops must survive: the vendored
+      // SharedColor bool is `color != UndefinedColor` and
+      // UndefinedColor is 0, so a `transparent` stop (ARGB
+      // 0x00000000) reads as "no colour" — dropping falsy stops
+      // deleted exactly the scrim stops Tokrah emits
+      // (expo-linear-gradient ["transparent", rgba(0,0,0,0.84)])
+      // and collapsed the gradient to a solid fill (Kevon,
+      // 2027-01-01, event post card). colorToRgba(0) is
+      // 0x00000000, so keep every stop. Tradeoff: a genuine CSS
+      // colour-hint stop (position, no colour) is
+      // indistinguishable from transparent black in the vendored
+      // props without a vendored edit, so it paints as a
+      // transparent stop instead of bending the interpolation
+      // curve — nothing in Tokrah or the expo stub emits hints.
+      // Radial layers paint through the same
       // DrawOp gradient stops with gradientRadial set (centre /
       // radii resolved to fractions of the frame here, CSS
       // size-keyword geometry; length stops convert against the
@@ -3252,8 +3264,7 @@ void SevynMount::emitNode(
             continue;
           std::vector<sevyn::DrawOp::GradientStop> stops;
           for (const auto& stop : radial->colorStops) {
-            if (!stop.color)
-              continue;
+            // Keep transparent-black stops — see above.
             float position = std::numeric_limits<float>::quiet_NaN();
             if (stop.position.unit ==
                 facebook::react::UnitType::Percent) {
@@ -3324,8 +3335,7 @@ void SevynMount::emitNode(
             fabsf(fw * sinf(rad)) + fabsf(fh * cosf(rad));
         std::vector<sevyn::DrawOp::GradientStop> stops;
         for (const auto& stop : gradient->colorStops) {
-          if (!stop.color)
-            continue; // colour hint — see above
+          // Keep transparent-black stops — see above.
           float position = std::numeric_limits<float>::quiet_NaN();
           if (stop.position.unit ==
               facebook::react::UnitType::Percent) {

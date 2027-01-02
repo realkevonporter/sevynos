@@ -6,9 +6,11 @@
 # Fabric mount never read backgroundImage. This probe builds the
 # rn-fabric-gradient bundle (--bundler metro --renderer fabric),
 # runs the built host headless with --headless-out, and asserts the
-# ops dump carries the four gradient cards as gradient rect ops with
+# ops dump carries the seven gradient cards as gradient rect ops with
 # their resolved angles/stops (CSS string, RN array form, corner
-# keyword, alpha fade over backgroundColor). Pixel proof for both
+# keyword, alpha fade over backgroundColor, transparent-black
+# scrim, the same scrim through expo-linear-gradient, and a
+# mid-transparent three-stop). Pixel proof for both
 # paint paths lives in test-painter-gradient.cc /
 # test-presenter-gradient.cc; this probe proves JS -> vendored
 # props -> mount -> ops. A missing gradient is a failure, not a
@@ -60,7 +62,7 @@ python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv
 # --- Run the host headless, dumping ops ---
 LOG="$WORK/host.log"
 OPS="$WORK/ops.json"
-"$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 500 \
+"$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 900 \
   --app rn-fabric-gradient --name "Fabric Gradient" --color "#5B5BD6" --glyph G \
   --headless --headless-seconds 8 --headless-out "$OPS" >"$LOG" 2>&1 || {
   echo "error: host exited non-zero; log:" >&2; cat "$LOG" >&2; exit 1; }
@@ -77,8 +79,8 @@ def fail(msg):
     print(json.dumps(grads, indent=1), file=sys.stderr)
     sys.exit(1)
 
-if len(grads) < 4:
-    fail(f"expected >= 4 gradient rect ops, got {len(grads)}")
+if len(grads) < 7:
+    fail(f"expected >= 7 gradient rect ops, got {len(grads)}")
 
 def find(angle, tol=1.0):
     return [g for g in grads if abs(g["gradient"]["angle"] - angle) <= tol]
@@ -118,6 +120,31 @@ solids = [op for op in ops if op.get("type") == "rect"
           and "gradient" not in op and op.get("color") == "#111827"]
 if not solids:
     fail("backgroundColor under the fade gradient did not paint")
+
+# Cards 5-7: transparent-black stops must survive the mount.
+# SharedColor's bool is `color != UndefinedColor` and
+# UndefinedColor is 0, so `transparent` used to read as a colour
+# hint and get dropped, collapsing Tokrah scrims to solid black
+# (Kevon, 2027-01-01, event post card). Card 4's rgba(0,0,255,0)
+# never caught it: alpha 0 but ARGB nonzero.
+def card(height):
+    hits = [g for g in find(180) if g.get("h") == height]
+    if not hits:
+        fail(f"no 180deg gradient rect with h={height} (scrim card)")
+    return hits[0]["gradient"]["stops"]
+
+for height, label in [(70, "CSS scrim"), (80, "expo-linear-gradient scrim")]:
+    stops = card(height)
+    if [s["color"] for s in stops] != ["#00000000", "#000000d6"]:
+        fail(f"{label} stops wrong (transparent stop dropped?): {stops}")
+    if [s["position"] for s in stops] != [0, 1]:
+        fail(f"{label} positions wrong: {stops}")
+
+stops = card(90)
+if [s["color"] for s in stops] != ["#000000d6", "#00000000", "#000000d6"]:
+    fail(f"mid-transparent stops wrong: {stops}")
+if abs(stops[1]["position"] - 0.5) > 0.001:
+    fail(f"mid-transparent stop not at 50%: {stops}")
 
 print(f"PASS: fabric gradient mounted ({len(grads)} gradient rect ops)")
 PYEOF

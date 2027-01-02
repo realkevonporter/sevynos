@@ -140,7 +140,7 @@ bool near(int v, int expected, int tol) {
 }
 
 constexpr int W = 320;
-constexpr int H = 320;
+constexpr int H = 400;
 const float kNaN = std::numeric_limits<float>::quiet_NaN();
 constexpr uint32_t kRed = 0xff0000ff;
 constexpr uint32_t kGreen = 0x00ff00ff;
@@ -204,6 +204,9 @@ int main() {
       gradientRect(170, 170, 140, 90, 180,
                    {{kRed, 0}, {kGreen, 0.25f}, {kBlue, 1}}),
       gradientRect(170, 270, 140, 40, 90, {{kRed, kNaN}, {0x0000ff00, kNaN}}),
+      // E (10,320) transparent-black scrim (Tokrah event card):
+      // transparent -> rgba(0,0,0,0.84) must ramp, not paint solid.
+      gradientRect(10, 320, 300, 70, 180, {{0x00000000, 0}, {0x000000d6, 1}}),
   };
 
   if (!presenter.present(ops, kWhite, painter)) {
@@ -245,6 +248,20 @@ int main() {
   pxAt(fb, 240, 290, r, g, b);
   check(r == 255 && near(g, b, 3) && g > 150 && g < 230,
         "presenter alpha fade: midpoint is pale red");
+
+  pxAt(fb, 160, 323, r, g, b);
+  check(r > 245 && g > 245 && b > 245,
+        "presenter scrim: top is background (transparent stop kept)");
+  int scrimTop = r;
+  pxAt(fb, 160, 355, r, g, b);
+  check(near(r, g, 3) && near(g, b, 3) && r > 160 && r < 230,
+        "presenter scrim: midpoint is mid-grey, not solid");
+  int scrimMid = r;
+  pxAt(fb, 160, 387, r, g, b);
+  check(near(r, g, 3) && near(g, b, 3) && r > 70 && r < 150,
+        "presenter scrim: bottom is dark (84% black over white)");
+  check(scrimTop > scrimMid && scrimMid > r,
+        "presenter scrim: monotonic ramp, not solid");
 
   // CPU/GPU agreement: same ops through the CPU painter, sampled
   // across every card — the paths must not drift.
