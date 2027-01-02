@@ -81,7 +81,13 @@
  *                       it through the same ALSA device). Idempotent.
  *                       The ring is videod-owned: audiod opens the
  *                       existing segment, never creates or unlinks it.
- *   VIDEOSTOP         stop video playout (the ring stays mapped)
+ *                       Every VIDEOSTART re-opens the name and
+ *                       compares segment identity: after a videod
+ *                       crash+respawn the name points at a NEW
+ *                       segment, and audiod remaps onto it instead
+ *                       of pumping the old unlinked ring forever.
+ *   VIDEOSTOP         stop video playout and unmap the ring (the
+ *                       next VIDEOSTART maps the current segment)
  *   OUTPUT <LOCAL|CAST|BOTH>
  *                     where decoded PCM goes: ALSA only (default),
  *                     cast tap only (local silent), or both.
@@ -511,7 +517,16 @@ typedef struct live_state {
    * the remote consumer — one helper, two threads (see
    * live_playout_thread). videod OWNS the ring: audiod opens the
    * existing segment on VIDEOSTART and never creates, resets or
-   * unlinks it (stop only unmaps). */
+   * unlinks it (stop only unmaps). Unlike the audiod-owned rings
+   * above, this mapping CAN go stale: videod unlinks and recreates
+   * the segment on restart, so VIDEOSTART re-opens the name and
+   * remaps when the segment identity changed, and VIDEOSTOP
+   * unmaps. video_transition (with video_cond) serializes
+   * start/stop/remap across client threads: the pump join happens
+   * outside mu (the pump takes mu per chunk), and no other video
+   * verb may interleave with that window. */
+  bool video_transition;
+  pthread_cond_t video_cond;
   bool video_running;
   bool video_thread_running;
   pthread_t video_thread;
@@ -1715,28 +1730,92 @@ static void cmd_livestop(char *out, size_t cap) {
  * segment (never O_CREAT, never reset — videod is already writing
  * into it and owns write_pos) and verifies its magic. The reader
  * thread starts at the ring's write_pos (from_write_pos), so audio
- * already buffered by videod is not replayed from chunk 0. */
+ * already buffered by videod is not replayed from chunk 0.
+ *
+ * Segment identity is re-checked on EVERY VIDEOSTART (GF65
+ * 2027-01-01: videod crashed, respawned, unlinked and recreated
+ * /sevyn-video-audio; audiod kept pumping the old unlinked segment
+ * — silence forever, ALSA held open writing it — while the new
+ * videod wrote a segment nobody read). The name is re-opened and
+ * fstat-compared (st_dev/st_ino) against the mapped fd: same
+ * segment + running is the idempotent no-op; a different segment
+ * stops the pump, unmaps the stale ring and remaps onto the live
+ * one. A missing segment with a stale pump running stops and
+ * unmaps it, then fails honestly. VIDEOSTOP unmaps too, so the
+ * next start always maps the segment current at that moment. */
+
+/* Mu held, pump NOT running. Unmap the video ring if mapped. */
+static void video_unmap_locked(void) {
+  if (g_live.video_shm != NULL) {
+    munmap(g_live.video_shm, AUD_SHM_SIZE);
+    close(g_live.video_shm_fd);
+    g_live.video_shm = NULL;
+    g_live.video_shm_fd = -1;
+  }
+}
+
+/* Mu held, video_transition held by the caller, pump running.
+ * Stops and joins the pump (join outside mu — the pump takes mu
+ * per chunk), returns with mu held and the pump fully stopped. */
+static void video_join_pump_locked(void) {
+  g_live.video_running = false;
+  g_live.video_stop = 1;
+  pthread_t th = g_live.video_thread;
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_join(th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.video_pcm = NULL;
+  g_live.video_thread_running = false;
+}
+
+/* Mu + transition held. Release both, waking queued video verbs. */
+static void video_transition_done_locked(void) {
+  g_live.video_transition = false;
+  pthread_cond_broadcast(&g_live.video_cond);
+  pthread_mutex_unlock(&g_live.mu);
+}
+
 static void cmd_videostart(char *out, size_t cap) {
   pthread_mutex_lock(&g_live.mu);
-  if (g_live.video_running) {
-    pthread_mutex_unlock(&g_live.mu);
-    snprintf(out, cap, "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
-             VIDEO_AUDIO_SHM_NAME);
+  while (g_live.video_transition)
+    pthread_cond_wait(&g_live.video_cond, &g_live.mu);
+  g_live.video_transition = true;
+
+  int fd = shm_open(VIDEO_AUDIO_SHM_NAME, O_RDWR, 0600);
+  if (fd < 0) {
+    /* No current segment. A pump still running is reading a stale
+     * unlinked ring (videod died and has not recreated it yet):
+     * stop and unmap it rather than holding ALSA open on silence. */
+    if (g_live.video_running)
+      video_join_pump_locked();
+    video_unmap_locked();
+    video_transition_done_locked();
+    fail_json(out, cap, "no-audio-device",
+              "video audio ring not present (open a video first)");
     return;
   }
-  if (g_live.video_shm == NULL) {
-    int fd = shm_open(VIDEO_AUDIO_SHM_NAME, O_RDWR, 0600);
-    if (fd < 0) {
-      pthread_mutex_unlock(&g_live.mu);
-      fail_json(out, cap, "no-audio-device",
-                "video audio ring not present (open a video first)");
+
+  struct stat cur_st, map_st;
+  bool same_segment =
+      g_live.video_shm != NULL && fstat(fd, &cur_st) == 0 &&
+      fstat(g_live.video_shm_fd, &map_st) == 0 &&
+      cur_st.st_dev == map_st.st_dev && cur_st.st_ino == map_st.st_ino;
+  if (same_segment) {
+    close(fd);
+    if (g_live.video_running) {
+      video_transition_done_locked();
+      snprintf(out, cap,
+               "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
+               VIDEO_AUDIO_SHM_NAME);
       return;
     }
+    /* Mapped, current, not running: fall through to pump start. */
+  } else {
     uint8_t *base =
         mmap(NULL, AUD_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
       close(fd);
-      pthread_mutex_unlock(&g_live.mu);
+      video_transition_done_locked();
       fail_json(out, cap, "no-audio-device",
                 "cannot map video audio ring");
       return;
@@ -1745,18 +1824,25 @@ static void cmd_videostart(char *out, size_t cap) {
     if (h->magic != VIDEO_AUDIO_SHM_MAGIC) {
       munmap(base, AUD_SHM_SIZE);
       close(fd);
-      pthread_mutex_unlock(&g_live.mu);
+      video_transition_done_locked();
       fail_json(out, cap, "no-audio-device",
                 "video audio ring has the wrong magic");
       return;
     }
+    if (g_live.video_running) {
+      log_line("live: video-audio segment replaced (videod restart); "
+               "remapping pump onto the new ring");
+      video_join_pump_locked();
+    }
+    video_unmap_locked();
     g_live.video_shm = base;
     g_live.video_shm_fd = fd;
   }
+
   char err[256];
   snd_pcm_t *pcm = NULL;
   if (live_open_playback(&pcm, err, sizeof(err)) != 0) {
-    pthread_mutex_unlock(&g_live.mu);
+    video_transition_done_locked();
     fail_json(out, cap, "no-audio-device", err);
     return;
   }
@@ -1770,7 +1856,7 @@ static void cmd_videostart(char *out, size_t cap) {
     g_live.video_pcm = NULL;
     g_live.video_running = false;
     g_live.video_thread_running = false;
-    pthread_mutex_unlock(&g_live.mu);
+    video_transition_done_locked();
     fail_json(out, cap, "no-audio-device", "out of memory");
     return;
   }
@@ -1789,11 +1875,11 @@ static void cmd_videostart(char *out, size_t cap) {
     g_live.video_pcm = NULL;
     g_live.video_running = false;
     g_live.video_thread_running = false;
-    pthread_mutex_unlock(&g_live.mu);
+    video_transition_done_locked();
     fail_json(out, cap, "no-audio-device", "cannot start video thread");
     return;
   }
-  pthread_mutex_unlock(&g_live.mu);
+  video_transition_done_locked();
   log_line("live: video-audio playout started");
   snprintf(out, cap, "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
            VIDEO_AUDIO_SHM_NAME);
@@ -1801,20 +1887,15 @@ static void cmd_videostart(char *out, size_t cap) {
 
 static void cmd_videostop(char *out, size_t cap) {
   pthread_mutex_lock(&g_live.mu);
-  if (!g_live.video_running) {
-    pthread_mutex_unlock(&g_live.mu);
-    snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
-    return;
-  }
-  g_live.video_running = false;
-  g_live.video_stop = 1;
-  pthread_t th = g_live.video_thread;
-  pthread_mutex_unlock(&g_live.mu);
-  pthread_join(th, NULL);
-  pthread_mutex_lock(&g_live.mu);
-  g_live.video_pcm = NULL;
-  g_live.video_thread_running = false;
-  pthread_mutex_unlock(&g_live.mu);
+  while (g_live.video_transition)
+    pthread_cond_wait(&g_live.video_cond, &g_live.mu);
+  g_live.video_transition = true;
+  if (g_live.video_running)
+    video_join_pump_locked();
+  /* Unmap on stop: the segment may be replaced before the next
+   * start (videod restart), and a kept mapping would be stale. */
+  video_unmap_locked();
+  video_transition_done_locked();
   log_line("live: video-audio playout stopped");
   snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
 }
@@ -1826,6 +1907,12 @@ static void cmd_videostop(char *out, size_t cap) {
  * unlinked — videod unlinks it on its own exit. */
 static void stop_live_all(void) {
   pthread_mutex_lock(&g_live.mu);
+  /* Let any in-flight video start/stop/remap finish first, then
+   * hold the transition for good (daemon is exiting): a queued
+   * VIDEOSTART must not restart the pump behind shutdown. */
+  while (g_live.video_transition)
+    pthread_cond_wait(&g_live.video_cond, &g_live.mu);
+  g_live.video_transition = true;
   pthread_t mic_th = 0, live_th = 0, video_th = 0;
   bool mic_run = g_live.mic_running || g_live.recording ||
                  g_live.dj_mic_running;
@@ -8651,6 +8738,8 @@ int main(int argc, char **argv) {
   pthread_mutex_init(&g_st.mu, NULL);
   memset(&g_live, 0, sizeof(g_live));
   pthread_mutex_init(&g_live.mu, NULL);
+  pthread_cond_init(&g_live.video_cond, NULL);
+  g_live.video_shm_fd = -1;
   dj_init();
   /* Pacing waits on this condition with CLOCK_MONOTONIC deadlines
    * (see pace_wait_locked): the default condition clock is

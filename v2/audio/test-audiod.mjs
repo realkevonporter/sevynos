@@ -1176,16 +1176,20 @@ async function main() {
     videoStartNoRing.code,
   );
   // Create the ring the way videod does.
-  const videoFd = await fs.open("/dev/shm/sevyn-video-audio", "w+");
-  await videoFd.truncate(SHM.shmSize);
-  const videoHead = Buffer.alloc(SHM.header);
-  videoHead.writeBigUInt64LE(SHM.videoMagic, 0);
-  videoHead.writeUInt32LE(48000, 8);
-  videoHead.writeUInt32LE(1, 12);
-  videoHead.writeUInt32LE(480, 16);
-  videoHead.writeUInt32LE(960, 20);
-  videoHead.writeUInt32LE(128, 24);
-  await videoFd.write(videoHead, 0, SHM.header, 0);
+  const createVideoRing = async (path) => {
+    const fd = await fs.open(path, "w+");
+    await fd.truncate(SHM.shmSize);
+    const head = Buffer.alloc(SHM.header);
+    head.writeBigUInt64LE(SHM.videoMagic, 0);
+    head.writeUInt32LE(48000, 8);
+    head.writeUInt32LE(1, 12);
+    head.writeUInt32LE(480, 16);
+    head.writeUInt32LE(960, 20);
+    head.writeUInt32LE(128, 24);
+    await fd.write(head, 0, SHM.header, 0);
+    return fd;
+  };
+  const videoFd = await createVideoRing("/dev/shm/sevyn-video-audio");
   const videoStart = await cmd("VIDEOSTART");
   check(
     "videostart: ok, video ring",
@@ -1201,20 +1205,20 @@ async function main() {
   // 10 ms chunk per tick, at the header's write_pos with the
   // seqlock discipline. videoFrames must advance; underruns must
   // stay low while fed.
-  const writeVideoChunk = async () => {
+  const writeVideoChunk = async (fd = videoFd) => {
     const h = Buffer.alloc(8);
-    await videoFd.read(h, 0, 8, 32);
+    await fd.read(h, 0, 8, 32);
     const n = Number(h.readBigUInt64LE(0));
     const seq = (n + 1) * 2;
     const b = sineChunk();
     const off = SHM.header + (n % SHM.chunkCount) * SHM.chunk;
     b.writeUInt32LE(seq | 1, 0);
-    await videoFd.write(b, 0, SHM.chunk, off);
+    await fd.write(b, 0, SHM.chunk, off);
     b.writeUInt32LE(seq, 0);
-    await videoFd.write(b, 0, 4, off);
+    await fd.write(b, 0, 4, off);
     const wp = Buffer.alloc(8);
     wp.writeBigUInt64LE(BigInt(n + 1), 0);
-    await videoFd.write(wp, 0, 8, 32);
+    await fd.write(wp, 0, 8, 32);
   };
   const sVid1 = await cmd("STATUS");
   const videoWriter = setInterval(() => void writeVideoChunk(), 10);
@@ -1264,8 +1268,52 @@ async function main() {
     sVid6.videoFrames > sVid5.videoFrames,
     `videoFrames ${sVid5.videoFrames} -> ${sVid6.videoFrames}`,
   );
+  // Videod crash+respawn (GF65 2027-01-01 audio stopped): the
+  // segment under the name is REPLACED while audiod's pump is
+  // running on the old one. Feeding only the new ring must starve
+  // the old pump (frames frozen — the stale-ring silence), and a
+  // fresh VIDEOSTART must remap onto the new segment so frames
+  // advance again, with no VIDEOSTOP and no daemon restart. The
+  // replacement is built beside the old ring and renamed over it,
+  // so its inode provably differs (both existed at once), exactly
+  // like videod's unlink+recreate while audiod holds the old fd.
+  const videoFd2 = await createVideoRing("/dev/shm/sevyn-video-audio.new");
+  await fs.rename("/dev/shm/sevyn-video-audio.new", "/dev/shm/sevyn-video-audio");
+  const sVidR0 = await cmd("STATUS");
+  const videoWriter3 = setInterval(() => void writeVideoChunk(videoFd2), 10);
+  await sleep(600);
+  const sVidR1 = await cmd("STATUS");
+  check(
+    "video segment replaced: old pump starves on stale ring",
+    sVidR1.videoStreaming && sVidR1.videoFrames - sVidR0.videoFrames <= 2,
+    `videoFrames ${sVidR0.videoFrames} -> ${sVidR1.videoFrames} while only the new ring is fed`,
+  );
+  const videoRebind = await cmd("VIDEOSTART");
+  check(
+    "videostart after segment replace: ok, still streaming",
+    videoRebind.ok && videoRebind.streaming,
+    JSON.stringify(videoRebind).slice(0, 160),
+  );
+  await sleep(900);
+  clearInterval(videoWriter3);
+  const sVidR2 = await cmd("STATUS");
+  check(
+    "video segment replaced: frames advance on the new ring after rebind",
+    sVidR2.videoFrames - sVidR1.videoFrames >= 15,
+    `videoFrames ${sVidR1.videoFrames} -> ${sVidR2.videoFrames}`,
+  );
   const videoStop2 = await cmd("VIDEOSTOP");
   check("videostop (restart): ok", videoStop2.ok && !videoStop2.streaming);
+  // VIDEOSTOP unmaps: with the ring gone, VIDEOSTART must fail
+  // cleanly instead of pumping a kept stale mapping.
+  await fs.rm("/dev/shm/sevyn-video-audio", { force: true });
+  const videoStartAfterStopNoRing = await cmd("VIDEOSTART");
+  check(
+    "videostart after stop with no ring: clean failure (stop unmapped)",
+    !videoStartAfterStopNoRing.ok &&
+      typeof videoStartAfterStopNoRing.code === "string",
+    videoStartAfterStopNoRing.code,
+  );
   // Baseline the video counter AFTER the stop returns: VIDEOSTOP
   // joins the consumer thread, so the counter is frozen from here
   // on. The pre-stop sVid6 reading is not a valid baseline — the
@@ -1297,6 +1345,7 @@ async function main() {
     liveAfterVideoStop.ok && !liveAfterVideoStop.streaming,
   );
   await videoFd.close();
+  await videoFd2.close();
   await fs.rm("/dev/shm/sevyn-video-audio", { force: true });
 
   // --- ROUTE (Bluetooth A2DP output routing) -----------------------------
