@@ -4338,7 +4338,15 @@ fi
 # ENODEV is absent hardware. Non-fatal, names the layer in-log.
 ls -l /dev/snd >>/data/logs/audiod.log 2>&1 || echo "audiod init: no /dev/snd" >>/data/logs/audiod.log
 /usr/local/bin/sevyn-alsa-probe >>/data/logs/audiod.log 2>&1 || echo "audiod init: alsa-probe as root failed (see above)" >>/data/logs/audiod.log
-/usr/local/bin/sevyn-audiod >>/data/logs/audiod.log 2>&1 &
+# Respawn loop, log appended (never truncated), same rule as videod
+# below: an audiod crash must not leave ALL audio dead until reboot
+# (GF65 2027-01-01 audio-stopped class), and the crash evidence
+# must survive the restart.
+( while true; do
+    /usr/local/bin/sevyn-audiod >>/data/logs/audiod.log 2>&1
+    echo "AUDIOD exited rc=$?; respawn in 1s" >>/data/logs/audiod.log
+    sleep 1
+  done ) &
 echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 # videod (first-party video): owns /run/sevyn-video.sock (decodes
 # local + HLS video into the /sevyn-video-<id> SHM segments and the
