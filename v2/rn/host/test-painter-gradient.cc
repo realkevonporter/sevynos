@@ -204,6 +204,31 @@ void testAlphaFadeOverBackground() {
         "alpha fade: midpoint is pale red, not purple-grey");
 }
 
+void testTransparentBlackScrim() {
+  // The Tokrah event-card scrim: transparent -> rgba(0,0,0,0.84)
+  // over a light background. The Fabric mount used to delete the
+  // transparent stop (SharedColor bool vs UndefinedColor == 0),
+  // painting the whole card solid 84% black; the painter must
+  // ramp from background at the top to dark at the bottom.
+  Painter painter(100, 100);
+  painter.beginFrame(kWhite);
+  painter.paint({gradientRect(0, 0, 100, 100, 180,
+                               {{0x00000000, 0}, {0x000000d6, 1}})});
+  int r, g, b;
+  pxAt(painter, 50, 2, r, g, b);
+  check(r > 245 && g > 245 && b > 245,
+        "scrim: top is background (transparent stop kept)");
+  int top = r;
+  pxAt(painter, 50, 50, r, g, b);
+  check(r == g && g == b && r > 160 && r < 230,
+        "scrim: midpoint is mid-grey, not solid");
+  int mid = r;
+  pxAt(painter, 50, 97, r, g, b);
+  check(r == g && g == b && r > 70 && r < 150,
+        "scrim: bottom is dark (84% black over white)");
+  check(top > mid && mid > r, "scrim: monotonic ramp, not solid");
+}
+
 void testSolidRegression() {
   Painter painter(40, 40);
   painter.beginFrame(kWhite);
@@ -283,6 +308,7 @@ int main() {
   testHorizontalAndDiagonal();
   testLocationsAndRadius();
   testAlphaFadeOverBackground();
+  testTransparentBlackScrim();
   testSolidRegression();
   testRadial();
   testImageFitGeometry();
