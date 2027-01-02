@@ -816,13 +816,36 @@ function useListScroll(props, options) {
     },
     // FlatList verbs with no shim equivalent: harmless no-ops so
     // callers never crash on a missing method.
-    flashScrollIndicators() {},
+    flashScrollIndicators() {
+      const node = state.node;
+      if (node && typeof node.flashScrollIndicators === "function") {
+        node.flashScrollIndicators();
+        return;
+      }
+      // Host has no flash verb: force indicators visible briefly
+      // via the ScrollView props (listScrollViewProps reads this).
+      state.flashIndicatorsUntil = Date.now() + 1200;
+      requestRender();
+      if (typeof setTimeout === "function") {
+        const t = setTimeout(() => requestRender(), 1250);
+        if (t && typeof t.unref === "function") t.unref();
+      }
+    },
     recordInteraction() {
       state.interacted = true;
       checkViewability();
     },
     getNativeScrollRef: () => state.node,
-    getScrollResponder: () => state.node,
+    getScrollResponder: () => ({
+      scrollTo: (params) => {
+        const p = params || {};
+        scrollToVisual(horizontal ? p.x || 0 : p.y || 0, p.animated !== false);
+      },
+      scrollToEnd: (params) => handle.scrollToEnd(params),
+      flashScrollIndicators: () => handle.flashScrollIndicators(),
+      getScrollableNode: () => state.node,
+      getNativeScrollRef: () => state.node,
+    }),
     getScrollableNode: () => state.node,
     getState: () => ({
       start: state.windowStart,
@@ -899,7 +922,12 @@ function useListScroll(props, options) {
         ? props.onEndReachedThreshold
         : 0.5;
     const distanceFromEnd = content - (offset + layout);
-    if (distanceFromEnd > layout * threshold) return;
+    if (distanceFromEnd > layout * threshold) {
+      // Scrolled away: re-arm so returning to the end refires
+      // (RN semantics; previously once per data length forever).
+      state.endReachedForLength = -1;
+      return;
+    }
     if (state.endReachedForLength === dataLength) return;
     state.endReachedForLength = dataLength;
     props.onEndReached({ distanceFromEnd });
@@ -914,7 +942,10 @@ function useListScroll(props, options) {
       isFiniteNumber(props.onStartReachedThreshold) && props.onStartReachedThreshold >= 0
         ? props.onStartReachedThreshold
         : 0.5;
-    if (offset > layout * threshold) return;
+    if (offset > layout * threshold) {
+      state.startReachedForLength = -1;
+      return;
+    }
     if (state.startReachedForLength === dataLength) return;
     state.startReachedForLength = dataLength;
     props.onStartReached({ distanceFromStart: offset });
@@ -1194,6 +1225,9 @@ function useListScroll(props, options) {
     separatorPropsFor: (cell, select) =>
       state.separatorProps.get(cell.key + ":" + select) || {},
     metrics: state.metrics,
+    get flashIndicatorsUntil() {
+      return state.flashIndicatorsUntil || 0;
+    },
     // Callback ref for the inner ScrollView.
     scrollRef(node) {
       state.node = node || null;
@@ -1306,8 +1340,67 @@ function normalizedMaintainVisibleContentPosition(props) {
   return out;
 }
 
+const LIST_ONLY_PROPS = new Set([
+  "data",
+  "sections",
+  "renderItem",
+  "renderSectionHeader",
+  "renderSectionFooter",
+  "keyExtractor",
+  "getItem",
+  "getItemCount",
+  "getItemLayout",
+  "extraData",
+  "initialNumToRender",
+  "maxToRenderPerBatch",
+  "windowSize",
+  "drawDistance",
+  "updateCellsBatchingPeriod",
+  "disableVirtualization",
+  "numColumns",
+  "columnWrapperStyle",
+  "inverted",
+  "initialScrollIndex",
+  "onEndReached",
+  "onEndReachedThreshold",
+  "onStartReached",
+  "onStartReachedThreshold",
+  "onViewableItemsChanged",
+  "viewabilityConfig",
+  "viewabilityConfigCallbackPairs",
+  "ItemSeparatorComponent",
+  "SectionSeparatorComponent",
+  "ListHeaderComponent",
+  "ListFooterComponent",
+  "ListEmptyComponent",
+  "ListHeaderComponentStyle",
+  "ListFooterComponentStyle",
+  "stickyHeaderIndices",
+  "stickySectionHeadersEnabled",
+  "CellRendererComponent",
+  "renderScrollComponent",
+  "onScrollToIndexFailed",
+  "estimatedItemSize",
+  "recycleItems",
+  "getItemType",
+  "alignItemsAtEnd",
+  "refreshing",
+  "onRefresh",
+  "progressViewOffset",
+  "ref",
+  "children",
+]);
 function listScrollViewProps(props, scroll) {
-  return {
+  // Denylist forwarding (Wave E): every ScrollView prop the caller
+  // passed reaches the host unless it is list-only; the explicit
+  // entries below then override with normalized/internal values.
+  const forwarded = {};
+  if (props)
+    for (const key of Object.keys(props))
+      if (!LIST_ONLY_PROPS.has(key)) forwarded[key] = props[key];
+  const flashing =
+    scroll && scroll.flashIndicatorsUntil && scroll.flashIndicatorsUntil > Date.now();
+  return Object.assign(forwarded, {
     maintainVisibleContentPosition: normalizedMaintainVisibleContentPosition(props),
     contentOffset: props && props.contentOffset,
     ref: scroll.scrollRef,
@@ -1351,7 +1444,13 @@ function listScrollViewProps(props, scroll) {
     scrollIndicatorInsets: props && props.scrollIndicatorInsets,
     testID: props && props.testID,
     onScrollEndDrag: props && props.onScrollEndDrag,
-  };
+    showsVerticalScrollIndicator: flashing
+      ? true
+      : props && props.showsVerticalScrollIndicator,
+    showsHorizontalScrollIndicator: flashing
+      ? true
+      : props && props.showsHorizontalScrollIndicator,
+  });
 }
 
 // forwardRef when React has it (real React, test-stub-shims);
@@ -1374,7 +1473,10 @@ function buildDataCells(props, data, keys) {
       ? Math.floor(props.numColumns)
       : 1;
   const inverted = !!(props && props.inverted);
-  const entries = data.map((item, index) => ({ item, index }));
+  const entries = Array.from({ length: data.length }, (_, index) => ({
+    item: data[index],
+    index,
+  }));
   if (inverted) entries.reverse();
   const cells = [];
   if (numColumns > 1) {
@@ -1407,10 +1509,11 @@ function buildDataCells(props, data, keys) {
 // Section cells: header / item / footer units in render order.
 // Item cells carry their flat index (scrollToLocation space);
 // headers/footers estimate at 48 until measured.
-function buildSectionCells(sections) {
+function buildSectionCells(sections, props) {
   const cells = [];
   const keys = [];
   let flat = 0;
+  const keyExtractor = props && props.keyExtractor;
   (sections || []).forEach((section, si) => {
     cells.push({
       key: `h${si}`,
@@ -1423,8 +1526,14 @@ function buildSectionCells(sections) {
       estimatedSize: 48,
     });
     ((section && section.data) || []).forEach((item, index) => {
-      const key = `i${si}-${index}`;
-      keys.push(`s${si}-${index}`);
+      const key = keyExtractor
+        ? String(keyExtractor(item, index, section))
+        : item != null && item.key != null
+          ? String(item.key)
+          : item != null && item.id != null
+            ? String(item.id)
+            : `i${si}-${index}`;
+      keys.push(key);
       cells.push({
         key,
         kind: "item",
@@ -1450,6 +1559,7 @@ function buildSectionCells(sections) {
       estimatedSize: 0,
     });
   });
+  if (props && props.inverted) cells.reverse();
   return { cells, keys, itemCount: flat };
 }
 
@@ -1483,7 +1593,7 @@ function renderWindowedCells(
   for (let i = win.start; i < win.end; i++) {
     out.push(renderCell(cells[i], i));
     if (renderSeparator && i < cells.length - 1) {
-      const sep = renderSeparator(cells[i]);
+      const sep = renderSeparator(cells[i], cells[i + 1]);
       if (sep) out.push(sep);
     }
   }
@@ -1494,14 +1604,23 @@ function renderWindowedCells(
 
 // ItemSeparatorComponent element for one cell, with its measured
 // length feeding the size math. leadingItem follows RN.
-function separatorElement(props, scroll, cell) {
-  const comp = props && props.ItemSeparatorComponent;
+function separatorElement(props, scroll, cell, nextCell) {
+  const comp =
+    props &&
+    (cell.kind === "footer" && props.SectionSeparatorComponent
+      ? props.SectionSeparatorComponent
+      : props.ItemSeparatorComponent);
   if (!comp) return null;
   const leading =
     cell.entries && cell.entries.length
       ? cell.entries[cell.entries.length - 1].item
-      : undefined;
-  const trailing = cell.entries && cell.entries.length ? undefined : undefined;
+      : cell.section;
+  const trailing =
+    nextCell && nextCell.entries && nextCell.entries.length
+      ? nextCell.entries[0].item
+      : nextCell
+        ? nextCell.section
+        : undefined;
   const element =
     typeof comp === "object" && comp.$$typeof != null
       ? comp
@@ -1531,14 +1650,19 @@ function separatorElement(props, scroll, cell) {
 // Header element with its length recorded for offset math.
 function headerElement(props, scroll) {
   if (!props || !props.ListHeaderComponent) return null;
-  return React.createElement(
-    React.Fragment,
-    null,
-    withItemLayout(
-      renderComponentProp(props.ListHeaderComponent),
-      scroll.headerLayoutHandler,
-    ),
+  const inner = withItemLayout(
+    renderComponentProp(props.ListHeaderComponent),
+    scroll.headerLayoutHandler,
   );
+  if (!props.ListHeaderComponentStyle)
+    return React.createElement(React.Fragment, null, inner);
+  return React.createElement("View", { style: props.ListHeaderComponentStyle }, inner);
+}
+function footerElement(props) {
+  if (!props || !props.ListFooterComponent) return null;
+  const inner = renderComponentProp(props.ListFooterComponent);
+  if (!props.ListFooterComponentStyle) return inner;
+  return React.createElement("View", { style: props.ListFooterComponentStyle }, inner);
 }
 
 // Wrap a list ScrollView with its sticky overlay: wrapper View
@@ -1590,4 +1714,5 @@ module.exports = {
   renderWindowedCells,
   separatorElement,
   headerElement,
+  footerElement,
 };
