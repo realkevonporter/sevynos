@@ -4349,8 +4349,15 @@ echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 # Its log goes to /data/logs/videod.log — /data is the persistent
 # data disk, so the log survives a reboot; the console only gets a
 # one-line start marker. (/data/logs already exists — the commsd
-# block above creates it.)
-/usr/local/bin/sevyn-videod >/data/logs/videod.log 2>&1 &
+# block above creates it.) Respawn loop, log appended (never
+# truncated): a videod crash (GF65 2027-01-01 heap corruption
+# during Tokrah HLS OPEN) must not leave video dead until reboot,
+# and the crash evidence must survive the restart.
+( while true; do
+    /usr/local/bin/sevyn-videod >>/data/logs/videod.log 2>&1
+    echo "VIDEOD exited rc=$?; respawn in 1s" >>/data/logs/videod.log
+    sleep 1
+  done ) &
 echo "videod started @ $(cut -d" " -f1 /proc/uptime)s"
 # castd (casting): AirPlay/Chromecast/DLNA discovery + senders on
 # the comms Node runtime. Best-effort like commsd: no LAN means an
