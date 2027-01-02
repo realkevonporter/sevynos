@@ -115,6 +115,7 @@
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/rational.h>
 #include <libswresample/swresample.h>
@@ -508,8 +509,11 @@ static const char *state_name(vstate_t s)
     }
 }
 
-/* Must hold v->mu (or the video is single-threaded at OPEN/STOP). */
-static void publish_frame(video_t *v, const uint8_t *rgba, double pts)
+/* Must hold v->mu (or the video is single-threaded at OPEN/STOP).
+ * rgba rows are `stride` bytes apart (the padded swscale output);
+ * the segment is packed width*4 rows. */
+static void publish_frame(video_t *v, const uint8_t *rgba, int stride,
+                          double pts)
 {
     struct cam_frame_header *h = v->shm;
     if (h == NULL)
@@ -520,8 +524,10 @@ static void publish_frame(video_t *v, const uint8_t *rgba, double pts)
     h->height = (uint32_t)v->height;
     h->timestamp_ms = (uint64_t)wall_ms();
     h->frame_no = v->frames + 1;
-    memcpy((uint8_t *)h + CAM_FRAME_HEADER_SIZE, rgba,
-           (size_t)v->width * v->height * 4);
+    uint8_t *dst = (uint8_t *)h + CAM_FRAME_HEADER_SIZE;
+    for (int y = 0; y < v->height; y++)
+        memcpy(dst + (size_t)y * v->width * 4,
+               rgba + (size_t)y * stride, (size_t)v->width * 4);
     cam_frame_end_write(h, seq + 1);
     v->seq = seq + 1;
     v->frames++;
@@ -641,7 +647,9 @@ static int decode_audio_frame(video_t *v, AVFrame *frame)
     if (v->swr == NULL)
         return 0;
     double pts = audio_pts_sec(v, frame);
-    int out_samples = swr_get_out_samples(v->swr, frame->nb_samples) + 256;
+    /* +1024: swresample may write past the nominal sample count;
+     * the output buffer needs padding, not an exact fit. */
+    int out_samples = swr_get_out_samples(v->swr, frame->nb_samples) + 1024;
     int16_t *out = malloc((size_t)out_samples * sizeof(int16_t));
     if (out == NULL)
         return -1;
@@ -654,6 +662,67 @@ static int decode_audio_frame(video_t *v, AVFrame *frame)
         pthread_mutex_unlock(&v->mu);
     }
     free(out);
+    return 0;
+}
+
+/* Convert one decoded frame to RGBA and publish it. The scaler is
+ * rebuilt when the frame's dimensions/format differ from the ones
+ * it was created for — an HLS variant switch changes frame size
+ * mid-stream, and scaling a smaller frame with the old, larger
+ * source height reads past the frame buffer (heap corruption,
+ * GF65 2027-01-01: "double free or corruption" during OPEN). The
+ * output buffer comes from av_image_alloc: swscale requires
+ * aligned linesizes + padding, an exact width*height*4 malloc is
+ * not a valid swscale destination. Caller: decode thread, or the
+ * command thread with no decode thread running. Returns 0 when
+ * published, 1 when dropped. */
+static int convert_publish_frame(video_t *v, AVFrame *frame, double pts)
+{
+    if (frame->width <= 0 || frame->height <= 0)
+        return 1;
+    if (v->sws == NULL || frame->width != v->src_width ||
+        frame->height != v->src_height) {
+        double scale = 1.0;
+        if (frame->width > VIDEO_FRAME_MAX_W)
+            scale = (double)VIDEO_FRAME_MAX_W / frame->width;
+        if (frame->height * scale > VIDEO_FRAME_MAX_H)
+            scale = (double)VIDEO_FRAME_MAX_H / frame->height;
+        if ((double)frame->width * frame->height * scale * scale >
+            VIDEO_FRAME_MAX_PIXELS)
+            scale = sqrt((double)VIDEO_FRAME_MAX_PIXELS /
+                         ((double)frame->width * frame->height));
+        int dst_width = (int)(frame->width * scale) & ~1;
+        int dst_height = (int)(frame->height * scale) & ~1;
+        if (dst_width < 2)
+            dst_width = 2;
+        if (dst_height < 2)
+            dst_height = 2;
+        struct SwsContext *sws = sws_getContext(
+            frame->width, frame->height, (enum AVPixelFormat)frame->format,
+            dst_width, dst_height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL,
+            NULL, NULL);
+        if (sws == NULL)
+            return 1;
+        sws_freeContext(v->sws);
+        pthread_mutex_lock(&v->mu);
+        v->sws = sws;
+        v->src_width = frame->width;
+        v->src_height = frame->height;
+        v->width = dst_width;
+        v->height = dst_height;
+        pthread_mutex_unlock(&v->mu);
+    }
+    uint8_t *planes[4] = {NULL, NULL, NULL, NULL};
+    int strides[4] = {0, 0, 0, 0};
+    if (av_image_alloc(planes, strides, v->width, v->height,
+                       AV_PIX_FMT_RGBA, 64) < 0)
+        return 1;
+    sws_scale(v->sws, (const uint8_t *const *)frame->data, frame->linesize,
+              0, v->src_height, planes, strides);
+    pthread_mutex_lock(&v->mu);
+    publish_frame(v, planes[0], strides[0], pts);
+    pthread_mutex_unlock(&v->mu);
+    av_freep(&planes[0]);
     return 0;
 }
 
@@ -714,20 +783,7 @@ static int publish_video_frame(video_t *v, AVFrame *frame)
     } else if (now_ms() > due_ms + (int64_t)(frame_dur * 1000.0))
         return 1; /* more than one frame late: drop */
 
-    if (v->sws == NULL)
-        return 1;
-    uint8_t *rgba = malloc((size_t)v->width * v->height * 4);
-    if (rgba == NULL)
-        return 1;
-    uint8_t *dst[4] = {rgba, NULL, NULL, NULL};
-    int stride[4] = {v->width * 4, 0, 0, 0};
-    sws_scale(v->sws, (const uint8_t *const *)frame->data, frame->linesize,
-              0, v->src_height, dst, stride);
-    pthread_mutex_lock(&v->mu);
-    publish_frame(v, rgba, pts);
-    pthread_mutex_unlock(&v->mu);
-    free(rgba);
-    return 0;
+    return convert_publish_frame(v, frame, pts);
 }
 
 /* Seek + flush, then re-base the clocks. Caller holds v->mu when
@@ -783,22 +839,10 @@ static int decode_forward_publish(video_t *v, double seconds)
                     }
                     /* Publish without pacing: the UI wants the
                      * target frame now, not at its wall time. */
-                    uint8_t *rgba =
-                        malloc((size_t)v->width * v->height * 4);
-                    if (rgba != NULL) {
-                        uint8_t *dst[4] = {rgba, NULL, NULL, NULL};
-                        int stride[4] = {v->width * 4, 0, 0, 0};
-                        sws_scale(v->sws,
-                                  (const uint8_t *const *)frame->data,
-                                  frame->linesize, 0, v->src_height, dst,
-                                  stride);
-                        pthread_mutex_lock(&v->mu);
-                        publish_frame(v, rgba, pts);
-                        pthread_mutex_unlock(&v->mu);
-                        free(rgba);
+                    if (convert_publish_frame(v, frame, pts) == 0)
                         rc = 0;
-                    }
                     av_frame_unref(frame);
+                    av_packet_unref(pkt);
                     goto done;
                 }
             }
@@ -1177,6 +1221,10 @@ static void handle_open(FILE *out, const char *uri)
         v->used = true;
         v->closing = 0;
         v->refs = 1;
+        v->id = (int)(v - g_videos) + 1;
+        v->width = 0;
+        v->height = 0;
+        v->duration = 0.0;
         v->state = V_OPENING;
         v->last_activity_ms = now_ms();
         memcpy(v->uri, uri, strlen(uri) + 1); /* length checked above */
@@ -1483,7 +1531,12 @@ static void handle_open(FILE *out, const char *uri)
     v->has_audio = has_audio;
     v->muted = false;
     v->is_network = is_network;
-    v->state = V_OPENED;
+    /* State stays V_OPENING through the first-frame decode below:
+     * video_ref refuses V_OPENING, so no PLAY/PAUSE/SEEK/STOP (and
+     * no idle reaper) can touch fmt/vdec/sws while this handler is
+     * still decoding the first frame on them. Flipping to V_OPENED
+     * at commit let a concurrent STOP tear the video down under
+     * the OPEN handler — use-after-free / double-free. */
     v->clock_base_ms = now_ms();
     pthread_mutex_unlock(&v->mu);
     /* First frame on OPEN: decode one frame and publish it paused,
@@ -1509,6 +1562,12 @@ static void handle_open(FILE *out, const char *uri)
         v->audio_clock = 0.0;
         pthread_mutex_unlock(&v->mu);
     }
+    pthread_mutex_lock(&v->mu);
+    v->state = V_OPENED;
+    pthread_mutex_unlock(&v->mu);
+    pthread_mutex_lock(&g_videos_mu);
+    v->last_activity_ms = now_ms();
+    pthread_mutex_unlock(&g_videos_mu);
     log_msg("open video %d: %s %dx%d (src %dx%d, start %.3fs) %.3fs fps %.2f "
             "audio %s",
             id, v->codec, v->width, v->height, v->src_width, v->src_height,
